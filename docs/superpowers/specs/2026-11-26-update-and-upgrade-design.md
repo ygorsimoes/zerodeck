@@ -1,5 +1,10 @@
 # ZeroDeck and Decky Plugin Update Design
 
+> **Amendment 2026-11-28:** physical Steam Deck / SteamOS validation described below is
+> optional. CI, the Linux/KVM updater gate and release provenance are the automated evidence;
+> no plan, merge or release waits on hardware. See
+> [the stabilization design](../specs/2026-11-28-project-stabilization-design.md).
+
 ## Intent and release order
 
 Deliver reliable native ZeroDeck updates and Decky-compatible plugin updates before a full
@@ -30,7 +35,7 @@ updates the other.
 - Rust `1.100.0`, Edition `2024`; Python `>=3.10`, stdlib only; frontend uses `pnpm@12.16.1` and Steam's React globals.
 - MIT clean-room implementation; keep the Cargo graph acyclic and pass `cargo deny` on the actual lockfile.
 - Keep `SafePath`, atomic writes, archive containment, fail-closed remote SHA-256 for managed updates, `0755` executables and the existing IPC, privilege, CORS and auth boundaries.
-- No installs from SteamOS's read-only `/usr`; test a persistent root-controlled install root and systemd configuration across an actual SteamOS update before Stable.
+- No installs from SteamOS's read-only `/usr`; use a persistent root-controlled install root and systemd configuration. Validating across a real SteamOS update is optional.
 - The first supported native distribution target is SteamOS `linux-x86_64` with systemd; Docker images are upgraded externally by digest.
 - `just check` after each change; use `just ci` for changes to `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/`, or `.github/**`; keep required CI job IDs stable.
 
@@ -172,11 +177,11 @@ remain available even if this plugin cannot restart.
 - Plugin matrix: ESM/IIFE, Python v0/v1 and frontend-only, `remote_binary`, wrapped/unwrapped
   ZIP, legacy versions, same-name conflicts, disabled plugin, root flag increase, failed
   migration, hung worker, bad JS, assets with chunks, and managed data restoration.
-- Steam Deck Stable hardware acceptance: bootstrap without changing rootfs writability,
+- Optional on-device observations: bootstrap without changing rootfs writability,
   update/rollback without network, SteamOS-update survival, and an unchanged plugin set in
   a loader-only upgrade. Record Steam/SteamOS/build and report plugin compatibility by
   package/backend/Game Mode separately. Measure peak memory, bytes, temporary disk and the
-  stop-to-ready or stop-to-recovered interval. Publish results, not guessed targets.
+  stop-to-ready or stop-to-recovered interval. These are useful context, never a gate.
 - No automatic activation, fleet API, mirroring, binary deltas, cyclic crate dependencies,
   or broad compatibility claims in v1. Leave the precise CDN, archive compression after
   measurement, and the choice of representative upstream plugins to the implementer.

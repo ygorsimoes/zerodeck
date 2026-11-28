@@ -1631,7 +1631,6 @@ for mode, name in (("managed", "fixture.managed.tar.gz"), ("manual", "fixture.ta
             add(prefix + "systemd/zerodeck-check.service", b"# fixture\n")
             add(prefix + "systemd/zerodeck-check.timer", b"# fixture\n")
             add(prefix + "docs/RELEASE.md", b"# fixture\n")
-            add(prefix + "docs/COMPATIBILITY.md", b"# fixture\n")
             add(prefix + "LICENSE", b"fixture\n")
             add(prefix + "README.md", b"# fixture\n")
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()

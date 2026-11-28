@@ -5,8 +5,8 @@
 #
 # Needs qemu-system-x86_64, qemu-img, cloud-localds (cloud-image-utils), curl, ssh-keygen and the
 # archives written by `just dist <tag>` plus a newer managed archive from `just build-vm-candidate`. The image digest is pinned here and verified before use.
-# This is a generic systemd VM, not SteamOS: it proves update, rollback and crash recovery, while
-# SteamOS-specific persistence is recorded separately in COMPATIBILITY.md.
+# This is a generic systemd VM, not SteamOS: it proves update, rollback and crash recovery.
+# SteamOS-specific persistence differs on a real device and is not an automated gate.
 set -euo pipefail
 
 IMAGE_URL="https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x86_64-cloudimg-20261115.625457.qcow2"

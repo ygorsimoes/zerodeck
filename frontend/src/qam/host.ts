@@ -19,7 +19,7 @@ export interface QamHostOptions {
 
 /**
  * Mounts the ZeroDeck panel as a page overlay. The Steam QAM tab adapter is intentionally separate:
- * it requires a hardware-qualified React tree patch, while this host works without Steam internals.
+ * it requires a React tree patch that this page-only host does not attempt.
  */
 export class QamHost {
   private readonly options: QamHostOptions;

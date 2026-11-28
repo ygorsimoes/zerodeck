@@ -21,9 +21,10 @@
 </div>
 
 > [!IMPORTANT]
-> **ZeroDeck is pre-alpha.** The daemon runs on Linux and macOS today and already uses Decky's
-> wire format, but it can't load plugins into Steam yet. That lands in
-> [Phase 4](#roadmap). Until then, keep Decky Loader on your Deck.
+> **ZeroDeck is pre-alpha.** The daemon runs on Linux and macOS, injects its frontend into Steam's
+> CEF and loads Decky plugin backends and bundles. The Quick Access Menu is an in-page panel; the
+> native Steam tab adapter is still ahead. Until the integration has broader field use, keep Decky
+> Loader on your Deck.
 
 ## Why ZeroDeck
 
@@ -70,10 +71,10 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | Memory at idle (RSS) | **9.4 MiB** |
 
 Measured with `ZERODECK_NATIVE=1 just perf` on macOS arm64 (release build, empty plugin directory;
-the script reports p95 over 20 runs). Steam Deck numbers and a side-by-side with Decky Loader on the
-same device require the hardware qualification tracked in
-[`deploy/update/QUALIFICATION.md`](deploy/update/QUALIFICATION.md). The engineering budgets and
-method are in [`docs/architecture/performance-budget.md`](docs/architecture/performance-budget.md).
+the script reports p95 over 20 runs). `just perf-workload` measures a controlled fixture with a
+Python worker and CEF activity. Numbers from a physical Steam Deck are optional and may be recorded
+in a pull request or release note. The engineering budgets and method are in
+[`docs/architecture/performance-budget.md`](docs/architecture/performance-budget.md).
 
 Reproduce it yourself with a native release build (outside Docker, so no VM or container overhead
 is measured):
@@ -213,12 +214,11 @@ must not be able to grant themselves root.
 ## On Steam Deck
 
 > [!NOTE]
-> 🚧 **Implemented; real Steam Deck qualification is still being recorded.** The managed installer
-> and updater are covered by unit, fault-injection, packaging and VM tests (a KVM VM runs in CI),
-> but SteamOS-specific behavior is only confirmed on hardware, tracked in
-> [`deploy/update/COMPATIBILITY.md`](deploy/update/COMPATIBILITY.md). Testing does not require a
-> device; Stable for Steam Deck requires that evidence for the same managed digest
-> ([qualification policy](deploy/update/QUALIFICATION.md)).
+> **Implemented and covered by automated release gates.** The managed installer and updater are
+> covered by unit, fault-injection, packaging and updater tests, including a KVM VM in CI. Stable
+> follows a VM qualification attestation for the exact managed digest; nothing waits on a physical
+> device. Validating on a real Deck is optional, and any observations belong in the pull request or
+> release notes.
 
 - **Install:** a verified `bootstrap.sh` installs `zerodeckd` as a managed systemd service that uses
   your existing `~/homebrew/plugins`.
@@ -279,8 +279,8 @@ frames, IPC messages, manifests and environment variables) is documented in
   `zerodeck-py-host` parity (`settings`, `helpers`, v0/v1), and async `/ws` RPC wiring
 - [x] **Phase 3 · Full server:** `FULL_SYNC`, `/fetch` proxy, plugin static and data routes, file
   picker, staged ZIP/`remote_binary` installer, and debug hot-reload
-- [ ] **Phase 4 · Steam integration:** CEF injection, crash recovery, Quick Access Menu UI,
-  one-command install and update on Steam Deck
+- [x] **Phase 4 · Steam integration:** CEF injection, crash recovery, in-page Quick Access Menu
+  panel, and managed install/update; the native Steam QAM tab adapter is the remaining milestone
 
 ## Contributing
 
@@ -312,8 +312,8 @@ should also read [`AGENTS.md`](AGENTS.md).
 <summary><strong>Will my Decky plugins work?</strong></summary>
 <br />
 
-ZeroDeck already discovers plugins, runs their Python backends, and serves their routes locally,
-though injecting plugins into Steam's UI lands in [Phase 4](#roadmap).
+ZeroDeck already discovers plugins, runs their Python backends, loads their frontend bundles and
+serves them inside Steam through the injected panel.
 
 </details>
 

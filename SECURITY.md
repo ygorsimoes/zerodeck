@@ -55,4 +55,4 @@ plugins, the operator must configure a root-controlled `PRIVILEGED_PATH`; the da
 automatically promote existing plugins or move user data.
 
 **Planned** (see the [roadmap](README.md#roadmap)):
-- Native Steam QAM tab integration and SteamOS hardware qualification ([Phase 4](README.md#roadmap))
+- Native Steam QAM tab integration

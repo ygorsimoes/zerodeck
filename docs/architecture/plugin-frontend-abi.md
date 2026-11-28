@@ -127,5 +127,5 @@ heartbeat for 30 s returns the supervisor to discovery.
 
 **Known limitation:** this is a page overlay, not a tab injected into Steam's internal
 QuickAccessMenuBrowserView React tree. The tab adapter needs the Steam module/scope resolution path
-described above and must be qualified on real SteamOS before it replaces the overlay. The overlay is
-the functional QAM surface for the experimental Phase 4 release.
+described above. It is a follow-up milestone, validated on a real device only if someone chooses to;
+it does not gate merges or releases. The overlay is the functional QAM surface today.

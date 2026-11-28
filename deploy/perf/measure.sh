@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measures the release daemon against the Phase 4 engineering budgets. This is a smoke budget, not
-# a Steam Deck benchmark: run it natively (`ZERODECK_NATIVE=1 just perf`) for host-representative
-# numbers. CEF/Steam timing is covered by the supervisor soak test and hardware qualification.
+# a device benchmark: run it natively (`ZERODECK_NATIVE=1 just perf`) for host-representative
+# numbers. CEF/Steam timing is covered by the supervisor soak test and `just perf-workload`.
 set -euo pipefail
 
 binary="${1:-target/release/zerodeckd}"

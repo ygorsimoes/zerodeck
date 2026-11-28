@@ -1,5 +1,10 @@
 # Native Update Polish Design (PR #23 follow-up)
 
+> **Amendment 2026-11-28:** physical Steam Deck / SteamOS validation described below is
+> optional. CI, the Linux/KVM updater gate and release provenance are the automated evidence;
+> no plan, merge or release waits on hardware. See
+> [the stabilization design](../specs/2026-11-28-project-stabilization-design.md).
+
 ## Intent and why
 
 PR #23 (`feat/native-loader-update`) delivers the native ZeroDeck updater: TUF-authorized
@@ -301,7 +306,7 @@ Simplification (behavior-preserving):
 
 ### 9. Docs
 
-- `deploy/update/COMPATIBILITY.md` becomes `deploy/update/evidence/TEMPLATE.md` and adds rows for
+- The hardware checklist is dropped; on-device observations are optional release-note context. Historical rows were planned for
   the controller location and keep-list survival.
 - `RELEASE.md` is cut to assets, publication order, promotion, owner actions and TUF role recovery;
   it no longer retells the installer.

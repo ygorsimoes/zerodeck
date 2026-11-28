@@ -1,5 +1,10 @@
 # Native Update Polish Implementation Plan
 
+> **Amendment 2026-11-28:** physical Steam Deck / SteamOS validation described below is
+> optional. CI, the Linux/KVM updater gate and release provenance are the automated evidence;
+> no plan, merge or release waits on hardware. See
+> [the stabilization design](../specs/2026-11-28-project-stabilization-design.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make PR #23's native updater correct, smaller, SteamOS-persistent, fully dockerized and gated by a real VM run.
@@ -353,7 +358,8 @@
 ### Task 19: Documentation
 
 **Files:**
-- Move: `deploy/update/COMPATIBILITY.md` → `deploy/update/evidence/TEMPLATE.md` (add rows: controller path, keep-list survival, `/home/.zerodeck` ownership after OS update)
+- Drop the hardware checklist (`COMPATIBILITY.md`); on-device observations are optional and belong
+  in pull-request or release notes.
 - Modify: `deploy/update/RELEASE.md` (assets, publication order, promotion, owner actions, TUF role recovery; drop the installer retelling), `deploy/update/evidence/README.md`, `deploy/update/tuf/README.md`, `README.md` (On Steam Deck: install with `install.sh` or `zerodeckctl install`, `update`/`upgrade`/`rollback`/`uninstall` with full paths, VM gate commands), `AGENTS.md` (crate graph line `zerodeck-updater ── zerodeck-platform, zerodeck-protocol`; new recipes; VM gate rules), `docs/superpowers/specs/2026-11-26-update-and-upgrade-design.md` (one line at the top pointing to the amendment)
 
 - [ ] **Step 1:** `grep -rn "/var/lib/zerodeck\|/usr/local/lib/zerodeck\|bootstrap.sh\|update.env\|managed.tar.gz\|test-updater-vm\|convert-existing\|import-inactive" --include=*.md --include=*.yml --include=*.rs --include=justfile .` lists only historical plan/spec files.
@@ -364,4 +370,4 @@
 
 - [ ] **Step 1:** `just ci` — exit 0.
 - [ ] **Step 2:** `just test-vm` — exit 0 (or record the TCG run log and rely on the CI KVM job).
-- [ ] **Step 3:** Update the PR #23 description: what changed, owner actions, PENDING hardware evidence; push only with the owner's go-ahead.
+- [ ] **Step 3:** Update the PR #23 description: what changed and any owner actions; push only with the owner's go-ahead.

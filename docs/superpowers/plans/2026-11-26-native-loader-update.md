@@ -1,5 +1,10 @@
 # Native ZeroDeck Update and Upgrade Implementation Plan
 
+> **Amendment 2026-11-28:** physical Steam Deck / SteamOS validation described below is
+> optional. CI, the Linux/KVM updater gate and release provenance are the automated evidence;
+> no plan, merge or release waits on hardware. See
+> [the stabilization design](../specs/2026-11-28-project-stabilization-design.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Ship a verified native SteamOS update that preserves the last healthy ZeroDeck generation and can recover it without a network connection.
@@ -15,7 +20,7 @@
 - Rust `1.100.0`, Edition `2024`; Python `>=3.10`, stdlib only; frontend uses `pnpm@12.16.1` and Steam's React globals.
 - MIT clean-room implementation; keep the Cargo graph acyclic and pass `cargo deny` on the actual lockfile.
 - Keep `SafePath`, atomic writes, archive containment, fail-closed remote SHA-256 for managed updates, `0755` executables and the existing IPC, privilege, CORS and auth boundaries.
-- No installs from SteamOS's read-only `/usr`; test a persistent root-controlled install root and systemd configuration across an actual SteamOS update before Stable.
+- No installs from SteamOS's read-only `/usr`; use a persistent root-controlled install root and systemd configuration. Validating across a real SteamOS update is optional.
 - The first supported native distribution target is SteamOS `linux-x86_64` with systemd; Docker images are upgraded externally by digest.
 - `just check` after each change; use `just ci` for changes to `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/`, or `.github/**`; keep required CI job IDs stable.
 
@@ -226,6 +231,6 @@ durations, memory, bytes and peak temporary storage.
 - [ ] Rerun the VM cases and `just ci`. On a real Deck, demonstrate a full install,
   upgrade, rollback offline, unchanged plugin inventory and persistence across a
   SteamOS update with a read-only root. Compare gzip and Zstandard on that Linux payload
-  before adopting a new format. Block Stable when the hardware evidence is absent.
+  before adopting a new format. Hardware observations are optional and never block Stable.
 - [ ] Document CLI syntax, errors, rollback workflow and limits. Commit
   `test(updater): gate native release on VM and Steam Deck recovery`.

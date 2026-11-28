@@ -1,0 +1,7 @@
+{
+  "name": "CI Echo",
+  "author": "ZeroDeck CI",
+  "description": "Minimal backend used by the packaged-image smoke test.",
+  "api_version": 1,
+  "flags": []
+}

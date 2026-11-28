@@ -257,6 +257,12 @@ perf:
 dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
 
+# Smoke the packaged runtime image (frontend, Python worker, authenticated endpoints) and validate
+# the release archives built from that same image
+[group('runtime')]
+check-runtime tag image="zerodeck:runtime":
+    just _check-runtime "{{ tag }}" "{{ image }}"
+
 # Validate the exact bytes of a release archive, its checksums and the failure/retry boundaries
 [group('runtime')]
 test-release-package archive:
@@ -298,6 +304,56 @@ _perf:
 [private]
 _test-release-package archive:
     bash deploy/update/tests/release.sh "{{ archive }}"
+
+# The image must already be built and tagged; CI builds it in the required `docker` job.
+[private]
+_check-runtime tag image:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base="http://127.0.0.1:${ZERODECK_PORT:-1337}"
+    plugin=".dev-homebrew/plugins/ci-echo-smoke"
+    cleanup() {
+        docker compose down --timeout 5 >/dev/null 2>&1 || true
+        rm -rf "${plugin}"
+    }
+    trap cleanup EXIT
+    install_fixture() {
+        rm -rf "${plugin}"
+        cp -a "$1" "${plugin}"
+    }
+    start_daemon() {
+        docker compose up -d --no-build --wait --wait-timeout 90 zerodeckd
+    }
+    stop_daemon() {
+        docker compose down --timeout 5 >/dev/null
+    }
+    expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
+    mkdir -p .dev-homebrew/plugins
+
+    install_fixture deploy/update/tests/fixtures/ci-echo
+    start_daemon
+    bash deploy/update/tests/runtime-smoke.sh "${base}" "${expected}" ok
+    stop_daemon
+
+    install_fixture deploy/update/tests/fixtures/ci-echo-failing
+    start_daemon
+    bash deploy/update/tests/runtime-smoke.sh "${base}" "${expected}" fail
+    stop_daemon
+
+    just _dist all "{{ tag }}" "{{ image }}"
+    image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
+    case "${image_arch}" in
+        amd64) arch_name=x86_64 ;;
+        arm64) arch_name=aarch64 ;;
+        *) arch_name="${image_arch}" ;;
+    esac
+    just _test-release-package "dist/zerodeck-{{ tag }}-linux-${arch_name}.tar.gz"
+    if [[ "${arch_name}" == "x86_64" ]]; then
+        just _test-release-package "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+        just verify-managed-image "{{ image }}" "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+    else
+        echo "warning: the managed archive is only built for linux-x86_64; skipping it on ${arch_name}"
+    fi
 
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 

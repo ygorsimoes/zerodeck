@@ -30,20 +30,6 @@ env:
   ZERODECK_FUZZ_TARGET: ./.ci-cache/fuzz-target
 
 jobs:
-  infra:
-    name: infra
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
-        with:
-          tool: just@1.59.0
-      - name: actionlint, hadolint, compose config
-        run: just lint-infra
-
   rust:
     name: rust
     runs-on: ubuntu-latest
@@ -97,6 +83,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Require every Python interpreter to pass
+        if: needs.python-tests.result != 'success'
+        run: |
+          echo "the Python matrix did not succeed (${{ needs.python-tests.result }})" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -129,10 +120,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - name: Install just
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: just@1.59.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Lint the infrastructure before packaging
+        run: just lint-infra
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -146,16 +141,8 @@ jobs:
             ZERODECK_REQUIRE_BUILD_ID=1
           cache-from: type=gha,scope=runtime
           cache-to: type=gha,mode=max,scope=runtime,ignore-error=true
-      - name: Smoke test (hardened compose service must become healthy)
-        run: just smoke --no-build
-      - name: Package and validate the release assets (dry run)
-        run: |
-          just dist ci-${{ github.run_number }}
-          just test-release-package "dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz"
-          just test-release-package "dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
-          just verify-managed-image zerodeck:runtime \
-            "dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
-          echo "packaged daemon accepted the embedded build identity ${ZERODECK_BUILD_ID}"
+      - name: Smoke the packaged image and validate its release archives
+        run: just check-runtime "ci-${{ github.run_number }}"
       - name: Build a newer candidate for the VM update scenarios
         run: just build-vm-candidate 0.1.1 dist-candidate
       - name: Keep the release assets for the VM gate

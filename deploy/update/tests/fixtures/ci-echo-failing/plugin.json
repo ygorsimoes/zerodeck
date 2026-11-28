@@ -1,0 +1,7 @@
+{
+  "name": "CI Echo",
+  "author": "ZeroDeck CI",
+  "description": "Backend that always fails, used to prove the smoke test fails closed.",
+  "api_version": 1,
+  "flags": []
+}

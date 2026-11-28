@@ -49,7 +49,9 @@ for release in json.load(open(path, encoding="utf-8")):
         entries.append((tuple(map(int, match.groups())), tag))
     else:
         entries.append(((0, 0, 0), tag))
-for _, tag in sorted(entries, reverse=True):
+# Sort by the version key only. The tag must not participate: it would order Testing
+# lexicographically ("v0.9.0" after "v0.10.0") instead of keeping the API's publication order.
+for _, tag in sorted(entries, key=lambda entry: entry[0], reverse=True):
     print(tag)
 PY
 }

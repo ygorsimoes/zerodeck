@@ -1411,7 +1411,9 @@ prepare_release_inputs() {
                 :
             else
                 candidate_sha256=""
-                log "warning: ${sha256sums} does not cover the candidate; computing its digest"
+                # Without a digest the candidate identity is unverified. A manifest that omits it
+                # is a configuration error, not a warning: an altered archive must fail before boot.
+                die "${sha256sums} does not cover the candidate $(basename "${candidate}"); pass --candidate-sha256"
             fi
         fi
     else
@@ -1871,9 +1873,24 @@ SCRIPT
 
     # The CI path always supplies a candidate; the refusals below must fire before QEMU starts.
     qemu_count="$(wc -l <"${VM_SELFTEST_LOG}.qemu" 2>/dev/null || echo 0)"
+    wrong_manifest="${tmp}/wrong-manifest.txt"
+    printf '%s  %s\n%s  %s\n%s  %s\n' \
+        "${manual_sha}" "$(basename "${tmp}/assets/fixture.tar.gz")" \
+        "${managed_sha}" "$(basename "${tmp}/assets/fixture.managed.tar.gz")" \
+        "$(printf '0%.0s' {1..64})" "candidate.managed.tar.gz" >"${wrong_manifest}"
+    expect_status 1 candidate-corrupt-manifest \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --sha256sums "${wrong_manifest}" \
+        --candidate "${tmp}/assets/candidate.managed.tar.gz"
+    grep -q "candidate generation" "${tmp}/candidate-corrupt-manifest.log" || {
+        echo "self-test: a corrupt candidate manifest entry was accepted" >&2
+        cat "${tmp}/candidate-corrupt-manifest.log" >&2
+        exit 1
+    }
     expect_status 1 candidate-same-version \
         bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
-        --candidate "${tmp}/assets/same-version.managed.tar.gz"
+        --candidate "${tmp}/assets/same-version.managed.tar.gz" \
+        --candidate-sha256 "$(sha256_file "${tmp}/assets/same-version.managed.tar.gz")"
     grep -q "is not newer than installed" "${tmp}/candidate-same-version.log" || {
         echo "self-test: a same-version candidate was not refused" >&2
         cat "${tmp}/candidate-same-version.log" >&2
@@ -1891,6 +1908,16 @@ SCRIPT
     expect_status 1 missing-checksums \
         bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
         --sha256sums "${tmp}/missing/SHA256SUMS.txt"
+    # A manifest that does not name the candidate leaves its identity unverified: refuse instead of
+    # computing an unverifiable digest.
+    expect_status 1 candidate-not-verified \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --candidate "${tmp}/assets/candidate.managed.tar.gz"
+    grep -q "does not cover the candidate" "${tmp}/candidate-not-verified.log" || {
+        echo "self-test: a candidate missing from the manifest was accepted" >&2
+        cat "${tmp}/candidate-not-verified.log" >&2
+        exit 1
+    }
     grep -q "checksum manifest not found" "${tmp}/missing-checksums.log" || {
         echo "self-test: a missing checksum manifest was not refused" >&2
         cat "${tmp}/missing-checksums.log" >&2

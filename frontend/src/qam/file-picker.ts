@@ -101,6 +101,16 @@ function abortError(): Error {
   return error;
 }
 
+/** Open dialogs, so a loader teardown can dismiss them instead of leaving a blocking overlay. */
+const activePickers = new Set<() => void>();
+
+/** Cancels every open picker; the pending promise rejects once with `AbortError`. */
+export function cancelActivePickers(): void {
+  for (const cancel of [...activePickers]) {
+    cancel();
+  }
+}
+
 /**
  * Opens the picker dialog. Directories navigate; in file mode a file click resolves, in folder mode
  * the confirm button resolves the current directory. Cancel and Escape reject with `AbortError`.
@@ -116,6 +126,7 @@ export function openFilePicker(
     let settled = false;
     let current = request.startPath || '';
     let listing: PickerListing | undefined;
+    let loadId = 0;
 
     const overlay = document.createElement('div');
     overlay.setAttribute('role', 'dialog');
@@ -176,14 +187,16 @@ export function openFilePicker(
     panel.append(header, list, footer);
     overlay.append(panel);
 
-    const close = (result?: FilePickerResult) => {
+    const close = (result?: FilePickerResult, error?: Error) => {
       if (settled) return;
       settled = true;
+      activePickers.delete(cancelDialog);
       window.removeEventListener('keydown', onKeyDown, true);
       overlay.remove();
       if (result) resolve(result);
-      else reject(abortError());
+      else reject(error ?? abortError());
     };
+    const cancelDialog = () => close();
 
     const render = () => {
       list.textContent = '';
@@ -207,18 +220,25 @@ export function openFilePicker(
     };
 
     const load = async () => {
+      loadId += 1;
+      const id = loadId;
       try {
-        listing = await deps.list(pickerQuery(request, current));
+        const next = await deps.list(pickerQuery(request, current));
+        // A slower earlier request must not replace the directory the user is now looking at.
+        if (settled || id !== loadId) return;
+        listing = next;
         render();
       } catch (err: unknown) {
-        close();
-        reject(err);
+        if (settled || id !== loadId) return;
+        close(undefined, err instanceof Error ? err : new Error(String(err)));
       }
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        // Keep the QAM panel underneath from also closing on the same key press.
+        event.stopPropagation();
         close();
       }
     };
@@ -236,6 +256,7 @@ export function openFilePicker(
       if (listing) close({ path: listing.path, realpath: listing.realpath });
     });
 
+    activePickers.add(cancelDialog);
     document.body.append(overlay);
     window.addEventListener('keydown', onKeyDown, true);
     void load();

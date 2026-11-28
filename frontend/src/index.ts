@@ -2,7 +2,7 @@ import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
-import { openFilePicker } from './qam/file-picker.ts';
+import { cancelActivePickers, openFilePicker } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
@@ -151,7 +151,8 @@ window.__zerodeckTeardown = () => {
   clearInterval(heartbeat);
   router.stop();
   qam.unmount();
-  loader.unloadAll();
+  cancelActivePickers();
+  loader.dispose();
   delete window.__zerodeckTeardown;
 };
 

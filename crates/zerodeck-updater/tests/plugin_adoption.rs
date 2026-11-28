@@ -54,7 +54,7 @@ fn privileged_adoption_installs_and_replaces_verified_code() {
 
     let first = adopt_plugin(&request, None, false).expect("adopt");
     assert!(!first.replaced);
-    assert!(root.join("privileged/main.py").is_file());
+    assert!(root.join("plugins/privileged/main.py").is_file());
 
     let second = adopt_plugin(&request, None, false).expect("replace");
     assert!(second.replaced);

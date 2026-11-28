@@ -213,9 +213,12 @@ sudo zerodeckctl adopt-plugin \
 
 The command requires root, quiesces the managed service, takes the maintenance lock, rejects
 symlinks/path escapes/oversized archives, verifies the digest and manifest name, and publishes the
-tree atomically into a root-owned store outside the loader generations. Keep runtime data by
-pointing `PRIVILEGED_PATH` at that store in a systemd drop-in (staging every root plugin from
-verified packages first, and keeping the old tree for rollback):
+tree atomically to `<plugin-root>/plugins/<directory>`. `--plugin-root` is the `PRIVILEGED_PATH`
+store (the directory that contains `plugins/`); create it root-owned first. An interrupted
+replacement is reconciled on the next run (a staging tree is discarded, a retained backup is
+restored). Keep runtime data by pointing `PRIVILEGED_PATH` at that store in a systemd drop-in
+(stage every root plugin from verified packages first, and keep your own copy of the previous
+package for rollback):
 
 ```ini
 [Service]

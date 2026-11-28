@@ -21,7 +21,7 @@ dist="$1"
 tag="$2"
 candidate="$3"
 candidate_digest=()
-if [[ $# -eq 4 ]]; then
+if [[ $# -eq 4 && -n "$4" ]]; then
     candidate_digest=(--candidate-sha256 "$4")
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -141,8 +141,8 @@ test-updater-vm image ssh_key ssh_user manual managed candidate="-":
 
 # Run the updater VM gate against the pinned Arch cloud image (needs KVM, qemu, cloud-image-utils)
 [group('checks')]
-test-updater-vm-ci dist_dir tag candidate:
-    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}"
+test-updater-vm-ci dist_dir tag candidate candidate_sha256="":
+    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}" "{{ candidate_sha256 }}"
 
 # Install the Linux CI runner's QEMU tools and allow the runner to open KVM.
 [group('checks')]
@@ -158,10 +158,10 @@ _setup-vm-ci:
     sudo udevadm control --reload-rules
     sudo udevadm trigger --name-match=kvm
 
-# Build a managed archive of a newer version (a second image build) for the VM update scenarios
+# Build an archive of another version (a second image build) for the VM update scenarios
 [group('checks')]
-build-vm-candidate version out_dir:
-    bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}"
+build-vm-candidate version out_dir mode="managed":
+    bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}" "{{ mode }}"
 
 # Verify the exact published Stable candidate in a Linux VM and write its attestation predicate.
 [group('checks')]

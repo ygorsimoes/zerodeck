@@ -85,17 +85,17 @@ pub fn validate_plugin_root(root: &Path, loader_root: Option<&Path>) -> Result<(
     if !root.is_absolute() {
         return Err(refuse("the plugin root must be an absolute path"));
     }
+    let link_meta = fs::symlink_metadata(root).map_err(|source| UpdateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if link_meta.file_type().is_symlink() {
+        return Err(refuse("the plugin root must not be a symlink"));
+    }
     let canonical = fs::canonicalize(root).map_err(|source| UpdateError::Io {
         path: root.to_path_buf(),
         source,
     })?;
-    if canonical != root {
-        return Err(refuse(format!(
-            "the plugin root must not be a symlink ({} -> {})",
-            root.display(),
-            canonical.display()
-        )));
-    }
     if let Some(loader_root) = loader_root {
         let loader_root =
             fs::canonicalize(loader_root).unwrap_or_else(|_| loader_root.to_path_buf());
@@ -132,20 +132,31 @@ fn bounded_bytes(path: &Path) -> Result<Vec<u8>, UpdateError> {
     if !path.is_absolute() {
         return Err(refuse("the archive path must be absolute"));
     }
-    let meta = fs::metadata(path).map_err(|source| UpdateError::Io {
+    // Open once and bound the read: `metadata` followed by `read` would let a swapped file grow
+    // between the check and the read.
+    let file = fs::File::open(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| UpdateError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if !meta.is_file() {
         return Err(refuse("the archive is not a regular file"));
     }
-    if meta.len() > MAX_ADOPTION_ARCHIVE_BYTES {
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_ADOPTION_ARCHIVE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_ADOPTION_ARCHIVE_BYTES {
         return Err(refuse("the archive exceeds the adoption size limit"));
     }
-    fs::read(path).map_err(|source| UpdateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    Ok(bytes)
 }
 
 /// Extracts a validated archive into `staging` and returns its manifest.
@@ -244,12 +255,12 @@ fn swap_into(staging: &Path, target: &Path, backup: &Path) -> Result<bool, Updat
     }
 }
 
-/// Verifies and installs `request` under `request.plugin_root` without the root-only guards.
+/// Verifies and installs the archive under `<plugin_root>/plugins/<directory>`.
 ///
 /// This is the testable half: [`adopt_plugin`] adds the effective-UID, service-state and
 /// maintenance-lock guards.
 pub fn adopt_into(
-    root: &Path,
+    plugin_root: &Path,
     directory: &str,
     expected_name: &str,
     bytes: &[u8],
@@ -262,13 +273,61 @@ pub fn adopt_into(
             "the archive SHA-256 does not match the expected digest",
         ));
     }
-    let staging = root.join(format!(".{directory}.adopt-staging"));
-    if staging.exists() {
-        return Err(refuse(
-            "a previous adoption staging directory is in the way",
-        ));
+    // The daemon discovers plugins under `<PRIVILEGED_PATH>/plugins`.
+    let plugins = plugin_root.join("plugins");
+    fs::create_dir_all(&plugins).map_err(|source| UpdateError::Io {
+        path: plugins.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&plugins, fs::Permissions::from_mode(0o755));
     }
-    let orphan = root.join(format!(".{directory}.adopt-backup"));
+    let staging = plugins.join(format!(".{directory}.adopt-staging"));
+    let backup = plugins.join(format!(".{directory}.adopt-backup"));
+    let target = plugins.join(directory);
+
+    // Reconcile an interrupted previous attempt: discard its staging tree, and restore a backup
+    // when the target directory is missing (a crash between the two renames).
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|source| UpdateError::Io {
+            path: staging.clone(),
+            source,
+        })?;
+    }
+    if backup.exists() {
+        if target.exists() {
+            let _ = fs::remove_dir_all(&backup);
+        } else {
+            fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
+                path: backup.clone(),
+                source,
+            })?;
+        }
+    }
+
+    // Never overwrite another plugin's directory: the operator may have the wrong `--directory`.
+    if target.exists() {
+        let existing = fs::read(target.join("plugin.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PluginManifest>(&raw).ok());
+        match existing {
+            Some(manifest) if manifest.name == expected_name => {}
+            Some(manifest) => {
+                return Err(refuse(format!(
+                    "`{directory}` already belongs to plugin `{}`, not `{expected_name}`",
+                    manifest.name
+                )));
+            }
+            None => {
+                return Err(refuse(format!(
+                    "`{directory}` exists without a readable matching plugin.json"
+                )));
+            }
+        }
+    }
+
     let result = extract_into(&staging, bytes);
     let manifest = match result {
         Ok(manifest) => manifest,
@@ -284,8 +343,7 @@ pub fn adopt_into(
             manifest.name
         )));
     }
-    let target = root.join(directory);
-    let replaced = swap_into(&staging, &target, &orphan)?;
+    let replaced = swap_into(&staging, &target, &backup)?;
     Ok(AdoptionOutcome {
         name: manifest.name,
         directory: directory.to_owned(),
@@ -376,12 +434,12 @@ mod tests {
 
         let first = adopt_into(&root, "example", "Example", &bytes, &digest).expect("adopt");
         assert!(!first.replaced);
-        assert!(root.join("example/plugin.json").is_file());
+        assert!(root.join("plugins/example/plugin.json").is_file());
 
-        fs::write(root.join("example/stale.txt"), b"old").expect("write stale");
+        fs::write(root.join("plugins/example/stale.txt"), b"old").expect("write stale");
         let second = adopt_into(&root, "example", "Example", &bytes, &digest).expect("re-adopt");
         assert!(second.replaced);
-        assert!(!root.join("example/stale.txt").exists());
+        assert!(!root.join("plugins/example/stale.txt").exists());
 
         let _ = fs::remove_dir_all(root);
     }
@@ -399,10 +457,41 @@ mod tests {
         let digest = hex::encode(Sha256::digest(&bytes));
 
         assert!(adopt_into(&root, "example", "Example", &bytes, &"0".repeat(64)).is_err());
-        assert!(!root.join("example").exists());
+        assert!(!root.join("plugins/example").exists());
 
         assert!(adopt_into(&root, "example", "Other", &bytes, &digest).is_err());
-        assert!(!root.join("example").exists());
+        assert!(!root.join("plugins/example").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wrong_directory_cannot_overwrite_another_plugin() {
+        let root = temp_dir("identity");
+        let first = zip_with(&[
+            (
+                "plugin.json",
+                br#"{"name":"First","author":"t","api_version":1}"#,
+            ),
+            ("main.py", b"class Plugin:\n    pass\n"),
+        ]);
+        let first_digest = hex::encode(Sha256::digest(&first));
+        adopt_into(&root, "shared", "First", &first, &first_digest).expect("adopt first");
+
+        let second = zip_with(&[
+            (
+                "plugin.json",
+                br#"{"name":"Second","author":"t","api_version":1}"#,
+            ),
+            ("main.py", b"class Plugin:\n    pass\n"),
+        ]);
+        let second_digest = hex::encode(Sha256::digest(&second));
+        assert!(adopt_into(&root, "shared", "Second", &second, &second_digest).is_err());
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("plugins/shared/plugin.json")).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(manifest["name"], "First");
 
         let _ = fs::remove_dir_all(root);
     }

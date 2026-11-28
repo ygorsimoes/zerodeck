@@ -73,6 +73,7 @@ export class PluginLoader {
   private readonly inflight = new Map<string, Promise<void>>();
   private nextLoadToken = 0;
   private generation = 0;
+  private disposed = false;
 
   constructor(deps: PluginLoaderDeps) {
     this.deps = deps;
@@ -125,6 +126,7 @@ export class PluginLoader {
    * others from loading.
    */
   async sync(summaries: PluginSummary[]): Promise<void> {
+    if (this.disposed) return;
     this.summaries.clear();
     for (const summary of summaries) {
       this.summaries.set(summary.name, summary);
@@ -162,6 +164,7 @@ export class PluginLoader {
 
   /** Serialises concurrent observations of the same package identity into one initialisation. */
   private loadShared(summary: PluginSummary): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     const key = `${summary.name}\u0000${summary.version ?? ''}\u0000${summary.load_type}`;
     const existing = this.inflight.get(key);
     if (existing) return existing;
@@ -176,6 +179,7 @@ export class PluginLoader {
 
   /** Loads or replaces one plugin, isolating failures to that plugin. */
   async loadPlugin(summary: PluginSummary): Promise<void> {
+    if (this.disposed) return;
     if (summary.disabled) {
       this.unload(summary.name);
       return;
@@ -192,7 +196,7 @@ export class PluginLoader {
           : await this.loadLegacy(summary, token);
       // The token moved while the module was imported or the legacy bundle was fetched: do not
       // evaluate stale plugin code, and never let it register listeners over a newer instance.
-      if (!definition) {
+      if (!definition || this.disposed) {
         return;
       }
       if (typeof definition !== 'object') {
@@ -255,6 +259,30 @@ export class PluginLoader {
     for (const name of [...this.loaded.keys()]) {
       this.unload(name);
     }
+  }
+
+  /**
+   * Permanently retires this loader: invalidates in-flight loads (so a late factory never runs),
+   * unloads every plugin and drops listeners. Used when a CEF retry replaces the loader instance.
+   */
+  dispose(): void {
+    this.disposed = true;
+    for (const name of [
+      ...this.summaries.keys(),
+      ...this.loaded.keys(),
+      ...this.loadTokens.keys(),
+    ]) {
+      this.nextLoadToken += 1;
+      this.loadTokens.set(name, this.nextLoadToken);
+    }
+    this.inflight.clear();
+    for (const name of [...this.loaded.keys()]) {
+      this.unload(name);
+    }
+    this.errors.clear();
+    this.summaries.clear();
+    this.listeners.clear();
+    this.staleListeners.clear();
   }
 
   private async loadEsm(

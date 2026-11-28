@@ -225,3 +225,29 @@ test('a plugin disabled while importing never runs its factory', async () => {
   assert.equal(factories, 0, 'the stale import must not evaluate plugin code');
   assert.equal(loader.plugins().length, 0);
 });
+
+test('disposing the loader cancels an in-flight load and drops its listeners', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'late' };
+      },
+    };
+  });
+
+  const pending = loader.sync([summary()]);
+  loader.dispose();
+  release?.();
+  await pending;
+
+  assert.equal(factories, 0, 'a disposed loader must not run a stale factory');
+  assert.equal(loader.plugins().length, 0);
+  assert.deepEqual(loader.pluginSummaries(), []);
+});

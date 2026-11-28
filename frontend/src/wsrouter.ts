@@ -112,6 +112,8 @@ export interface WSRouterOptions {
    * because plugin methods may legitimately run for a long time.
    */
   callTimeoutMs?: number;
+  /** Called after a connection opens and pending frames have been flushed. */
+  onOpen?: () => void;
   /**
    * Identifies this page load to the daemon so its `FULL_SYNC` reply cache never mixes call ids
    * from another session. Defaults to a fresh `crypto.randomUUID()`.
@@ -157,6 +159,7 @@ export class WSRouter {
   private readonly createSocket: (url: string) => WebSocketLike;
   private readonly refreshAuthToken?: () => Promise<string | AuthInfo>;
   private readonly callTimeoutMs?: number;
+  private readonly onOpen?: () => void;
   readonly sessionId: string;
 
   constructor(options: WSRouterOptions = {}) {
@@ -173,6 +176,7 @@ export class WSRouter {
       options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.refreshAuthToken = options.refreshAuthToken;
     this.callTimeoutMs = options.callTimeoutMs;
+    this.onOpen = options.onOpen;
   }
 
   /**
@@ -220,6 +224,7 @@ export class WSRouter {
           type: MessageType.FullSync,
           messages: replayCapable ? sent.map((pending) => pending.message) : [],
         });
+        this.onOpen?.();
 
         // Calls created while the socket was down were never sent, so they are ordinary requests.
         for (const pending of this.runningCalls.values()) {

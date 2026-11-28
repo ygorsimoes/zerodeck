@@ -47,10 +47,12 @@ ZeroDeck enforces defense-in-depth across the following areas.
 - Fuzzing of the untrusted-input parsers (WebSocket frames, worker IPC, manifests, ZIP extraction): 30 s per target on every pull request and 5 min per target nightly with a persistent corpus
 - Root-only behavior (privilege drop, worker reaping on daemon death, root plugin ownership) exercised in CI by a dedicated root container with minimal capabilities
 - Supply chain: `cargo-deny` license, advisory and source policy (`deny.toml`); GitHub Actions pinned by commit SHA and audited with `zizmor`; toolchain binaries pinned by SHA-256; release images and tarballs ship with signed build-provenance attestations and an SBOM
+- CEF isolation: loopback-only debugger and WebSocket validation, a `Runtime.evaluate`-only CDP allowlist, daemon/context/attempt-bound confirmations, heartbeat expiry and safe mode that never gates `/healthz` or `/readyz`
+- QAM enable/disable/reload actions never change a plugin's `"root"` flag; privileged execution still requires the manifest flag and a root-controlled `PRIVILEGED_PATH`
 
 The default `~deck/homebrew/plugins` remains usable for unprivileged plugins. To run privileged
 plugins, the operator must configure a root-controlled `PRIVILEGED_PATH`; the daemon does not
 automatically promote existing plugins or move user data.
 
 **Planned** (see the [roadmap](README.md#roadmap)):
-- Steam CEF debugging hardening and crash recovery ([Phase 4](README.md#roadmap))
+- Native Steam QAM tab integration and SteamOS hardware qualification ([Phase 4](README.md#roadmap))

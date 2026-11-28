@@ -54,9 +54,10 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | Plugins drop to the `deck` user unless they declare `"root"` | ✅ |
 | Plugin static, asset and data routes behind the path jail | ✅ |
 | SSRF-guarded `/fetch` CORS proxy, `FilePicker`, and staged ZIP/`remote_binary` installer | ✅ |
-| WebSocket `FULL_SYNC` deduplication and `"debug"` plugin hot-reload | ✅ |
-| Plugin frontend runtime (ESM/legacy) with a clean-room `@decky/ui` subset and page QAM host | 🚧 |
-| Injection into Steam's UI and the Quick Access Menu | 🚧 |
+| WebSocket `FULL_SYNC` at-most-once replay negotiation and `"debug"` plugin hot-reload | ✅ |
+| Plugin frontend runtime (ESM/legacy) with a clean-room `@decky/ui` subset and page QAM host | ✅ |
+| CEF supervisor: Steam globals bootstrap, bounded recovery, safe mode and heartbeats | ✅ |
+| Injection as a native tab inside Steam's internal Quick Access Menu tree | 🚧 |
 
 ✅ shipped and tested · 🚧 in progress (see [Roadmap](#roadmap))
 

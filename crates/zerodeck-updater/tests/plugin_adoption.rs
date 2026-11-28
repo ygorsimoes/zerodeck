@@ -19,8 +19,10 @@ fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn root_dir(label: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "zerodeck-adopt-priv-{label}-{}",
+    // `/tmp` is world-writable, and the adoption guard correctly refuses it as an ancestor. Use a
+    // root-owned directory instead.
+    let path = std::path::PathBuf::from(format!(
+        "/var/lib/zerodeck-adopt-priv-{label}-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&path);

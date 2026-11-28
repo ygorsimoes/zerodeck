@@ -6,21 +6,21 @@
 //! digest and its manifest before atomically publishing it into a root-controlled plugin store.
 
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use zerodeck_platform::{check_secure_ancestors, current_process_identity};
+use zerodeck_core::{commit_staged_plugin, stage_local_archive};
+use zerodeck_platform::{
+    check_secure_ancestors, current_process_identity, ensure_root_owned_ancestors,
+};
 use zerodeck_protocol::PluginManifest;
 
 use crate::UpdateError;
 
-/// Largest archive the command accepts.
+/// Largest archive the command accepts. Size, entry-count and uncompressed-tree bounds come from
+/// the normal installer once the archive reaches it.
 pub const MAX_ADOPTION_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
-/// Largest total uncompressed size the command accepts.
-pub const MAX_ADOPTION_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
-/// Largest entry count the command accepts.
-pub const MAX_ADOPTION_ENTRIES: usize = 20_000;
 
 /// Inputs for [`adopt_plugin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +80,11 @@ pub fn digest_matches(actual: &str, expected: &str) -> bool {
 }
 
 /// Validates that `root` is a root-owned, non-symlinked, non-writable directory outside the loader
-/// generations.
-pub fn validate_plugin_root(root: &Path, loader_root: Option<&Path>) -> Result<(), UpdateError> {
+/// generations, and returns the canonical path the caller must use from then on.
+pub fn validate_plugin_root(
+    root: &Path,
+    loader_root: Option<&Path>,
+) -> Result<PathBuf, UpdateError> {
     if !root.is_absolute() {
         return Err(refuse("the plugin root must be an absolute path"));
     }
@@ -125,7 +128,9 @@ pub fn validate_plugin_root(root: &Path, loader_root: Option<&Path>) -> Result<(
             ));
         }
     }
-    Ok(())
+    // Publishing must use the verified path, not the caller's spelling of it: a symlinked or `..`
+    // path could pass the checks above and then resolve somewhere else at write time.
+    Ok(canonical)
 }
 
 fn bounded_bytes(path: &Path) -> Result<Vec<u8>, UpdateError> {
@@ -159,99 +164,54 @@ fn bounded_bytes(path: &Path) -> Result<Vec<u8>, UpdateError> {
     Ok(bytes)
 }
 
-/// Extracts a validated archive into `staging` and returns its manifest.
-fn extract_into(staging: &Path, bytes: &[u8]) -> Result<PluginManifest, UpdateError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|err| refuse(format!("invalid ZIP archive: {err}")))?;
-    if archive.len() > MAX_ADOPTION_ENTRIES {
-        return Err(refuse("the archive has too many entries"));
-    }
-
-    let mut total: u64 = 0;
-    let mut names = Vec::with_capacity(archive.len());
-    for index in 0..archive.len() {
-        let entry = archive
-            .by_index(index)
-            .map_err(|err| refuse(format!("invalid ZIP entry: {err}")))?;
-        if entry.is_symlink() {
-            return Err(refuse("the archive contains a symlink"));
-        }
-        let relative = entry
-            .enclosed_name()
-            .ok_or_else(|| refuse("the archive contains a path escape"))?;
-        total = total.saturating_add(entry.size());
-        if total > MAX_ADOPTION_UNCOMPRESSED_BYTES {
-            return Err(refuse("the archive exceeds the uncompressed size limit"));
-        }
-        names.push(relative);
-    }
-
-    fs::create_dir(staging).map_err(|source| UpdateError::Io {
-        path: staging.to_path_buf(),
+/// Restores or discards the backup an interrupted replacement leaves behind.
+///
+/// The installer parks the previous tree as `.{directory}.previous-<uuid>` before renaming the new
+/// staging tree into place, so a crash between those two renames leaves the target missing. The
+/// adoption command is the only writer while it runs (the service is stopped and it holds the
+/// maintenance lock), so reconciling these entries cannot race another install.
+fn reconcile_previous(plugins: &Path, directory: &str, target: &Path) -> Result<(), UpdateError> {
+    let prefix = format!(".{directory}.previous-");
+    let mut previous = Vec::new();
+    let mut staging = Vec::new();
+    let entries = fs::read_dir(plugins).map_err(|source| UpdateError::Io {
+        path: plugins.to_path_buf(),
         source,
     })?;
-    for (index, relative) in names.iter().enumerate() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|err| refuse(format!("invalid ZIP entry: {err}")))?;
-        let destination = staging.join(relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&destination).map_err(|source| UpdateError::Io {
-                path: destination.clone(),
-                source,
-            })?;
-            continue;
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let mut data = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-        entry
-            .read_to_end(&mut data)
-            .map_err(|source| UpdateError::Io {
-                path: destination.clone(),
-                source,
-            })?;
-        fs::write(&destination, &data).map_err(|source| UpdateError::Io {
-            path: destination.clone(),
+    for entry in entries {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: plugins.to_path_buf(),
             source,
         })?;
-    }
-
-    let manifest_path = staging.join("plugin.json");
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|_| refuse("the archive must contain plugin.json at its root"))?;
-    serde_json::from_slice::<PluginManifest>(&manifest_bytes)
-        .map_err(|err| refuse(format!("invalid plugin.json: {err}")))
-}
-
-fn swap_into(staging: &Path, target: &Path, backup: &Path) -> Result<bool, UpdateError> {
-    let replaced = target.exists();
-    if replaced {
-        fs::rename(target, backup).map_err(|source| UpdateError::Io {
-            path: target.to_path_buf(),
-            source,
-        })?;
-    }
-    match fs::rename(staging, target) {
-        Ok(()) => {
-            if replaced {
-                let _ = fs::remove_dir_all(backup);
-            }
-            Ok(replaced)
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            previous.push(entry.path());
+        } else if name.ends_with(".extract-staging") {
+            staging.push(entry.path());
         }
-        Err(source) => {
-            if replaced {
-                let _ = fs::rename(backup, target);
-            }
-            Err(UpdateError::Io {
-                path: target.to_path_buf(),
+    }
+    // An interrupted extraction only wastes space; discovery already ignores hidden directories.
+    for path in staging {
+        let _ = fs::remove_dir_all(path);
+    }
+    if target.exists() {
+        for path in previous {
+            let _ = fs::remove_dir_all(path);
+        }
+        return Ok(());
+    }
+    match previous.len() {
+        0 => Ok(()),
+        1 => {
+            let backup = &previous[0];
+            fs::rename(backup, target).map_err(|source| UpdateError::Io {
+                path: backup.clone(),
                 source,
             })
         }
+        _ => Err(refuse(
+            "several interrupted replacements are pending; inspect the plugins directory",
+        )),
     }
 }
 
@@ -273,39 +233,42 @@ pub fn adopt_into(
             "the archive SHA-256 does not match the expected digest",
         ));
     }
-    // The daemon discovers plugins under `<PRIVILEGED_PATH>/plugins`.
-    let plugins = plugin_root.join("plugins");
-    fs::create_dir_all(&plugins).map_err(|source| UpdateError::Io {
-        path: plugins.clone(),
+    // The daemon discovers plugins under `<PRIVILEGED_PATH>/plugins`; resolve the store first so
+    // every write below uses the same verified path.
+    let plugin_root = fs::canonicalize(plugin_root).map_err(|source| UpdateError::Io {
+        path: plugin_root.to_path_buf(),
         source,
     })?;
+    let plugins = plugin_root.join("plugins");
+    match fs::symlink_metadata(&plugins) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(refuse("the plugins directory must be a real directory"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&plugins).map_err(|source| UpdateError::Io {
+                path: plugins.clone(),
+                source,
+            })?;
+        }
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: plugins.clone(),
+                source,
+            });
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&plugins, fs::Permissions::from_mode(0o755));
     }
-    let staging = plugins.join(format!(".{directory}.adopt-staging"));
-    let backup = plugins.join(format!(".{directory}.adopt-backup"));
-    let target = plugins.join(directory);
+    // The tree is root-controlled on a real host, so an adopted plugin can actually start. The
+    // check is a no-op off root, which keeps the pure unit tests usable in a temp directory.
+    ensure_root_owned_ancestors(&plugins).map_err(|err| refuse(err.to_string()))?;
 
-    // Reconcile an interrupted previous attempt: discard its staging tree, and restore a backup
-    // when the target directory is missing (a crash between the two renames).
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(|source| UpdateError::Io {
-            path: staging.clone(),
-            source,
-        })?;
-    }
-    if backup.exists() {
-        if target.exists() {
-            let _ = fs::remove_dir_all(&backup);
-        } else {
-            fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
-                path: backup.clone(),
-                source,
-            })?;
-        }
-    }
+    let target = plugins.join(directory);
+    reconcile_previous(&plugins, directory, &target)?;
 
     // Never overwrite another plugin's directory: the operator may have the wrong `--directory`.
     if target.exists() {
@@ -328,27 +291,15 @@ pub fn adopt_into(
         }
     }
 
-    let result = extract_into(&staging, bytes);
-    let manifest = match result {
-        Ok(manifest) => manifest,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
-    if manifest.name != expected_name {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(refuse(format!(
-            "the archive manifest is `{}`, expected `{expected_name}`",
-            manifest.name
-        )));
-    }
-    let replaced = swap_into(&staging, &target, &backup)?;
+    // Reuse the normal installer: wrapper unwrapping, manifest validation, staging layout and the
+    // atomic swap stay identical to an authenticated install, so an adopted tree is loadable.
+    let staged = stage_local_archive(&plugins, bytes, expected_name).map_err(UpdateError::from)?;
+    let outcome = commit_staged_plugin(staged, &target).map_err(UpdateError::from)?;
     Ok(AdoptionOutcome {
-        name: manifest.name,
-        directory: directory.to_owned(),
-        sha256: actual,
-        replaced,
+        name: outcome.name,
+        directory: outcome.directory,
+        sha256: outcome.sha256,
+        replaced: outcome.replaced_existing,
     })
 }
 
@@ -366,10 +317,10 @@ pub fn adopt_plugin(
             "stop the managed service before adopting plugin code",
         ));
     }
-    validate_plugin_root(&request.plugin_root, loader_root)?;
+    let plugin_root = validate_plugin_root(&request.plugin_root, loader_root)?;
     let bytes = bounded_bytes(&request.archive)?;
     adopt_into(
-        &request.plugin_root,
+        &plugin_root,
         &request.directory,
         &request.expected_name,
         &bytes,
@@ -379,7 +330,7 @@ pub fn adopt_plugin(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Cursor, Write};
 
     use super::*;
 
@@ -497,9 +448,106 @@ mod tests {
     }
 
     #[test]
-    fn traversal_and_symlink_entries_are_refused() {
-        use std::io::Write;
+    fn an_adopted_tree_is_discoverable_like_an_installed_plugin() {
+        let root = temp_dir("discover");
+        let bytes = zip_with(&[
+            (
+                "plugin.json",
+                br#"{"name":"Adopted","author":"t","api_version":1,"flags":["root"]}"#,
+            ),
+            ("main.py", b"class Plugin:\n    pass\n"),
+        ]);
+        let digest = hex::encode(Sha256::digest(&bytes));
+        adopt_into(&root, "adopted", "Adopted", &bytes, &digest).expect("adopt");
 
+        let plugins = zerodeck_core::discover_plugins(&root.join("plugins")).expect("discover");
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.name, "Adopted");
+        assert_eq!(plugins[0].directory, "adopted");
+        assert!(plugins[0].has_entrypoint);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wrapped_archive_is_unwrapped_like_an_install() {
+        let root = temp_dir("wrapped");
+        let bytes = zip_with(&[
+            (
+                "Adopted-1.0/plugin.json",
+                br#"{"name":"Adopted","author":"t","api_version":1}"#,
+            ),
+            ("Adopted-1.0/main.py", b"class Plugin:\n    pass\n"),
+        ]);
+        let digest = hex::encode(Sha256::digest(&bytes));
+        adopt_into(&root, "adopted", "Adopted", &bytes, &digest).expect("adopt");
+        // The wrapper directory is stripped exactly as a normal install does; otherwise the daemon
+        // would not find plugin.json at the plugin root.
+        assert!(root.join("plugins/adopted/plugin.json").is_file());
+        assert!(root.join("plugins/adopted/main.py").is_file());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_archive_with_remote_binaries_is_refused_instead_of_half_installed() {
+        let root = temp_dir("remote");
+        let bytes = zip_with(&[
+            (
+                "plugin.json",
+                br#"{"name":"Adopted","author":"t","api_version":1}"#,
+            ),
+            (
+                "package.json",
+                br#"{"remote_binary":[{"name":"tool","url":"https://example.com/tool","sha256hash":"a"}]}"#,
+            ),
+        ]);
+        let digest = hex::encode(Sha256::digest(&bytes));
+        assert!(adopt_into(&root, "adopted", "Adopted", &bytes, &digest).is_err());
+        assert!(!root.join("plugins/adopted").exists());
+        // No stray staging directory may be left behind for the next attempt.
+        assert_eq!(
+            fs::read_dir(root.join("plugins")).expect("plugins").count(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_interrupted_replacement_is_reconciled_before_the_next_adoption() {
+        let root = temp_dir("crash");
+        let bytes = zip_with(&[
+            (
+                "plugin.json",
+                br#"{"name":"Adopted","author":"t","api_version":1}"#,
+            ),
+            ("main.py", b"class Plugin:\n    pass\n"),
+        ]);
+        let digest = hex::encode(Sha256::digest(&bytes));
+        adopt_into(&root, "adopted", "Adopted", &bytes, &digest).expect("adopt");
+
+        // Simulate a crash between the two renames: the target was parked, the staged tree never
+        // moved into place.
+        let plugins = root.join("plugins");
+        fs::rename(
+            plugins.join("adopted"),
+            plugins.join(".adopted.previous-crash"),
+        )
+        .expect("park target");
+        fs::create_dir(plugins.join(".adopted.extract-staging")).expect("stale staging");
+
+        let outcome = adopt_into(&root, "adopted", "Adopted", &bytes, &digest).expect("recover");
+        assert!(outcome.replaced);
+        assert!(plugins.join("adopted/plugin.json").is_file());
+        assert!(!plugins.join(".adopted.previous-crash").exists());
+        assert!(!plugins.join(".adopted.extract-staging").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn traversal_and_symlink_entries_are_refused() {
         let root = temp_dir("unsafe");
         let digest_root = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
 

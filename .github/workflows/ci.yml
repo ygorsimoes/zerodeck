@@ -228,7 +228,18 @@ jobs:
           set -euo pipefail
           (cd package && sha256sum --check --strict SHA256SUMS.txt)
           (cd baseline && sha256sum --check --strict SHA256SUMS.txt)
-          candidate="$(ls package/*.managed.tar.gz)"
+          # The uploaded artifact name is derived from this run; accept exactly that file, so a
+          # stale or renamed archive in the artifact cannot silently become the update target.
+          candidate="package/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
+          [[ -f "${candidate}" ]] || {
+            echo "error: expected PR managed archive not found: ${candidate}" >&2
+            exit 1
+          }
+          mapfile -t archives < <(find package -maxdepth 1 -name '*.managed.tar.gz' -print)
+          if [[ "${#archives[@]}" -ne 1 || "${archives[0]}" != "${candidate}" ]]; then
+            echo "error: the PR artifact holds unexpected managed archives: ${archives[*]}" >&2
+            exit 1
+          fi
           grep -q "  $(basename "${candidate}")$" package/SHA256SUMS.txt || {
             echo "error: SHA256SUMS.txt does not cover $(basename "${candidate}")" >&2
             exit 1

@@ -1295,8 +1295,12 @@ mod tests {
 
         #[tokio::test]
         async fn responsive_client_survives_many_keepalive_rounds() {
+            // The server drops a client that misses a single pong, so the interval must leave room
+            // for a loaded test runner to schedule this read loop between pings. Reading until the
+            // expected round count (instead of cancelling `next()` on a deadline) also avoids
+            // dropping the automatic pong for a frame that is still being read.
             let config = ServerConfig {
-                ws_ping_interval: Duration::from_millis(30),
+                ws_ping_interval: Duration::from_millis(100),
                 ..ServerConfig::default()
             };
             let (addr, token) = spawn_server(config).await;
@@ -1304,14 +1308,17 @@ mod tests {
 
             // Reading lets tungstenite answer each ping with a pong, as a browser would.
             let mut pings = 0;
-            let _ = tokio::time::timeout(Duration::from_millis(400), async {
+            let read = tokio::time::timeout(Duration::from_secs(5), async {
                 while let Some(Ok(frame)) = ws.next().await {
                     if frame.is_ping() {
                         pings += 1;
+                        if pings >= 5 {
+                            break;
+                        }
                     }
                 }
-            })
-            .await;
+            });
+            read.await.expect("keepalive rounds within five seconds");
             assert!(pings >= 5, "expected several keepalive rounds, saw {pings}");
 
             let call = json!({"type": 0, "id": 1, "route": "utilities/ping", "args": []});

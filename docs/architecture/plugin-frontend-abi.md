@@ -71,9 +71,11 @@ that threw before the panel committed, therefore cannot pin the page: the next i
 - `openFilePicker(select, startPath, includeFiles?, includeFolders?, filter?, extensions?, showHiddenFiles?, allowAllFiles?, max?)`
   opens the clean-room picker: directories navigate through `utilities/filepicker`, JavaScript
   `RegExp`/predicate filters run locally on returned entries, and a file or folder resolves
-  `{ path, realpath }`. Cancelling rejects with `AbortError`. Legacy bundles get the same picker
-  through their positional `openFilePicker` / `openFilePickerV2`; a string display filter is not
-  executed.
+  `{ path, realpath }`. Cancelling rejects with `AbortError`. Folder mode never resolves a file.
+  Legacy bundles get the same picker through their positional `openFilePicker` / `openFilePickerV2`;
+  a string display filter is not executed. The published `@decky/api` predicate is typed as
+  receiving a DOM `File`; ZeroDeck passes the daemon listing entry (`name`, `path`, `realpath`,
+  `isdir`, `size`, `modified`), so predicates that call `File` methods are not supported.
 
 Legacy bundles receive the matching `callPluginMethod` -> `loader/call_legacy_plugin_method`,
 `callServerMethod`, `fetchNoCors`, `routerHook`, `toaster` and tab-style helpers.

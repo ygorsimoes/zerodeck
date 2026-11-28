@@ -601,3 +601,22 @@ test('stop closes the socket, rejects pending calls and suppresses reconnects', 
   assert.equal(scheduled, 0, 'a stopped router must not schedule a reconnect');
   assert.equal(sockets.length, 1);
 });
+
+test('a stopped router rejects new calls instead of queueing them', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    baseUrl: 'ws://127.0.0.1:1337',
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const connected = router.connect('tok');
+  sockets[0].emit('open', {});
+  await connected;
+  router.stop();
+
+  await assert.rejects(router.call('loader/get_plugins'), /stopped/);
+  assert.equal(sockets[0].sent.length, 1, 'a stopped router must not write the call');
+});

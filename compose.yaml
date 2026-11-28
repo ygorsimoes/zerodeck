@@ -60,7 +60,9 @@ services:
       - /tmp:rw,noexec,nosuid,size=64m
       - /run/zerodeck:rw,nosuid,size=16m
     volumes:
-      - ./.dev-homebrew:/homebrew
+      # `just check-runtime` points this at a disposable directory it owns, so a host-owned
+      # checkout cannot break the worker's settings directories.
+      - ${ZERODECK_RUNTIME_HOME:-./.dev-homebrew}:/homebrew
     environment:
       UNPRIVILEGED_PATH: /homebrew
       PRIVILEGED_PATH: /homebrew

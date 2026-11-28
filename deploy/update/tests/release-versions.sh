@@ -18,6 +18,26 @@ trap 'rm -rf "${tmp}"' EXIT
 # The checked-in tree is already consistent.
 "${python}" "${tool}" check "${repo_root}" >/dev/null
 
+# The fixture must describe whatever version this checkout carries, not a hard-coded pair: when it
+# runs on the branch a release already bumped, hard-coded values make every manifest rewrite miss.
+read -r old_version new_version < <("${python}" - "${repo_root}/Cargo.toml" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+match = re.search(r'^\[workspace\.package\][\s\S]*?^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"',
+                  text, re.MULTILINE)
+if not match:
+    raise SystemExit("release-versions fixture: no plain SemVer workspace version")
+major, minor, patch = (int(part) for part in match.groups())
+print(f"{major}.{minor}.{patch}", f"{major}.{minor}.{patch + 1}")
+PY
+)
+[[ -n "${old_version}" && -n "${new_version}" ]] || {
+    echo "error: release-versions fixture could not derive the version pair" >&2
+    exit 1
+}
+
 mkdir -p "${tmp}/work"
 cp "${repo_root}/Cargo.toml" "${repo_root}/Cargo.lock" "${repo_root}/Dockerfile" \
     "${repo_root}/.release-please-manifest.json" "${tmp}/work/"
@@ -28,9 +48,9 @@ cp "${repo_root}/hosts/python/pyproject.toml" "${tmp}/work/hosts/python/"
 cp "${repo_root}/frontend/package.json" "${tmp}/work/frontend/"
 cp "${repo_root}/Cargo.lock" "${tmp}/pristine.lock"
 
-# Simulate the files Release Please edits for a 0.1.0 -> 0.1.1 bump. Lockfiles are deliberately
-# left stale, exactly like the generated release PR that exposed the bug.
-"${python}" - "${tmp}/work" "0.1.0" "0.1.1" <<'PY'
+# Simulate the files Release Please edits for this checkout's next patch bump. Lockfiles are
+# deliberately left stale, exactly like the generated release PR that exposed the bug.
+"${python}" - "${tmp}/work" "${old_version}" "${new_version}" <<'PY'
 import json
 import re
 import sys
@@ -75,7 +95,8 @@ if "${python}" "${tool}" check "${tmp}/work" >"${tmp}/stale.log" 2>&1; then
     echo "error: a stale lockfile passed the release version check" >&2
     exit 1
 fi
-grep -q "Cargo.lock: local crate zerodeck-core is 0.1.0, expected 0.1.1" "${tmp}/stale.log" || {
+grep -q "Cargo.lock: local crate zerodeck-core is ${old_version}, expected ${new_version}" \
+    "${tmp}/stale.log" || {
     echo "error: stale lock failure did not name the local crate" >&2
     cat "${tmp}/stale.log" >&2
     exit 1
@@ -85,13 +106,14 @@ grep -q "Cargo.lock: local crate zerodeck-core is 0.1.0, expected 0.1.1" "${tmp}
 "${python}" "${tool}" sync "${tmp}/work" >/dev/null
 "${python}" "${tool}" check "${tmp}/work" >/dev/null
 
-"${python}" - "${tmp}/work/Cargo.lock" "${tmp}/pristine.lock" <<'PY'
+"${python}" - "${tmp}/work/Cargo.lock" "${tmp}/pristine.lock" "${old_version}" "${new_version}" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 synced = Path(sys.argv[1]).read_text()
 pristine = Path(sys.argv[2]).read_text()
+old, new = sys.argv[3:5]
 local = set()
 for manifest in Path(sys.argv[1]).parent.joinpath("crates").glob("*/Cargo.toml"):
     text = manifest.read_text()
@@ -102,7 +124,9 @@ assert local, "no local crate names found"
 reverted = synced
 for name in local:
     reverted = re.sub(
-        rf'(name = "{re.escape(name)}"\nversion = )"0\.1\.1"', r'\1"0.1.0"', reverted
+        rf'(name = "{re.escape(name)}"\nversion = )"{re.escape(new)}"',
+        rf'\1"{old}"',
+        reverted,
     )
 if reverted != pristine:
     raise SystemExit("sync changed more than local crate versions")

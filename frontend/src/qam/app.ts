@@ -123,8 +123,17 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     try {
       await props.router.call('loader/reload_plugin', name);
     } catch (err: unknown) {
-      console.warn(`[ZeroDeck] backend reload failed for ${name}`, err);
-      // Passive/frontend-only plugins have no backend worker to reload; refresh the bundle locally.
+      const passive =
+        props.loader.pluginSummaries().find((plugin) => plugin.name === name)?.passive === true ||
+        (err instanceof Error && err.name.includes('PassivePluginError'));
+      if (!passive) {
+        // Do not hide an RPC failure behind a local reload: the backend worker may still be the
+        // broken part, and re-reading the snapshot shows the real state.
+        console.error(`[ZeroDeck] reload failed for ${name}`, err);
+        props.loader.markInventoryStale();
+        return;
+      }
+      // Frontend-only plugins have no backend worker to reload; refresh the bundle locally.
       await props.loader.reload(name);
     } finally {
       setBusy(undefined);

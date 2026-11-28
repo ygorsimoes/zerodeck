@@ -251,3 +251,87 @@ test('disposing the loader cancels an in-flight load and drops its listeners', a
   assert.equal(loader.plugins().length, 0);
   assert.deepEqual(loader.pluginSummaries(), []);
 });
+
+test('legacy plugins can open the picker through their compatibility API', async () => {
+  const { router } = loaderFor(async () => ({ default: () => ({}) }));
+  const requests: unknown[] = [];
+  const loader = new PluginLoader({
+    origin: 'http://127.0.0.1:1337',
+    router,
+    getToken: () => 'tok',
+    openPicker: async (request) => {
+      requests.push(request);
+      return { path: '/home/deck/plugin.zip', realpath: '/home/deck/plugin.zip' };
+    },
+    importModule: async () => {
+      throw new Error('unexpected ESM import');
+    },
+    fetchText: async () =>
+      '((api) => ({ content: api.openFilePicker("/home/deck", true).then((r) => r.path) }))',
+  });
+
+  await loader.sync([summary({ name: 'Old', version: null, load_type: 0 })]);
+  const result = await (loader.plugins()[0]?.definition.content as Promise<string>);
+  assert.equal(result, '/home/deck/plugin.zip');
+  assert.deepEqual(requests, [
+    {
+      select: 0,
+      startPath: '/home/deck',
+      includeFiles: true,
+      includeFolders: true,
+      filter: undefined,
+      extensions: undefined,
+      showHiddenFiles: undefined,
+      allowAllFiles: undefined,
+      max: undefined,
+    },
+  ]);
+});
+
+test('applying a snapshot is immediate while its imports are still running', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return { default: () => ({ content: 'late' }) };
+  });
+
+  const applied = loader.applyInventory([summary()]);
+  // The desired state is visible before the import finishes, so a later event is not blocked.
+  assert.deepEqual(
+    loader.pluginSummaries().map((item) => item.name),
+    ['Demo'],
+  );
+  assert.equal(loader.plugins().length, 0);
+
+  release?.();
+  await applied;
+  assert.equal(loader.plugins().length, 1);
+});
+
+test('a disable event wins over an import that is still running', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'stale' };
+      },
+    };
+  });
+
+  const first = loader.applyInventory([summary()]);
+  const disabled = loader.applyInventory([summary({ disabled: true })]);
+  release?.();
+  await Promise.all([first, disabled]);
+
+  assert.equal(factories, 0, 'disabled plugin code must never evaluate');
+  assert.equal(loader.plugins().length, 0);
+});

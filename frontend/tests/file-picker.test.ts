@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   FILE_SELECTION,
   FOLDER_SELECTION,
+  isSelectable,
   type PickerEntry,
   pickerQuery,
   visibleEntries,
@@ -87,4 +88,12 @@ test('allowAllFiles bypasses the extension list', () => {
     [entry({ name: 'notes.txt' })],
   );
   assert.equal(filtered.length, 1);
+});
+
+test('folder selection never resolves a file', () => {
+  const file = entry();
+  const folder = entry({ name: 'folder', path: '/home/deck/folder', isdir: true });
+  assert.equal(isSelectable({ select: FOLDER_SELECTION, startPath: '' }, file), false);
+  assert.equal(isSelectable({ select: FOLDER_SELECTION, startPath: '' }, folder), true);
+  assert.equal(isSelectable({ select: FILE_SELECTION, startPath: '' }, file), true);
 });

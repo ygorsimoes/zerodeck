@@ -306,6 +306,11 @@ export class WSRouter {
   }
 
   call<Args extends unknown[] = [], Return = void>(route: string, ...args: Args): Promise<Return> {
+    // A stopped router belongs to a CEF attempt that was replaced. Never queue work for it: a
+    // pending call would hang forever instead of letting the caller abort its teardown path.
+    if (this.stopped) {
+      return Promise.reject(new Error('WebSocket router stopped'));
+    }
     const id = ++this.reqId;
     const message: CallMessage = {
       type: MessageType.Call,

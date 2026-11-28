@@ -459,7 +459,6 @@ impl From<zerodeck_core::CoreError> for UpdateError {
 }
 
 pub use plugin_adoption::{
-    AdoptPluginRequest, AdoptionOutcome, MAX_ADOPTION_ARCHIVE_BYTES, MAX_ADOPTION_ENTRIES,
-    MAX_ADOPTION_UNCOMPRESSED_BYTES, adopt_plugin, adoption_digest, validate_directory,
-    validate_plugin_root,
+    AdoptPluginRequest, AdoptionOutcome, MAX_ADOPTION_ARCHIVE_BYTES, adopt_plugin, adoption_digest,
+    validate_directory, validate_plugin_root,
 };

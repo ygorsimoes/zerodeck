@@ -32,10 +32,10 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["serde"] }
-zip.workspace = true
 zerodeck-core.workspace = true
 zerodeck-platform.workspace = true
 zerodeck-protocol.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+zip.workspace = true

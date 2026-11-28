@@ -1,4 +1,9 @@
 import {
+  cancelActivePickers,
+  type FilePickerRequest,
+  type FilePickerResult,
+} from '../qam/file-picker.ts';
+import {
   createLegacyPluginApi,
   disposeDeckyApi,
   type LegacyPluginApi,
@@ -49,6 +54,8 @@ export interface PluginLoaderDeps {
   importModule?: (url: string) => Promise<{ default?: unknown }>;
   /** Injectable for tests; defaults to authenticated `fetch().text()`. */
   fetchText?: (url: string, headers: Record<string, string>) => Promise<string>;
+  /** Opens the picker for legacy bundles, which receive it through their compatibility API. */
+  openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
   /** Called after a successful load/unload so the Quick Access Menu can re-render. */
   onChange?: () => void;
   onError?: (error: PluginLoadError) => void;
@@ -126,7 +133,17 @@ export class PluginLoader {
    * others from loading.
    */
   async sync(summaries: PluginSummary[]): Promise<void> {
-    if (this.disposed) return;
+    await this.applyInventory(summaries);
+  }
+
+  /**
+   * Applies a backend snapshot. The desired state (which plugins exist, and which are disabled)
+   * is applied synchronously, and each plugin initialises independently, so a slow import cannot
+   * delay a later disable/uninstall event. The returned promise settles when every started load
+   * did; callers that only own the inventory do not need to await it.
+   */
+  applyInventory(summaries: PluginSummary[]): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     this.summaries.clear();
     for (const summary of summaries) {
       this.summaries.set(summary.name, summary);
@@ -147,6 +164,7 @@ export class PluginLoader {
       }
     }
 
+    const loads: Promise<void>[] = [];
     for (const summary of summaries) {
       if (summary.disabled) continue;
       const existing = this.loaded.get(summary.name);
@@ -157,9 +175,11 @@ export class PluginLoader {
       ) {
         continue;
       }
-      await this.loadShared(summary);
+      loads.push(this.loadShared(summary));
     }
-    this.notifyChange();
+    return Promise.allSettled(loads).then(() => {
+      if (!this.disposed) this.notifyChange();
+    });
   }
 
   /** Serialises concurrent observations of the same package identity into one initialisation. */
@@ -241,6 +261,9 @@ export class PluginLoader {
       console.warn(`[ZeroDeck] onDismount failed for ${name}`, err);
     }
     disposeDeckyApi(name);
+    // The picker is a modal overlay: one open dialog blocks everything else, so it can only belong
+    // to the plugin being retired. Reject it instead of letting it resolve into stale code.
+    cancelActivePickers();
     this.loaded.delete(name);
     this.notifyChange();
   }
@@ -336,6 +359,7 @@ export class PluginLoader {
     const options: LoaderApiOptions = {
       origin: this.deps.origin,
       getToken: this.deps.getToken,
+      openPicker: this.deps.openPicker,
     };
     return factory(createLegacyPluginApi(this.deps.router, summary.name, options));
   }

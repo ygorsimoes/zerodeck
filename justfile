@@ -321,15 +321,31 @@ _check-runtime tag image:
     #!/usr/bin/env bash
     set -euo pipefail
     base="http://127.0.0.1:${ZERODECK_PORT:-1337}"
-    plugin=".dev-homebrew/plugins/ci-echo-smoke"
+    expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
+    # A disposable home writable by the image's own unprivileged user. A checkout directory owned by
+    # the runner would still pass /healthz but every worker would fail to create its settings.
+    work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-runtime.XXXXXX")"
+    # The compose service mounts this instead of the checkout's `.dev-homebrew`.
+    export ZERODECK_RUNTIME_HOME="${work}/homebrew"
+    plugin="${ZERODECK_RUNTIME_HOME}/plugins/ci-echo-smoke"
+    uid="$(docker run --rm --entrypoint id "{{ image }}" -u)"
     cleanup() {
+        local status=$?
+        docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1 || true
+        if [[ "${status}" -ne 0 ]]; then
+            echo "error: the packaged daemon smoke failed; container log follows" >&2
+            cat "${work}/daemon.log" >&2
+        fi
         docker compose down --timeout 5 >/dev/null 2>&1 || true
-        rm -rf "${plugin}"
+        rm -rf "${work}"
     }
     trap cleanup EXIT
     install_fixture() {
         rm -rf "${plugin}"
         cp -a "$1" "${plugin}"
+        # The daemon runs as the image user and must own its home tree.
+        docker run --rm --user 0 --volume "${work}:/bootstrap" \
+            --entrypoint chown "{{ image }}" -R "${uid}:${uid}" /bootstrap/homebrew
     }
     start_daemon() {
         docker compose up -d --no-build --wait --wait-timeout 90 zerodeckd
@@ -337,17 +353,26 @@ _check-runtime tag image:
     stop_daemon() {
         docker compose down --timeout 5 >/dev/null
     }
-    expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
-    mkdir -p .dev-homebrew/plugins
+    # Run the pinned Node from the same Dockerfile line the build uses, in the daemon's network
+    # namespace, so the smoke talks to the real loopback service without a host Node install.
+    smoke() {
+        local network="container:$(docker compose ps -q zerodeckd)"
+        docker run --rm --network "${network}" \
+            --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
+            --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
+    }
+    node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
+    [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
+    mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
 
     install_fixture deploy/update/tests/fixtures/ci-echo
     start_daemon
-    bash deploy/update/tests/runtime-smoke.sh "${base}" "${expected}" ok
+    smoke ok
     stop_daemon
 
     install_fixture deploy/update/tests/fixtures/ci-echo-failing
     start_daemon
-    bash deploy/update/tests/runtime-smoke.sh "${base}" "${expected}" fail
+    smoke fail
     stop_daemon
 
     just _dist all "{{ tag }}" "{{ image }}"

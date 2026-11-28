@@ -6,6 +6,7 @@ use reqwest::Method;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tracing::warn;
 use url::Url;
 use uuid::Uuid;
@@ -375,6 +376,43 @@ pub async fn prepare_staged_plugin(
         zip_sha256,
         wrapper_dir,
         directory_hint,
+        staging_root,
+        plugin_stage_dir,
+        committed: false,
+    })
+}
+
+/// Stages an already-verified local archive inside `plugins_dir`, for [`commit_staged_plugin`].
+///
+/// This is the administrative half of an offline install: the caller reads and verifies the local
+/// file before calling, so there is no download, URL policy or filepicker jail involved. Everything
+/// after that is the normal pipeline, including wrapper unwrapping, `plugin.json`/`package.json`
+/// validation, the staging layout and the atomic swap, so an adopted tree is loadable exactly like
+/// an installed one. Archives declaring `remote_binary` assets are refused because staging them
+/// needs network access; the operator can repack the plugin instead of getting a partial install.
+pub fn stage_local_archive(
+    plugins_dir: &Path,
+    zip_bytes: &[u8],
+    expected_name: &str,
+) -> Result<StagedPluginInstall, CoreError> {
+    let (staging_root, plugin_stage_dir, wrapper_dir, manifest, package, mut guard) =
+        extract_into_staging(plugins_dir, zip_bytes, Some(expected_name), None)?;
+    if package
+        .as_ref()
+        .is_some_and(|package| !package.remote_binary.is_empty())
+    {
+        // Returning here drops the armed guard, which removes the staging tree.
+        return Err(CoreError::InvalidInstallSource(
+            "offline archives with remote_binary assets are not supported".to_owned(),
+        ));
+    }
+    guard.disarm();
+    Ok(StagedPluginInstall {
+        manifest,
+        package,
+        zip_sha256: hex::encode(Sha256::digest(zip_bytes)),
+        wrapper_dir,
+        directory_hint: None,
         staging_root,
         plugin_stage_dir,
         committed: false,

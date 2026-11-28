@@ -66,6 +66,9 @@ jobs:
           fi
           git clone --quiet --depth 1 --branch "${BRANCH}" "${remote}" release-pr
           python3 release-pr/deploy/update/tests/release-versions.py sync release-pr
+          # Never push a branch whose manifests still disagree with its lockfiles: the release PR
+          # would fail the required checks again, exactly when the fix is supposed to prevent it.
+          python3 release-pr/deploy/update/tests/release-versions.py check release-pr
           if git -C release-pr diff --quiet; then
             echo "release lockfiles already synchronized"
             exit 0

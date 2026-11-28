@@ -9,17 +9,26 @@ interface BootstrapState {
 
 const scope = globalThis as {
   __zerodeckFrontendBase?: string;
-  __zerodeckCef?: { attempt?: string };
+  __zerodeckCef?: { instance?: string; context?: string; attempt?: string };
   __zerodeckBootstrap?: BootstrapState;
 };
 
 const base = scope.__zerodeckFrontendBase ?? '/frontend/';
-const attempt = scope.__zerodeckCef?.attempt;
+const injected = scope.__zerodeckCef ?? {};
+const attempt = injected.attempt;
+const state = scope.__zerodeckBootstrap;
 
+/**
+ * Loads a frontend module tagged with the CEF attempt this bootstrap was served for. The tag goes in
+ * the URL so a late module can compare itself with the page's current attempt instead of adopting
+ * newer globals.
+ */
 function loadModule(name: string, tag: string): void {
   const url = new URL(name, base);
   if (attempt) {
     url.searchParams.set('cef_attempt', attempt);
+    url.searchParams.set('cef_instance', injected.instance ?? '');
+    url.searchParams.set('cef_context', injected.context ?? '');
   }
   const previous = document.querySelector(`script[data-zerodeck-module="${tag}"]`);
   previous?.remove();
@@ -30,8 +39,9 @@ function loadModule(name: string, tag: string): void {
   document.documentElement.appendChild(script);
 }
 
+/** Updates only the bootstrap state this script owns; a retry may already have replaced it. */
 function setStatus(status: BootstrapState['status']): void {
-  if (scope.__zerodeckBootstrap) {
+  if (scope.__zerodeckBootstrap && scope.__zerodeckBootstrap === state) {
     scope.__zerodeckBootstrap.status = status;
   }
 }

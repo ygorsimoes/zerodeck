@@ -95,6 +95,11 @@ export function visibleEntries(request: FilePickerRequest, entries: PickerEntry[
   });
 }
 
+/** Whether clicking `entry` may resolve the request; folder mode never selects a file. */
+export function isSelectable(request: FilePickerRequest, entry: PickerEntry): boolean {
+  return entry.isdir || request.select !== FOLDER_SELECTION;
+}
+
 function abortError(): Error {
   const error = new Error('file picker cancelled');
   error.name = 'AbortError';
@@ -127,6 +132,9 @@ export function openFilePicker(
     let current = request.startPath || '';
     let listing: PickerListing | undefined;
     let loadId = 0;
+    let navigating = false;
+    const folderMode = request.select === FOLDER_SELECTION;
+    const previousFocus = document.activeElement as HTMLElement | null;
 
     const overlay = document.createElement('div');
     overlay.setAttribute('role', 'dialog');
@@ -143,6 +151,7 @@ export function openFilePicker(
     ].join(';');
 
     const panel = document.createElement('div');
+    panel.tabIndex = -1;
     panel.style.cssText = [
       'background:#1b2838',
       'color:#c6d4df',
@@ -169,6 +178,10 @@ export function openFilePicker(
     list.style.cssText = 'overflow:auto;padding:8px 12px;flex:1;min-height:180px';
     list.setAttribute('role', 'listbox');
 
+    const notice = document.createElement('div');
+    notice.style.cssText = 'padding:0 12px 8px;font-size:12px;opacity:.75';
+    notice.setAttribute('role', 'status');
+
     const footer = document.createElement('div');
     footer.style.cssText =
       'padding:12px;border-top:1px solid #2a475e;display:flex;gap:8px;justify-content:flex-end';
@@ -177,14 +190,17 @@ export function openFilePicker(
     cancel.textContent = 'Cancel';
     const confirm = document.createElement('button');
     confirm.type = 'button';
-    confirm.textContent = request.select === FOLDER_SELECTION ? 'Select folder' : 'Select';
-    if (request.select !== FOLDER_SELECTION) {
+    confirm.textContent = folderMode ? 'Select folder' : 'Select';
+    if (!folderMode) {
       // File mode resolves on the clicked file, so a "current directory" confirm is meaningless.
       confirm.style.display = 'none';
     }
     footer.append(cancel, confirm);
 
-    panel.append(header, list, footer);
+    const errorLine = document.createElement('div');
+    errorLine.style.cssText = 'padding:0 12px 8px;font-size:12px;color:#f08a8a';
+
+    panel.append(header, list, notice, errorLine, footer);
     overlay.append(panel);
 
     const close = (result?: FilePickerResult, error?: Error) => {
@@ -193,25 +209,35 @@ export function openFilePicker(
       activePickers.delete(cancelDialog);
       window.removeEventListener('keydown', onKeyDown, true);
       overlay.remove();
+      previousFocus?.focus?.();
       if (result) resolve(result);
       else reject(error ?? abortError());
     };
     const cancelDialog = () => close();
 
+    const setNavigating = (value: boolean) => {
+      navigating = value;
+      up.disabled = value;
+      confirm.disabled = value;
+    };
+
     const render = () => {
       list.textContent = '';
       location.textContent = listing?.path ?? current;
+      notice.textContent = listing?.truncated ? 'Only the first entries are shown.' : '';
+      confirm.disabled = navigating || !listing;
       for (const entry of visibleEntries(request, listing?.files ?? [])) {
         const row = document.createElement('button');
         row.type = 'button';
         row.textContent = entry.isdir ? `📁 ${entry.name}` : entry.name;
         row.style.cssText =
           'display:block;width:100%;text-align:left;background:transparent;color:inherit;border:0;padding:6px;cursor:pointer';
+        // Folder mode resolves the current directory, so listing a file there must not select it.
+        row.disabled = navigating || !isSelectable(request, entry);
         row.addEventListener('click', () => {
           if (entry.isdir) {
-            current = entry.path;
-            void load();
-          } else {
+            void navigate(entry.path);
+          } else if (!folderMode) {
             close({ path: entry.path, realpath: entry.realpath });
           }
         });
@@ -219,18 +245,33 @@ export function openFilePicker(
       }
     };
 
-    const load = async () => {
+    /**
+     * Loads one directory. A rejected navigation (for example a parent outside the daemon's jail)
+     * keeps the dialog open on the previous listing instead of dismissing it with an error.
+     */
+    const navigate = async (path: string) => {
       loadId += 1;
       const id = loadId;
+      setNavigating(true);
+      errorLine.textContent = '';
       try {
-        const next = await deps.list(pickerQuery(request, current));
+        const next = await deps.list(pickerQuery(request, path));
         // A slower earlier request must not replace the directory the user is now looking at.
         if (settled || id !== loadId) return;
         listing = next;
+        current = next.path;
         render();
       } catch (err: unknown) {
         if (settled || id !== loadId) return;
-        close(undefined, err instanceof Error ? err : new Error(String(err)));
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (!listing) {
+          close(undefined, error);
+          return;
+        }
+        current = listing.path;
+        errorLine.textContent = error.message;
+      } finally {
+        if (!settled && id === loadId) setNavigating(false);
       }
     };
 
@@ -244,21 +285,24 @@ export function openFilePicker(
     };
 
     up.addEventListener('click', () => {
-      if (!listing) return;
+      if (!listing || navigating) return;
       const parent = listing.realpath.replace(/\/[^/]*$/, '');
       if (parent && parent !== listing.realpath) {
-        current = parent;
-        void load();
+        void navigate(parent);
       }
     });
     cancel.addEventListener('click', () => close());
     confirm.addEventListener('click', () => {
-      if (listing) close({ path: listing.path, realpath: listing.realpath });
+      if (!folderMode || !listing) return;
+      // Resolve the listing that was on screen when the user confirmed, not a later one.
+      const confirmed = listing;
+      close({ path: confirmed.path, realpath: confirmed.realpath });
     });
 
     activePickers.add(cancelDialog);
     document.body.append(overlay);
     window.addEventListener('keydown', onKeyDown, true);
-    void load();
+    panel.focus();
+    void navigate(current);
   });
 }

@@ -52,7 +52,10 @@ ZeroDeck enforces defense-in-depth across the following areas.
 
 The default `~deck/homebrew/plugins` remains usable for unprivileged plugins. To run privileged
 plugins, the operator must configure a root-controlled `PRIVILEGED_PATH`; the daemon does not
-automatically promote existing plugins or move user data.
+automatically promote existing plugins or move user data. Privileged plugin code is installed,
+replaced and removed only by the root-only `zerodeckctl adopt-plugin` command with a verified local
+archive; the authenticated UI receives `PluginAdministrationRequiredError` for those operations and
+can still enable, disable and reload adopted plugins.
 
 **Planned** (see the [roadmap](README.md#roadmap)):
 - Native Steam QAM tab integration

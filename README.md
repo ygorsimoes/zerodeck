@@ -198,13 +198,36 @@ and the source tree; release builds never do, because those can be writable by a
 and every backend plugin shows as `Failed` with the reason in `failure_reason`.
 If you override `PYTHONPATH`, use the worker host from the same ZeroDeck release as the daemon.
 
-Plugins flagged `"root"` keep root privileges. On every launch, including automatic restarts, a
-root daemon requires the plugin tree and its ancestors to be root-owned, without symlinks or
-group- or world-write permissions. On a stock Steam Deck, the default `~/homebrew/plugins`
-location does not meet this policy. To run privileged plugins, configure `PRIVILEGED_PATH` in a
-root-controlled location and keep `UNPRIVILEGED_PATH` pointed at the existing settings, data and
-logs. A refused plugin shows as `Failed` with the offending path in `failure_reason`. For local
-development you can skip the check with `--allow-unsafe-root-plugins` /
+Plugins flagged `"root"` keep root privileges. The authenticated UI can enable, disable and reload
+them, but it cannot install, replace or remove privileged code: `loader/install_plugin` and
+`loader/uninstall_plugin` answer `PluginAdministrationRequiredError` when either the stored or the
+incoming plugin declares `"root"`. An administrator adopts such a plugin offline with a verified
+local archive:
+
+```bash
+sudo zerodeckctl adopt-plugin \
+  --plugin-root /var/lib/zerodeck/plugins-root \
+  --archive /tmp/plugin.zip --sha256 <digest> \
+  --directory plugin-dir --expected-name "Plugin Name"
+```
+
+The command requires root, quiesces the managed service, takes the maintenance lock, rejects
+symlinks/path escapes/oversized archives, verifies the digest and manifest name, and publishes the
+tree atomically into a root-owned store outside the loader generations. Keep runtime data by
+pointing `PRIVILEGED_PATH` at that store in a systemd drop-in (staging every root plugin from
+verified packages first, and keeping the old tree for rollback):
+
+```ini
+[Service]
+Environment=PRIVILEGED_PATH=/var/lib/zerodeck/plugins-root
+```
+
+On every launch, including automatic restarts, a root daemon requires the plugin tree and its
+ancestors to be root-owned, without symlinks or group- or world-write permissions. On a stock Steam
+Deck, the default `~/homebrew/plugins` location does not meet this policy, so configure
+`PRIVILEGED_PATH` in a root-controlled location and keep `UNPRIVILEGED_PATH` pointed at the existing
+settings, data and logs. A refused plugin shows as `Failed` with the offending path in
+`failure_reason`. For local development you can skip the check with `--allow-unsafe-root-plugins` /
 `ZERODECK_ALLOW_UNSAFE_ROOT_PLUGINS=1`, set in the daemon's own command line or a systemd drop-in.
 It is deliberately not a `loader.json` setting: `settings/` belongs to the unprivileged user, who
 must not be able to grant themselves root.

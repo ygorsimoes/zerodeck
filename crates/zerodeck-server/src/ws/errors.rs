@@ -41,6 +41,12 @@ pub(crate) fn core_error_to_ws(id: u64, err: CoreError) -> WsServerMessage {
         CoreError::PluginBlocked { .. } => {
             ws_error(id, "PluginBlockedError", err.to_string(), None)
         }
+        CoreError::PluginAdministrationRequired { .. } => ws_error(
+            id,
+            "PluginAdministrationRequiredError",
+            err.to_string(),
+            None,
+        ),
         CoreError::DuplicatePluginName { .. } => {
             ws_error(id, "DuplicatePluginNameError", err.to_string(), None)
         }

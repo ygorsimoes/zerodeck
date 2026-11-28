@@ -27,6 +27,12 @@ pub enum CoreError {
     #[error("plugin `{name}` cannot start: {reason}")]
     PluginBlocked { name: String, reason: String },
 
+    /// Privileged plugin code must be installed by a root administrator, not the authenticated UI.
+    #[error(
+        "plugin `{name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root"
+    )]
+    PluginAdministrationRequired { name: String },
+
     /// Filesystem I/O error.
     #[error("I/O error at `{path}`: {source}")]
     Io {

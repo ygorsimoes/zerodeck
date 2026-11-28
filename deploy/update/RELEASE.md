@@ -317,7 +317,14 @@ sudo zerodeckctl rollback           # offline, retained confirmed generation
 sudo zerodeckctl recover            # reconcile an interrupted activation
 sudo zerodeckctl recover --discard-request  # clear a stale request when nothing is pending
 sudo zerodeckctl unquarantine <generation-digest>  # only after review
+sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <digest> \
+  --directory <dir> --expected-name <manifest name>  # root-only privileged plugin code
 ```
+
+`adopt-plugin` holds the maintenance lock and refuses while the managed service is active. It
+verifies the archive digest (mandatory) and manifest name, extracts with the same path and size
+rules as a normal install, and replaces the target directory atomically. The daemon never installs,
+replaces or removes a `"root"` plugin through its authenticated interface.
 
 A terminal pre-intent apply failure (stale request, quarantined candidate, missing generation,
 authorization expired/superseded, stopped service without `--start`, or a malformed request)

@@ -8,6 +8,7 @@ mod boot;
 mod bootstrap;
 mod catalog;
 mod generation;
+mod plugin_adoption;
 mod request;
 mod schema;
 pub mod service;
@@ -456,3 +457,9 @@ impl From<zerodeck_core::CoreError> for UpdateError {
         Self::Core(Box::new(error))
     }
 }
+
+pub use plugin_adoption::{
+    AdoptPluginRequest, AdoptionOutcome, MAX_ADOPTION_ARCHIVE_BYTES, MAX_ADOPTION_ENTRIES,
+    MAX_ADOPTION_UNCOMPRESSED_BYTES, adopt_plugin, adoption_digest, validate_directory,
+    validate_plugin_root,
+};

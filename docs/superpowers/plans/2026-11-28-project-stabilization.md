@@ -341,3 +341,25 @@ only for touched HTTP and WS areas); all files from earlier tasks for final revi
   run on the tested PR commit, the published-style package validation and the reported CI timings.
   The representative run must show the five required checks and full VM suite passing; physical
   evidence is optional. Summarize the automated checks and known compatibility limits in the PR.
+
+## Status (2026-11-28)
+
+Implemented and merged into PR #30 in this order: Testing channel order (Task 1), reproducible
+release versions (Task 2), required-check evidence and the packaged runtime smoke (Task 3), the
+exact-PR-artifact VM gate (Task 4), cache scopes and diagnostics (Task 5), CEF recovery (Task 6),
+inventory ownership (Task 7), compatibility surfaces (Task 8), administrative adoption (Task 9),
+the worker workload measurement (Task 10) and the readiness-test split (Task 11).
+
+Deviations recorded during implementation:
+
+- Task 2: the pinned Release Please `GenericToml` updater cannot select `[[package]]` entries
+  (verified against 17.6.0), so lock synchronization is a repo-owned step on the release branch,
+  now verified with `release-versions.py check` before it pushes. The fixture derives its version
+  pair from the checkout so it also runs on a branch a release already bumped.
+- Task 3: the smoke is `runtime-smoke.mjs` run by the pinned Node image in the daemon's network
+  namespace, not a host Node/client; the image starts with a disposable home owned by its own user.
+- Task 8: the picker is a DOM dialog, so its tests cover the pure query/filter/mode helpers and the
+  dialog interaction remains manual; the legacy positional picker is wired through the loader.
+- Task 10: `perf-workload` measures RPC latency, RSS and file descriptors. CEF cycling and
+  concurrent package installation stay with the existing soak/fault-injection tests.
+- Task 11: only the readiness tests moved; the rest of the large server test module remains.

@@ -329,18 +329,29 @@ _check-runtime tag image:
     export ZERODECK_RUNTIME_HOME="${work}/homebrew"
     plugin="${ZERODECK_RUNTIME_HOME}/plugins/ci-echo-smoke"
     uid="$(docker run --rm --entrypoint id "{{ image }}" -u)"
+    # The home belongs to the image user, so only root (inside a throwaway container) can remove
+    # entries there. Everything runs with `set +e` and the original status is re-raised, so cleanup
+    # can never turn a passing smoke into a failure.
+    remove_home_path() {
+        docker run --rm --user 0 --volume "${work}:/bootstrap" --entrypoint rm \
+            "{{ image }}" -rf "$1" >/dev/null 2>&1 || true
+    }
     cleanup() {
         local status=$?
-        docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1 || true
+        set +e
+        docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1
         if [[ "${status}" -ne 0 ]]; then
-            echo "error: the packaged daemon smoke failed; container log follows" >&2
+            echo "error: the packaged runtime check failed; container log follows" >&2
             cat "${work}/daemon.log" >&2
         fi
-        docker compose down --timeout 5 >/dev/null 2>&1 || true
+        docker compose down --timeout 5 >/dev/null 2>&1
+        remove_home_path /bootstrap/homebrew
         rm -rf "${work}"
+        exit "${status}"
     }
     trap cleanup EXIT
     install_fixture() {
+        remove_home_path /bootstrap/homebrew/plugins/ci-echo-smoke
         rm -rf "${plugin}"
         cp -a "$1" "${plugin}"
         # The daemon runs as the image user and must own its home tree.

@@ -322,9 +322,14 @@ sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <dig
 ```
 
 `adopt-plugin` holds the maintenance lock and refuses while the managed service is active. It
-verifies the archive digest (mandatory) and manifest name, extracts with the same path and size
-rules as a normal install, and replaces the target directory atomically. The daemon never installs,
-replaces or removes a `"root"` plugin through its authenticated interface.
+verifies the archive digest (mandatory) and manifest name, then uses the same extraction, wrapper
+and `package.json` validation rules as a normal install before replacing the target directory
+atomically; an interrupted replacement is reconciled on the next run. An archive that declares
+`remote_binary` assets is refused rather than half-installed. `--plugin-root` is the
+`PRIVILEGED_PATH` store: the daemon discovers every plugin under `<PRIVILEGED_PATH>/plugins`, so
+move the existing plugin directories there as well and keep `UNPRIVILEGED_PATH` pointed at the
+existing settings, data and logs. The daemon never installs, replaces or removes a `"root"` plugin
+through its authenticated interface.
 
 A terminal pre-intent apply failure (stale request, quarantined candidate, missing generation,
 authorization expired/superseded, stopped service without `--start`, or a malformed request)

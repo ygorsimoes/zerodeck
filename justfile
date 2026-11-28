@@ -39,7 +39,6 @@ setup:
 [group('dev')]
 check:
     {{ dev }} just _check
-
 # Everything CI runs except fuzzing and coverage: check + Python matrix + infra lint + smoke +
 # root-only tests
 [group('dev')]
@@ -53,7 +52,7 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _fmt-check _clippy _doc _py-lint _fe-lint
+    {{ dev }} just _fmt-check _clippy _doc _py-lint _fe-deps _fe-lint
 
 # Run every test suite (Rust, Python worker host, frontend)
 [group('dev')]
@@ -100,7 +99,7 @@ check-python:
 # Frontend: biome, tsc, build, tests
 [group('checks')]
 check-frontend:
-    {{ dev }} just _fe-lint _fe-build _fe-test
+    {{ dev }} just _fe-deps _fe-lint _fe-build _fe-test
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
@@ -358,7 +357,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-lint _fe-build _fe-test _release-scripts
+_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-deps _fe-lint _fe-build _fe-test _release-scripts
 
 [private]
 _fmt: _fe-deps
@@ -507,16 +506,16 @@ _fe-deps:
     pnpm install --frozen-lockfile --config.confirmModulesPurge=false
 
 [private]
-_fe-lint: _fe-deps
+_fe-lint:
     pnpm --dir frontend exec biome check .
     pnpm --dir frontend exec tsc --noEmit
 
 [private]
-_fe-build: _fe-deps
+_fe-build:
     pnpm --dir frontend build
 
 [private]
-_fe-test: _fe-deps
+_fe-test:
     node --test frontend/tests/
 
 [private]

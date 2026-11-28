@@ -142,7 +142,19 @@ jobs:
           cache-from: type=gha,scope=runtime
           cache-to: type=gha,mode=max,scope=runtime,ignore-error=true
       - name: Smoke the packaged image and validate its release archives
-        run: just check-runtime "ci-${{ github.run_number }}"
+        run: |
+          set -euo pipefail
+          started=$SECONDS
+          just check-runtime "ci-${{ github.run_number }}"
+          elapsed=$((SECONDS - started))
+          {
+            echo "### Packaged image"
+            echo "- build id: \`${ZERODECK_BUILD_ID}\`"
+            echo "- check-runtime: ${elapsed}s"
+            for archive in dist/*.tar.gz; do
+              echo "- \`$(basename "${archive}")\`: $(sha256sum "${archive}" | cut -d' ' -f1)"
+            done
+          } >>"${GITHUB_STEP_SUMMARY}"
       - name: Keep the PR release archives for the VM gate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -224,9 +236,31 @@ jobs:
           echo "ZERODECK_VM_CANDIDATE=${candidate}" >>"${GITHUB_ENV}"
           echo "ZERODECK_VM_CANDIDATE_DIGEST=${digest}" >>"${GITHUB_ENV}"
       - name: Updater VM gate (PR artifact as the update target)
+        env:
+          ZERODECK_VM_WORK_DIR: ${{ runner.temp }}/vm-work
         run: |
+          set -euo pipefail
+          started=$SECONDS
           just test-updater-vm-ci baseline v0.0.0 \
-            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}"
+            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}" 2>&1 | tee vm-gate.log
+          elapsed=$((SECONDS - started))
+          {
+            echo "### Updater VM gate"
+            echo "- candidate: \`$(basename "${ZERODECK_VM_CANDIDATE}")\`"
+            echo "- digest: \`${ZERODECK_VM_CANDIDATE_DIGEST}\`"
+            echo "- duration: ${elapsed}s"
+            echo '```'
+            sed -n '/VM gate summary/,$p' vm-gate.log
+            echo '```'
+          } >>"${GITHUB_STEP_SUMMARY}"
+      - name: Keep the VM logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-logs
+          path: ${{ runner.temp }}/vm-work/logs/*.log
+          if-no-files-found: ignore
+          retention-days: 3
 
   # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
   # `privileged-test` container (not a required check).

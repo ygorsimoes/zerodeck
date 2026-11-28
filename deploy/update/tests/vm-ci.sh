@@ -27,6 +27,10 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-vm-ci.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
+work_dir_args=()
+if [[ -n "${ZERODECK_VM_WORK_DIR:-}" ]]; then
+    work_dir_args=(--work-dir "${ZERODECK_VM_WORK_DIR}")
+fi
 
 curl --fail --silent --show-error --location --retry 3 --output "${work}/base.qcow2" "${IMAGE_URL}"
 printf '%s  %s\n' "${IMAGE_SHA256}" "${work}/base.qcow2" | sha256sum --check --status || {
@@ -49,5 +53,6 @@ bash "${here}/vm.sh" \
     --manual "${dist}/zerodeck-${tag}-linux-x86_64.tar.gz" \
     --managed "${dist}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" \
     --candidate "${candidate}" "${candidate_digest[@]}" \
+    "${work_dir_args[@]}" \
     --accel kvm \
     --qemu-arg -drive --qemu-arg "file=${work}/seed.img,if=virtio,format=raw,readonly=on"

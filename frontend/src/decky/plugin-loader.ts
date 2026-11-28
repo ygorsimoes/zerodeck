@@ -68,7 +68,9 @@ export class PluginLoader {
   private readonly summaries = new Map<string, PluginSummary>();
   private readonly errors = new Map<string, string>();
   private readonly listeners = new Set<() => void>();
+  private readonly staleListeners = new Set<() => void>();
   private readonly loadTokens = new Map<string, number>();
+  private readonly inflight = new Map<string, Promise<void>>();
   private nextLoadToken = 0;
   private generation = 0;
 
@@ -99,6 +101,24 @@ export class PluginLoader {
     };
   }
 
+  /** Subscribes the inventory owner to a request for a read-only backend refresh. */
+  onInventoryStale(listener: () => void): () => void {
+    this.staleListeners.add(listener);
+    return () => {
+      this.staleListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Asks the inventory owner to re-read `loader/get_plugins` after an action whose outcome the
+   * panel cannot confirm. It never mutates plugin state itself.
+   */
+  markInventoryStale(): void {
+    for (const listener of this.staleListeners) {
+      listener();
+    }
+  }
+
   /**
    * Reconciles loaded bundles with the backend list: removes disabled/absent plugins, skips
    * unchanged ones, and loads new or replaced versions. A failure in one plugin never prevents the
@@ -113,6 +133,12 @@ export class PluginLoader {
     const enabled = new Set(
       summaries.filter((summary) => !summary.disabled).map((summary) => summary.name),
     );
+    for (const summary of summaries) {
+      if (summary.disabled) {
+        // `unload` also invalidates an in-flight import so stale plugin code never evaluates.
+        this.unload(summary.name);
+      }
+    }
     for (const name of [...this.loaded.keys()]) {
       if (!enabled.has(name)) {
         this.unload(name);
@@ -129,9 +155,23 @@ export class PluginLoader {
       ) {
         continue;
       }
-      await this.loadPlugin(summary);
+      await this.loadShared(summary);
     }
     this.notifyChange();
+  }
+
+  /** Serialises concurrent observations of the same package identity into one initialisation. */
+  private loadShared(summary: PluginSummary): Promise<void> {
+    const key = `${summary.name}\u0000${summary.version ?? ''}\u0000${summary.load_type}`;
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+    const run = this.loadPlugin(summary).finally(() => {
+      if (this.inflight.get(key) === run) {
+        this.inflight.delete(key);
+      }
+    });
+    this.inflight.set(key, run);
+    return run;
   }
 
   /** Loads or replaces one plugin, isolating failures to that plugin. */
@@ -148,9 +188,14 @@ export class PluginLoader {
     try {
       const definition =
         summary.load_type === ESMODULE_V1
-          ? await this.loadEsm(summary)
-          : await this.loadLegacy(summary);
-      if (!definition || typeof definition !== 'object') {
+          ? await this.loadEsm(summary, token)
+          : await this.loadLegacy(summary, token);
+      // The token moved while the module was imported or the legacy bundle was fetched: do not
+      // evaluate stale plugin code, and never let it register listeners over a newer instance.
+      if (!definition) {
+        return;
+      }
+      if (typeof definition !== 'object') {
         throw new Error('plugin entry did not return an object');
       }
       // The desired state may have changed while an import or a legacy fetch was in flight.
@@ -212,7 +257,10 @@ export class PluginLoader {
     }
   }
 
-  private async loadEsm(summary: PluginSummary): Promise<PluginDefinition> {
+  private async loadEsm(
+    summary: PluginSummary,
+    token: number,
+  ): Promise<PluginDefinition | undefined> {
     const moduleUrl = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/dist/index.js?generation=${encodeURIComponent(
       this.generationKey(summary),
     )}`;
@@ -220,6 +268,9 @@ export class PluginLoader {
       this.deps.importModule ??
       ((url: string) => import(/* @vite-ignore */ url) as Promise<{ default?: unknown }>);
     const module = await importModule(moduleUrl);
+    if (this.loadTokens.get(summary.name) !== token) {
+      return undefined;
+    }
     const factory = module.default;
     if (typeof factory !== 'function') {
       throw new Error('ES module default export is not a plugin factory');
@@ -227,7 +278,10 @@ export class PluginLoader {
     return (await factory()) as PluginDefinition;
   }
 
-  private async loadLegacy(summary: PluginSummary): Promise<PluginDefinition> {
+  private async loadLegacy(
+    summary: PluginSummary,
+    token: number,
+  ): Promise<PluginDefinition | undefined> {
     const url = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/frontend_bundle`;
     const fetchText =
       this.deps.fetchText ??
@@ -236,8 +290,11 @@ export class PluginLoader {
         if (!response.ok) throw new Error(`frontend_bundle returned HTTP ${response.status}`);
         return response.text();
       });
-    const token = this.deps.getToken() ?? '';
-    const source = await fetchText(url, { 'X-Decky-Auth': token });
+    const token_header = this.deps.getToken() ?? '';
+    const source = await fetchText(url, { 'X-Decky-Auth': token_header });
+    if (this.loadTokens.get(summary.name) !== token) {
+      return undefined;
+    }
     // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
     // completion value of an IIFE ending in a semicolon or a sourceMappingURL comment.
     // biome-ignore lint/security/noGlobalEval: legacy Decky plugin bundles are evaluated by contract.

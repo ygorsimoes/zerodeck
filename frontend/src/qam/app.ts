@@ -13,15 +13,6 @@ export interface QamAppProps {
   onReady?: () => void;
 }
 
-interface PluginSummaryLike {
-  name: string;
-  version?: string | null;
-  load_type: number;
-  disabled: boolean;
-  passive: boolean;
-  state: string;
-}
-
 async function fetchCefState(origin: string, token: string | undefined): Promise<string> {
   try {
     const headers: Record<string, string> = token ? { 'X-Decky-Auth': token } : {};
@@ -56,24 +47,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, []);
 
   useEffect(() => {
+    // The loader in `index.ts` owns the inventory read; the panel renders whatever it publishes.
     setQuickAccessVisible(open);
   }, [open]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-        if (!cancelled) await props.loader.sync(list);
-      } catch (err: unknown) {
-        console.warn('[ZeroDeck] QAM could not refresh plugins', err);
-      }
-    };
-    void refresh();
-    return () => {
-      cancelled = true;
-    };
-  }, [props.router, props.loader]);
 
   useEffect(() => {
     if (!open) return;
@@ -114,21 +90,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
         plugin.name,
       );
-      const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      await props.loader.sync(list);
     } catch (err: unknown) {
       console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
+    } finally {
+      // The outcome may be indeterminate after a disconnect; the loader re-reads once.
+      props.loader.markInventoryStale();
     }
   };
 
   const reload = async (name: string) => {
     try {
       await props.router.call('loader/reload_plugin', name);
-      await props.loader.reload(name);
-      const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      await props.loader.sync(list);
     } catch (err: unknown) {
-      console.error(`[ZeroDeck] failed to reload ${name}`, err);
+      console.warn(`[ZeroDeck] backend reload failed for ${name}`, err);
+      // Passive/frontend-only plugins have no backend worker to reload; refresh the bundle locally.
+      await props.loader.reload(name);
     }
   };
 

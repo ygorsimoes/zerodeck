@@ -77,6 +77,8 @@ const router = new WSRouter({
   refreshAuthToken: fetchAuthToken,
   onOpen: () => {
     void confirmCef(router);
+    // A reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
+    requestInventoryRefresh();
   },
 });
 window.addEventListener('zerodeck:cef-attempt', () => {
@@ -146,21 +148,44 @@ window.__zerodeckTeardown = () => {
 };
 
 router.addEventListener('loader/plugins_changed', (plugins) => {
-  void loader.sync(plugins as PluginSummary[]);
+  // Events and refreshes share one serialised chain so an older snapshot can never overwrite a
+  // newer event.
+  applyInventory(async () => plugins as PluginSummary[]);
+});
+router.addEventListener('zerodeck/plugin_reloaded', (payload) => {
+  const { plugin } = payload as { plugin?: string };
+  if (plugin) void loader.reload(plugin);
 });
 router.addEventListener('zerodeck/frontend_reloaded', (payload) => {
   const { plugin } = payload as { plugin?: string };
   if (plugin) void loader.reload(plugin);
 });
 
-async function loadPlugins(): Promise<void> {
-  try {
-    const plugins = await router.call<[], PluginSummary[]>('loader/get_plugins');
-    await loader.sync(plugins);
-  } catch (err: unknown) {
-    console.warn('[ZeroDeck] failed to enumerate plugins', err);
-  }
+// The loader owns the single inventory read. A refresh requested while one is queued is coalesced.
+let inventoryChain: Promise<void> = Promise.resolve();
+let refreshQueued = false;
+
+function applyInventory(read: () => Promise<PluginSummary[]>): Promise<void> {
+  inventoryChain = inventoryChain
+    .then(async () => {
+      const plugins = await read();
+      await loader.sync(plugins);
+    })
+    .catch((err: unknown) => {
+      console.warn('[ZeroDeck] failed to refresh plugins', err);
+    });
+  return inventoryChain;
 }
 
+function requestInventoryRefresh(): void {
+  if (refreshQueued) return;
+  refreshQueued = true;
+  void applyInventory(() => router.call<[], PluginSummary[]>('loader/get_plugins')).finally(() => {
+    refreshQueued = false;
+  });
+}
+
+loader.onInventoryStale(requestInventoryRefresh);
+
 router.start();
-void loadPlugins();
+requestInventoryRefresh();

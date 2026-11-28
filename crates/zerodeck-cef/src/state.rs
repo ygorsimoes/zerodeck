@@ -56,6 +56,7 @@ pub(crate) struct InjectionAttempt {
 pub struct CefTiming {
     pub poll_interval: Duration,
     pub confirm_timeout: Duration,
+    pub heartbeat_timeout: Duration,
     pub retry_base: Duration,
     pub retry_max: Duration,
     pub failure_window: Duration,
@@ -67,6 +68,7 @@ impl Default for CefTiming {
         Self {
             poll_interval: Duration::from_secs(1),
             confirm_timeout: Duration::from_secs(10),
+            heartbeat_timeout: Duration::from_secs(30),
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
             failure_window: Duration::from_secs(60),
@@ -121,6 +123,7 @@ pub(crate) struct CefMachine {
     next_retry_at: Option<Instant>,
     next_discovery_at: Instant,
     confirm_deadline: Option<Instant>,
+    last_heartbeat: Option<Instant>,
     injection_in_flight: bool,
 }
 
@@ -141,6 +144,7 @@ impl CefMachine {
             next_retry_at: None,
             next_discovery_at: now,
             confirm_deadline: None,
+            last_heartbeat: None,
             injection_in_flight: false,
         }
     }
@@ -162,7 +166,7 @@ impl CefMachine {
     pub(crate) fn confirm(
         &mut self,
         confirmation: &CefConfirmation,
-        _now: Instant,
+        now: Instant,
     ) -> Result<(), CefError> {
         let Some(attempt) = &self.attempt else {
             return Err(CefError::StaleConfirmation);
@@ -174,10 +178,34 @@ impl CefMachine {
         {
             return Err(CefError::StaleConfirmation);
         }
-        self.phase = Phase::Active;
-        self.qam_ready = confirmation.qam_ready;
-        self.reason = None;
-        self.confirm_deadline = None;
+        self.last_heartbeat = Some(now);
+        if confirmation.qam_ready {
+            self.phase = Phase::Active;
+            self.qam_ready = true;
+            self.reason = None;
+            self.confirm_deadline = None;
+        } else if self.phase == Phase::Bootstrapping {
+            self.reason = Some("bundle connected; waiting for QAM mount".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn heartbeat(
+        &mut self,
+        confirmation: &CefConfirmation,
+        now: Instant,
+    ) -> Result<(), CefError> {
+        let Some(attempt) = &self.attempt else {
+            return Err(CefError::StaleConfirmation);
+        };
+        if attempt.instance != confirmation.instance
+            || attempt.context != confirmation.context
+            || attempt.attempt != confirmation.attempt
+            || !matches!(self.phase, Phase::Bootstrapping | Phase::Active)
+        {
+            return Err(CefError::StaleConfirmation);
+        }
+        self.last_heartbeat = Some(now);
         Ok(())
     }
 
@@ -187,6 +215,7 @@ impl CefMachine {
         self.attempt = None;
         self.qam_ready = false;
         self.confirm_deadline = None;
+        self.last_heartbeat = None;
         self.injection_in_flight = false;
         self.next_retry_at = None;
     }
@@ -199,6 +228,7 @@ impl CefMachine {
             self.failures.clear();
             self.attempt = None;
             self.qam_ready = false;
+            self.last_heartbeat = None;
             self.next_retry_at = None;
             self.next_discovery_at = now;
         }
@@ -286,6 +316,18 @@ impl CefMachine {
     }
 
     pub(crate) fn next_decision(&mut self, now: Instant) -> Decision {
+        if self.phase == Phase::Active
+            && self.last_heartbeat.is_none_or(|last| {
+                now.saturating_duration_since(last) > self.timing.heartbeat_timeout
+            })
+        {
+            self.phase = Phase::WaitingForSteam;
+            self.reason = Some("frontend heartbeat lost".to_owned());
+            self.attempt = None;
+            self.qam_ready = false;
+            self.last_heartbeat = None;
+            self.next_discovery_at = now;
+        }
         if self.phase == Phase::Bootstrapping
             && self
                 .confirm_deadline
@@ -359,6 +401,7 @@ impl CefMachine {
         self.attempt = None;
         self.qam_ready = false;
         self.confirm_deadline = None;
+        self.last_heartbeat = None;
         self.injection_in_flight = false;
         self.reason = Some(reason);
 
@@ -429,7 +472,7 @@ mod tests {
             instance: attempt.instance.clone(),
             context: attempt.context.clone(),
             attempt: attempt.attempt.clone(),
-            qam_ready: false,
+            qam_ready: true,
         }
     }
 
@@ -460,13 +503,14 @@ mod tests {
             ));
         }
 
-        assert!(machine.confirm(&confirmation(&attempt), now).is_ok());
-        assert_eq!(machine.status(now).state, Phase::Active.as_str());
+        let mut bootstrap = confirmation(&attempt);
+        bootstrap.qam_ready = false;
+        assert!(machine.confirm(&bootstrap, now).is_ok());
+        assert_eq!(machine.status(now).state, Phase::Bootstrapping.as_str());
         assert!(!machine.status(now).qam_ready);
 
-        let mut qam = confirmation(&attempt);
-        qam.qam_ready = true;
-        assert!(machine.confirm(&qam, now).is_ok());
+        assert!(machine.confirm(&confirmation(&attempt), now).is_ok());
+        assert_eq!(machine.status(now).state, Phase::Active.as_str());
         assert!(machine.status(now).qam_ready);
     }
 
@@ -626,5 +670,42 @@ mod tests {
         remote.websocket_debugger_url = Some("ws://10.0.0.5:8080/devtools/page/1".to_owned());
         machine.on_tabs(&[remote], now);
         assert_eq!(machine.status(now).state, Phase::WaitingForSteam.as_str());
+    }
+
+    #[test]
+    fn active_context_expires_without_a_heartbeat() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("confirm");
+        assert_eq!(machine.status(now).state, Phase::Active.as_str());
+
+        let stale = now + CefTiming::default().heartbeat_timeout + Duration::from_millis(1);
+        assert!(matches!(machine.next_decision(stale), Decision::Discover));
+        let status = machine.status(stale);
+        assert_eq!(status.state, Phase::WaitingForSteam.as_str());
+        assert!(status.attempt.is_none());
+    }
+
+    #[test]
+    fn heartbeat_keeps_an_active_context_alive() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("confirm");
+
+        let heartbeat_at = now + Duration::from_secs(20);
+        machine
+            .heartbeat(&confirmation(&attempt), heartbeat_at)
+            .expect("heartbeat");
+        machine.next_decision(heartbeat_at + Duration::from_secs(5));
+        assert_eq!(
+            machine.status(heartbeat_at + Duration::from_secs(5)).state,
+            Phase::Active.as_str()
+        );
     }
 }

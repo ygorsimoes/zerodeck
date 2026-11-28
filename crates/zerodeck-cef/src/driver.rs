@@ -61,7 +61,15 @@ impl CefDriver for LiveCefDriver {
         let websocket_url = websocket_url.to_owned();
         let script = script.to_owned();
         let command_timeout = self.command_timeout;
-        Box::pin(async move { evaluate(&websocket_url, &script, command_timeout).await })
+        let config = self.config.clone();
+        Box::pin(async move {
+            if !config.allows_websocket_url(&websocket_url) {
+                return Err(CefError::InvalidConfig(format!(
+                    "CDP websocket URL is outside the configured debugger endpoint: {websocket_url:?}"
+                )));
+            }
+            evaluate(&websocket_url, &script, command_timeout).await
+        })
     }
 }
 
@@ -83,7 +91,6 @@ async fn evaluate(
     command_timeout: Duration,
 ) -> Result<(), CefError> {
     ensure_allowed(BOOTSTRAP_EVALUATION)?;
-    let mut socket = connect_cdp(websocket_url).await?;
     let command = json!({
         "id": 1,
         "method": BOOTSTRAP_EVALUATION,
@@ -93,11 +100,14 @@ async fn evaluate(
             "awaitPromise": true,
         }
     });
-    socket
-        .send(Message::Text(command.to_string().into()))
-        .await?;
-
     tokio::time::timeout(command_timeout, async {
+        // Include the TCP connect and WebSocket handshake in the deadline; a target that accepts
+        // TCP but never completes the handshake must not block the only injection slot.
+        let mut socket = connect_cdp(websocket_url).await?;
+        socket
+            .send(Message::Text(command.to_string().into()))
+            .await?;
+
         while let Some(message) = socket.next().await {
             let message = message?;
             let Message::Text(text) = message else {
@@ -181,6 +191,27 @@ mod tests {
             command["params"]["expression"],
             json!("window.__zerodeck = 1")
         );
+    }
+
+    #[tokio::test]
+    async fn evaluate_times_out_when_the_websocket_handshake_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // Accept TCP but never complete the HTTP upgrade.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(stream);
+        });
+
+        let result = evaluate(
+            &format!("ws://{addr}/devtools/page/1"),
+            "1 + 1",
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(matches!(result, Err(CefError::CdpTimeout)));
+        server.abort();
     }
 
     #[tokio::test]

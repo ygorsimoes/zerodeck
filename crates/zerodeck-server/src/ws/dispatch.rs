@@ -56,6 +56,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "loader/get_settings" => dispatch_get_settings(&state, &call),
         "loader/set_setting" => dispatch_set_setting(&state, &call).await,
         "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
+        "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(
             call.id,
             "RouteNotFoundError",
@@ -297,6 +298,44 @@ fn dispatch_cef_confirm(state: &AppState, call: &WsCallPayload) -> WsServerMessa
             call.id,
             "StaleCefConfirmation",
             "confirmation does not match the current daemon instance, context and attempt",
+            None,
+        ),
+        Err(err) => ws_error(call.id, "CefError", err.to_string(), None),
+    }
+}
+
+fn dispatch_cef_heartbeat(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+    let Some(supervisor) = state.cef_supervisor() else {
+        return ws_error(
+            call.id,
+            "CefUnavailableError",
+            "the CEF supervisor is not running",
+            None,
+        );
+    };
+    let Some(value) = call.args.first() else {
+        return ws_error(call.id, "ValueError", "missing heartbeat object", None);
+    };
+    let confirmation: CefConfirmation = match serde_json::from_value(value.clone()) {
+        Ok(confirmation) => confirmation,
+        Err(err) => {
+            return ws_error(
+                call.id,
+                "ValueError",
+                format!("invalid CEF heartbeat: {err}"),
+                None,
+            );
+        }
+    };
+    match supervisor.heartbeat(&confirmation) {
+        Ok(()) => WsServerMessage::Reply {
+            id: call.id,
+            result: json!(true),
+        },
+        Err(CefError::StaleConfirmation) => ws_error(
+            call.id,
+            "StaleCefConfirmation",
+            "heartbeat does not match the current daemon instance, context and attempt",
             None,
         ),
         Err(err) => ws_error(call.id, "CefError", err.to_string(), None),

@@ -124,10 +124,20 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
 - The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument
   `{instance, context, attempt, qam_ready?}`. Only the current daemon instance, CEF target and
-  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`.
+  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. A confirmation
+  with `qam_ready: false` records liveness but keeps `bootstrapping`; only `qam_ready: true` after
+  the panel host commits enters `active`.
+- Active pages send `zerodeck/cef/heartbeat` with the same object every 10 s. A missing heartbeat
+  for 30 s returns the supervisor to discovery, which creates a fresh attempt after a page reload
+  or navigation. Heartbeats from a replaced attempt are rejected as stale.
 - The supervisor discovers the `GamepadUI` target at the loopback debugger URL, requires a loopback
-  `ws://` target, and issues only `Runtime.evaluate` with the bootstrap script. Discovery and
-  injection are single-flight; a new context cancels the previous attempt and creates a fresh one.
+  `ws://` target on the same host and port as the configured debugger, and issues only
+  `Runtime.evaluate` with the bootstrap script. Discovery and injection are single-flight; a new
+  context cancels the previous attempt and creates a fresh one. The CDP deadline includes TCP
+  connect and the WebSocket handshake.
+- The injected `frontend/bootstrap.js` installs Steam's `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from
+  `webpackChunksteamui` before importing `index.js`. Without those globals it loads the
+  dependency-free `fallback.js` banner and never reports the panel as ready.
 - `bootstrapping` has a 10 s confirmation deadline. Failures use 1 s to 30 s exponential backoff;
   three unexpected failures inside 60 s enter `safe_mode`, which is persisted in
   `settings/cef-safe-mode.json` until `POST /cef/reset` or an operator removes the marker.

@@ -86,6 +86,18 @@ impl CefSupervisor {
         Ok(())
     }
 
+    /// Refreshes the liveness deadline for the active attempt.
+    ///
+    /// # Errors
+    /// Returns [`CefError::StaleConfirmation`] for an attempt that is no longer current.
+    pub fn heartbeat(&self, confirmation: &CefConfirmation) -> Result<(), CefError> {
+        {
+            let mut machine = self.machine();
+            machine.heartbeat(confirmation, Instant::now())?;
+        }
+        Ok(())
+    }
+
     /// Clears safe mode and resumes discovery. Returns whether safe mode was active.
     pub fn reset_safe_mode(&self) -> bool {
         let changed = {
@@ -149,10 +161,12 @@ impl CefSupervisor {
 
     fn bootstrap_script(&self, attempt: &InjectionAttempt) -> String {
         let src = format!(
-            "{}/frontend/index.js?cef_instance={}&cef_context={}&cef_attempt={}",
+            "{}/frontend/bootstrap.js?cef_instance={}&cef_context={}&cef_attempt={}",
             self.frontend_base_url, attempt.instance, attempt.context, attempt.attempt
         );
+        let base = format!("{}/frontend/", self.frontend_base_url);
         let src = serde_json::to_string(&src).unwrap_or_else(|_| "''".to_owned());
+        let base = serde_json::to_string(&base).unwrap_or_else(|_| "''".to_owned());
         let info = serde_json::json!({
             "instance": attempt.instance,
             "context": attempt.context,
@@ -163,6 +177,7 @@ impl CefSupervisor {
             r"(() => {{
   const info = {info};
   window.__zerodeckCef = info;
+  window.__zerodeckFrontendBase = {base};
   if (window.__zerodeckLoaderLoaded) {{
     window.dispatchEvent(new CustomEvent('zerodeck:cef-attempt', {{ detail: info }}));
     return;
@@ -182,7 +197,9 @@ impl CefSupervisor {
     }
 
     fn publish(&self) {
-        let _ = self.status_tx.send(self.status());
+        // `send` drops the value when there are no receivers; `send_replace` keeps the latest
+        // status for a persistence task that subscribes after an initial safe-mode restore.
+        let _ = self.status_tx.send_replace(self.status());
         self.changed.notify_waiters();
     }
 }
@@ -332,6 +349,7 @@ mod tests {
         CefTiming {
             poll_interval: Duration::from_millis(5),
             confirm_timeout: Duration::from_secs(1),
+            heartbeat_timeout: Duration::from_secs(5),
             retry_base: Duration::from_millis(5),
             retry_max: Duration::from_millis(20),
             failure_window: Duration::from_secs(1),
@@ -428,7 +446,7 @@ mod tests {
         assert!(script.contains("__zerodeckLoaderLoaded"));
         assert!(script.contains("zerodeck:cef-attempt"));
         assert!(script.contains("attempt-1"));
-        assert!(script.contains("http://127.0.0.1:1337/frontend/index.js"));
+        assert!(script.contains("http://127.0.0.1:1337/frontend/bootstrap.js"));
     }
 
     #[test]
@@ -454,5 +472,14 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn safe_mode_is_visible_to_a_late_status_subscriber() {
+        let supervisor = supervisor(CefTiming::default());
+        supervisor.enter_safe_mode("persisted marker");
+        let status = supervisor.subscribe().borrow().clone();
+        assert_eq!(status.state, "safe_mode");
+        assert_eq!(status.reason.as_deref(), Some("persisted marker"));
     }
 }

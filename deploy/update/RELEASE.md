@@ -57,10 +57,12 @@ same test release automation runs before upload.
    digest; once published, the script only verifies and refuses mismatches. Workflow concurrency
    plus GitHub immutable releases are required; a human publishing at the same instant is an
    unavoidable external race. `publish-release.sh` reads
-   `GET /repos/<owner>/<repo>/immutable-releases` (admin read) before any mutation, requires
-   `enabled: true`, and re-checks the published release's `immutable` field afterward. Configure
-   `RELEASE_PLEASE_TOKEN` with admin read (or grant the release token that permission); the script
-   fails clearly rather than publishing a mutable release.
+   `GET /repos/<owner>/<repo>/immutable-releases` before any mutation and requires
+   `enabled: true`. That endpoint needs admin read: configure `RELEASE_PLEASE_TOKEN` with it (or
+   grant the release token that permission). A fine-grained token without it cannot read the
+   policy, so the upload proceeds with a warning and the publish path re-checks the published
+   release's `immutable` field, deleting the release and its tag if it is mutable; a mutable
+   release is therefore never left published.
 8. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
    `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
    channel, re-verifies the archive digest, `release.json` and GitHub build provenance, and writes
@@ -86,6 +88,17 @@ arbitrary input commit. The workflow refuses if the release is already published
 without publishing, pass `-f publish=false`. Retrying rebuilds the assets, but
 `publish-release.sh` only replaces assets while the release is still a draft; a published release
 is never rewritten.
+
+If release *tooling* had to be fixed after the draft was created, the retry runs from the fix
+commit. Re-point the unpublished draft first, then dispatch from that commit, so the tag and the
+provenance identity agree:
+
+```bash
+gh api --method PATCH "repos/<owner>/<repo>/releases/<id>" -f target_commitish=<fix-commit-sha>
+gh workflow run release-please.yml --ref main -f tag=<tag> -f release_id=<id> -f publish=true
+```
+
+Only do this before publication: a published release is immutable and is never re-pointed.
 
 ### Manual verification of a draft
 

@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-cef"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "inotify",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix",
  "thiserror",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-plugin-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix",
  "serde_json",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-updater"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "clap",
@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeckd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

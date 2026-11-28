@@ -97,8 +97,12 @@ if url == "repos/fixture/repo/releases/42" and method == "GET":
     raise SystemExit(0)
 
 if url == "repos/fixture/repo/immutable-releases" and method == "GET":
+    if os.environ.get("FAKE_IMMUTABLE_UNREADABLE") == "1":
+        fail("HTTP 403: Resource not accessible by integration")
     if os.environ.get("FAKE_IMMUTABLE_DISABLED") == "1":
-        fail("immutable releases are disabled")
+        # The real API reports a disabled policy as a successful response, not an error.
+        print(json.dumps({"enabled": False, "enforced_by_owner": False}))
+        raise SystemExit(0)
     print(json.dumps({"enabled": True, "enforced_by_owner": False}))
     raise SystemExit(0)
 
@@ -125,8 +129,18 @@ if url == "repos/fixture/repo/releases/42" and method == "PATCH":
     if field_flag != "-F" or field != "draft=false":
         fail("publish patch must send a typed boolean with -F draft=false")
     document["draft"] = False
-    document["immutable"] = True
+    document["immutable"] = os.environ.get("FAKE_IMMUTABLE_NOT_ENFORCED") != "1"
     save(document)
+    print("{}")
+    raise SystemExit(0)
+
+if url == "repos/fixture/repo/releases/42" and method == "DELETE":
+    (state / "deleted-release").write_text("1")
+    print("{}")
+    raise SystemExit(0)
+
+if url.startswith("repos/fixture/repo/git/refs/tags/") and method == "DELETE":
+    (state / "deleted-tag").write_text(url.rsplit("/", 1)[1])
     print("{}")
     raise SystemExit(0)
 
@@ -332,6 +346,50 @@ grep -q "immutable releases" "${tmp}/mutable.log" || {
     exit 1
 }
 unset FAKE_IMMUTABLE_DISABLED
+
+# A release token without admin read cannot confirm the policy. The upload proceeds with a warning
+# and the publish path verifies the release itself.
+reset_release
+write_sums
+FAKE_IMMUTABLE_UNREADABLE=1
+export FAKE_IMMUTABLE_UNREADABLE
+publish >"${tmp}/unreadable.log" 2>&1
+grep -q "cannot read the immutable-release policy" "${tmp}/unreadable.log" || {
+    echo "error: an unreadable policy was not reported" >&2
+    cat "${tmp}/unreadable.log" >&2
+    exit 1
+}
+publish --publish >"${tmp}/unreadable-publish.log" 2>&1
+[[ "$(draft_state)" == "False" ]] || {
+    echo "error: an unreadable policy blocked a release that published as immutable" >&2
+    exit 1
+}
+
+# If the release is nevertheless mutable, it must be deleted and refused: no mutable bytes stay
+# published just because the policy could not be read.
+reset_release
+write_sums
+FAKE_IMMUTABLE_NOT_ENFORCED=1
+export FAKE_IMMUTABLE_NOT_ENFORCED
+if publish --publish >"${tmp}/mutable-published.log" 2>&1; then
+    echo "error: a mutable published release was accepted" >&2
+    exit 1
+fi
+grep -q "deleting release 42 and tag v1.2.3" "${tmp}/mutable-published.log" || {
+    echo "error: the mutable release was not deleted" >&2
+    cat "${tmp}/mutable-published.log" >&2
+    exit 1
+}
+[[ -f "${FAKE_GH_STATE}/deleted-release" ]] || {
+    echo "error: the mutable release deletion was not requested" >&2
+    exit 1
+}
+[[ "$(cat "${FAKE_GH_STATE}/deleted-tag" 2>/dev/null)" == "v1.2.3" ]] || {
+    echo "error: the mutable release tag deletion was not requested" >&2
+    exit 1
+}
+unset FAKE_IMMUTABLE_NOT_ENFORCED
+unset FAKE_IMMUTABLE_UNREADABLE
 
 # A concurrent human publish invalidates the draft before the next mutation; fail loudly.
 reset_release

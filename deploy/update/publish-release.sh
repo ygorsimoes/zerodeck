@@ -143,21 +143,48 @@ assert_draft_before_mutation() {
     fi
 }
 
-assert_immutable_releases_enabled() {
+# Returns 0 when immutable releases are enabled, 1 when they are explicitly disabled, and 2 when
+# this token cannot read the repository policy (the endpoint requires admin read).
+immutable_releases_state() {
     local policy
-    policy="$("${gh_bin}" api "repos/${repo}/immutable-releases" 2>/dev/null)" || {
-        echo "publish: cannot verify immutable releases; enable them and grant admin read access" >&2
-        echo "publish: refusing to publish a mutable release" >&2
-        return 1
-    }
+    policy="$("${gh_bin}" api "repos/${repo}/immutable-releases" 2>/dev/null)" || return 2
     python3 -c '
 import json, sys
 document = json.load(sys.stdin)
 raise SystemExit(0 if document.get("enabled") is True else 1)
-' <<<"${policy}" || {
-        echo "publish: immutable releases are not enabled for ${repo}; refusing to publish" >&2
-        return 1
-    }
+' <<<"${policy}" && return 0
+    return 1
+}
+
+# Refuses before any upload when the policy says immutable releases are off. When the token cannot
+# read the policy (for example a fine-grained release token without Administration: read), the
+# publish path verifies the published release itself and deletes it if it is mutable, so the
+# outcome is still fail-closed; only the check moves to after publication.
+assert_immutable_releases_enabled() {
+    local state=0
+    # `|| state=$?` keeps `set -e` from aborting before the status is classified.
+    immutable_releases_state || state=$?
+    case "${state}" in
+        0) return 0 ;;
+        1)
+            echo "publish: immutable releases are not enabled for ${repo}; refusing to publish" >&2
+            return 1
+            ;;
+        *)
+            echo "publish: warning: this token cannot read the immutable-release policy for ${repo}" >&2
+            echo "publish: grant the release token admin read, or rely on the post-publish check" >&2
+            return 0
+            ;;
+    esac
+}
+
+# Removes a release that was published without the immutability guarantee. Only used for a release
+# this invocation just published: a pre-existing mutable release is refused, not deleted.
+discard_mutable_release() {
+    "${gh_bin}" api --method DELETE "repos/${repo}/releases/${release_id}" >/dev/null 2>&1 || true
+    local encoded_tag
+    encoded_tag="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${tag}")"
+    "${gh_bin}" api --method DELETE "repos/${repo}/git/refs/tags/${encoded_tag}" >/dev/null 2>&1 || true
 }
 
 asset_id() {
@@ -286,6 +313,8 @@ if [[ "${publish}" -eq 1 ]]; then
     }
     [[ "$(awk -F'\t' '$1 == "immutable" {print $2}' "${tmp}/release.meta")" == "1" ]] || {
         echo "publish: published release is not immutable; repository immutable releases are not enforced" >&2
+        echo "publish: deleting release ${release_id} and tag ${tag} so mutable bytes are not left published" >&2
+        discard_mutable_release
         exit 1
     }
     assert_remote_asset_set

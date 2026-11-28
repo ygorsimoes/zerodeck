@@ -13,8 +13,8 @@ export interface QamHostOptions {
   loader: PluginLoader;
   origin: string;
   getToken: () => string | undefined;
-  /** Called once the panel host is mounted, so CEF can report `qam_ready`. */
-  onMounted?: () => void;
+  /** Called once the panel React tree has committed, so CEF can report `qam_ready`. */
+  onReady?: () => void;
 }
 
 /**
@@ -46,11 +46,11 @@ export class QamHost {
         loader: this.options.loader,
         origin: this.options.origin,
         getToken: this.options.getToken,
+        onReady: this.options.onReady,
       }),
     );
     window.addEventListener('keydown', this.onKeyDown);
     this.mounted = true;
-    this.options.onMounted?.();
     return true;
   }
 

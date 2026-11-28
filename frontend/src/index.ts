@@ -3,7 +3,7 @@ import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
 import { QamHost } from './qam/host.ts';
-import { WSRouter } from './wsrouter.ts';
+import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
 interface CefInjectionInfo {
   instance: string;
@@ -20,13 +20,14 @@ declare global {
     DFL?: Record<string, unknown>;
     __zerodeckCef?: CefInjectionInfo;
     __zerodeckLoaderLoaded?: boolean;
+    __zerodeckFrontendBase?: string;
   }
 }
 
 // The daemon serves this bundle, so its URL names the daemon's host and port.
 const origin = daemonOrigin(import.meta.url);
 
-async function fetchAuthToken(): Promise<string> {
+async function fetchAuthToken(): Promise<AuthInfo> {
   const res = await fetch(`${origin}/auth/token`);
   if (!res.ok) {
     throw new Error(`auth token request failed with HTTP ${res.status}`);
@@ -34,13 +35,13 @@ async function fetchAuthToken(): Promise<string> {
   const token = await res.text();
   window.zerodeckAuthToken = token;
   window.deckyAuthToken = token;
-  return token;
+  return parseAuthResponse(token, res.headers.get('x-zerodeck-capabilities'));
 }
 
 /**
  * Confirms the CEF attempt that injected this bundle. The daemon binds the confirmation to its
  * instance, the CEF target and the attempt id, so a stale page cannot acknowledge a new injection.
- * `qam_ready` is true only after the panel host mounted.
+ * `qam_ready` is true only after the panel host committed its React tree.
  */
 let qamReady = false;
 async function confirmCef(router: WSRouter): Promise<void> {
@@ -50,6 +51,16 @@ async function confirmCef(router: WSRouter): Promise<void> {
     await router.call('zerodeck/cef/confirm', { ...cef, qam_ready: qamReady });
   } catch (err: unknown) {
     console.warn('[ZeroDeck] CEF confirmation failed', err);
+  }
+}
+
+async function heartbeatCef(router: WSRouter): Promise<void> {
+  const cef = window.__zerodeckCef;
+  if (!cef) return;
+  try {
+    await router.call('zerodeck/cef/heartbeat', { ...cef, qam_ready: qamReady });
+  } catch (err: unknown) {
+    console.warn('[ZeroDeck] CEF heartbeat failed', err);
   }
 }
 
@@ -95,7 +106,7 @@ const qam = new QamHost({
   loader,
   origin,
   getToken: () => window.zerodeckAuthToken,
-  onMounted: () => {
+  onReady: () => {
     qamReady = true;
     void confirmCef(router);
   },
@@ -119,5 +130,8 @@ async function loadPlugins(): Promise<void> {
   }
 }
 
+setInterval(() => {
+  void heartbeatCef(router);
+}, 10_000);
 router.start();
 void loadPlugins();

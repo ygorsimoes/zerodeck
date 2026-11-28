@@ -9,6 +9,8 @@ export interface QamAppProps {
   loader: PluginLoader;
   origin: string;
   getToken: () => string | undefined;
+  /** Runs after React commits the panel host. */
+  onReady?: () => void;
 }
 
 interface PluginSummaryLike {
@@ -34,7 +36,6 @@ async function fetchCefState(origin: string, token: string | undefined): Promise
 
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(false);
-  const [summaries, setSummaries] = useState<PluginSummaryLike[]>([]);
   const [selected, setSelected] = useState<string | undefined>();
   const [cefState, setCefState] = useState('unknown');
   const [, setRevision] = useState(0);
@@ -43,6 +44,10 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     () => props.loader.subscribe(() => setRevision((revision) => revision + 1)),
     [props.loader],
   );
+
+  useEffect(() => {
+    props.onReady?.();
+  }, [props.onReady]);
 
   useEffect(() => {
     const onToggle = () => setOpen((current) => !current);
@@ -59,7 +64,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     const refresh = async () => {
       try {
         const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-        if (!cancelled) setSummaries(list);
+        if (!cancelled) await props.loader.sync(list);
       } catch (err: unknown) {
         console.warn('[ZeroDeck] QAM could not refresh plugins', err);
       }
@@ -68,7 +73,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     return () => {
       cancelled = true;
     };
-  }, [props.router]);
+  }, [props.router, props.loader]);
 
   useEffect(() => {
     if (!open) return;
@@ -87,6 +92,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     };
   }, [open, props.origin, props.getToken]);
 
+  const summaries = props.loader.pluginSummaries();
   const loaded = props.loader.plugins();
   const errors = props.loader.loadErrors();
   const plugins: QamPluginEntry[] = summaries.map((summary) => {
@@ -109,7 +115,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         plugin.name,
       );
       const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      setSummaries(list);
+      await props.loader.sync(list);
     } catch (err: unknown) {
       console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
     }
@@ -120,7 +126,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       await props.router.call('loader/reload_plugin', name);
       await props.loader.reload(name);
       const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      setSummaries(list);
+      await props.loader.sync(list);
     } catch (err: unknown) {
       console.error(`[ZeroDeck] failed to reload ${name}`, err);
     }

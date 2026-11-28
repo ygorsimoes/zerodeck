@@ -69,6 +69,41 @@ test('plugin load errors and disabled state are visible', () => {
       errors: [{ name: 'Broken', error: 'import failed' }],
     }),
   );
-  assert.match(html, /Failed to load: import failed/);
+  assert.match(html, /Frontend failed: import failed/);
   assert.match(html, /zerodeck-qam-errors/);
+});
+
+test('backend and frontend failures are labelled separately', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Broken',
+      plugins: [
+        {
+          name: 'Broken',
+          version: '1.0',
+          state: 'Failed',
+          disabled: false,
+          error: 'import failed',
+          failureReason: 'root plugin tree is writable',
+        },
+      ],
+    }),
+  );
+  assert.match(html, /Backend failed: root plugin tree is writable/);
+  assert.match(html, /Frontend failed: import failed/);
+});
+
+test('an action in progress disables its buttons', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      busy: 'Demo',
+      plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
+    }),
+  );
+  assert.match(html, /disabled=""/);
+  assert.match(html, /Working…/);
 });

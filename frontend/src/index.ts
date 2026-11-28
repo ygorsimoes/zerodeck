@@ -2,6 +2,7 @@ import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { openFilePicker } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
@@ -94,7 +95,14 @@ installDeckyApi((version, pluginName) =>
   createLoaderApi(
     router,
     pluginName,
-    { origin, getToken: () => window.zerodeckAuthToken },
+    {
+      origin,
+      getToken: () => window.zerodeckAuthToken,
+      openPicker: (request) =>
+        openFilePicker(request, {
+          list: (query) => router.call('utilities/filepicker', query),
+        }),
+    },
     version,
   ),
 );

@@ -1,4 +1,10 @@
 import type { ComponentType, ReactNode } from 'react';
+import {
+  FILE_SELECTION,
+  type FilePickerRequest,
+  type FilePickerResult,
+  FOLDER_SELECTION,
+} from '../qam/file-picker.ts';
 import { useQuickAccessVisible } from './visibility.ts';
 
 /** Minimal router surface the loader API needs; tests inject a fake. */
@@ -16,6 +22,8 @@ export interface LoaderApiOptions {
   origin: string;
   /** Returns the current ephemeral auth token, if the daemon handed one out. */
   getToken: () => string | undefined;
+  /** Opens the clean-room picker; injected by the page entry and by tests. */
+  openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
 }
 
 export interface ToastData {
@@ -53,7 +61,17 @@ export interface DeckyApi {
   removeEventListener(event: string, listener: (...args: unknown[]) => unknown): void;
   routerHook: RouterHook;
   toaster: { toast(toast: ToastData): ToastNotification };
-  openFilePicker(...args: unknown[]): Promise<never>;
+  openFilePicker(
+    select: number,
+    startPath: string,
+    includeFiles?: boolean,
+    includeFolders?: boolean,
+    filter?: RegExp | ((file: unknown) => boolean),
+    extensions?: string[],
+    showHiddenFiles?: boolean,
+    allowAllFiles?: boolean,
+    max?: number,
+  ): Promise<FilePickerResult>;
   executeInTab(
     tab: string,
     runAsync: boolean,
@@ -224,8 +242,39 @@ function fetchNoCors(
   });
 }
 
-function openFilePickerUnsupported(): Promise<never> {
-  return Promise.reject(new UnsupportedFeatureError('openFilePicker'));
+/** Maps the public positional `openFilePicker` arguments to one request. */
+function pickerRequest(
+  select: number,
+  startPath: string,
+  includeFiles?: boolean,
+  includeFolders?: boolean,
+  filter?: RegExp | ((file: unknown) => boolean),
+  extensions?: string[],
+  showHiddenFiles?: boolean,
+  allowAllFiles?: boolean,
+  max?: number,
+): FilePickerRequest {
+  return {
+    select: select === FOLDER_SELECTION ? FOLDER_SELECTION : FILE_SELECTION,
+    startPath: startPath ?? '',
+    includeFiles,
+    includeFolders,
+    filter: filter as FilePickerRequest['filter'],
+    extensions,
+    showHiddenFiles,
+    allowAllFiles,
+    max,
+  };
+}
+
+function openFilePickerWith(
+  options: LoaderApiOptions,
+  request: FilePickerRequest,
+): Promise<FilePickerResult> {
+  if (!options.openPicker) {
+    return Promise.reject(new UnsupportedFeatureError('openFilePicker'));
+  }
+  return options.openPicker(request);
 }
 
 /**
@@ -292,7 +341,31 @@ export function createLoaderApi(
     },
     routerHook: createRouterHook(),
     toaster: createToaster(pluginName),
-    openFilePicker: openFilePickerUnsupported,
+    openFilePicker: (
+      select,
+      startPath,
+      includeFiles,
+      includeFolders,
+      filter,
+      extensions,
+      showHiddenFiles,
+      allowAllFiles,
+      max,
+    ) =>
+      openFilePickerWith(
+        options,
+        pickerRequest(
+          select,
+          startPath,
+          includeFiles,
+          includeFolders,
+          filter as ((file: unknown) => boolean) | RegExp | undefined,
+          extensions,
+          showHiddenFiles,
+          allowAllFiles,
+          max,
+        ),
+      ),
     async executeInTab(tab, runAsync, code) {
       void tab;
       try {
@@ -333,8 +406,20 @@ export interface LegacyPluginApi {
   toaster: DeckyApi['toaster'];
   callPluginMethod(method: string, args?: Record<string, unknown>): Promise<unknown>;
   callServerMethod(method: string, args?: Record<string, unknown>): Promise<unknown>;
-  openFilePicker(...args: unknown[]): Promise<never>;
-  openFilePickerV2(...args: unknown[]): Promise<never>;
+  openFilePicker(
+    startPath?: string,
+    includeFiles?: boolean,
+    filter?: string | RegExp,
+    extensions?: string[],
+    showHidden?: boolean,
+  ): Promise<FilePickerResult>;
+  openFilePickerV2(
+    startPath?: string,
+    includeFiles?: boolean,
+    filter?: string | RegExp,
+    extensions?: string[],
+    showHidden?: boolean,
+  ): Promise<FilePickerResult>;
   fetchNoCors(input: string, init?: RequestInit): Promise<Response>;
   executeInTab(
     tab: string,
@@ -359,8 +444,34 @@ export function createLegacyPluginApi(
     callServerMethod(method, args = {}) {
       return router.call('utilities/_call_legacy_utility', method, args);
     },
-    openFilePicker: openFilePickerUnsupported,
-    openFilePickerV2: openFilePickerUnsupported,
+    openFilePicker(startPath, includeFiles, filter, extensions, showHidden) {
+      return openFilePickerWith(
+        options,
+        pickerRequest(
+          includeFiles === false ? FOLDER_SELECTION : FILE_SELECTION,
+          startPath ?? '',
+          includeFiles,
+          true,
+          filter instanceof RegExp ? filter : undefined,
+          extensions,
+          showHidden,
+        ),
+      );
+    },
+    openFilePickerV2(startPath, includeFiles, filter, extensions, showHidden) {
+      return openFilePickerWith(
+        options,
+        pickerRequest(
+          includeFiles === false ? FOLDER_SELECTION : FILE_SELECTION,
+          startPath ?? '',
+          includeFiles,
+          true,
+          filter instanceof RegExp ? filter : undefined,
+          extensions,
+          showHidden,
+        ),
+      );
+    },
     fetchNoCors(input, init) {
       return fetchNoCors(input, init, options);
     },

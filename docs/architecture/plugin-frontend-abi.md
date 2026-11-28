@@ -68,8 +68,12 @@ that threw before the panel committed, therefore cannot pin the page: the next i
 - `fetchNoCors` and `getExternalResourceURL`: authenticated `/fetch` proxy with `X-Decky-Header-*`
   translation.
 - `useQuickAccessVisible`, `routerHook`, `toaster`.
-- `openFilePicker` is declared but currently rejects with `UnsupportedFeatureError`; it is tracked
-  for the Quick Access Menu milestone.
+- `openFilePicker(select, startPath, includeFiles?, includeFolders?, filter?, extensions?, showHiddenFiles?, allowAllFiles?, max?)`
+  opens the clean-room picker: directories navigate through `utilities/filepicker`, JavaScript
+  `RegExp`/predicate filters run locally on returned entries, and a file or folder resolves
+  `{ path, realpath }`. Cancelling rejects with `AbortError`. Legacy bundles get the same picker
+  through their positional `openFilePicker` / `openFilePickerV2`; a string display filter is not
+  executed.
 
 Legacy bundles receive the matching `callPluginMethod` -> `loader/call_legacy_plugin_method`,
 `callServerMethod`, `fetchNoCors`, `routerHook`, `toaster` and tab-style helpers.
@@ -122,10 +126,12 @@ included in a ZeroDeck release archive.
 ## Quick Access Menu host
 
 The QAM host mounts `#zerodeck-qam-host` as a page overlay with Steam's ReactDOM. It lists enabled
-and disabled plugins, renders the selected plugin's `content`, calls `loader/enable_plugin` /
-`loader/disable_plugin`, reloads one plugin, shows load errors, and reports the CEF state. Opening
-it sets `useQuickAccessVisible` to true. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the
-panel, so it works before any Steam-internal React tree integration exists.
+and disabled plugins, renders the selected plugin's `content` inside an error boundary, labels
+backend and frontend failures separately, shows an action while it is in progress, calls
+`loader/enable_plugin` / `loader/disable_plugin`, reloads one plugin, shows load errors, and reports
+the CEF state. Opening it sets `useQuickAccessVisible` to true; Escape and the toggle button close
+it and restore focus. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the panel, so it works
+before any Steam-internal React tree integration exists.
 
 The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
 tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its

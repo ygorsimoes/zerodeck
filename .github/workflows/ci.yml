@@ -143,25 +143,22 @@ jobs:
           cache-to: type=gha,mode=max,scope=runtime,ignore-error=true
       - name: Smoke the packaged image and validate its release archives
         run: just check-runtime "ci-${{ github.run_number }}"
-      - name: Build a newer candidate for the VM update scenarios
-        run: just build-vm-candidate 0.1.1 dist-candidate
-      - name: Keep the release assets for the VM gate
+      - name: Keep the PR release archives for the VM gate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets
+          name: ci-package
           path: |
             dist/*.tar.gz
-            dist-candidate/*.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 1
 
-  # Boots the packaged release in a KVM VM (pinned Arch cloud image) and drives update, rollback and
-  # crash recovery through the production controller and systemd units (not a required check).
-  vm:
-    name: vm
-    needs: docker
+  # Builds the older generation the VM installs before upgrading to the PR artifact. It runs in
+  # parallel with `docker`, so it never extends the required checks.
+  vm-baseline:
+    name: vm-baseline
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -169,16 +166,67 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: just@1.59.0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the older update fixture
+        run: just build-vm-candidate 0.0.0 vm-baseline
+      - name: Keep the update fixture for the VM gate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets
-          path: .
+          name: vm-baseline
+          path: |
+            vm-baseline/*.tar.gz
+            vm-baseline/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Boots the packaged release in a KVM VM (pinned Arch cloud image) and drives update, rollback and
+  # crash recovery through the production controller and systemd units (not a required check).
+  vm:
+    name: vm
+    needs: [docker, vm-baseline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ZERODECK_BUILD_ID: ci-${{ github.run_number }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: just@1.59.0
+      - name: Download the PR package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-package
+          path: package
+      - name: Download the older baseline
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-baseline
+          path: baseline
       - name: Install QEMU and enable KVM
         run: just setup-vm-ci
-      - name: Updater VM gate
+      - name: Verify the artifacts before booting
         run: |
-          just test-updater-vm-ci dist "ci-${{ github.run_number }}" \
-            dist-candidate/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz
+          set -euo pipefail
+          (cd package && sha256sum --check --strict SHA256SUMS.txt)
+          (cd baseline && sha256sum --check --strict SHA256SUMS.txt)
+          candidate="$(ls package/*.managed.tar.gz)"
+          build="$(python3 deploy/update/tests/archive.py identity "${candidate}" managed | sed -n '2p')"
+          if [[ "${build}" != "${ZERODECK_BUILD_ID}" ]]; then
+            echo "error: PR candidate build '${build}' is not '${ZERODECK_BUILD_ID}'" >&2
+            exit 1
+          fi
+          digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"
+          echo "update gate: baseline v0.0.0 -> PR ${build} (${digest})"
+          echo "ZERODECK_VM_CANDIDATE=${candidate}" >>"${GITHUB_ENV}"
+          echo "ZERODECK_VM_CANDIDATE_DIGEST=${digest}" >>"${GITHUB_ENV}"
+      - name: Updater VM gate (PR artifact as the update target)
+        run: |
+          just test-updater-vm-ci baseline v0.0.0 \
+            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}"
 
   # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
   # `privileged-test` container (not a required check).

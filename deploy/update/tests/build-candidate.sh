@@ -45,7 +45,17 @@ PY
 
 image="zerodeck:candidate-${version}"
 build_id="candidate-${version}"
-docker build --target runtime --tag "${image}" \
+buildx=(docker buildx build --load)
+if [[ -n "${BUILDX_BUILDER:-}" ]]; then
+    buildx+=(--builder "${BUILDX_BUILDER}")
+fi
+# CI shares the dependency layers with the other image builds. Locally the caller's builder and
+# disk cache are used instead, so no GitHub cache credentials are required.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    buildx+=(--cache-from "type=gha,scope=vm-baseline"
+             --cache-to "type=gha,mode=max,scope=vm-baseline,ignore-error=true")
+fi
+"${buildx[@]}" --target runtime --tag "${image}" \
     --build-arg "ZERODECK_BUILD_ID=${build_id}" --build-arg ZERODECK_REQUIRE_BUILD_ID=1 "${scratch}"
 ZERODECK_BUILD_ID="${build_id}" bash "${scratch}/deploy/update/package-release.sh" \
     "${mode}" "v${version}" "${image}" "${out}"

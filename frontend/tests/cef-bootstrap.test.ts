@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const source = readFileSync(
+  new URL('../../crates/zerodeck-cef/src/bootstrap-page.js', import.meta.url),
+  'utf8',
+);
+
+interface FakeScript {
+  type: string;
+  src: string;
+  dataset: Record<string, string>;
+  parentNode?: FakeDocumentElement;
+}
+
+class FakeDocumentElement {
+  scripts: FakeScript[] = [];
+
+  appendChild(script: FakeScript): void {
+    script.parentNode = this;
+    this.scripts.push(script);
+  }
+
+  removeChild(script: FakeScript): void {
+    this.scripts = this.scripts.filter((entry) => entry !== script);
+    script.parentNode = undefined;
+  }
+}
+
+class FakeDocument {
+  documentElement = new FakeDocumentElement();
+  body = new FakeDocumentElement();
+
+  createElement(): FakeScript {
+    return { type: '', src: '', dataset: {} };
+  }
+
+  querySelectorAll(selector: string): FakeScript[] {
+    assert.equal(selector, 'script[data-zerodeck-bootstrap]');
+    return [...this.documentElement.scripts];
+  }
+}
+
+class FakeCustomEvent {
+  readonly type: string;
+  readonly init?: unknown;
+
+  constructor(type: string, init?: unknown) {
+    this.type = type;
+    this.init = init;
+  }
+}
+
+function makePage(attempt: string) {
+  const events: string[] = [];
+  const page: {
+    __zerodeckCef: { instance: string; context: string; attempt: string };
+    __zerodeckFrontendBase: string;
+    __zerodeckBootstrap?: {
+      status: string;
+      attempt?: string;
+      instance?: string;
+      context?: string;
+    };
+    document: FakeDocument;
+    events: string[];
+    CustomEvent: typeof FakeCustomEvent;
+    dispatchEvent(event: { type: string }): boolean;
+  } = {
+    __zerodeckCef: { instance: 'daemon-1', context: 'ctx-1', attempt },
+    __zerodeckFrontendBase: 'http://127.0.0.1:1337/frontend/',
+    document: new FakeDocument(),
+    events,
+    CustomEvent: FakeCustomEvent,
+    dispatchEvent(event: { type: string }) {
+      events.push(event.type);
+      return true;
+    },
+  };
+  const bootstrap = new Function('page', `${source}\nreturn zerodeckBootstrap;`)(page);
+  return { page, bootstrap };
+}
+
+test('a first injection appends an attempt-tagged bootstrap module', () => {
+  const { page, bootstrap } = makePage('attempt-1');
+  bootstrap(page);
+
+  const scripts = page.document.documentElement.scripts;
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0]?.type, 'module');
+  assert.match(scripts[0]?.src ?? '', /bootstrap\.js\?cef_instance=daemon-1/);
+  assert.match(scripts[0]?.src ?? '', /cef_attempt=attempt-1/);
+  assert.equal(page.__zerodeckBootstrap?.status, 'pending');
+  assert.deepEqual(page.events, ['zerodeck:bootstrap-retry']);
+});
+
+test('a new attempt replaces the pending script when the first never executed', () => {
+  const { page, bootstrap } = makePage('attempt-1');
+  bootstrap(page);
+
+  page.__zerodeckCef = { instance: 'daemon-1', context: 'ctx-1', attempt: 'attempt-2' };
+  bootstrap(page);
+
+  const scripts = page.document.documentElement.scripts;
+  assert.equal(scripts.length, 1, 'stale pending scripts must be removed');
+  assert.match(scripts[0]?.src ?? '', /cef_attempt=attempt-2/);
+  assert.equal(page.__zerodeckBootstrap?.attempt, 'attempt-2');
+});
+
+test('an active mount is reused instead of injecting the loader again', () => {
+  const { page, bootstrap } = makePage('attempt-1');
+  bootstrap(page);
+  page.__zerodeckBootstrap = { ...page.__zerodeckBootstrap, status: 'active' };
+  page.events.length = 0;
+
+  page.__zerodeckCef = { instance: 'daemon-1', context: 'ctx-2', attempt: 'attempt-2' };
+  bootstrap(page);
+
+  assert.equal(page.document.documentElement.scripts.length, 1);
+  assert.deepEqual(page.events, ['zerodeck:cef-attempt']);
+  assert.equal(page.__zerodeckBootstrap.status, 'active');
+});

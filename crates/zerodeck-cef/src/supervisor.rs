@@ -160,34 +160,23 @@ impl CefSupervisor {
     }
 
     fn bootstrap_script(&self, attempt: &InjectionAttempt) -> String {
-        let src = format!(
-            "{}/frontend/bootstrap.js?cef_instance={}&cef_context={}&cef_attempt={}",
-            self.frontend_base_url, attempt.instance, attempt.context, attempt.attempt
-        );
-        let base = format!("{}/frontend/", self.frontend_base_url);
-        let src = serde_json::to_string(&src).unwrap_or_else(|_| "''".to_owned());
-        let base = serde_json::to_string(&base).unwrap_or_else(|_| "''".to_owned());
+        let base = serde_json::to_string(&format!("{}/frontend/", self.frontend_base_url))
+            .unwrap_or_else(|_| "\"/frontend/\"".to_owned());
         let info = serde_json::json!({
             "instance": attempt.instance,
             "context": attempt.context,
             "attempt": attempt.attempt,
         })
         .to_string();
+        // The page-side bootstrap is a checked-in file so the Node tests execute exactly what the
+        // daemon injects: it reuses an active mount and replaces a pending or failed one.
+        let page = include_str!("bootstrap-page.js");
         format!(
             r"(() => {{
-  const info = {info};
-  window.__zerodeckCef = info;
   window.__zerodeckFrontendBase = {base};
-  if (window.__zerodeckLoaderLoaded) {{
-    window.dispatchEvent(new CustomEvent('zerodeck:cef-attempt', {{ detail: info }}));
-    return;
-  }}
-  window.__zerodeckLoaderLoaded = true;
-  const script = document.createElement('script');
-  script.type = 'module';
-  script.dataset.zerodeckAttempt = info.attempt;
-  script.src = {src};
-  document.documentElement.appendChild(script);
+  window.__zerodeckCef = {info};
+{page}
+  zerodeckBootstrap(window);
 }})();"
         )
     }
@@ -463,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_script_reuses_an_existing_loader_and_carries_the_attempt() {
+    fn bootstrap_script_reuses_an_active_mount_and_carries_the_attempt() {
         let supervisor = supervisor(CefTiming::default());
         let attempt = super::InjectionAttempt {
             instance: "daemon-a".to_owned(),
@@ -472,10 +461,13 @@ mod tests {
             websocket_url: "ws://127.0.0.1:8080/devtools/page/42".to_owned(),
         };
         let script = supervisor.bootstrap_script(&attempt);
-        assert!(script.contains("__zerodeckLoaderLoaded"));
+        assert!(script.contains("__zerodeckBootstrap"));
+        assert!(script.contains("zerodeckBootstrap(window)"));
         assert!(script.contains("zerodeck:cef-attempt"));
+        assert!(script.contains("zerodeck:bootstrap-retry"));
         assert!(script.contains("attempt-1"));
-        assert!(script.contains("http://127.0.0.1:1337/frontend/bootstrap.js"));
+        assert!(script.contains("bootstrap.js?"));
+        assert!(script.contains("http://127.0.0.1:1337/frontend/"));
     }
 
     #[test]

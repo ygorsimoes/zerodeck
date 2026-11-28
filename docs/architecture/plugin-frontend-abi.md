@@ -30,6 +30,13 @@ The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_
 `webpackChunksteamui` before the loader is imported. If Steam's React globals cannot be found, it
 loads the dependency-free `frontend/fallback.js` banner and never reports the panel as ready.
 
+The injected page bootstrap keeps a per-page state (`window.__zerodeckBootstrap`) with `pending`,
+`loading`, `failed` and `active` phases. A new injection reuses only an `active` mount; a pending or
+failed attempt is replaced. Before the replacement bundle runs, the previous loader releases its
+socket, listeners, heartbeat, plugin bundles and React root. A loader script that never executed, or
+that threw before the panel committed, therefore cannot pin the page: the next injection retries
+`index.js?cef_attempt=<attempt>` in the same page.
+
 ## Bundle loading
 
 - ESM: `GET /plugins/<manifest.name>/dist/index.js?generation=<version>-<load_type>-<reload>`.

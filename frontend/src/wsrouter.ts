@@ -94,6 +94,7 @@ export interface WebSocketLike {
   readonly readyState: number;
   addEventListener(type: string, listener: (event: unknown) => void): void;
   send(data: string): void;
+  close?(): void;
 }
 
 export interface WSRouterOptions {
@@ -155,6 +156,7 @@ export class WSRouter {
   private readonly maxReconnectDelayMs: number;
   private readonly schedule: (callback: () => void, delayMs: number) => void;
   private reconnectAttempts = 0;
+  private stopped = false;
   private lastAuth: string | AuthInfo = '';
   private readonly createSocket: (url: string) => WebSocketLike;
   private readonly refreshAuthToken?: () => Promise<string | AuthInfo>;
@@ -187,10 +189,33 @@ export class WSRouter {
     if (!this.refreshAuthToken) {
       throw new Error('WSRouter.start() requires the refreshAuthToken option');
     }
+    this.stopped = false;
     void this.reconnect('');
   }
 
+  /**
+   * Permanently closes this router: queues no reconnects, rejects pending calls and removes event
+   * listeners. Used when a CEF retry replaces the loader instance on the same page.
+   */
+  stop(): void {
+    this.stopped = true;
+    const ws = this.ws;
+    this.ws = undefined;
+    try {
+      ws?.close?.();
+    } catch {
+      // A socket that is already closing must not block teardown.
+    }
+    for (const id of [...this.runningCalls.keys()]) {
+      this.settle(id)?.reject(new Error('WebSocket router stopped'));
+    }
+    this.eventListeners.clear();
+  }
+
   connect(authToken: string, replayCapable = false): Promise<void> {
+    if (this.stopped) {
+      return Promise.resolve();
+    }
     this.lastAuth = replayCapable
       ? { token: authToken, capabilities: [FULL_SYNC_AT_MOST_ONCE] }
       : authToken;
@@ -247,12 +272,13 @@ export class WSRouter {
       ws.addEventListener('close', () => {
         if (this.ws !== ws) return;
         this.ws = undefined;
-        this.scheduleReconnect();
+        if (!this.stopped) this.scheduleReconnect();
       });
     });
   }
 
   private scheduleReconnect(): void {
+    if (this.stopped) return;
     const delayMs = Math.min(
       this.reconnectDelayMs * 2 ** this.reconnectAttempts,
       this.maxReconnectDelayMs,
@@ -264,6 +290,7 @@ export class WSRouter {
   }
 
   private async reconnect(lastAuth: string | AuthInfo): Promise<void> {
+    if (this.stopped) return;
     let auth = lastAuth;
     if (this.refreshAuthToken) {
       try {

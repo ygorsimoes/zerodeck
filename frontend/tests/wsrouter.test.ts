@@ -15,6 +15,7 @@ import {
 class MockWebSocket implements WebSocketLike {
   readyState = 1;
   sent: string[] = [];
+  closed = 0;
   private listeners = new Map<string, Set<(event: unknown) => void>>();
 
   addEventListener(type: string, listener: (event: unknown) => void): void {
@@ -25,6 +26,11 @@ class MockWebSocket implements WebSocketLike {
 
   send(data: string): void {
     this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed += 1;
+    this.readyState = 3;
   }
 
   emit(type: string, event: unknown): void {
@@ -563,4 +569,35 @@ test('WSRouter onOpen runs after the initial FULL_SYNC flush', async () => {
   sockets[0].emit('open', {});
   await conn;
   assert.equal(opened, 1);
+});
+
+test('stop closes the socket, rejects pending calls and suppresses reconnects', async () => {
+  const sockets: MockWebSocket[] = [];
+  let scheduled = 0;
+  const router = new WSRouter({
+    baseUrl: 'ws://127.0.0.1:1337',
+    schedule: () => {
+      scheduled += 1;
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const connected = router.connect('tok');
+  sockets[0].emit('open', {});
+  await connected;
+
+  const pending = router.call<[], string>('loader/get_plugins');
+  assert.equal(sockets[0].sent.length, 2);
+
+  router.stop();
+  await assert.rejects(pending, /stopped/);
+  assert.equal(sockets[0].closed, 1);
+
+  sockets[0].emit('close', {});
+  assert.equal(scheduled, 0, 'a stopped router must not schedule a reconnect');
+  assert.equal(sockets.length, 1);
 });

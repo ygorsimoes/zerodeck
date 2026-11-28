@@ -19,7 +19,13 @@ declare global {
     deckyAuthToken?: string;
     DFL?: Record<string, unknown>;
     __zerodeckCef?: CefInjectionInfo;
-    __zerodeckLoaderLoaded?: boolean;
+    __zerodeckBootstrap?: {
+      status: 'pending' | 'loading' | 'failed' | 'active';
+      attempt?: string;
+      instance?: string;
+      context?: string;
+    };
+    __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
   }
 }
@@ -108,10 +114,36 @@ const qam = new QamHost({
   getToken: () => window.zerodeckAuthToken,
   onReady: () => {
     qamReady = true;
+    if (window.__zerodeckBootstrap) {
+      window.__zerodeckBootstrap.status = 'active';
+      window.__zerodeckBootstrap.attempt = window.__zerodeckCef?.attempt;
+      window.__zerodeckBootstrap.instance = window.__zerodeckCef?.instance;
+      window.__zerodeckBootstrap.context = window.__zerodeckCef?.context;
+    }
     void confirmCef(router);
   },
 });
 qam.mount();
+
+// A CEF retry replaces the loader on the same page: release this instance before the replacement
+// bundle runs so sockets, listeners, timers and the React root never pile up.
+const stopForRetry = () => {
+  window.__zerodeckTeardown?.();
+};
+window.addEventListener('zerodeck:bootstrap-retry', stopForRetry);
+
+const heartbeat = setInterval(() => {
+  void heartbeatCef(router);
+}, 10_000);
+
+window.__zerodeckTeardown = () => {
+  window.removeEventListener('zerodeck:bootstrap-retry', stopForRetry);
+  clearInterval(heartbeat);
+  router.stop();
+  qam.unmount();
+  loader.unloadAll();
+  delete window.__zerodeckTeardown;
+};
 
 router.addEventListener('loader/plugins_changed', (plugins) => {
   void loader.sync(plugins as PluginSummary[]);
@@ -130,8 +162,5 @@ async function loadPlugins(): Promise<void> {
   }
 }
 
-setInterval(() => {
-  void heartbeatCef(router);
-}, 10_000);
 router.start();
 void loadPlugins();

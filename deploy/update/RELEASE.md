@@ -30,21 +30,28 @@ same test release automation runs before upload.
 
 1. **Release Please creates a draft.** `release-please-config.json` sets `"draft": true`. It still
    owns versions, the tag, and the changelog.
-2. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
+2. **The release branch gets synchronized lockfiles.** The same workflow runs
+   `deploy/update/tests/release-versions.py sync` against the generated branch and commits only the
+   local crate versions in `Cargo.lock` and `fuzz/Cargo.lock`. Release Please's `simple` strategy
+   does not update Rust lockfiles, so without this step the generated branch fails `cargo --locked`.
+   `just check-release-versions` fails on drift; `just sync-release-locks` reproduces the fix
+   locally. The push uses `RELEASE_PLEASE_TOKEN` because a `GITHUB_TOKEN` push would not start CI
+   for the updated release commit.
+3. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
    Release Please's `sha` output (or `GITHUB_SHA` on a push), checks out that commit, and verifies
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
    `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
-3. **Push the image, package by digest.** The runtime image is pushed once and every later step
+4. **Push the image, package by digest.** The runtime image is pushed once and every later step
    uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both assets from
    that image and writes `SHA256SUMS.txt`.
-4. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
+5. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
    attested with GitHub build provenance.
-5. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
+6. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
    the numeric release ID (from Release Please's `upload_url` or the releases list), refuses a
    published release, re-checks draft status before every asset mutation, uploads without a
    clobber, downloads every asset again, checks `SHA256SUMS.txt`, and rejects unexpected assets.
    Never use `releases/tags/<tag>` for a draft.
-6. **Publish the immutable release.** Only after step 5 and an explicit `gh attestation verify` for
+7. **Publish the immutable release.** Only after step 6 and an explicit `gh attestation verify` for
    both archives does the workflow publish that release ID. If the upload fails, the draft remains
    unpublished and can be retried by the same release ID. A failed retry never changes a published
    digest; once published, the script only verifies and refuses mismatches. Workflow concurrency
@@ -54,7 +61,7 @@ same test release automation runs before upload.
    `enabled: true`, and re-checks the published release's `immutable` field afterward. Configure
    `RELEASE_PLEASE_TOKEN` with admin read (or grant the release token that permission); the script
    fails clearly rather than publishing a mutable release.
-7. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
+8. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
    `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
    channel, re-verifies the archive digest, `release.json` and GitHub build provenance, and writes
    `stable.json` / `testing.json` plus a detached ed25519 signature to the `channels` branch.
@@ -147,10 +154,35 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
   that has a qualified target does not expire. A release that was never made immutable or is still
   a draft is never signed.
 
-The qualification VM runs generic Linux with systemd. SteamOS survival and Game Mode compatibility
-are recorded independently in [COMPATIBILITY.md](COMPATIBILITY.md). Testing does not require a
-device; Stable for Steam Deck requires the hardware evidence for the same managed digest. The full
-policy is in [QUALIFICATION.md](QUALIFICATION.md).
+The qualification VM runs generic Linux with systemd and is the automated release gate. Physical
+Steam Deck / SteamOS validation is optional: it may be recorded in a pull-request description when
+the author runs it, and a maintainer may choose to do additional manual checks before announcing a
+release. Neither gates Testing, Stable or publication.
+
+## Qualification policy
+
+A release is implementation-complete when CI passes and the packaged artifacts are valid:
+
+- `just check` passes; changes to `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or
+  `.github/**` also pass `just ci`.
+- The frontend functional and strict suites pass, including the clean-room ABI, ESM/legacy bundle
+  loading, asset URLs, unload/reload and CEF confirmation.
+- The CEF supervisor tests pass, including stale confirmations, context changes, bounded backoff,
+  safe mode and the 100-reinjection soak.
+- `ZERODECK_NATIVE=1 just perf` records a budget report, and the release package contains
+  non-empty, parseable `frontend/index.js`, `frontend/bootstrap.js` and `frontend/fallback.js`.
+- The Linux/KVM updater gate passes the exact published managed archive digest.
+
+Testing needs no additional evidence: an immutable release with verified provenance and archive
+identity may enter Testing once it is published. Stable additionally requires the `Qualify Stable`
+VM attestation for the **same** managed archive digest, selected from immutable release history.
+`sign-channel.sh` verifies provenance and, for Stable, that VM attestation; nothing is promoted by
+hand.
+
+SteamOS-specific behavior is outside the automated gate. The QAM host is an in-page overlay until a
+native Steam-tab adapter is adopted. Anyone validating on a real device should record the observed
+Steam/SteamOS build, filesystem state, and what was tested in the pull request or release notes;
+that record is welcome evidence, never a prerequisite.
 
 What this protects: a compromised download host cannot substitute bytes (digest and length are
 signed), nobody can replay an older channel, and a push to the `channels` branch alone cannot forge
@@ -285,7 +317,19 @@ sudo zerodeckctl rollback           # offline, retained confirmed generation
 sudo zerodeckctl recover            # reconcile an interrupted activation
 sudo zerodeckctl recover --discard-request  # clear a stale request when nothing is pending
 sudo zerodeckctl unquarantine <generation-digest>  # only after review
+sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <digest> \
+  --directory <dir> --expected-name <manifest name>  # root-only privileged plugin code
 ```
+
+`adopt-plugin` holds the maintenance lock and refuses while the managed service is active. It
+verifies the archive digest (mandatory) and manifest name, then uses the same extraction, wrapper
+and `package.json` validation rules as a normal install before replacing the target directory
+atomically; an interrupted replacement is reconciled on the next run. An archive that declares
+`remote_binary` assets is refused rather than half-installed. `--plugin-root` is the
+`PRIVILEGED_PATH` store: the daemon discovers every plugin under `<PRIVILEGED_PATH>/plugins`, so
+move the existing plugin directories there as well and keep `UNPRIVILEGED_PATH` pointed at the
+existing settings, data and logs. The daemon never installs, replaces or removes a `"root"` plugin
+through its authenticated interface.
 
 A terminal pre-intent apply failure (stale request, quarantined candidate, missing generation,
 authorization expired/superseded, stopped service without `--start`, or a malformed request)
@@ -331,21 +375,16 @@ hand. Deleting the moved directory is the only destructive step and is intention
 - **VM crash gate:** CI job `vm` boots the packaged release in a KVM VM (pinned Arch Linux cloud
   image) and drives update, rollback, hard poweroff, `SIGKILL` of the apply helper, port collision,
   corrupt rollback, reboot during recovery and a second recovery pass:
-  `just test-updater-vm-ci dist <tag> <candidate>`, where the candidate comes from
-  `just build-vm-candidate 0.1.1 <dir>` (a second build with a bumped version, because the updater
-  rightly refuses a new digest under an installed version). To run it against another image use
-  `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`; it exits `77`
-  with `skipped: no qemu/image` when the host cannot run it, and a skip is not a pass. The update
-  scenarios write the catalog authorization directly instead of fetching a channel; the channel
-  verifier is covered by the Rust catalog tests and the signing script by
+  `just test-updater-vm-ci dist <tag> <candidate>`, where the candidate is the exact managed archive
+  built for the commit under test and the installed baseline is an older fixture. To run it against
+  another image use `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`;
+  it exits `77` with `skipped: no qemu/image` when the host cannot run it, and a skip is not a pass.
+  The update scenarios write the catalog authorization directly instead of fetching a channel; the
+  channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See [`tests/README.md`](tests/README.md).
-- **Steam Deck:** [`COMPATIBILITY.md`](COMPATIBILITY.md) lists what can only be observed on
-  hardware (SteamOS-update survival, plugin inventory, resource use). Fill it in as you run them;
-  unexecuted items stay **PENDING**. It does not gate Testing or publication; it gates the Stable
-  Steam Deck claim, as defined in [`QUALIFICATION.md`](QUALIFICATION.md). `sign-channel.sh` verifies
-  the VM attestation and release provenance, not hardware. Do not describe a release as Deck Stable
-  until the hardware evidence for its managed digest is attached and reviewed; this remains a
-  release-owner gate rather than an automated signature check.
+- **Optional on-device checks:** nothing requires a physical Steam Deck. If you choose to validate
+  on one, record the Steam/SteamOS build, the digest you installed, and what you observed (update,
+  offline rollback, plugin inventory, Game Mode rendering) in the pull request or release notes.
 - **Retry:** `deploy/update/tests/publish.sh` injects an upload failure, confirms the draft remains
   unpublished and that a retry never changes a published digest.
 - **Expiry and freeze:** an expired or replayed (lower `sequence`) channel document makes
@@ -354,5 +393,4 @@ hand. Deleting the moved directory is the only destructive step and is intention
 The local shell tests exercise bootstrap refusal/conversion/import, release-ID upload retry and
 channel signing with provenance refusal: `deploy/update/tests/{bootstrap,publish,sign-channel}.sh`.
 Rust catalog tests cover signature, expiry, replay and selection. The VM gate is
-`deploy/update/tests/vm.sh`; its fake-QEMU self-test is part of `just check`. Hardware observations are
-recorded in `deploy/update/COMPATIBILITY.md`.
+`deploy/update/tests/vm.sh`; its fake-QEMU self-test is part of `just check`.

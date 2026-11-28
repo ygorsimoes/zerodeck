@@ -118,3 +118,80 @@ test('installDeckyApi connects each plugin and disposeDeckyApi removes its liste
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(received, []);
 });
+
+test('openFilePicker forwards the public positional arguments as one request', async () => {
+  const router = new FakeRouter();
+  const requests: unknown[] = [];
+  const { api } = createLoaderApi(router, 'Demo', {
+    ...options,
+    openPicker: async (request) => {
+      requests.push(request);
+      return { path: '/home/deck/a.zip', realpath: '/home/deck/a.zip' };
+    },
+  });
+
+  const selected = await api.openFilePicker(
+    0,
+    '/home/deck',
+    true,
+    false,
+    /\.zip$/,
+    ['.zip'],
+    true,
+    false,
+    250,
+  );
+  assert.deepEqual(selected, { path: '/home/deck/a.zip', realpath: '/home/deck/a.zip' });
+  assert.deepEqual(requests, [
+    {
+      select: 0,
+      startPath: '/home/deck',
+      includeFiles: true,
+      includeFolders: false,
+      filter: /\.zip$/,
+      extensions: ['.zip'],
+      showHiddenFiles: true,
+      allowAllFiles: false,
+      max: 250,
+    },
+  ]);
+});
+
+test('legacy openFilePicker uses the same picker and folder mode for files-off', async () => {
+  const router = new FakeRouter();
+  const requests: Array<{ select: number; includeFiles?: boolean }> = [];
+  const legacy = createLegacyPluginApi(router, 'Old', {
+    ...options,
+    openPicker: async (request) => {
+      requests.push(request);
+      return { path: '/home/deck/plugins', realpath: '/home/deck/plugins' };
+    },
+  });
+
+  await legacy.openFilePicker('/home/deck', false);
+  await legacy.openFilePickerV2('/home/deck', true);
+  assert.deepEqual(requests, [
+    {
+      select: 1,
+      startPath: '/home/deck',
+      includeFiles: false,
+      includeFolders: true,
+      filter: undefined,
+      extensions: undefined,
+      showHiddenFiles: undefined,
+      allowAllFiles: undefined,
+      max: undefined,
+    },
+    {
+      select: 0,
+      startPath: '/home/deck',
+      includeFiles: true,
+      includeFolders: true,
+      filter: undefined,
+      extensions: undefined,
+      showHiddenFiles: undefined,
+      allowAllFiles: undefined,
+      max: undefined,
+    },
+  ]);
+});

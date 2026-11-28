@@ -12,9 +12,14 @@ The source image is never opened for writing. Every run uses a new overlay and Q
 removed by an `EXIT` trap, including on failure or interrupt.
 
 In CI the `vm` job runs it on KVM against a pinned Arch Linux cloud image
-(`just test-updater-vm-ci dist <tag> <candidate>`, see `vm-ci.sh`). That is a generic systemd VM, not SteamOS;
-SteamOS-specific behavior is recorded in [`../COMPATIBILITY.md`](../COMPATIBILITY.md). The harness
+(`just test-updater-vm-ci <dist> <tag> <candidate>`, see `vm-ci.sh`). That is a generic systemd VM, not SteamOS;
+SteamOS-specific behavior is validated on a real device only if someone chooses to. The harness
 itself is exercised without QEMU by `vm.sh --self-test`.
+
+CI splits the inputs: the required `docker` job uploads the exact PR package (smoke-tested, with
+`SHA256SUMS.txt`) and the parallel `vm-baseline` job uploads an older `v0.0.0` fixture. The `vm`
+job checks both manifests, confirms the candidate build identity, installs the baseline and
+updates to the PR artifact.
 
 ## Requirements
 
@@ -150,10 +155,10 @@ overlay drive and SSH forward are constructed, a mismatching guest identity prop
 failure, QEMU is killed, the temporary work directory is removed, and the source image is
 byte-identical afterwards. It is part of `just check`/`just ci` through `_release-scripts`.
 
-## Steam Deck checklist
+## Optional on-device checks
 
-The VM gate cannot show SteamOS-specific behavior. Record the exact Steam/SteamOS/build identity,
-filesystems, invocation identity, on-device update and offline rollback, SteamOS-update survival
-with a read-only root, unchanged plugin inventory for a loader-only upgrade, peak RSS, bytes,
-temporary disk and stop-to-ready/stop-to-recovered timings from observed hardware in
-[`../COMPATIBILITY.md`](../COMPATIBILITY.md). Unexecuted items stay **PENDING**.
+The VM gate cannot show SteamOS-specific behavior, and it does not need to: physical validation is
+optional. If you choose to run a build on a Steam Deck, record the Steam/SteamOS build, the managed
+digest you installed, and what you observed (update, offline rollback, SteamOS-update survival,
+plugin inventory, Game Mode rendering and resource use) in the pull request or release notes.
+Nothing waits on that record.

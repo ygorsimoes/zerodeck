@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react';
+import { Component, createElement, type ReactNode } from 'react';
 
 export interface QamPluginEntry {
   name: string;
@@ -8,6 +8,7 @@ export interface QamPluginEntry {
   passive?: boolean;
   content?: ReactNode;
   error?: string;
+  failureReason?: string | null;
 }
 
 export interface QamViewProps {
@@ -16,10 +17,41 @@ export interface QamViewProps {
   selected?: string;
   errors: Array<{ name: string; error: string }>;
   cefState: string;
+  busy?: string;
   onToggleOpen: () => void;
   onSelect: (name: string) => void;
   onTogglePlugin: (plugin: QamPluginEntry) => void;
   onReload: (name: string) => void;
+}
+
+interface BoundaryState {
+  error: Error | null;
+}
+
+/** Isolates a plugin that throws while rendering so its neighbours and the panel stay alive. */
+class PluginBoundary extends Component<{ resetKey: string; children?: ReactNode }, BoundaryState> {
+  state: BoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): BoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(previous: { resetKey: string }): void {
+    if (previous.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return createElement(
+        'p',
+        { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-render-error' },
+        `Frontend failed: ${this.state.error.message}`,
+      );
+    }
+    return this.props.children;
+  }
 }
 
 const QAM_CSS = `
@@ -47,9 +79,12 @@ export function QamView(props: QamViewProps): ReactNode {
       ? createElement(
           'section',
           {
+            id: 'zerodeck-qam-panel',
             className: 'zerodeck-qam-panel',
             'data-testid': 'zerodeck-qam-panel',
+            role: 'region',
             'aria-label': 'ZeroDeck Quick Access Menu',
+            tabIndex: -1,
           },
           createElement(
             'header',
@@ -89,13 +124,21 @@ export function QamView(props: QamViewProps): ReactNode {
                     { className: 'zerodeck-qam-actions' },
                     createElement(
                       'button',
-                      { type: 'button', onClick: () => props.onTogglePlugin(selected) },
+                      {
+                        type: 'button',
+                        disabled: props.busy === selected.name,
+                        onClick: () => props.onTogglePlugin(selected),
+                      },
                       selected.disabled ? 'Enable' : 'Disable',
                     ),
                     createElement(
                       'button',
-                      { type: 'button', onClick: () => props.onReload(selected.name) },
-                      'Reload',
+                      {
+                        type: 'button',
+                        disabled: props.busy === selected.name,
+                        onClick: () => props.onReload(selected.name),
+                      },
+                      props.busy === selected.name ? 'Working…' : 'Reload',
                     ),
                     createElement(
                       'span',
@@ -103,15 +146,29 @@ export function QamView(props: QamViewProps): ReactNode {
                       `${selected.version ?? 'unknown'} · ${selected.state}`,
                     ),
                   ),
+                  selected.failureReason
+                    ? createElement(
+                        'p',
+                        {
+                          className: 'zerodeck-qam-error',
+                          'data-testid': 'zerodeck-plugin-backend-error',
+                        },
+                        `Backend failed: ${selected.failureReason}`,
+                      )
+                    : null,
                   selected.error
                     ? createElement(
                         'p',
                         { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-error' },
-                        `Failed to load: ${selected.error}`,
+                        `Frontend failed: ${selected.error}`,
                       )
                     : selected.disabled
                       ? createElement('p', null, 'This plugin is disabled.')
-                      : (selected.content ?? createElement('p', null, 'This plugin has no panel.')),
+                      : createElement(
+                          PluginBoundary,
+                          { resetKey: `${selected.name}:${selected.version}:${selected.state}` },
+                          selected.content ?? createElement('p', null, 'This plugin has no panel.'),
+                        ),
                 )
               : createElement('p', null, 'No plugins installed.'),
           ),

@@ -64,6 +64,7 @@ The shipped runtime image:
 ```bash
 just up / just down / just logs   # hardened container on 127.0.0.1:1337
 just smoke                        # build, wait until healthy, probe /healthz, stop
+just check-runtime v0.0.0-local   # packaged smoke (WebSocket RPC) + both release archives
 just dist v0.0.0-local            # release tarball + SHA256SUMS into dist/ (as the release job does)
 ```
 
@@ -101,9 +102,18 @@ cache + cargo caches). Jobs marked **required** gate merges into `main`.
 | `deny` | `just deny` | ✅ |
 | `python` (after `python-tests`) | `just check-python` (+ `just py-test-on <3.10–3.13>`) | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
-| `docker` | runtime image build, `just smoke --no-build`, `just dist` dry run | ✅ |
-| `infra` | `just lint-infra` | |
+| `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
+| `vm-baseline` | `just build-vm-candidate 0.0.0 vm-baseline all` (runs beside `docker`) | |
+| `vm` | `just test-updater-vm-ci <dist> <tag> <candidate> <digest>` on KVM | |
+| `privileged` | `just test-privileged` | |
+| `coverage` | `just coverage` (artifact only; never uploaded to a third party) | |
 | `fuzz` | `just fuzz-all 30` | |
+
+`just check-runtime` starts the packaged image with a disposable home owned by the image's own
+unprivileged user, checks the authenticated `/readyz` build identity and frontend, calls a Python
+worker over the same WebSocket route the frontend uses (from the pinned Node image in the daemon's
+network namespace), then repeats with a fixture whose handler must fail with its own exception. It
+also packages and validates both release archives. Daemon logs are printed when it fails.
 
 ### Updating tools and dependencies
 

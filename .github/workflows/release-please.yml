@@ -48,6 +48,44 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+      # Release Please's `simple` strategy bumps the manifests but has no Cargo.lock updater, so the
+      # generated release branch used to fail `cargo --locked`. Synchronize only the local crate
+      # versions in both lockfiles, on the bot branch only, after the action pushed it. The push
+      # must use a real token: a GITHUB_TOKEN push would not start CI for the updated head.
+      - name: Synchronize Rust lockfiles on the release branch
+        env:
+          BRANCH: release-please--branches--main
+          HAS_SYNC_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+          SYNC_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="https://github.com/${GITHUB_REPOSITORY}.git"
+          if ! git ls-remote --exit-code --heads "${remote}" "${BRANCH}" >/dev/null 2>&1; then
+            echo "no release branch to synchronize"
+            exit 0
+          fi
+          git clone --quiet --depth 1 --branch "${BRANCH}" "${remote}" release-pr
+          python3 release-pr/deploy/update/tests/release-versions.py sync release-pr
+          # Never push a branch whose manifests still disagree with its lockfiles: the release PR
+          # would fail the required checks again, exactly when the fix is supposed to prevent it.
+          python3 release-pr/deploy/update/tests/release-versions.py check release-pr
+          if git -C release-pr diff --quiet; then
+            echo "release lockfiles already synchronized"
+            exit 0
+          fi
+          if [[ "${HAS_SYNC_TOKEN}" != "true" ]]; then
+            echo "error: the release branch needs lockfile synchronization but RELEASE_PLEASE_TOKEN is unset" >&2
+            echo "a GITHUB_TOKEN push would not run CI for the updated release commit" >&2
+            exit 1
+          fi
+          git -C release-pr config user.name "github-actions[bot]"
+          git -C release-pr config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C release-pr add Cargo.lock fuzz/Cargo.lock
+          git -C release-pr commit --quiet -m "chore(release): synchronize Rust lockfiles"
+          auth="$(printf 'x-access-token:%s' "${SYNC_TOKEN}" | base64 | tr -d '\n')"
+          git -C release-pr -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            push --quiet origin "HEAD:${BRANCH}"
+
   publish:
     name: Build, verify and publish the immutable release
     needs: release-please

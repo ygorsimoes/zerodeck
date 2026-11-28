@@ -1,4 +1,9 @@
 import {
+  cancelActivePickers,
+  type FilePickerRequest,
+  type FilePickerResult,
+} from '../qam/file-picker.ts';
+import {
   createLegacyPluginApi,
   disposeDeckyApi,
   type LegacyPluginApi,
@@ -49,6 +54,8 @@ export interface PluginLoaderDeps {
   importModule?: (url: string) => Promise<{ default?: unknown }>;
   /** Injectable for tests; defaults to authenticated `fetch().text()`. */
   fetchText?: (url: string, headers: Record<string, string>) => Promise<string>;
+  /** Opens the picker for legacy bundles, which receive it through their compatibility API. */
+  openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
   /** Called after a successful load/unload so the Quick Access Menu can re-render. */
   onChange?: () => void;
   onError?: (error: PluginLoadError) => void;
@@ -68,9 +75,12 @@ export class PluginLoader {
   private readonly summaries = new Map<string, PluginSummary>();
   private readonly errors = new Map<string, string>();
   private readonly listeners = new Set<() => void>();
+  private readonly staleListeners = new Set<() => void>();
   private readonly loadTokens = new Map<string, number>();
+  private readonly inflight = new Map<string, Promise<void>>();
   private nextLoadToken = 0;
   private generation = 0;
+  private disposed = false;
 
   constructor(deps: PluginLoaderDeps) {
     this.deps = deps;
@@ -99,12 +109,41 @@ export class PluginLoader {
     };
   }
 
+  /** Subscribes the inventory owner to a request for a read-only backend refresh. */
+  onInventoryStale(listener: () => void): () => void {
+    this.staleListeners.add(listener);
+    return () => {
+      this.staleListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Asks the inventory owner to re-read `loader/get_plugins` after an action whose outcome the
+   * panel cannot confirm. It never mutates plugin state itself.
+   */
+  markInventoryStale(): void {
+    for (const listener of this.staleListeners) {
+      listener();
+    }
+  }
+
   /**
    * Reconciles loaded bundles with the backend list: removes disabled/absent plugins, skips
    * unchanged ones, and loads new or replaced versions. A failure in one plugin never prevents the
    * others from loading.
    */
   async sync(summaries: PluginSummary[]): Promise<void> {
+    await this.applyInventory(summaries);
+  }
+
+  /**
+   * Applies a backend snapshot. The desired state (which plugins exist, and which are disabled)
+   * is applied synchronously, and each plugin initialises independently, so a slow import cannot
+   * delay a later disable/uninstall event. The returned promise settles when every started load
+   * did; callers that only own the inventory do not need to await it.
+   */
+  applyInventory(summaries: PluginSummary[]): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     this.summaries.clear();
     for (const summary of summaries) {
       this.summaries.set(summary.name, summary);
@@ -113,12 +152,19 @@ export class PluginLoader {
     const enabled = new Set(
       summaries.filter((summary) => !summary.disabled).map((summary) => summary.name),
     );
+    for (const summary of summaries) {
+      if (summary.disabled) {
+        // `unload` also invalidates an in-flight import so stale plugin code never evaluates.
+        this.unload(summary.name);
+      }
+    }
     for (const name of [...this.loaded.keys()]) {
       if (!enabled.has(name)) {
         this.unload(name);
       }
     }
 
+    const loads: Promise<void>[] = [];
     for (const summary of summaries) {
       if (summary.disabled) continue;
       const existing = this.loaded.get(summary.name);
@@ -129,13 +175,31 @@ export class PluginLoader {
       ) {
         continue;
       }
-      await this.loadPlugin(summary);
+      loads.push(this.loadShared(summary));
     }
-    this.notifyChange();
+    return Promise.allSettled(loads).then(() => {
+      if (!this.disposed) this.notifyChange();
+    });
+  }
+
+  /** Serialises concurrent observations of the same package identity into one initialisation. */
+  private loadShared(summary: PluginSummary): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const key = `${summary.name}\u0000${summary.version ?? ''}\u0000${summary.load_type}`;
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+    const run = this.loadPlugin(summary).finally(() => {
+      if (this.inflight.get(key) === run) {
+        this.inflight.delete(key);
+      }
+    });
+    this.inflight.set(key, run);
+    return run;
   }
 
   /** Loads or replaces one plugin, isolating failures to that plugin. */
   async loadPlugin(summary: PluginSummary): Promise<void> {
+    if (this.disposed) return;
     if (summary.disabled) {
       this.unload(summary.name);
       return;
@@ -148,9 +212,14 @@ export class PluginLoader {
     try {
       const definition =
         summary.load_type === ESMODULE_V1
-          ? await this.loadEsm(summary)
-          : await this.loadLegacy(summary);
-      if (!definition || typeof definition !== 'object') {
+          ? await this.loadEsm(summary, token)
+          : await this.loadLegacy(summary, token);
+      // The token moved while the module was imported or the legacy bundle was fetched: do not
+      // evaluate stale plugin code, and never let it register listeners over a newer instance.
+      if (!definition || this.disposed) {
+        return;
+      }
+      if (typeof definition !== 'object') {
         throw new Error('plugin entry did not return an object');
       }
       // The desired state may have changed while an import or a legacy fetch was in flight.
@@ -192,6 +261,9 @@ export class PluginLoader {
       console.warn(`[ZeroDeck] onDismount failed for ${name}`, err);
     }
     disposeDeckyApi(name);
+    // The picker is a modal overlay: one open dialog blocks everything else, so it can only belong
+    // to the plugin being retired. Reject it instead of letting it resolve into stale code.
+    cancelActivePickers();
     this.loaded.delete(name);
     this.notifyChange();
   }
@@ -212,7 +284,34 @@ export class PluginLoader {
     }
   }
 
-  private async loadEsm(summary: PluginSummary): Promise<PluginDefinition> {
+  /**
+   * Permanently retires this loader: invalidates in-flight loads (so a late factory never runs),
+   * unloads every plugin and drops listeners. Used when a CEF retry replaces the loader instance.
+   */
+  dispose(): void {
+    this.disposed = true;
+    for (const name of [
+      ...this.summaries.keys(),
+      ...this.loaded.keys(),
+      ...this.loadTokens.keys(),
+    ]) {
+      this.nextLoadToken += 1;
+      this.loadTokens.set(name, this.nextLoadToken);
+    }
+    this.inflight.clear();
+    for (const name of [...this.loaded.keys()]) {
+      this.unload(name);
+    }
+    this.errors.clear();
+    this.summaries.clear();
+    this.listeners.clear();
+    this.staleListeners.clear();
+  }
+
+  private async loadEsm(
+    summary: PluginSummary,
+    token: number,
+  ): Promise<PluginDefinition | undefined> {
     const moduleUrl = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/dist/index.js?generation=${encodeURIComponent(
       this.generationKey(summary),
     )}`;
@@ -220,6 +319,9 @@ export class PluginLoader {
       this.deps.importModule ??
       ((url: string) => import(/* @vite-ignore */ url) as Promise<{ default?: unknown }>);
     const module = await importModule(moduleUrl);
+    if (this.loadTokens.get(summary.name) !== token) {
+      return undefined;
+    }
     const factory = module.default;
     if (typeof factory !== 'function') {
       throw new Error('ES module default export is not a plugin factory');
@@ -227,7 +329,10 @@ export class PluginLoader {
     return (await factory()) as PluginDefinition;
   }
 
-  private async loadLegacy(summary: PluginSummary): Promise<PluginDefinition> {
+  private async loadLegacy(
+    summary: PluginSummary,
+    token: number,
+  ): Promise<PluginDefinition | undefined> {
     const url = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/frontend_bundle`;
     const fetchText =
       this.deps.fetchText ??
@@ -236,8 +341,11 @@ export class PluginLoader {
         if (!response.ok) throw new Error(`frontend_bundle returned HTTP ${response.status}`);
         return response.text();
       });
-    const token = this.deps.getToken() ?? '';
-    const source = await fetchText(url, { 'X-Decky-Auth': token });
+    const token_header = this.deps.getToken() ?? '';
+    const source = await fetchText(url, { 'X-Decky-Auth': token_header });
+    if (this.loadTokens.get(summary.name) !== token) {
+      return undefined;
+    }
     // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
     // completion value of an IIFE ending in a semicolon or a sourceMappingURL comment.
     // biome-ignore lint/security/noGlobalEval: legacy Decky plugin bundles are evaluated by contract.
@@ -251,6 +359,7 @@ export class PluginLoader {
     const options: LoaderApiOptions = {
       origin: this.deps.origin,
       getToken: this.deps.getToken,
+      openPicker: this.deps.openPicker,
     };
     return factory(createLegacyPluginApi(this.deps.router, summary.name, options));
   }

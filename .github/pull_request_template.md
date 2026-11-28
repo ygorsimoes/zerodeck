@@ -45,13 +45,15 @@
 - [ ] 🐳 **Docker / CI:** `just ci` passes (when `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or `.github/**` changed)
 - [ ] 🛡️ **Safety & Licensing:** Any `unsafe` code is minimized and documented with `// SAFETY:` invariants; clean-room **MIT** boundaries are strictly respected (no GPL code copied)
 
-## 📸 Evidence (Steam Deck, logs, benchmarks)
+## 📸 Optional on-device evidence
 
 <!--
-  CI proves the code and the update path on a generic Linux VM. For a change that alters behavior on
-  the device, attach what the reviewer needs to see it working: a screenshot or recording from a
-  Steam Deck, `journalctl -u zerodeck` output, or benchmark numbers. State the Steam/SteamOS build.
-  Say "not applicable" for changes with no on-device effect.
+  CI is the primary evidence: `just check` (or `just ci` for infrastructure changes) must pass, and
+  the required checks must be green on this commit. Steam Deck / SteamOS validation is optional.
+  If you ran the change on a real device, note what you tested and attach evidence (screenshots,
+  `journalctl -u zerodeck` output, measurements, Steam/SteamOS build). A reviewer may ask for
+  specific on-device evidence for this change; otherwise CI is sufficient.
 -->
 
-- [ ] Evidence attached (or not applicable): 
+- On-device validation (optional):
+- Steam/SteamOS build and what was tested:

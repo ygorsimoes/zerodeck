@@ -39,7 +39,6 @@ setup:
 [group('dev')]
 check:
     {{ dev }} just _check
-
 # Everything CI runs except fuzzing and coverage: check + Python matrix + infra lint + smoke +
 # root-only tests
 [group('dev')]
@@ -53,7 +52,7 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _fmt-check _clippy _doc _py-lint _fe-lint
+    {{ dev }} just _fmt-check _clippy _doc _py-lint _fe-deps _fe-lint
 
 # Run every test suite (Rust, Python worker host, frontend)
 [group('dev')]
@@ -100,7 +99,7 @@ check-python:
 # Frontend: biome, tsc, build, tests
 [group('checks')]
 check-frontend:
-    {{ dev }} just _fe-lint _fe-build _fe-test
+    {{ dev }} just _fe-deps _fe-lint _fe-build _fe-test
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
@@ -121,6 +120,16 @@ py-matrix:
 check-release:
     {{ dev }} just _release-scripts
 
+# Release version markers: manifests, Dockerfile, Python, frontend and both Rust lockfiles agree
+[group('checks')]
+check-release-versions:
+    {{ dev }} just _check-release-versions
+
+# After a manual version change: rewrite local crate versions in Cargo.lock and fuzz/Cargo.lock
+[group('checks')]
+sync-release-locks:
+    python3 deploy/update/tests/release-versions.py sync
+
 # Boot a disposable Linux/systemd VM and run the updater crash/rollback gate:
 #   just test-updater-vm <image> <ssh-key> <ssh-user> <manual> <managed> [<candidate>]
 # Runs on this host (it needs qemu-system-x86_64, qemu-img and the caller's image); exits 77 with
@@ -132,8 +141,8 @@ test-updater-vm image ssh_key ssh_user manual managed candidate="-":
 
 # Run the updater VM gate against the pinned Arch cloud image (needs KVM, qemu, cloud-image-utils)
 [group('checks')]
-test-updater-vm-ci dist_dir tag candidate:
-    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}"
+test-updater-vm-ci dist_dir tag candidate candidate_sha256="":
+    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}" "{{ candidate_sha256 }}"
 
 # Install the Linux CI runner's QEMU tools and allow the runner to open KVM.
 [group('checks')]
@@ -149,10 +158,10 @@ _setup-vm-ci:
     sudo udevadm control --reload-rules
     sudo udevadm trigger --name-match=kvm
 
-# Build a managed archive of a newer version (a second image build) for the VM update scenarios
+# Build an archive of another version (a second image build) for the VM update scenarios
 [group('checks')]
-build-vm-candidate version out_dir:
-    bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}"
+build-vm-candidate version out_dir mode="managed":
+    bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}" "{{ mode }}"
 
 # Verify the exact published Stable candidate in a Linux VM and write its attestation predicate.
 [group('checks')]
@@ -242,10 +251,22 @@ dist tag image="zerodeck:runtime":
 [group('runtime')]
 perf:
     just _perf
+
+# Measure a controlled workload: one Python worker under repeated RPCs (latency, RSS, descriptors).
+# Run with ZERODECK_NATIVE=1 for host-representative numbers.
+[group('runtime')]
+perf-workload:
+    just _perf-workload
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('runtime')]
 dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
+
+# Smoke the packaged runtime image (frontend, Python worker, authenticated endpoints) and validate
+# the release archives built from that same image
+[group('runtime')]
+check-runtime tag image="zerodeck:runtime":
+    just _check-runtime "{{ tag }}" "{{ image }}"
 
 # Validate the exact bytes of a release archive, its checksums and the failure/retry boundaries
 [group('runtime')]
@@ -286,13 +307,110 @@ _perf:
     bash deploy/perf/measure.sh target/release/zerodeckd
 
 [private]
+_perf-workload:
+    cargo build --release --locked -p zerodeckd
+    python3 deploy/perf/workload.py target/release/zerodeckd
+
+[private]
 _test-release-package archive:
     bash deploy/update/tests/release.sh "{{ archive }}"
+
+# The image must already be built and tagged; CI builds it in the required `docker` job.
+[private]
+_check-runtime tag image:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base="http://127.0.0.1:${ZERODECK_PORT:-1337}"
+    expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
+    # A disposable home writable by the image's own unprivileged user. A checkout directory owned by
+    # the runner would still pass /healthz but every worker would fail to create its settings.
+    work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-runtime.XXXXXX")"
+    # The compose service mounts this instead of the checkout's `.dev-homebrew`.
+    export ZERODECK_RUNTIME_HOME="${work}/homebrew"
+    plugin="${ZERODECK_RUNTIME_HOME}/plugins/ci-echo-smoke"
+    uid="$(docker run --rm --entrypoint id "{{ image }}" -u)"
+    # The home belongs to the image user, so only root (inside a throwaway container) can remove
+    # entries there. Everything runs with `set +e` and the original status is re-raised, so cleanup
+    # can never turn a passing smoke into a failure.
+    remove_home_path() {
+        docker run --rm --user 0 --volume "${work}:/bootstrap" --entrypoint rm \
+            "{{ image }}" -rf "$1" >/dev/null 2>&1 || true
+    }
+    cleanup() {
+        local status=$?
+        set +e
+        docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1
+        if [[ "${status}" -ne 0 ]]; then
+            echo "error: the packaged runtime check failed; container log follows" >&2
+            cat "${work}/daemon.log" >&2
+        fi
+        docker compose down --timeout 5 >/dev/null 2>&1
+        remove_home_path /bootstrap/homebrew
+        rm -rf "${work}"
+        exit "${status}"
+    }
+    trap cleanup EXIT
+    install_fixture() {
+        local fixture="$1"
+        remove_home_path /bootstrap/homebrew/plugins/ci-echo-smoke
+        rm -rf "${plugin}"
+        # Copy as root: after the first run the home belongs to the image user, not the runner.
+        docker run --rm --user 0 \
+            --volume "${work}:/bootstrap" \
+            --volume "${PWD}/deploy/update/tests/fixtures:/fixtures:ro" \
+            --entrypoint cp "{{ image }}" -a "/fixtures/${fixture}" \
+            /bootstrap/homebrew/plugins/ci-echo-smoke
+        # The daemon runs as the image user and must own its home tree.
+        docker run --rm --user 0 --volume "${work}:/bootstrap" \
+            --entrypoint chown "{{ image }}" -R "${uid}:${uid}" /bootstrap/homebrew
+    }
+    start_daemon() {
+        docker compose up -d --no-build --wait --wait-timeout 90 zerodeckd
+    }
+    stop_daemon() {
+        docker compose down --timeout 5 >/dev/null
+    }
+    # Run the pinned Node from the same Dockerfile line the build uses, in the daemon's network
+    # namespace, so the smoke talks to the real loopback service without a host Node install.
+    smoke() {
+        local network="container:$(docker compose ps -q zerodeckd)"
+        docker run --rm --network "${network}" \
+            --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
+            --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
+    }
+    node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
+    [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
+    mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
+
+    install_fixture ci-echo
+    start_daemon
+    smoke ok
+    stop_daemon
+
+    install_fixture ci-echo-failing
+    start_daemon
+    smoke fail
+    stop_daemon
+
+    just _dist all "{{ tag }}" "{{ image }}"
+    image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
+    case "${image_arch}" in
+        amd64) arch_name=x86_64 ;;
+        arm64) arch_name=aarch64 ;;
+        *) arch_name="${image_arch}" ;;
+    esac
+    just _test-release-package "dist/zerodeck-{{ tag }}-linux-${arch_name}.tar.gz"
+    if [[ "${arch_name}" == "x86_64" ]]; then
+        just _test-release-package "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+        just verify-managed-image "{{ image }}" "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+    else
+        echo "warning: the managed archive is only built for linux-x86_64; skipping it on ${arch_name}"
+    fi
 
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-lint _fe-build _fe-test _release-scripts
+_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-deps _fe-lint _fe-build _fe-test _release-scripts
 
 [private]
 _fmt: _fe-deps
@@ -328,12 +446,17 @@ _test-privileged:
 [private]
 _release-scripts:
     bash deploy/update/tests/release-fixture.sh
+    bash deploy/update/tests/release-versions.sh
     bash deploy/update/tests/bootstrap.sh
     bash deploy/update/tests/publish.sh
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh
     just _test-updater-vm-selftest
+
+[private]
+_check-release-versions:
+    bash deploy/update/tests/release-versions.sh
 
 [private]
 _test-updater-vm image ssh_key ssh_user manual managed candidate:
@@ -436,16 +559,16 @@ _fe-deps:
     pnpm install --frozen-lockfile --config.confirmModulesPurge=false
 
 [private]
-_fe-lint: _fe-deps
+_fe-lint:
     pnpm --dir frontend exec biome check .
     pnpm --dir frontend exec tsc --noEmit
 
 [private]
-_fe-build: _fe-deps
+_fe-build:
     pnpm --dir frontend build
 
 [private]
-_fe-test: _fe-deps
+_fe-test:
     node --test frontend/tests/
 
 [private]

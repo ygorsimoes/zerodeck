@@ -242,8 +242,6 @@ fixture_release_assets() {
     cp "${FIXTURE_REPO_ROOT}/deploy/update/bootstrap.sh" "${manual}/bootstrap.sh"
     fixture_trusted_root "${manual}/trusted-root.json"
     cp "${FIXTURE_REPO_ROOT}/deploy/update/RELEASE.md" "${manual}/docs/RELEASE.md"
-    cp "${FIXTURE_REPO_ROOT}/deploy/update/COMPATIBILITY.md" \
-        "${manual}/docs/COMPATIBILITY.md"
     cp "${FIXTURE_REPO_ROOT}/LICENSE" "${FIXTURE_REPO_ROOT}/README.md" "${manual}/"
     printf '{"schema":1,"build_id":"%s","version":"%s"}\n' "${build_id}" "${version}" \
         >"${manual}/release.json"

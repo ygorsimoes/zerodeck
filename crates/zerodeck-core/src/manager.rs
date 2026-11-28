@@ -6,11 +6,11 @@ use std::sync::Mutex;
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 use tracing::warn;
-use zerodeck_platform::{PlatformError, PlatformPaths, SafePath, lock_unpoisoned};
+use zerodeck_platform::{PlatformError, PlatformPaths, PrivilegeTarget, SafePath, lock_unpoisoned};
 use zerodeck_plugin_host::{
     HostError, PluginEvent, PluginSpawnSpec, PluginState, PluginSupervisor, SupervisorConfig,
 };
-use zerodeck_protocol::PluginLoadType;
+use zerodeck_protocol::{PluginLoadType, PluginManifest};
 
 use crate::blocking::run_blocking;
 use crate::discovery::discover_single_plugin;
@@ -415,6 +415,13 @@ impl PluginManager {
 
         let _lifecycle = self.lifecycle_lock.lock().await;
         let existing = self.find_plugin(&staged.manifest().name);
+        if let Some(error) = privileged_administration_error(
+            Self::process_is_root(),
+            existing.as_ref().map(|plugin| &plugin.manifest),
+            staged.manifest(),
+        ) {
+            return Err(error);
+        }
         let plugins_dir = self.paths.plugins_dir();
         let target_dir_name = match &existing {
             Some(plugin) => plugin.directory.clone(),
@@ -477,6 +484,13 @@ impl PluginManager {
         let plugin = self
             .find_plugin(plugin_name)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_name.to_owned())))?;
+        if let Some(error) = privileged_administration_error(
+            Self::process_is_root(),
+            Some(&plugin.manifest),
+            &plugin.manifest,
+        ) {
+            return Err(error);
+        }
 
         shutdown_worker_if_present(&self.supervisor, &plugin.manifest.name, true).await?;
 
@@ -769,6 +783,17 @@ impl PluginManager {
 
     fn clear_failure_reason(&self, plugin_name: &str) {
         lock_unpoisoned(&self.failure_reasons).remove(plugin_name);
+    }
+
+    fn process_is_root() -> bool {
+        #[cfg(unix)]
+        {
+            zerodeck_platform::current_process_identity().euid == 0
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     fn spawn_spec_for(&self, plugin: &DiscoveredPlugin) -> PluginSpawnSpec {
@@ -1064,4 +1089,71 @@ fn strip_name_from_array_key(map: &mut Map<String, Value>, key: &str, name: &str
     let before = items.len();
     items.retain(|entry| entry.as_str() != Some(name));
     items.len() != before
+}
+
+/// Refuses privileged code changes through the authenticated interface when the daemon is root.
+///
+/// A `"root"` plugin is installed, replaced and removed only by the offline administrative command,
+/// so a caller that already passed the CSRF/auth checks still cannot escalate plugin code.
+fn privileged_administration_error(
+    daemon_is_root: bool,
+    existing: Option<&PluginManifest>,
+    incoming: &PluginManifest,
+) -> Option<CoreError> {
+    if !daemon_is_root {
+        return None;
+    }
+    let incoming_root = PrivilegeTarget::for_manifest(incoming) == PrivilegeTarget::Root;
+    let existing_root = existing
+        .is_some_and(|manifest| PrivilegeTarget::for_manifest(manifest) == PrivilegeTarget::Root);
+    (incoming_root || existing_root).then(|| CoreError::PluginAdministrationRequired {
+        name: incoming.name.clone(),
+    })
+}
+
+#[cfg(test)]
+mod administration_tests {
+    use super::{CoreError, privileged_administration_error};
+    use zerodeck_protocol::PluginManifest;
+
+    fn manifest(name: &str, root: bool) -> PluginManifest {
+        PluginManifest {
+            name: name.to_owned(),
+            author: "test".to_owned(),
+            flags: if root {
+                vec!["root".to_owned()]
+            } else {
+                Vec::new()
+            },
+            api_version: 1,
+        }
+    }
+
+    #[test]
+    fn a_non_root_daemon_keeps_the_normal_install_flow() {
+        assert!(privileged_administration_error(false, None, &manifest("P", true)).is_none());
+    }
+
+    #[test]
+    fn a_root_daemon_refuses_to_install_root_code_through_the_ui() {
+        let error = privileged_administration_error(true, None, &manifest("P", true))
+            .expect("root install must be refused");
+        assert!(matches!(
+            error,
+            CoreError::PluginAdministrationRequired { ref name } if name == "P"
+        ));
+    }
+
+    #[test]
+    fn a_root_daemon_refuses_to_replace_an_adopted_root_plugin() {
+        let existing = manifest("P", true);
+        assert!(
+            privileged_administration_error(true, Some(&existing), &manifest("P", false)).is_some()
+        );
+    }
+
+    #[test]
+    fn regular_plugins_stay_installable_by_a_root_daemon() {
+        assert!(privileged_administration_error(true, None, &manifest("P", false)).is_none());
+    }
 }

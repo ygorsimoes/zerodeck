@@ -16,6 +16,10 @@ export FIXTURE_RELEASES="${tmp}/releases.json"
 mkdir -p "${FIXTURE_PACKAGES}"
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.1.0 fixture-old 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.1.1 fixture-new 1 >/dev/null
+fixture_release_assets "${FIXTURE_PACKAGES}" 0.3.0 fixture-030 1 >/dev/null
+fixture_release_assets "${FIXTURE_PACKAGES}" 0.9.0 fixture-090 1 >/dev/null
+fixture_release_assets "${FIXTURE_PACKAGES}" 0.10.0 fixture-0100 1 >/dev/null
+fixture_release_assets "${FIXTURE_PACKAGES}" 0.2.0-rc.1 fixture-rc1 1 >/dev/null
 openssl genpkey -algorithm ed25519 -out "${tmp}/key.pem"
 openssl pkey -in "${tmp}/key.pem" -pubout -out "${tmp}/pub.pem" 2>/dev/null
 
@@ -50,7 +54,7 @@ case "$1/$2" in
         workflow="${!j}"
       fi
     done
-    [[ "${archive}" =~ /zerodeck-(v[0-9.]+)-linux-x86_64 ]] || exit 1
+    [[ "${archive}" =~ /zerodeck-(v[0-9][0-9A-Za-z.+-]*)-linux-x86_64 ]] || exit 1
     tag="${BASH_REMATCH[1]}"
     if [[ "${workflow}" == *"/qualify-stable.yml" ]]; then
       [[ " ${FIXTURE_QUALIFIED:-} " == *" ${tag} "* ]]
@@ -126,5 +130,61 @@ FIXTURE_QUALIFIED="v0.1.0" run_channels "${tmp}/mutable"
 [[ "$(document_field "${tmp}/mutable/stable.json" target)" == \
    "v0.1.0/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz" ]]
 [[ "$(document_field "${tmp}/mutable/testing.json" target)" == \
+   "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
+
+# Testing follows the release API order (newest publication first), not the text order of tags:
+# "v0.9.0" sorts after "v0.10.0" as a string, so a text sort would pick the older release.
+write_releases() {
+    cat >"${FIXTURE_RELEASES}"
+}
+
+write_releases <<'JSON'
+[
+  {"tag_name": "v0.10.0", "draft": false, "prerelease": false, "immutable": true},
+  {"tag_name": "v0.9.0", "draft": false, "prerelease": false, "immutable": true}
+]
+JSON
+FIXTURE_QUALIFIED="v0.9.0 v0.10.0" run_channels "${tmp}/two-digit"
+[[ "$(document_field "${tmp}/two-digit/testing.json" target)" == \
+   "v0.10.0/zerodeck-v0.10.0-linux-x86_64.managed.tar.gz" ]]
+
+# API order can also disagree with SemVer: v0.1.1 was published after v0.3.0.
+write_releases <<'JSON'
+[
+  {"tag_name": "v0.1.1", "draft": false, "prerelease": false, "immutable": true},
+  {"tag_name": "v0.3.0", "draft": false, "prerelease": false, "immutable": true}
+]
+JSON
+FIXTURE_QUALIFIED="v0.1.1" run_channels "${tmp}/api-order"
+[[ "$(document_field "${tmp}/api-order/testing.json" target)" == \
+   "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
+# Stable still follows SemVer when every candidate is qualified.
+FIXTURE_QUALIFIED="v0.1.1 v0.3.0" run_channels "${tmp}/stable-semver"
+[[ "$(document_field "${tmp}/stable-semver/stable.json" target)" == \
+   "v0.3.0/zerodeck-v0.3.0-linux-x86_64.managed.tar.gz" ]]
+
+# A prerelease may lead Testing (newest publication) but never Stable.
+write_releases <<'JSON'
+[
+  {"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true, "immutable": true},
+  {"tag_name": "v0.1.1", "draft": false, "prerelease": false, "immutable": true}
+]
+JSON
+FIXTURE_QUALIFIED="v0.1.1" run_channels "${tmp}/prerelease"
+[[ "$(document_field "${tmp}/prerelease/testing.json" target)" == \
+   "v0.2.0-rc.1/zerodeck-v0.2.0-rc.1-linux-x86_64.managed.tar.gz" ]]
+[[ "$(document_field "${tmp}/prerelease/stable.json" target)" == \
+   "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
+
+# Drafts and mutable releases are skipped even when they appear first in the API response.
+write_releases <<'JSON'
+[
+  {"tag_name": "v9.9.9", "draft": true, "prerelease": false, "immutable": true},
+  {"tag_name": "v8.8.8", "draft": false, "prerelease": false, "immutable": false},
+  {"tag_name": "v0.1.1", "draft": false, "prerelease": false, "immutable": true}
+]
+JSON
+FIXTURE_QUALIFIED="v0.1.1" run_channels "${tmp}/ineligible-first"
+[[ "$(document_field "${tmp}/ineligible-first/testing.json" target)" == \
    "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
 echo "update-channels tests passed"

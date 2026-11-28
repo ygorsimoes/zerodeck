@@ -121,8 +121,6 @@ if [[ "${mode}" == "manual" || "${mode}" == "all" ]]; then
     cp deploy/update/bootstrap.sh "${stage_manual}/bootstrap.sh"
     cp deploy/update/trusted-root.json "${stage_manual}/trusted-root.json"
     cp deploy/update/RELEASE.md "${stage_manual}/docs/RELEASE.md"
-    cp deploy/update/COMPATIBILITY.md "${stage_manual}/docs/COMPATIBILITY.md"
-    cp deploy/update/QUALIFICATION.md "${stage_manual}/docs/QUALIFICATION.md"
     cp docs/architecture/performance-budget.md "${stage_manual}/docs/PERFORMANCE.md"
     cp LICENSE README.md "${stage_manual}/"
     chmod 0755 "${stage_manual}/bin/zerodeckd" "${stage_manual}/bin/zerodeckctl" \

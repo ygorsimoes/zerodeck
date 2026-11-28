@@ -38,3 +38,4 @@ zerodeck-protocol.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+zip.workspace = true

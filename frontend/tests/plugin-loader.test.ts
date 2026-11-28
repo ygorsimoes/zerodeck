@@ -133,32 +133,26 @@ test('reload uses a fresh generation URL', async () => {
   assert.match(urls[1], /generation=1\.2\.3-1-1$/);
 });
 
-test('a load that finishes after disable is discarded and dismounted', async () => {
-  let resolveImport:
-    | ((value: { default?: () => { content: string; onDismount: () => void } }) => void)
-    | undefined;
-  const importPromise = new Promise<{
-    default?: () => { content: string; onDismount: () => void };
-  }>((resolve) => {
+test('a load that finishes after disable never evaluates plugin code', async () => {
+  let resolveImport: ((value: { default?: () => { content: string } }) => void) | undefined;
+  const importPromise = new Promise<{ default?: () => { content: string } }>((resolve) => {
     resolveImport = resolve;
   });
-  let dismounts = 0;
+  let factories = 0;
   const { loader } = loaderFor(() => importPromise);
 
   const firstLoad = loader.sync([summary()]);
   await loader.sync([summary({ disabled: true })]);
   resolveImport?.({
-    default: () => ({
-      content: 'late',
-      onDismount: () => {
-        dismounts += 1;
-      },
-    }),
+    default: () => {
+      factories += 1;
+      return { content: 'late' };
+    },
   });
   await firstLoad;
 
   assert.equal(loader.plugins().length, 0);
-  assert.equal(dismounts, 1);
+  assert.equal(factories, 0, 'a disabled plugin must not run its stale factory');
 });
 
 test('legacy IIFE bundles may end with a semicolon and source map comment', async () => {
@@ -178,5 +172,166 @@ test('legacy IIFE bundles may end with a semicolon and source map comment', asyn
 
   await legacyLoader.sync([summary({ name: 'Old', version: null, load_type: 0 })]);
   assert.equal(legacyLoader.plugins()[0]?.definition.content, 'function');
+  assert.equal(loader.plugins().length, 0);
+});
+
+test('concurrent syncs initialise one plugin factory once', async () => {
+  const calls: string[] = [];
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { loader } = loaderFor(async (_url) => {
+    calls.push('import');
+    await gate;
+    return {
+      default: () => {
+        calls.push('factory');
+        return { content: 'ok' };
+      },
+    };
+  });
+
+  const first = loader.sync([summary()]);
+  const second = loader.sync([summary()]);
+  release?.();
+  await Promise.all([first, second]);
+
+  assert.deepEqual(calls, ['import', 'factory']);
+  assert.equal(loader.plugins().length, 1);
+});
+
+test('a plugin disabled while importing never runs its factory', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'late' };
+      },
+    };
+  });
+
+  const pending = loader.sync([summary()]);
+  await loader.sync([summary({ disabled: true })]);
+  release?.();
+  await pending;
+
+  assert.equal(factories, 0, 'the stale import must not evaluate plugin code');
+  assert.equal(loader.plugins().length, 0);
+});
+
+test('disposing the loader cancels an in-flight load and drops its listeners', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'late' };
+      },
+    };
+  });
+
+  const pending = loader.sync([summary()]);
+  loader.dispose();
+  release?.();
+  await pending;
+
+  assert.equal(factories, 0, 'a disposed loader must not run a stale factory');
+  assert.equal(loader.plugins().length, 0);
+  assert.deepEqual(loader.pluginSummaries(), []);
+});
+
+test('legacy plugins can open the picker through their compatibility API', async () => {
+  const { router } = loaderFor(async () => ({ default: () => ({}) }));
+  const requests: unknown[] = [];
+  const loader = new PluginLoader({
+    origin: 'http://127.0.0.1:1337',
+    router,
+    getToken: () => 'tok',
+    openPicker: async (request) => {
+      requests.push(request);
+      return { path: '/home/deck/plugin.zip', realpath: '/home/deck/plugin.zip' };
+    },
+    importModule: async () => {
+      throw new Error('unexpected ESM import');
+    },
+    fetchText: async () =>
+      '((api) => ({ content: api.openFilePicker("/home/deck", true).then((r) => r.path) }))',
+  });
+
+  await loader.sync([summary({ name: 'Old', version: null, load_type: 0 })]);
+  const result = await (loader.plugins()[0]?.definition.content as Promise<string>);
+  assert.equal(result, '/home/deck/plugin.zip');
+  assert.deepEqual(requests, [
+    {
+      select: 0,
+      startPath: '/home/deck',
+      includeFiles: true,
+      includeFolders: true,
+      filter: undefined,
+      extensions: undefined,
+      showHiddenFiles: undefined,
+      allowAllFiles: undefined,
+      max: undefined,
+    },
+  ]);
+});
+
+test('applying a snapshot is immediate while its imports are still running', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return { default: () => ({ content: 'late' }) };
+  });
+
+  const applied = loader.applyInventory([summary()]);
+  // The desired state is visible before the import finishes, so a later event is not blocked.
+  assert.deepEqual(
+    loader.pluginSummaries().map((item) => item.name),
+    ['Demo'],
+  );
+  assert.equal(loader.plugins().length, 0);
+
+  release?.();
+  await applied;
+  assert.equal(loader.plugins().length, 1);
+});
+
+test('a disable event wins over an import that is still running', async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    await gate;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'stale' };
+      },
+    };
+  });
+
+  const first = loader.applyInventory([summary()]);
+  const disabled = loader.applyInventory([summary({ disabled: true })]);
+  release?.();
+  await Promise.all([first, disabled]);
+
+  assert.equal(factories, 0, 'disabled plugin code must never evaluate');
   assert.equal(loader.plugins().length, 0);
 });

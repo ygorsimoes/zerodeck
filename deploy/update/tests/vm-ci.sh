@@ -5,8 +5,8 @@
 #
 # Needs qemu-system-x86_64, qemu-img, cloud-localds (cloud-image-utils), curl, ssh-keygen and the
 # archives written by `just dist <tag>` plus a newer managed archive from `just build-vm-candidate`. The image digest is pinned here and verified before use.
-# This is a generic systemd VM, not SteamOS: it proves update, rollback and crash recovery, while
-# SteamOS-specific persistence is recorded separately in COMPATIBILITY.md.
+# This is a generic systemd VM, not SteamOS: it proves update, rollback and crash recovery.
+# SteamOS-specific persistence differs on a real device and is not an automated gate.
 set -euo pipefail
 
 IMAGE_URL="https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x86_64-cloudimg-20261115.625457.qcow2"
@@ -21,12 +21,16 @@ dist="$1"
 tag="$2"
 candidate="$3"
 candidate_digest=()
-if [[ $# -eq 4 ]]; then
+if [[ $# -eq 4 && -n "$4" ]]; then
     candidate_digest=(--candidate-sha256 "$4")
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-vm-ci.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
+work_dir_args=()
+if [[ -n "${ZERODECK_VM_WORK_DIR:-}" ]]; then
+    work_dir_args=(--work-dir "${ZERODECK_VM_WORK_DIR}")
+fi
 
 curl --fail --silent --show-error --location --retry 3 --output "${work}/base.qcow2" "${IMAGE_URL}"
 printf '%s  %s\n' "${IMAGE_SHA256}" "${work}/base.qcow2" | sha256sum --check --status || {
@@ -49,5 +53,6 @@ bash "${here}/vm.sh" \
     --manual "${dist}/zerodeck-${tag}-linux-x86_64.tar.gz" \
     --managed "${dist}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" \
     --candidate "${candidate}" "${candidate_digest[@]}" \
+    "${work_dir_args[@]}" \
     --accel kvm \
     --qemu-arg -drive --qemu-arg "file=${work}/seed.img,if=virtio,format=raw,readonly=on"

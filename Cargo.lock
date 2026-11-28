@@ -2666,6 +2666,7 @@ dependencies = [
  "zerodeck-core",
  "zerodeck-platform",
  "zerodeck-protocol",
+ "zip",
 ]
 
 [[package]]

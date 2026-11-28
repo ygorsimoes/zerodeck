@@ -1411,7 +1411,9 @@ prepare_release_inputs() {
                 :
             else
                 candidate_sha256=""
-                log "warning: ${sha256sums} does not cover the candidate; computing its digest"
+                # Without a digest the candidate identity is unverified. A manifest that omits it
+                # is a configuration error, not a warning: an altered archive must fail before boot.
+                die "${sha256sums} does not cover the candidate $(basename "${candidate}"); pass --candidate-sha256"
             fi
         fi
     else
@@ -1631,12 +1633,37 @@ for mode, name in (("managed", "fixture.managed.tar.gz"), ("manual", "fixture.ta
             add(prefix + "systemd/zerodeck-check.service", b"# fixture\n")
             add(prefix + "systemd/zerodeck-check.timer", b"# fixture\n")
             add(prefix + "docs/RELEASE.md", b"# fixture\n")
-            add(prefix + "docs/COMPATIBILITY.md", b"# fixture\n")
             add(prefix + "LICENSE", b"fixture\n")
             add(prefix + "README.md", b"# fixture\n")
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
     with open(os.path.join(root, name + ".sha256"), "w", encoding="utf-8") as handle:
         handle.write(digest + "\n")
+
+# Extra managed generations for the candidate refusals: one genuinely newer, one a different
+# digest that still claims the installed version.
+for name, version, build in (
+    ("candidate.managed.tar.gz", "0.2.0", "candidate-build"),
+    ("same-version.managed.tar.gz", "0.1.0", "same-version-build"),
+):
+    with tarfile.open(os.path.join(root, name), "w:gz") as archive:
+        def add_dir(entry):
+            info = tarfile.TarInfo(entry)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            archive.addfile(info)
+
+        def add(entry, data, mode=0o644):
+            info = tarfile.TarInfo(entry)
+            info.size = len(data)
+            info.mode = mode
+            archive.addfile(info, io.BytesIO(data))
+
+        for directory in ("bin", "python", "frontend"):
+            add_dir(directory)
+        add("release.json", json.dumps({"schema": 1, "version": version, "build_id": build}).encode())
+        add("bin/zerodeckd", b"#!/bin/sh\nexit 0\n", 0o755)
+        add("python/host.py", b"# fixture\n")
+        add("frontend/index.js", b"export default {};\n")
 PY
     local manual_sha managed_sha
     manual_sha="$(sha256_file "${tmp}/assets/fixture.tar.gz")"
@@ -1843,6 +1870,63 @@ SCRIPT
         echo "self-test: convert run left a temporary work directory behind" >&2
         exit 1
     fi
+
+    # The CI path always supplies a candidate; the refusals below must fire before QEMU starts.
+    qemu_count="$(wc -l <"${VM_SELFTEST_LOG}.qemu" 2>/dev/null || echo 0)"
+    wrong_manifest="${tmp}/wrong-manifest.txt"
+    printf '%s  %s\n%s  %s\n%s  %s\n' \
+        "${manual_sha}" "$(basename "${tmp}/assets/fixture.tar.gz")" \
+        "${managed_sha}" "$(basename "${tmp}/assets/fixture.managed.tar.gz")" \
+        "$(printf '0%.0s' {1..64})" "candidate.managed.tar.gz" >"${wrong_manifest}"
+    expect_status 1 candidate-corrupt-manifest \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --sha256sums "${wrong_manifest}" \
+        --candidate "${tmp}/assets/candidate.managed.tar.gz"
+    grep -q "candidate generation" "${tmp}/candidate-corrupt-manifest.log" || {
+        echo "self-test: a corrupt candidate manifest entry was accepted" >&2
+        cat "${tmp}/candidate-corrupt-manifest.log" >&2
+        exit 1
+    }
+    expect_status 1 candidate-same-version \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --candidate "${tmp}/assets/same-version.managed.tar.gz" \
+        --candidate-sha256 "$(sha256_file "${tmp}/assets/same-version.managed.tar.gz")"
+    grep -q "is not newer than installed" "${tmp}/candidate-same-version.log" || {
+        echo "self-test: a same-version candidate was not refused" >&2
+        cat "${tmp}/candidate-same-version.log" >&2
+        exit 1
+    }
+    expect_status 1 candidate-digest \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --candidate "${tmp}/assets/candidate.managed.tar.gz" \
+        --candidate-sha256 "$(printf '2%.0s' {1..64})"
+    grep -q "candidate generation" "${tmp}/candidate-digest.log" || {
+        echo "self-test: a tampered candidate digest was not refused" >&2
+        cat "${tmp}/candidate-digest.log" >&2
+        exit 1
+    }
+    expect_status 1 missing-checksums \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --sha256sums "${tmp}/missing/SHA256SUMS.txt"
+    # A manifest that does not name the candidate leaves its identity unverified: refuse instead of
+    # computing an unverifiable digest.
+    expect_status 1 candidate-not-verified \
+        bash "${SCRIPT_DIR}/vm.sh" "${common[@]}" \
+        --candidate "${tmp}/assets/candidate.managed.tar.gz"
+    grep -q "does not cover the candidate" "${tmp}/candidate-not-verified.log" || {
+        echo "self-test: a candidate missing from the manifest was accepted" >&2
+        cat "${tmp}/candidate-not-verified.log" >&2
+        exit 1
+    }
+    grep -q "checksum manifest not found" "${tmp}/missing-checksums.log" || {
+        echo "self-test: a missing checksum manifest was not refused" >&2
+        cat "${tmp}/missing-checksums.log" >&2
+        exit 1
+    }
+    [[ "$(wc -l <"${VM_SELFTEST_LOG}.qemu" 2>/dev/null || echo 0)" == "${qemu_count}" ]] || {
+        echo "self-test: a refused candidate started QEMU" >&2
+        exit 1
+    }
     printf 'self-test passed: qemu command, overlay, checksum refusal, convert mode and trap cleanup\n'
 }
 

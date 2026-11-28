@@ -5,7 +5,7 @@ import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
 
 interface SteamReactDom {
-  createRoot?: (container: Element) => { render: (node: unknown) => void };
+  createRoot?: (container: Element) => { render: (node: unknown) => void; unmount?: () => void };
 }
 
 export interface QamHostOptions {
@@ -19,11 +19,13 @@ export interface QamHostOptions {
 
 /**
  * Mounts the ZeroDeck panel as a page overlay. The Steam QAM tab adapter is intentionally separate:
- * it requires a hardware-qualified React tree patch, while this host works without Steam internals.
+ * it requires a React tree patch that this page-only host does not attempt.
  */
 export class QamHost {
   private readonly options: QamHostOptions;
   private mounted = false;
+  private container?: Element;
+  private root?: { render: (node: unknown) => void; unmount?: () => void };
 
   constructor(options: QamHostOptions) {
     this.options = options;
@@ -39,7 +41,9 @@ export class QamHost {
     const container = document.createElement('div');
     container.id = 'zerodeck-qam-host';
     document.body.appendChild(container);
+    this.container = container;
     const root = reactDom.createRoot(container);
+    this.root = root;
     root.render(
       createElement(QamApp, {
         router: this.options.router,
@@ -52,6 +56,21 @@ export class QamHost {
     window.addEventListener('keydown', this.onKeyDown);
     this.mounted = true;
     return true;
+  }
+
+  /** Releases the container, listener and React root so a retried mount starts clean. */
+  unmount(): void {
+    if (!this.mounted) return;
+    window.removeEventListener('keydown', this.onKeyDown);
+    try {
+      this.root?.unmount?.();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] QAM unmount failed', err);
+    }
+    this.container?.remove();
+    this.container = undefined;
+    this.root = undefined;
+    this.mounted = false;
   }
 
   private readonly onKeyDown = (event: KeyboardEvent) => {

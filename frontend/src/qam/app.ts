@@ -13,15 +13,6 @@ export interface QamAppProps {
   onReady?: () => void;
 }
 
-interface PluginSummaryLike {
-  name: string;
-  version?: string | null;
-  load_type: number;
-  disabled: boolean;
-  passive: boolean;
-  state: string;
-}
-
 async function fetchCefState(origin: string, token: string | undefined): Promise<string> {
   try {
     const headers: Record<string, string> = token ? { 'X-Decky-Auth': token } : {};
@@ -38,6 +29,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string | undefined>();
   const [cefState, setCefState] = useState('unknown');
+  const [busy, setBusy] = useState<string | undefined>();
   const [, setRevision] = useState(0);
 
   useEffect(
@@ -51,29 +43,30 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   useEffect(() => {
     const onToggle = () => setOpen((current) => !current);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
     window.addEventListener('zerodeck:qam-toggle', onToggle);
-    return () => window.removeEventListener('zerodeck:qam-toggle', onToggle);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('zerodeck:qam-toggle', onToggle);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   useEffect(() => {
-    setQuickAccessVisible(open);
+    const target = open
+      ? document.getElementById('zerodeck-qam-panel')
+      : document.querySelector('[data-testid="zerodeck-qam-toggle"]');
+    (target as HTMLElement | null)?.focus?.();
   }, [open]);
 
   useEffect(() => {
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-        if (!cancelled) await props.loader.sync(list);
-      } catch (err: unknown) {
-        console.warn('[ZeroDeck] QAM could not refresh plugins', err);
-      }
-    };
-    void refresh();
-    return () => {
-      cancelled = true;
-    };
-  }, [props.router, props.loader]);
+    // The loader in `index.ts` owns the inventory read; the panel renders whatever it publishes.
+    setQuickAccessVisible(open);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -105,30 +98,45 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       passive: summary.passive,
       content: definition?.content as QamPluginEntry['content'],
       error: errors.find((error) => error.name === summary.name)?.error,
+      failureReason: summary.failure_reason ?? null,
     };
   });
 
   const togglePlugin = async (plugin: QamPluginEntry) => {
+    setBusy(plugin.name);
     try {
       await props.router.call(
         plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
         plugin.name,
       );
-      const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      await props.loader.sync(list);
     } catch (err: unknown) {
       console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
+    } finally {
+      setBusy(undefined);
+      // The outcome may be indeterminate after a disconnect; the loader re-reads once.
+      props.loader.markInventoryStale();
     }
   };
 
   const reload = async (name: string) => {
+    setBusy(name);
     try {
       await props.router.call('loader/reload_plugin', name);
-      await props.loader.reload(name);
-      const list = await props.router.call<[], PluginSummaryLike[]>('loader/get_plugins');
-      await props.loader.sync(list);
     } catch (err: unknown) {
-      console.error(`[ZeroDeck] failed to reload ${name}`, err);
+      const passive =
+        props.loader.pluginSummaries().find((plugin) => plugin.name === name)?.passive === true ||
+        (err instanceof Error && err.name.includes('PassivePluginError'));
+      if (!passive) {
+        // Do not hide an RPC failure behind a local reload: the backend worker may still be the
+        // broken part, and re-reading the snapshot shows the real state.
+        console.error(`[ZeroDeck] reload failed for ${name}`, err);
+        props.loader.markInventoryStale();
+        return;
+      }
+      // Frontend-only plugins have no backend worker to reload; refresh the bundle locally.
+      await props.loader.reload(name);
+    } finally {
+      setBusy(undefined);
     }
   };
 
@@ -138,6 +146,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     selected,
     errors,
     cefState,
+    busy,
     onToggleOpen: () => setOpen((current) => !current),
     onSelect: setSelected,
     onTogglePlugin: (plugin) => {

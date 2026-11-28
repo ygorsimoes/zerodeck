@@ -30,6 +30,13 @@ The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_
 `webpackChunksteamui` before the loader is imported. If Steam's React globals cannot be found, it
 loads the dependency-free `frontend/fallback.js` banner and never reports the panel as ready.
 
+The injected page bootstrap keeps a per-page state (`window.__zerodeckBootstrap`) with `pending`,
+`loading`, `failed` and `active` phases. A new injection reuses only an `active` mount; a pending or
+failed attempt is replaced. Before the replacement bundle runs, the previous loader releases its
+socket, listeners, heartbeat, plugin bundles and React root. A loader script that never executed, or
+that threw before the panel committed, therefore cannot pin the page: the next injection retries
+`index.js?cef_attempt=<attempt>` in the same page.
+
 ## Bundle loading
 
 - ESM: `GET /plugins/<manifest.name>/dist/index.js?generation=<version>-<load_type>-<reload>`.
@@ -61,8 +68,14 @@ loads the dependency-free `frontend/fallback.js` banner and never reports the pa
 - `fetchNoCors` and `getExternalResourceURL`: authenticated `/fetch` proxy with `X-Decky-Header-*`
   translation.
 - `useQuickAccessVisible`, `routerHook`, `toaster`.
-- `openFilePicker` is declared but currently rejects with `UnsupportedFeatureError`; it is tracked
-  for the Quick Access Menu milestone.
+- `openFilePicker(select, startPath, includeFiles?, includeFolders?, filter?, extensions?, showHiddenFiles?, allowAllFiles?, max?)`
+  opens the clean-room picker: directories navigate through `utilities/filepicker`, JavaScript
+  `RegExp`/predicate filters run locally on returned entries, and a file or folder resolves
+  `{ path, realpath }`. Cancelling rejects with `AbortError`. Folder mode never resolves a file.
+  Legacy bundles get the same picker through their positional `openFilePicker` / `openFilePickerV2`;
+  a string display filter is not executed. The published `@decky/api` predicate is typed as
+  receiving a DOM `File`; ZeroDeck passes the daemon listing entry (`name`, `path`, `realpath`,
+  `isdir`, `size`, `modified`), so predicates that call `File` methods are not supported.
 
 Legacy bundles receive the matching `callPluginMethod` -> `loader/call_legacy_plugin_method`,
 `callServerMethod`, `fetchNoCors`, `routerHook`, `toaster` and tab-style helpers.
@@ -115,10 +128,12 @@ included in a ZeroDeck release archive.
 ## Quick Access Menu host
 
 The QAM host mounts `#zerodeck-qam-host` as a page overlay with Steam's ReactDOM. It lists enabled
-and disabled plugins, renders the selected plugin's `content`, calls `loader/enable_plugin` /
-`loader/disable_plugin`, reloads one plugin, shows load errors, and reports the CEF state. Opening
-it sets `useQuickAccessVisible` to true. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the
-panel, so it works before any Steam-internal React tree integration exists.
+and disabled plugins, renders the selected plugin's `content` inside an error boundary, labels
+backend and frontend failures separately, shows an action while it is in progress, calls
+`loader/enable_plugin` / `loader/disable_plugin`, reloads one plugin, shows load errors, and reports
+the CEF state. Opening it sets `useQuickAccessVisible` to true; Escape and the toggle button close
+it and restore focus. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the panel, so it works
+before any Steam-internal React tree integration exists.
 
 The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
 tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its
@@ -127,5 +142,5 @@ heartbeat for 30 s returns the supervisor to discovery.
 
 **Known limitation:** this is a page overlay, not a tab injected into Steam's internal
 QuickAccessMenuBrowserView React tree. The tab adapter needs the Steam module/scope resolution path
-described above and must be qualified on real SteamOS before it replaces the overlay. The overlay is
-the functional QAM surface for the experimental Phase 4 release.
+described above. It is a follow-up milestone, validated on a real device only if someone chooses to;
+it does not gate merges or releases. The overlay is the functional QAM surface today.

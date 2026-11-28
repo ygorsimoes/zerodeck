@@ -67,6 +67,22 @@ export ZERODECK_EXPECTED_BUILD_ID="${expected_build_id}"
 # The exact bytes that would be published (or were published) must match their checksum manifest.
 validate "${archive}" "${mode}"
 
+# A manual archive built before the hardware checklist was removed still validates: unknown docs
+# are allowed, only the documented required set is enforced.
+if [[ "${mode}" == "manual" ]]; then
+    legacy_dir="${tmp}/legacy-docs"
+    mkdir -p "${legacy_dir}"
+    legacy_archive="${legacy_dir}/${name}"
+    "${python}" "${tests_dir}/archive.py" mutate "${archive}" "${legacy_archive}" legacy-docs manual
+    write_checksums "${legacy_archive}"
+    if ! validate "${legacy_archive}" manual >"${tmp}/legacy-docs.log" 2>&1; then
+        echo "error: an older manual archive with legacy docs was rejected" >&2
+        cat "${tmp}/legacy-docs.log" >&2
+        exit 1
+    fi
+    echo "release archive valid with legacy docs: ${name}"
+fi
+
 if [[ "${validate_only}" -eq 1 ]]; then
     exit 0
 fi

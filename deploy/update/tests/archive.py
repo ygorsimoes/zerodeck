@@ -271,7 +271,6 @@ def validate_manual(archive: Path, members: dict[str, tarfile.TarInfo], handle: 
     require_file(members, f"{wrapper}/LICENSE")
     require_file(members, f"{wrapper}/README.md")
     require_file(members, f"{wrapper}/docs/RELEASE.md")
-    require_file(members, f"{wrapper}/docs/COMPATIBILITY.md")
     require_nonempty_tree(members, f"{wrapper}/python")
     require_nonempty_tree(members, f"{wrapper}/frontend")
     require_dir(members, f"{wrapper}/systemd")
@@ -399,6 +398,15 @@ def mutate(source: Path, destination: Path, kind: str, mode: str) -> None:
             info.size = 0
             info.mode = 0o644
             output.addfile(info, __import__("io").BytesIO(b""))
+        elif kind == "legacy-docs":
+            if mode != "manual":
+                fail("legacy docs only make sense for a manual archive")
+            prefix = next(iter({name.split("/", 1)[0] for name in members})) + "/"
+            extra = {
+                f"{prefix}docs/COMPATIBILITY.md": b"# legacy hardware checklist\n",
+                f"{prefix}docs/QUALIFICATION.md": b"# legacy qualification policy\n",
+            }
+            copy_members(handle, output, members, extra=extra)
         else:
             fail(f"unknown mutation: {kind}")
     handle.close()

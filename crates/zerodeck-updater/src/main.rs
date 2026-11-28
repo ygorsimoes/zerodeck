@@ -12,11 +12,12 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
-    APPLY_UNIT, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker, Catalog, Channel,
-    DAEMON_UNIT, GenerationId, GenerationStore, RecoveryMode, SelectionPolicy, StateStore,
-    SystemdService, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, apply_pending,
-    bootstrap_generation, confirm_bootstrap, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, prepare_bootstrap, recover, recover_before_boot, stage_release,
+    APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
+    Catalog, Channel, DAEMON_UNIT, GenerationId, GenerationStore, RecoveryMode, SelectionPolicy,
+    StateStore, SystemdService, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive,
+    adopt_plugin, apply_pending, bootstrap_generation, confirm_bootstrap, enqueue_rollback,
+    enqueue_upgrade, enqueue_upgrade_with_channel, prepare_bootstrap, recover, recover_before_boot,
+    stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -108,6 +109,26 @@ enum Command {
         /// Quarantined generation digest.
         digest: String,
     },
+    /// Root-only: verify a local plugin ZIP and publish it into a root-controlled plugin store.
+    ///
+    /// The authenticated UI cannot install, replace or remove privileged plugin code.
+    AdoptPlugin {
+        /// Root-controlled plugin store (the directory that contains `plugins/`).
+        #[arg(long)]
+        plugin_root: PathBuf,
+        /// Absolute path to the plugin ZIP.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Required SHA-256 of the archive.
+        #[arg(long)]
+        sha256: String,
+        /// Directory name inside the plugin store.
+        #[arg(long)]
+        directory: String,
+        /// Manifest `name` the archive must contain.
+        #[arg(long)]
+        expected_name: String,
+    },
     /// Internal: consume the single apply request (runs in `zerodeck-apply.service`).
     #[command(hide = true)]
     Apply,
@@ -170,6 +191,25 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         ),
         Command::Recover { discard_request } => run_recover(&cli.root, discard_request).await,
         Command::Unquarantine { digest } => run_unquarantine(&cli.root, &digest),
+        Command::AdoptPlugin {
+            plugin_root,
+            archive,
+            sha256,
+            directory,
+            expected_name,
+        } => {
+            run_adopt_plugin(
+                &cli.root,
+                AdoptPluginRequest {
+                    plugin_root,
+                    archive,
+                    sha256,
+                    directory,
+                    expected_name,
+                },
+            )
+            .await
+        }
         Command::Apply => run_apply(&cli.root).await,
         Command::RecoverAfterApply => {
             let (store, state, service) = open_runtime(&cli.root)?;
@@ -597,6 +637,20 @@ fn looks_like_path(token: &str) -> bool {
         || token.starts_with("../")
         || token.starts_with("~/")
         || token.starts_with("<root>")
+}
+
+async fn run_adopt_plugin(root: &Path, request: AdoptPluginRequest) -> Result<(), UpdateError> {
+    // The exclusive lock serializes adoption with update, rollback and activation.
+    let store = GenerationStore::new(root)?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let service = managed_service()?;
+    let active = service.is_active().await?;
+    let outcome = adopt_plugin(&request, Some(root), active)?;
+    println!(
+        "adopted: name={} directory={} sha256={} replaced={}",
+        outcome.name, outcome.directory, outcome.sha256, outcome.replaced
+    );
+    Ok(())
 }
 
 fn open_runtime(root: &Path) -> Result<(GenerationStore, StateStore, SystemdService), UpdateError> {

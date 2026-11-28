@@ -30,6 +30,22 @@ runs:
         echo "uid=$(id -u)" >> "${GITHUB_OUTPUT}"
         echo "gid=$(id -g)" >> "${GITHUB_OUTPUT}"
 
+    - name: Resolve build cache scopes
+      id: cache
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        # One scope per stage. The fuzz image reuses the dev layers; dev must not list its own
+        # scope twice, which imported the same cache object twice on every build.
+        scopes="type=gha,scope=toolchain-${TARGET}"
+        if [[ "${TARGET}" != "dev" ]]; then
+          scopes+=$'\n'"type=gha,scope=toolchain-dev"
+        fi
+        echo "from<<EOF" >> "${GITHUB_OUTPUT}"
+        echo "${scopes}" >> "${GITHUB_OUTPUT}"
+        echo "EOF" >> "${GITHUB_OUTPUT}"
+
     - name: Restore cargo caches
       if: inputs.cargo-cache != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -56,7 +72,5 @@ runs:
         build-args: |
           DEV_UID=${{ steps.prep.outputs.uid }}
           DEV_GID=${{ steps.prep.outputs.gid }}
-        cache-from: |
-          type=gha,scope=toolchain-dev
-          type=gha,scope=toolchain-${{ inputs.target }}
+        cache-from: ${{ steps.cache.outputs.from }}
         cache-to: type=gha,mode=max,scope=toolchain-${{ inputs.target }},ignore-error=true

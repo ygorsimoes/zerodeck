@@ -30,21 +30,28 @@ same test release automation runs before upload.
 
 1. **Release Please creates a draft.** `release-please-config.json` sets `"draft": true`. It still
    owns versions, the tag, and the changelog.
-2. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
+2. **The release branch gets synchronized lockfiles.** The same workflow runs
+   `deploy/update/tests/release-versions.py sync` against the generated branch and commits only the
+   local crate versions in `Cargo.lock` and `fuzz/Cargo.lock`. Release Please's `simple` strategy
+   does not update Rust lockfiles, so without this step the generated branch fails `cargo --locked`.
+   `just check-release-versions` fails on drift; `just sync-release-locks` reproduces the fix
+   locally. The push uses `RELEASE_PLEASE_TOKEN` because a `GITHUB_TOKEN` push would not start CI
+   for the updated release commit.
+3. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
    Release Please's `sha` output (or `GITHUB_SHA` on a push), checks out that commit, and verifies
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
    `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
-3. **Push the image, package by digest.** The runtime image is pushed once and every later step
+4. **Push the image, package by digest.** The runtime image is pushed once and every later step
    uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both assets from
    that image and writes `SHA256SUMS.txt`.
-4. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
+5. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
    attested with GitHub build provenance.
-5. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
+6. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
    the numeric release ID (from Release Please's `upload_url` or the releases list), refuses a
    published release, re-checks draft status before every asset mutation, uploads without a
    clobber, downloads every asset again, checks `SHA256SUMS.txt`, and rejects unexpected assets.
    Never use `releases/tags/<tag>` for a draft.
-6. **Publish the immutable release.** Only after step 5 and an explicit `gh attestation verify` for
+7. **Publish the immutable release.** Only after step 6 and an explicit `gh attestation verify` for
    both archives does the workflow publish that release ID. If the upload fails, the draft remains
    unpublished and can be retried by the same release ID. A failed retry never changes a published
    digest; once published, the script only verifies and refuses mismatches. Workflow concurrency
@@ -54,7 +61,7 @@ same test release automation runs before upload.
    `enabled: true`, and re-checks the published release's `immutable` field afterward. Configure
    `RELEASE_PLEASE_TOKEN` with admin read (or grant the release token that permission); the script
    fails clearly rather than publishing a mutable release.
-7. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
+8. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
    `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
    channel, re-verifies the archive digest, `release.json` and GitHub build provenance, and writes
    `stable.json` / `testing.json` plus a detached ed25519 signature to the `channels` branch.

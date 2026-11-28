@@ -121,6 +121,16 @@ py-matrix:
 check-release:
     {{ dev }} just _release-scripts
 
+# Release version markers: manifests, Dockerfile, Python, frontend and both Rust lockfiles agree
+[group('checks')]
+check-release-versions:
+    {{ dev }} just _check-release-versions
+
+# After a manual version change: rewrite local crate versions in Cargo.lock and fuzz/Cargo.lock
+[group('checks')]
+sync-release-locks:
+    python3 deploy/update/tests/release-versions.py sync
+
 # Boot a disposable Linux/systemd VM and run the updater crash/rollback gate:
 #   just test-updater-vm <image> <ssh-key> <ssh-user> <manual> <managed> [<candidate>]
 # Runs on this host (it needs qemu-system-x86_64, qemu-img and the caller's image); exits 77 with
@@ -328,12 +338,17 @@ _test-privileged:
 [private]
 _release-scripts:
     bash deploy/update/tests/release-fixture.sh
+    bash deploy/update/tests/release-versions.sh
     bash deploy/update/tests/bootstrap.sh
     bash deploy/update/tests/publish.sh
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh
     just _test-updater-vm-selftest
+
+[private]
+_check-release-versions:
+    bash deploy/update/tests/release-versions.sh
 
 [private]
 _test-updater-vm image ssh_key ssh_user manual managed candidate:

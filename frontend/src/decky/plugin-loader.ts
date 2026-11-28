@@ -68,6 +68,8 @@ export class PluginLoader {
   private readonly summaries = new Map<string, PluginSummary>();
   private readonly errors = new Map<string, string>();
   private readonly listeners = new Set<() => void>();
+  private readonly loadTokens = new Map<string, number>();
+  private nextLoadToken = 0;
   private generation = 0;
 
   constructor(deps: PluginLoaderDeps) {
@@ -134,8 +136,15 @@ export class PluginLoader {
 
   /** Loads or replaces one plugin, isolating failures to that plugin. */
   async loadPlugin(summary: PluginSummary): Promise<void> {
+    if (summary.disabled) {
+      this.unload(summary.name);
+      return;
+    }
     this.unload(summary.name);
     this.errors.delete(summary.name);
+    this.nextLoadToken += 1;
+    const token = this.nextLoadToken;
+    this.loadTokens.set(summary.name, token);
     try {
       const definition =
         summary.load_type === ESMODULE_V1
@@ -144,6 +153,18 @@ export class PluginLoader {
       if (!definition || typeof definition !== 'object') {
         throw new Error('plugin entry did not return an object');
       }
+      // The desired state may have changed while an import or a legacy fetch was in flight.
+      const desired = this.summaries.get(summary.name);
+      if (
+        this.loadTokens.get(summary.name) !== token ||
+        !desired ||
+        desired.disabled ||
+        desired.version !== summary.version ||
+        desired.load_type !== summary.load_type
+      ) {
+        definition.onDismount?.();
+        return;
+      }
       this.loaded.set(summary.name, {
         name: summary.name,
         version: summary.version ?? null,
@@ -151,14 +172,18 @@ export class PluginLoader {
         definition,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-      this.errors.set(summary.name, message);
-      this.deps.onError?.({ name: summary.name, error: message });
+      if (this.loadTokens.get(summary.name) === token) {
+        const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        this.errors.set(summary.name, message);
+        this.deps.onError?.({ name: summary.name, error: message });
+      }
     }
   }
 
   /** Unloads one plugin and calls its `onDismount` hook exactly once. */
   unload(name: string): void {
+    this.nextLoadToken += 1;
+    this.loadTokens.set(name, this.nextLoadToken);
     const existing = this.loaded.get(name);
     if (!existing) return;
     try {
@@ -213,12 +238,13 @@ export class PluginLoader {
       });
     const token = this.deps.getToken() ?? '';
     const source = await fetchText(url, { 'X-Decky-Auth': token });
-    // Decky evaluates the IIFE bundle as an expression and calls the returned factory with the
-    // legacy API object. Wrapping it in `return (...)` gives that expression semantics without a
-    // free-floating `eval`.
-    const factory = new Function(
-      `return (\n${source}\n);\n//# sourceURL=decky://zerodeck/legacy_plugin/${encodeURIComponent(summary.name)}/index.js`,
-    )() as (api: LegacyPluginApi) => PluginDefinition;
+    // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
+    // completion value of an IIFE ending in a semicolon or a sourceMappingURL comment.
+    // biome-ignore lint/security/noGlobalEval: legacy Decky plugin bundles are evaluated by contract.
+    const evaluate = globalThis.eval;
+    const factory = evaluate(
+      `${source}\n//# sourceURL=decky://zerodeck/legacy_plugin/${encodeURIComponent(summary.name)}/index.js`,
+    ) as (api: LegacyPluginApi) => PluginDefinition;
     if (typeof factory !== 'function') {
       throw new Error('legacy bundle did not evaluate to a plugin factory');
     }

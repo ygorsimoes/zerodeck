@@ -132,3 +132,51 @@ test('reload uses a fresh generation URL', async () => {
   assert.equal(urls.length, 2);
   assert.match(urls[1], /generation=1\.2\.3-1-1$/);
 });
+
+test('a load that finishes after disable is discarded and dismounted', async () => {
+  let resolveImport:
+    | ((value: { default?: () => { content: string; onDismount: () => void } }) => void)
+    | undefined;
+  const importPromise = new Promise<{
+    default?: () => { content: string; onDismount: () => void };
+  }>((resolve) => {
+    resolveImport = resolve;
+  });
+  let dismounts = 0;
+  const { loader } = loaderFor(() => importPromise);
+
+  const firstLoad = loader.sync([summary()]);
+  await loader.sync([summary({ disabled: true })]);
+  resolveImport?.({
+    default: () => ({
+      content: 'late',
+      onDismount: () => {
+        dismounts += 1;
+      },
+    }),
+  });
+  await firstLoad;
+
+  assert.equal(loader.plugins().length, 0);
+  assert.equal(dismounts, 1);
+});
+
+test('legacy IIFE bundles may end with a semicolon and source map comment', async () => {
+  const { loader, router } = loaderFor(async () => {
+    throw new Error('ESM import must not be used for legacy plugins');
+  });
+  const legacyLoader = new PluginLoader({
+    origin: 'http://127.0.0.1:1337',
+    router,
+    getToken: () => 'tok',
+    importModule: async () => {
+      throw new Error('unexpected ESM import');
+    },
+    fetchText: async () =>
+      '((api) => ({ content: typeof api.callPluginMethod }));\n//# sourceMappingURL=index.js.map\n',
+  });
+
+  await legacyLoader.sync([summary({ name: 'Old', version: null, load_type: 0 })]);
+  assert.equal(legacyLoader.plugins()[0]?.definition.content, 'function');
+  assert.equal(loader.plugins().length, 0);
+});

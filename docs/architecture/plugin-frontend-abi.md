@@ -35,9 +35,14 @@ documentation, not from copied loader code.
   `GET /plugins/<manifest.name>/<file>` (resolved inside `dist/` then `assets/`). Both are public
   GET routes behind the plugin `SafePath` jail; `data/` stays public for Decky parity.
 - The generation segment changes on plugin version, load type and explicit debug reload, so a
-  replaced bundle is never served from the dynamic-import cache.
+  replaced entry is never served from the dynamic-import cache. Relative chunks keep their
+  content-hashed names (`chunk-[hash].js` in the Vite profile); the strict harness rejects a plugin
+  that ships unhashed relative chunks because a stale chunk could survive an update.
 - A plugin failure is isolated: the loader records it, keeps other plugins loaded, and exposes the
-  error through `DeckyPluginLoader.loadErrors()`.
+  error through `DeckyPluginLoader.loadErrors()`. A load that finishes after its plugin was disabled
+  is discarded and dismounted instead of being inserted into the active list.
+- Legacy bundles are evaluated with indirect `eval` to preserve the completion value of an IIFE,
+  including a trailing semicolon and a source-map comment, matching the published Decky contract.
 
 ## `@decky/api` version 2
 

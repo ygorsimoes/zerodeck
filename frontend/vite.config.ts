@@ -76,6 +76,7 @@ export default defineConfig({
     rolldownOptions: {
       input: {
         index: resolve(import.meta.dirname, 'src/index.ts'),
+        bootstrap: resolve(import.meta.dirname, 'src/bootstrap.ts'),
         fallback: resolve(import.meta.dirname, 'src/fallback.ts'),
       },
       output: {

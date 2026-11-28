@@ -7,9 +7,9 @@ use std::future::Future;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Request, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::middleware;
-use axum::response::Json;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get, post};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -30,6 +30,13 @@ use crate::routes::static_files::handle_plugin_relative_file;
 use crate::routes::static_files::handle_static_file;
 use crate::state::AppState;
 use crate::ws::handle_ws_upgrade;
+
+/// Response header through which `/auth/token` advertises the daemon's WS replay capabilities.
+pub(crate) const CAPABILITIES_HEADER: &str = "x-zerodeck-capabilities";
+
+/// Capability value meaning `FULL_SYNC` replays are answered without ever executing a potentially
+/// mutating call twice.
+pub(crate) const FULL_SYNC_AT_MOST_ONCE_CAPABILITY: &str = "full-sync-at-most-once";
 
 /// Constructs the Axum [`Router`] with strict CORS, CSRF enforcement, and core endpoints.
 pub fn build_router(state: AppState) -> Router {
@@ -54,6 +61,8 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
+        .route("/cef/status", get(handle_cef_status))
+        .route("/cef/reset", post(handle_cef_reset))
         .route("/auth/token", get(handle_auth_token))
         .route("/ws", get(handle_ws_upgrade))
         .route("/fetch", any(crate::fetch::handle_fetch))
@@ -143,6 +152,46 @@ async fn handle_readyz(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn handle_auth_token(State(state): State<AppState>) -> String {
-    state.csrf_token().to_owned()
+/// Reports Steam integration health separately from daemon readiness.
+async fn handle_cef_status(State(state): State<AppState>) -> Response {
+    match state.cef_supervisor() {
+        Some(supervisor) => Json(supervisor.status()).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CEF supervisor is not running",
+        )
+            .into_response(),
+    }
+}
+
+/// Clears a persisted safe mode and resumes discovery.
+async fn handle_cef_reset(State(state): State<AppState>) -> Response {
+    match state.cef_supervisor() {
+        Some(supervisor) => {
+            let reset = supervisor.reset_safe_mode();
+            Json(json!({ "reset": reset, "status": supervisor.status() })).into_response()
+        }
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CEF supervisor is not running",
+        )
+            .into_response(),
+    }
+}
+
+/// Returns the daemon's CSRF token and advertises the WS replay capabilities negotiated before the
+/// frontend sends a `FULL_SYNC` replay.
+async fn handle_auth_token(State(state): State<AppState>) -> (HeaderMap, String) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static(CAPABILITIES_HEADER),
+        HeaderValue::from_static(FULL_SYNC_AT_MOST_ONCE_CAPABILITY),
+    );
+    // Only this endpoint needs the capability header to be readable from the Steam origin; keeping
+    // the CORS exposure local leaves `/fetch`'s upstream-header stripping untouched.
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CAPABILITIES_HEADER),
+    );
+    (headers, state.csrf_token().to_owned())
 }

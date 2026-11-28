@@ -5,7 +5,10 @@ This document defines the public wire, IPC, HTTP, and filesystem contracts requi
 ## 1. HTTP & WebSocket Server (`127.0.0.1:1337`)
 
 ### Authentication & CORS
-- `GET /auth/token` returns the daemon's ephemeral CSRF token (`text/plain`).
+- `GET /auth/token` returns the daemon's ephemeral CSRF token (`text/plain`) plus
+  `X-ZeroDeck-Capabilities: full-sync-at-most-once` and a matching
+  `Access-Control-Expose-Headers`, so the Steam-origin frontend can negotiate safe replay before
+  reconnecting.
 - Protected HTTP endpoints require header `X-Decky-Auth: <token>` (or `?auth=<token>` on `/ws` and `/fetch`).
 - `GET /readyz` requires `X-Decky-Auth` and returns `{"version", "build_id", "python_host_ready"}` without filesystem paths. It is the local activation readiness contract for the loader generation itself; unrelated plugin failures do not gate it. `GET /healthz` remains an unauthenticated liveness probe.
 - CORS origin allowlist: `https://steamloopback.host` with `allow_credentials = true`.
@@ -81,10 +84,25 @@ Server-to-client `EVENT` (`type: 5`) frames:
 If a plugin worker crashes or stops while a call is in flight (or is in `BackingOff`/`StartupTimeout`), the server responds with `DISCARD` (`2`) for that call ID.
 
 `FULL_SYNC` and `RECEIVED_RESPONSE` semantics (`WsSyncCache`, default capacity `256`, TTL `300 s`):
-- Inbound `CALL (0)` and `FULL_SYNC (4)` replays are keyed by `(session, call.id, call.route, canonical_args_json)`.
+- Every inbound call is keyed by `(session, call.id, call.route, canonical_args_json)`.
 - `session` comes from the optional `session` query parameter of the `/ws` upgrade (the frontend sends one `crypto.randomUUID()` per page load, stable across reconnects). It must be 1-64 characters of `[A-Za-z0-9-]`; any other value is rejected with `400 Bad Request` (after the auth check). Connections that omit it share one legacy namespace. This keeps a new page load, whose call ids restart at 1, from receiving another session's cached reply.
-- If an identical call is already in flight, the replay joins the active execution and receives its single result without spawning duplicate work.
-- If an identical call has completed and has not yet been acknowledged, the cached `REPLY`/`ERROR`/`DISCARD` frame is returned immediately without re-executing the call.
+- A `CALL (0)` is a new request: when no cache entry exists it executes. An explicit `CALL` is never
+  converted into a replay.
+- A `FULL_SYNC (4)` entry is a replay of a call the client already wrote to an earlier connection.
+  If an identical call is in flight, the replay joins that execution and receives its single result
+  without spawning duplicate work. If it completed and was not acknowledged, the cached
+  `REPLY`/`ERROR`/`DISCARD` frame is returned immediately without re-executing the call.
+- If the daemon has no recorded outcome (restart, TTL expiry, capacity eviction, or a
+  `RECEIVED_RESPONSE` acknowledgment), a replay executes only when its route is in the
+  side-effect-free allowlist: `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`, and
+  `loader/get_settings`. Every other route, including all plugin methods, is treated as potentially
+  mutating and answered with `ERROR (-1)` named `IndeterminateCallOutcome`, whose message says the
+  call may already have been applied. That error is not cached, so an explicit `CALL` with the same
+  id can still execute as a new request.
+- The frontend negotiates `full-sync-at-most-once` from `/auth/token` before replaying. Calls created
+  while the socket was down were never sent and go out as `CALL`, not as `FULL_SYNC`. When a daemon
+  does not advertise the capability, the frontend rejects locally the sent calls whose connection
+  dropped with `IndeterminateOutcomeError` instead of replaying them.
 - `RECEIVED_RESPONSE (3)` evicts completed cached entries matching `id` within the connection's session only.
 - Each inbound `CALL` and replayed call runs in its own spawned task so slow plugin calls never starve WebSocket keepalive `pong` handling.
 
@@ -93,6 +111,36 @@ Connection limits:
 - The server sends a WebSocket `ping` every 30 s (`ServerConfig::ws_ping_interval`); a client that has not answered the previous ping with a `pong` by the next one is disconnected. Browsers answer pings automatically.
 - Each connection runs at most 64 calls at once (`ServerConfig::ws_max_in_flight_calls`); up to 1024 more wait for a free slot (`ServerConfig::ws_max_queued_calls`). A `CALL`, or a message inside `FULL_SYNC`, that arrives while in-flight + queued calls are at that limit is answered immediately with `ERROR (-1)` named `TooManyPendingCalls`; the rest of a `FULL_SYNC` batch is still processed. Waiting calls never block the connection, so keepalive pongs and other frames keep flowing.
 - Clients reconnect with exponential backoff (1 s doubling up to 30 s, reset after a successful open) and fetch a fresh token from `/auth/token` before each attempt.
+
+### CEF Supervision
+
+Steam integration has its own lifecycle and never gates daemon liveness or the updater readiness contract.
+
+- `GET /cef/status` requires `X-Decky-Auth` and returns
+  `{state, reason, attempt, context, qam_ready, consecutive_failures, retry_in_ms}`. `state` is one
+  of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`, `safe_mode`, or
+  `disabled`. `/healthz` and `/readyz` keep their existing meaning in every state.
+- `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
+  `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
+- The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument
+  `{instance, context, attempt, qam_ready?}`. Only the current daemon instance, CEF target and
+  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. A confirmation
+  with `qam_ready: false` records liveness but keeps `bootstrapping`; only `qam_ready: true` after
+  the panel host commits enters `active`.
+- Active pages send `zerodeck/cef/heartbeat` with the same object every 10 s. A missing heartbeat
+  for 30 s returns the supervisor to discovery, which creates a fresh attempt after a page reload
+  or navigation. Heartbeats from a replaced attempt are rejected as stale.
+- The supervisor discovers the `GamepadUI` target at the loopback debugger URL, requires a loopback
+  `ws://` target on the same host and port as the configured debugger, and issues only
+  `Runtime.evaluate` with the bootstrap script. Discovery and injection are single-flight; a new
+  context cancels the previous attempt and creates a fresh one. The CDP deadline includes TCP
+  connect and the WebSocket handshake.
+- The injected `frontend/bootstrap.js` installs Steam's `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from
+  `webpackChunksteamui` before importing `index.js`. Without those globals it loads the
+  dependency-free `fallback.js` banner and never reports the panel as ready.
+- `bootstrapping` has a 10 s confirmation deadline. Failures use 1 s to 30 s exponential backoff;
+  three unexpected failures inside 60 s enter `safe_mode`, which is persisted in
+  `settings/cef-safe-mode.json` until `POST /cef/reset` or an operator removes the marker.
 
 ## 2. Plugin Backend IPC (JSON Lines over Unix Domain Socket / Inherited FD)
 

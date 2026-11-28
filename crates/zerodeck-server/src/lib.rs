@@ -21,9 +21,24 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    use zerodeck_protocol::{ProtocolError, WsClientMessage};
+    use std::sync::Arc;
+
+    use zerodeck_cef::{CefSupervisor, CefSupervisorConfig, CefTiming};
+    use zerodeck_protocol::{ProtocolError, WsCallPayload, WsClientMessage, WsServerMessage};
 
     use crate::{AppState, ServerConfig, build_router};
+
+    fn cef_supervisor() -> Arc<CefSupervisor> {
+        Arc::new(
+            CefSupervisor::new(CefSupervisorConfig {
+                daemon_instance: "daemon-test".to_owned(),
+                frontend_base_url: "http://127.0.0.1:1337".to_owned(),
+                timing: CefTiming::default(),
+                enabled: true,
+            })
+            .expect("build CEF supervisor"),
+        )
+    }
 
     #[tokio::test]
     async fn readyz_is_authenticated_and_reports_no_internal_paths() {
@@ -194,6 +209,178 @@ mod tests {
             .await
             .expect("call traversal plugin assets");
         assert_eq!(traversal_assets.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn readyz_json(app: &axum::Router, token: &str) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .header("X-Decky-Auth", token)
+                    .body(Body::empty())
+                    .expect("build /readyz"),
+            )
+            .await
+            .expect("call /readyz");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read /readyz");
+        serde_json::from_slice(&body).expect("readyz json")
+    }
+
+    #[tokio::test]
+    async fn cef_status_is_authenticated_and_does_not_change_readiness() {
+        let supervisor = cef_supervisor();
+        let state = AppState::builder(ServerConfig::default())
+            .cef_supervisor(Arc::clone(&supervisor))
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let app = build_router(state);
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/cef/status")
+                    .body(Body::empty())
+                    .expect("build /cef/status"),
+            )
+            .await
+            .expect("call unauthenticated /cef/status");
+        assert_eq!(unauthenticated.status(), StatusCode::FORBIDDEN);
+
+        let status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/cef/status")
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("build authenticated /cef/status"),
+            )
+            .await
+            .expect("call authenticated /cef/status");
+        assert_eq!(status.status(), StatusCode::OK);
+        let body = to_bytes(status.into_body(), 4096)
+            .await
+            .expect("read /cef/status");
+        let status: serde_json::Value = serde_json::from_slice(&body).expect("cef status json");
+        assert_eq!(status["state"], serde_json::json!("waiting_for_steam"));
+
+        let ready_before = readyz_json(&app, &token).await;
+        supervisor.enter_safe_mode("test safe mode");
+        let ready_after = readyz_json(&app, &token).await;
+        assert_eq!(ready_before, ready_after);
+
+        let safe_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/cef/status")
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("build /cef/status"),
+            )
+            .await
+            .expect("call /cef/status");
+        let body = to_bytes(safe_status.into_body(), 4096)
+            .await
+            .expect("read /cef/status");
+        let safe_status: serde_json::Value =
+            serde_json::from_slice(&body).expect("cef status json");
+        assert_eq!(safe_status["state"], serde_json::json!("safe_mode"));
+
+        let reset = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cef/reset")
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("build /cef/reset"),
+            )
+            .await
+            .expect("call /cef/reset");
+        assert_eq!(reset.status(), StatusCode::OK);
+        let body = to_bytes(reset.into_body(), 4096)
+            .await
+            .expect("read /cef/reset");
+        let reset: serde_json::Value = serde_json::from_slice(&body).expect("reset json");
+        assert_eq!(reset["reset"], serde_json::json!(true));
+        assert_eq!(
+            reset["status"]["state"],
+            serde_json::json!("waiting_for_steam")
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_cef_confirmation_rejects_a_stale_attempt() {
+        let state = AppState::builder(ServerConfig::default())
+            .cef_supervisor(cef_supervisor())
+            .build()
+            .expect("build app state");
+        let frame = crate::ws::dispatch::dispatch_call(
+            state,
+            WsCallPayload {
+                id: 3,
+                route: "zerodeck/cef/confirm".to_owned(),
+                args: vec![serde_json::json!({
+                    "instance": "other-daemon",
+                    "context": "1",
+                    "attempt": "stale",
+                    "qam_ready": false
+                })],
+            },
+        )
+        .await;
+        match frame {
+            WsServerMessage::Error { id, error } => {
+                assert_eq!(id, 3);
+                assert_eq!(error.name, "StaleCefConfirmation");
+            }
+            other => panic!("expected a stale confirmation error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_token_advertises_at_most_once_full_sync_to_the_steam_origin() {
+        let state = AppState::builder(ServerConfig::default())
+            .build()
+            .expect("build app state");
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/token")
+                    .header("Origin", "https://steamloopback.host")
+                    .body(Body::empty())
+                    .expect("build /auth/token req"),
+            )
+            .await
+            .expect("call /auth/token");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-zerodeck-capabilities")
+                .and_then(|value| value.to_str().ok()),
+            Some("full-sync-at-most-once")
+        );
+        let exposed = response
+            .headers()
+            .get("access-control-expose-headers")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            exposed.split(',').any(|header| header
+                .trim()
+                .eq_ignore_ascii_case("x-zerodeck-capabilities")),
+            "{exposed}"
+        );
     }
 
     async fn status_for_host(host: &str) -> StatusCode {
@@ -1077,6 +1264,141 @@ mod tests {
             assert_eq!(reply, json!({"type": 1, "id": 7, "result": "pong"}));
         }
 
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_does_not_reexecute_a_mutation_after_ack_eviction() {
+            let (manager, addr, token, dir, counter) =
+                spawn_counter_plugin_server(ServerConfig::default()).await;
+            let mut ws = connect(addr, &token).await;
+            let call_inc = json!({
+                "type": 0, "id": 42, "route": "loader/call_plugin_method",
+                "args": ["Counter", "inc"]
+            });
+
+            ws.send(Message::Text(call_inc.to_string().into()))
+                .await
+                .expect("send call");
+            assert_eq!(
+                next_text_frame(&mut ws).await,
+                json!({"type": 1, "id": 42, "result": 1})
+            );
+
+            // Acknowledging the reply evicts the cached outcome; a later FULL_SYNC replay must not
+            // run the plugin method again even though the daemon no longer remembers it.
+            ws.send(Message::Text(
+                json!({"type": 3, "id": 42}).to_string().into(),
+            ))
+            .await
+            .expect("send ack");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            ws.send(Message::Text(
+                json!({"type": 4, "messages": [call_inc]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send full sync");
+            let replayed = next_text_frame(&mut ws).await;
+            assert_eq!(replayed["type"], json!(-1));
+            assert_eq!(replayed["error"]["name"], json!("IndeterminateCallOutcome"));
+            assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+
+            // An explicit CALL is a new request, not a replay, so it still executes.
+            ws.send(Message::Text(call_inc.to_string().into()))
+                .await
+                .expect("send explicit call");
+            assert_eq!(
+                next_text_frame(&mut ws).await,
+                json!({"type": 1, "id": 42, "result": 2})
+            );
+            assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_does_not_reexecute_a_mutation_after_cache_expiry() {
+            let config = ServerConfig {
+                ws_sync_cache_ttl: Duration::ZERO,
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir, counter) = spawn_counter_plugin_server(config).await;
+            let mut ws = connect(addr, &token).await;
+            let call_inc = json!({
+                "type": 0, "id": 7, "route": "loader/call_plugin_method",
+                "args": ["Counter", "inc"]
+            });
+
+            ws.send(Message::Text(call_inc.to_string().into()))
+                .await
+                .expect("send call");
+            assert_eq!(
+                next_text_frame(&mut ws).await,
+                json!({"type": 1, "id": 7, "result": 1})
+            );
+
+            // Zero TTL prunes the completed entry before the next lookup, just like an expiry.
+            ws.send(Message::Text(
+                json!({"type": 4, "messages": [call_inc]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send full sync");
+            let replayed = next_text_frame(&mut ws).await;
+            assert_eq!(replayed["type"], json!(-1));
+            assert_eq!(replayed["error"]["name"], json!("IndeterminateCallOutcome"));
+            assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_after_daemon_restart_does_not_reexecute_a_mutation() {
+            let (manager, addr, token, dir, counter) =
+                spawn_counter_plugin_server(ServerConfig::default()).await;
+            let mut first = connect(addr, &token).await;
+            let call_inc = json!({
+                "type": 0, "id": 9, "route": "loader/call_plugin_method",
+                "args": ["Counter", "inc"]
+            });
+            first
+                .send(Message::Text(call_inc.to_string().into()))
+                .await
+                .expect("send call");
+            assert_eq!(
+                next_text_frame(&mut first).await,
+                json!({"type": 1, "id": 9, "result": 1})
+            );
+            drop(first);
+
+            // A second server shares the plugin worker but starts with an empty sync cache, which
+            // is what a daemon restart looks like to a client that reconnects with a new token.
+            let (restarted_addr, restarted_token) =
+                spawn_manager_server(ServerConfig::default(), manager.clone()).await;
+            let mut second = connect(restarted_addr, &restarted_token).await;
+            second
+                .send(Message::Text(
+                    json!({"type": 4, "messages": [call_inc]})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send full sync");
+            let replayed = next_text_frame(&mut second).await;
+            assert_eq!(replayed["type"], json!(-1));
+            assert_eq!(replayed["error"]["name"], json!("IndeterminateCallOutcome"));
+            assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[tokio::test]
         async fn plugin_relative_assets_follow_the_rollup_public_path_without_auth() {
             let dir = std::env::temp_dir().join(format!("zd-srv-assets-{}", uuid::Uuid::new_v4()));
@@ -1239,6 +1561,52 @@ mod tests {
             let token = state.csrf_token().to_owned();
             tokio::spawn(serve(listener, state, std::future::pending()));
             (addr, token)
+        }
+
+        /// Server backed by a plugin whose `inc` method appends one to a counter file, so tests can
+        /// observe whether a replayed call executed twice.
+        #[cfg(unix)]
+        async fn spawn_counter_plugin_server(
+            config: ServerConfig,
+        ) -> (
+            std::sync::Arc<zerodeck_core::PluginManager>,
+            SocketAddr,
+            String,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ) {
+            let dir = std::env::temp_dir().join(format!("zd-srv-counter-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let paths = server_test_paths(&dir);
+            let counter_file = dir.join("count.txt");
+            std::fs::write(&counter_file, "0").expect("seed counter");
+
+            let plug = paths.plugins_dir().join("counter");
+            std::fs::create_dir_all(&plug).expect("plug dir");
+            std::fs::write(
+                plug.join("plugin.json"),
+                r#"{"name":"Counter","author":"Tester","api_version":1}"#,
+            )
+            .expect("plugin.json");
+            let py = format!(
+                "from pathlib import Path\nP = Path({:?})\nclass Plugin:\n    async def inc(self):\n        n = int(P.read_text()) + 1\n        P.write_text(str(n))\n        return n\n",
+                counter_file.display().to_string()
+            );
+            std::fs::write(plug.join("main.py"), py).expect("main.py");
+
+            let sup_cfg = zerodeck_plugin_host::SupervisorConfig {
+                python_host: zerodeck_plugin_host::PythonHostConfig {
+                    python_bin: "python3".to_owned(),
+                    host_module_path: Some(python_host_dir()),
+                },
+                ..zerodeck_plugin_host::SupervisorConfig::default()
+            };
+            let manager = std::sync::Arc::new(
+                zerodeck_core::PluginManager::open(paths, sup_cfg, "0.1.0").expect("open mgr"),
+            );
+            manager.start_all().await.expect("start_all");
+            let (addr, token) = spawn_manager_server(config, manager.clone()).await;
+            (manager, addr, token, dir, counter_file)
         }
 
         async fn next_text_frame<S>(ws: &mut S) -> Value
@@ -1423,14 +1791,17 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        #[cfg(unix)]
         #[tokio::test]
         async fn ws_full_sync_rejects_only_excess_messages() {
-            let (manager, addr, token, dir) = spawn_slow_plugin_server(tiny_limits()).await;
+            let (addr, token) = spawn_server(tiny_limits()).await;
             let mut ws = connect(addr, &token).await;
+            // `utilities/ping` is replay-safe, so an unrecorded FULL_SYNC entry may execute; the
+            // admission limit still applies to each message in the batch.
+            let ping =
+                |id: u64| json!({"type": 0, "id": id, "route": "utilities/ping", "args": []});
             let full_sync = json!({
                 "type": 4,
-                "messages": [slow_call(1, 300), slow_call(2, 301), slow_call(3, 302)]
+                "messages": [ping(1), ping(2), ping(3)]
             });
             ws.send(Message::Text(full_sync.to_string().into()))
                 .await
@@ -1443,15 +1814,12 @@ mod tests {
                 if frame["error"]["name"] == json!("TooManyPendingCalls") {
                     rejected.push(frame["id"].clone());
                 } else {
-                    assert_eq!(frame["result"], json!("waited"));
+                    assert_eq!(frame["result"], json!("pong"));
                     replied.push(frame["id"].clone());
                 }
             }
             assert_eq!(rejected, vec![json!(3)]);
             assert_eq!(replied, vec![json!(1), json!(2)]);
-
-            manager.shutdown_all().await;
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[cfg(unix)]
@@ -1925,6 +2293,9 @@ class Plugin:
                 .send(Message::Text(call_slow.to_string().into()))
                 .await
                 .expect("send slow");
+            // Let the daemon register the call before the connection goes away; a replay with no
+            // recorded outcome is correctly reported as indeterminate instead of joined.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             drop(ws_drop);
             ws2.send(Message::Text(
                 json!({"type": 4, "messages": [call_slow]})

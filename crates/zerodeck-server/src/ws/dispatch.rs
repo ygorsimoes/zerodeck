@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use zerodeck_cef::{CefConfirmation, CefError};
 use zerodeck_core::{CoreError, PluginManager, PluginSummary};
 use zerodeck_protocol::{WsCallPayload, WsServerMessage};
 
@@ -18,6 +19,18 @@ use crate::ws::args::parse_set_setting_args;
 use crate::ws::args::parse_uninstall_args;
 use crate::ws::errors::core_error_to_ws;
 use crate::ws::errors::ws_error;
+
+/// Returns `true` only for routes whose execution is side-effect free.
+///
+/// `FULL_SYNC` may run one of these routes again when the daemon lost the recorded outcome.
+/// Every other route, including arbitrary plugin methods, is conservatively treated as potentially
+/// mutating and is never re-executed without a recorded outcome.
+pub(crate) fn is_replay_safe(route: &str) -> bool {
+    matches!(
+        route,
+        "utilities/ping" | "utilities/filepicker" | "loader/get_plugins" | "loader/get_settings"
+    )
+}
 
 pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsServerMessage {
     match call.route.as_str() {
@@ -42,6 +55,8 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "loader/set_plugin_order" => dispatch_set_plugin_order(&state, &call).await,
         "loader/get_settings" => dispatch_get_settings(&state, &call),
         "loader/set_setting" => dispatch_set_setting(&state, &call).await,
+        "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
+        "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(
             call.id,
             "RouteNotFoundError",
@@ -251,6 +266,82 @@ async fn dispatch_set_plugin_order(state: &AppState, call: &WsCallPayload) -> Ws
     reply_done(call.id, manager.set_plugin_order(order).await)
 }
 
+fn dispatch_cef_confirm(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+    let Some(supervisor) = state.cef_supervisor() else {
+        return ws_error(
+            call.id,
+            "CefUnavailableError",
+            "the CEF supervisor is not running",
+            None,
+        );
+    };
+    let Some(value) = call.args.first() else {
+        return ws_error(call.id, "ValueError", "missing confirmation object", None);
+    };
+    let confirmation: CefConfirmation = match serde_json::from_value(value.clone()) {
+        Ok(confirmation) => confirmation,
+        Err(err) => {
+            return ws_error(
+                call.id,
+                "ValueError",
+                format!("invalid CEF confirmation: {err}"),
+                None,
+            );
+        }
+    };
+    match supervisor.confirm(&confirmation) {
+        Ok(()) => WsServerMessage::Reply {
+            id: call.id,
+            result: json!(true),
+        },
+        Err(CefError::StaleConfirmation) => ws_error(
+            call.id,
+            "StaleCefConfirmation",
+            "confirmation does not match the current daemon instance, context and attempt",
+            None,
+        ),
+        Err(err) => ws_error(call.id, "CefError", err.to_string(), None),
+    }
+}
+
+fn dispatch_cef_heartbeat(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+    let Some(supervisor) = state.cef_supervisor() else {
+        return ws_error(
+            call.id,
+            "CefUnavailableError",
+            "the CEF supervisor is not running",
+            None,
+        );
+    };
+    let Some(value) = call.args.first() else {
+        return ws_error(call.id, "ValueError", "missing heartbeat object", None);
+    };
+    let confirmation: CefConfirmation = match serde_json::from_value(value.clone()) {
+        Ok(confirmation) => confirmation,
+        Err(err) => {
+            return ws_error(
+                call.id,
+                "ValueError",
+                format!("invalid CEF heartbeat: {err}"),
+                None,
+            );
+        }
+    };
+    match supervisor.heartbeat(&confirmation) {
+        Ok(()) => WsServerMessage::Reply {
+            id: call.id,
+            result: json!(true),
+        },
+        Err(CefError::StaleConfirmation) => ws_error(
+            call.id,
+            "StaleCefConfirmation",
+            "heartbeat does not match the current daemon instance, context and attempt",
+            None,
+        ),
+        Err(err) => ws_error(call.id, "CefError", err.to_string(), None),
+    }
+}
+
 fn dispatch_get_settings(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
     let manager = match require_manager(state, call.id) {
         Ok(m) => m,
@@ -299,7 +390,34 @@ mod tests {
     use zerodeck_plugin_host::HostError;
     use zerodeck_protocol::WsServerMessage;
 
-    use super::{reply, reply_done};
+    use super::{is_replay_safe, reply, reply_done};
+
+    #[test]
+    fn replay_safety_is_an_explicit_read_only_allowlist() {
+        for route in [
+            "utilities/ping",
+            "utilities/filepicker",
+            "loader/get_plugins",
+            "loader/get_settings",
+        ] {
+            assert!(is_replay_safe(route), "{route} must be replay-safe");
+        }
+        for route in [
+            "loader/call_plugin_method",
+            "loader/call_legacy_plugin_method",
+            "loader/install_plugin",
+            "utilities/install_plugin",
+            "loader/uninstall_plugin",
+            "loader/enable_plugin",
+            "loader/disable_plugin",
+            "loader/set_plugin_order",
+            "loader/set_setting",
+            "loader/reload_plugin",
+            "utilities/unknown",
+        ] {
+            assert!(!is_replay_safe(route), "{route} must not be replay-safe");
+        }
+    }
 
     #[test]
     fn reply_serializes_the_ok_value() {

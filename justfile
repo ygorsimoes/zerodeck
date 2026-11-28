@@ -251,6 +251,12 @@ dist tag image="zerodeck:runtime":
 [group('runtime')]
 perf:
     just _perf
+
+# Measure a controlled workload: one Python worker under repeated RPCs (latency, RSS, descriptors).
+# Run with ZERODECK_NATIVE=1 for host-representative numbers.
+[group('runtime')]
+perf-workload:
+    just _perf-workload
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('runtime')]
 dist-managed tag image="zerodeck:runtime":
@@ -299,6 +305,11 @@ _dist mode tag image:
 _perf:
     cargo build --release --locked -p zerodeckd
     bash deploy/perf/measure.sh target/release/zerodeckd
+
+[private]
+_perf-workload:
+    cargo build --release --locked -p zerodeckd
+    python3 deploy/perf/workload.py target/release/zerodeckd
 
 [private]
 _test-release-package archive:

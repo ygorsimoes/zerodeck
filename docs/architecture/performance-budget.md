@@ -22,9 +22,10 @@ Steam startup, plugin import time and the device's thermal state are external to
 
 - `ZERODECK_NATIVE=1 just perf` builds the release daemon on the host and runs
   `deploy/perf/measure.sh`; running it in Docker measures the container, not the host.
-- `just perf-workload` runs the controlled fixture with a Python worker, CEF target cycling and a
-  package installation in flight, and reports startup/panel timings, idle and peak RSS, file
-  descriptor counts across 100 reinjections, and RPC latency during installation.
+- `just perf-workload` runs the controlled fixture with a Python worker under 200 RPC calls and
+  reports RPC latency percentiles, idle/peak RSS and file-descriptor counts. It does not fabricate a
+  CEF panel: CEF bookkeeping is covered by the supervisor soak test, and panel rendering is only
+  observable in Steam.
 - The script starts the daemon with `ZERODECK_DISABLE_CEF=1`, a temporary home and an empty plugin
   directory. It reports startup p95 over 20 runs, idle RSS, idle CPU and binary size. Cold macOS
   process starts are visible in the samples; 20 runs keep one outlier from becoming the headline.

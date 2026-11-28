@@ -15,8 +15,8 @@ A Phase 4 change is implementation-complete when:
   safe mode and the 100-reinjection soak.
 - `ZERODECK_NATIVE=1 just perf` records a budget report (see
   [`docs/architecture/performance-budget.md`](../../docs/architecture/performance-budget.md)).
-- The release package contains non-empty, parseable `frontend/index.js` and
-  `frontend/fallback.js` for both manual and managed archives.
+- The release package contains non-empty, parseable `frontend/index.js`,
+  `frontend/bootstrap.js` and `frontend/fallback.js` for both manual and managed archives.
 - The QAM host limitation is recorded: it is an in-page panel until the Steam React-tree tab adapter
   is hardware-qualified.
 

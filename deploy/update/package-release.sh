@@ -90,7 +90,7 @@ trap cleanup EXIT
 verify_frontend_bundle() {
     local directory="$1"
     local file
-    for file in index.js fallback.js; do
+    for file in index.js bootstrap.js fallback.js; do
         if [[ ! -s "${directory}/${file}" ]]; then
             echo "error: frontend bundle is missing or empty: ${file}" >&2
             exit 1

@@ -305,8 +305,12 @@ ZeroDeck never owns `/home/deck/homebrew` or Decky's files. The supported remova
 plugin data and generations for inspection:
 
 ```bash
-sudo systemctl disable --now zerodeck.service zerodeck-check.timer zerodeck-recovery.service
+# Stop the timer first, then let an in-flight apply finish. Its ExecStopPost may restart the
+# daemon once; disable the daemon and recovery only after that recovery path has completed.
+sudo systemctl stop zerodeck-check.timer
 sudo systemctl stop zerodeck-apply.service 2>/dev/null || true
+sudo systemctl disable --now zerodeck.service zerodeck-recovery.service
+sudo systemctl reset-failed zerodeck-apply.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/zerodeck.service \
   /etc/systemd/system/zerodeck-apply.service \
   /etc/systemd/system/zerodeck-recovery.service \
@@ -338,7 +342,10 @@ hand. Deleting the moved directory is the only destructive step and is intention
 - **Steam Deck:** [`COMPATIBILITY.md`](COMPATIBILITY.md) lists what can only be observed on
   hardware (SteamOS-update survival, plugin inventory, resource use). Fill it in as you run them;
   unexecuted items stay **PENDING**. It does not gate Testing or publication; it gates the Stable
-  Steam Deck claim, as defined in [`QUALIFICATION.md`](QUALIFICATION.md).
+  Steam Deck claim, as defined in [`QUALIFICATION.md`](QUALIFICATION.md). `sign-channel.sh` verifies
+  the VM attestation and release provenance, not hardware. Do not describe a release as Deck Stable
+  until the hardware evidence for its managed digest is attached and reviewed; this remains a
+  release-owner gate rather than an automated signature check.
 - **Retry:** `deploy/update/tests/publish.sh` injects an upload failure, confirms the draft remains
   unpublished and that a retry never changes a published digest.
 - **Expiry and freeze:** an expired or replayed (lower `sequence`) channel document makes

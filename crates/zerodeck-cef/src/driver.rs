@@ -214,6 +214,50 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn repeated_cdp_evaluations_do_not_leak_file_descriptors() {
+        let before = open_fd_count();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..100 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut socket = accept_async(stream).await.expect("ws handshake");
+                let _ = socket.next().await.expect("command").expect("frame");
+                socket
+                    .send(Message::Text(
+                        json!({"id": 1, "result": {"result": {"type": "undefined"}}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .expect("reply");
+            }
+        });
+
+        let url = format!("ws://{addr}/devtools/page/1");
+        for _ in 0..100 {
+            evaluate(&url, "1 + 1", Duration::from_secs(1))
+                .await
+                .expect("evaluation");
+        }
+        server.await.expect("server");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = open_fd_count();
+        assert!(
+            after <= before + 2,
+            "file descriptors before {before}, after {after}"
+        );
+    }
+
     #[tokio::test]
     async fn evaluate_reports_exception_details_from_the_target() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

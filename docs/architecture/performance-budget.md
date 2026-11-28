@@ -28,6 +28,10 @@ reported separately during hardware qualification.
 - Budget breaches warn by default. Set `ZERODECK_PERF_STRICT=1` to fail the run.
 - CEF bookkeeping is covered by
   `cargo test -p zerodeck-cef one_hundred_context_changes_do_not_accumulate_attempts`.
+- CDP connection cleanup is covered on Linux by
+  `cargo test -p zerodeck-cef repeated_cdp_evaluations_do_not_leak_file_descriptors`.
+- The soak test exercises supervisor bookkeeping with a fake driver; it does not measure process
+  RSS. CEF-enabled RSS/fd measurements on the Deck remain part of hardware qualification.
 - Compare like with like: same host, release profile, empty plugin directory and no concurrent
   builds. Record the host, commit and binary digest alongside any number used in a release note.
 

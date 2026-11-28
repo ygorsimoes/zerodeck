@@ -38,6 +38,12 @@ mod tests {
                 "{valid}"
             );
         }
+        let config = crate::CefConfig {
+            debugger_base_url: "http://127.0.0.1:8080".to_owned(),
+        };
+        assert!(config.allows_websocket_url("ws://127.0.0.1:8080/devtools/page/1"));
+        assert!(!config.allows_websocket_url("ws://127.0.0.1:8081/devtools/page/1"));
+        assert!(!config.allows_websocket_url("ws://localhost:8080/devtools/page/1"));
         for invalid in [
             "http://10.0.0.5:8080",
             "https://127.0.0.1:8080",

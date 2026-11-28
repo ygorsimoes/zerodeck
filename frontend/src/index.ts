@@ -45,6 +45,20 @@ async function confirmCef(router: WSRouter): Promise<void> {
   }
 }
 
+async function heartbeatCef(router: WSRouter): Promise<void> {
+  const cef = window.__zerodeckCef;
+  if (!cef) return;
+  try {
+    await router.call('zerodeck/cef/heartbeat', { ...cef, qam_ready: false });
+  } catch (err: unknown) {
+    console.warn('[ZeroDeck] CEF heartbeat failed', err);
+  }
+}
+
+setInterval(() => {
+  void heartbeatCef(router);
+}, 10_000);
+
 // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
 // loads before the daemon is listening.
 const router = new WSRouter({

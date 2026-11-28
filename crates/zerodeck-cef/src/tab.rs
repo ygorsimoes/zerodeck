@@ -59,6 +59,24 @@ impl CefConfig {
             )))
         }
     }
+
+    /// Returns `true` when `raw` is a loopback `ws://` URL on the same host and port as the
+    /// configured debugger endpoint. A local process cannot redirect injection to another port.
+    #[must_use]
+    pub fn allows_websocket_url(&self, raw: &str) -> bool {
+        if !is_loopback_ws_url(raw) {
+            return false;
+        }
+        let (Ok(base), Ok(candidate)) = (
+            url::Url::parse(&self.debugger_base_url),
+            url::Url::parse(raw),
+        ) else {
+            return false;
+        };
+        base.scheme() == "http"
+            && base.host() == candidate.host()
+            && base.port_or_known_default() == candidate.port_or_known_default()
+    }
 }
 
 impl Default for CefConfig {

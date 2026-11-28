@@ -407,6 +407,8 @@ fn start_cef(
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
     {
         Ok(client) => client,

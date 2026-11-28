@@ -197,6 +197,7 @@ export class WSRouter {
       this.ws = ws;
 
       ws.addEventListener('open', () => {
+        if (this.ws !== ws) return;
         this.reconnectAttempts = 0;
 
         const sent = Array.from(this.runningCalls.values()).filter((pending) => pending.sent);
@@ -231,6 +232,7 @@ export class WSRouter {
       });
 
       ws.addEventListener('message', (rawEvent) => {
+        if (this.ws !== ws) return;
         const msgEvent = rawEvent as { data?: string };
         if (typeof msgEvent.data === 'string') {
           this.handleRawMessage(msgEvent.data);
@@ -238,6 +240,8 @@ export class WSRouter {
       });
 
       ws.addEventListener('close', () => {
+        if (this.ws !== ws) return;
+        this.ws = undefined;
         this.scheduleReconnect();
       });
     });
@@ -294,7 +298,16 @@ export class WSRouter {
         }, timeoutMs);
       }
       this.runningCalls.set(id, pending);
-      pending.sent = this.write(message);
+      try {
+        pending.sent = this.write(message);
+      } catch (err: unknown) {
+        this.settle(id);
+        reject(
+          err instanceof Error
+            ? err
+            : new TypeError(`Call ${route} (#${id}) could not be serialized`),
+        );
+      }
     });
   }
 
@@ -385,8 +398,11 @@ export class WSRouter {
     if (this.ws?.readyState !== WS_OPEN) {
       return false;
     }
+    // Serialize before touching the socket so unserializable plugin arguments reject the call
+    // immediately instead of leaving it pending until the next connection.
+    const encoded = JSON.stringify(payload);
     try {
-      this.ws.send(JSON.stringify(payload));
+      this.ws.send(encoded);
       return true;
     } catch {
       return false;

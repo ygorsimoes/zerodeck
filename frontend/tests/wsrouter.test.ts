@@ -461,3 +461,84 @@ test('vite steamExternalsPlugin exports named JSX and React bindings', async () 
   const viteSrc = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
   assert.match(viteSrc, /renderSteamGlobalModule/);
 });
+
+test('WSRouter rejects unserializable call arguments immediately', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const conn = router.connect('tok-serialization');
+  sockets[0].emit('open', {});
+  await conn;
+
+  await assert.rejects(router.call('broken', 1n), /BigInt|serialize/i);
+  assert.equal(
+    sockets[0].sent.some((raw) => JSON.parse(raw).type === MessageType.Call),
+    false,
+  );
+});
+
+test('WSRouter ignores messages from a superseded socket', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const first = router.connect('tok-stale');
+  sockets[0].emit('open', {});
+  await first;
+
+  const second = router.connect('tok-stale');
+  sockets[1].emit('open', {});
+  await second;
+
+  const pending = router.call('loader/get_plugins');
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'stale' }),
+  });
+  assert.equal(await Promise.race([pending, Promise.resolve('pending')]), 'pending');
+
+  sockets[1].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'fresh' }),
+  });
+  assert.equal(await pending, 'fresh');
+});
+
+test('WSRouter.start enables at-most-once replay from the auth response capability', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    refreshAuthToken: async () => parseAuthResponse('tok-cap', FULL_SYNC_AT_MOST_ONCE),
+    reconnectDelayMs: 0,
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  router.start();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  sockets[0].emit('open', {});
+  const pending = router.call('slow/method');
+  sockets[0].emit('close', {});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  sockets[1].emit('open', {});
+
+  const sync = JSON.parse(sockets[1].sent[0]);
+  assert.equal(sync.type, MessageType.FullSync);
+  assert.equal(sync.messages.length, 1);
+
+  sockets[1].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'recovered' }),
+  });
+  assert.equal(await pending, 'recovered');
+});

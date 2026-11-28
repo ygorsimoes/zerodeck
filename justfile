@@ -351,9 +351,15 @@ _check-runtime tag image:
     }
     trap cleanup EXIT
     install_fixture() {
+        local fixture="$1"
         remove_home_path /bootstrap/homebrew/plugins/ci-echo-smoke
         rm -rf "${plugin}"
-        cp -a "$1" "${plugin}"
+        # Copy as root: after the first run the home belongs to the image user, not the runner.
+        docker run --rm --user 0 \
+            --volume "${work}:/bootstrap" \
+            --volume "${PWD}/deploy/update/tests/fixtures:/fixtures:ro" \
+            --entrypoint cp "{{ image }}" -a "/fixtures/${fixture}" \
+            /bootstrap/homebrew/plugins/ci-echo-smoke
         # The daemon runs as the image user and must own its home tree.
         docker run --rm --user 0 --volume "${work}:/bootstrap" \
             --entrypoint chown "{{ image }}" -R "${uid}:${uid}" /bootstrap/homebrew
@@ -376,12 +382,12 @@ _check-runtime tag image:
     [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
 
-    install_fixture deploy/update/tests/fixtures/ci-echo
+    install_fixture ci-echo
     start_daemon
     smoke ok
     stop_daemon
 
-    install_fixture deploy/update/tests/fixtures/ci-echo-failing
+    install_fixture ci-echo-failing
     start_daemon
     smoke fail
     stop_daemon

@@ -2,6 +2,7 @@ import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { QamHost } from './qam/host.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
 interface CefInjectionInfo {
@@ -19,6 +20,7 @@ declare global {
     DFL?: Record<string, unknown>;
     __zerodeckCef?: CefInjectionInfo;
     __zerodeckLoaderLoaded?: boolean;
+    __zerodeckFrontendBase?: string;
   }
 }
 
@@ -39,12 +41,14 @@ async function fetchAuthToken(): Promise<AuthInfo> {
 /**
  * Confirms the CEF attempt that injected this bundle. The daemon binds the confirmation to its
  * instance, the CEF target and the attempt id, so a stale page cannot acknowledge a new injection.
+ * `qam_ready` is true only after the panel host committed its React tree.
  */
+let qamReady = false;
 async function confirmCef(router: WSRouter): Promise<void> {
   const cef = window.__zerodeckCef;
   if (!cef) return;
   try {
-    await router.call('zerodeck/cef/confirm', { ...cef, qam_ready: false });
+    await router.call('zerodeck/cef/confirm', { ...cef, qam_ready: qamReady });
   } catch (err: unknown) {
     console.warn('[ZeroDeck] CEF confirmation failed', err);
   }
@@ -54,15 +58,11 @@ async function heartbeatCef(router: WSRouter): Promise<void> {
   const cef = window.__zerodeckCef;
   if (!cef) return;
   try {
-    await router.call('zerodeck/cef/heartbeat', { ...cef, qam_ready: false });
+    await router.call('zerodeck/cef/heartbeat', { ...cef, qam_ready: qamReady });
   } catch (err: unknown) {
     console.warn('[ZeroDeck] CEF heartbeat failed', err);
   }
 }
-
-setInterval(() => {
-  void heartbeatCef(router);
-}, 10_000);
 
 // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
 // loads before the daemon is listening.
@@ -101,6 +101,18 @@ const loader = new PluginLoader({
 });
 window.DeckyPluginLoader = loader;
 
+const qam = new QamHost({
+  router,
+  loader,
+  origin,
+  getToken: () => window.zerodeckAuthToken,
+  onReady: () => {
+    qamReady = true;
+    void confirmCef(router);
+  },
+});
+qam.mount();
+
 router.addEventListener('loader/plugins_changed', (plugins) => {
   void loader.sync(plugins as PluginSummary[]);
 });
@@ -118,5 +130,8 @@ async function loadPlugins(): Promise<void> {
   }
 }
 
+setInterval(() => {
+  void heartbeatCef(router);
+}, 10_000);
 router.start();
 void loadPlugins();

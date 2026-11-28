@@ -24,6 +24,11 @@ documentation, not from copied loader code.
 | `DeckyBackend` | `WSRouter`-compatible client (`call`, `callable`, event listeners). |
 | `__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit` | `connect(version, pluginName)` hook read by `@decky/api` at module evaluation. |
 | `DeckyPluginLoader` | Loader instance exposing `plugins()` for the Quick Access Menu. |
+| `__zerodeckFrontendBase` | Daemon frontend base URL set by the injected bootstrap before it loads `index.js`. |
+
+The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from
+`webpackChunksteamui` before the loader is imported. If Steam's React globals cannot be found, it
+loads the dependency-free `frontend/fallback.js` banner and never reports the panel as ready.
 
 ## Bundle loading
 
@@ -115,8 +120,10 @@ and disabled plugins, renders the selected plugin's `content`, calls `loader/ena
 it sets `useQuickAccessVisible` to true. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the
 panel, so it works before any Steam-internal React tree integration exists.
 
-The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after it mounts. If Steam's
-ReactDOM is unavailable, the host does not confirm and CEF remains in its bootstrap/backoff path.
+The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
+tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its
+bootstrap/backoff path. Active pages also send `zerodeck/cef/heartbeat` every 10 s; a missing
+heartbeat for 30 s returns the supervisor to discovery.
 
 **Known limitation:** this is a page overlay, not a tab injected into Steam's internal
 QuickAccessMenuBrowserView React tree. The tab adapter needs the Steam module/scope resolution path

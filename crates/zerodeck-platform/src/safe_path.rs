@@ -200,9 +200,7 @@ impl SafePath {
                 rustix::io::Errno::from_raw_os_error(err.raw_os_error()),
             )
         })?;
-        if u64::try_from(stat.st_dev).ok() != Some(self.root_device)
-            || stat.st_ino != self.root_inode
-        {
+        if stat_device(&stat) != self.root_device || stat.st_ino != self.root_inode {
             return Err(PlatformError::PathEscape {
                 candidate: self.canonical_root.clone(),
                 root: self.canonical_root.clone(),
@@ -242,6 +240,20 @@ impl SafePath {
                 "a file path inside the jail is required",
             ),
         })
+    }
+}
+
+#[cfg(unix)]
+fn stat_device(stat: &rustix::fs::Stat) -> u64 {
+    // macOS exposes `st_dev` as `i32`; Linux exposes it as `u64`. Keep the conversion explicit
+    // only where it is needed so clippy stays clean on both targets.
+    #[cfg(target_os = "macos")]
+    {
+        u64::try_from(stat.st_dev).unwrap_or(u64::MAX)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        stat.st_dev
     }
 }
 

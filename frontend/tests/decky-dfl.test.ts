@@ -94,5 +94,6 @@ test('nextCheckboxState returns the toggled checked state', () => {
   assert.equal(nextCheckboxState({ checked: true }), false);
   assert.equal(nextCheckboxState({ value: true }), false);
   assert.equal(nextCheckboxState({ selected: true }), false);
+  assert.equal(nextCheckboxState({ value: 'false' }), true);
   assert.equal(nextCheckboxState({}), true);
 });

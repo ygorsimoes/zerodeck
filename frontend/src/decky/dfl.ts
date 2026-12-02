@@ -141,7 +141,8 @@ function DropdownItem(props: Props): ReactNode {
 }
 
 function checkboxChecked(props: Props): boolean {
-  return Boolean(props.checked ?? props.value ?? props.selected);
+  const value = props.checked ?? props.value ?? props.selected;
+  return typeof value === 'boolean' ? value : false;
 }
 
 /** Returns the value a controlled checkbox should report after the user toggles it. */

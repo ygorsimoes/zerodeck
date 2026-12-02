@@ -1,7 +1,10 @@
 // Fallback shown when the loader cannot initialize. Keep this module dependency-free: it must work
 // without Steam React globals.
+const strategy = (globalThis as { __zerodeckSteamStrategy?: string }).__zerodeckSteamStrategy;
 const message =
-  'ZeroDeck could not start its plugin loader. Check the CEF state and the daemon logs, then restart Steam or use the ZeroDeck recovery path.';
+  strategy === 'esm-unsupported'
+    ? 'ZeroDeck detected a Steam client that uses native ES modules. This build has no ES module bridge yet, so plugins were not started. Check for a ZeroDeck update.'
+    : 'ZeroDeck could not start its plugin loader. Check the CEF state and the daemon logs, then restart Steam or use the ZeroDeck recovery path.';
 
 console.error(`[ZeroDeck:Fallback] ${message}`);
 

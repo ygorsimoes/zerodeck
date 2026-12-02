@@ -217,7 +217,8 @@ fn daemon_refuses_to_start_with_an_ambiguous_plugin_installation() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("reconcile interrupted plugin installations") && stderr.contains("ambiguous"),
+        stderr.contains("reconcile interrupted plugin installations")
+            && stderr.contains("ambiguous"),
         "stderr should explain the refusal: {stderr}"
     );
 }

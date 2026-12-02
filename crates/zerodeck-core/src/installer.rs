@@ -548,7 +548,9 @@ struct InstallJournal {
 }
 
 fn install_journal_path(plugins_dir: &Path, directory: &str) -> PathBuf {
-    plugins_dir.join(format!("{INSTALL_JOURNAL_PREFIX}{directory}{INSTALL_JOURNAL_SUFFIX}"))
+    plugins_dir.join(format!(
+        "{INSTALL_JOURNAL_PREFIX}{directory}{INSTALL_JOURNAL_SUFFIX}"
+    ))
 }
 
 fn write_install_journal(path: &Path, journal: &InstallJournal) -> Result<(), CoreError> {
@@ -617,9 +619,7 @@ fn validate_journal(journal: &InstallJournal) -> Result<(), CoreError> {
             || previous.contains('\\')
             || previous.contains('\0')
         {
-            return Err(ambiguous(format!(
-                "unsafe parked tree name `{previous}`"
-            )));
+            return Err(ambiguous(format!("unsafe parked tree name `{previous}`")));
         }
     }
     Ok(())
@@ -782,9 +782,8 @@ pub fn commit_staged_plugin_keeping_previous(
             });
         }
     };
-    let backup = existing.then(|| {
-        canonical_parent.join(format!(".{dir_name}.previous-{}", Uuid::new_v4()))
-    });
+    let backup =
+        existing.then(|| canonical_parent.join(format!(".{dir_name}.previous-{}", Uuid::new_v4())));
     let journal = InstallJournal {
         schema: INSTALL_JOURNAL_SCHEMA,
         directory: dir_name.clone(),
@@ -797,11 +796,7 @@ pub fn commit_staged_plugin_keeping_previous(
     };
     write_install_journal(&journal_path, &journal)?;
 
-    let swapped = swap_staged_into_place(
-        &staged.plugin_stage_dir,
-        &final_dest,
-        backup.as_deref(),
-    );
+    let swapped = swap_staged_into_place(&staged.plugin_stage_dir, &final_dest, backup.as_deref());
     let previous = match swapped {
         Ok(previous) => previous,
         Err(err) => {
@@ -974,10 +969,7 @@ fn reconcile_journal(
     journal: &InstallJournal,
 ) -> Result<(), CoreError> {
     let target = plugins_dir.join(&journal.directory);
-    let previous = journal
-        .previous
-        .as_ref()
-        .map(|name| plugins_dir.join(name));
+    let previous = journal.previous.as_ref().map(|name| plugins_dir.join(name));
     match journal.state {
         InstallJournalState::Confirmed => {
             if let Some(previous) = previous {

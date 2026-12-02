@@ -691,9 +691,7 @@ async fn commit_defers_discarding_the_previous_tree_until_confirmation() {
         target.join(".zerodeck-revision").is_file(),
         "the installed tree must carry its artifact identity"
     );
-    let journal = paths
-        .plugins_dir()
-        .join(".zerodeck-install-demo.json");
+    let journal = paths.plugins_dir().join(".zerodeck-install-demo.json");
     let journal_json: serde_json::Value =
         serde_json::from_slice(&fs::read(&journal).expect("read installation journal"))
             .expect("parse installation journal");
@@ -776,8 +774,8 @@ async fn reconcile_removes_an_unconfirmed_first_install() {
     .expect("stage first install");
     let plugins = paths.plugins_dir();
     let target = plugins.join("fresh");
-    let (_outcome, pending) =
-        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit first install");
+    let (_outcome, pending) = crate::commit_staged_plugin_keeping_previous(staged, &target)
+        .expect("commit first install");
     std::mem::forget(pending);
 
     crate::reconcile_plugin_installations(&plugins).expect("reconcile");

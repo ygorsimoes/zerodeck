@@ -127,12 +127,20 @@ mod tests {
             .expect("create symlink");
 
         let jail = SafePath::new(&root.0).expect("init jail");
-        let error = jail.open("escape").expect_err("symlink must not be followed");
-        assert!(matches!(error, PlatformError::PathEscape { .. }), "{error:?}");
+        let error = jail
+            .open("escape")
+            .expect_err("symlink must not be followed");
+        assert!(
+            matches!(error, PlatformError::PathEscape { .. }),
+            "{error:?}"
+        );
         let error = jail
             .open("../outside")
             .expect_err("parent traversal must be rejected");
-        assert!(matches!(error, PlatformError::PathEscape { .. }), "{error:?}");
+        assert!(
+            matches!(error, PlatformError::PathEscape { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -302,8 +302,13 @@ async fn stream_file_response(
             .unwrap_or_else(build_err);
     }
 
-    let builder =
-        build_file_headers(Response::builder(), content_type, Some(len), no_store, modified);
+    let builder = build_file_headers(
+        Response::builder(),
+        content_type,
+        Some(len),
+        no_store,
+        modified,
+    );
     let body = if method == Method::HEAD {
         Body::empty()
     } else {

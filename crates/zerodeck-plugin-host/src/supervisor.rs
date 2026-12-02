@@ -379,12 +379,7 @@ impl QueuedBytes {
             if used.saturating_add(bytes) <= self.limit
                 && self
                     .used
-                    .compare_exchange(
-                        used,
-                        used + bytes,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
+                    .compare_exchange(used, used + bytes, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 return true;
@@ -399,8 +394,7 @@ impl QueuedBytes {
     }
 
     fn release(&self, bytes: usize) {
-        self.used
-            .fetch_sub(bytes.min(self.limit), Ordering::AcqRel);
+        self.used.fetch_sub(bytes.min(self.limit), Ordering::AcqRel);
         self.notify.notify_waiters();
     }
 }
@@ -620,17 +614,16 @@ impl PluginRuntime for ManagedPlugin {
                     });
                 }
             };
-            let worker = match tokio::time::timeout_at(deadline, self.wait_for_active_worker())
-                .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(HostError::CallTimeout {
-                        method: method.to_owned(),
-                        timeout,
-                    });
-                }
-            };
+            let worker =
+                match tokio::time::timeout_at(deadline, self.wait_for_active_worker()).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(HostError::CallTimeout {
+                            method: method.to_owned(),
+                            timeout,
+                        });
+                    }
+                };
             let call = PluginIpcToWorker::new_call(method, args, legacy);
             let call_id = match &call {
                 PluginIpcToWorker::Call { id, .. } => id.clone(),

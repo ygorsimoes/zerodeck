@@ -207,9 +207,8 @@ impl AppState {
             config.ws_sync_cache_capacity,
             config.ws_sync_cache_ttl,
         ));
-        let global_call_slots = Arc::new(Semaphore::new(
-            config.ws_max_in_flight_calls_global.max(1),
-        ));
+        let global_call_slots =
+            Arc::new(Semaphore::new(config.ws_max_in_flight_calls_global.max(1)));
         Self {
             inner: Arc::new(AppStateInner {
                 csrf_token: Uuid::new_v4().to_string(),

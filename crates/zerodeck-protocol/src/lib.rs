@@ -6,6 +6,7 @@ mod error;
 mod ipc;
 mod manifest;
 pub mod release;
+pub mod update;
 mod ws;
 
 pub use error::ProtocolError;

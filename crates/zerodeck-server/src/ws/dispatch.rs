@@ -33,6 +33,7 @@ pub(crate) fn is_replay_safe(route: &str) -> bool {
             | "loader/get_plugins"
             | "loader/get_settings"
             | "zerodeck/health"
+            | "zerodeck/update_status"
     )
 }
 
@@ -60,6 +61,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "loader/get_settings" => dispatch_get_settings(&state, &call),
         "loader/set_setting" => dispatch_set_setting(&state, &call).await,
         "zerodeck/health" => dispatch_health(&state, &call),
+        "zerodeck/update_status" => dispatch_update_status(&state, &call),
         "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
         "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(
@@ -302,6 +304,34 @@ fn dispatch_health(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
     }
 }
 
+/// Reports the installed identity plus the last signed update check the controller recorded.
+///
+/// The route is read-only: it never fetches a channel, stages or activates anything, and it never
+/// returns a path. A missing snapshot is `never`; a malformed or unknown schema is `unreadable`, so
+/// the panel cannot mistake it for "up to date".
+fn dispatch_update_status(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+    let config = state.config();
+    let update = match crate::read_update_check(config.update_status_path.as_deref()) {
+        crate::UpdateCheckRead::Missing => json!({ "outcome": "never" }),
+        crate::UpdateCheckRead::Unreadable => json!({ "outcome": "unreadable" }),
+        crate::UpdateCheckRead::Present(status) => {
+            serde_json::to_value(status).unwrap_or_else(|_| json!({ "outcome": "unreadable" }))
+        }
+    };
+    WsServerMessage::Reply {
+        id: call.id,
+        result: json!({
+            "installed": {
+                "version": config.version,
+                "build_id": config.build_id,
+                "safe_mode": config.safe_mode,
+                "python_host_ready": config.python_host_ready,
+            },
+            "update": update,
+        }),
+    }
+}
+
 fn dispatch_cef_confirm(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
     let Some(supervisor) = state.cef_supervisor() else {
         return ws_error(
@@ -435,6 +465,8 @@ mod tests {
             "utilities/filepicker",
             "loader/get_plugins",
             "loader/get_settings",
+            "zerodeck/health",
+            "zerodeck/update_status",
         ] {
             assert!(is_replay_safe(route), "{route} must be replay-safe");
         }
@@ -492,5 +524,92 @@ mod tests {
             }
             other => panic!("expected an error frame, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn update_status_reports_installed_identity_and_never_checked() {
+        use crate::state::{AppState, ServerConfig};
+        use zerodeck_protocol::WsCallPayload;
+
+        use super::dispatch_call;
+
+        let config = ServerConfig {
+            version: "1.2.3".to_owned(),
+            build_id: "build-1".to_owned(),
+            safe_mode: true,
+            python_host_ready: true,
+            update_status_path: None,
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(config).build().expect("build state");
+        let reply = dispatch_call(
+            state,
+            WsCallPayload {
+                id: 7,
+                route: "zerodeck/update_status".to_owned(),
+                args: vec![],
+            },
+        )
+        .await;
+        let WsServerMessage::Reply { id, result } = reply else {
+            panic!("expected a reply, got {reply:?}");
+        };
+        assert_eq!(id, 7);
+        assert_eq!(result["installed"]["version"], json!("1.2.3"));
+        assert_eq!(result["installed"]["build_id"], json!("build-1"));
+        assert_eq!(result["installed"]["safe_mode"], json!(true));
+        assert_eq!(result["installed"]["python_host_ready"], json!(true));
+        assert_eq!(result["update"]["outcome"], json!("never"));
+    }
+
+    #[tokio::test]
+    async fn update_status_forwards_the_persisted_check() {
+        use crate::state::{AppState, ServerConfig};
+        use zerodeck_protocol::WsCallPayload;
+        use zerodeck_protocol::update::{
+            AvailableUpdate, UPDATE_STATUS_SCHEMA, UpdateOutcome, UpdateStatus,
+        };
+
+        use super::dispatch_call;
+
+        let dir =
+            std::env::temp_dir().join(format!("zerodeck-dispatch-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("update-check.json");
+        let status = UpdateStatus {
+            schema: UPDATE_STATUS_SCHEMA,
+            checked_at: 1_700_000_000,
+            channel: "testing".to_owned(),
+            outcome: UpdateOutcome::Available,
+            available: Some(AvailableUpdate {
+                version: "0.3.0".to_owned(),
+                digest: "c".repeat(64),
+                channel: "testing".to_owned(),
+            }),
+            valid_until: Some(1_700_086_400),
+            failure: None,
+        };
+        std::fs::write(&path, serde_json::to_vec(&status).expect("serialize")).expect("write");
+
+        let config = ServerConfig {
+            update_status_path: Some(path),
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(config).build().expect("build state");
+        let reply = dispatch_call(
+            state,
+            WsCallPayload {
+                id: 8,
+                route: "zerodeck/update_status".to_owned(),
+                args: vec![],
+            },
+        )
+        .await;
+        let WsServerMessage::Reply { result, .. } = reply else {
+            panic!("expected a reply, got {reply:?}");
+        };
+        assert_eq!(result["update"]["channel"], json!("testing"));
+        assert_eq!(result["update"]["outcome"], json!("available"));
+        assert_eq!(result["update"]["available"]["version"], json!("0.3.0"));
     }
 }

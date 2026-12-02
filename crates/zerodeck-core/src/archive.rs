@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -52,7 +52,19 @@ pub fn verify_sha256_policy(
     allow_unverified: bool,
 ) -> Result<String, CoreError> {
     let actual = hex::encode(Sha256::digest(bytes));
+    verify_sha256_digest(&actual, source, allow_unverified)?;
+    Ok(actual)
+}
 
+/// Applies the SHA-256 policy to an already computed lowercase hex digest.
+///
+/// Streaming callers hash the archive while writing it and reuse this policy, so the bytes never
+/// have to be held in memory.
+pub fn verify_sha256_digest(
+    actual: &str,
+    source: &InstallSource,
+    allow_unverified: bool,
+) -> Result<(), CoreError> {
     let expected_opt = match source {
         InstallSource::Remote { sha256 } => {
             let trimmed = sha256.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -77,14 +89,14 @@ pub fn verify_sha256_policy(
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(CoreError::Sha256Mismatch {
                 expected: expected.to_owned(),
-                actual,
+                actual: actual.to_owned(),
             });
         }
     } else {
         info!(sha256 = %actual, "verified unhashed sideload archive by explicit confirmation/override");
     }
 
-    Ok(actual)
+    Ok(())
 }
 
 /// Extracts a ZIP archive into `dest_dir` with the default [`ExtractLimits`].
@@ -119,7 +131,20 @@ pub fn extract_zip_safely_with_limits(
     dest_dir: &Path,
     limits: &ExtractLimits,
 ) -> Result<Vec<PathBuf>, CoreError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    extract_zip_safely_from_reader(Cursor::new(bytes), dest_dir, limits)
+}
+
+/// Extracts a ZIP archive from any seekable reader with the same guarantees as
+/// [`extract_zip_safely_with_limits`].
+///
+/// Streaming callers use this to extract a verified archive straight from the file on disk without
+/// holding the whole archive in memory.
+pub fn extract_zip_safely_from_reader<R: Read + Seek>(
+    reader: R,
+    dest_dir: &Path,
+    limits: &ExtractLimits,
+) -> Result<Vec<PathBuf>, CoreError> {
+    let mut archive = ZipArchive::new(reader)?;
     if archive.len() > limits.max_entries {
         return Err(CoreError::ArchiveTooManyEntries {
             count: archive.len(),
@@ -164,8 +189,8 @@ pub fn extract_zip_safely_with_limits(
 }
 
 /// Checks every entry before anything touches the filesystem; returns `(index, relative path)`.
-fn validate_entries(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+fn validate_entries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     max_total_bytes: u64,
 ) -> Result<Vec<(usize, PathBuf)>, CoreError> {
     let mut entries = Vec::with_capacity(archive.len());
@@ -213,8 +238,8 @@ fn split_destination(dest_dir: &Path) -> Result<(PathBuf, String), CoreError> {
 }
 
 /// Writes the validated entries under `root`, returning the relative paths of extracted files.
-fn write_entries(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+fn write_entries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     entries: Vec<(usize, PathBuf)>,
     root: &Path,
     max_total_bytes: u64,

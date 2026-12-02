@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use reqwest::Method;
@@ -18,7 +18,8 @@ use crate::blocking::run_blocking;
 use crate::discovery::PLUGIN_REVISION_FILE;
 use crate::{
     CheckedHttpClient, CoreError, DEFAULT_MAX_REDIRECTS, ExtractLimits, InstallSource,
-    extract_zip_safely_with_limits, send_checked_request, verify_sha256_policy,
+    extract_zip_safely_from_reader, send_checked_request, verify_sha256_digest,
+    verify_sha256_policy,
 };
 
 /// Default maximum compressed plugin ZIP archive size accepted by the installer (128 MiB).
@@ -341,20 +342,28 @@ pub async fn prepare_staged_plugin(
 ) -> Result<StagedPluginInstall, CoreError> {
     let directory_hint = normalize_directory_hint(req.directory_hint.as_deref())?;
 
-    let (zip_bytes, zip_sha256) =
+    let archive =
         fetch_and_verify_archive(paths, client, limits, &req.source, allow_unverified).await?;
+    let VerifiedArchive {
+        file,
+        sha256: zip_sha256,
+        cleanup,
+    } = archive;
 
     let plugins_dir = paths.plugins_dir();
     let expected_name = req.expected_name.clone();
     let expected_version = req.expected_version.clone();
     let (staging_root, plugin_stage_dir, wrapper_dir, manifest, package, mut guard) =
         run_blocking(move || {
-            extract_into_staging(
+            let result = extract_into_staging_from_file(
                 &plugins_dir,
-                &zip_bytes,
+                file,
                 expected_name.as_deref(),
                 expected_version.as_deref(),
-            )
+            );
+            // Remove a temporary download even when extraction fails.
+            drop(cleanup);
+            result
         })
         .await?;
 
@@ -440,6 +449,30 @@ fn extract_into_staging(
     expected_name: Option<&str>,
     expected_version: Option<&str>,
 ) -> Result<ExtractedStaging, CoreError> {
+    extract_into_staging_with(
+        plugins_dir,
+        Cursor::new(zip_bytes),
+        expected_name,
+        expected_version,
+    )
+}
+
+/// Streaming half of [`prepare_staged_plugin`]: extracts a verified archive from its open file.
+fn extract_into_staging_from_file(
+    plugins_dir: &Path,
+    file: File,
+    expected_name: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<ExtractedStaging, CoreError> {
+    extract_into_staging_with(plugins_dir, file, expected_name, expected_version)
+}
+
+fn extract_into_staging_with<R: Read + Seek>(
+    plugins_dir: &Path,
+    reader: R,
+    expected_name: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<ExtractedStaging, CoreError> {
     ensure_dir_0755(plugins_dir)?;
     let canonical_plugins_dir = fs::canonicalize(plugins_dir).map_err(|source| CoreError::Io {
         path: plugins_dir.to_path_buf(),
@@ -454,7 +487,7 @@ fn extract_into_staging(
     let guard = StagingDirGuard::new(staging_root.clone());
 
     let raw_dir = staging_root.join("raw");
-    extract_zip_safely_with_limits(zip_bytes, &raw_dir, &ExtractLimits::default())?;
+    extract_zip_safely_from_reader(reader, &raw_dir, &ExtractLimits::default())?;
 
     let plugin_stage_dir = staging_root.join("plugin");
     let wrapper_dir = unwrap_extracted_plugin(&raw_dir, &plugin_stage_dir)?;
@@ -623,6 +656,13 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
                 .push(entry.path());
         } else if hidden.ends_with(".extract-staging") {
             staging.push(entry.path());
+        } else if hidden.starts_with("download-")
+            && std::path::Path::new(hidden)
+                .extension()
+                .is_some_and(|ext| ext == "zip")
+        {
+            // A streamed download interrupted by a crash; no install will ever consume it.
+            let _ = remove_tree(&entry.path());
         }
     }
 
@@ -708,28 +748,38 @@ async fn fetch_and_verify_archive(
     limits: &InstallerLimits,
     source: &InstallPluginSource,
     allow_unverified: bool,
-) -> Result<(Vec<u8>, String), CoreError> {
+) -> Result<VerifiedArchive, CoreError> {
     match source {
         InstallPluginSource::RemoteZip { url, sha256 } => {
             client.policy().validate_url(url)?;
             if !has_non_empty_sha256(sha256.as_deref()) && !allow_unverified {
                 return Err(CoreError::MissingSha256);
             }
-            let bytes = download_bounded_bytes(
+            let policy_source = InstallSource::Remote {
+                sha256: sha256.clone(),
+            };
+            let plugins_dir = paths.plugins_dir();
+            ensure_dir_0755(&plugins_dir)?;
+            let temp_path = plugins_dir.join(format!(".download-{}.zip", Uuid::new_v4()));
+            let cleanup = TempDownload(temp_path.clone());
+            let sha256 = download_to_file(
                 client,
                 url,
+                &temp_path,
                 limits.max_zip_download_bytes,
                 limits.max_redirects,
             )
             .await?;
-            let policy_source = InstallSource::Remote {
-                sha256: sha256.clone(),
-            };
-            run_blocking(move || {
-                let digest = verify_sha256_policy(&bytes, &policy_source, allow_unverified)?;
-                Ok((bytes, digest))
+            verify_sha256_digest(&sha256, &policy_source, allow_unverified)?;
+            let file = File::open(&temp_path).map_err(|source| CoreError::Io {
+                path: temp_path.clone(),
+                source,
+            })?;
+            Ok(VerifiedArchive {
+                file,
+                sha256,
+                cleanup: Some(cleanup),
             })
-            .await
         }
         InstallPluginSource::LocalZip {
             path,
@@ -746,13 +796,31 @@ async fn fetch_and_verify_archive(
                 user_confirmed: *user_confirmed,
             };
             let max_bytes = limits.max_zip_download_bytes;
-            run_blocking(move || {
-                let bytes = read_bounded_local_file(&canonical_path, max_bytes)?;
-                let digest = verify_sha256_policy(&bytes, &policy_source, allow_unverified)?;
-                Ok((bytes, digest))
+            let (file, sha256) =
+                run_blocking(move || open_and_hash_local_file(&canonical_path, max_bytes)).await?;
+            verify_sha256_digest(&sha256, &policy_source, allow_unverified)?;
+            Ok(VerifiedArchive {
+                file,
+                sha256,
+                cleanup: None,
             })
-            .await
         }
+    }
+}
+
+/// A verified archive ready to extract, with the temporary download to remove afterwards.
+struct VerifiedArchive {
+    file: File,
+    sha256: String,
+    cleanup: Option<TempDownload>,
+}
+
+/// Removes a temporary download even when extraction fails.
+struct TempDownload(PathBuf);
+
+impl Drop for TempDownload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -760,7 +828,10 @@ fn has_non_empty_sha256(sha256: Option<&str>) -> bool {
     sha256.map(str::trim).is_some_and(|s| !s.is_empty())
 }
 
-fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+/// Streams a local archive through the hash and returns the open file rewound for extraction.
+///
+/// Hashing and extracting the same handle closes the window in which the file could be replaced.
+fn open_and_hash_local_file(path: &Path, max_bytes: usize) -> Result<(File, String), CoreError> {
     let meta = fs::metadata(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -778,25 +849,91 @@ fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Cor
         return Err(CoreError::DownloadSizeExceeded { max_bytes });
     }
 
-    let file = File::open(path).map_err(|source| CoreError::Io {
+    let mut file = File::open(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let cap = usize::try_from(meta.len())
-        .unwrap_or(max_bytes)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(cap);
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > max_bytes as u64 {
+            return Err(CoreError::DownloadSizeExceeded { max_bytes });
+        }
+        hasher.update(&buffer[..read]);
+    }
+    file.seek(SeekFrom::Start(0))
         .map_err(|source| CoreError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-    if buf.len() > max_bytes {
+    Ok((file, hex::encode(hasher.finalize())))
+}
+
+/// Downloads a plugin archive to `path`, hashing and enforcing the size limit while it streams.
+async fn download_to_file(
+    client: &CheckedHttpClient,
+    url: &str,
+    path: &Path,
+    max_bytes: usize,
+    max_redirects: usize,
+) -> Result<String, CoreError> {
+    let mut response = send_checked_request(
+        client,
+        Method::GET,
+        url,
+        HeaderMap::new(),
+        None,
+        max_redirects,
+    )
+    .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(CoreError::HttpRequest(format!(
+            "unexpected HTTP status {status} downloading `{}`",
+            response.url()
+        )));
+    }
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
         return Err(CoreError::DownloadSizeExceeded { max_bytes });
     }
-    Ok(buf)
+
+    let io_err = |source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::create(path).map_err(io_err)?;
+    let mut hasher = Sha256::new();
+    let mut written: usize = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            CoreError::HttpTimeout(format!(
+                "timed out reading response body from `{url}`: {err}"
+            ))
+        } else {
+            CoreError::HttpRequest(format!("failed reading response body from `{url}`: {err}"))
+        }
+    })? {
+        if chunk.len() > max_bytes.saturating_sub(written) {
+            return Err(CoreError::DownloadSizeExceeded { max_bytes });
+        }
+        file.write_all(&chunk).map_err(io_err)?;
+        hasher.update(&chunk);
+        written += chunk.len();
+    }
+    file.sync_all().map_err(io_err)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 async fn download_bounded_bytes(

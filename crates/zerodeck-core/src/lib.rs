@@ -15,8 +15,8 @@ pub mod watcher;
 
 pub use archive::{
     DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_ARCHIVE_ENTRIES, ExtractLimits, InstallSource,
-    extract_zip_safely, extract_zip_safely_with_limit, extract_zip_safely_with_limits,
-    verify_sha256_policy,
+    extract_zip_safely, extract_zip_safely_from_reader, extract_zip_safely_with_limit,
+    extract_zip_safely_with_limits, verify_sha256_digest, verify_sha256_policy,
 };
 pub use discovery::{DiscoveredPlugin, discover_plugins};
 pub use error::CoreError;

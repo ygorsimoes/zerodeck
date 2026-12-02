@@ -338,11 +338,13 @@ sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <dig
   --directory <dir> --expected-name <manifest name>  # root-only privileged plugin code
 ```
 
-`doctor` prints one `ok`/`warn`/`fail` line per check (update root, active generation, generation
-files, pending transaction, quarantine, systemd units, plugin store leftovers, daemon readiness and
-Steam integration) and exits `1` only when a check fails. It never writes to disk, restarts a unit or
-contacts a release host. `--ready-url`, `--systemd-dir` and `--plugin-root` override the probes for a
-non-default layout.
+`doctor` prints one `ok`/`warn`/`fail` line per check and exits `1` only when a check fails. It
+covers the update root, active generation files and executable bits, pending and quarantined
+transactions, whether `current` is the last confirmed generation, systemd units, interrupted plugin
+replacements and abandoned downloads, privileged-plugin readiness, daemon readiness (including a
+running build that no longer matches the active generation) and Steam integration. `--json` prints
+the same report for tooling. It never writes to disk, restarts a unit or contacts a release host.
+`--ready-url`, `--systemd-dir` and `--plugin-root` override the probes for a non-default layout.
 
 Start the daemon with `--safe-mode` (`ZERODECK_SAFE_MODE=1`) to bring the loader up without executing
 third-party plugins or loading their frontends. `/readyz` then reports `"safe_mode": true`, and

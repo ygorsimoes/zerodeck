@@ -96,6 +96,9 @@ enum Command {
         /// Plugin store that contains `plugins/`.
         #[arg(long, env = "PRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         plugin_root: PathBuf,
+        /// Print the report as JSON instead of one line per check.
+        #[arg(long)]
+        json: bool,
     },
     /// Export plugin settings and data to a verified archive.
     Backup {
@@ -212,7 +215,8 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             ready_url,
             systemd_dir,
             plugin_root,
-        } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root).await,
+            json,
+        } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root, json).await,
         Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
         Command::Restore {
             homebrew,
@@ -529,6 +533,7 @@ async fn run_doctor_command(
     ready_url: &str,
     systemd_dir: &Path,
     plugin_root: &Path,
+    json: bool,
 ) -> Result<(), UpdateError> {
     let report = run_doctor(DoctorOptions {
         root: root.to_path_buf(),
@@ -538,7 +543,11 @@ async fn run_doctor_command(
         timeout: Duration::from_secs(2),
     })
     .await;
-    print!("{}", report.render());
+    if json {
+        println!("{}", report.render_json());
+    } else {
+        print!("{}", report.render());
+    }
     if report.is_healthy() {
         Ok(())
     } else {

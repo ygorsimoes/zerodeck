@@ -72,8 +72,8 @@ Updates and Diagnostics sections; install, channel changes and rollback stay in 
 - [x] Write failing protocol and updater tests (round trip, atomic write, absent read).
 - [x] Add the protocol document with `schema`, `checked_at`, `channel`, `outcome`, `available`
   (`version`, `digest`, `channel`), `valid_until` and `failure`.
-- [x] Write the snapshot after a successful `update --check-only`, and on failure record only a
-  coarse code.
+- [x] Write the snapshot after a successful `update --check-only`; on catalog failures record only a
+  coarse code, and keep the previous snapshot for local errors (lock, I/O, unsafe root).
 - [x] Verify with `cargo test -p zerodeck-protocol update && cargo test -p zerodeck-updater update_check`.
 
 ### Task 2: Serve the status to the panel
@@ -92,7 +92,7 @@ Updates and Diagnostics sections; install, channel changes and rollback stay in 
   `{ "installed": { "version", "build_id", "safe_mode", "python_host_ready" }, "update": { "outcome", "checked_at", "channel", "valid_until", "available", "failure" } }`.
 
 - [x] Write failing tests for missing, malformed and valid snapshots, and for the route being
-  replay-safe and authenticated.
+  replay-safe (upgrade authentication is covered by the existing WS tests).
 - [x] Read the snapshot at call time; map absent to `never` and invalid to `unreadable`.
 - [x] Pass the update root from `ZERODECK_UPDATE_ROOT` via `ServerConfig::update_status_path`.
 - [x] Verify with `cargo test -p zerodeck-server update_status`.

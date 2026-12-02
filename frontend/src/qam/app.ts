@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
@@ -63,12 +63,35 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     props.onReady?.();
   }, [props.onReady]);
 
+  const captureOpener = useCallback(() => {
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement ? active : null;
+  }, []);
+
+  const openPanel = useCallback(() => {
+    captureOpener();
+    setOpen(true);
+  }, [captureOpener]);
+
+  const closePanel = useCallback(() => {
+    setOpen(false);
+    // Do not show the previous session's result while the first poll is in flight.
+    setUpdate(null);
+    setInstalled(null);
+  }, []);
+
+  const togglePanel = useCallback(() => {
+    if (open) {
+      closePanel();
+    } else {
+      openPanel();
+    }
+  }, [open, openPanel, closePanel]);
+
   useEffect(() => {
-    const onToggle = () => setOpen((current) => !current);
+    const onToggle = () => togglePanel();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-      }
+      if (event.key === 'Escape') closePanel();
     };
     window.addEventListener('zerodeck:qam-toggle', onToggle);
     window.addEventListener('keydown', onKeyDown);
@@ -76,24 +99,22 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       window.removeEventListener('zerodeck:qam-toggle', onToggle);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [togglePanel, closePanel]);
 
   useEffect(() => {
     if (open) {
-      const active = document.activeElement;
-      opener.current = active instanceof HTMLElement ? active : null;
+      document.getElementById('zerodeck-qam-panel')?.focus?.();
       return;
     }
-    // Closing returns focus to whatever had it before the panel opened.
-    opener.current?.focus?.();
+    // Restore whatever had focus before opening. When that was the panel's own toggle, React has
+    // already unmounted it, so fall back to the freshly mounted toggle.
+    const previous = opener.current;
     opener.current = null;
-  }, [open]);
-
-  useEffect(() => {
-    const target = open
-      ? document.getElementById('zerodeck-qam-panel')
-      : document.querySelector('[data-testid="zerodeck-qam-toggle"]');
-    (target as HTMLElement | null)?.focus?.();
+    if (previous?.isConnected) {
+      previous.focus();
+      return;
+    }
+    document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
   }, [open]);
 
   useEffect(() => {
@@ -104,17 +125,25 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
-      const [state, entries, status] = await Promise.all([
-        fetchCefState(props.origin, props.getToken()),
-        props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
-        props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
-      ]);
-      if (cancelled) return;
-      setCefState(state);
-      setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
-      setUpdate(status?.update ?? null);
-      setInstalled(status?.installed ?? null);
+      // A slow call (the RPC deadline is 60 s) must not stack a new poll every five seconds.
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const [state, entries, status] = await Promise.all([
+          fetchCefState(props.origin, props.getToken()),
+          props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
+          props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
+        ]);
+        if (cancelled) return;
+        setCefState(state);
+        setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
+        setUpdate(status?.update ?? null);
+        setInstalled(status?.installed ?? null);
+      } finally {
+        inFlight = false;
+      }
     };
     void poll();
     const timer = setInterval(() => {
@@ -225,7 +254,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     health,
     update,
     installed,
-    onToggleOpen: () => setOpen((current) => !current),
+    onToggleOpen: togglePanel,
     onOpenTab: setTab,
     onSelect: (name) => {
       setActionError(null);

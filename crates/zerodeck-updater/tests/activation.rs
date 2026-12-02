@@ -2594,13 +2594,9 @@ fn update_treats_a_corrupt_current_as_unknown() {
         "{stderr}"
     );
     assert!(!stderr.contains("invalid generation id"), "{stderr}");
-    let snapshot = fs::read_to_string(root.join("state/update-check.json"))
-        .expect("a failed check is recorded for the panel");
-    assert!(snapshot.contains("\"outcome\": \"failed\""), "{snapshot}");
-    assert!(snapshot.contains("\"channel\": \"stable\""), "{snapshot}");
     assert!(
-        !snapshot.contains(&*root.to_string_lossy()),
-        "the snapshot must not leak the update root"
+        !root.join("state/update-check.json").exists(),
+        "a local configuration failure must leave the last recorded check untouched"
     );
 }
 

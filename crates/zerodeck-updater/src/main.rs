@@ -17,8 +17,9 @@ use zerodeck_updater::{
     SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
     confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, prepare_bootstrap, record_failure, record_selection, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_release,
+    enqueue_upgrade_with_channel, prepare_bootstrap, record_failure_best_effort,
+    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
+    stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -211,12 +212,13 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         } => {
             let result = run_update(&cli.root, &channel, check_only).await;
             // The panel reads the last check; keep the command result authoritative and only record
-            // a coarse failure. An invalid channel name leaves the previous snapshot untouched.
+            // a coarse catalog failure. An invalid channel name or a local problem such as a held
+            // maintenance lock leaves the previous snapshot untouched.
             if check_only
                 && let Err(error) = &result
                 && let Some(channel) = Channel::parse(&channel)
             {
-                let _ = record_failure(&cli.root, channel, error);
+                record_failure_best_effort(&cli.root, channel, error);
             }
             result
         }
@@ -328,13 +330,14 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
     if check_only {
         let candidate = catalog.preview_candidate(&policy)?;
         // Persist the public outcome so the panel can report the last check without the network.
-        record_selection(
+        // A local write problem must not turn a successful verification into a failed command.
+        record_selection_best_effort(
             root,
             channel,
             candidate.as_ref(),
             catalog.verified_at(),
             catalog.expires_at(),
-        )?;
+        );
         match candidate {
             Some(release) => print_release("available", &release),
             None => println!(

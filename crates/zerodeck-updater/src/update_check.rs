@@ -85,6 +85,49 @@ pub fn record_failure(
     check_store(root).write(&status)
 }
 
+/// Records a successful check, reporting a local write problem without failing the command.
+pub fn record_selection_best_effort(
+    root: &Path,
+    channel: Channel,
+    candidate: Option<&AuthorizedRelease>,
+    verified_at: SystemTime,
+    expires_at: SystemTime,
+) {
+    if let Err(error) = record_selection(root, channel, candidate, verified_at, expires_at) {
+        eprintln!(
+            "zerodeckctl: warning: the update check succeeded but could not be recorded for the \
+             panel: {error}"
+        );
+    }
+}
+
+/// Records a failed check when the failure says something about the catalog.
+///
+/// Local problems — a held maintenance lock, an unwritable root, an unsafe path or a bad command
+/// line — leave the previous snapshot intact instead of overwriting it with a misleading failure.
+pub fn record_failure_best_effort(root: &Path, channel: Channel, error: &UpdateError) {
+    if !is_recordable_failure(error) {
+        return;
+    }
+    if let Err(write_error) = record_failure(root, channel, error) {
+        eprintln!(
+            "zerodeckctl: warning: the failed update check could not be recorded for the panel: \
+             {write_error}"
+        );
+    }
+}
+
+/// Whether `error` is a catalog/network/verification failure worth persisting.
+#[must_use]
+pub fn is_recordable_failure(error: &UpdateError) -> bool {
+    matches!(
+        failure_code(error),
+        UpdateCheckFailure::Unreachable
+            | UpdateCheckFailure::Rejected
+            | UpdateCheckFailure::Expired
+    )
+}
+
 /// Maps an update failure to a public code that cannot leak a path or a URL.
 #[must_use]
 pub fn failure_code(error: &UpdateError) -> UpdateCheckFailure {
@@ -121,7 +164,10 @@ mod tests {
     use crate::catalog::{AuthorizedRelease, Channel};
     use crate::{GenerationId, UpdateError};
 
-    use super::{check_store, failure_code, record_failure, record_selection};
+    use super::{
+        check_store, failure_code, is_recordable_failure, record_failure,
+        record_failure_best_effort, record_selection, record_selection_best_effort,
+    };
 
     fn temp_root(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -215,6 +261,62 @@ mod tests {
         let text = std::fs::read_to_string(check_store(&root).path()).expect("read text");
         assert!(!text.contains("example"));
         assert!(!text.contains("refused"));
+    }
+
+    #[test]
+    fn local_failures_are_not_recorded_as_update_checks() {
+        assert!(!is_recordable_failure(&UpdateError::Busy));
+        assert!(!is_recordable_failure(&UpdateError::UnsafeRoot(
+            "writable ancestor".to_owned()
+        )));
+        assert!(is_recordable_failure(&UpdateError::ChannelFetch {
+            url: "https://updates.example/channel".to_owned(),
+            reason: "down".to_owned(),
+        }));
+        assert!(is_recordable_failure(&UpdateError::ChannelSignature(
+            "bad".to_owned()
+        )));
+    }
+
+    #[test]
+    fn a_lock_conflict_keeps_the_last_successful_check() {
+        let root = temp_root("busy");
+        record_selection(
+            &root,
+            Channel::Stable,
+            Some(&release()),
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("record selection");
+        let path = check_store(&root).path().to_path_buf();
+        let before = std::fs::read(&path).expect("read before");
+
+        record_failure_best_effort(&root, Channel::Stable, &UpdateError::Busy);
+
+        assert_eq!(std::fs::read(&path).expect("read after"), before);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_written_never_fails_the_command() {
+        let root = temp_root("blocked");
+        std::fs::write(root.join("state"), b"not a directory").expect("block state dir");
+
+        record_selection_best_effort(
+            &root,
+            Channel::Stable,
+            Some(&release()),
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+        );
+        record_failure_best_effort(
+            &root,
+            Channel::Stable,
+            &UpdateError::ChannelFetch {
+                url: "https://updates.example/channel".to_owned(),
+                reason: "down".to_owned(),
+            },
+        );
     }
 
     #[test]

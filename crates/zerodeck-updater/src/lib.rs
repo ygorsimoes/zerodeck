@@ -53,7 +53,8 @@ pub use state::{
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
 };
 pub use update_check::{
-    UpdateCheckStore, check_store, failure_code, record_failure, record_selection,
+    is_recordable_failure, record_failure, record_failure_best_effort, record_selection,
+    record_selection_best_effort,
 };
 
 /// Errors returned by durable update state and generation operations.

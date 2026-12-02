@@ -96,8 +96,13 @@ export function formatHealth(entry: QamHealthEntry | undefined): string | null {
 
 /** Stable UTC rendering: the panel never guesses the Deck's timezone. */
 export function formatCheckedAt(seconds: number | undefined | null): string | null {
-  if (typeof seconds !== 'number') return null;
-  return `${new Date(seconds * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return null;
+  const milliseconds = seconds * 1000;
+  // Outside the ECMAScript date range `toISOString()` throws and would unmount the panel.
+  if (!Number.isFinite(milliseconds) || Math.abs(milliseconds) > 8.64e15) return null;
+  const date = new Date(milliseconds);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 }
 
 function describeFailure(code: string | null | undefined): string {
@@ -115,8 +120,34 @@ function describeFailure(code: string | null | undefined): string {
   }
 }
 
-function isExpired(update: QamUpdateStatus, nowMs: number): boolean {
-  return typeof update.valid_until === 'number' && update.valid_until * 1000 <= nowMs;
+type CheckValidity = 'valid' | 'expired' | 'unknown' | 'clock';
+
+/**
+ * Judges whether a check still supports a claim. A check without an expiry, or one dated after the
+ * device clock (a Deck that booted before NTP), cannot confirm anything.
+ */
+function checkValidity(update: QamUpdateStatus, nowMs: number): CheckValidity {
+  if (!Number.isFinite(nowMs)) return 'unknown';
+  if (typeof update.checked_at === 'number' && Number.isFinite(update.checked_at)) {
+    if (nowMs < update.checked_at * 1000) return 'clock';
+  }
+  if (typeof update.valid_until !== 'number' || !Number.isFinite(update.valid_until)) {
+    return 'unknown';
+  }
+  return update.valid_until * 1000 <= nowMs ? 'expired' : 'valid';
+}
+
+function validityHint(validity: CheckValidity, action: string): string {
+  switch (validity) {
+    case 'expired':
+      return `O resultado está vencido; ${action} antes de instalar.`;
+    case 'unknown':
+      return `A validade desta consulta não está registrada; ${action} antes de instalar.`;
+    case 'clock':
+      return `O relógio do dispositivo está antes desta verificação; ${action} para obter um resultado confiável.`;
+    default:
+      return '';
+  }
 }
 
 /**
@@ -136,27 +167,26 @@ export function describeUpdate(
     };
   }
   const checked = formatCheckedAt(update.checked_at);
-  const expired = isExpired(update, nowMs);
+  const validity = checkValidity(update, nowMs);
   switch (update.outcome) {
     case 'available': {
       const release = update.available;
       const channel = release?.channel ?? update.channel ?? 'desconhecido';
-      const expiry = expired
-        ? ' O resultado está vencido; rode `zerodeckctl update --check-only` novamente antes de instalar.'
-        : '';
       return {
         headline: release
           ? `Versão ${release.version} disponível no canal ${channel}`
           : 'Atualização disponível',
-        detail: `Verificado em ${checked ?? 'data desconhecida'}. Para instalar, use o zerodeckctl no modo Desktop.${expiry}`,
-        tone: expired ? 'warn' : 'ok',
+        detail:
+          `Verificado em ${checked ?? 'data desconhecida'}. Para instalar, use o zerodeckctl no modo Desktop. ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
+        tone: validity === 'valid' ? 'ok' : 'warn',
       };
     }
     case 'up_to_date':
-      if (expired) {
+      if (validity !== 'valid') {
         return {
-          headline: 'A última verificação está vencida',
-          detail: `Verificada em ${checked ?? 'data desconhecida'}, mas a autorização expirou. Rode \`zerodeckctl update --check-only\` novamente; não é possível afirmar que a versão está atualizada.`,
+          headline: 'Não é possível confirmar que a versão está atualizada',
+          detail:
+            `Verificada em ${checked ?? 'data desconhecida'}, mas ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
           tone: 'warn',
         };
       }
@@ -175,10 +205,9 @@ export function describeUpdate(
       return {
         headline: 'Não foi possível ler a última verificação',
         detail:
-          'O arquivo de estado da atualização é incompatível com esta versão. Rode `zerodeckctl update --check-only` novamente.',
+          'O arquivo de estado da atualização não pôde ser usado (ausente, sem permissão ou incompatível). Rode `zerodeckctl update --check-only` novamente.',
         tone: 'warn',
       };
-    case 'never':
     default:
       return {
         headline: 'Nenhuma verificação registrada',
@@ -193,8 +222,11 @@ interface BoundaryState {
   error: Error | null;
 }
 
-/** Isolates a plugin that throws while rendering so its neighbours and the panel stay alive. */
-class PluginBoundary extends Component<{ resetKey: string; children?: ReactNode }, BoundaryState> {
+/** Isolates a subtree that throws while rendering so the rest of the panel stays alive. */
+class PanelBoundary extends Component<
+  { resetKey: string; label: string; testId: string; children?: ReactNode },
+  BoundaryState
+> {
   state: BoundaryState = { error: null };
 
   static getDerivedStateFromError(error: Error): BoundaryState {
@@ -211,8 +243,8 @@ class PluginBoundary extends Component<{ resetKey: string; children?: ReactNode 
     if (this.state.error) {
       return createElement(
         'p',
-        { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-render-error' },
-        `Frontend failed: ${this.state.error.message}`,
+        { className: 'zerodeck-qam-error', 'data-testid': this.props.testId },
+        `${this.props.label}: ${this.state.error.message}`,
       );
     }
     return this.props.children;
@@ -227,9 +259,6 @@ const QAM_CSS = `
 .zerodeck-qam-tabs{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs button{flex:1;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:6px 8px;cursor:pointer}
 .zerodeck-qam-tabs button[aria-pressed="true"]{background:#1a9fff;color:#fff}
-.zerodeck-qam-list{display:flex;gap:4px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid #2a475e}
-.zerodeck-qam-list button{background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:6px 8px;cursor:pointer;white-space:nowrap}
-.zerodeck-qam-list button[aria-pressed="true"]{background:#1a9fff;color:#fff}
 .zerodeck-qam-plugin-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 .zerodeck-qam-plugin-list button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:8px;cursor:pointer;text-align:left}
 .zerodeck-qam-plugin-list button:hover{background:#35566f}
@@ -274,7 +303,7 @@ function renderPlugins(props: QamViewProps, selected: QamPluginEntry | undefined
                   {
                     type: 'button',
                     onClick: () => props.onSelect(plugin.name),
-                    'aria-label': `Open ${plugin.name}`,
+                    'aria-label': `Open ${plugin.name}, ${plugin.disabled ? 'Desativado' : plugin.state}`,
                   },
                   createElement('span', null, plugin.name),
                   createElement(
@@ -393,8 +422,12 @@ function renderPlugins(props: QamViewProps, selected: QamPluginEntry | undefined
       : selected.disabled
         ? createElement('p', null, 'This plugin is disabled.')
         : createElement(
-            PluginBoundary,
-            { resetKey: `${selected.name}:${selected.version}:${selected.state}` },
+            PanelBoundary,
+            {
+              resetKey: `${selected.name}:${selected.version}:${selected.state}`,
+              label: 'Frontend failed',
+              testId: 'zerodeck-plugin-render-error',
+            },
             selected.content ?? createElement('p', null, 'This plugin has no panel.'),
           ),
   );
@@ -403,6 +436,12 @@ function renderPlugins(props: QamViewProps, selected: QamPluginEntry | undefined
 function renderSystem(props: QamViewProps): ReactNode {
   const summary = describeUpdate(props.update, props.now ?? Date.now());
   const installed = props.installed;
+  const failing = new Set([
+    ...props.plugins
+      .filter((plugin) => plugin.error || plugin.failureReason)
+      .map((plugin) => plugin.name),
+    ...props.errors.map((error) => error.name),
+  ]);
   const toneClass =
     summary.tone === 'error' ? 'zerodeck-qam-update-error' : `zerodeck-qam-${summary.tone}`;
   return createElement(
@@ -443,7 +482,7 @@ function renderSystem(props: QamViewProps): ReactNode {
         'Host Python',
         installed ? (installed.python_host_ready ? 'pronto' : 'indisponível') : 'desconhecido',
       ),
-      fact('Falhas de plugin', String(props.errors.length)),
+      fact('Falhas de plugin', String(failing.size)),
     ),
   );
 }
@@ -480,12 +519,13 @@ export function QamView(props: QamViewProps): ReactNode {
           ),
           createElement(
             'nav',
-            { className: 'zerodeck-qam-tabs', 'aria-label': 'ZeroDeck areas' },
+            { className: 'zerodeck-qam-tabs', role: 'tablist', 'aria-label': 'ZeroDeck areas' },
             createElement(
               'button',
               {
                 type: 'button',
-                'aria-pressed': tab === 'plugins',
+                role: 'tab',
+                'aria-selected': tab === 'plugins',
                 onClick: () => props.onOpenTab?.('plugins'),
               },
               'Plugins',
@@ -494,7 +534,8 @@ export function QamView(props: QamViewProps): ReactNode {
               'button',
               {
                 type: 'button',
-                'aria-pressed': tab === 'system',
+                role: 'tab',
+                'aria-selected': tab === 'system',
                 onClick: () => props.onOpenTab?.('system'),
               },
               'ZeroDeck',
@@ -502,8 +543,22 @@ export function QamView(props: QamViewProps): ReactNode {
           ),
           createElement(
             'div',
-            { className: 'zerodeck-qam-content' },
-            tab === 'system' ? renderSystem(props) : renderPlugins(props, selected),
+            {
+              className: 'zerodeck-qam-content',
+              role: 'tabpanel',
+              'aria-label': tab === 'system' ? 'ZeroDeck' : 'Plugins',
+            },
+            tab === 'system'
+              ? createElement(
+                  PanelBoundary,
+                  {
+                    resetKey: 'system',
+                    label: 'Painel indisponível',
+                    testId: 'zerodeck-system-error',
+                  },
+                  renderSystem(props),
+                )
+              : renderPlugins(props, selected),
           ),
           props.errors.length > 0
             ? createElement(
@@ -521,7 +576,7 @@ export function QamView(props: QamViewProps): ReactNode {
           createElement(
             'footer',
             { className: 'zerodeck-qam-footer', 'data-testid': 'zerodeck-qam-cef' },
-            `ZeroDeck ${props.installed?.version ?? ''} · Steam: ${props.cefState}`.trim(),
+            `ZeroDeck${props.installed?.version ? ` ${props.installed.version}` : ''} · Steam: ${props.cefState}`,
           ),
         )
       : createElement(

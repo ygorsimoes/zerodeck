@@ -346,11 +346,13 @@ running build that no longer matches the active generation) and Steam integratio
 the same report for tooling. It never writes to disk, restarts a unit or contacts a release host.
 `--ready-url`, `--systemd-dir` and `--plugin-root` override the probes for a non-default layout.
 
-`update --check-only` writes `state/update-check.json` (schema `1`, mode `0644`) after every signed
-catalog verification: the channel, the eligible version and digest (if any), the verification and
-expiry timestamps, and a coarse failure code when the check failed. A failed check also records the
-failure, so `doctor` and the panel can tell "checked and failed" from "never checked". The document
-never contains a path, URL or raw error text. `zerodeckd` serves it read-only over the
+`update --check-only` writes `state/update-check.json` (schema `1`, mode `0644`) after each
+`--check-only` verification (a plain `update` does not write it): the channel, the eligible version
+and digest (if any), the verification and expiry timestamps, and a coarse failure code when the
+catalog check failed. A failed catalog check also records the failure, so the panel can tell
+"checked and failed" from "never checked"; a local problem such as a held maintenance lock or an
+unwritable root leaves the previous result untouched. A successful check whose snapshot cannot be
+written only logs a warning. The document never contains a path, URL or raw error text. `zerodeckd` serves it read-only over the
 `zerodeck/update_status` WebSocket route, and the panel's **ZeroDeck → Atualizações** area renders
 the running version, that result and whether the authorization is still valid. A missing,
 malformed or expired result is never shown as "up to date". The daily `zerodeck-check.timer` is

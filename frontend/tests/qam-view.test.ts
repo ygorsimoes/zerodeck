@@ -216,7 +216,8 @@ test('an expired update result is never presented as current', () => {
       now: 1_900_000_000_000,
     }),
   );
-  assert.match(html, /A última verificação está vencida/);
+  assert.match(html, /Não é possível confirmar que a versão está atualizada/);
+  assert.match(html, /vencido/i);
   assert.doesNotMatch(html, /Você está na versão mais recente/);
 });
 
@@ -291,4 +292,86 @@ test('ordering stops at the edges of the list', () => {
   );
   assert.match(html, /aria-label="Move Demo up" disabled=""/);
   assert.doesNotMatch(html, /aria-label="Move Demo down" disabled=""/);
+});
+
+function systemHtml(update: unknown, now = 1_800_000_000_000) {
+  return renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      installed: { version: '0.1.2', build_id: 'dev', safe_mode: false, python_host_ready: true },
+      update: update as never,
+      now,
+    }),
+  );
+}
+
+test('an available release names its version and channel', () => {
+  const html = systemHtml({
+    outcome: 'available',
+    checked_at: 1_700_000_000,
+    channel: 'stable',
+    valid_until: 1_900_000_000,
+    available: { version: '0.3.0', digest: 'd'.repeat(64), channel: 'stable' },
+    failure: null,
+  });
+  assert.match(html, /Versão 0\.3\.0 disponível no canal stable/);
+  assert.match(html, /Para instalar, use o zerodeckctl/);
+});
+
+test('a failed check names the coarse reason', () => {
+  const html = systemHtml({
+    outcome: 'failed',
+    checked_at: 1_700_000_000,
+    channel: 'stable',
+    failure: 'unreachable',
+  });
+  assert.match(html, /A última verificação falhou \(canal inacessível\)/);
+  assert.doesNotMatch(html, /versão mais recente/);
+});
+
+test('an unreachable daemon is reported without claiming currency', () => {
+  const html = systemHtml(null);
+  assert.match(html, /Status de atualização indisponível/);
+  assert.doesNotMatch(html, /versão mais recente/);
+});
+
+test('up to date without an expiry is not presented as confirmed', () => {
+  const html = systemHtml({
+    outcome: 'up_to_date',
+    checked_at: 1_700_000_000,
+    channel: 'stable',
+    valid_until: null,
+    failure: null,
+  });
+  assert.match(html, /validade/i);
+  assert.doesNotMatch(html, /Você está na versão mais recente/);
+});
+
+test('a device clock before the check cannot confirm currency', () => {
+  const html = systemHtml(
+    {
+      outcome: 'up_to_date',
+      checked_at: 1_800_000_000,
+      channel: 'stable',
+      valid_until: 1_900_000_000,
+      failure: null,
+    },
+    1_700_000_000_000,
+  );
+  assert.match(html, /relógio/i);
+  assert.doesNotMatch(html, /Você está na versão mais recente/);
+});
+
+test('an out-of-range timestamp does not take down the panel', () => {
+  const html = systemHtml({
+    outcome: 'up_to_date',
+    checked_at: 1e20,
+    channel: 'stable',
+    valid_until: 1_900_000_000,
+    failure: null,
+  });
+  assert.match(html, /data desconhecida/);
 });

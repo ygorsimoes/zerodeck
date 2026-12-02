@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod activation;
+mod backup;
 mod boot;
 mod bootstrap;
 mod catalog;
@@ -30,6 +31,7 @@ pub use activation::{
     enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, recover, recover_before_boot,
     recover_with,
 };
+pub use backup::{BackupManifest, BackupOutcome, RestoreOutcome, create_backup, restore_backup};
 pub use boot::BootRecoveryMarker;
 pub use bootstrap::{BootstrapOutcome, bootstrap_generation, confirm_bootstrap, prepare_bootstrap};
 pub use catalog::{
@@ -327,6 +329,18 @@ pub enum UpdateError {
     /// `zerodeckctl doctor` found failing checks.
     #[error("doctor found {failures} failing check(s)")]
     DoctorFailed { failures: usize },
+
+    /// A backup archive is malformed or violates the restore policy.
+    #[error("invalid backup archive: {0}")]
+    BackupInvalid(String),
+
+    /// A backup archive does not match the expected SHA-256.
+    #[error("backup SHA-256 mismatch: expected {expected}, got {actual}")]
+    BackupDigestMismatch { expected: String, actual: String },
+
+    /// A restore was refused because the managed service is running.
+    #[error("restore refused: {0}")]
+    RestoreRefused(String),
 
     /// An administrative bootstrap cannot safely replace the current controller or generation.
     #[error("bootstrap refused: {0}")]

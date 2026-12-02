@@ -142,3 +142,25 @@ test('ordering buttons move the selected plugin', () => {
   assert.match(html, /aria-label="Move Demo down"/);
   assert.deepEqual(moves, []);
 });
+
+test('worker resources are shown for the selected plugin', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Demo',
+      plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
+      health: {
+        Demo: {
+          name: 'Demo',
+          state: 'Running',
+          pid: 42,
+          rss_bytes: 44 * 1024 * 1024,
+          cpu_seconds: 3.14,
+        },
+      },
+    }),
+  );
+  assert.match(html, /data-testid="zerodeck-plugin-health"/);
+  assert.match(html, /44 MB · 3\.1s CPU/);
+});

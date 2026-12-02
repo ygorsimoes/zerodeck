@@ -258,6 +258,18 @@ impl PluginSupervisor {
         self.config.startup_timeout
     }
 
+    /// Resource samples for every supervised worker, ordered by plugin name.
+    #[must_use]
+    pub fn plugin_resources(&self) -> Vec<(String, crate::proc_stats::WorkerResources)> {
+        let guard = lock_unpoisoned(&self.plugins);
+        let mut resources: Vec<_> = guard
+            .iter()
+            .filter_map(|(name, managed)| managed.resources().map(|sample| (name.clone(), sample)))
+            .collect();
+        resources.sort_by(|left, right| left.0.cmp(&right.0));
+        resources
+    }
+
     /// Returns the current state and startup failure, if any, from one worker snapshot.
     #[must_use]
     pub fn plugin_status(&self, plugin_name: &str) -> Option<(PluginState, Option<String>)> {
@@ -327,6 +339,7 @@ type SharedPendingCalls = Arc<Mutex<PendingCalls>>;
 struct ActiveWorker {
     write_tx: mpsc::Sender<String>,
     pending: SharedPendingCalls,
+    pid: u32,
 }
 
 enum SupervisorCmd {
@@ -388,6 +401,14 @@ impl ManagedPlugin {
 
         ready_rx.await.map_err(|_| HostError::WorkerStopped)??;
         Ok(managed)
+    }
+
+    /// Current resource sample for this worker, when it is running.
+    #[must_use]
+    pub fn resources(&self) -> Option<crate::proc_stats::WorkerResources> {
+        let guard = lock_unpoisoned(&self.active);
+        let worker = guard.as_ref()?;
+        Some(crate::proc_stats::sample(worker.pid))
     }
 
     /// Current lifecycle state of this plugin worker.
@@ -1219,9 +1240,11 @@ fn wire_worker_io(
         .await;
     });
 
+    let pid = child.id().unwrap_or_default();
     *lock_unpoisoned(&ctx.active) = Some(ActiveWorker {
         write_tx: write_tx.clone(),
         pending: Arc::clone(&pending),
+        pid,
     });
 
     Ok(RunningWorkerProcess {
@@ -1531,6 +1554,7 @@ mod tests {
         *lock_unpoisoned(&active) = Some(ActiveWorker {
             write_tx,
             pending: Arc::new(Mutex::new(PendingCalls::default())),
+            pid: std::process::id(),
         });
         let _ = state_tx.send(WorkerStatus::new(PluginState::Running));
 

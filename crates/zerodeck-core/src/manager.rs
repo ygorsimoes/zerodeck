@@ -786,6 +786,12 @@ impl PluginManager {
         self.supervisor.subscribe_events()
     }
 
+    /// Resource samples for running plugin workers, ordered by plugin name.
+    #[must_use]
+    pub fn worker_resources(&self) -> Vec<(String, zerodeck_plugin_host::WorkerResources)> {
+        self.supervisor.plugin_resources()
+    }
+
     /// Subscribes to top-level [`LoaderEvent`] notifications (`PluginsChanged`, `PluginReloaded`,
     /// `FrontendReloaded`).
     #[must_use]

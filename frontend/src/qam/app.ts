@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
-import { type QamPluginEntry, QamView } from './view.ts';
+import { type QamHealthEntry, type QamPluginEntry, QamView } from './view.ts';
 
 export interface QamAppProps {
   router: WSRouter;
@@ -33,6 +33,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string | undefined>();
   const [cefState, setCefState] = useState('unknown');
+  const [health, setHealth] = useState<Record<string, QamHealthEntry>>({});
   const [busy, setBusy] = useState<string | undefined>();
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
@@ -77,8 +78,13 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     if (!open) return;
     let cancelled = false;
     const poll = async () => {
-      const state = await fetchCefState(props.origin, props.getToken());
-      if (!cancelled) setCefState(state);
+      const [state, entries] = await Promise.all([
+        fetchCefState(props.origin, props.getToken()),
+        props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
+      ]);
+      if (cancelled) return;
+      setCefState(state);
+      setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
     };
     void poll();
     const timer = setInterval(() => {
@@ -88,7 +94,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, props.origin, props.getToken]);
+  }, [open, props.origin, props.getToken, props.router.call]);
 
   const summaries = props.loader.pluginSummaries();
   const loaded = props.loader.plugins();
@@ -178,6 +184,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     cefState,
     busy,
     actionError,
+    health,
     onToggleOpen: () => setOpen((current) => !current),
     onSelect: (name) => {
       setActionError(null);

@@ -25,11 +25,16 @@ async function fetchCefState(origin: string, token: string | undefined): Promise
   }
 }
 
+function describeActionError(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string | undefined>();
   const [cefState, setCefState] = useState('unknown');
   const [busy, setBusy] = useState<string | undefined>();
+  const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
 
   useEffect(
@@ -104,6 +109,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   const togglePlugin = async (plugin: QamPluginEntry) => {
     setBusy(plugin.name);
+    setActionError(null);
     try {
       await props.router.call(
         plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
@@ -111,6 +117,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       );
     } catch (err: unknown) {
       console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
+      setActionError({ name: plugin.name, message: describeActionError(err) });
     } finally {
       setBusy(undefined);
       // The outcome may be indeterminate after a disconnect; the loader re-reads once.
@@ -120,6 +127,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   const reload = async (name: string) => {
     setBusy(name);
+    setActionError(null);
     try {
       await props.router.call('loader/reload_plugin', name);
     } catch (err: unknown) {
@@ -130,6 +138,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         // Do not hide an RPC failure behind a local reload: the backend worker may still be the
         // broken part, and re-reading the snapshot shows the real state.
         console.error(`[ZeroDeck] reload failed for ${name}`, err);
+        setActionError({ name, message: describeActionError(err) });
         props.loader.markInventoryStale();
         return;
       }
@@ -140,6 +149,27 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
+  /** Persists a new `pluginOrder` with the plugin swapped one position. */
+  const move = async (name: string, direction: -1 | 1) => {
+    const names = props.loader.pluginSummaries().map((plugin) => plugin.name);
+    const index = names.indexOf(name);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= names.length) return;
+    const reordered = [...names];
+    [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
+    setBusy(name);
+    setActionError(null);
+    try {
+      await props.router.call('loader/set_plugin_order', reordered);
+    } catch (err: unknown) {
+      console.error(`[ZeroDeck] failed to move ${name}`, err);
+      setActionError({ name, message: describeActionError(err) });
+    } finally {
+      setBusy(undefined);
+      props.loader.markInventoryStale();
+    }
+  };
+
   return QamView({
     open,
     plugins,
@@ -147,13 +177,20 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     errors,
     cefState,
     busy,
+    actionError,
     onToggleOpen: () => setOpen((current) => !current),
-    onSelect: setSelected,
+    onSelect: (name) => {
+      setActionError(null);
+      setSelected(name);
+    },
     onTogglePlugin: (plugin) => {
       void togglePlugin(plugin);
     },
     onReload: (name) => {
       void reload(name);
+    },
+    onMove: (name, direction) => {
+      void move(name, direction);
     },
   });
 }

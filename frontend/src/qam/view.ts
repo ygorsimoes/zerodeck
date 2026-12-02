@@ -18,10 +18,14 @@ export interface QamViewProps {
   errors: Array<{ name: string; error: string }>;
   cefState: string;
   busy?: string;
+  /** Last action failure for the selected plugin, shown instead of only in the console. */
+  actionError?: { name: string; message: string } | null;
   onToggleOpen: () => void;
   onSelect: (name: string) => void;
   onTogglePlugin: (plugin: QamPluginEntry) => void;
   onReload: (name: string) => void;
+  /** Moves a plugin in `pluginOrder`; omitted when ordering is unavailable. */
+  onMove?: (name: string, direction: -1 | 1) => void;
 }
 
 interface BoundaryState {
@@ -122,6 +126,30 @@ export function QamView(props: QamViewProps): ReactNode {
                   createElement(
                     'div',
                     { className: 'zerodeck-qam-actions' },
+                    props.onMove
+                      ? createElement(
+                          'button',
+                          {
+                            type: 'button',
+                            'aria-label': `Move ${selected.name} up`,
+                            disabled: props.busy === selected.name,
+                            onClick: () => props.onMove?.(selected.name, -1),
+                          },
+                          '↑',
+                        )
+                      : null,
+                    props.onMove
+                      ? createElement(
+                          'button',
+                          {
+                            type: 'button',
+                            'aria-label': `Move ${selected.name} down`,
+                            disabled: props.busy === selected.name,
+                            onClick: () => props.onMove?.(selected.name, 1),
+                          },
+                          '↓',
+                        )
+                      : null,
                     createElement(
                       'button',
                       {
@@ -146,6 +174,16 @@ export function QamView(props: QamViewProps): ReactNode {
                       `${selected.version ?? 'unknown'} · ${selected.state}`,
                     ),
                   ),
+                  props.actionError
+                    ? createElement(
+                        'p',
+                        {
+                          className: 'zerodeck-qam-error',
+                          'data-testid': 'zerodeck-action-error',
+                        },
+                        `${props.actionError.name}: ${props.actionError.message}`,
+                      )
+                    : null,
                   selected.failureReason
                     ? createElement(
                         'p',

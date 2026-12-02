@@ -47,8 +47,8 @@ test('open QAM lists plugins, selected content, state and CEF health', () => {
   );
   assert.match(html, /zerodeck-qam-panel/);
   assert.match(html, /Demo panel content/);
-  assert.match(html, /Off/);
-  assert.match(html, /Steam integration: active/);
+  assert.match(html, /Back to plugins/);
+  assert.match(html, /Steam: active/);
 });
 
 test('plugin load errors and disabled state are visible', () => {
@@ -163,4 +163,132 @@ test('worker resources are shown for the selected plugin', () => {
   );
   assert.match(html, /data-testid="zerodeck-plugin-health"/);
   assert.match(html, /44 MB · 3\.1s CPU/);
+});
+
+test('the ZeroDeck area works without plugins and reports the last check', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      selected: undefined,
+      installed: {
+        version: '0.1.2',
+        build_id: 'dev',
+        safe_mode: false,
+        python_host_ready: true,
+      },
+      update: {
+        outcome: 'up_to_date',
+        checked_at: 1_700_000_000,
+        channel: 'stable',
+        valid_until: 1_900_000_000,
+        available: null,
+        failure: null,
+      },
+      now: 1_700_000_100_000,
+    }),
+  );
+  assert.match(html, /Atualizações/);
+  assert.match(html, /Você está na versão mais recente do canal stable/);
+  assert.match(html, /Diagnóstico/);
+  assert.match(html, /Host Python: pronto/);
+  assert.doesNotMatch(html, /No plugins installed/);
+});
+
+test('an expired update result is never presented as current', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      installed: { version: '0.1.2', build_id: 'dev', safe_mode: false, python_host_ready: true },
+      update: {
+        outcome: 'up_to_date',
+        checked_at: 1_700_000_000,
+        channel: 'stable',
+        valid_until: 1_700_000_100,
+        available: null,
+        failure: null,
+      },
+      now: 1_900_000_000_000,
+    }),
+  );
+  assert.match(html, /A última verificação está vencida/);
+  assert.doesNotMatch(html, /Você está na versão mais recente/);
+});
+
+test('a missing check never claims the version is current', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      installed: { version: '0.1.2', build_id: 'dev', safe_mode: false, python_host_ready: true },
+      update: { outcome: 'never' },
+    }),
+  );
+  assert.match(html, /Nenhuma verificação registrada/);
+  assert.doesNotMatch(html, /versão mais recente/);
+});
+
+test('an unreadable check is reported as unavailable', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      update: { outcome: 'unreadable' },
+    }),
+  );
+  assert.match(html, /Não foi possível ler a última verificação/);
+});
+
+test('the plugin list shows state and opens management on selection', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: undefined,
+      plugins: [
+        { name: 'Demo', version: '1.0', state: 'Running', disabled: false },
+        { name: 'Off', version: '2.0', state: 'Stopped', disabled: true },
+      ],
+    }),
+  );
+  assert.match(html, /data-testid="zerodeck-plugin-list"/);
+  assert.match(html, /Desativado/);
+  assert.doesNotMatch(html, /data-testid="zerodeck-qam-plugin"/);
+
+  const detail = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Demo',
+      plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
+    }),
+  );
+  assert.match(detail, /<summary>Gerenciar<\/summary>/);
+  assert.match(detail, /aria-label="Back to plugins"/);
+});
+
+test('ordering stops at the edges of the list', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Demo',
+      plugins: [
+        { name: 'Demo', version: '1.0', state: 'Running', disabled: false },
+        { name: 'Other', version: '1.0', state: 'Running', disabled: false },
+      ],
+      onMove: () => {},
+    }),
+  );
+  assert.match(html, /aria-label="Move Demo up" disabled=""/);
+  assert.doesNotMatch(html, /aria-label="Move Demo down" disabled=""/);
 });

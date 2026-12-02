@@ -7,6 +7,7 @@ mod activation;
 mod boot;
 mod bootstrap;
 mod catalog;
+pub mod doctor;
 mod generation;
 mod plugin_adoption;
 mod request;
@@ -35,6 +36,7 @@ pub use catalog::{
     AuthorizedRelease, Catalog, Channel, ChannelSource, HttpChannelSource, InstalledRelease,
     SelectionPolicy,
 };
+pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};
@@ -321,6 +323,10 @@ pub enum UpdateError {
     /// The managed service is stopped and activation requires an explicit start.
     #[error("the managed service is stopped; rerun the command with `--start` to activate")]
     StartRequired,
+
+    /// `zerodeckctl doctor` found failing checks.
+    #[error("doctor found {failures} failing check(s)")]
+    DoctorFailed { failures: usize },
 
     /// An administrative bootstrap cannot safely replace the current controller or generation.
     #[error("bootstrap refused: {0}")]

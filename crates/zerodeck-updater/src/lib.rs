@@ -16,6 +16,7 @@ mod schema;
 pub mod service;
 mod stage;
 mod state;
+mod update_check;
 
 use std::io;
 use std::path::PathBuf;
@@ -50,6 +51,10 @@ pub use stage::{StageFault, StageLimits, stage_release, stage_release_with};
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+};
+pub use update_check::{
+    is_recordable_failure, record_failure, record_failure_best_effort, record_selection,
+    record_selection_best_effort,
 };
 
 /// Errors returned by durable update state and generation operations.

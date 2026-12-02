@@ -57,6 +57,9 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | SSRF-guarded `/fetch` CORS proxy, `FilePicker`, and staged ZIP/`remote_binary` installer | ✅ |
 | WebSocket `FULL_SYNC` at-most-once replay negotiation and `"debug"` plugin hot-reload | ✅ |
 | Plugin frontend runtime (ESM/legacy) with a clean-room `@decky/ui` subset and page QAM host | ✅ |
+| Panel with separate Plugins and ZeroDeck areas, plugin management and diagnostics | ✅ |
+| Read-only update visibility: last signed check, channel and validity (`zerodeck/update_status`) | ✅ |
+| Per-plugin worker RSS and CPU samples in the panel (Linux) | ✅ |
 | CEF supervisor: Steam globals bootstrap, bounded recovery, safe mode and heartbeats | ✅ |
 | Injection as a native tab inside Steam's internal Quick Access Menu tree | 🚧 |
 
@@ -82,6 +85,21 @@ is measured):
 ```bash
 ZERODECK_NATIVE=1 just perf
 ```
+
+## 🧭 The panel
+
+The Quick Access Menu overlay has two areas:
+
+- 🧩 **Plugins** lists every plugin with its state. Selecting one opens its panel; enable/disable,
+  reload and ordering live under **Gerenciar**, so opening a plugin and managing it are separate
+  actions.
+- 🩺 **ZeroDeck** works even with no plugins installed. **Atualizações** shows the running version
+  and the result of the last signed check (`zerodeckctl update --check-only`); **Diagnóstico** shows
+  the daemon identity, Steam integration, safe mode, Python-host readiness and plugin failures.
+
+The panel is read-only with respect to updates. It never fetches a channel, downloads, installs,
+restarts or changes the channel; installing and rolling back stay explicit `zerodeckctl` commands.
+A missing, unreadable or expired check is shown as such, never as "up to date".
 
 ## Quick start
 
@@ -190,6 +208,7 @@ conflict behavior, conversion backup and recovery, and how channels are signed.
 | | `ZERODECK_FRONTEND_DIR` | auto-detected | Directory containing the `@zerodeck/frontend` bundle |
 | | `PYTHONPATH` | auto-detected | Override search path containing `zerodeck_py_host` |
 | | `ZERODECK_DISABLE_CEF` | off | Keep the Steam CEF supervisor disabled (`1` disables it) |
+| | `ZERODECK_UPDATE_ROOT` | `/home/.zerodeck` | Update root the daemon reads the last signed check from (read-only) |
 | | `RUST_LOG` | `info` | Log filter, e.g. `zerodeck_server=debug` |
 | | `ZERODECK_RPC_TIMEOUT_SECS` | `60` | Maximum time a plugin call may take before the daemon answers `CallTimeoutError`; the worker keeps running |
 
@@ -250,14 +269,14 @@ must not be able to grant themselves root.
 > device. Validating on a real Deck is optional, and any observations belong in the pull request or
 > release notes.
 
-- **Install:** a verified `bootstrap.sh` installs `zerodeckd` as a managed systemd service that uses
+- 📦 **Install:** a verified `bootstrap.sh` installs `zerodeckd` as a managed systemd service that uses
   your existing `~/homebrew/plugins`.
-- **Update:** merging the Release Please PR publishes an immutable release. CI signs Stable only
+- 🔄 **Update:** merging the Release Please PR publishes an immutable release. CI signs Stable only
   after a VM qualification pass for the exact managed archive. On the Deck, `zerodeckctl update`
   verifies the signed channel and stages the
   release; `zerodeckctl upgrade` activates it explicitly, with offline rollback to the retained
   generation. Nothing is signed or promoted by hand.
-- **Recovery:** an interrupted activation restores the previous generation or leaves a recoverable
+- 🛟 **Recovery:** an interrupted activation restores the previous generation or leaves a recoverable
   stopped state; `zerodeckctl recover` reconciles a request left by an interrupted helper.
   `zerodeckctl doctor` prints a read-only diagnosis, and starting `zerodeckd` with `--safe-mode`
   brings the loader up without executing third-party plugins.
@@ -313,6 +332,9 @@ frames, IPC messages, manifests and environment variables) is documented in
   picker, staged ZIP/`remote_binary` installer, and debug hot-reload
 - [x] **Phase 4 · Steam integration:** CEF injection, crash recovery, in-page Quick Access Menu
   panel, and managed install/update; the native Steam QAM tab adapter is the remaining milestone
+- [x] **Phase 5 · Panel and operations:** separate Plugins and ZeroDeck areas, plugin management,
+  diagnostics, per-plugin resource samples and read-only update visibility
+- [ ] **Next:** the native Steam QAM tab adapter and the plugin store
 
 ## Contributing
 
@@ -346,6 +368,17 @@ should also read [`AGENTS.md`](AGENTS.md).
 
 ZeroDeck already discovers plugins, runs their Python backends, loads their frontend bundles and
 serves them inside Steam through the injected panel.
+
+</details>
+
+<details>
+<summary><strong>Can I update ZeroDeck from the panel?</strong></summary>
+<br />
+
+The panel shows the running version and the result of the last signed check. Installing, changing
+channels and rolling back stay in `zerodeckctl`, because the token plugins use for RPC does not
+authorize privileged operations. `bootstrap.sh` prepares the daily check timer but does not enable
+it, so the panel never promises an automatic check that is off.
 
 </details>
 

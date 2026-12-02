@@ -17,8 +17,9 @@ use zerodeck_updater::{
     SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
     confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, prepare_bootstrap, recover, recover_before_boot, restore_backup,
-    run_doctor, stage_release,
+    enqueue_upgrade_with_channel, prepare_bootstrap, record_failure_best_effort,
+    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
+    stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -208,7 +209,19 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         Command::Update {
             channel,
             check_only,
-        } => run_update(&cli.root, &channel, check_only).await,
+        } => {
+            let result = run_update(&cli.root, &channel, check_only).await;
+            // The panel reads the last check; keep the command result authoritative and only record
+            // a coarse catalog failure. An invalid channel name or a local problem such as a held
+            // maintenance lock leaves the previous snapshot untouched.
+            if check_only
+                && let Err(error) = &result
+                && let Some(channel) = Channel::parse(&channel)
+            {
+                record_failure_best_effort(&cli.root, channel, error);
+            }
+            result
+        }
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
         Command::Status => run_status(&cli.root),
         Command::Doctor {
@@ -314,22 +327,34 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
     policy = policy.with_quarantined(state.read()?.quarantined);
 
     // `--check-only` must not supersede the authorization of the release already staged.
-    let candidate = if check_only {
-        catalog.preview_candidate(&policy)?
-    } else {
-        catalog.candidate(&policy)?
-    };
-    let Some(release) = candidate else {
+    if check_only {
+        let candidate = catalog.preview_candidate(&policy)?;
+        // Persist the public outcome so the panel can report the last check without the network.
+        // A local write problem must not turn a successful verification into a failed command.
+        record_selection_best_effort(
+            root,
+            channel,
+            candidate.as_ref(),
+            catalog.verified_at(),
+            catalog.expires_at(),
+        );
+        match candidate {
+            Some(release) => print_release("available", &release),
+            None => println!(
+                "zerodeckctl: no newer {} release is available",
+                channel_name(channel)
+            ),
+        }
+        return Ok(());
+    }
+
+    let Some(release) = catalog.candidate(&policy)? else {
         println!(
             "zerodeckctl: no newer {} release is available",
             channel_name(channel)
         );
         return Ok(());
     };
-    if check_only {
-        print_release("available", &release);
-        return Ok(());
-    }
 
     let digest = stage_release(&release, &store).await?;
     store.verify_generation(&digest)?;

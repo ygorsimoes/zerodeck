@@ -33,7 +33,7 @@ Statuses:
 | `fetchNoCors` / `getExternalResourceURL` | Tested | `decky-api.test.ts` | Authenticated `/fetch` proxy with `X-Decky-Header-*` translation. |
 | `openFilePicker`/`openFilePickerV2` | Tested | `frontend/tests/file-picker.test.ts`, `decky-api.test.ts` | Filters run locally on daemon listing entries, not DOM `File` objects. |
 | `executeInTab` / CSS injection | Tested | `decky-api.test.ts` | Current page only. |
-| `useQuickAccessVisible`, `toaster` | Partial | `frontend/src/qam/app.ts`, `view.ts` | Visibility reflects the ZeroDeck overlay, not Steam's native QAM tab. |
+| `useQuickAccessVisible`, `toaster` | Partial | `frontend/src/qam/app.ts`, `view.ts`, `frontend/tests/qam-view.test.ts` | Visibility reflects the ZeroDeck overlay, which now has Plugins and ZeroDeck areas, not Steam's native QAM tab. |
 
 ## Transport and lifecycle
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -560,4 +561,131 @@ async fn documents_signed_by_openssl_verify() {
     load(&root, &source, &keys, Channel::Stable)
         .await
         .expect("an openssl ed25519 signature must verify");
+}
+
+#[tokio::test]
+async fn check_only_records_the_public_result_for_the_panel() {
+    use axum::Router;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let dir = TestDir::new("cli-check-snapshot");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).expect("create root");
+    let key = signing_key(1);
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "stable",
+        &document("stable", "0.2.0", 1, 'a'),
+        &key,
+    );
+    let keys_path = dir.0.join("trusted-root.json");
+    fs::write(&keys_path, keys_document(&[&key])).expect("write keys");
+
+    let files: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+        source
+            .0
+            .iter()
+            .map(|(url, bytes)| {
+                let path = Url::parse(url).expect("source url").path().to_owned();
+                (path, bytes.clone())
+            })
+            .collect(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind catalog server");
+    let addr = listener.local_addr().expect("catalog server address");
+    let app = Router::new().fallback(move |request: Request| {
+        let files = Arc::clone(&files);
+        async move {
+            match files.get(request.uri().path()) {
+                Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve catalog");
+    });
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["update", "--check-only", "--root"])
+        .arg(&root)
+        .env("ZERODECK_UPDATE_METADATA_URL", format!("http://{addr}/"))
+        .env(
+            "ZERODECK_UPDATE_TARGETS_URL",
+            format!("http://{addr}/releases/"),
+        )
+        .env("ZERODECK_UPDATE_TRUSTED_ROOT", &keys_path)
+        .output()
+        .await
+        .expect("run zerodeckctl");
+    assert!(
+        output.status.success(),
+        "check-only failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let snapshot =
+        fs::read_to_string(root.join("state/update-check.json")).expect("read the recorded check");
+    assert!(
+        snapshot.contains("\"outcome\": \"available\""),
+        "{snapshot}"
+    );
+    assert!(snapshot.contains("\"version\": \"0.2.0\""), "{snapshot}");
+    assert!(!snapshot.contains("example.test"), "{snapshot}");
+    assert!(!snapshot.contains(&*root.to_string_lossy()), "{snapshot}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn check_only_records_a_catalog_failure_without_leaking_the_url() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let dir = TestDir::new("cli-check-failure");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).expect("create root");
+    let key = signing_key(1);
+    let keys_path = dir.0.join("trusted-root.json");
+    fs::write(&keys_path, keys_document(&[&key])).expect("write keys");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind catalog server");
+    let addr = listener.local_addr().expect("catalog server address");
+    let app = Router::new().fallback(|| async { StatusCode::NOT_FOUND.into_response() });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve catalog");
+    });
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["update", "--check-only", "--root"])
+        .arg(&root)
+        .env("ZERODECK_UPDATE_METADATA_URL", format!("http://{addr}/"))
+        .env(
+            "ZERODECK_UPDATE_TARGETS_URL",
+            format!("http://{addr}/releases/"),
+        )
+        .env("ZERODECK_UPDATE_TRUSTED_ROOT", &keys_path)
+        .output()
+        .await
+        .expect("run zerodeckctl");
+    assert!(!output.status.success(), "a missing channel must fail");
+
+    let snapshot =
+        fs::read_to_string(root.join("state/update-check.json")).expect("read the recorded check");
+    assert!(snapshot.contains("\"outcome\": \"failed\""), "{snapshot}");
+    assert!(
+        snapshot.contains("\"failure\": \"unreachable\""),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains(&addr.to_string()), "{snapshot}");
+
+    server.abort();
 }

@@ -51,6 +51,11 @@ pub struct ServerConfig {
     /// The updater compares it with `systemctl show -p InvocationID` so an old process or an
     /// unrelated endpoint cannot satisfy activation readiness.
     pub invocation_id: String,
+    /// Snapshot written by `zerodeckctl update --check-only`, served by `zerodeck/update_status`.
+    ///
+    /// Read-only: the daemon never creates, locks or rewrites this file. `None` reports that no
+    /// check has been recorded.
+    pub update_status_path: Option<PathBuf>,
     /// Maximum compressed plugin ZIP archive size accepted by the installer.
     pub max_zip_download_bytes: usize,
     /// Maximum size of a single `remote_binary` download.
@@ -85,6 +90,7 @@ impl Default for ServerConfig {
             python_host_ready: false,
             safe_mode: false,
             invocation_id: String::new(),
+            update_status_path: None,
             max_zip_download_bytes: DEFAULT_MAX_ZIP_DOWNLOAD_BYTES,
             max_remote_binary_bytes: DEFAULT_MAX_REMOTE_BINARY_BYTES,
             fetch_connect_timeout: Duration::from_secs(10),

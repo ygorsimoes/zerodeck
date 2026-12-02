@@ -354,6 +354,17 @@ fn warn_about_writable_ancestors(paths: &PlatformPaths) {
     );
 }
 
+/// Snapshot the controller writes when `zerodeckctl update --check-only` verifies the catalog.
+///
+/// The daemon only reads it (or reports `never`); `/home/.zerodeck` is the stock controller root.
+fn update_check_path() -> PathBuf {
+    std::env::var_os("ZERODECK_UPDATE_ROOT")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/home/.zerodeck"), PathBuf::from)
+        .join("state")
+        .join("update-check.json")
+}
+
 /// Python host, frontend bundle and identity the daemon serves with.
 struct LoaderPaths {
     python_host: PythonHostConfig,
@@ -620,6 +631,7 @@ async fn run_daemon(
         build_id,
         python_host_ready: python_host_missing.is_none(),
         safe_mode: cli.safe_mode,
+        update_status_path: Some(update_check_path()),
         // systemd sets this for every service process and the updater compares it with the unit's
         // current `InvocationID` before accepting `/readyz` as the freshly started daemon.
         invocation_id: std::env::var("INVOCATION_ID").unwrap_or_default(),

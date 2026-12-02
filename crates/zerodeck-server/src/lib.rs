@@ -7,12 +7,14 @@ mod error;
 mod fetch;
 mod routes;
 mod state;
+mod update_status;
 mod ws;
 mod ws_sync;
 
 pub use error::ServerError;
 pub use routes::{build_router, serve};
 pub use state::{AppState, AppStateBuilder, ServerConfig, build_id};
+pub use update_status::{UpdateCheckRead, read_update_check};
 pub use ws_sync::WsSyncCache;
 
 #[cfg(test)]

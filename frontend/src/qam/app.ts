@@ -1,8 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
-import { type QamHealthEntry, type QamPluginEntry, QamView } from './view.ts';
+import {
+  type QamHealthEntry,
+  type QamInstalledInfo,
+  type QamPluginEntry,
+  type QamTab,
+  type QamUpdateStatus,
+  QamView,
+} from './view.ts';
 
 export interface QamAppProps {
   router: WSRouter;
@@ -29,14 +36,23 @@ function describeActionError(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }
 
+interface UpdateStatusReply {
+  installed: QamInstalledInfo;
+  update: QamUpdateStatus;
+}
+
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<string | undefined>();
+  const [tab, setTab] = useState<QamTab>('plugins');
   const [cefState, setCefState] = useState('unknown');
   const [health, setHealth] = useState<Record<string, QamHealthEntry>>({});
+  const [update, setUpdate] = useState<QamUpdateStatus | null>(null);
+  const [installed, setInstalled] = useState<QamInstalledInfo | null>(null);
   const [busy, setBusy] = useState<string | undefined>();
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
+  const opener = useRef<HTMLElement | null>(null);
 
   useEffect(
     () => props.loader.subscribe(() => setRevision((revision) => revision + 1)),
@@ -47,12 +63,35 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     props.onReady?.();
   }, [props.onReady]);
 
+  const captureOpener = useCallback(() => {
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement ? active : null;
+  }, []);
+
+  const openPanel = useCallback(() => {
+    captureOpener();
+    setOpen(true);
+  }, [captureOpener]);
+
+  const closePanel = useCallback(() => {
+    setOpen(false);
+    // Do not show the previous session's result while the first poll is in flight.
+    setUpdate(null);
+    setInstalled(null);
+  }, []);
+
+  const togglePanel = useCallback(() => {
+    if (open) {
+      closePanel();
+    } else {
+      openPanel();
+    }
+  }, [open, openPanel, closePanel]);
+
   useEffect(() => {
-    const onToggle = () => setOpen((current) => !current);
+    const onToggle = () => togglePanel();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-      }
+      if (event.key === 'Escape') closePanel();
     };
     window.addEventListener('zerodeck:qam-toggle', onToggle);
     window.addEventListener('keydown', onKeyDown);
@@ -60,13 +99,22 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       window.removeEventListener('zerodeck:qam-toggle', onToggle);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [togglePanel, closePanel]);
 
   useEffect(() => {
-    const target = open
-      ? document.getElementById('zerodeck-qam-panel')
-      : document.querySelector('[data-testid="zerodeck-qam-toggle"]');
-    (target as HTMLElement | null)?.focus?.();
+    if (open) {
+      document.getElementById('zerodeck-qam-panel')?.focus?.();
+      return;
+    }
+    // Restore whatever had focus before opening. When that was the panel's own toggle, React has
+    // already unmounted it, so fall back to the freshly mounted toggle.
+    const previous = opener.current;
+    opener.current = null;
+    if (previous?.isConnected) {
+      previous.focus();
+      return;
+    }
+    document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
   }, [open]);
 
   useEffect(() => {
@@ -77,14 +125,25 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
-      const [state, entries] = await Promise.all([
-        fetchCefState(props.origin, props.getToken()),
-        props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
-      ]);
-      if (cancelled) return;
-      setCefState(state);
-      setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
+      // A slow call (the RPC deadline is 60 s) must not stack a new poll every five seconds.
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const [state, entries, status] = await Promise.all([
+          fetchCefState(props.origin, props.getToken()),
+          props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
+          props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
+        ]);
+        if (cancelled) return;
+        setCefState(state);
+        setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
+        setUpdate(status?.update ?? null);
+        setInstalled(status?.installed ?? null);
+      } finally {
+        inFlight = false;
+      }
     };
     void poll();
     const timer = setInterval(() => {
@@ -97,6 +156,13 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, [open, props.origin, props.getToken, props.router.call]);
 
   const summaries = props.loader.pluginSummaries();
+  // A plugin can disappear after an uninstall or a reconnect: fall back to the list instead of
+  // rendering a stale detail.
+  useEffect(() => {
+    if (selected && !summaries.some((summary) => summary.name === selected)) {
+      setSelected(undefined);
+    }
+  }, [selected, summaries]);
   const loaded = props.loader.plugins();
   const errors = props.loader.loadErrors();
   const plugins: QamPluginEntry[] = summaries.map((summary) => {
@@ -182,13 +248,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     selected,
     errors,
     cefState,
+    tab,
     busy,
     actionError,
     health,
-    onToggleOpen: () => setOpen((current) => !current),
+    update,
+    installed,
+    onToggleOpen: togglePanel,
+    onOpenTab: setTab,
     onSelect: (name) => {
       setActionError(null);
       setSelected(name);
+    },
+    onBack: () => {
+      setActionError(null);
+      setSelected(undefined);
     },
     onTogglePlugin: (plugin) => {
       void togglePlugin(plugin);

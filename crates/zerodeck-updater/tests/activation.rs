@@ -2594,6 +2594,10 @@ fn update_treats_a_corrupt_current_as_unknown() {
         "{stderr}"
     );
     assert!(!stderr.contains("invalid generation id"), "{stderr}");
+    assert!(
+        !root.join("state/update-check.json").exists(),
+        "a local configuration failure must leave the last recorded check untouched"
+    );
 }
 
 #[tokio::test]

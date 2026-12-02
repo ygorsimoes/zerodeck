@@ -51,6 +51,7 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | Zip-Slip-safe extraction and fail-closed SHA-256 verification for downloads | ✅ |
 | Durable plugin install journal: unconfirmed updates roll back; ambiguous stores stop startup | ✅ |
 | Python worker with `decky` / `decky_plugin`, `settings`, and `helpers` compatibility | ✅ |
+| Compiled native backends (`plugin.json` `backend`) over a private `DECKY_PLUGIN_SOCKET` | ✅ |
 | Supervised plugin processes with restart, backoff, and crash-loop guard | ✅ |
 | Private plugin IPC over inherited `socketpair()` FDs (no `/tmp` sockets) | ✅ |
 | Plugins drop to the `deck` user unless they declare `"root"` | ✅ |

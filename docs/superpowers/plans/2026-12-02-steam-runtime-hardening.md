@@ -101,16 +101,17 @@ contracts in `docs/architecture/`.
 Those require the upstream module-scope protocol and a physical Steam client; the diagnostic is
 deliberately explicit until that work is validated.
 
-### Task 6: Compiled native backends (in progress)
+### Task 6: Compiled native backends (complete, `710d0bf`)
 
 **Files:** protocol manifest, core discovery, plugin-host spawn/supervisor.
 
-- [ ] Add optional `backend`, validate it as an executable inside the plugin tree, refuse `root`.
-- [ ] Launch it with `DECKY_PLUGIN_SOCKET` in a per-plugin 0700 directory and the same privilege
+- [x] Add optional `backend`, validate it as an executable inside the plugin tree, refuse `root`.
+- [x] Launch it with `DECKY_PLUGIN_SOCKET` in a per-plugin 0700 directory and the same privilege
       drop/process-group/PDEATHSIG rules as Python.
-- [ ] Use the existing JSON-line pending-call machinery; treat connection acceptance as readiness
+- [x] Use the existing JSON-line pending-call machinery; treat connection acceptance as readiness
       for the public SDK, which has no Python startup probe.
-- [ ] Tests: discovery validation, root refusal, call/event/shutdown fixture.
+- [x] Tests: discovery validation, root refusal, call/event/shutdown fixture. The manual
+      connection-based readiness is documented as a public-SDK limitation.
 
 ### Deferred to a follow-up PR (explicit)
 

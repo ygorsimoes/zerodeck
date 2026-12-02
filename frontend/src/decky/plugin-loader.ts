@@ -240,11 +240,15 @@ export class PluginLoader {
         load_type: summary.load_type,
         definition,
       });
+      // Publish this plugin now: a slower sibling import must not delay a panel that can already
+      // render it.
+      this.notifyChange();
     } catch (err: unknown) {
       if (this.loadTokens.get(summary.name) === token) {
         const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
         this.errors.set(summary.name, message);
         this.deps.onError?.({ name: summary.name, error: message });
+        this.notifyChange();
       }
     }
   }
@@ -253,6 +257,13 @@ export class PluginLoader {
   unload(name: string): void {
     this.nextLoadToken += 1;
     this.loadTokens.set(name, this.nextLoadToken);
+    // A load still in flight belongs to the token just invalidated. Drop its dedupe entry so a
+    // later enable starts a fresh import instead of joining the discarded one.
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(`${name}\u0000`)) {
+        this.inflight.delete(key);
+      }
+    }
     const existing = this.loaded.get(name);
     if (!existing) return;
     try {

@@ -1385,15 +1385,15 @@ run_scenario() {
     results+=("PASS ${name} (${elapsed}s)")
 }
 
-# `pr` keeps the merge-gating subset: install, update, rollback and one crash recovery. The full set
-# (release qualification) adds the remaining recovery and idempotence scenarios.
+# `pr` keeps the merge-gating subset: install, update, offline rollback, unhealthy rollback and one
+# crash recovery. The full set (release qualification) adds the remaining recovery and idempotence
+# scenarios.
 run_profile_scenarios() {
     run_scenario "bootstrap" scenario_bootstrap
     run_scenario "port-collision" scenario_port_collision
     run_scenario "successful-update" scenario_successful_update
-    if [[ "${profile}" == "full" ]]; then
-        run_scenario "corrupt-rollback" scenario_corrupt_rollback
-    fi
+    # Restores the baseline generation, which the unhealthy and crash scenarios assume.
+    run_scenario "corrupt-rollback" scenario_corrupt_rollback
     run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
     run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
     if [[ "${profile}" == "full" ]]; then

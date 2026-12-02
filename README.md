@@ -299,7 +299,7 @@ frames, IPC messages, manifests and environment variables) is documented in
 | [`Dockerfile`](Dockerfile) · [`compose.yaml`](compose.yaml) | Pinned dev/CI toolchain image, fuzz image, and the hardened runtime image |
 | [`justfile`](justfile) | Every development, CI and release task (`just --list`) |
 | [`.devcontainer`](.devcontainer) | Dev Containers / Codespaces setup on top of the `dev` image |
-| [`docs`](docs) | Wire protocol, threat model, compatibility matrix, and design records |
+| [`docs`](docs) | Wire protocol, threat model, compatibility matrix, ADRs, and design records |
 
 </details>
 

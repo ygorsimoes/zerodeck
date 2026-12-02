@@ -31,6 +31,9 @@ const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 const STARTUP_OBSERVATION: Duration = Duration::from_secs(2);
 const OBSERVATION_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Native SDK has no startup probe. Observe the process briefly after it connects so a
+/// connect-then-exit backend is not confirmed as ready.
+const NATIVE_READINESS_WINDOW: Duration = Duration::from_millis(250);
 const INITIAL_PROBE: u8 = 0;
 const OBSERVATION_PROBE: u8 = 1;
 
@@ -400,22 +403,16 @@ impl QueuedBytes {
     }
 }
 
-/// Releases a reserved byte budget when the call finishes, fails, or is cancelled.
+/// One JSON line waiting for the worker writer, with the bytes reserved for it.
 #[derive(Debug)]
-struct QueuedBytesGuard {
-    budget: Arc<QueuedBytes>,
-    bytes: usize,
-}
-
-impl Drop for QueuedBytesGuard {
-    fn drop(&mut self) {
-        self.budget.release(self.bytes);
-    }
+struct QueuedLine {
+    line: String,
+    reserved: usize,
 }
 
 #[derive(Debug)]
 struct ActiveWorker {
-    write_tx: mpsc::Sender<String>,
+    write_tx: mpsc::Sender<QueuedLine>,
     pending: SharedPendingCalls,
     queued_bytes: Arc<QueuedBytes>,
     pid: u32,
@@ -586,7 +583,7 @@ impl ManagedPlugin {
 }
 
 struct ActiveWorkerHandle {
-    write_tx: mpsc::Sender<String>,
+    write_tx: mpsc::Sender<QueuedLine>,
     pending: SharedPendingCalls,
     queued_bytes: Arc<QueuedBytes>,
 }
@@ -647,11 +644,6 @@ impl PluginRuntime for ManagedPlugin {
                     timeout,
                 });
             }
-            let _queued = QueuedBytesGuard {
-                budget: Arc::clone(&worker.queued_bytes),
-                bytes: queued_len,
-            };
-
             let (tx, rx) = oneshot::channel();
             {
                 let mut pending = lock_unpoisoned(&worker.pending);
@@ -668,10 +660,18 @@ impl PluginRuntime for ManagedPlugin {
                 call_id,
             };
 
-            match tokio::time::timeout_at(deadline, worker.write_tx.send(encoded)).await {
+            let queued = QueuedLine {
+                line: encoded,
+                reserved: queued_len,
+            };
+            match tokio::time::timeout_at(deadline, worker.write_tx.send(queued)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => return Err(HostError::WorkerStopped),
+                Ok(Err(_)) => {
+                    worker.queued_bytes.release(queued_len);
+                    return Err(HostError::WorkerStopped);
+                }
                 Err(_) => {
+                    worker.queued_bytes.release(queued_len);
                     return Err(HostError::CallTimeout {
                         method: method.to_owned(),
                         timeout,
@@ -850,6 +850,9 @@ async fn handle_worker_exit(
     spawned_at: Instant,
     restart: &mut RestartState,
 ) -> bool {
+    if let Some(socket_path) = running.socket_path.as_deref() {
+        let _ = std::fs::remove_file(socket_path);
+    }
     let reason = match exit_reason {
         WorkerExit::Shutdown { uninstall, done } => {
             let res = terminate_worker(running, uninstall, ctx.config.shutdown_timeout).await;
@@ -1031,7 +1034,7 @@ enum WorkerExit {
 struct RunningWorkerProcess {
     plugin_name: String,
     child: tokio::process::Child,
-    write_tx: mpsc::Sender<String>,
+    write_tx: mpsc::Sender<QueuedLine>,
     write_task: tokio::task::JoinHandle<()>,
     read_task: tokio::task::JoinHandle<()>,
     pending: SharedPendingCalls,
@@ -1060,7 +1063,10 @@ fn send_startup_probe(
     .map_err(zerodeck_protocol::ProtocolError::from)?;
     running
         .write_tx
-        .try_send(frame)
+        .try_send(QueuedLine {
+            line: frame,
+            reserved: 0,
+        })
         .map_err(|_| HostError::WorkerStopped)
 }
 
@@ -1150,7 +1156,14 @@ async fn terminate_worker(
 ) -> Result<(), HostError> {
     let deadline = tokio::time::Instant::now() + grace;
     if let Ok(encoded) = serde_json::to_string(&PluginIpcToWorker::Control { uninstall }) {
-        let _ = tokio::time::timeout_at(deadline, running.write_tx.send(encoded)).await;
+        let _ = tokio::time::timeout_at(
+            deadline,
+            running.write_tx.send(QueuedLine {
+                line: encoded,
+                reserved: 0,
+            }),
+        )
+        .await;
     }
 
     // Dropping the sender signals the writer task to flush the Control frame and shut down
@@ -1247,10 +1260,14 @@ async fn spawn_native_worker(
         .backend
         .clone()
         .expect("native spawn requires a backend path");
-    let data_dir = ctx.paths.data_dir().join(&ctx.spec.directory);
     ensure_plugin_dirs(ctx, Some(0o700))?;
 
-    let socket_path = data_dir.join("plugin.sock");
+    // A root daemon must not place the socket in a directory the plugin user can rename entries
+    // in: the path-based chmod/chown below could then be redirected. Use a root-owned 0711
+    // directory outside plugin data; an unprivileged daemon keeps the socket in plugin data
+    // (same user, no privilege boundary crossed).
+    let socket_dir = native_socket_dir(ctx)?;
+    let socket_path = socket_dir.join("plugin.sock");
     remove_stale_socket(&socket_path, &plugin_name)?;
     let listener =
         tokio::net::UnixListener::bind(&socket_path).map_err(|source| HostError::ProcessIo {
@@ -1296,6 +1313,7 @@ async fn spawn_native_worker(
             return Err(HostError::StartupTimeout);
         }
     };
+    tokio::time::sleep(NATIVE_READINESS_WINDOW).await;
     match child.try_wait() {
         Ok(None) => {}
         Ok(Some(status)) => {
@@ -1385,6 +1403,25 @@ fn remove_stale_socket(path: &Path, plugin: &str) -> Result<(), HostError> {
             plugin: plugin.to_owned(),
             source,
         }),
+    }
+}
+
+#[cfg(unix)]
+fn native_socket_dir(ctx: &SupervisorTaskCtx) -> Result<PathBuf, HostError> {
+    if current_process_identity().euid == 0
+        && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
+    {
+        // Root-owned, traversable but not writable by the plugin user. The socket itself is
+        // `0600` and owned by that user, so it can connect but cannot replace the entry.
+        let dir = ctx
+            .paths
+            .privileged_root()
+            .join("ipc")
+            .join(ctx.host_user.uid.to_string());
+        ensure_owned_dir(&dir, Some((0, 0)), Some(0o711))?;
+        Ok(dir)
+    } else {
+        Ok(ctx.paths.data_dir().join(&ctx.spec.directory))
     }
 }
 
@@ -1543,14 +1580,17 @@ fn wire_worker_io(
 
     let (read_half, mut write_half) = stream.into_split();
 
-    let (write_tx, mut write_rx) = mpsc::channel::<String>(128);
+    let (write_tx, mut write_rx) = mpsc::channel::<QueuedLine>(128);
     let pending: SharedPendingCalls = Arc::new(Mutex::new(PendingCalls::default()));
     let queued_bytes = Arc::new(QueuedBytes::new(ctx.config.max_queued_call_bytes));
     let (startup_tx, startup_rx) = watch::channel(None);
 
     let write_plugin = plugin_name.clone();
+    let write_budget = Arc::clone(&queued_bytes);
     let write_task = tokio::spawn(async move {
-        while let Some(mut line) = write_rx.recv().await {
+        while let Some(queued) = write_rx.recv().await {
+            write_budget.release(queued.reserved);
+            let mut line = queued.line;
             line.push('\n');
             if let Err(err) = write_half.write_all(line.as_bytes()).await {
                 debug!(plugin = %write_plugin, error = %err, "worker IPC write failed");

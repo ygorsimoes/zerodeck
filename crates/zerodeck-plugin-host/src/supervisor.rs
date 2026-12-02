@@ -1909,4 +1909,20 @@ mod tests {
             .expect("must observe Running without lost wakeup");
         assert!(!lock_unpoisoned(&handle.pending).closed);
     }
+
+    #[tokio::test]
+    async fn queued_bytes_blocks_until_capacity_is_released() {
+        let budget = QueuedBytes::new(8);
+        let now = tokio::time::Instant::now();
+        assert!(budget.reserve(8, now + Duration::from_secs(1)).await);
+        assert!(
+            !budget.reserve(1, now + Duration::from_millis(20)).await,
+            "a full byte budget must not over-admit"
+        );
+        budget.release(8);
+        assert!(
+            budget.reserve(8, now + Duration::from_secs(1)).await,
+            "released capacity must wake a waiter"
+        );
+    }
 }

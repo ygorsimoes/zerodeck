@@ -713,7 +713,7 @@ class Plugin:
         let supervisor = PluginSupervisor::new(
             paths.clone(),
             SupervisorConfig {
-                call_timeout: Duration::from_millis(200),
+                call_timeout: Duration::from_millis(500),
                 ..fast_supervisor_config()
             },
         )

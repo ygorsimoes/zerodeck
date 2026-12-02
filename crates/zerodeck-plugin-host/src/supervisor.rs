@@ -1412,12 +1412,14 @@ fn native_socket_dir(ctx: &SupervisorTaskCtx) -> Result<PathBuf, HostError> {
         && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
     {
         // Root-owned, traversable but not writable by the plugin user. The socket itself is
-        // `0600` and owned by that user, so it can connect but cannot replace the entry.
-        let dir = ctx
-            .paths
-            .privileged_root()
-            .join("ipc")
-            .join(ctx.host_user.uid.to_string());
+        // `0600` and owned by that user, so it can connect but cannot replace the entry. On Linux
+        // use `/run` so the parent is not inside a home directory the plugin user owns; macOS
+        // development falls back to the managed root.
+        #[cfg(target_os = "linux")]
+        let base = PathBuf::from("/run/zerodeck/ipc");
+        #[cfg(not(target_os = "linux"))]
+        let base = ctx.paths.privileged_root().join("ipc");
+        let dir = base.join(ctx.host_user.uid.to_string());
         ensure_owned_dir(&dir, Some((0, 0)), Some(0o711))?;
         Ok(dir)
     } else {

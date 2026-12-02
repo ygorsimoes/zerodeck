@@ -327,6 +327,9 @@ sudo zerodeckctl upgrade            # stopped service: add --start for an explic
 sudo zerodeckctl upgrade --channel testing   # explicit Testing opt-in
 sudo zerodeckctl status
 sudo zerodeckctl doctor             # read-only: generation, state, units, daemon, Steam, plugins
+sudo zerodeckctl backup --output /home/deck/zerodeck-settings-$(date +%F).tar.gz
+sudo systemctl stop zerodeck.service
+sudo zerodeckctl restore --archive /home/deck/zerodeck-settings.tar.gz --sha256 <digest>
 sudo zerodeckctl rollback           # offline, retained confirmed generation
 sudo zerodeckctl recover            # reconcile an interrupted activation
 sudo zerodeckctl recover --discard-request  # clear a stale request when nothing is pending
@@ -344,6 +347,13 @@ non-default layout.
 Start the daemon with `--safe-mode` (`ZERODECK_SAFE_MODE=1`) to bring the loader up without executing
 third-party plugins or loading their frontends. `/readyz` then reports `"safe_mode": true`, and
 install, enable and reload actions are refused with `SafeModeError` until the flag is removed.
+
+`backup` writes `settings/` and `data/` — the `loader.json` settings, plugin settings and plugin
+data — to a gzip-compressed tar with a manifest and refuses symlinks or special files. It does not
+include plugin code under `plugins/`; reinstall code from its verified package. `restore` requires
+the archive SHA-256 printed by `backup`, refuses to run while the managed service is active, and
+swaps each tree atomically, keeping the previous tree until the swap succeeds. When run as root it
+chowns the restored files to the owner of the existing data, so the daemon user keeps access.
 
 `adopt-plugin` holds the maintenance lock and refuses while the managed service is active. It
 verifies the archive digest (mandatory) and manifest name, then uses the same extraction, wrapper

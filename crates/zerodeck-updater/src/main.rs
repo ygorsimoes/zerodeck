@@ -16,8 +16,9 @@ use zerodeck_updater::{
     Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
     SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel,
-    prepare_bootstrap, recover, recover_before_boot, run_doctor, stage_release,
+    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
+    enqueue_upgrade_with_channel, prepare_bootstrap, recover, recover_before_boot, restore_backup,
+    run_doctor, stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -95,6 +96,27 @@ enum Command {
         /// Plugin store that contains `plugins/`.
         #[arg(long, env = "PRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         plugin_root: PathBuf,
+    },
+    /// Export plugin settings and data to a verified archive.
+    Backup {
+        /// Daemon home containing `settings/` and `data/`.
+        #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
+        homebrew: PathBuf,
+        /// Output archive path.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Restore plugin settings and data from a verified archive (the service must be stopped).
+    Restore {
+        /// Daemon home containing `settings/` and `data/`.
+        #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
+        homebrew: PathBuf,
+        /// Verified backup archive.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Required SHA-256 of the archive.
+        #[arg(long)]
+        sha256: String,
     },
     /// Request offline restoration of the retained rollback target.
     Rollback,
@@ -191,6 +213,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             systemd_dir,
             plugin_root,
         } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root).await,
+        Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
+        Command::Restore {
+            homebrew,
+            archive,
+            sha256,
+        } => run_restore_command(&cli.root, &homebrew, &archive, &sha256).await,
         Command::Rollback => run_rollback(&cli.root).await,
         Command::Bootstrap {
             generation,
@@ -518,6 +546,51 @@ async fn run_doctor_command(
             failures: report.failures(),
         })
     }
+}
+
+fn run_backup_command(homebrew: &Path, output: &Path) -> Result<(), UpdateError> {
+    let outcome = create_backup(homebrew, output)?;
+    println!(
+        "backup: path={} sha256={} bytes={}",
+        outcome.path.display(),
+        outcome.sha256,
+        outcome.bytes
+    );
+    Ok(())
+}
+
+async fn run_restore_command(
+    root: &Path,
+    homebrew: &Path,
+    archive: &Path,
+    sha256: &str,
+) -> Result<(), UpdateError> {
+    // Restoring while the daemon runs would race its writes to the same trees.
+    let store = GenerationStore::new(root)?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let service = managed_service()?;
+    if service.is_active().await? {
+        return Err(UpdateError::RestoreRefused(
+            "stop the managed service before restoring plugin data".to_owned(),
+        ));
+    }
+    let outcome = restore_backup(homebrew, archive, sha256, restore_owner(homebrew))?;
+    println!("restored: roots={}", outcome.replaced.join(","));
+    Ok(())
+}
+
+/// As root, restored trees inherit the host user that owns the existing data, not root.
+fn restore_owner(homebrew: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    if zerodeck_platform::current_process_identity().euid != 0 {
+        return None;
+    }
+    ["data", "settings"]
+        .iter()
+        .find_map(|root| fs::metadata(homebrew.join(root)).ok())
+        .or_else(|| fs::metadata(homebrew).ok())
+        .map(|meta| (meta.uid(), meta.gid()))
 }
 
 async fn run_apply(root: &Path) -> Result<(), UpdateError> {

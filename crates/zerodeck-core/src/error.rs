@@ -19,6 +19,10 @@ pub enum CoreError {
     #[error("plugin `{0}` is disabled")]
     PluginDisabled(String),
 
+    /// The daemon is in safe mode and does not execute third-party plugins.
+    #[error("ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")]
+    SafeMode,
+
     /// A plugin's manifest `name` is already owned by another plugin directory.
     #[error("plugin name `{name}` is already used by directory `{directory}`")]
     DuplicatePluginName { name: String, directory: String },

@@ -77,6 +77,8 @@ pub struct PluginManager {
     python_host_missing: Mutex<Option<String>>,
     /// Spawn preflight refusals by `manifest.name`, cleared when a later preflight passes.
     failure_reasons: Mutex<HashMap<String, String>>,
+    /// Recovery mode: discovered plugins are listed but never executed.
+    safe_mode: bool,
 }
 
 /// Builds a [`PluginManager`]; everything except paths and settings has a default (no plugins,
@@ -90,9 +92,16 @@ pub struct PluginManagerBuilder {
     loader_version: String,
     http_client: Option<CheckedHttpClient>,
     installer_limits: InstallerLimits,
+    safe_mode: bool,
 }
 
 impl PluginManagerBuilder {
+    /// Recovery mode: list discovered plugins without executing any of them.
+    #[must_use]
+    pub fn safe_mode(mut self, safe_mode: bool) -> Self {
+        self.safe_mode = safe_mode;
+        self
+    }
     /// Plugins already discovered under `plugins_dir`.
     #[must_use]
     pub fn plugins(mut self, plugins: Vec<DiscoveredPlugin>) -> Self {
@@ -162,6 +171,7 @@ impl PluginManager {
             loader_version: env!("CARGO_PKG_VERSION").to_owned(),
             http_client: None,
             installer_limits: InstallerLimits::default(),
+            safe_mode: false,
         }
     }
 
@@ -174,6 +184,7 @@ impl PluginManager {
             loader_version,
             http_client,
             installer_limits,
+            safe_mode,
         } = builder;
         let http_client = match http_client {
             Some(client) => client,
@@ -194,6 +205,7 @@ impl PluginManager {
             loader_events_tx,
             python_host_missing: Mutex::new(None),
             failure_reasons: Mutex::new(HashMap::new()),
+            safe_mode,
         })
     }
 
@@ -242,6 +254,10 @@ impl PluginManager {
     /// Starts workers for all enabled, non-passive plugins in configured order.
     pub async fn start_all(&self) -> Result<(), CoreError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.safe_mode {
+            warn!("safe mode is active; third-party plugins are not started");
+            return Ok(());
+        }
         let disabled = self.disabled_set();
         let ordered = self.ordered_plugins();
         for plugin in ordered {
@@ -295,6 +311,9 @@ impl PluginManager {
     /// Restarts an enabled, active plugin worker cleanly after refreshing its on-disk manifests.
     pub async fn reload_plugin(&self, plugin_name: &str) -> Result<(), CoreError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.safe_mode {
+            return Err(CoreError::SafeMode);
+        }
         let existing = self
             .find_plugin(plugin_name)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_name.to_owned())))?;
@@ -406,6 +425,9 @@ impl PluginManager {
         &self,
         req: InstallPluginRequest,
     ) -> Result<InstallOutcome, CoreError> {
+        if self.safe_mode {
+            return Err(CoreError::SafeMode);
+        }
         let allow_unverified = self.allow_unverified_installs();
         let staged = prepare_staged_plugin(
             &self.paths,
@@ -570,6 +592,9 @@ impl PluginManager {
     /// Enables a plugin in `loader.json` and starts its worker when non-passive.
     pub async fn enable_plugin(&self, plugin_name: &str) -> Result<(), CoreError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.safe_mode {
+            return Err(CoreError::SafeMode);
+        }
         let plugin = self
             .find_plugin(plugin_name)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_name.to_owned())))?;
@@ -832,6 +857,9 @@ impl PluginManager {
 
     /// Checks the Python host before handing off to the worker launch policy.
     fn preflight_plugin(&self, plugin: &DiscoveredPlugin) -> Result<bool, CoreError> {
+        if self.safe_mode {
+            return Err(CoreError::SafeMode);
+        }
         let name = &plugin.manifest.name;
         let python_host_missing = lock_unpoisoned(&self.python_host_missing).clone();
         match python_host_missing {

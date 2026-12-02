@@ -138,6 +138,7 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
             .into_response(),
         Err(
             err @ (CoreError::PluginDisabled(_)
+            | CoreError::SafeMode
             | CoreError::PluginBlocked { .. }
             | CoreError::Host(
                 HostError::PassivePlugin(_)

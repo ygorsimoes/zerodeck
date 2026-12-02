@@ -1299,6 +1299,7 @@ async fn managed_daemon_uses_one_generation() {
                 "version": env!("CARGO_PKG_VERSION"),
                 "build_id": embedded_build_id(),
                 "python_host_ready": true,
+                "safe_mode": false,
                 "invocation_id": "",
             })
         );
@@ -1502,4 +1503,81 @@ fn daemon_notifies_systemd_ready_after_listening() {
     wait_until_healthy(&home, "127.0.0.1", port);
     sigterm(&daemon);
     assert!(wait_for_exit(&mut daemon, Duration::from_secs(10)).success());
+}
+
+#[tokio::test]
+async fn safe_mode_lists_plugins_without_running_them() {
+    use serde_json::json;
+
+    let home = TempHome::new("safe-mode");
+    let marker = home.0.join("plugin-ran");
+    let plugin = home.0.join("plugins").join("safe_demo");
+    std::fs::create_dir_all(&plugin).expect("create plugin dir");
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"SafeDemo","author":"Tester","api_version":1}"#,
+    )
+    .expect("plugin.json");
+    std::fs::write(
+        plugin.join("main.py"),
+        format!(
+            "from pathlib import Path\nPath({:?}).write_text('ran', encoding='utf-8')\nclass Plugin:\n    async def ping(self):\n        return 'pong'\n",
+            marker.display().to_string()
+        ),
+    )
+    .expect("main.py");
+
+    let port = free_port("127.0.0.1");
+    let mut daemon = Daemon(
+        daemon_command(&home, "127.0.0.1", port)
+            .arg("--safe-mode")
+            .spawn()
+            .expect("spawn zerodeckd"),
+    );
+    wait_until_healthy(&home, "127.0.0.1", port);
+
+    let client = reqwest::Client::new();
+    let token = fetch_auth_token(&client, port).await;
+    let ready: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/readyz"))
+        .header("X-Decky-Auth", &token)
+        .send()
+        .await
+        .expect("GET /readyz")
+        .error_for_status()
+        .expect("authenticated /readyz succeeds")
+        .json()
+        .await
+        .expect("readyz json");
+    assert_eq!(ready["safe_mode"], json!(true));
+
+    let entry = get_plugin_entry(port, "SafeDemo").await;
+    assert_eq!(entry["state"], json!("Stopped"));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws?auth={token}&session=safe-mode-test"
+    ))
+    .await
+    .expect("connect ws");
+    {
+        use futures_util::SinkExt;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": 0, "id": 2, "route": "loader/enable_plugin", "args": ["SafeDemo"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send loader/enable_plugin");
+    }
+    let reply = ws_next_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(reply["type"], json!(-1));
+    assert_eq!(reply["error"]["name"], json!("SafeModeError"));
+    assert!(
+        !marker.exists(),
+        "safe mode must not execute a plugin backend"
+    );
+
+    sigterm(&daemon);
+    let status = wait_for_exit(&mut daemon, Duration::from_secs(10));
+    assert!(status.success(), "daemon exited with {status}");
 }

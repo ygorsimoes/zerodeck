@@ -1,4 +1,4 @@
-import { installSteamGlobals } from './steam-globals.ts';
+import { installSteamGlobalsDetailed } from './steam-globals.ts';
 
 interface BootstrapState {
   status: 'pending' | 'loading' | 'failed' | 'active';
@@ -49,14 +49,20 @@ function setStatus(status: BootstrapState['status']): void {
 // The injected page bootstrap reuses only an active mount, so this module runs once per attempt.
 // A retry tears the previous loader down through `zerodeck:bootstrap-retry` before loading a fresh
 // `index.js?cef_attempt=...`.
-if (installSteamGlobals()) {
+const steam = installSteamGlobalsDetailed();
+const steamScope = globalThis as { __zerodeckSteamStrategy?: string };
+steamScope.__zerodeckSteamStrategy = steam.strategy;
+if (steam.ok) {
   setStatus('loading');
   loadModule('index.js', 'index');
 } else {
   setStatus('failed');
-  const message =
-    'ZeroDeck could not find Steam React globals (webpackChunksteamui). The plugin loader was not started.';
+  const message = `ZeroDeck could not start the plugin loader: ${steam.reason ?? 'Steam integration is unavailable'}.`;
   console.error(`[ZeroDeck] ${message}`);
-  window.dispatchEvent(new CustomEvent('zerodeck:bootstrap-error', { detail: message }));
+  window.dispatchEvent(
+    new CustomEvent('zerodeck:bootstrap-error', {
+      detail: { message, strategy: steam.strategy },
+    }),
+  );
   loadModule('fallback.js', 'fallback');
 }

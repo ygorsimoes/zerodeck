@@ -13,7 +13,10 @@ Every call runs under an end-to-end deadline. `ServerConfig::rpc_timeout` (60 s,
 and covers the per-connection slot, the global slot, worker readiness, the per-plugin slot, IPC byte
 reservation, queueing and the reply. `SupervisorConfig::call_timeout` applies the same budget from
 the supervisor's entry to the plugin slot, worker readiness, byte reservation, IPC write and reply.
-On expiry the caller receives `CallTimeoutError` (WebSocket) or `504` (legacy HTTP).
+Install and uninstall administration calls use a separate 30-minute budget
+(`ServerConfig::install_timeout`): cancelling a large download/extraction at the plugin-call deadline
+could leave a running worker and in-memory inventory disagreeing with the restored tree. On expiry a
+plugin call receives `CallTimeoutError` (WebSocket) or `504` (legacy HTTP).
 
 Admission and resource use are bounded at each layer:
 
@@ -21,7 +24,7 @@ Admission and resource use are bounded at each layer:
   a call is rejected with `TooManyPendingCalls`. At most 256 calls run across all connections.
 - One plugin runs at most 16 calls at once by default (`SupervisorConfig::max_concurrent_calls`);
   extra calls wait for a slot inside the same deadline.
-- One plugin may have at most 8 MiB of outstanding caller IPC bytes queued or executing by default
+- One plugin may have at most 8 MiB of caller IPC bytes waiting in its writer queue by default
   (`SupervisorConfig::max_queued_call_bytes`). A call whose encoded IPC line exceeds 4 MiB is
   rejected with `CallTooLarge` before entering the queue.
 - Waiters are removed by an RAII guard on every exit path, including cancellation by an outer

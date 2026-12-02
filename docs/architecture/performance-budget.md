@@ -27,7 +27,7 @@ not a latency or throughput regression.
 | Guard | Default | Setting |
 |---|---:|---|
 | Calls per plugin | **16** concurrent; extra calls wait for a slot | `SupervisorConfig::max_concurrent_calls` |
-| Outstanding caller IPC bytes per plugin | **8 MiB** queued or executing | `SupervisorConfig::max_queued_call_bytes` |
+| Queued caller IPC bytes per plugin | **8 MiB** | `SupervisorConfig::max_queued_call_bytes`; released when the writer dequeues the line |
 | Calls per WebSocket connection | **64** in flight + **1024** queued | `ServerConfig::ws_max_in_flight_calls`, `ws_max_queued_calls` |
 | Calls across all WebSocket connections | **256** | `ServerConfig::ws_max_in_flight_calls_global` |
 | Inbound WebSocket message | **16 MiB** | `ServerConfig::ws_max_message_bytes` |

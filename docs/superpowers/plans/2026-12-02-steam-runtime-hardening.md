@@ -131,7 +131,7 @@ These were planned but are not shipped in this PR. They are not silently claimed
 
 ## Verification
 
-- [ ] Targeted suites for every touched crate.
-- [ ] `just check` on the final tree.
-- [ ] `just ci` if infra, Docker or workflows change (this PR does not).
-- [ ] Documentation matches the shipped code and names the tests that pin each claim.
+- [x] Targeted suites for every touched crate.
+- [x] `just check` on the final tree (run after the first integration; re-run after review fixes).
+- [x] `just ci` is not required: no Docker, compose, justfile or workflow change.
+- [x] Documentation matches the shipped code and names the tests that pin each claim.

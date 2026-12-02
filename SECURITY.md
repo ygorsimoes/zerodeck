@@ -31,7 +31,9 @@ Please include as much of the following as possible:
 
 ## Security Design Scope
 
-ZeroDeck enforces defense-in-depth across the following areas.
+ZeroDeck enforces defense-in-depth across the following areas. Assets, actors, trust boundaries,
+mitigations and residual risks are recorded in
+[`docs/architecture/threat-model.md`](docs/architecture/threat-model.md).
 
 **In place today** (covered by tests and CI):
 - Path-jail canonicalization (`SafePath`): canonicalized paths that cannot escape their root, symlinks included (across plugin `dist/`, `assets/`, `data/`, frontend static bundles, `file://` sideloads, and `FilePicker` roots)

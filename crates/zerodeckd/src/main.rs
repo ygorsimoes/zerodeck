@@ -71,6 +71,14 @@ struct Cli {
     )]
     allow_unsafe_root_plugins: bool,
 
+    /// Recovery mode: discover plugins but do not execute their backends or load their frontends.
+    #[arg(
+        long,
+        env = "ZERODECK_SAFE_MODE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    safe_mode: bool,
+
     /// Internal: serve one immutable managed generation selected by systemd.
     #[arg(long, value_name = "PATH", hide = true)]
     managed_generation: Option<PathBuf>,
@@ -531,7 +539,7 @@ async fn start_plugin_manager(
     plugins: Vec<zerodeck_core::DiscoveredPlugin>,
     python_host: PythonHostConfig,
     python_host_missing: Option<String>,
-    allow_unsafe_root_plugins: bool,
+    policy: StartupPolicy,
 ) -> Result<Arc<PluginManager>> {
     let http_client = OutboundHttpPolicy::production()
         .with_timeouts(
@@ -557,6 +565,7 @@ async fn start_plugin_manager(
             .loader_version(env!("CARGO_PKG_VERSION"))
             .http_client(http_client)
             .installer_limits(installer_limits)
+            .safe_mode(policy.safe_mode)
             .build()
             .context("initialize plugin manager")?,
     );
@@ -564,7 +573,7 @@ async fn start_plugin_manager(
         error!(reason = %reason, "Python worker host unavailable; backend plugins will not start");
         manager.set_python_host_missing(Some(reason));
     }
-    if allow_unsafe_root_plugins {
+    if policy.allow_unsafe_root_plugins {
         warn!("--allow-unsafe-root-plugins is set: root plugins skip the ownership check");
         manager.set_allow_unsafe_root_plugins(true);
     }
@@ -572,6 +581,13 @@ async fn start_plugin_manager(
         warn!(error = %err, "one or more plugins failed during startup");
     }
     Ok(manager)
+}
+
+/// Boolean startup switches that come from the daemon's own command line or environment.
+#[derive(Debug, Clone, Copy)]
+struct StartupPolicy {
+    allow_unsafe_root_plugins: bool,
+    safe_mode: bool,
 }
 
 async fn run_daemon(
@@ -603,6 +619,7 @@ async fn run_daemon(
         version,
         build_id,
         python_host_ready: python_host_missing.is_none(),
+        safe_mode: cli.safe_mode,
         // systemd sets this for every service process and the updater compares it with the unit's
         // current `InvocationID` before accepting `/readyz` as the freshly started daemon.
         invocation_id: std::env::var("INVOCATION_ID").unwrap_or_default(),
@@ -615,7 +632,10 @@ async fn run_daemon(
         plugins,
         python_host,
         python_host_missing,
-        cli.allow_unsafe_root_plugins,
+        StartupPolicy {
+            allow_unsafe_root_plugins: cli.allow_unsafe_root_plugins,
+            safe_mode: cli.safe_mode,
+        },
     )
     .await?;
 

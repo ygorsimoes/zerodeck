@@ -13,11 +13,11 @@ use semver::Version;
 use url::Url;
 use zerodeck_updater::{
     APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
-    Catalog, Channel, DAEMON_UNIT, GenerationId, GenerationStore, RecoveryMode, SelectionPolicy,
-    StateStore, SystemdService, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive,
-    adopt_plugin, apply_pending, bootstrap_generation, confirm_bootstrap, enqueue_rollback,
-    enqueue_upgrade, enqueue_upgrade_with_channel, prepare_bootstrap, recover, recover_before_boot,
-    stage_release,
+    Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
+    SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
+    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
+    confirm_bootstrap, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel,
+    prepare_bootstrap, recover, recover_before_boot, run_doctor, stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -84,6 +84,18 @@ enum Command {
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status,
+    /// Read-only diagnostics for the installation, the daemon and the plugin store.
+    Doctor {
+        /// Base URL of the running daemon.
+        #[arg(long, env = "ZERODECK_READY_URL", default_value = DEFAULT_READY_URL)]
+        ready_url: String,
+        /// Directory containing the packaged systemd units.
+        #[arg(long, default_value = "/etc/systemd/system")]
+        systemd_dir: PathBuf,
+        /// Plugin store that contains `plugins/`.
+        #[arg(long, env = "PRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
+        plugin_root: PathBuf,
+    },
     /// Request offline restoration of the retained rollback target.
     Rollback,
     /// Administrative first install or conversion to an already extracted verified generation.
@@ -174,6 +186,11 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         } => run_update(&cli.root, &channel, check_only).await,
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
         Command::Status => run_status(&cli.root),
+        Command::Doctor {
+            ready_url,
+            systemd_dir,
+            plugin_root,
+        } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root).await,
         Command::Rollback => run_rollback(&cli.root).await,
         Command::Bootstrap {
             generation,
@@ -477,6 +494,30 @@ fn run_status(root: &Path) -> Result<(), UpdateError> {
         redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root)
     );
     Ok(())
+}
+
+async fn run_doctor_command(
+    root: &Path,
+    ready_url: &str,
+    systemd_dir: &Path,
+    plugin_root: &Path,
+) -> Result<(), UpdateError> {
+    let report = run_doctor(DoctorOptions {
+        root: root.to_path_buf(),
+        ready_url: ready_url.to_owned(),
+        systemd_dir: systemd_dir.to_path_buf(),
+        plugins_dir: plugin_root.join("plugins"),
+        timeout: Duration::from_secs(2),
+    })
+    .await;
+    print!("{}", report.render());
+    if report.is_healthy() {
+        Ok(())
+    } else {
+        Err(UpdateError::DoctorFailed {
+            failures: report.failures(),
+        })
+    }
 }
 
 async fn run_apply(root: &Path) -> Result<(), UpdateError> {

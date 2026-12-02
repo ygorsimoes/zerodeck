@@ -123,7 +123,8 @@ Consequences:
 
 The current Node tests implement both profiles with injectable module/text loaders. Official
 `@decky/rollup` and `@decky/ui` artifacts remain development-only test inputs; they are never
-included in a ZeroDeck release archive.
+included in a ZeroDeck release archive. Per-contract coverage and known gaps are tracked in
+[`compatibility-matrix.md`](compatibility-matrix.md).
 
 ## Quick Access Menu host
 

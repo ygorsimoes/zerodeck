@@ -180,6 +180,7 @@ conflict behavior, conversion backup and recovery, and how channels are signed.
 | `--host` | `SERVER_HOST` | `127.0.0.1` | Address to bind the HTTP/WebSocket server to |
 | `--allow-non-loopback` | `ZERODECK_ALLOW_NON_LOOPBACK` | off | Allow binding to a non-loopback address (exposes the auth token to that network) |
 | `--allow-unsafe-root-plugins` | `ZERODECK_ALLOW_UNSAFE_ROOT_PLUGINS` | off | Start `"root"` plugins whose files a non-root user can modify (development only; set it in a systemd drop-in, which only root can) |
+| `--safe-mode` | `ZERODECK_SAFE_MODE` | off | Recovery mode: discover plugins but do not execute their backends or load their frontends |
 | `--port` | `SERVER_PORT` | `1337` | Port to listen on |
 | `--check-config` | | | Validate paths, settings and plugin manifests, then exit |
 | `--healthcheck` | | | Probe `/healthz` on a running daemon and exit `0` or `1` |
@@ -258,6 +259,8 @@ must not be able to grant themselves root.
   generation. Nothing is signed or promoted by hand.
 - **Recovery:** an interrupted activation restores the previous generation or leaves a recoverable
   stopped state; `zerodeckctl recover` reconciles a request left by an interrupted helper.
+  `zerodeckctl doctor` prints a read-only diagnosis, and starting `zerodeckd` with `--safe-mode`
+  brings the loader up without executing third-party plugins.
 
 Want it sooner? [Help build it](#contributing).
 
@@ -296,7 +299,7 @@ frames, IPC messages, manifests and environment variables) is documented in
 | [`Dockerfile`](Dockerfile) · [`compose.yaml`](compose.yaml) | Pinned dev/CI toolchain image, fuzz image, and the hardened runtime image |
 | [`justfile`](justfile) | Every development, CI and release task (`just --list`) |
 | [`.devcontainer`](.devcontainer) | Dev Containers / Codespaces setup on top of the `dev` image |
-| [`docs`](docs) | Wire protocol reference and design records |
+| [`docs`](docs) | Wire protocol, threat model, compatibility matrix, and design records |
 
 </details>
 

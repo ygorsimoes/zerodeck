@@ -107,3 +107,38 @@ test('an action in progress disables its buttons', () => {
   assert.match(html, /disabled=""/);
   assert.match(html, /Working…/);
 });
+
+test('a failed action reports its error in the panel', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Demo',
+      plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
+      actionError: { name: 'Demo', message: 'CallTimeoutError: plugin call timed out' },
+    }),
+  );
+  assert.match(html, /data-testid="zerodeck-action-error"/);
+  assert.match(html, /Demo: CallTimeoutError: plugin call timed out/);
+});
+
+test('ordering buttons move the selected plugin', () => {
+  const moves: Array<[string, number]> = [];
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected: 'Demo',
+      plugins: [
+        { name: 'Demo', version: '1.0', state: 'Running', disabled: false },
+        { name: 'Other', version: '1.0', state: 'Running', disabled: false },
+      ],
+      onMove: (name: string, direction: -1 | 1) => {
+        moves.push([name, direction]);
+      },
+    }),
+  );
+  assert.match(html, /aria-label="Move Demo up"/);
+  assert.match(html, /aria-label="Move Demo down"/);
+  assert.deepEqual(moves, []);
+});

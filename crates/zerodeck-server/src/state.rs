@@ -44,6 +44,8 @@ pub struct ServerConfig {
     pub build_id: String,
     /// Whether the Python worker host was importable during startup.
     pub python_host_ready: bool,
+    /// Whether the daemon is running in recovery mode without executing plugins.
+    pub safe_mode: bool,
     /// systemd invocation identity of this daemon process, reported by `/readyz`.
     ///
     /// The updater compares it with `systemctl show -p InvocationID` so an old process or an
@@ -81,6 +83,7 @@ impl Default for ServerConfig {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             build_id: build_id().to_owned(),
             python_host_ready: false,
+            safe_mode: false,
             invocation_id: String::new(),
             max_zip_download_bytes: DEFAULT_MAX_ZIP_DOWNLOAD_BYTES,
             max_remote_binary_bytes: DEFAULT_MAX_REMOTE_BINARY_BYTES,

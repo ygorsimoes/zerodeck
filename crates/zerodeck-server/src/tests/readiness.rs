@@ -62,6 +62,7 @@ async fn readyz_is_authenticated_and_reports_no_internal_paths() {
             "version": "1.2.3",
             "build_id": "build-abc",
             "python_host_ready": true,
+            "safe_mode": false,
             "invocation_id": "invocation-test",
         })
     );

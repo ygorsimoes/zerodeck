@@ -44,6 +44,7 @@ pub(crate) fn core_error_to_ws(id: u64, err: CoreError) -> WsServerMessage {
             format!("plugin `{name}` is disabled"),
             None,
         ),
+        CoreError::SafeMode => ws_error(id, "SafeModeError", err.to_string(), None),
         CoreError::PluginBlocked { .. } => {
             ws_error(id, "PluginBlockedError", err.to_string(), None)
         }

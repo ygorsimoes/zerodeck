@@ -393,3 +393,20 @@ test('a disable event wins over an import that is still running', async () => {
   assert.equal(factories, 0, 'disabled plugin code must never evaluate');
   assert.equal(loader.plugins().length, 0);
 });
+
+test('a new artifact revision reloads a plugin whose version did not change', async () => {
+  const urls: string[] = [];
+  const { loader } = loaderFor(async (url) => {
+    urls.push(url);
+    return { default: () => ({ content: `load-${urls.length}` }) };
+  });
+
+  await loader.sync([summary({ revision: 'r1' })]);
+  await loader.sync([summary({ revision: 'r1' })]);
+  assert.equal(urls.length, 1, 'an unchanged revision must not reload');
+
+  await loader.sync([summary({ revision: 'r2' })]);
+  assert.equal(urls.length, 2, 'a reinstalled artifact must reload');
+  assert.match(urls[1], /generation=r2-0$/);
+  assert.equal(loader.plugins()[0]?.definition.content, 'load-2');
+});

@@ -252,6 +252,12 @@ impl PluginSupervisor {
         self.plugin_status(plugin_name).map(|(state, _)| state)
     }
 
+    /// Maximum time a worker gets to reach its ready observation.
+    #[must_use]
+    pub fn startup_timeout(&self) -> Duration {
+        self.config.startup_timeout
+    }
+
     /// Returns the current state and startup failure, if any, from one worker snapshot.
     #[must_use]
     pub fn plugin_status(&self, plugin_name: &str) -> Option<(PluginState, Option<String>)> {

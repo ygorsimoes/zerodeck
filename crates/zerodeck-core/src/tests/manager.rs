@@ -863,3 +863,137 @@ fn plugin_manager_builder_uses_production_http_policy_by_default() {
     );
     assert_eq!(manager.list_plugins(), Vec::new());
 }
+
+/// Counts parked plugin trees left by an interrupted or unconfirmed replacement.
+#[cfg(unix)]
+fn parked_plugin_dirs(plugins: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(plugins)
+        .expect("read plugins dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".previous-"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_upgrade_restores_the_previous_plugin_and_keeps_it_running() {
+    let dir = TestDir::new("mgr-rollback");
+    let paths = manager_test_paths(&dir.0);
+    let manager = test_manager_open(&paths);
+
+    let v1 = build_plugin_zip(
+        "",
+        "RestorePlug",
+        "1.0.0",
+        b"class Plugin:\n    async def ping(self):\n        return 'v1'\n",
+        &[],
+    );
+    install_local_zip_with_hash(&manager, paths.user_home(), "v1.zip", &v1).await;
+    assert_eq!(
+        call_plugin_ok(&manager, "RestorePlug", "ping").await,
+        serde_json::json!("v1")
+    );
+
+    // The replacement imports cleanly but its module body raises, so it never becomes ready.
+    let v2 = build_plugin_zip(
+        "",
+        "RestorePlug",
+        "2.0.0",
+        b"raise RuntimeError('v2 cannot start')\n",
+        &[],
+    );
+    let v2_path = paths.user_home().join("v2.zip");
+    fs::write(&v2_path, &v2).expect("write v2 zip");
+    let err = manager
+        .install_plugin(crate::InstallPluginRequest {
+            source: crate::InstallPluginSource::LocalZip {
+                path: v2_path,
+                sha256: Some(hex::encode(Sha256::digest(&v2))),
+                user_confirmed: false,
+            },
+            directory_hint: None,
+            expected_name: None,
+            expected_version: None,
+        })
+        .await
+        .expect_err("a backend that cannot start must fail the upgrade");
+    assert!(
+        matches!(
+            err,
+            CoreError::Host(zerodeck_plugin_host::HostError::StartupFailed(_))
+        ),
+        "unexpected upgrade error: {err:?}"
+    );
+
+    assert_eq!(
+        call_plugin_ok(&manager, "RestorePlug", "ping").await,
+        serde_json::json!("v1"),
+        "the replaced backend must be running again"
+    );
+    let summary = manager
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.name == "RestorePlug")
+        .expect("RestorePlug summary");
+    assert_eq!(summary.version.as_deref(), Some("1.0.0"));
+    assert!(
+        parked_plugin_dirs(&paths.plugins_dir()).is_empty(),
+        "the failed replacement must not leave a parked tree behind"
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reinstall_of_the_same_version_reports_a_new_revision() {
+    let dir = TestDir::new("mgr-revision");
+    let paths = manager_test_paths(&dir.0);
+    let manager = test_manager_open(&paths);
+
+    let first = build_plugin_zip(
+        "",
+        "RevisionPlug",
+        "1.0.0",
+        b"class Plugin:\n    async def ping(self):\n        return 'first'\n",
+        &[],
+    );
+    install_local_zip_with_hash(&manager, paths.user_home(), "first.zip", &first).await;
+    let first_revision = manager
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.name == "RevisionPlug")
+        .and_then(|plugin| plugin.revision)
+        .expect("installed plugin records a revision");
+
+    let second = build_plugin_zip(
+        "",
+        "RevisionPlug",
+        "1.0.0",
+        b"class Plugin:\n    async def ping(self):\n        return 'second'\n",
+        &[],
+    );
+    install_local_zip_with_hash(&manager, paths.user_home(), "second.zip", &second).await;
+    let second_revision = manager
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.name == "RevisionPlug")
+        .and_then(|plugin| plugin.revision)
+        .expect("reinstalled plugin records a revision");
+
+    assert_ne!(
+        first_revision, second_revision,
+        "a reinstall of the same version must produce a distinct artifact identity"
+    );
+    assert_eq!(
+        call_plugin_ok(&manager, "RevisionPlug", "ping").await,
+        serde_json::json!("second")
+    );
+
+    manager.shutdown_all().await;
+}

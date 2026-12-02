@@ -20,6 +20,8 @@ export interface PluginSummary {
   passive: boolean;
   state: string;
   failure_reason?: string | null;
+  /** Artifact identity recorded at install time; distinguishes reinstalls of one version. */
+  revision?: string | null;
 }
 
 /** Public plugin object returned by `definePlugin(() => ({ ... }))`. */
@@ -38,6 +40,7 @@ export interface LoadedPlugin {
   name: string;
   version?: string | null;
   load_type: number;
+  revision?: string | null;
   definition: PluginDefinition;
 }
 
@@ -171,7 +174,8 @@ export class PluginLoader {
       if (
         existing &&
         existing.version === (summary.version ?? null) &&
-        existing.load_type === summary.load_type
+        existing.load_type === summary.load_type &&
+        existing.revision === (summary.revision ?? null)
       ) {
         continue;
       }
@@ -185,7 +189,7 @@ export class PluginLoader {
   /** Serialises concurrent observations of the same package identity into one initialisation. */
   private loadShared(summary: PluginSummary): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    const key = `${summary.name}\u0000${summary.version ?? ''}\u0000${summary.load_type}`;
+    const key = `${summary.name}\u0000${summary.version ?? ''}\u0000${summary.load_type}\u0000${summary.revision ?? ''}`;
     const existing = this.inflight.get(key);
     if (existing) return existing;
     const run = this.loadPlugin(summary).finally(() => {
@@ -229,7 +233,8 @@ export class PluginLoader {
         !desired ||
         desired.disabled ||
         desired.version !== summary.version ||
-        desired.load_type !== summary.load_type
+        desired.load_type !== summary.load_type ||
+        desired.revision !== summary.revision
       ) {
         definition.onDismount?.();
         return;
@@ -238,6 +243,7 @@ export class PluginLoader {
         name: summary.name,
         version: summary.version ?? null,
         load_type: summary.load_type,
+        revision: summary.revision ?? null,
         definition,
       });
       // Publish this plugin now: a slower sibling import must not delay a panel that can already
@@ -376,7 +382,10 @@ export class PluginLoader {
   }
 
   private generationKey(summary: PluginSummary): string {
-    return `${summary.version ?? '0'}-${summary.load_type}-${this.generation}`;
+    // A revision identifies the installed artifact, so reinstalling the same version still busts
+    // the dynamic-import cache. Plugins installed before revisions keep the version-based key.
+    const identity = summary.revision ?? `${summary.version ?? '0'}-${summary.load_type}`;
+    return `${identity}-${this.generation}`;
   }
 
   private notifyChange(): void {

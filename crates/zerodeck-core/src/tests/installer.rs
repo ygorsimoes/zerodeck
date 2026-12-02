@@ -613,3 +613,154 @@ async fn install_does_not_starve_current_thread_runtime() {
     );
     manager.shutdown_all().await;
 }
+
+/// Stages a replacement for an existing `Demo` plugin installed at `plugins/demo`.
+#[cfg(unix)]
+async fn stage_replacement(paths: &zerodeck_platform::PlatformPaths) -> crate::StagedPluginInstall {
+    let client = crate::CheckedHttpClient::new(crate::OutboundHttpPolicy::production())
+        .expect("build checked client");
+    let limits = crate::InstallerLimits::default();
+    install_existing_demo(paths);
+    let request = write_local_zip_req(
+        paths.user_home(),
+        "replacement.zip",
+        &[
+            (
+                "plugin.json",
+                br#"{"name":"Demo","author":"Alice","api_version":1}"#,
+            ),
+            ("package.json", br#"{"version":"2.0.0","type":"module"}"#),
+            ("main.py", b"VERSION = 'v2'\n"),
+        ],
+    );
+    crate::prepare_staged_plugin(paths, &client, &limits, &request, false)
+        .await
+        .expect("stage replacement")
+}
+
+#[cfg(unix)]
+fn install_existing_demo(paths: &zerodeck_platform::PlatformPaths) {
+    let target = paths.plugins_dir().join("demo");
+    fs::create_dir_all(&target).expect("create v1 plugin dir");
+    fs::write(
+        target.join("plugin.json"),
+        r#"{"name":"Demo","author":"Alice","api_version":1}"#,
+    )
+    .expect("write v1 plugin.json");
+    fs::write(target.join("main.py"), "VERSION = 'v1'\n").expect("write v1 main.py");
+}
+
+/// Returns the parked previous trees left under `plugins/`.
+#[cfg(unix)]
+fn parked_previous_dirs(plugins: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(plugins)
+        .expect("read plugins dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".demo.previous-"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_defers_discarding_the_previous_tree_until_confirmation() {
+    let dir = TestDir::new("inst-pending-confirm");
+    let paths = manager_test_paths(&dir.0);
+    let staged = stage_replacement(&paths).await;
+    let target = paths.plugins_dir().join("demo");
+
+    let (outcome, pending) =
+        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit replacement");
+
+    assert!(outcome.replaced_existing);
+    assert!(pending.previous().is_some());
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read new tree"),
+        "VERSION = 'v2'\n"
+    );
+    assert_eq!(
+        parked_previous_dirs(&paths.plugins_dir()).len(),
+        1,
+        "the previous tree must survive until confirmation"
+    );
+    assert!(
+        target.join(".zerodeck-revision").is_file(),
+        "the installed tree must carry its artifact identity"
+    );
+
+    pending.confirm().expect("confirm replacement");
+    assert_eq!(
+        parked_previous_dirs(&paths.plugins_dir()),
+        Vec::<std::path::PathBuf>::new(),
+        "confirmation must discard the parked tree"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_restores_the_previous_tree() {
+    let dir = TestDir::new("inst-pending-rollback");
+    let paths = manager_test_paths(&dir.0);
+    let staged = stage_replacement(&paths).await;
+    let target = paths.plugins_dir().join("demo");
+
+    let (_outcome, pending) =
+        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit replacement");
+    pending.rollback().expect("roll back replacement");
+
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read restored tree"),
+        "VERSION = 'v1'\n"
+    );
+    assert_eq!(
+        parked_previous_dirs(&paths.plugins_dir()),
+        Vec::<std::path::PathBuf>::new(),
+        "rollback must move the parked tree back"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_restores_a_parked_tree_when_the_target_is_missing() {
+    let dir = TestDir::new("inst-reconcile-missing");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    fs::create_dir_all(&plugins).expect("create plugins dir");
+    let parked = plugins.join(".demo.previous-0000");
+    fs::create_dir_all(&parked).expect("create parked tree");
+    fs::write(parked.join("plugin.json"), "{}").expect("write parked plugin.json");
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert!(
+        plugins.join("demo").join("plugin.json").is_file(),
+        "an interrupted replacement must restore the previous tree"
+    );
+    assert!(!parked.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_keeps_the_installed_tree_and_drops_a_stale_backup() {
+    let dir = TestDir::new("inst-reconcile-present");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    fs::create_dir_all(&plugins).expect("create plugins dir");
+    let target = plugins.join("demo");
+    fs::create_dir_all(&target).expect("create installed tree");
+    fs::write(target.join("main.py"), "VERSION = 'v2'\n").expect("write installed main.py");
+    let parked = plugins.join(".demo.previous-0000");
+    fs::create_dir_all(&parked).expect("create parked tree");
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read installed tree"),
+        "VERSION = 'v2'\n"
+    );
+    assert!(!parked.exists());
+}

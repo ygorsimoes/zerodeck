@@ -635,6 +635,7 @@ async fn run_daemon(
         // systemd sets this for every service process and the updater compares it with the unit's
         // current `InvocationID` before accepting `/readyz` as the freshly started daemon.
         invocation_id: std::env::var("INVOCATION_ID").unwrap_or_default(),
+        rpc_timeout: rpc_call_timeout(),
         ..ServerConfig::default()
     };
     let manager = start_plugin_manager(

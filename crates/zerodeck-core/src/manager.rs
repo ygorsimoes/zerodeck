@@ -699,6 +699,49 @@ impl PluginManager {
         scope: PluginFileScope,
         rel_path: &str,
     ) -> Result<PathBuf, CoreError> {
+        let (base_root, scope_root, effective_rel) =
+            self.plugin_file_scope(plugin_id, scope, rel_path)?;
+        let base_jail = SafePath::new(&base_root)?;
+        let scope_jail = SafePath::new(&scope_root)?;
+        if !scope_jail.root().starts_with(base_jail.root()) {
+            return Err(CoreError::Platform(PlatformError::PathEscape {
+                candidate: scope_jail.root().to_path_buf(),
+                root: base_jail.root().to_path_buf(),
+            }));
+        }
+
+        resolve_static_file(&scope_root, &effective_rel)
+    }
+
+    /// Opens a plugin-scoped file through [`SafePath`] and returns the validated object.
+    ///
+    /// Unlike [`Self::resolve_plugin_file`], the file is opened while walking the jail, so a
+    /// symlink or directory swapped after validation cannot redirect the bytes served.
+    pub fn open_plugin_file(
+        &self,
+        plugin_id: &str,
+        scope: PluginFileScope,
+        rel_path: &str,
+    ) -> Result<zerodeck_platform::OpenedPath, CoreError> {
+        let (base_root, scope_root, effective_rel) =
+            self.plugin_file_scope(plugin_id, scope, rel_path)?;
+        let base_jail = SafePath::new(&base_root)?;
+        let scope_jail = SafePath::new(&scope_root)?;
+        if !scope_jail.root().starts_with(base_jail.root()) {
+            return Err(CoreError::Platform(PlatformError::PathEscape {
+                candidate: scope_jail.root().to_path_buf(),
+                root: base_jail.root().to_path_buf(),
+            }));
+        }
+        scope_jail.open(&effective_rel).map_err(CoreError::Platform)
+    }
+
+    fn plugin_file_scope(
+        &self,
+        plugin_id: &str,
+        scope: PluginFileScope,
+        rel_path: &str,
+    ) -> Result<(PathBuf, PathBuf, String), CoreError> {
         let plugin = self
             .find_plugin_by_id(plugin_id)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_id.to_owned())))?;
@@ -722,18 +765,8 @@ impl PluginManager {
                 (plugin_root.clone(), plugin_root.join("dist"), "index.js")
             }
         };
-
         validate_rel_path_components(&scope_root, effective_rel)?;
-        let base_jail = SafePath::new(&base_root)?;
-        let scope_jail = SafePath::new(&scope_root)?;
-        if !scope_jail.root().starts_with(base_jail.root()) {
-            return Err(CoreError::Platform(PlatformError::PathEscape {
-                candidate: scope_jail.root().to_path_buf(),
-                root: base_jail.root().to_path_buf(),
-            }));
-        }
-
-        resolve_static_file(&scope_root, effective_rel)
+        Ok((base_root, scope_root, effective_rel.to_owned()))
     }
 
     /// Resolves a relative file path inside `root` through [`SafePath`] and ensures it points to a

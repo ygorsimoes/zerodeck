@@ -96,10 +96,26 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
         .args
         .unwrap_or_else(|| if legacy { json!({}) } else { json!([]) });
 
-    match manager
-        .call_plugin_method(&req.plugin_name, &req.method_name, args, legacy)
-        .await
-    {
+    let call = manager.call_plugin_method(&req.plugin_name, &req.method_name, args, legacy);
+    let call = tokio::time::timeout(state.config().rpc_timeout, call).await;
+    let call = match call {
+        Ok(result) => result,
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({
+                    "success": false,
+                    "result": format!(
+                        "plugin call `{}` did not finish within {:?}",
+                        req.method_name,
+                        state.config().rpc_timeout
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    };
+    match call {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({ "success": true, "result": result })),

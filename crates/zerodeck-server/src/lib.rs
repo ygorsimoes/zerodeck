@@ -1712,6 +1712,69 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        async fn ws_deadline_covers_the_whole_dispatch_not_only_the_worker_reply() {
+            let config = ServerConfig {
+                rpc_timeout: Duration::from_millis(200),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let mut ws = connect(addr, &token).await;
+            let started = std::time::Instant::now();
+            ws.send(Message::Text(slow_call(1, 5_000).to_string().into()))
+                .await
+                .expect("send slow call");
+            let timed_out = next_text_frame(&mut ws).await;
+            assert_eq!(timed_out["id"], json!(1));
+            assert_eq!(timed_out["error"]["name"], json!("CallTimeoutError"));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the server deadline must release the call independently of the worker timeout"
+            );
+
+            ws.send(Message::Text(slow_call(2, 1).to_string().into()))
+                .await
+                .expect("send follow-up call");
+            let reply = next_text_frame(&mut ws).await;
+            assert_eq!(reply["id"], json!(2));
+            assert_eq!(reply["result"], json!("waited"));
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn global_call_limit_bounds_calls_across_connections() {
+            let config = ServerConfig {
+                ws_max_in_flight_calls_global: 1,
+                rpc_timeout: Duration::from_secs(10),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let mut first = connect(addr, &token).await;
+            let mut second = connect(addr, &token).await;
+            first
+                .send(Message::Text(slow_call(1, 250).to_string().into()))
+                .await
+                .expect("send first call");
+            second
+                .send(Message::Text(slow_call(2, 10).to_string().into()))
+                .await
+                .expect("send second call");
+
+            let first_reply = next_text_frame(&mut first).await;
+            let second_reply = next_text_frame(&mut second).await;
+            assert_eq!(first_reply["result"], json!("waited"));
+            assert_eq!(second_reply["result"], json!("waited"));
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
         async fn http_call_timeout_answers_gateway_timeout() {
             let (manager, addr, token, dir) =
                 spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(200)).await;

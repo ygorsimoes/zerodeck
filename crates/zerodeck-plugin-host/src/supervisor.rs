@@ -3,13 +3,13 @@ use std::path::Path;
 #[cfg(any(not(unix), test))]
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use zerodeck_platform::{PlatformPaths, PrivilegeTarget, lock_unpoisoned};
@@ -79,9 +79,13 @@ pub struct SupervisorConfig {
     pub python_host: PythonHostConfig,
     pub startup_timeout: Duration,
     pub shutdown_timeout: Duration,
-    /// Maximum time a single plugin call may take, including waiting for a worker slot and for
-    /// the reply. The worker keeps running when a call times out.
+    /// Maximum time a single plugin call may take, including waiting for a worker slot, queued
+    /// IPC bytes, and the reply. The worker keeps running when a call times out.
     pub call_timeout: Duration,
+    /// Maximum number of calls one plugin may execute or queue concurrently.
+    pub max_concurrent_calls: usize,
+    /// Maximum caller bytes outstanding for one plugin (queued or executing).
+    pub max_queued_call_bytes: usize,
     pub crash_window: Duration,
     pub max_crashes_in_window: usize,
     pub stability_window: Duration,
@@ -96,6 +100,8 @@ impl Default for SupervisorConfig {
             startup_timeout: Duration::from_secs(15),
             shutdown_timeout: Duration::from_secs(5),
             call_timeout: Duration::from_secs(60),
+            max_concurrent_calls: 16,
+            max_queued_call_bytes: 8 * 1024 * 1024,
             crash_window: Duration::from_secs(60),
             max_crashes_in_window: 5,
             stability_window: Duration::from_secs(30),
@@ -335,10 +341,88 @@ struct PendingCalls {
 
 type SharedPendingCalls = Arc<Mutex<PendingCalls>>;
 
+/// Removes a pending waiter when its call future is dropped, completing, cancelled or timed out.
+#[derive(Debug)]
+struct PendingWaiterGuard {
+    pending: SharedPendingCalls,
+    call_id: String,
+}
+
+impl Drop for PendingWaiterGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.pending).waiters.remove(&self.call_id);
+    }
+}
+
+/// Byte budget for caller data waiting in one worker's IPC writer queue.
+#[derive(Debug)]
+struct QueuedBytes {
+    limit: usize,
+    used: AtomicUsize,
+    notify: Notify,
+}
+
+impl QueuedBytes {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            used: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Reserves `bytes` or waits until `deadline`. Returns `false` when the deadline expires.
+    async fn reserve(&self, bytes: usize, deadline: tokio::time::Instant) -> bool {
+        let bytes = bytes.min(self.limit);
+        loop {
+            let used = self.used.load(Ordering::Acquire);
+            if used.saturating_add(bytes) <= self.limit
+                && self
+                    .used
+                    .compare_exchange(
+                        used,
+                        used + bytes,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, self.notify.notified())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used
+            .fetch_sub(bytes.min(self.limit), Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Releases a reserved byte budget when the call finishes, fails, or is cancelled.
+#[derive(Debug)]
+struct QueuedBytesGuard {
+    budget: Arc<QueuedBytes>,
+    bytes: usize,
+}
+
+impl Drop for QueuedBytesGuard {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 #[derive(Debug)]
 struct ActiveWorker {
     write_tx: mpsc::Sender<String>,
     pending: SharedPendingCalls,
+    queued_bytes: Arc<QueuedBytes>,
     pid: u32,
 }
 
@@ -358,6 +442,7 @@ pub struct ManagedPlugin {
     cmd_tx: mpsc::Sender<SupervisorCmd>,
     startup_timeout: Duration,
     call_timeout: Duration,
+    call_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ManagedPlugin {
@@ -382,6 +467,9 @@ impl ManagedPlugin {
             cmd_tx,
             startup_timeout: config.startup_timeout,
             call_timeout: config.call_timeout,
+            call_slots: Arc::new(tokio::sync::Semaphore::new(
+                config.max_concurrent_calls.max(1),
+            )),
         });
 
         let ctx = SupervisorTaskCtx {
@@ -475,6 +563,7 @@ impl ManagedPlugin {
                         return Ok(ActiveWorkerHandle {
                             write_tx: worker.write_tx.clone(),
                             pending: Arc::clone(&worker.pending),
+                            queued_bytes: Arc::clone(&worker.queued_bytes),
                         });
                     }
                     return Err(HostError::WorkerStopped);
@@ -504,6 +593,7 @@ impl ManagedPlugin {
 struct ActiveWorkerHandle {
     write_tx: mpsc::Sender<String>,
     pending: SharedPendingCalls,
+    queued_bytes: Arc<QueuedBytes>,
 }
 
 impl PluginRuntime for ManagedPlugin {
@@ -518,7 +608,29 @@ impl PluginRuntime for ManagedPlugin {
                 return Err(HostError::InvalidMethodName(method.to_owned()));
             }
 
-            let worker = self.wait_for_active_worker().await?;
+            let timeout = self.call_timeout;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let _slot = match tokio::time::timeout_at(deadline, self.call_slots.acquire()).await {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(_)) => return Err(HostError::WorkerStopped),
+                Err(_) => {
+                    return Err(HostError::CallTimeout {
+                        method: method.to_owned(),
+                        timeout,
+                    });
+                }
+            };
+            let worker = match tokio::time::timeout_at(deadline, self.wait_for_active_worker())
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(HostError::CallTimeout {
+                        method: method.to_owned(),
+                        timeout,
+                    });
+                }
+            };
             let call = PluginIpcToWorker::new_call(method, args, legacy);
             let call_id = match &call {
                 PluginIpcToWorker::Call { id, .. } => id.clone(),
@@ -528,6 +640,23 @@ impl PluginRuntime for ManagedPlugin {
             };
             let encoded =
                 serde_json::to_string(&call).map_err(zerodeck_protocol::ProtocolError::from)?;
+            if encoded.len() > MAX_IPC_LINE_BYTES {
+                return Err(HostError::CallTooLarge {
+                    method: method.to_owned(),
+                    max_bytes: MAX_IPC_LINE_BYTES,
+                });
+            }
+            let queued_len = encoded.len();
+            if !worker.queued_bytes.reserve(queued_len, deadline).await {
+                return Err(HostError::CallTimeout {
+                    method: method.to_owned(),
+                    timeout,
+                });
+            }
+            let _queued = QueuedBytesGuard {
+                budget: Arc::clone(&worker.queued_bytes),
+                bytes: queued_len,
+            };
 
             let (tx, rx) = oneshot::channel();
             {
@@ -537,27 +666,32 @@ impl PluginRuntime for ManagedPlugin {
                 }
                 pending.waiters.insert(call_id.clone(), tx);
             }
+            // The guard forgets the waiter on every exit path, including cancellation by an outer
+            // deadline. A late reply is then ignored instead of retained until the worker exits.
+            // The worker itself keeps running: the method may still be executing inside it.
+            let _waiter = PendingWaiterGuard {
+                pending: Arc::clone(&worker.pending),
+                call_id,
+            };
 
-            if worker.write_tx.send(encoded).await.is_err() {
-                let mut pending = lock_unpoisoned(&worker.pending);
-                pending.waiters.remove(&call_id);
-                return Err(HostError::WorkerStopped);
-            }
-
-            let timeout = self.call_timeout;
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(HostError::WorkerStopped),
+            match tokio::time::timeout_at(deadline, worker.write_tx.send(encoded)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(HostError::WorkerStopped),
                 Err(_) => {
-                    // Forget the waiter so a reply that arrives later is ignored instead of kept
-                    // until the worker exits. The worker itself keeps running: the method may
-                    // still be executing inside it.
-                    lock_unpoisoned(&worker.pending).waiters.remove(&call_id);
-                    Err(HostError::CallTimeout {
+                    return Err(HostError::CallTimeout {
                         method: method.to_owned(),
                         timeout,
-                    })
+                    });
                 }
+            }
+
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(HostError::WorkerStopped),
+                Err(_) => Err(HostError::CallTimeout {
+                    method: method.to_owned(),
+                    timeout,
+                }),
             }
         })
     }
@@ -1210,6 +1344,7 @@ fn wire_worker_io(
 
     let (write_tx, mut write_rx) = mpsc::channel::<String>(128);
     let pending: SharedPendingCalls = Arc::new(Mutex::new(PendingCalls::default()));
+    let queued_bytes = Arc::new(QueuedBytes::new(ctx.config.max_queued_call_bytes));
     let (startup_tx, startup_rx) = watch::channel(None);
 
     let write_plugin = plugin_name.clone();
@@ -1244,6 +1379,7 @@ fn wire_worker_io(
     *lock_unpoisoned(&ctx.active) = Some(ActiveWorker {
         write_tx: write_tx.clone(),
         pending: Arc::clone(&pending),
+        queued_bytes: Arc::clone(&queued_bytes),
         pid,
     });
 
@@ -1548,12 +1684,14 @@ mod tests {
             cmd_tx,
             startup_timeout: Duration::from_millis(500),
             call_timeout: Duration::from_secs(60),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 
         // Transition happens before `wait_for_active_worker()` is polled.
         *lock_unpoisoned(&active) = Some(ActiveWorker {
             write_tx,
             pending: Arc::new(Mutex::new(PendingCalls::default())),
+            queued_bytes: Arc::new(QueuedBytes::new(1024)),
             pid: std::process::id(),
         });
         let _ = state_tx.send(WorkerStatus::new(PluginState::Running));

@@ -255,28 +255,48 @@ fn spawn_ws_call(
     let state = state.clone();
     let scope = scope.clone();
     let permits = Arc::clone(&limiter.permits);
+    let global_slots = state.global_call_slots();
     let outbox = outbox.clone();
     let cache = Arc::clone(state.ws_sync_cache());
+    let timeout = state.config().rpc_timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let call_id = call.id;
+    let route = call.route.clone();
     tokio::spawn(async move {
         let _pending = pending;
-        // The semaphore is never closed, so acquiring only waits for a free slot.
-        let Ok(_permit) = permits.acquire_owned().await else {
-            return;
-        };
-        let reply = match mode {
-            SyncReplayMode::Fresh => {
-                cache
-                    .execute(scope, call, |c| dispatch_call(state.clone(), c))
-                    .await
+        let reply = async {
+            // The semaphores are never closed, so acquiring only waits for a free slot.
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+            };
+            let Ok(_global) = global_slots.acquire_owned().await else {
+                return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+            };
+            match mode {
+                SyncReplayMode::Fresh => {
+                    cache
+                        .execute(scope, call, |c| dispatch_call(state.clone(), c))
+                        .await
+                }
+                SyncReplayMode::Replay { safe_to_execute } => {
+                    cache
+                        .execute_replay(scope, call, safe_to_execute, |c| {
+                            dispatch_call(state.clone(), c)
+                        })
+                        .await
+                }
             }
-            SyncReplayMode::Replay { safe_to_execute } => {
-                cache
-                    .execute_replay(scope, call, safe_to_execute, |c| {
-                        dispatch_call(state.clone(), c)
-                    })
-                    .await
-            }
         };
-        let _ = outbox.send(reply).await;
+        let reply = match tokio::time::timeout_at(deadline, reply).await {
+            Ok(reply) => reply,
+            Err(_) => ws_error(
+                call_id,
+                "CallTimeoutError",
+                format!("call `{route}` did not finish within {timeout:?}"),
+                None,
+            ),
+        };
+        // A client that stops reading must not pin this task after its deadline.
+        let _ = tokio::time::timeout_at(deadline, outbox.send(reply)).await;
     });
 }

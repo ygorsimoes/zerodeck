@@ -10,7 +10,8 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
 use tokio_util::io::ReaderStream;
-use zerodeck_core::{CoreError, PluginFileScope, resolve_static_file};
+use zerodeck_core::{CoreError, PluginFileScope};
+use zerodeck_platform::{OpenedPath, SafePath};
 use zerodeck_plugin_host::HostError;
 
 use crate::state::AppState;
@@ -127,9 +128,8 @@ pub(crate) async fn handle_plugin_relative_file(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
     for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
-        if let Ok(resolved) = manager.resolve_plugin_file(&plugin_name, scope, &rel_path) {
-            return stream_file_response(&resolved, method, false, if_modified_since(&headers))
-                .await;
+        if let Ok(opened) = manager.open_plugin_file(&plugin_name, scope, &rel_path) {
+            return stream_file_response(opened, method, false, if_modified_since(&headers)).await;
         }
     }
     (StatusCode::NOT_FOUND, "Not Found").into_response()
@@ -164,11 +164,11 @@ async fn serve_static_under(
         Ok(p) => p,
         Err(err) => return err.into_response(),
     };
-    match resolve_static_file(root, &rel_path) {
-        Ok(resolved) => {
-            stream_file_response(&resolved, method, no_store, if_modified_since(headers)).await
+    match SafePath::new(root).and_then(|jail| jail.open(&rel_path)) {
+        Ok(opened) => {
+            stream_file_response(opened, method, no_store, if_modified_since(headers)).await
         }
-        Err(err) => core_file_error_response(&err),
+        Err(err) => core_file_error_response(&CoreError::Platform(err)),
     }
 }
 
@@ -192,9 +192,9 @@ async fn serve_plugin_scope_file(
     let PluginBackend::Live(manager) = state.backend() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    match manager.resolve_plugin_file(&plugin_name, scope, &rel_path) {
-        Ok(resolved) => {
-            stream_file_response(&resolved, method, no_store, if_modified_since(headers)).await
+    match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
+        Ok(opened) => {
+            stream_file_response(opened, method, no_store, if_modified_since(headers)).await
         }
         Err(err) => core_file_error_response(&err),
     }
@@ -279,33 +279,16 @@ fn epoch_secs(t: SystemTime) -> u64 {
 }
 
 async fn stream_file_response(
-    path: &Path,
+    opened: OpenedPath,
     method: Method,
     no_store: bool,
     if_modified_since: Option<SystemTime>,
 ) -> Response {
-    let content_type = mime_for_path(path);
+    let content_type = mime_for_path(opened.path());
     let build_err = |_| (StatusCode::INTERNAL_SERVER_ERROR, "Error").into_response();
-    let file = if method == Method::HEAD {
-        None
-    } else {
-        match tokio::fs::File::open(path).await {
-            Ok(f) => Some(f),
-            Err(err) => return io_error_status(&err).into_response(),
-        }
-    };
-    let meta = match &file {
-        Some(f) => f.metadata().await,
-        None => tokio::fs::metadata(path).await,
-    };
-    let Ok(meta) = meta else {
-        return if file.is_some() {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Error").into_response()
-        } else {
-            (StatusCode::NOT_FOUND, "Not Found").into_response()
-        };
-    };
+    let meta = opened.metadata();
     let modified = meta.modified().ok();
+    let len = meta.len();
 
     // RFC 7232 section 3.3: an `If-Modified-Since` later than the current time is ignored.
     if !no_store
@@ -319,16 +302,12 @@ async fn stream_file_response(
             .unwrap_or_else(build_err);
     }
 
-    let builder = build_file_headers(
-        Response::builder(),
-        content_type,
-        Some(meta.len()),
-        no_store,
-        modified,
-    );
-    let body = match file {
-        Some(f) => Body::from_stream(ReaderStream::new(f)),
-        None => Body::empty(),
+    let builder =
+        build_file_headers(Response::builder(), content_type, Some(len), no_store, modified);
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(opened.file())))
     };
     builder.body(body).unwrap_or_else(build_err)
 }

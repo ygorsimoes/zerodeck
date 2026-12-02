@@ -36,6 +36,10 @@ pub enum HostError {
     #[error("plugin worker IPC frame exceeded maximum size")]
     FrameTooLarge,
 
+    /// A caller tried to send a plugin call larger than the IPC line limit.
+    #[error("plugin call `{method}` exceeds the {max_bytes}-byte IPC limit")]
+    CallTooLarge { method: String, max_bytes: usize },
+
     /// Worker did not complete startup within the configured timeout.
     #[error("plugin worker startup timed out")]
     StartupTimeout,

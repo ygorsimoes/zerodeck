@@ -76,6 +76,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             shutdown_timeout: Duration::from_millis(250),
             call_timeout: Duration::from_secs(60),
+            max_concurrent_calls: 16,
+            max_queued_call_bytes: 8 * 1024 * 1024,
             crash_window: Duration::from_secs(30),
             max_crashes_in_window: 3,
             stability_window: Duration::from_secs(30),
@@ -514,6 +516,93 @@ class Plugin:
             0,
             "a timed-out call must not leak its waiter"
         );
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_plugin_call_slots_serialize_calls_beyond_the_limit() {
+        let dir = TestDir::new("sup-call-slots");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(
+            paths.clone(),
+            SupervisorConfig {
+                max_concurrent_calls: 1,
+                call_timeout: Duration::from_secs(5),
+                ..fast_supervisor_config()
+            },
+        )
+        .expect("init supervisor");
+        let spec = write_plugin(
+            &paths,
+            "serialized",
+            &PluginManifest {
+                name: "Serialized".to_owned(),
+                author: "Tester".to_owned(),
+                flags: vec![],
+                api_version: 1,
+            },
+            "import asyncio\nclass Plugin:\n    async def wait_ms(self, ms):\n        await asyncio.sleep(ms / 1000.0)\n        return ms\n",
+        );
+        let worker = supervisor
+            .spawn_plugin(spec)
+            .await
+            .expect("start supervisor");
+        worker
+            .wait_ready("test-serialized", Duration::from_secs(20))
+            .await
+            .expect("worker ready");
+
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(
+            worker.call_method("wait_ms", json!([180]), false),
+            worker.call_method("wait_ms", json!([180]), false),
+        );
+        first.expect("first call");
+        second.expect("second call");
+        assert!(
+            started.elapsed() >= Duration::from_millis(340),
+            "one call slot must serialize two 180 ms calls: {:?}",
+            started.elapsed()
+        );
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_calls_are_rejected_before_entering_the_ipc_queue() {
+        let dir = TestDir::new("sup-call-too-large");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(paths.clone(), fast_supervisor_config())
+            .expect("init supervisor");
+        let spec = write_plugin(
+            &paths,
+            "large_args",
+            &PluginManifest {
+                name: "LargeArgs".to_owned(),
+                author: "Tester".to_owned(),
+                flags: vec![],
+                api_version: 1,
+            },
+            "class Plugin:\n    async def echo(self, value):\n        return len(value)\n",
+        );
+        let worker = supervisor
+            .spawn_plugin(spec)
+            .await
+            .expect("start supervisor");
+        worker
+            .wait_ready("test-large_args", Duration::from_secs(20))
+            .await
+            .expect("worker ready");
+
+        let result = worker
+            .call_method("echo", json!(["x".repeat(5 * 1024 * 1024)]), false)
+            .await;
+        assert!(
+            matches!(result, Err(HostError::CallTooLarge { .. })),
+            "expected an oversized-call rejection, got {result:?}"
+        );
+        assert_eq!(worker.pending_calls_for_tests(), 0);
         supervisor.shutdown_all().await;
     }
 

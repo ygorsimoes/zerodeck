@@ -34,7 +34,7 @@ pub use privilege::PrivilegeTarget;
 pub use privilege::{
     HostUserIdentity, ProcessIdentity, current_process_identity, ensure_owned_dir,
 };
-pub use safe_path::{SafePath, SafePathSet};
+pub use safe_path::{OpenedPath, SafePath, SafePathSet};
 pub use sync::lock_unpoisoned;
 
 #[cfg(test)]
@@ -97,6 +97,42 @@ mod tests {
             .resolve("escape.txt")
             .expect_err("must reject symlink escaping root");
         assert!(matches!(err, PlatformError::PathEscape { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_path_open_serves_the_exact_object_inside_the_jail() {
+        let root = TestDir::new("jail-open");
+        fs::create_dir_all(root.0.join("assets")).expect("create assets");
+        fs::write(root.0.join("assets/icon.svg"), b"<svg/>").expect("write asset");
+
+        let jail = SafePath::new(&root.0).expect("init jail");
+        let opened = jail.open("assets/icon.svg").expect("open asset");
+        assert_eq!(opened.metadata().len(), 6);
+        assert_eq!(opened.path(), jail.root().join("assets/icon.svg"));
+        let mut file = opened.file();
+        let mut bytes = String::new();
+        use std::io::Read as _;
+        file.read_to_string(&mut bytes).expect("read asset");
+        assert_eq!(bytes, "<svg/>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_path_open_rejects_symlinks_and_parent_components() {
+        let root = TestDir::new("jail-open-symlink");
+        let outside = TestDir::new("jail-open-outside");
+        fs::write(outside.0.join("secret"), b"secret").expect("write secret");
+        std::os::unix::fs::symlink(outside.0.join("secret"), root.0.join("escape"))
+            .expect("create symlink");
+
+        let jail = SafePath::new(&root.0).expect("init jail");
+        let error = jail.open("escape").expect_err("symlink must not be followed");
+        assert!(matches!(error, PlatformError::PathEscape { .. }), "{error:?}");
+        let error = jail
+            .open("../outside")
+            .expect_err("parent traversal must be rejected");
+        assert!(matches!(error, PlatformError::PathEscape { .. }), "{error:?}");
     }
 
     #[test]

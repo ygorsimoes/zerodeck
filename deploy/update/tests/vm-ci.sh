@@ -53,6 +53,7 @@ bash "${here}/vm.sh" \
     --manual "${dist}/zerodeck-${tag}-linux-x86_64.tar.gz" \
     --managed "${dist}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" \
     --candidate "${candidate}" "${candidate_digest[@]}" \
+    --profile "${ZERODECK_VM_PROFILE:-full}" \
     "${work_dir_args[@]}" \
     --accel kvm \
     --qemu-arg -drive --qemu-arg "file=${work}/seed.img,if=virtio,format=raw,readonly=on"

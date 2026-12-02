@@ -49,6 +49,7 @@ cpu="max"
 firmware=""
 boot_timeout="300"
 scenario_timeout="300"
+profile="full"
 drive_cache="none"
 self_test=0
 extra_qemu_args=()
@@ -103,6 +104,8 @@ Optional:
   --drive-cache MODE        QEMU drive cache mode (default: none, for crash tests).
   --boot-timeout SECONDS    Wait for SSH after boot (default: ${boot_timeout}).
   --scenario-timeout SEC    Per-recovery wait (default: ${scenario_timeout}).
+  --profile pr|full         Scenario set: `pr` keeps the merge-gating subset, `full` runs every
+                            recovery scenario (default: ${profile}).
   --qemu-arg ARG            Extra QEMU argument, repeated as one argv element.
   --keep-work               Keep the default temporary work directory.
   --self-test               Run fake-qemu/fake-SSH harness tests (no image needed).
@@ -163,6 +166,7 @@ parse_args() {
             --drive-cache) need_value "$@"; drive_cache="$2"; shift 2 ;;
             --boot-timeout) need_value "$@"; boot_timeout="$2"; shift 2 ;;
             --scenario-timeout) need_value "$@"; scenario_timeout="$2"; shift 2 ;;
+            --profile) need_value "$@"; profile="$2"; shift 2 ;;
             --qemu-arg) need_value "$@"; extra_qemu_args+=("$2"); shift 2 ;;
             --self-test) self_test=1; shift ;;
             --help|-h) usage ;;
@@ -1381,6 +1385,24 @@ run_scenario() {
     results+=("PASS ${name} (${elapsed}s)")
 }
 
+# `pr` keeps the merge-gating subset: install, update, rollback and one crash recovery. The full set
+# (release qualification) adds the remaining recovery and idempotence scenarios.
+run_profile_scenarios() {
+    run_scenario "bootstrap" scenario_bootstrap
+    run_scenario "port-collision" scenario_port_collision
+    run_scenario "successful-update" scenario_successful_update
+    if [[ "${profile}" == "full" ]]; then
+        run_scenario "corrupt-rollback" scenario_corrupt_rollback
+    fi
+    run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
+    run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
+    if [[ "${profile}" == "full" ]]; then
+        run_scenario "sigkill-apply-helper" scenario_sigkill_apply
+        run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
+        run_scenario "second-recovery" scenario_second_recovery
+    fi
+}
+
 choose_ports() {
     if [[ "${ssh_port}" == "0" ]]; then
         ssh_port="$(free_port)"
@@ -1493,6 +1515,10 @@ main() {
         auto|clean|convert) ;;
         *) die "--mode must be auto, clean or convert" ;;
     esac
+    case "${profile}" in
+        pr|full) ;;
+        *) die "--profile must be pr or full" ;;
+    esac
 
     for tool in "${qemu_bin}" "${qemu_img_bin}" "${ssh_bin}" "${scp_bin}" "${PYTHON}"; do
         command -v "${tool}" >/dev/null 2>&1 || skip "no qemu/image (${tool} not found)"
@@ -1524,21 +1550,15 @@ main() {
     write_trusted_root "${work}/trusted-root.json"
     trusted_root_digest="$(check_digest "${work}/trusted-root.json" "" "trusted root")"
 
-    run_scenario "bootstrap" scenario_bootstrap
-    run_scenario "port-collision" scenario_port_collision
-    run_scenario "successful-update" scenario_successful_update
-    run_scenario "corrupt-rollback" scenario_corrupt_rollback
-    run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
-    run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
-    run_scenario "sigkill-apply-helper" scenario_sigkill_apply
-    run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
-    run_scenario "second-recovery" scenario_second_recovery
+    log "scenario profile: ${profile}"
+    run_profile_scenarios
 
     stop_qemu
     local source_after
     source_after="$(sha256_file "${image}")"
     [[ "${source_after}" == "${image_source_digest}" ]] || die "source image changed during the run"
     printf '\nVM gate summary:\n'
+    printf '  profile: %s\n' "${profile}"
     printf '  %s\n' "${results[@]}"
     printf '  source image unchanged: %s\n' "${image_source_digest}"
     if [[ "${keep_work}" != "1" && "${work_owned}" == "1" ]]; then

@@ -256,6 +256,9 @@ jobs:
       - name: Updater VM gate (PR artifact as the update target)
         env:
           ZERODECK_VM_WORK_DIR: ${{ runner.temp }}/vm-work
+          # Merge-gating subset: install, update, rollback and one crash recovery. Release
+          # qualification (`just qualify-stable`) runs the full scenario set.
+          ZERODECK_VM_PROFILE: pr
         run: |
           set -euo pipefail
           started=$SECONDS

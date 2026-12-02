@@ -103,6 +103,12 @@ For a pre-change systemd image that already has an old ZeroDeck controller, unit
 
 ## Scenarios
 
+`vm.sh --profile pr` (used by the PR `vm` job) runs `bootstrap`, `port-collision`,
+`successful-update`, `unhealthy-candidate` and `hard-poweroff-during-apply`: install, update,
+rollback and one crash recovery. The default `full` profile adds `corrupt-rollback`,
+`sigkill-apply-helper`, `reboot-during-recovery` and `second-recovery`; Stable qualification uses the
+full set.
+
 Each scenario verifies the active `current` digest, the running `zerodeckd` executable under
 `/home/.zerodeck/generations/<digest>/bin/`, `/readyz` version/build ID, a non-empty systemd
 `InvocationID` (and whether it changed for scenarios that must restart the service), root ownership

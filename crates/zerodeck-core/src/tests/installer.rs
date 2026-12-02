@@ -764,3 +764,52 @@ fn reconcile_keeps_the_installed_tree_and_drops_a_stale_backup() {
     );
     assert!(!parked.exists());
 }
+
+#[tokio::test]
+async fn remote_digest_mismatch_removes_the_temporary_download() {
+    let dir = TestDir::new("inst-download-cleanup");
+    let paths = manager_test_paths(&dir.0);
+    let bytes = zip_with_files(&[
+        (
+            "plugin.json",
+            br#"{"name":"Demo","author":"Alice","api_version":1}"#,
+        ),
+        ("main.py", b"class Plugin:\n    pass\n"),
+    ]);
+    let (port, server) = spawn_installer_mock(vec![("/demo.zip".to_owned(), bytes)]).await;
+    let client = crate::CheckedHttpClient::new(
+        crate::OutboundHttpPolicy::for_loopback_ports_for_testing(vec![port]),
+    )
+    .expect("build loopback client");
+    let limits = crate::InstallerLimits::default();
+    let request = crate::InstallPluginRequest {
+        source: crate::InstallPluginSource::RemoteZip {
+            url: format!("http://127.0.0.1:{port}/demo.zip"),
+            sha256: Some("0".repeat(64)),
+        },
+        directory_hint: None,
+        expected_name: None,
+        expected_version: None,
+    };
+
+    let error = crate::prepare_staged_plugin(&paths, &client, &limits, &request, false)
+        .await
+        .expect_err("a digest mismatch must fail");
+    assert!(
+        matches!(error, CoreError::Sha256Mismatch { .. }),
+        "{error:?}"
+    );
+
+    let leftovers: Vec<String> = fs::read_dir(paths.plugins_dir())
+        .expect("read plugins dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".download-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the temporary download must be removed: {leftovers:?}"
+    );
+
+    server.abort();
+}

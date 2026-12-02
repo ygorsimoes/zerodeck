@@ -35,6 +35,9 @@ pub struct PluginManifest {
     pub flags: Vec<String>,
     #[serde(default)]
     pub api_version: u32,
+    /// Optional plugin-relative path to a compiled native backend executable.
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 impl PluginManifest {

@@ -928,10 +928,9 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
         let backups: Vec<PathBuf> = backups
             .into_iter()
             .filter(|backup| {
-                backup
-                    .file_name()
-                    .map(|name| !referenced_backups.contains(&name.to_string_lossy().into_owned()))
-                    .unwrap_or(true)
+                backup.file_name().is_none_or(|name| {
+                    !referenced_backups.contains(&name.to_string_lossy().into_owned())
+                })
             })
             .collect();
         if backups.is_empty() {

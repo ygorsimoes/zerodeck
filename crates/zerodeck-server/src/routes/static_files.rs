@@ -26,7 +26,7 @@ pub(crate) async fn handle_frontend_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(root, &raw_path, method, &headers, false).await
+    serve_static_under(root, &raw_path, &method, &headers, false)
 }
 
 pub(crate) async fn handle_static_file(
@@ -38,7 +38,7 @@ pub(crate) async fn handle_static_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(&root.join("static"), &raw_path, method, &headers, false).await
+    serve_static_under(&root.join("static"), &raw_path, &method, &headers, false)
 }
 
 pub(crate) async fn handle_locales_file(
@@ -50,7 +50,7 @@ pub(crate) async fn handle_locales_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(&root.join("locales"), &raw_path, method, &headers, false).await
+    serve_static_under(&root.join("locales"), &raw_path, &method, &headers, false)
 }
 
 pub(crate) async fn handle_plugin_frontend_bundle(
@@ -64,11 +64,10 @@ pub(crate) async fn handle_plugin_frontend_bundle(
         &raw_name,
         PluginFileScope::FrontendBundle,
         "index.js",
-        method,
+        &method,
         &headers,
         true,
     )
-    .await
 }
 
 pub(crate) async fn handle_plugin_dist_file(
@@ -82,11 +81,10 @@ pub(crate) async fn handle_plugin_dist_file(
         &raw_name,
         PluginFileScope::Dist,
         &raw_path,
-        method,
+        &method,
         &headers,
         false,
     )
-    .await
 }
 
 pub(crate) async fn handle_plugin_assets_file(
@@ -100,11 +98,10 @@ pub(crate) async fn handle_plugin_assets_file(
         &raw_name,
         PluginFileScope::Assets,
         &raw_path,
-        method,
+        &method,
         &headers,
         false,
     )
-    .await
 }
 
 /// Decky-compatible asset URLs: plugin bundles reference `/plugins/<name>/<file>` (for example the
@@ -129,7 +126,7 @@ pub(crate) async fn handle_plugin_relative_file(
     };
     for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
         if let Ok(opened) = manager.open_plugin_file(&plugin_name, scope, &rel_path) {
-            return stream_file_response(opened, method, false, if_modified_since(&headers)).await;
+            return stream_file_response(opened, &method, false, if_modified_since(&headers));
         }
     }
     (StatusCode::NOT_FOUND, "Not Found").into_response()
@@ -146,17 +143,16 @@ pub(crate) async fn handle_plugin_data_file(
         &raw_name,
         PluginFileScope::Data,
         &raw_path,
-        method,
+        &method,
         &headers,
         false,
     )
-    .await
 }
 
-async fn serve_static_under(
+fn serve_static_under(
     root: &Path,
     raw_rel: &str,
-    method: Method,
+    method: &Method,
     headers: &HeaderMap,
     no_store: bool,
 ) -> Response {
@@ -165,19 +161,17 @@ async fn serve_static_under(
         Err(err) => return err.into_response(),
     };
     match SafePath::new(root).and_then(|jail| jail.open(&rel_path)) {
-        Ok(opened) => {
-            stream_file_response(opened, method, no_store, if_modified_since(headers)).await
-        }
+        Ok(opened) => stream_file_response(opened, method, no_store, if_modified_since(headers)),
         Err(err) => core_file_error_response(&CoreError::Platform(err)),
     }
 }
 
-async fn serve_plugin_scope_file(
+fn serve_plugin_scope_file(
     state: &AppState,
     raw_name: &str,
     scope: PluginFileScope,
     raw_rel: &str,
-    method: Method,
+    method: &Method,
     headers: &HeaderMap,
     no_store: bool,
 ) -> Response {
@@ -193,9 +187,7 @@ async fn serve_plugin_scope_file(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
     match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
-        Ok(opened) => {
-            stream_file_response(opened, method, no_store, if_modified_since(headers)).await
-        }
+        Ok(opened) => stream_file_response(opened, method, no_store, if_modified_since(headers)),
         Err(err) => core_file_error_response(&err),
     }
 }
@@ -278,9 +270,9 @@ fn epoch_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-async fn stream_file_response(
+fn stream_file_response(
     opened: OpenedPath,
-    method: Method,
+    method: &Method,
     no_store: bool,
     if_modified_since: Option<SystemTime>,
 ) -> Response {
@@ -309,7 +301,7 @@ async fn stream_file_response(
         no_store,
         modified,
     );
-    let body = if method == Method::HEAD {
+    let body = if *method == Method::HEAD {
         Body::empty()
     } else {
         Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(opened.file())))

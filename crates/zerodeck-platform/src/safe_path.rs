@@ -201,7 +201,7 @@ impl SafePath {
             )
         })?;
         if u64::try_from(stat.st_dev).ok() != Some(self.root_device)
-            || u64::try_from(stat.st_ino).ok() != Some(self.root_inode)
+            || stat.st_ino != self.root_inode
         {
             return Err(PlatformError::PathEscape {
                 candidate: self.canonical_root.clone(),

@@ -41,6 +41,7 @@ pub use sync::lock_unpoisoned;
 mod tests {
     use std::collections::HashMap;
     use std::fs;
+    use std::io::Read as _;
     use std::path::PathBuf;
 
     use uuid::Uuid;
@@ -112,7 +113,6 @@ mod tests {
         assert_eq!(opened.path(), jail.root().join("assets/icon.svg"));
         let mut file = opened.file();
         let mut bytes = String::new();
-        use std::io::Read as _;
         file.read_to_string(&mut bytes).expect("read asset");
         assert_eq!(bytes, "<svg/>");
     }

@@ -1,5 +1,7 @@
 //! Legacy `/methods/*` HTTP RPC endpoints.
 
+use std::time::Duration;
+
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -57,6 +59,17 @@ pub(crate) async fn handle_legacy_method(
     }
 }
 
+fn gateway_timeout(method: &str, timeout: Duration) -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({
+            "success": false,
+            "result": format!("plugin call `{method}` did not finish within {timeout:?}"),
+        })),
+    )
+        .into_response()
+}
+
 async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Response {
     let Ok(req) = serde_json::from_slice::<LegacyHttpPluginCall>(body) else {
         return (
@@ -97,23 +110,8 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
         .unwrap_or_else(|| if legacy { json!({}) } else { json!([]) });
 
     let call = manager.call_plugin_method(&req.plugin_name, &req.method_name, args, legacy);
-    let call = tokio::time::timeout(state.config().rpc_timeout, call).await;
-    let call = match call {
-        Ok(result) => result,
-        Err(_) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({
-                    "success": false,
-                    "result": format!(
-                        "plugin call `{}` did not finish within {:?}",
-                        req.method_name,
-                        state.config().rpc_timeout
-                    ),
-                })),
-            )
-                .into_response();
-        }
+    let Ok(call) = tokio::time::timeout(state.config().rpc_timeout, call).await else {
+        return gateway_timeout(&req.method_name, state.config().rpc_timeout);
     };
     match call {
         Ok(result) => (

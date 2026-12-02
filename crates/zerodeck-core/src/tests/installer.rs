@@ -813,3 +813,21 @@ async fn remote_digest_mismatch_removes_the_temporary_download() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[test]
+fn reconcile_removes_abandoned_streamed_downloads() {
+    let dir = TestDir::new("inst-reconcile-download");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    fs::create_dir_all(&plugins).expect("create plugins dir");
+    let download = plugins.join(".download-0000.zip");
+    fs::write(&download, b"partial").expect("write abandoned download");
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert!(
+        !download.exists(),
+        "a crashed streamed download must be removed"
+    );
+}

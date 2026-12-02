@@ -656,6 +656,13 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
                 .push(entry.path());
         } else if hidden.ends_with(".extract-staging") {
             staging.push(entry.path());
+        } else if hidden.starts_with("download-")
+            && std::path::Path::new(hidden)
+                .extension()
+                .is_some_and(|ext| ext == "zip")
+        {
+            // A streamed download interrupted by a crash; no install will ever consume it.
+            let _ = remove_tree(&entry.path());
         }
     }
 

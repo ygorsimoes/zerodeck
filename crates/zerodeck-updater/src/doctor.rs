@@ -4,6 +4,7 @@
 //! Nothing here writes to disk, restarts a service or signs anything.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -54,6 +55,16 @@ impl CheckStatus {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok  ",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+
+    /// Stable machine-readable status used by `--json`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
             Self::Warn => "warn",
             Self::Fail => "fail",
         }
@@ -131,6 +142,27 @@ impl DoctorReport {
         );
         out
     }
+
+    /// Renders the report as JSON for tooling and support bundles.
+    #[must_use]
+    pub fn render_json(&self) -> String {
+        let checks: Vec<serde_json::Value> = self
+            .checks
+            .iter()
+            .map(|check| {
+                serde_json::json!({
+                    "name": check.name,
+                    "status": check.status.as_str(),
+                    "detail": check.detail,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "healthy": self.is_healthy(),
+            "checks": checks,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned())
+    }
 }
 
 /// Runs every read-only check and returns the report.
@@ -175,12 +207,38 @@ pub async fn run_doctor(options: DoctorOptions) -> DoctorReport {
     if let Some(generation) = &active {
         checks.push(check_generation_files(&options.root, generation));
     }
-    checks.extend(check_update_state(&options.root));
+    checks.extend(check_update_state(&options.root, active.as_ref()));
     checks.push(check_plugin_leftovers(&options.plugins_dir));
+    checks.push(check_privileged_plugins(&options.plugins_dir));
     checks.push(check_systemd_units(&options.systemd_dir));
-    checks.extend(check_daemon(&options.ready_url, options.timeout).await);
+    let expected_build = active
+        .as_ref()
+        .and_then(|generation| active_build_id(&options.root, generation));
+    checks.extend(
+        check_daemon(
+            &options.ready_url,
+            options.timeout,
+            expected_build.as_deref(),
+        )
+        .await,
+    );
 
     DoctorReport { checks }
+}
+
+/// Build identity recorded by the active generation, when `release.json` is readable.
+fn active_build_id(root: &Path, generation: &crate::GenerationId) -> Option<String> {
+    let raw = fs::read(
+        root.join("generations")
+            .join(generation.as_str())
+            .join("release.json"),
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    value
+        .get("build_id")
+        .and_then(|build| build.as_str())
+        .map(str::to_owned)
 }
 
 fn check_update_root(root: &Path) -> Check {
@@ -196,10 +254,13 @@ fn check_update_root(root: &Path) -> Check {
 }
 
 fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Check {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = root.join("generations").join(generation.as_str());
     let required = [
         "release.json",
         "bin/zerodeckctl",
+        "bin/zerodeckd",
         "frontend/index.js",
         "python/zerodeck_py_host/__init__.py",
     ];
@@ -208,22 +269,36 @@ fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Chec
         .copied()
         .filter(|relative| !dir.join(relative).is_file())
         .collect();
-    if missing.is_empty() {
+    let not_executable: Vec<&str> = ["bin/zerodeckctl", "bin/zerodeckd"]
+        .iter()
+        .copied()
+        .filter(|binary| {
+            fs::metadata(dir.join(binary)).is_ok_and(|meta| meta.permissions().mode() & 0o111 == 0)
+        })
+        .collect();
+    if missing.is_empty() && not_executable.is_empty() {
         Check::new(
             "generation files",
             CheckStatus::Ok,
             format!("{} entries present", required.len()),
         )
     } else {
+        let mut problems = Vec::new();
+        if !missing.is_empty() {
+            problems.push(format!("missing: {}", missing.join(", ")));
+        }
+        if !not_executable.is_empty() {
+            problems.push(format!("not executable: {}", not_executable.join(", ")));
+        }
         Check::new(
             "generation files",
             CheckStatus::Fail,
-            format!("missing under {}: {}", dir.display(), missing.join(", ")),
+            format!("{} under {}", problems.join("; "), dir.display()),
         )
     }
 }
 
-fn check_update_state(root: &Path) -> Vec<Check> {
+fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<Check> {
     let state = StateStore::new(root.join("state/update.json"));
     let persisted = match state.read() {
         Ok(persisted) => persisted,
@@ -261,7 +336,74 @@ fn check_update_state(root: &Path) -> Vec<Check> {
             error.clone(),
         ));
     }
+    if let Some(active) = active {
+        checks.push(check_confirmation(
+            active,
+            persisted.last_confirmed.as_ref(),
+            persisted.pending.is_some(),
+        ));
+    }
     checks
+}
+
+fn check_confirmation(
+    active: &crate::GenerationId,
+    confirmed: Option<&crate::GenerationId>,
+    pending: bool,
+) -> Check {
+    match confirmed {
+        Some(confirmed) if confirmed == active => Check::new(
+            "generation confirmation",
+            CheckStatus::Ok,
+            "current is the last confirmed generation",
+        ),
+        Some(_) if pending => Check::new(
+            "generation confirmation",
+            CheckStatus::Warn,
+            "an activation is in progress",
+        ),
+        Some(confirmed) => Check::new(
+            "generation confirmation",
+            CheckStatus::Warn,
+            format!("current {active} is not the last confirmed generation {confirmed}"),
+        ),
+        None => Check::new(
+            "generation confirmation",
+            CheckStatus::Warn,
+            "no confirmed generation is recorded",
+        ),
+    }
+}
+
+fn check_privileged_plugins(plugins_dir: &Path) -> Check {
+    if !plugins_dir.is_dir() {
+        return Check::new(
+            "privileged plugins",
+            CheckStatus::Ok,
+            "plugin store is not present",
+        );
+    }
+    if zerodeck_platform::current_process_identity().euid != 0 {
+        return Check::new(
+            "privileged plugins",
+            CheckStatus::Ok,
+            "not running as root; ownership policy is not checked",
+        );
+    }
+    match zerodeck_platform::check_secure_ancestors(plugins_dir)
+        .and_then(|()| zerodeck_platform::check_root_only_tree(plugins_dir))
+    {
+        Ok(()) => Check::new(
+            "privileged plugins",
+            CheckStatus::Ok,
+            "the plugin tree is root-controlled",
+        ),
+        Err(violation) => Check::new(
+            "privileged plugins",
+            CheckStatus::Warn,
+            format!("root plugins will be refused: {violation}"),
+        ),
+    }
 }
 
 fn check_plugin_leftovers(plugins_dir: &Path) -> Check {
@@ -272,12 +414,29 @@ fn check_plugin_leftovers(plugins_dir: &Path) -> Check {
             format!("{} does not exist", plugins_dir.display()),
         );
     }
-    let leftovers = std::fs::read_dir(plugins_dir).map_or(0, |entries| {
-        entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
-            .count()
-    });
+    let mut replacements = 0usize;
+    let mut staging = 0usize;
+    let mut downloads = 0usize;
+    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(hidden) = name.strip_prefix('.') else {
+                continue;
+            };
+            if hidden.contains(".previous-") {
+                replacements += 1;
+            } else if hidden.ends_with(".extract-staging") {
+                staging += 1;
+            } else if hidden.starts_with("download-")
+                && std::path::Path::new(hidden)
+                    .extension()
+                    .is_some_and(|ext| ext == "zip")
+            {
+                downloads += 1;
+            }
+        }
+    }
+    let leftovers = replacements + staging + downloads;
     if leftovers == 0 {
         Check::new(
             "plugin store",
@@ -289,8 +448,8 @@ fn check_plugin_leftovers(plugins_dir: &Path) -> Check {
             "plugin store",
             CheckStatus::Warn,
             format!(
-                "{leftovers} hidden entr(y/ies) left by an interrupted operation; the daemon \
-                 reconciles them on its next start"
+                "interrupted replacements: {replacements}; staging trees: {staging}; abandoned \
+                 downloads: {downloads} (the daemon removes them on its next start)"
             ),
         )
     }
@@ -317,7 +476,7 @@ fn check_systemd_units(dir: &Path) -> Check {
     }
 }
 
-async fn check_daemon(base: &str, timeout: Duration) -> Vec<Check> {
+async fn check_daemon(base: &str, timeout: Duration, expected_build: Option<&str>) -> Vec<Check> {
     let base = base.trim_end_matches('/');
     let client = match Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -365,12 +524,17 @@ async fn check_daemon(base: &str, timeout: Duration) -> Vec<Check> {
         return checks;
     }
     let token = token.trim().to_owned();
-    checks.push(check_readiness(&client, base, &token).await);
+    checks.push(check_readiness(&client, base, &token, expected_build).await);
     checks.push(check_steam(&client, base, &token).await);
     checks
 }
 
-async fn check_readiness(client: &Client, base: &str, token: &str) -> Check {
+async fn check_readiness(
+    client: &Client,
+    base: &str,
+    token: &str,
+    expected_build: Option<&str>,
+) -> Check {
     match client
         .get(format!("{base}{READY_PATH}"))
         .header("X-Decky-Auth", token)
@@ -380,6 +544,26 @@ async fn check_readiness(client: &Client, base: &str, token: &str) -> Check {
         Ok(response) if response.status().is_success() => {
             let body: serde_json::Value = response.json().await.unwrap_or_default();
             let version = body["version"].as_str().unwrap_or("unknown");
+            let build = body["build_id"].as_str().unwrap_or("unknown");
+            if body["python_host_ready"].as_bool() == Some(false) {
+                return Check::new(
+                    "daemon readiness",
+                    CheckStatus::Fail,
+                    format!("v{version} cannot import the Python worker host"),
+                );
+            }
+            if let Some(expected) = expected_build
+                && build != expected
+            {
+                return Check::new(
+                    "daemon readiness",
+                    CheckStatus::Fail,
+                    format!(
+                        "the running daemon reports build {build}, but the active generation is \
+                         {expected}; restart the service"
+                    ),
+                );
+            }
             if body["safe_mode"].as_bool() == Some(true) {
                 Check::new(
                     "daemon readiness",
@@ -387,7 +571,11 @@ async fn check_readiness(client: &Client, base: &str, token: &str) -> Check {
                     format!("v{version}; safe mode is active (plugins are not running)"),
                 )
             } else {
-                Check::new("daemon readiness", CheckStatus::Ok, format!("v{version}"))
+                Check::new(
+                    "daemon readiness",
+                    CheckStatus::Ok,
+                    format!("v{version} (build {build})"),
+                )
             }
         }
         Ok(response) => Check::new(
@@ -458,8 +646,9 @@ mod tests {
         }
     }
 
-    /// Serves the daemon endpoints doctor probes, with `health_status` controlling `/healthz`.
-    fn fake_daemon(health_status: &'static str) -> String {
+    /// Serves the daemon endpoints doctor probes, with `health_status` controlling `/healthz` and
+    /// `build_id` reported by `/readyz`.
+    fn fake_daemon(health_status: &'static str, build_id: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
         let port = listener.local_addr().expect("addr").port();
         thread::spawn(move || {
@@ -478,7 +667,9 @@ mod tests {
                     "/auth/token" => ("200 OK", "token".to_owned()),
                     "/readyz" => (
                         "200 OK",
-                        r#"{"version":"0.1.1","build_id":"b","python_host_ready":true,"safe_mode":false,"invocation_id":"i"}"#.to_owned(),
+                        format!(
+                            r#"{{"version":"0.1.1","build_id":"{build_id}","python_host_ready":true,"safe_mode":false,"invocation_id":"i"}}"#
+                        ),
                     ),
                     "/cef/status" => ("200 OK", r#"{"state":"active"}"#.to_owned()),
                     _ => ("404 Not Found", "{}".to_owned()),
@@ -494,16 +685,32 @@ mod tests {
     }
 
     fn write_generation(root: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
         let generation = "a".repeat(64);
         let dir = root.join("generations").join(&generation);
         std::fs::create_dir_all(dir.join("bin")).expect("bin");
         std::fs::create_dir_all(dir.join("frontend")).expect("frontend");
         std::fs::create_dir_all(dir.join("python/zerodeck_py_host")).expect("python");
-        std::fs::write(dir.join("release.json"), "{}").expect("release.json");
-        std::fs::write(dir.join("bin/zerodeckctl"), "").expect("controller");
+        std::fs::write(
+            dir.join("release.json"),
+            r#"{"version":"0.1.1","build_id":"b"}"#,
+        )
+        .expect("release.json");
+        for binary in ["bin/zerodeckctl", "bin/zerodeckd"] {
+            std::fs::write(dir.join(binary), "").expect("binary");
+            std::fs::set_permissions(dir.join(binary), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod binary");
+        }
         std::fs::write(dir.join("frontend/index.js"), "").expect("frontend");
         std::fs::write(dir.join("python/zerodeck_py_host/__init__.py"), "").expect("python host");
         std::fs::write(root.join("current"), &generation).expect("current");
+        std::fs::create_dir_all(root.join("state")).expect("state dir");
+        std::fs::write(
+            root.join("state/update.json"),
+            format!(r#"{{"schema":1,"last_confirmed":"{generation}"}}"#),
+        )
+        .expect("update state");
         generation
     }
 
@@ -523,7 +730,7 @@ mod tests {
             .expect("runtime")
             .block_on(run_doctor(DoctorOptions {
                 root: dir.0.clone(),
-                ready_url: fake_daemon("200 OK"),
+                ready_url: fake_daemon("200 OK", "b"),
                 systemd_dir: units,
                 plugins_dir: plugins,
                 timeout: Duration::from_secs(2),
@@ -568,11 +775,89 @@ mod tests {
         write_generation(&dir.0);
         let plugins = dir.0.join("plugins");
         std::fs::create_dir_all(plugins.join(".demo.previous-0000")).expect("parked tree");
+        std::fs::write(plugins.join(".download-1234.zip"), "").expect("abandoned download");
 
         let leftovers = check_plugin_leftovers(&plugins);
         assert_eq!(leftovers.status, CheckStatus::Warn);
+        assert!(leftovers.detail.contains("abandoned downloads: 1"));
+        assert!(leftovers.detail.contains("interrupted replacements: 1"));
 
         let units = check_systemd_units(&dir.0.join("missing-units"));
         assert_eq!(units.status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn stale_running_daemon_build_fails() {
+        let dir = TempDir::new("stale-build");
+        write_generation(&dir.0);
+        let plugins = dir.0.join("plugins");
+        std::fs::create_dir_all(&plugins).expect("plugins");
+        let units = dir.0.join("units");
+        std::fs::create_dir_all(&units).expect("units");
+        for unit in EXPECTED_UNITS {
+            std::fs::write(units.join(unit), "").expect("unit");
+        }
+
+        let report = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_doctor(DoctorOptions {
+                root: dir.0.clone(),
+                ready_url: fake_daemon("200 OK", "older-build"),
+                systemd_dir: units,
+                plugins_dir: plugins,
+                timeout: Duration::from_secs(2),
+            }));
+
+        assert!(!report.is_healthy());
+        let readiness = report
+            .checks
+            .iter()
+            .find(|check| check.name == "daemon readiness")
+            .expect("readiness check");
+        assert_eq!(readiness.status, CheckStatus::Fail);
+        assert!(readiness.detail.contains("restart the service"));
+    }
+
+    #[test]
+    fn json_report_lists_every_check() {
+        let dir = TempDir::new("json");
+        write_generation(&dir.0);
+        let report = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_doctor(DoctorOptions {
+                root: dir.0.clone(),
+                ready_url: "http://127.0.0.1:1".to_owned(),
+                systemd_dir: dir.0.join("units"),
+                plugins_dir: dir.0.join("plugins"),
+                timeout: Duration::from_millis(200),
+            }));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&report.render_json()).expect("json report");
+        assert_eq!(value["healthy"], serde_json::json!(false));
+        let checks = value["checks"].as_array().expect("checks array");
+        assert_eq!(checks.len(), report.checks.len());
+        assert!(checks.iter().all(|check| {
+            check["name"].is_string()
+                && matches!(check["status"].as_str(), Some("ok" | "warn" | "fail"))
+                && check["detail"].is_string()
+        }));
+    }
+
+    #[test]
+    fn current_generation_without_confirmation_warns() {
+        let generation = crate::GenerationId::new("a".repeat(64)).expect("generation id");
+        assert_eq!(
+            check_confirmation(&generation, Some(&generation), false).status,
+            CheckStatus::Ok
+        );
+        assert_eq!(
+            check_confirmation(&generation, None, false).status,
+            CheckStatus::Warn
+        );
+        let other = crate::GenerationId::new("b".repeat(64)).expect("generation id");
+        let pending = check_confirmation(&generation, Some(&other), true);
+        assert_eq!(pending.status, CheckStatus::Warn);
+        assert!(pending.detail.contains("in progress"));
     }
 }

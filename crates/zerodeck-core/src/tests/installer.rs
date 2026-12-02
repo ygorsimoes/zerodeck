@@ -802,6 +802,7 @@ fn reconcile_restores_a_prepared_tree_whose_target_was_already_parked() {
         "demo",
         "prepared",
         "candidate-revision",
+        "install-1",
         Some(".demo.previous-0000"),
     );
 
@@ -825,11 +826,13 @@ fn reconcile_refuses_to_guess_when_an_unconfirmed_candidate_lost_its_backup() {
     fs::create_dir_all(&target).expect("create candidate");
     fs::write(target.join("main.py"), "VERSION = 'v2'\n").expect("write candidate");
     fs::write(target.join(".zerodeck-revision"), "candidate-revision\n").expect("write revision");
+    fs::write(target.join(".zerodeck-install-id"), "install-1\n").expect("write identity");
     write_install_journal(
         &plugins,
         "demo",
         "published",
         "candidate-revision",
+        "install-1",
         Some(".demo.previous-0000"),
     );
 
@@ -846,17 +849,104 @@ fn reconcile_refuses_to_guess_when_an_unconfirmed_candidate_lost_its_backup() {
 }
 
 #[cfg(unix)]
+#[test]
+fn uninstall_state_cleanup_removes_the_journal_and_parked_trees() {
+    let dir = TestDir::new("inst-uninstall-state");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    fs::create_dir_all(&plugins).expect("create plugins dir");
+    let backup = plugins.join(".demo.previous-0000");
+    fs::create_dir_all(&backup).expect("create backup");
+    write_install_journal(
+        &plugins,
+        "demo",
+        "published",
+        "rev",
+        "install-1",
+        Some(".demo.previous-0000"),
+    );
+
+    crate::installer::remove_plugin_install_state(&plugins, "demo").expect("remove state");
+
+    assert!(!plugins.join(".zerodeck-install-demo.json").exists());
+    assert!(!backup.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_fails_closed_for_a_published_first_install_without_identity() {
+    let dir = TestDir::new("inst-reconcile-first-no-id");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("fresh");
+    fs::create_dir_all(&target).expect("create candidate");
+    fs::write(target.join("main.py"), "VERSION = 'fresh'\n").expect("write candidate");
+    write_install_journal(
+        &plugins,
+        "fresh",
+        "published",
+        "candidate-revision",
+        "install-1",
+        None,
+    );
+
+    let error = crate::reconcile_plugin_installations(&plugins)
+        .expect_err("a published tree without its identity must fail closed");
+    assert!(
+        matches!(
+            error,
+            CoreError::AmbiguousPluginInstall { ref directory, .. } if directory == "fresh"
+        ),
+        "{error:?}"
+    );
+    assert!(
+        target.exists(),
+        "recovery must not delete a tree it cannot prove is the candidate"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_keeps_the_old_tree_when_a_prepared_swap_never_started() {
+    let dir = TestDir::new("inst-reconcile-prepared-same-archive");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("demo");
+    fs::create_dir_all(&target).expect("create old tree");
+    fs::write(target.join("main.py"), "VERSION = 'v1'\n").expect("write old tree");
+    write_install_journal(
+        &plugins,
+        "demo",
+        "prepared",
+        "same-archive-digest",
+        "install-2",
+        Some(".demo.previous-0000"),
+    );
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read old tree"),
+        "VERSION = 'v1'\n",
+        "a prepared journal without a parked tree must not delete the old installation"
+    );
+    assert!(!plugins.join(".zerodeck-install-demo.json").exists());
+}
+
+#[cfg(unix)]
 fn write_install_journal(
     plugins: &std::path::Path,
     directory: &str,
     state: &str,
     candidate_revision: &str,
+    install_id: &str,
     previous: Option<&str>,
 ) {
     let journal = serde_json::json!({
         "schema": 1,
         "directory": directory,
         "candidate_revision": candidate_revision,
+        "install_id": install_id,
         "previous": previous,
         "state": state,
     });

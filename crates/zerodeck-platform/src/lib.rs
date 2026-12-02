@@ -143,6 +143,32 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn safe_path_open_rejects_directories_and_sockets() {
+        let root = TestDir::new("jail-open-nonfile");
+        fs::create_dir_all(root.0.join("assets")).expect("create assets");
+        let fifo = root.0.join("assets/pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo")
+                .success()
+        );
+
+        let jail = SafePath::new(&root.0).expect("init jail");
+        for path in ["assets", "assets/pipe"] {
+            let error = jail
+                .open(path)
+                .expect_err("non-regular files must not be served");
+            assert!(
+                matches!(error, PlatformError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+                "{path}: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn safe_path_set_allows_multiple_roots_and_blocks_outside() {
         let home_root = TestDir::new("fp-home");

@@ -213,7 +213,9 @@ impl SafePath {
             path.push(name);
             let last = index + 1 == names.len();
             let flags = if last {
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+                // `NONBLOCK` keeps a FIFO or device from pinning a runtime thread before the
+                // regular-file check below rejects it.
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
             } else {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
             };
@@ -225,6 +227,15 @@ impl SafePath {
                     path: path.clone(),
                     source,
                 })?;
+                if !metadata.is_file() {
+                    return Err(PlatformError::Io {
+                        path,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "path is not a regular file",
+                        ),
+                    });
+                }
                 return Ok(OpenedPath {
                     file,
                     metadata,

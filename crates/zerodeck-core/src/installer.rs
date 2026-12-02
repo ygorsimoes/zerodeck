@@ -526,6 +526,7 @@ pub fn commit_staged_plugin(
 const INSTALL_JOURNAL_PREFIX: &str = ".zerodeck-install-";
 const INSTALL_JOURNAL_SUFFIX: &str = ".json";
 const INSTALL_JOURNAL_SCHEMA: u32 = 1;
+const INSTALL_ID_FILE: &str = ".zerodeck-install-id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -543,6 +544,7 @@ struct InstallJournal {
     schema: u32,
     directory: String,
     candidate_revision: String,
+    install_id: String,
     previous: Option<String>,
     state: InstallJournalState,
 }
@@ -565,6 +567,18 @@ fn write_install_journal(path: &Path, journal: &InstallJournal) -> Result<(), Co
 }
 
 fn read_install_journal(path: &Path) -> Result<InstallJournal, CoreError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(CoreError::AmbiguousPluginInstall {
+            directory: path
+                .file_stem()
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
+            reason: "installation journal is not a regular file or is too large".to_owned(),
+        });
+    }
     let bytes = fs::read(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -608,6 +622,11 @@ fn validate_journal(journal: &InstallJournal) -> Result<(), CoreError> {
             "journal candidate revision is empty or too long".to_owned(),
         ));
     }
+    if journal.install_id.is_empty() || journal.install_id.len() > 64 {
+        return Err(ambiguous(
+            "journal install identity is empty or too long".to_owned(),
+        ));
+    }
     if let Some(previous) = &journal.previous {
         let expected_prefix = format!(".{}.previous-", journal.directory);
         let mut components = Path::new(previous).components();
@@ -625,15 +644,42 @@ fn validate_journal(journal: &InstallJournal) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn read_target_revision(target: &Path) -> Result<Option<String>, CoreError> {
-    let path = target.join(PLUGIN_REVISION_FILE);
+/// Removes the journal and parked trees that belong to `directory`.
+///
+/// Uninstall calls this before deleting the target so a later startup cannot restore a plugin the
+/// user removed. Errors are returned rather than ignored: leaving recoverable state behind would
+/// resurrect the plugin.
+pub(crate) fn remove_plugin_install_state(
+    plugins_dir: &Path,
+    directory: &str,
+) -> Result<(), CoreError> {
+    remove_file_if_exists(&install_journal_path(plugins_dir, directory))?;
+    let prefix = format!(".{directory}.previous-");
+    for entry in fs::read_dir(plugins_dir).map_err(|source| CoreError::Io {
+        path: plugins_dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: plugins_dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            remove_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_target_install_id(target: &Path) -> Result<Option<String>, CoreError> {
+    let path = target.join(INSTALL_ID_FILE);
     match fs::read_to_string(&path) {
         Ok(raw) => {
-            let revision = raw.trim();
-            if revision.is_empty() {
+            let install_id = raw.trim();
+            if install_id.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(revision.to_owned()))
+                Ok(Some(install_id.to_owned()))
             }
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -666,6 +712,7 @@ pub struct PendingReplacement {
     journal_path: PathBuf,
     directory: String,
     candidate_revision: String,
+    install_id: String,
     finalized: bool,
 }
 
@@ -685,12 +732,13 @@ impl PendingReplacement {
     /// Returns [`CoreError::Io`] when the journal or parked tree cannot be written or removed.
     pub fn confirm(mut self) -> Result<(), CoreError> {
         self.finalized = true;
-        write_install_journal(
+        if let Err(err) = write_install_journal(
             &self.journal_path,
             &InstallJournal {
                 schema: INSTALL_JOURNAL_SCHEMA,
                 directory: self.directory.clone(),
                 candidate_revision: self.candidate_revision.clone(),
+                install_id: self.install_id.clone(),
                 previous: self
                     .previous
                     .as_deref()
@@ -698,7 +746,12 @@ impl PendingReplacement {
                     .map(|name| name.to_string_lossy().into_owned()),
                 state: InstallJournalState::Confirmed,
             },
-        )?;
+        ) {
+            // The durable state still says unconfirmed. Let Drop restore the previous tree instead
+            // of reporting a successful install whose next boot would silently undo it.
+            self.finalized = false;
+            return Err(err);
+        }
         if let Some(previous) = &self.previous {
             remove_tree(previous)?;
         }
@@ -715,7 +768,8 @@ impl PendingReplacement {
         rollback_unconfirmed(
             &self.target,
             self.previous.as_deref(),
-            &self.candidate_revision,
+            &self.install_id,
+            InstallJournalState::Published,
             &self.directory,
             &self.journal_path,
         )
@@ -730,7 +784,8 @@ impl Drop for PendingReplacement {
         if let Err(err) = rollback_unconfirmed(
             &self.target,
             self.previous.as_deref(),
-            &self.candidate_revision,
+            &self.install_id,
+            InstallJournalState::Published,
             &self.directory,
             &self.journal_path,
         ) {
@@ -771,6 +826,9 @@ pub fn commit_staged_plugin_keeping_previous(
 
     set_dir_permissions(&staged.plugin_stage_dir)?;
     write_revision(&staged.plugin_stage_dir, &staged.zip_sha256)?;
+    let install_id = Uuid::new_v4().to_string();
+    write_install_identity(&staged.plugin_stage_dir, &install_id)?;
+    sync_tree(&staged.plugin_stage_dir)?;
 
     let existing = match fs::symlink_metadata(&final_dest) {
         Ok(_) => true,
@@ -788,6 +846,7 @@ pub fn commit_staged_plugin_keeping_previous(
         schema: INSTALL_JOURNAL_SCHEMA,
         directory: dir_name.clone(),
         candidate_revision: staged.zip_sha256.clone(),
+        install_id: install_id.clone(),
         previous: backup
             .as_deref()
             .and_then(Path::file_name)
@@ -818,7 +877,8 @@ pub fn commit_staged_plugin_keeping_previous(
         let _ = rollback_unconfirmed(
             &final_dest,
             previous.as_deref(),
-            &staged.zip_sha256,
+            &install_id,
+            InstallJournalState::Prepared,
             &dir_name,
             &journal_path,
         );
@@ -848,6 +908,7 @@ pub fn commit_staged_plugin_keeping_previous(
             journal_path,
             directory: dir_name,
             candidate_revision: staged.zip_sha256.clone(),
+            install_id,
             finalized: false,
         },
     ))
@@ -971,15 +1032,21 @@ fn reconcile_journal(
     let previous = journal.previous.as_ref().map(|name| plugins_dir.join(name));
     match journal.state {
         InstallJournalState::Confirmed => {
-            if let Some(previous) = previous {
-                remove_tree(&previous)?;
+            // Cleanup failure is not ambiguity: the installed tree is already confirmed. Keep the
+            // journal so a later startup retries, but never make the daemon unbootable for it.
+            if let Some(previous) = previous
+                && let Err(err) = remove_tree(&previous)
+            {
+                warn!(path = %previous.display(), error = %err, "failed to clean up a confirmed plugin replacement");
+                return Ok(());
             }
             remove_file_if_exists(journal_path)
         }
         InstallJournalState::Prepared | InstallJournalState::Published => rollback_unconfirmed(
             &target,
             previous.as_deref(),
-            &journal.candidate_revision,
+            &journal.install_id,
+            journal.state,
             &journal.directory,
             journal_path,
         ),
@@ -988,13 +1055,14 @@ fn reconcile_journal(
 
 /// Restores the last confirmed tree for an unconfirmed candidate.
 ///
-/// The candidate is removed only when its recorded revision proves it is the tree this journal
-/// installed. Anything else is left untouched and reported as ambiguous: deleting an unknown tree
-/// is worse than refusing to start.
+/// The candidate is removed only when its unique install marker proves it is the tree this journal
+/// installed. A `prepared` journal whose swap never started leaves the old tree in place; a
+/// `published` journal with a missing or mismatched marker is ambiguous and stops startup.
 fn rollback_unconfirmed(
     target: &Path,
     previous: Option<&Path>,
-    candidate_revision: &str,
+    install_id: &str,
+    state: InstallJournalState,
     directory: &str,
     journal_path: &Path,
 ) -> Result<(), CoreError> {
@@ -1011,51 +1079,29 @@ fn rollback_unconfirmed(
         Some(path) => exists(path)?,
         None => false,
     };
-
-    if previous.is_some() && !previous_exists {
-        return match (target_exists, read_target_revision(target)?) {
-            // The journal expected a parked tree but it is gone; the candidate must not be
-            // promoted to "confirmed" by deleting it.
-            (true, Some(revision)) if revision == candidate_revision => {
-                Err(CoreError::AmbiguousPluginInstall {
-                    directory: directory.to_owned(),
-                    reason: "the parked previous tree is missing beside an unconfirmed candidate"
-                        .to_owned(),
-                })
-            }
-            // The swap never started: the old tree is still installed and can stay.
-            (true, Some(_)) => remove_file_if_exists(journal_path),
-            (true, None) => Err(CoreError::AmbiguousPluginInstall {
-                directory: directory.to_owned(),
-                reason: "target has no revision marker and the parked previous tree is missing"
-                    .to_owned(),
-            }),
-            (false, _) => Err(CoreError::AmbiguousPluginInstall {
-                directory: directory.to_owned(),
-                reason: "the target and the parked previous tree are both missing".to_owned(),
-            }),
-        };
-    }
+    let target_identity = if target_exists {
+        read_target_install_id(target)?
+    } else {
+        None
+    };
+    let ambiguous = |reason: &str| CoreError::AmbiguousPluginInstall {
+        directory: directory.to_owned(),
+        reason: reason.to_owned(),
+    };
 
     if previous_exists {
         if target_exists {
-            match read_target_revision(target)? {
-                Some(revision) if revision == candidate_revision => {
-                    remove_tree(target)?;
-                }
-                Some(revision) => {
-                    return Err(CoreError::AmbiguousPluginInstall {
-                        directory: directory.to_owned(),
-                        reason: format!(
-                            "target revision `{revision}` does not match the unconfirmed candidate"
-                        ),
-                    });
+            match target_identity.as_deref() {
+                Some(id) if id == install_id => remove_tree(target)?,
+                Some(id) => {
+                    return Err(ambiguous(&format!(
+                        "target install identity `{id}` does not match the unconfirmed candidate"
+                    )));
                 }
                 None => {
-                    return Err(CoreError::AmbiguousPluginInstall {
-                        directory: directory.to_owned(),
-                        reason: "target has no revision marker".to_owned(),
-                    });
+                    return Err(ambiguous(
+                        "target has no install identity beside a parked previous tree",
+                    ));
                 }
             }
         }
@@ -1067,20 +1113,54 @@ fn rollback_unconfirmed(
         return remove_file_if_exists(journal_path);
     }
 
-    if target_exists {
-        match read_target_revision(target)? {
-            Some(revision) if revision == candidate_revision => remove_tree(target)?,
-            Some(revision) => {
-                return Err(CoreError::AmbiguousPluginInstall {
-                    directory: directory.to_owned(),
-                    reason: format!(
-                        "target revision `{revision}` does not match the unconfirmed candidate and \
-                         no parked previous tree exists"
-                    ),
-                });
-            }
-            None => {}
+    if let Some(_previous) = previous {
+        // The journal expected a parked tree but it is gone.
+        if !target_exists {
+            return Err(ambiguous(
+                "the target and the parked previous tree are both missing",
+            ));
         }
+        match target_identity.as_deref() {
+            // The swap completed but its backup vanished: never promote the candidate.
+            Some(id) if id == install_id => {
+                return Err(ambiguous(
+                    "the parked previous tree is missing beside an unconfirmed candidate",
+                ));
+            }
+            // The swap never started (prepared state, target still the old tree). The old tree
+            // has no install marker, or a different one; it is not ours to delete.
+            _ if state == InstallJournalState::Prepared => {
+                return remove_file_if_exists(journal_path);
+            }
+            _ => {
+                return Err(ambiguous(
+                    "the parked previous tree is missing and the target is not the candidate",
+                ));
+            }
+        }
+    }
+
+    // First install: there was never a previous tree.
+    if target_exists {
+        match target_identity.as_deref() {
+            Some(id) if id == install_id => remove_tree(target)?,
+            Some(id) => {
+                return Err(ambiguous(&format!(
+                    "target install identity `{id}` does not match the unconfirmed first install"
+                )));
+            }
+            None => {
+                // A published first install with no marker cannot be proven to be the candidate.
+                // A prepared journal with an unrelated target is also not ours to delete.
+                return Err(ambiguous(
+                    "target has no install identity for an unconfirmed first install",
+                ));
+            }
+        }
+    } else if state == InstallJournalState::Published {
+        return Err(ambiguous(
+            "the published candidate is missing and no previous tree exists",
+        ));
     }
     remove_file_if_exists(journal_path)
 }
@@ -1088,7 +1168,57 @@ fn rollback_unconfirmed(
 /// Writes the artifact identity recorded alongside an installed plugin.
 fn write_revision(plugin_dir: &Path, revision: &str) -> Result<(), CoreError> {
     let path = plugin_dir.join(PLUGIN_REVISION_FILE);
-    fs::write(&path, format!("{revision}\n")).map_err(|source| CoreError::Io { path, source })
+    atomic_write(&path, format!("{revision}\n").as_bytes()).map_err(CoreError::Platform)
+}
+
+/// Writes the unique identity that lets recovery distinguish this installed tree from the previous
+/// tree even when both come from the same archive.
+fn write_install_identity(plugin_dir: &Path, install_id: &str) -> Result<(), CoreError> {
+    let path = plugin_dir.join(INSTALL_ID_FILE);
+    atomic_write(&path, format!("{install_id}\n").as_bytes()).map_err(CoreError::Platform)
+}
+
+/// Flushes a staged plugin tree before the journal can confirm it.
+///
+/// A durable journal is not enough if the candidate's files are still in the page cache: after a
+/// power loss, recovery could keep a confirmed tree whose bytes were never written.
+#[cfg(not(unix))]
+fn sync_tree(_root: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_tree(root: &Path) -> Result<(), CoreError> {
+    for entry in fs::read_dir(root).map_err(|source| CoreError::Io {
+        path: root.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            sync_tree(&path)?;
+        } else if metadata.is_file() {
+            File::open(&path)
+                .and_then(|file| file.sync_all())
+                .map_err(|source| CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+        }
+    }
+    File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|source| CoreError::Io {
+            path: root.to_path_buf(),
+            source,
+        })
 }
 
 /// Removes a file or directory tree, tolerating an absent path.

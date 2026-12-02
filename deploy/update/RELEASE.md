@@ -346,6 +346,18 @@ running build that no longer matches the active generation) and Steam integratio
 the same report for tooling. It never writes to disk, restarts a unit or contacts a release host.
 `--ready-url`, `--systemd-dir` and `--plugin-root` override the probes for a non-default layout.
 
+`update --check-only` writes `state/update-check.json` (schema `1`, mode `0644`) after every signed
+catalog verification: the channel, the eligible version and digest (if any), the verification and
+expiry timestamps, and a coarse failure code when the check failed. A failed check also records the
+failure, so `doctor` and the panel can tell "checked and failed" from "never checked". The document
+never contains a path, URL or raw error text. `zerodeckd` serves it read-only over the
+`zerodeck/update_status` WebSocket route, and the panel's **ZeroDeck → Atualizações** area renders
+the running version, that result and whether the authorization is still valid. A missing,
+malformed or expired result is never shown as "up to date". The daily `zerodeck-check.timer` is
+prepared by `bootstrap.sh` but **not enabled** by it, so the panel does not promise automatic
+checks; enable the timer explicitly if you want them. Installing, changing channels and rolling
+back stay in `zerodeckctl`.
+
 Start the daemon with `--safe-mode` (`ZERODECK_SAFE_MODE=1`) to bring the loader up without executing
 third-party plugins or loading their frontends. `/readyz` then reports `"safe_mode": true`, and
 install, enable and reload actions are refused with `SafeModeError` until the flag is removed.

@@ -128,13 +128,17 @@ included in a ZeroDeck release archive. Per-contract coverage and known gaps are
 
 ## Quick Access Menu host
 
-The QAM host mounts `#zerodeck-qam-host` as a page overlay with Steam's ReactDOM. It lists enabled
-and disabled plugins, renders the selected plugin's `content` inside an error boundary, labels
-backend and frontend failures separately, shows an action while it is in progress, calls
-`loader/enable_plugin` / `loader/disable_plugin`, reloads one plugin, shows load errors, and reports
-the CEF state. Opening it sets `useQuickAccessVisible` to true; Escape and the toggle button close
-it and restore focus. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the panel, so it works
-before any Steam-internal React tree integration exists.
+The QAM host mounts `#zerodeck-qam-host` as a page overlay with Steam's ReactDOM. It uses two areas:
+**Plugins** lists enabled and disabled plugins vertically, shows each state, and opens a detail with
+the plugin's `content` inside an error boundary; enable/disable, reload and order controls sit in a
+collapsed **Gerenciar** section, so opening a plugin and managing it are separate actions. **ZeroDeck**
+works with no plugins installed and holds **Atualizações** (running version, last signed check,
+eligible release and whether the authorization is still valid, from `zerodeck/update_status`) and
+**Diagnóstico** (daemon identity, Steam integration, safe mode, Python-host readiness and plugin
+failure count). Opening the panel sets `useQuickAccessVisible` to true; Escape and the toggle button
+close it, and closing returns focus to the element that opened it. A floating `ZeroDeck` button and
+`Ctrl+Shift+Z` toggle the panel, so it works before any Steam-internal React tree integration
+exists.
 
 The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
 tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its

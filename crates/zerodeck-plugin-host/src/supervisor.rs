@@ -79,6 +79,9 @@ pub struct SupervisorConfig {
     pub python_host: PythonHostConfig,
     pub startup_timeout: Duration,
     pub shutdown_timeout: Duration,
+    /// Maximum time a single plugin call may take, including waiting for a worker slot and for
+    /// the reply. The worker keeps running when a call times out.
+    pub call_timeout: Duration,
     pub crash_window: Duration,
     pub max_crashes_in_window: usize,
     pub stability_window: Duration,
@@ -92,6 +95,7 @@ impl Default for SupervisorConfig {
             python_host: PythonHostConfig::default(),
             startup_timeout: Duration::from_secs(15),
             shutdown_timeout: Duration::from_secs(5),
+            call_timeout: Duration::from_secs(60),
             crash_window: Duration::from_secs(60),
             max_crashes_in_window: 5,
             stability_window: Duration::from_secs(30),
@@ -334,6 +338,7 @@ pub struct ManagedPlugin {
     active: Arc<Mutex<Option<ActiveWorker>>>,
     cmd_tx: mpsc::Sender<SupervisorCmd>,
     startup_timeout: Duration,
+    call_timeout: Duration,
 }
 
 impl ManagedPlugin {
@@ -357,6 +362,7 @@ impl ManagedPlugin {
             active: Arc::clone(&active),
             cmd_tx,
             startup_timeout: config.startup_timeout,
+            call_timeout: config.call_timeout,
         });
 
         let ctx = SupervisorTaskCtx {
@@ -382,6 +388,18 @@ impl ManagedPlugin {
     #[must_use]
     pub fn state(&self) -> PluginState {
         self.state_rx.borrow().state
+    }
+
+    /// Number of calls still waiting for a worker reply, for tests that must prove cleanup.
+    #[cfg(test)]
+    pub(crate) fn pending_calls_for_tests(&self) -> usize {
+        let Some(worker) = lock_unpoisoned(&self.active)
+            .as_ref()
+            .map(|w| w.pending.clone())
+        else {
+            return 0;
+        };
+        lock_unpoisoned(&worker).waiters.len()
     }
 
     /// Waits for this generation to finish startup and its observation window.
@@ -499,9 +517,20 @@ impl PluginRuntime for ManagedPlugin {
                 return Err(HostError::WorkerStopped);
             }
 
-            match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(HostError::WorkerStopped),
+            let timeout = self.call_timeout;
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(HostError::WorkerStopped),
+                Err(_) => {
+                    // Forget the waiter so a reply that arrives later is ignored instead of kept
+                    // until the worker exits. The worker itself keeps running: the method may
+                    // still be executing inside it.
+                    lock_unpoisoned(&worker.pending).waiters.remove(&call_id);
+                    Err(HostError::CallTimeout {
+                        method: method.to_owned(),
+                        timeout,
+                    })
+                }
             }
         })
     }
@@ -1489,6 +1518,7 @@ mod tests {
             active: Arc::clone(&active),
             cmd_tx,
             startup_timeout: Duration::from_millis(500),
+            call_timeout: Duration::from_secs(60),
         };
 
         // Transition happens before `wait_for_active_worker()` is polled.

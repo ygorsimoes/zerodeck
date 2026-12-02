@@ -503,6 +503,27 @@ fn build_app_state(
     builder.build().context("initialize server state")
 }
 
+/// Reads `ZERODECK_RPC_TIMEOUT_SECS`, falling back to the supervisor's default call budget.
+fn rpc_call_timeout() -> Duration {
+    let default = SupervisorConfig::default().call_timeout;
+    let Some(raw) = std::env::var_os("ZERODECK_RPC_TIMEOUT_SECS") else {
+        return default;
+    };
+    let parsed = raw
+        .to_str()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0);
+    if let Some(secs) = parsed {
+        Duration::from_secs(secs)
+    } else {
+        warn!(
+            value = ?raw,
+            "ignoring invalid ZERODECK_RPC_TIMEOUT_SECS; using the default plugin call timeout"
+        );
+        default
+    }
+}
+
 async fn start_plugin_manager(
     config: &ServerConfig,
     paths: PlatformPaths,
@@ -526,6 +547,7 @@ async fn start_plugin_manager(
     };
     let sup_config = SupervisorConfig {
         python_host,
+        call_timeout: rpc_call_timeout(),
         ..SupervisorConfig::default()
     };
     let manager = Arc::new(

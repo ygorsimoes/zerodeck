@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 use zerodeck_platform::PlatformError;
 
@@ -23,6 +25,12 @@ pub enum HostError {
     /// Worker stopped or crashed while a call was in flight or during backoff.
     #[error("plugin worker stopped before completing call")]
     WorkerStopped,
+
+    /// A plugin call did not finish within the configured call timeout.
+    ///
+    /// The worker is not restarted: the request may still be running inside it.
+    #[error("plugin call `{method}` did not finish within {timeout:?}")]
+    CallTimeout { method: String, timeout: Duration },
 
     /// Worker emitted an IPC line exceeding the maximum allowed frame size.
     #[error("plugin worker IPC frame exceeded maximum size")]

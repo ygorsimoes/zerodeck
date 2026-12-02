@@ -131,6 +131,11 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
             Json(json!({ "success": false, "result": format!("invalid method `{m}`") })),
         )
             .into_response(),
+        Err(err @ CoreError::Host(HostError::CallTimeout { .. })) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "success": false, "result": err.to_string() })),
+        )
+            .into_response(),
         Err(
             err @ (CoreError::PluginDisabled(_)
             | CoreError::PluginBlocked { .. }

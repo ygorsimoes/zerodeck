@@ -1544,6 +1544,7 @@ mod tests {
         #[cfg(unix)]
         async fn spawn_slow_plugin_server(
             config: ServerConfig,
+            call_timeout: Duration,
         ) -> (
             std::sync::Arc<zerodeck_core::PluginManager>,
             SocketAddr,
@@ -1570,6 +1571,7 @@ mod tests {
                     python_bin: "python3".to_owned(),
                     host_module_path: Some(python_host_dir()),
                 },
+                call_timeout,
                 ..zerodeck_plugin_host::SupervisorConfig::default()
             };
             let manager = std::sync::Arc::new(
@@ -1598,7 +1600,8 @@ mod tests {
         #[cfg(unix)]
         #[tokio::test]
         async fn ws_rejects_calls_beyond_pending_capacity() {
-            let (manager, addr, token, dir) = spawn_slow_plugin_server(tiny_limits()).await;
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(tiny_limits(), Duration::from_secs(60)).await;
             let mut ws = connect(addr, &token).await;
             for (id, ms) in [(1, 400), (2, 401), (3, 402)] {
                 ws.send(Message::Text(slow_call(id, ms).to_string().into()))
@@ -1659,7 +1662,8 @@ mod tests {
                 ws_max_queued_calls: 4,
                 ..ServerConfig::default()
             };
-            let (manager, addr, token, dir) = spawn_slow_plugin_server(config).await;
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
             let mut ws = connect(addr, &token).await;
             // With one slot, the short call must wait for the long one; running them together
             // would answer the short call first.
@@ -1680,12 +1684,70 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        async fn ws_call_timeout_keeps_the_worker_available() {
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(200)).await;
+            let mut ws = connect(addr, &token).await;
+
+            ws.send(Message::Text(slow_call(1, 5_000).to_string().into()))
+                .await
+                .expect("send slow call");
+            let timed_out = next_text_frame(&mut ws).await;
+            assert_eq!(timed_out["id"], json!(1));
+            assert_eq!(timed_out["error"]["name"], json!("CallTimeoutError"));
+
+            // The worker must stay usable: a timed-out call does not restart it.
+            ws.send(Message::Text(slow_call(2, 1).to_string().into()))
+                .await
+                .expect("send follow-up call");
+            let reply = next_text_frame(&mut ws).await;
+            assert_eq!(reply["id"], json!(2));
+            assert_eq!(reply["result"], json!("waited"));
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn http_call_timeout_answers_gateway_timeout() {
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(200)).await;
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}/methods/call_plugin_method"))
+                .header("X-Decky-Auth", &token)
+                .json(&json!({
+                    "plugin_name": "SlowPlug",
+                    "method_name": "wait_ms",
+                    "args": [5_000],
+                }))
+                .send()
+                .await
+                .expect("send http call");
+
+            assert_eq!(response.status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
+            let body: Value = response.json().await.expect("json body");
+            assert_eq!(body["success"], json!(false));
+            assert!(
+                body["result"]
+                    .as_str()
+                    .is_some_and(|result| result.contains("did not finish")),
+                "{body}"
+            );
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
         async fn ws_keepalive_survives_flooded_queue() {
             let config = ServerConfig {
                 ws_ping_interval: Duration::from_millis(80),
                 ..tiny_limits()
             };
-            let (manager, addr, token, dir) = spawn_slow_plugin_server(config).await;
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
             let mut ws = connect(addr, &token).await;
             // Two 400 ms calls fill the single slot and the single queue entry for ~800 ms
             // (10 ping intervals); the extra calls arrive while the queue is full.

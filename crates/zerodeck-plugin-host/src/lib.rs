@@ -497,6 +497,43 @@ for line in reader:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn native_backend_that_connects_then_exits_is_not_confirmed() {
+        let dir = TestDir::short("zdnx");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(paths.clone(), fast_supervisor_config())
+            .expect("init supervisor");
+        let spec = write_native_plugin(
+            &paths,
+            "native_exit",
+            &PluginManifest {
+                name: "NativeExit".to_owned(),
+                author: "Alice".to_owned(),
+                flags: vec![],
+                api_version: 1,
+                backend: None,
+            },
+            r#"#!/usr/bin/env python3
+import os
+import socket
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["DECKY_PLUGIN_SOCKET"])
+sock.close()
+"#,
+        );
+        let worker = supervisor.spawn_plugin(spec).await.expect("spawn native");
+        let ready = worker
+            .wait_ready("test-native_exit", Duration::from_secs(5))
+            .await;
+        assert!(
+            matches!(ready, Err(HostError::StartupFailed(_))),
+            "a backend that connects and exits must not be confirmed: {ready:?}"
+        );
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn supervisor_refuses_native_backend_for_root_plugin() {
         let dir = TestDir::short("zdnr");
         let paths = test_paths(&dir.0);

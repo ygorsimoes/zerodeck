@@ -849,6 +849,34 @@ fn reconcile_refuses_to_guess_when_an_unconfirmed_candidate_lost_its_backup() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn failed_confirmation_rolls_back_instead_of_reporting_success() {
+    let dir = TestDir::new("inst-confirm-fails");
+    let paths = manager_test_paths(&dir.0);
+    let staged = stage_replacement(&paths).await;
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("demo");
+    let (_outcome, pending) =
+        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit replacement");
+
+    let journal = plugins.join(".zerodeck-install-demo.json");
+    fs::remove_file(&journal).expect("remove journal file");
+    fs::create_dir(&journal).expect("replace journal with a directory");
+    let error = pending
+        .confirm()
+        .expect_err("a confirmation that cannot be recorded must fail");
+    assert!(
+        matches!(error, CoreError::Io { .. } | CoreError::Platform(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read restored tree"),
+        "VERSION = 'v1'\n",
+        "a failed confirmation must restore the previous tree"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn uninstall_state_cleanup_removes_the_journal_and_parked_trees() {
     let dir = TestDir::new("inst-uninstall-state");

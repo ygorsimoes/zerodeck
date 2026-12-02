@@ -30,9 +30,10 @@ pub use http_policy::{
 };
 pub use installer::{
     DEFAULT_MAX_REMOTE_BINARY_BYTES, DEFAULT_MAX_ZIP_DOWNLOAD_BYTES, InstallOutcome,
-    InstallPluginRequest, InstallPluginSource, InstallerLimits, StagedPluginInstall,
-    commit_staged_plugin, parse_install_source, prepare_staged_plugin, sanitize_directory_name,
-    stage_local_archive,
+    InstallPluginRequest, InstallPluginSource, InstallerLimits, PendingReplacement,
+    StagedPluginInstall, commit_staged_plugin, commit_staged_plugin_keeping_previous,
+    parse_install_source, prepare_staged_plugin, reconcile_plugin_installations,
+    sanitize_directory_name, stage_local_archive,
 };
 pub use manager::{
     LoaderEvent, PluginFileScope, PluginManager, PluginManagerBuilder, PluginSummary,

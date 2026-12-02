@@ -79,6 +79,7 @@ pub(crate) fn serialize_plugin_summaries(plugins: &[PluginSummary]) -> Value {
                     "passive": p.passive,
                     "state": format!("{:?}", p.state),
                     "failure_reason": p.failure_reason,
+                    "revision": p.revision,
                 })
             })
             .collect(),
@@ -96,6 +97,7 @@ fn serialize_plugins_list(state: &AppState) -> Value {
                         "version": p.package.as_ref().and_then(|pkg| pkg.version.as_deref()),
                         "load_type": p.load_type,
                         "disabled": false,
+                        "revision": p.revision,
                     })
                 })
                 .collect(),

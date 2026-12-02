@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +15,7 @@ use zerodeck_platform::{PlatformError, PlatformPaths, SafePath, SafePathSet, ato
 use zerodeck_protocol::{PackageManifest, PluginManifest};
 
 use crate::blocking::run_blocking;
+use crate::discovery::PLUGIN_REVISION_FILE;
 use crate::{
     CheckedHttpClient, CoreError, DEFAULT_MAX_REDIRECTS, ExtractLimits, InstallSource,
     extract_zip_safely_with_limits, send_checked_request, verify_sha256_policy,
@@ -472,10 +474,77 @@ fn extract_into_staging(
 
 /// Atomically moves a [`StagedPluginInstall`] into `target_dir`, parking and restoring any
 /// existing installation if replacement fails.
+///
+/// The replaced tree is deleted only after the swap succeeds. Callers that must confirm the new
+/// plugin at runtime use [`commit_staged_plugin_keeping_previous`] instead.
+///
+/// # Errors
+/// Returns [`CoreError::Io`] when the target directory cannot be prepared or swapped, and
+/// [`CoreError::InvalidInstallSource`] for an unusable target name.
 pub fn commit_staged_plugin(
-    mut staged: StagedPluginInstall,
+    staged: StagedPluginInstall,
     target_dir: &Path,
 ) -> Result<InstallOutcome, CoreError> {
+    let (outcome, pending) = commit_staged_plugin_keeping_previous(staged, target_dir)?;
+    pending.confirm()?;
+    Ok(outcome)
+}
+
+/// A committed replacement whose previous tree stays parked until the caller decides.
+///
+/// [`PendingReplacement::confirm`] discards the parked tree; [`PendingReplacement::rollback`]
+/// restores it, removing the tree that replaced it.
+#[derive(Debug)]
+pub struct PendingReplacement {
+    target: PathBuf,
+    previous: Option<PathBuf>,
+}
+
+impl PendingReplacement {
+    /// Parked previous tree, when an installed plugin was replaced.
+    #[must_use]
+    pub fn previous(&self) -> Option<&Path> {
+        self.previous.as_deref()
+    }
+
+    /// Discards the parked previous tree after the installed plugin is confirmed.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Io`] when the parked tree cannot be removed; the installed tree stays.
+    pub fn confirm(self) -> Result<(), CoreError> {
+        match self.previous {
+            Some(previous) => remove_tree(&previous),
+            None => Ok(()),
+        }
+    }
+
+    /// Restores the parked previous tree and removes the installed tree that replaced it.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Io`] when either tree cannot be moved.
+    pub fn rollback(self) -> Result<(), CoreError> {
+        remove_tree(&self.target)?;
+        if let Some(previous) = self.previous {
+            fs::rename(&previous, &self.target).map_err(|source| CoreError::Io {
+                path: self.target.clone(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Commits a staged plugin and keeps the replaced tree parked until the caller confirms it.
+///
+/// The installed tree records its artifact identity in `.zerodeck-revision`, so a reinstall of the
+/// same version is still a distinct generation for the frontend.
+///
+/// # Errors
+/// Returns the same errors as [`commit_staged_plugin`].
+pub fn commit_staged_plugin_keeping_previous(
+    mut staged: StagedPluginInstall,
+    target_dir: &Path,
+) -> Result<(InstallOutcome, PendingReplacement), CoreError> {
     let (parent, dir_name) = split_target_dir(target_dir)?;
     ensure_dir_0755(&parent)?;
     let canonical_parent = fs::canonicalize(&parent).map_err(|source| CoreError::Io {
@@ -485,8 +554,9 @@ pub fn commit_staged_plugin(
     let final_dest = canonical_parent.join(&dir_name);
 
     set_dir_permissions(&staged.plugin_stage_dir)?;
+    write_revision(&staged.plugin_stage_dir, &staged.zip_sha256)?;
 
-    let replaced_existing = swap_staged_into_place(
+    let previous = swap_staged_into_place(
         &staged.plugin_stage_dir,
         &final_dest,
         &canonical_parent,
@@ -502,13 +572,109 @@ pub fn commit_staged_plugin(
         );
     }
 
-    Ok(InstallOutcome {
+    let outcome = InstallOutcome {
         name: staged.manifest.name.clone(),
         directory: dir_name,
         version: staged.package.as_ref().and_then(|pkg| pkg.version.clone()),
         sha256: staged.zip_sha256.clone(),
-        replaced_existing,
-    })
+        replaced_existing: previous.is_some(),
+    };
+    Ok((
+        outcome,
+        PendingReplacement {
+            target: final_dest,
+            previous,
+        },
+    ))
+}
+
+/// Restores or discards trees parked by an interrupted plugin replacement.
+///
+/// The installer parks the replaced tree as `.<directory>.previous-<uuid>` before renaming the
+/// staged tree into place. A crash between those renames leaves the target missing; a crash after
+/// the swap leaves a stale parked tree. A backup is restored only when exactly one exists and the
+/// target is absent; otherwise the installed tree wins and the backups are discarded.
+///
+/// # Errors
+/// Returns [`CoreError::Io`] when the plugins directory cannot be read or a tree cannot be moved.
+pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreError> {
+    if !plugins_dir.exists() {
+        return Ok(());
+    }
+
+    let mut parked: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut staging: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(plugins_dir).map_err(|source| CoreError::Io {
+        path: plugins_dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: plugins_dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(hidden) = name.strip_prefix('.') else {
+            continue;
+        };
+        if let Some((directory, _)) = hidden.split_once(".previous-") {
+            parked
+                .entry(directory.to_owned())
+                .or_default()
+                .push(entry.path());
+        } else if hidden.ends_with(".extract-staging") {
+            staging.push(entry.path());
+        }
+    }
+
+    // An interrupted extraction only wastes space; discovery already ignores hidden directories.
+    for path in staging {
+        let _ = remove_tree(&path);
+    }
+
+    let mut directories: Vec<(String, Vec<PathBuf>)> = parked.into_iter().collect();
+    directories.sort_by(|a, b| a.0.cmp(&b.0));
+    for (directory, backups) in directories {
+        let target = plugins_dir.join(&directory);
+        if target.exists() {
+            for backup in backups {
+                remove_tree(&backup)?;
+            }
+            continue;
+        }
+        if let [backup] = backups.as_slice() {
+            fs::rename(backup, &target).map_err(|source| CoreError::Io {
+                path: target.clone(),
+                source,
+            })?;
+        } else {
+            warn!(
+                directory = %directory,
+                count = backups.len(),
+                "several interrupted plugin replacements are pending; leaving them for an administrator"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Writes the artifact identity recorded alongside an installed plugin.
+fn write_revision(plugin_dir: &Path, revision: &str) -> Result<(), CoreError> {
+    let path = plugin_dir.join(PLUGIN_REVISION_FILE);
+    fs::write(&path, format!("{revision}\n")).map_err(|source| CoreError::Io { path, source })
+}
+
+/// Removes a file or directory tree, tolerating an absent path.
+fn remove_tree(path: &Path) -> Result<(), CoreError> {
+    let io_err = |source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).map_err(io_err),
+        Ok(_) => fs::remove_file(path).map_err(io_err),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err(err)),
+    }
 }
 
 fn normalize_directory_hint(raw: Option<&str>) -> Result<Option<String>, CoreError> {
@@ -982,7 +1148,7 @@ fn swap_staged_into_place(
     final_dest: &Path,
     canonical_parent: &Path,
     dir_name: &str,
-) -> Result<bool, CoreError> {
+) -> Result<Option<PathBuf>, CoreError> {
     let io_err = |path: &Path| {
         let path = path.to_path_buf();
         move |source| CoreError::Io { path, source }
@@ -999,9 +1165,9 @@ fn swap_staged_into_place(
         }
     };
 
-    let Some(existing_meta) = existing_meta else {
+    let Some(_existing_meta) = existing_meta else {
         fs::rename(plugin_stage_dir, final_dest).map_err(io_err(final_dest))?;
-        return Ok(false);
+        return Ok(None);
     };
 
     let backup = canonical_parent.join(format!(".{dir_name}.previous-{}", Uuid::new_v4()));
@@ -1015,16 +1181,7 @@ fn swap_staged_into_place(
         });
     }
 
-    let removed = if existing_meta.is_dir() {
-        fs::remove_dir_all(&backup)
-    } else {
-        fs::remove_file(&backup)
-    };
-    if let Err(err) = removed {
-        warn!(path = %backup.display(), error = %err, "failed to remove previous plugin directory");
-    }
-
-    Ok(true)
+    Ok(Some(backup))
 }
 
 fn ensure_dir_0755(path: &Path) -> Result<(), CoreError> {

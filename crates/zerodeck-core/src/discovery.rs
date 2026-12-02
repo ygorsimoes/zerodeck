@@ -7,6 +7,9 @@ use zerodeck_protocol::{PackageManifest, PluginLoadType, PluginManifest};
 
 use crate::CoreError;
 
+/// Hidden file recording the artifact identity of an installed plugin.
+pub(crate) const PLUGIN_REVISION_FILE: &str = ".zerodeck-revision";
+
 /// Metadata discovered for an installed plugin directory under `plugins/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
@@ -16,6 +19,8 @@ pub struct DiscoveredPlugin {
     pub load_type: PluginLoadType,
     pub passive: bool,
     pub has_entrypoint: bool,
+    /// Artifact identity written at install time, when the plugin was installed by `ZeroDeck`.
+    pub revision: Option<String>,
 }
 
 /// Scans `plugins_dir` for non-hidden subdirectories containing a valid `plugin.json`, sorted by
@@ -118,6 +123,10 @@ pub(crate) fn discover_single_plugin(
         .as_ref()
         .map_or(PluginLoadType::LegacyEvalIife, PackageManifest::load_type);
     let has_entrypoint = dir_path.join("main.py").is_file();
+    let revision = fs::read_to_string(dir_path.join(PLUGIN_REVISION_FILE))
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|value| !value.is_empty() && value.len() <= 128);
 
     if load_type == PluginLoadType::LegacyEvalIife {
         warn!(plugin = %manifest.name, "discovered legacy IIFE plugin");
@@ -130,5 +139,6 @@ pub(crate) fn discover_single_plugin(
         load_type,
         passive: !has_entrypoint,
         has_entrypoint,
+        revision,
     })
 }

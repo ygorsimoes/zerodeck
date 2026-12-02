@@ -311,6 +311,64 @@ test('applying a snapshot is immediate while its imports are still running', asy
   assert.equal(loader.plugins().length, 1);
 });
 
+test('a finished plugin is published before a slower sibling finishes importing', async () => {
+  let releaseSlow: (() => void) | undefined;
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const { loader } = loaderFor(async (url) => {
+    const name = new URL(url).pathname.split('/')[2];
+    if (name === 'Slow') await slowGate;
+    return { default: () => ({ content: name }) };
+  });
+  const published: string[][] = [];
+  loader.subscribe(() => {
+    published.push(loader.plugins().map((plugin) => plugin.name));
+  });
+
+  const applied = loader.applyInventory([summary({ name: 'Slow' }), summary({ name: 'Fast' })]);
+  // Let the fast import settle while the slow one is still pending.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    published.at(-1),
+    ['Fast'],
+    'a plugin that finished loading must not wait for a slower sibling',
+  );
+  releaseSlow?.();
+  await applied;
+  assert.deepEqual(
+    loader
+      .plugins()
+      .map((plugin) => plugin.name)
+      .sort(),
+    ['Fast', 'Slow'],
+  );
+});
+
+test('re-enabling a plugin during its import loads it instead of leaving it empty', async () => {
+  let releaseFirst: (() => void) | undefined;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let imports = 0;
+  const { loader } = loaderFor(async () => {
+    imports += 1;
+    if (imports === 1) await firstGate;
+    return { default: () => ({ content: `load-${imports}` }) };
+  });
+
+  const enabled = loader.applyInventory([summary()]);
+  const disabled = loader.applyInventory([summary({ disabled: true })]);
+  const reenabled = loader.applyInventory([summary()]);
+  releaseFirst?.();
+  await Promise.all([enabled, disabled, reenabled]);
+
+  assert.equal(imports, 2, 'the re-enable must start a fresh import');
+  assert.equal(loader.plugins().length, 1);
+  assert.equal(loader.plugins()[0]?.definition.content, 'load-2');
+});
+
 test('a disable event wins over an import that is still running', async () => {
   let release: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => {
@@ -334,4 +392,21 @@ test('a disable event wins over an import that is still running', async () => {
 
   assert.equal(factories, 0, 'disabled plugin code must never evaluate');
   assert.equal(loader.plugins().length, 0);
+});
+
+test('a new artifact revision reloads a plugin whose version did not change', async () => {
+  const urls: string[] = [];
+  const { loader } = loaderFor(async (url) => {
+    urls.push(url);
+    return { default: () => ({ content: `load-${urls.length}` }) };
+  });
+
+  await loader.sync([summary({ revision: 'r1' })]);
+  await loader.sync([summary({ revision: 'r1' })]);
+  assert.equal(urls.length, 1, 'an unchanged revision must not reload');
+
+  await loader.sync([summary({ revision: 'r2' })]);
+  assert.equal(urls.length, 2, 'a reinstalled artifact must reload');
+  assert.match(urls[1], /generation=r2-0$/);
+  assert.equal(loader.plugins()[0]?.definition.content, 'load-2');
 });

@@ -17,8 +17,9 @@ use crate::discovery::discover_single_plugin;
 use crate::settings::insert_dotted;
 use crate::{
     CheckedHttpClient, CoreError, DiscoveredPlugin, FilePicker, FilePickerListing, FilePickerQuery,
-    InstallOutcome, InstallPluginRequest, InstallerLimits, OutboundHttpPolicy, SettingsManager,
-    commit_staged_plugin, discover_plugins, prepare_staged_plugin,
+    InstallOutcome, InstallPluginRequest, InstallerLimits, OutboundHttpPolicy, PendingReplacement,
+    SettingsManager, commit_staged_plugin_keeping_previous, discover_plugins,
+    prepare_staged_plugin,
 };
 
 const DISABLED_PLUGINS_KEY: &str = "disabledPlugins";
@@ -37,6 +38,8 @@ pub struct PluginSummary {
     pub state: PluginState,
     /// Why the plugin's worker was refused at spawn; `state` is `Failed` while this is set.
     pub failure_reason: Option<String>,
+    /// Artifact identity recorded at install time, used to bust the frontend bundle cache.
+    pub revision: Option<String>,
 }
 
 /// Target subdirectory scope when resolving static files inside an installed plugin.
@@ -440,10 +443,15 @@ impl PluginManager {
         };
 
         let commit_target = target_path.clone();
-        let committed =
-            run_blocking(move || Ok(commit_staged_plugin(staged, &commit_target))).await?;
-        let outcome = match committed {
-            Ok(outcome) => outcome,
+        let committed = run_blocking(move || {
+            Ok(commit_staged_plugin_keeping_previous(
+                staged,
+                &commit_target,
+            ))
+        })
+        .await?;
+        let (outcome, pending) = match committed {
+            Ok(committed) => committed,
             Err(err) => {
                 if had_running_worker
                     && let Some(prev) = &existing
@@ -464,14 +472,65 @@ impl PluginManager {
 
         let is_disabled = self.disabled_set().contains(&discovered.manifest.name);
         let spawn_result = if !discovered.passive && !is_disabled {
-            self.spawn_checked(&discovered).await
+            // Confirm the new backend before discarding the version it replaced.
+            self.spawn_checked_ready(&discovered).await
         } else {
             Ok(())
         };
 
-        self.emit_plugins_changed();
-        spawn_result?;
-        Ok(outcome)
+        match spawn_result {
+            Ok(()) => {
+                if let Err(err) = run_blocking(move || pending.confirm()).await {
+                    warn!(error = %err, "failed to remove the plugin replaced by an install");
+                }
+                self.emit_plugins_changed();
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.restore_replaced_plugin(&discovered, pending, had_running_worker)
+                    .await;
+                self.emit_plugins_changed();
+                Err(err)
+            }
+        }
+    }
+
+    /// Restores the tree a failed replacement displaced and restarts its worker.
+    async fn restore_replaced_plugin(
+        &self,
+        failed: &DiscoveredPlugin,
+        pending: PendingReplacement,
+        had_running_worker: bool,
+    ) {
+        let _ = shutdown_worker_if_present(&self.supervisor, &failed.manifest.name, false).await;
+        let replaced = pending.previous().is_some();
+        if let Err(err) = run_blocking(move || pending.rollback()).await {
+            warn!(error = %err, "failed to restore the plugin replaced by a failed install");
+            return;
+        }
+        if !replaced {
+            self.remove_plugin_entry(&failed.directory);
+            return;
+        }
+
+        let directory = failed.directory.clone();
+        let path = self.paths.plugins_dir().join(&directory);
+        let restored = match run_blocking(move || discover_single_plugin(&path, directory)).await {
+            Ok(plugin) => plugin,
+            Err(err) => {
+                warn!(error = %err, "failed to rediscover the restored plugin");
+                self.remove_plugin_entry(&failed.directory);
+                return;
+            }
+        };
+        self.upsert_plugin_entry(restored.clone());
+        if had_running_worker
+            && !restored.passive
+            && !self.disabled_set().contains(&restored.manifest.name)
+            && let Err(err) = self.spawn_checked(&restored).await
+        {
+            warn!(error = %err, "failed to restart the restored plugin");
+        }
     }
 
     /// Stops and removes an installed plugin, optionally deleting its settings and runtime data.
@@ -683,6 +742,7 @@ impl PluginManager {
                     passive: plugin.passive,
                     state,
                     failure_reason,
+                    revision: plugin.revision,
                 }
             })
             .collect()
@@ -746,6 +806,28 @@ impl PluginManager {
             .await
             .map_err(|err| self.launch_error(&plugin.manifest.name, err))?;
         Ok(())
+    }
+
+    /// Starts a plugin worker and waits until its generation reports ready.
+    ///
+    /// Used when an install must know whether the new code actually runs before it discards the
+    /// version it replaced.
+    async fn spawn_checked_ready(&self, plugin: &DiscoveredPlugin) -> Result<(), CoreError> {
+        self.preflight_plugin(plugin)?;
+        let spec = self.spawn_spec_for(plugin);
+        let generation = spec.generation.clone();
+        let managed = self
+            .supervisor
+            .spawn_plugin(spec)
+            .await
+            .map_err(|err| self.launch_error(&plugin.manifest.name, err))?;
+        if plugin.passive {
+            return Ok(());
+        }
+        managed
+            .wait_ready(&generation, self.supervisor.startup_timeout())
+            .await
+            .map_err(|err| self.launch_error(&plugin.manifest.name, err))
     }
 
     /// Checks the Python host before handing off to the worker launch policy.

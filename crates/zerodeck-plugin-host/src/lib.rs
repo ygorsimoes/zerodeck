@@ -73,6 +73,7 @@ mod tests {
             },
             startup_timeout: Duration::from_secs(15),
             shutdown_timeout: Duration::from_millis(250),
+            call_timeout: Duration::from_secs(60),
             crash_window: Duration::from_secs(30),
             max_crashes_in_window: 3,
             stability_window: Duration::from_secs(30),
@@ -456,6 +457,61 @@ class Plugin:
             .wait_ready("test-stalled_ipc", Duration::from_secs(20))
             .await;
         assert!(matches!(result, Err(HostError::StartupFailed(_))));
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_timeout_reports_without_killing_the_worker() {
+        let dir = TestDir::new("sup-rpc-timeout");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(
+            paths.clone(),
+            SupervisorConfig {
+                call_timeout: Duration::from_millis(200),
+                ..fast_supervisor_config()
+            },
+        )
+        .expect("init supervisor");
+        let spec = write_plugin(
+            &paths,
+            "slow_call",
+            &PluginManifest {
+                name: "SlowCall".to_owned(),
+                author: "Tester".to_owned(),
+                flags: vec![],
+                api_version: 1,
+            },
+            "import asyncio\nclass Plugin:\n    async def hang(self):\n        await asyncio.Event().wait()\n\n    async def echo(self, message):\n        return message\n",
+        );
+        let worker = supervisor
+            .spawn_plugin(spec)
+            .await
+            .expect("start supervisor");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.call_method("hang", json!([]), false),
+        )
+        .await
+        .expect("the loader must time the call out itself");
+
+        assert!(
+            matches!(result, Err(HostError::CallTimeout { .. })),
+            "expected a call timeout, got {result:?}"
+        );
+        assert_eq!(
+            worker
+                .call_method("echo", json!(["still alive"]), false)
+                .await
+                .expect("the worker must stay usable after a timed-out call"),
+            json!("still alive")
+        );
+        assert_eq!(
+            worker.pending_calls_for_tests(),
+            0,
+            "a timed-out call must not leak its waiter"
+        );
         supervisor.shutdown_all().await;
     }
 

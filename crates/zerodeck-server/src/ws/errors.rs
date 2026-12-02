@@ -32,6 +32,12 @@ pub(crate) fn core_error_to_ws(id: u64, err: CoreError) -> WsServerMessage {
             format!("plugin `{name}` failed repeatedly"),
             None,
         ),
+        CoreError::Host(HostError::CallTimeout { method, timeout }) => ws_error(
+            id,
+            "CallTimeoutError",
+            format!("plugin call `{method}` did not finish within {timeout:?}"),
+            None,
+        ),
         CoreError::PluginDisabled(name) => ws_error(
             id,
             "PluginDisabledError",
@@ -92,5 +98,29 @@ pub(crate) fn ws_error(
             error: error.into(),
             traceback,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn call_timeout_is_reported_as_its_own_error() {
+        let frame = core_error_to_ws(
+            7,
+            CoreError::Host(HostError::CallTimeout {
+                method: "long_task".to_owned(),
+                timeout: Duration::from_secs(60),
+            }),
+        );
+        let WsServerMessage::Error { id, error } = frame else {
+            panic!("expected an error frame");
+        };
+        assert_eq!(id, 7);
+        assert_eq!(error.name, "CallTimeoutError");
+        assert!(error.error.contains("long_task"), "{error:?}");
     }
 }

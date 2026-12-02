@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
@@ -243,6 +244,18 @@ async fn send_frames(socket: &mut WebSocket, frames: Vec<WsServerMessage>) -> Re
     Ok(())
 }
 
+/// Install and uninstall are administration calls: they may download and extract an archive for
+/// minutes. Cancelling one at the plugin-call deadline can leave a worker and inventory that
+/// disagree with the restored tree, so they get their own budget.
+pub(crate) fn call_timeout(config: &crate::state::ServerConfig, route: &str) -> Duration {
+    match route {
+        "loader/install_plugin" | "utilities/install_plugin" | "loader/uninstall_plugin" => {
+            config.install_timeout
+        }
+        _ => config.rpc_timeout,
+    }
+}
+
 fn spawn_ws_call(
     state: &AppState,
     scope: &SyncScope,
@@ -258,7 +271,7 @@ fn spawn_ws_call(
     let global_slots = state.global_call_slots();
     let outbox = outbox.clone();
     let cache = Arc::clone(state.ws_sync_cache());
-    let timeout = state.config().rpc_timeout;
+    let timeout = call_timeout(state.config(), &call.route);
     let deadline = tokio::time::Instant::now() + timeout;
     let call_id = call.id;
     let route = call.route.clone();

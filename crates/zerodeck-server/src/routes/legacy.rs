@@ -113,6 +113,10 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
     let Ok(call) = tokio::time::timeout(state.config().rpc_timeout, call).await else {
         return gateway_timeout(&req.method_name, state.config().rpc_timeout);
     };
+    plugin_call_response(call)
+}
+
+fn plugin_call_response(call: Result<Value, CoreError>) -> Response {
     match call {
         Ok(result) => (
             StatusCode::OK,
@@ -147,6 +151,11 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
             .into_response(),
         Err(err @ CoreError::Host(HostError::CallTimeout { .. })) => (
             StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "success": false, "result": err.to_string() })),
+        )
+            .into_response(),
+        Err(err @ CoreError::Host(HostError::CallTooLarge { .. })) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({ "success": false, "result": err.to_string() })),
         )
             .into_response(),

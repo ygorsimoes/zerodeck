@@ -1710,6 +1710,30 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        #[test]
+        fn install_routes_use_the_administration_deadline() {
+            let config = ServerConfig {
+                rpc_timeout: Duration::from_secs(5),
+                install_timeout: Duration::from_secs(600),
+                ..ServerConfig::default()
+            };
+            assert_eq!(
+                crate::ws::socket::call_timeout(&config, "utilities/ping"),
+                Duration::from_secs(5)
+            );
+            for route in [
+                "loader/install_plugin",
+                "utilities/install_plugin",
+                "loader/uninstall_plugin",
+            ] {
+                assert_eq!(
+                    crate::ws::socket::call_timeout(&config, route),
+                    Duration::from_secs(600),
+                    "{route}"
+                );
+            }
+        }
+
         #[cfg(unix)]
         #[tokio::test]
         async fn ws_deadline_covers_the_whole_dispatch_not_only_the_worker_reply() {
@@ -1755,6 +1779,7 @@ mod tests {
                 spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
             let mut first = connect(addr, &token).await;
             let mut second = connect(addr, &token).await;
+            let started = std::time::Instant::now();
             first
                 .send(Message::Text(slow_call(1, 250).to_string().into()))
                 .await
@@ -1768,6 +1793,10 @@ mod tests {
             let second_reply = next_text_frame(&mut second).await;
             assert_eq!(first_reply["result"], json!("waited"));
             assert_eq!(second_reply["result"], json!("waited"));
+            assert!(
+                started.elapsed() >= Duration::from_millis(200),
+                "the global slot must serialize the two calls"
+            );
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);

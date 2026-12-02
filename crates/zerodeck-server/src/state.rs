@@ -77,6 +77,9 @@ pub struct ServerConfig {
     pub ws_max_in_flight_calls_global: usize,
     /// End-to-end deadline for one WebSocket or legacy HTTP call, including admission and queueing.
     pub rpc_timeout: Duration,
+    /// Deadline for install/uninstall administration calls, which legitimately download and
+    /// extract large archives and must not be cancelled by the short plugin-call budget.
+    pub install_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -105,6 +108,7 @@ impl Default for ServerConfig {
             ws_max_queued_calls: 1024,
             ws_max_in_flight_calls_global: 256,
             rpc_timeout: Duration::from_secs(60),
+            install_timeout: Duration::from_mins(30),
         }
     }
 }

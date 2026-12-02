@@ -125,6 +125,18 @@ pub enum CoreError {
         actual: String,
     },
 
+    /// An installation journal could not be read or serialized.
+    #[error("invalid plugin installation journal at `{path}`: {source}")]
+    InstallJournal {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// Startup recovery found an installation state it must not guess about.
+    #[error("interrupted plugin installation for `{directory}` is ambiguous: {reason}")]
+    AmbiguousPluginInstall { directory: String, reason: String },
+
     /// Extracted plugin archive does not contain a top-level `plugin.json`.
     #[error("archive does not contain a top-level plugin.json manifest")]
     MissingPluginManifest,

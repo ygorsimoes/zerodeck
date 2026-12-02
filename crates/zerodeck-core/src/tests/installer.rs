@@ -691,13 +691,182 @@ async fn commit_defers_discarding_the_previous_tree_until_confirmation() {
         target.join(".zerodeck-revision").is_file(),
         "the installed tree must carry its artifact identity"
     );
+    let journal = paths
+        .plugins_dir()
+        .join(".zerodeck-install-demo.json");
+    let journal_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal).expect("read installation journal"))
+            .expect("parse installation journal");
+    assert_eq!(journal_json["state"], "published");
+    assert_eq!(journal_json["directory"], "demo");
+    assert!(
+        journal_json["previous"]
+            .as_str()
+            .is_some_and(|name| name.starts_with(".demo.previous-")),
+        "the journal must name the parked tree: {journal_json}"
+    );
 
     pending.confirm().expect("confirm replacement");
+    assert!(!journal.exists(), "confirmation must finish the journal");
     assert_eq!(
         parked_previous_dirs(&paths.plugins_dir()),
         Vec::<std::path::PathBuf>::new(),
         "confirmation must discard the parked tree"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_rolls_back_a_published_but_unconfirmed_replacement() {
+    let dir = TestDir::new("inst-reconcile-unconfirmed");
+    let paths = manager_test_paths(&dir.0);
+    let staged = stage_replacement(&paths).await;
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("demo");
+    let (_outcome, pending) =
+        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit replacement");
+    // Simulate a crash after publication and before readiness confirmation. `forget` skips the
+    // best-effort Drop rollback so only startup reconciliation can recover the tree.
+    std::mem::forget(pending);
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert_eq!(
+        fs::read_to_string(target.join("main.py")).expect("read restored tree"),
+        "VERSION = 'v1'\n",
+        "an unconfirmed candidate must never replace the last confirmed installation"
+    );
+    assert_eq!(
+        parked_previous_dirs(&plugins),
+        Vec::<std::path::PathBuf>::new(),
+        "recovery must consume the parked tree"
+    );
+    assert!(
+        !plugins.join(".zerodeck-install-demo.json").exists(),
+        "recovery must finish the journal"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_removes_an_unconfirmed_first_install() {
+    let dir = TestDir::new("inst-reconcile-first");
+    let paths = manager_test_paths(&dir.0);
+    let client = crate::CheckedHttpClient::new(crate::OutboundHttpPolicy::production())
+        .expect("build checked client");
+    let request = write_local_zip_req(
+        paths.user_home(),
+        "first.zip",
+        &[
+            (
+                "plugin.json",
+                br#"{"name":"Fresh","author":"Alice","api_version":1}"#,
+            ),
+            ("main.py", b"VERSION = 'fresh'\n"),
+        ],
+    );
+    let staged = crate::prepare_staged_plugin(
+        &paths,
+        &client,
+        &crate::InstallerLimits::default(),
+        &request,
+        false,
+    )
+    .await
+    .expect("stage first install");
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("fresh");
+    let (_outcome, pending) =
+        crate::commit_staged_plugin_keeping_previous(staged, &target).expect("commit first install");
+    std::mem::forget(pending);
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert!(
+        !target.exists(),
+        "a first install without a previous tree must not survive an unconfirmed crash"
+    );
+    assert!(!plugins.join(".zerodeck-install-fresh.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_restores_a_prepared_tree_whose_target_was_already_parked() {
+    let dir = TestDir::new("inst-reconcile-prepared");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    fs::create_dir_all(&plugins).expect("create plugins dir");
+    let parked = plugins.join(".demo.previous-0000");
+    fs::create_dir_all(&parked).expect("create parked tree");
+    fs::write(parked.join("main.py"), "VERSION = 'v1'\n").expect("write parked main.py");
+    write_install_journal(
+        &plugins,
+        "demo",
+        "prepared",
+        "candidate-revision",
+        Some(".demo.previous-0000"),
+    );
+
+    crate::reconcile_plugin_installations(&plugins).expect("reconcile");
+
+    assert_eq!(
+        fs::read_to_string(plugins.join("demo/main.py")).expect("read restored tree"),
+        "VERSION = 'v1'\n"
+    );
+    assert!(!parked.exists());
+    assert!(!plugins.join(".zerodeck-install-demo.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_refuses_to_guess_when_an_unconfirmed_candidate_lost_its_backup() {
+    let dir = TestDir::new("inst-reconcile-ambiguous");
+    let paths = manager_test_paths(&dir.0);
+    let plugins = paths.plugins_dir();
+    let target = plugins.join("demo");
+    fs::create_dir_all(&target).expect("create candidate");
+    fs::write(target.join("main.py"), "VERSION = 'v2'\n").expect("write candidate");
+    fs::write(target.join(".zerodeck-revision"), "candidate-revision\n").expect("write revision");
+    write_install_journal(
+        &plugins,
+        "demo",
+        "published",
+        "candidate-revision",
+        Some(".demo.previous-0000"),
+    );
+
+    let error = crate::reconcile_plugin_installations(&plugins)
+        .expect_err("a lost backup must fail closed");
+    assert!(matches!(
+        error,
+        CoreError::AmbiguousPluginInstall { ref directory, .. } if directory == "demo"
+    ));
+    assert!(
+        target.exists(),
+        "recovery must not delete a tree it cannot prove is replaceable"
+    );
+}
+
+#[cfg(unix)]
+fn write_install_journal(
+    plugins: &std::path::Path,
+    directory: &str,
+    state: &str,
+    candidate_revision: &str,
+    previous: Option<&str>,
+) {
+    let journal = serde_json::json!({
+        "schema": 1,
+        "directory": directory,
+        "candidate_revision": candidate_revision,
+        "previous": previous,
+        "state": state,
+    });
+    fs::write(
+        plugins.join(format!(".zerodeck-install-{directory}.json")),
+        serde_json::to_vec_pretty(&journal).expect("serialize journal"),
+    )
+    .expect("write journal");
 }
 
 #[cfg(unix)]
@@ -745,7 +914,7 @@ fn reconcile_restores_a_parked_tree_when_the_target_is_missing() {
 
 #[cfg(unix)]
 #[test]
-fn reconcile_keeps_the_installed_tree_and_drops_a_stale_backup() {
+fn reconcile_preserves_an_ambiguous_legacy_backup() {
     let dir = TestDir::new("inst-reconcile-present");
     let paths = manager_test_paths(&dir.0);
     let plugins = paths.plugins_dir();
@@ -755,6 +924,7 @@ fn reconcile_keeps_the_installed_tree_and_drops_a_stale_backup() {
     fs::write(target.join("main.py"), "VERSION = 'v2'\n").expect("write installed main.py");
     let parked = plugins.join(".demo.previous-0000");
     fs::create_dir_all(&parked).expect("create parked tree");
+    fs::write(parked.join("main.py"), "VERSION = 'v1'\n").expect("write parked main.py");
 
     crate::reconcile_plugin_installations(&plugins).expect("reconcile");
 
@@ -762,7 +932,10 @@ fn reconcile_keeps_the_installed_tree_and_drops_a_stale_backup() {
         fs::read_to_string(target.join("main.py")).expect("read installed tree"),
         "VERSION = 'v2'\n"
     );
-    assert!(!parked.exists());
+    assert!(
+        parked.exists(),
+        "a legacy backup beside a target is ambiguous and must not be deleted"
+    );
 }
 
 #[tokio::test]

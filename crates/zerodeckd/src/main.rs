@@ -722,11 +722,11 @@ async fn main() -> Result<()> {
     let settings = SettingsManager::open(paths.settings_dir().join("loader.json"))
         .context("load loader settings")?;
     // Repair an interrupted plugin replacement before discovery decides what is installed. The
-    // validation-only mode stays read-only.
-    if !cli.check_config
-        && let Err(err) = zerodeck_core::reconcile_plugin_installations(&paths.plugins_dir())
-    {
-        warn!(error = %err, "failed to reconcile interrupted plugin installations");
+    // validation-only mode stays read-only. Failure is fatal: starting with an unconfirmed or
+    // ambiguous candidate would silently promote code the loader never validated.
+    if !cli.check_config {
+        zerodeck_core::reconcile_plugin_installations(&paths.plugins_dir())
+            .context("reconcile interrupted plugin installations")?;
     }
     let plugins = discover_plugins(&paths.plugins_dir()).context("discover plugins")?;
 

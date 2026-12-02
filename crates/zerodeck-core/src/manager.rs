@@ -900,7 +900,13 @@ impl PluginManager {
             return Err(CoreError::SafeMode);
         }
         let name = &plugin.manifest.name;
-        let python_host_missing = lock_unpoisoned(&self.python_host_missing).clone();
+        // Compiled native backends do not use `zerodeck-py-host`, so a missing Python host must
+        // not block them.
+        let python_host_missing = if plugin.backend.is_some() {
+            None
+        } else {
+            lock_unpoisoned(&self.python_host_missing).clone()
+        };
         match python_host_missing {
             None => Ok(lock_unpoisoned(&self.failure_reasons)
                 .remove(name)
@@ -959,6 +965,7 @@ impl PluginManager {
                 .plugins_dir()
                 .join(&plugin.directory)
                 .join("main.py"),
+            backend: plugin.backend.clone(),
         }
     }
 
@@ -1275,6 +1282,7 @@ mod administration_tests {
                 Vec::new()
             },
             api_version: 1,
+            backend: None,
         }
     }
 

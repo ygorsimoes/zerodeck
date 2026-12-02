@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use tracing::warn;
 use zerodeck_protocol::{PackageManifest, PluginLoadType, PluginManifest};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::CoreError;
 
@@ -19,6 +22,8 @@ pub struct DiscoveredPlugin {
     pub load_type: PluginLoadType,
     pub passive: bool,
     pub has_entrypoint: bool,
+    /// Absolute path to the validated native backend executable, when `plugin.json` declares one.
+    pub backend: Option<PathBuf>,
     /// Artifact identity written at install time, when the plugin was installed by `ZeroDeck`.
     pub revision: Option<String>,
 }
@@ -122,7 +127,16 @@ pub(crate) fn discover_single_plugin(
     let load_type = package
         .as_ref()
         .map_or(PluginLoadType::LegacyEvalIife, PackageManifest::load_type);
-    let has_entrypoint = dir_path.join("main.py").is_file();
+    let backend = manifest.backend.as_deref().map_or(Ok(None), |raw| {
+        if manifest.requires_root() {
+            return Err(CoreError::InvalidBackend {
+                path: PathBuf::from(raw),
+                reason: "`root` plugins cannot declare a native backend".to_owned(),
+            });
+        }
+        resolve_backend(dir_path, raw).map(Some)
+    })?;
+    let has_entrypoint = dir_path.join("main.py").is_file() || backend.is_some();
     let revision = fs::read_to_string(dir_path.join(PLUGIN_REVISION_FILE))
         .ok()
         .map(|raw| raw.trim().to_owned())
@@ -139,6 +153,84 @@ pub(crate) fn discover_single_plugin(
         load_type,
         passive: !has_entrypoint,
         has_entrypoint,
+        backend,
         revision,
     })
+}
+
+/// Resolves a manifest-declared native backend against the plugin directory.
+///
+/// The backend must stay inside the plugin tree: it is relative, contains no `..`, NUL or
+/// backslash, and no component may be a symlink. The final component must be a regular executable
+/// file on Unix.
+fn resolve_backend(dir_path: &Path, raw: &str) -> Result<PathBuf, CoreError> {
+    let invalid = |path: &Path, reason: &str| CoreError::InvalidBackend {
+        path: path.to_path_buf(),
+        reason: reason.to_owned(),
+    };
+
+    if raw.is_empty() {
+        return Err(invalid(dir_path, "backend path is empty"));
+    }
+    if raw.contains('\0') {
+        return Err(invalid(Path::new(raw), "backend path contains a NUL byte"));
+    }
+    if raw.contains('\\') {
+        return Err(invalid(Path::new(raw), "backend path contains a backslash"));
+    }
+
+    let relative = Path::new(raw);
+    if relative.is_absolute() {
+        return Err(invalid(relative, "backend path must be relative"));
+    }
+
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => components.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(invalid(relative, "backend path must not contain `..`"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid(relative, "backend path must be relative"));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(invalid(relative, "backend path does not name a file"));
+    }
+
+    let mut current = dir_path.to_path_buf();
+    let mut components = components.into_iter().peekable();
+    while let Some(name) = components.next() {
+        current.push(name);
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|source| CoreError::InvalidBackend {
+                path: current.clone(),
+                reason: source.to_string(),
+            })?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(invalid(&current, "backend path component is a symlink"));
+        }
+        if components.peek().is_some() {
+            if !file_type.is_dir() {
+                return Err(invalid(
+                    &current,
+                    "backend path component is not a directory",
+                ));
+            }
+        } else {
+            if !file_type.is_file() {
+                return Err(invalid(&current, "backend is not a regular file"));
+            }
+            #[cfg(unix)]
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err(invalid(&current, "backend is not executable"));
+            }
+        }
+    }
+
+    Ok(current)
 }

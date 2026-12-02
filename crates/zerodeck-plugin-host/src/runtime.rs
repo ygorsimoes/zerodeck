@@ -51,6 +51,17 @@ const PRESERVED_BASE_ENV_VARS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+/// Applies the sanitized base environment shared by Python and native plugin backends.
+pub(crate) fn apply_base_env(cmd: &mut Command, spec: &PluginSpawnSpec, paths: &PlatformPaths) {
+    cmd.env_clear();
+    for key in PRESERVED_BASE_ENV_VARS {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.envs(build_plugin_env(spec, paths));
+}
+
 impl PythonHostConfig {
     /// Builds a sanitized `tokio::process::Command` with `env_clear()`, `cwd`, and `DECKY_*` env.
     #[must_use]
@@ -63,13 +74,7 @@ impl PythonHostConfig {
         cmd.arg("--api-version")
             .arg(spec.manifest.api_version.to_string());
 
-        cmd.env_clear();
-        for key in PRESERVED_BASE_ENV_VARS {
-            if let Ok(value) = std::env::var(key) {
-                cmd.env(key, value);
-            }
-        }
-        cmd.envs(build_plugin_env(spec, paths));
+        apply_base_env(&mut cmd, spec, paths);
 
         let python_path = self
             .host_module_path

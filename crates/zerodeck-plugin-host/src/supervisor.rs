@@ -1,7 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
-#[cfg(any(not(unix), test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +14,8 @@ use zerodeck_platform::{PlatformPaths, PrivilegeTarget, lock_unpoisoned};
 use zerodeck_protocol::{PluginIpcFromWorker, PluginIpcToWorker, WorkerStartup};
 
 #[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, BorrowedFd};
 #[cfg(unix)]
 use zerodeck_platform::{
@@ -23,6 +23,7 @@ use zerodeck_platform::{
     ensure_owned_dir,
 };
 
+use crate::runtime::apply_base_env;
 use crate::{BoxHostFuture, HostError, PluginRuntime, PluginSpawnSpec, PythonHostConfig};
 
 /// Maximum newline-delimited JSON line accepted from a worker (4 MiB, matching `zerodeck-py-host`).
@@ -784,7 +785,7 @@ async fn run_supervisor_loop(
             return;
         }
         let spawned_at = Instant::now();
-        let spawn_result = spawn_worker_process(&mut ctx);
+        let spawn_result = spawn_worker_process(&mut ctx).await;
         if let Some(tx) = initial_ready.take() {
             let _ = tx.send(Ok(()));
         }
@@ -892,6 +893,11 @@ async fn validate_worker_launch(
     allow_unsafe_root_plugins: &AtomicBool,
     python_path: Option<&str>,
 ) -> Result<(), HostError> {
+    // Native backends are only supported for unprivileged plugins. Refuse before touching the
+    // filesystem so a `root` + `backend` manifest can never reach a privileged `execve`.
+    if spec.backend.is_some() && spec.privilege_target() == PrivilegeTarget::Root {
+        return Err(HostError::NativeRootPlugin(spec.manifest.name.clone()));
+    }
     #[cfg(unix)]
     if spec.privilege_target() == PrivilegeTarget::Root && current_process_identity().euid == 0 {
         if allow_unsafe_root_plugins.load(Ordering::Relaxed) {
@@ -1030,6 +1036,8 @@ struct RunningWorkerProcess {
     read_task: tokio::task::JoinHandle<()>,
     pending: SharedPendingCalls,
     startup_rx: watch::Receiver<Option<WorkerStartup>>,
+    native: bool,
+    socket_path: Option<PathBuf>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1064,7 +1072,13 @@ async fn wait_worker_or_command(
     tokio::pin!(deadline);
     let mut phase = StartupPhase::Starting;
     let mut startup_open = true;
-    if let Err(err) = send_startup_probe(running, &ctx.spec.generation, INITIAL_PROBE) {
+    if running.native {
+        // The public native SDK has no Python `StartupProbe` handshake. A live process that
+        // connected to `DECKY_PLUGIN_SOCKET` is already confirmed by `spawn_native_worker`, so
+        // skip both probes and their observation deadline.
+        phase = StartupPhase::Confirmed;
+        startup_open = false;
+    } else if let Err(err) = send_startup_probe(running, &ctx.spec.generation, INITIAL_PROBE) {
         return WorkerExit::StartupFailed(err.to_string());
     }
     loop {
@@ -1153,6 +1167,9 @@ async fn terminate_worker(
 
     running.write_task.abort();
     running.read_task.abort();
+    if let Some(socket_path) = running.socket_path.take() {
+        let _ = std::fs::remove_file(socket_path);
+    }
     Ok(())
 }
 
@@ -1173,21 +1190,32 @@ fn send_sigkill(child: &mut tokio::process::Child) {
 }
 
 #[cfg(unix)]
-fn spawn_worker_process(ctx: &mut SupervisorTaskCtx) -> Result<RunningWorkerProcess, HostError> {
-    let (parent_std, child_std) = prepare_worker_dirs_and_socket(ctx)?;
+async fn spawn_worker_process(
+    ctx: &mut SupervisorTaskCtx,
+) -> Result<RunningWorkerProcess, HostError> {
+    if ctx.spec.backend.is_some() {
+        return spawn_native_worker(ctx).await;
+    }
+    spawn_python_worker(ctx)
+}
+
+#[cfg(unix)]
+fn spawn_python_worker(ctx: &mut SupervisorTaskCtx) -> Result<RunningWorkerProcess, HostError> {
+    ensure_plugin_dirs(ctx, None)?;
+    let (parent_std, child_std) =
+        std::os::unix::net::UnixStream::pair().map_err(|source| HostError::ProcessIo {
+            plugin: ctx.spec.manifest.name.clone(),
+            source,
+        })?;
+    parent_std
+        .set_nonblocking(true)
+        .map_err(|source| HostError::ProcessIo {
+            plugin: ctx.spec.manifest.name.clone(),
+            source,
+        })?;
     let mut cmd = build_isolated_command(ctx, child_std.as_raw_fd());
 
-    match ctx.cmd_rx.try_recv() {
-        Ok(command) => {
-            acknowledge_stopped(ctx, Some(command));
-            return Err(HostError::WorkerStopped);
-        }
-        Err(mpsc::error::TryRecvError::Disconnected) => return Err(HostError::WorkerStopped),
-        Err(mpsc::error::TryRecvError::Empty) => {}
-    }
-    if ctx.shutting_down.load(Ordering::SeqCst) {
-        return Err(HostError::WorkerStopped);
-    }
+    check_spawn_allowed(ctx)?;
     let child = cmd.spawn().map_err(|source| HostError::ProcessIo {
         plugin: ctx.spec.manifest.name.clone(),
         source,
@@ -1195,41 +1223,193 @@ fn spawn_worker_process(ctx: &mut SupervisorTaskCtx) -> Result<RunningWorkerProc
     // Close parent's copy of the child FD immediately so EOF triggers when the worker exits.
     drop(child_std);
 
-    wire_worker_io(ctx, child, parent_std)
+    let tokio_stream =
+        tokio::net::UnixStream::from_std(parent_std).map_err(|source| HostError::ProcessIo {
+            plugin: ctx.spec.manifest.name.clone(),
+            source,
+        })?;
+    Ok(wire_worker_io(ctx, child, tokio_stream, false, None))
+}
+
+/// Launches a compiled native backend and waits for its connection to `DECKY_PLUGIN_SOCKET`.
+///
+/// The public Decky native SDK transport is newline-delimited JSON over a Unix socket: the daemon
+/// listens, the backend connects, calls arrive as `type: 0`, responses leave as `type: 1` and
+/// events as `type: 2`. The SDK does not implement the Python host's `StartupProbe`, so a worker is
+/// confirmed when the connection is accepted and the process is still alive.
+#[cfg(unix)]
+async fn spawn_native_worker(
+    ctx: &mut SupervisorTaskCtx,
+) -> Result<RunningWorkerProcess, HostError> {
+    let plugin_name = ctx.spec.manifest.name.clone();
+    let backend = ctx
+        .spec
+        .backend
+        .clone()
+        .expect("native spawn requires a backend path");
+    let data_dir = ctx.paths.data_dir().join(&ctx.spec.directory);
+    ensure_plugin_dirs(ctx, Some(0o700))?;
+
+    let socket_path = data_dir.join("plugin.sock");
+    remove_stale_socket(&socket_path, &plugin_name)?;
+    let listener =
+        tokio::net::UnixListener::bind(&socket_path).map_err(|source| HostError::ProcessIo {
+            plugin: plugin_name.clone(),
+            source,
+        })?;
+    if let Err(err) = secure_socket(&socket_path, ctx) {
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(err);
+    }
+
+    let mut cmd = build_native_command(ctx, &backend, &socket_path);
+    if let Err(err) = check_spawn_allowed(ctx) {
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(err);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name,
+                source,
+            });
+        }
+    };
+
+    let accepted = tokio::time::timeout(ctx.config.startup_timeout, listener.accept()).await;
+    let stream = match accepted {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(source)) => {
+            kill_child_and_wait(&mut child).await;
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name,
+                source,
+            });
+        }
+        Err(_) => {
+            kill_child_and_wait(&mut child).await;
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::StartupTimeout);
+        }
+    };
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::StartupFailed(format!(
+                "native backend exited during startup with {status}"
+            )));
+        }
+        Err(source) => {
+            kill_child_and_wait(&mut child).await;
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name,
+                source,
+            });
+        }
+    }
+
+    ctx.set_state(PluginState::Running);
+    ctx.state_tx.send_modify(|status| {
+        status.confirmed = true;
+        status.ever_confirmed = true;
+    });
+    info!(plugin = %plugin_name, "native plugin worker connected");
+
+    Ok(wire_worker_io(ctx, child, stream, true, Some(socket_path)))
 }
 
 #[cfg(unix)]
-fn prepare_worker_dirs_and_socket(
-    ctx: &SupervisorTaskCtx,
-) -> Result<
-    (
-        std::os::unix::net::UnixStream,
-        std::os::unix::net::UnixStream,
-    ),
-    HostError,
-> {
+fn ensure_plugin_dirs(ctx: &SupervisorTaskCtx, data_mode: Option<u32>) -> Result<(), HostError> {
     let spec = &ctx.spec;
     let owner = match spec.privilege_target() {
         PrivilegeTarget::Root => None,
         PrivilegeTarget::HostUser => Some((ctx.host_user.uid, ctx.host_user.gid)),
     };
-
     ensure_owned_dir(&ctx.paths.settings_dir().join(&spec.directory), owner, None)?;
-    ensure_owned_dir(&ctx.paths.data_dir().join(&spec.directory), owner, None)?;
+    ensure_owned_dir(
+        &ctx.paths.data_dir().join(&spec.directory),
+        owner,
+        data_mode,
+    )?;
     ensure_owned_dir(&ctx.paths.logs_dir().join(&spec.directory), owner, None)?;
+    Ok(())
+}
 
-    let (parent_std, child_std) =
-        std::os::unix::net::UnixStream::pair().map_err(|source| HostError::ProcessIo {
-            plugin: spec.manifest.name.clone(),
+#[cfg(unix)]
+fn check_spawn_allowed(ctx: &mut SupervisorTaskCtx) -> Result<(), HostError> {
+    match ctx.cmd_rx.try_recv() {
+        Ok(command) => {
+            acknowledge_stopped(ctx, Some(command));
+            Err(HostError::WorkerStopped)
+        }
+        Err(mpsc::error::TryRecvError::Disconnected) => Err(HostError::WorkerStopped),
+        Err(mpsc::error::TryRecvError::Empty) => {
+            if ctx.shutting_down.load(Ordering::SeqCst) {
+                Err(HostError::WorkerStopped)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn remove_stale_socket(path: &Path, plugin: &str) -> Result<(), HostError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(HostError::ProcessIo {
+                    plugin: plugin.to_owned(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to replace non-socket native IPC path `{}`",
+                            path.display()
+                        ),
+                    ),
+                });
+            }
+            std::fs::remove_file(path).map_err(|source| HostError::ProcessIo {
+                plugin: plugin.to_owned(),
+                source,
+            })
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(HostError::ProcessIo {
+            plugin: plugin.to_owned(),
             source,
-        })?;
-    parent_std
-        .set_nonblocking(true)
-        .map_err(|source| HostError::ProcessIo {
-            plugin: spec.manifest.name.clone(),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn secure_socket(path: &Path, ctx: &SupervisorTaskCtx) -> Result<(), HostError> {
+    let plugin = ctx.spec.manifest.name.clone();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
+        HostError::ProcessIo {
+            plugin: plugin.clone(),
             source,
-        })?;
-    Ok((parent_std, child_std))
+        }
+    })?;
+    if current_process_identity().euid == 0
+        && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
+    {
+        std::os::unix::fs::chown(path, Some(ctx.host_user.uid), Some(ctx.host_user.gid))
+            .map_err(|source| HostError::ProcessIo { plugin, source })?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn kill_child_and_wait(child: &mut tokio::process::Child) {
+    send_sigkill(child);
+    let _ = child.wait().await;
 }
 
 #[cfg(unix)]
@@ -1244,7 +1424,38 @@ fn build_isolated_command(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
+    apply_process_isolation(ctx, &mut cmd, Some(child_fd));
+    cmd
+}
 
+#[cfg(unix)]
+fn build_native_command(
+    ctx: &SupervisorTaskCtx,
+    backend: &Path,
+    socket_path: &Path,
+) -> tokio::process::Command {
+    let spec = &ctx.spec;
+    let mut cmd = tokio::process::Command::new(backend);
+    apply_base_env(&mut cmd, spec, &ctx.paths);
+    cmd.env("DECKY_PLUGIN_SOCKET", socket_path);
+    cmd.current_dir(ctx.paths.plugins_dir().join(&spec.directory));
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    apply_process_isolation(ctx, &mut cmd, None);
+    cmd
+}
+
+/// Applies process-group, parent-death, privilege-drop, and FD inheritance rules shared by Python
+/// and native plugin workers.
+#[cfg(unix)]
+fn apply_process_isolation(
+    ctx: &SupervisorTaskCtx,
+    cmd: &mut tokio::process::Command,
+    inherit_fd: Option<std::os::unix::io::RawFd>,
+) {
+    let spec = &ctx.spec;
     let drop_privs = spec.privilege_target() == PrivilegeTarget::HostUser
         && current_process_identity().euid == 0;
 
@@ -1282,9 +1493,11 @@ fn build_isolated_command(
     #[allow(unsafe_code)]
     unsafe {
         cmd.pre_exec(move || {
-            let borrowed = BorrowedFd::borrow_raw(child_fd);
-            rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::empty())
-                .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+            if let Some(child_fd) = inherit_fd {
+                let borrowed = BorrowedFd::borrow_raw(child_fd);
+                rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::empty())
+                    .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+            }
 
             let _ = rustix::process::setpgid(None, None);
             #[cfg(target_os = "linux")]
@@ -1310,16 +1523,16 @@ fn build_isolated_command(
             Ok(())
         });
     }
-
-    cmd
 }
 
 #[cfg(unix)]
 fn wire_worker_io(
     ctx: &SupervisorTaskCtx,
     mut child: tokio::process::Child,
-    parent_std: std::os::unix::net::UnixStream,
-) -> Result<RunningWorkerProcess, HostError> {
+    stream: tokio::net::UnixStream,
+    native: bool,
+    socket_path: Option<PathBuf>,
+) -> RunningWorkerProcess {
     let plugin_name = ctx.spec.manifest.name.clone();
     if let Some(stdout) = child.stdout.take() {
         spawn_log_reader(plugin_name.clone(), "stdout", stdout);
@@ -1328,12 +1541,7 @@ fn wire_worker_io(
         spawn_log_reader(plugin_name.clone(), "stderr", stderr);
     }
 
-    let tokio_stream =
-        tokio::net::UnixStream::from_std(parent_std).map_err(|source| HostError::ProcessIo {
-            plugin: plugin_name.clone(),
-            source,
-        })?;
-    let (read_half, mut write_half) = tokio_stream.into_split();
+    let (read_half, mut write_half) = stream.into_split();
 
     let (write_tx, mut write_rx) = mpsc::channel::<String>(128);
     let pending: SharedPendingCalls = Arc::new(Mutex::new(PendingCalls::default()));
@@ -1376,7 +1584,7 @@ fn wire_worker_io(
         pid,
     });
 
-    Ok(RunningWorkerProcess {
+    RunningWorkerProcess {
         plugin_name,
         child,
         write_tx,
@@ -1384,11 +1592,15 @@ fn wire_worker_io(
         read_task,
         pending,
         startup_rx,
-    })
+        native,
+        socket_path,
+    }
 }
 
 #[cfg(not(unix))]
-fn spawn_worker_process(ctx: &mut SupervisorTaskCtx) -> Result<RunningWorkerProcess, HostError> {
+async fn spawn_worker_process(
+    ctx: &mut SupervisorTaskCtx,
+) -> Result<RunningWorkerProcess, HostError> {
     Err(HostError::ProcessIo {
         plugin: ctx.spec.manifest.name.clone(),
         source: std::io::Error::new(
@@ -1665,12 +1877,14 @@ mod tests {
                     author: "Alice".to_owned(),
                     flags: vec![],
                     api_version: 1,
+                    backend: None,
                 },
                 version: None,
                 host_user: "deck".to_owned(),
                 host_user_home: PathBuf::from("/home/deck"),
                 loader_version: "0.1.0".to_owned(),
                 entrypoint: PathBuf::from("/tmp/main.py"),
+                backend: None,
             },
             state_rx,
             active: Arc::clone(&active),

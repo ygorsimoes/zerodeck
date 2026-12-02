@@ -56,6 +56,10 @@ pub enum HostError {
     #[error("{0}")]
     UnsafeRootPlugin(zerodeck_platform::OwnershipViolation),
 
+    /// A `"root"` plugin declared a native backend, which is never launched privileged.
+    #[error("plugin `{0}` cannot use a native backend with the `root` flag")]
+    NativeRootPlugin(String),
+
     /// Worker returned a structured exception for an RPC invocation.
     #[error("plugin call failed ({name}): {message}")]
     PluginCallFailed {

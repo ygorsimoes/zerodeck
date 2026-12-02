@@ -37,6 +37,23 @@ mod tests {
             fs::create_dir_all(&path).expect("create temp test dir");
             Self(path)
         }
+
+        /// Short root for tests that bind a Unix socket: `sun_path` is limited to ~104 bytes on
+        /// macOS, while the default per-user temp directory is already longer than that.
+        #[cfg(unix)]
+        fn short(_label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "z{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create short temp test dir");
+            Self(path)
+        }
     }
 
     impl Drop for TestDir {
@@ -105,6 +122,41 @@ mod tests {
             host_user_home: paths.user_home().to_path_buf(),
             loader_version: "0.1.0".to_owned(),
             entrypoint,
+            backend: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_native_plugin(
+        paths: &PlatformPaths,
+        directory: &str,
+        manifest: &PluginManifest,
+        script: &str,
+    ) -> PluginSpawnSpec {
+        use std::os::unix::fs::PermissionsExt;
+
+        let plugin_dir = paths.plugins_dir().join(directory);
+        let backend = plugin_dir.join("bin/backend");
+        fs::create_dir_all(backend.parent().expect("backend parent")).expect("create bin dir");
+        fs::write(&backend, script).expect("write native backend");
+        let mut permissions = fs::metadata(&backend)
+            .expect("stat native backend")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&backend, permissions).expect("chmod native backend");
+
+        let mut manifest = manifest.clone();
+        manifest.backend = Some("bin/backend".to_owned());
+        PluginSpawnSpec {
+            generation: format!("test-{directory}"),
+            directory: directory.to_owned(),
+            manifest,
+            version: Some("1.0.0".to_owned()),
+            host_user: "deck".to_owned(),
+            host_user_home: paths.user_home().to_path_buf(),
+            loader_version: "0.1.0".to_owned(),
+            entrypoint: plugin_dir.join("main.py"),
+            backend: Some(backend),
         }
     }
 
@@ -125,12 +177,14 @@ mod tests {
                 author: "NGnius".to_owned(),
                 flags: vec!["root".to_owned()],
                 api_version: 1,
+                backend: None,
             },
             version: Some("1.5.0".to_owned()),
             host_user: "deck".to_owned(),
             host_user_home: PathBuf::from("/home/deck"),
             loader_version: "0.1.0".to_owned(),
             entrypoint: PathBuf::from("/home/deck/homebrew/plugins/powertools/main.py"),
+            backend: None,
         };
 
         let env = build_plugin_env(&spec, &paths);
@@ -184,12 +238,14 @@ mod tests {
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             version: None,
             host_user: "deck".to_owned(),
             host_user_home: PathBuf::from("/home/deck"),
             loader_version: "0.1.0".to_owned(),
             entrypoint: PathBuf::from("/home/deck/homebrew/plugins/myplug/main.py"),
+            backend: None,
         };
         let env = build_plugin_env(&non_root_spec, &paths);
         assert_eq!(env.get("HOME").map(String::as_str), Some("/home/deck"));
@@ -230,6 +286,7 @@ mod tests {
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 0,
+                backend: None,
             },
             r#"import os, decky_plugin
 class Plugin:
@@ -252,6 +309,7 @@ class Plugin:
                 author: "Bob".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             r#"import decky, helper_mod
 from settings import SettingsManager
@@ -327,6 +385,149 @@ class Plugin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn supervisor_runs_native_backend_over_private_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::short("zdn");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(paths.clone(), fast_supervisor_config())
+            .expect("init supervisor");
+        let mut events = supervisor.subscribe_events();
+
+        let spec = write_native_plugin(
+            &paths,
+            "native_plug",
+            &PluginManifest {
+                name: "NativePlug".to_owned(),
+                author: "Alice".to_owned(),
+                flags: vec![],
+                api_version: 1,
+                backend: None,
+            },
+            r#"#!/usr/bin/env python3
+import json
+import os
+import socket
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["DECKY_PLUGIN_SOCKET"])
+sock.sendall(
+    json.dumps(
+        {
+            "type": 2,
+            "event": "native_started",
+            "args": [
+                os.environ["DECKY_PLUGIN_SOCKET"],
+                os.getcwd(),
+                os.environ["DECKY_PLUGIN_DIR"],
+            ],
+        }
+    ).encode()
+    + b"\n"
+)
+reader = sock.makefile("rb")
+for line in reader:
+    message = json.loads(line)
+    if message.get("type") == 0:
+        reply = {
+            "type": 1,
+            "id": message["id"],
+            "success": True,
+            "res": message.get("args"),
+        }
+        sock.sendall(json.dumps(reply).encode() + b"\n")
+"#,
+        );
+        let socket_path = paths.data_dir().join("native_plug").join("plugin.sock");
+        let socket_dir = paths.data_dir().join("native_plug");
+
+        let worker = supervisor.spawn_plugin(spec).await.expect("spawn native");
+        worker
+            .wait_ready("test-native_plug", Duration::from_secs(5))
+            .await
+            .expect("native worker ready");
+        assert_eq!(worker.state(), PluginState::Running);
+
+        assert_eq!(
+            worker
+                .call_method("echo", json!({"msg": "hello"}), false)
+                .await
+                .expect("native call"),
+            json!({"msg": "hello"})
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("receive native event")
+            .expect("broadcast ok");
+        assert_eq!(event.plugin, "NativePlug");
+        assert_eq!(event.event, "native_started");
+        let plugin_dir = paths.plugins_dir().join("native_plug");
+        let canonical_plugin_dir = fs::canonicalize(&plugin_dir).expect("canonical plugin dir");
+        assert_eq!(
+            event.args,
+            vec![
+                json!(socket_path.display().to_string()),
+                json!(canonical_plugin_dir.display().to_string()),
+                json!(plugin_dir.display().to_string()),
+            ]
+        );
+
+        assert!(socket_path.starts_with(paths.data_dir()));
+        assert_eq!(
+            fs::metadata(&socket_dir)
+                .expect("stat socket dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&socket_path)
+                .expect("stat socket")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        worker.shutdown(false).await.expect("native shutdown");
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_refuses_native_backend_for_root_plugin() {
+        let dir = TestDir::short("zdnr");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(paths.clone(), fast_supervisor_config())
+            .expect("init supervisor");
+        let spec = write_native_plugin(
+            &paths,
+            "native_root",
+            &PluginManifest {
+                name: "NativeRoot".to_owned(),
+                author: "Alice".to_owned(),
+                flags: vec!["root".to_owned()],
+                api_version: 1,
+                backend: None,
+            },
+            "#!/bin/sh\nexit 0\n",
+        );
+
+        let err = supervisor
+            .spawn_plugin(spec)
+            .await
+            .expect_err("root native backend must be refused");
+        assert!(matches!(
+            err,
+            HostError::NativeRootPlugin(ref name) if name == "NativeRoot"
+        ));
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn worker_is_not_running_before_migration_finishes() {
         let dir = TestDir::new("sup-migration-ready");
         let paths = test_paths(&dir.0);
@@ -342,6 +543,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             &format!(
                 r#"import asyncio, decky
@@ -413,6 +615,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "import asyncio\nclass Plugin:\n    async def _main(self):\n        await asyncio.sleep(0.1)\n        raise ValueError('startup failure')\n",
         );
@@ -450,6 +653,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "import asyncio, threading\nclass Plugin:\n    async def _main(self):\n        await asyncio.sleep(0.2)\n        threading.Event().wait()\n",
         );
@@ -485,6 +689,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "import asyncio\nclass Plugin:\n    async def hang(self):\n        await asyncio.Event().wait()\n\n    async def echo(self, message):\n        return message\n",
         );
@@ -541,6 +746,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "import asyncio\nclass Plugin:\n    async def wait_ms(self, ms):\n        await asyncio.sleep(ms / 1000.0)\n        return ms\n",
         );
@@ -583,6 +789,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "class Plugin:\n    async def echo(self, value):\n        return len(value)\n",
         );
@@ -623,6 +830,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             &format!(
                 r#"import decky
@@ -683,6 +891,7 @@ class Plugin:
                 author: "Tester".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "import asyncio\nclass Plugin:\n    async def _migration(self):\n        await asyncio.Event().wait()\n",
         );
@@ -716,6 +925,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             r#"import os
 class Plugin:
@@ -765,6 +975,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             "raise RuntimeError('import failure')\n",
         );
@@ -800,6 +1011,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             &format!(
                 r#"from pathlib import Path
@@ -821,6 +1033,7 @@ class Plugin:
                 author: "Bob".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             r#"import signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -881,6 +1094,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             r#"class Plugin:
     async def huge(self):
@@ -937,6 +1151,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             r#"class Plugin:
     async def shout(self):
@@ -985,6 +1200,7 @@ class Plugin:
                     author: "Bob".to_owned(),
                     flags: vec![],
                     api_version: 1,
+                    backend: None,
                 },
                 r#"import signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1030,6 +1246,7 @@ class Plugin:
                 author: "Alice".to_owned(),
                 flags: vec![],
                 api_version: 1,
+                backend: None,
             },
             &format!(
                 r#"import os

@@ -61,6 +61,10 @@ pub enum CoreError {
     #[error("failed to serialize settings: {0}")]
     SettingsSerialize(#[from] serde_json::Error),
 
+    /// A plugin manifest declared an unsafe or unusable native backend path.
+    #[error("invalid native backend path `{path}`: {reason}")]
+    InvalidBackend { path: PathBuf, reason: String },
+
     /// Plugin manifest (`plugin.json` or `package.json`) could not be parsed.
     #[error("invalid manifest at `{path}`: {source}")]
     ManifestParse {

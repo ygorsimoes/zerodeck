@@ -74,6 +74,7 @@ Implemented WS routes:
 - `loader/set_plugin_order` with `args: [plugin_order: string[]]` (or `{ plugin_order | pluginOrder | order }`) -> atomically updates `pluginOrder`, emits `loader/plugins_changed`, and replies `true`.
 - `loader/get_settings` with `args: []` or `[dotted_key?]` (or `{ key? }`) -> returns the full `loader.json` object or dotted-path value (`null` if absent).
 - `loader/set_setting` with `args: [dotted_key, value]` (or `{ key, value }`) -> atomically writes a dotted key path in `loader.json` (rejecting direct writes to `pluginOrder`, `disabledPlugins`, and `disabled_plugins` with `ValueError`) and replies `true`.
+- `zerodeck/health` with `args: []` -> `REPLY` array of `{ "name", "state", "pid", "rss_bytes", "cpu_seconds" }` for every discovered plugin. `pid` is the supervised worker's process id and the metrics are `null` off Linux or while the worker is not running. Read-only, so `FULL_SYNC` may replay it.
 
 Server-to-client `EVENT` (`type: 5`) frames:
 - `loader/plugin_event`: `args` is `[{ "plugin": string, "event": string, "args": Value[] }]` emitted by a worker's `decky.emit(...)`, matching `WSRouter` listener spreading (`listener(...data.args)`).

@@ -2,11 +2,13 @@
 
 mod env;
 mod error;
+mod proc_stats;
 mod runtime;
 mod supervisor;
 
 pub use env::{PluginSpawnSpec, build_plugin_env};
 pub use error::HostError;
+pub use proc_stats::WorkerResources;
 pub use runtime::{BoxHostFuture, PluginRuntime, PythonHostConfig};
 pub use supervisor::{ManagedPlugin, PluginEvent, PluginState, PluginSupervisor, SupervisorConfig};
 

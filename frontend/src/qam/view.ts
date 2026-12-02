@@ -11,6 +11,14 @@ export interface QamPluginEntry {
   failureReason?: string | null;
 }
 
+export interface QamHealthEntry {
+  name: string;
+  state: string;
+  pid?: number | null;
+  rss_bytes?: number | null;
+  cpu_seconds?: number | null;
+}
+
 export interface QamViewProps {
   open: boolean;
   plugins: QamPluginEntry[];
@@ -20,12 +28,27 @@ export interface QamViewProps {
   busy?: string;
   /** Last action failure for the selected plugin, shown instead of only in the console. */
   actionError?: { name: string; message: string } | null;
+  /** Per-plugin worker resources from `zerodeck/health`. */
+  health?: Record<string, QamHealthEntry>;
   onToggleOpen: () => void;
   onSelect: (name: string) => void;
   onTogglePlugin: (plugin: QamPluginEntry) => void;
   onReload: (name: string) => void;
   /** Moves a plugin in `pluginOrder`; omitted when ordering is unavailable. */
   onMove?: (name: string, direction: -1 | 1) => void;
+}
+
+/** Formats a worker sample for the panel; `null` when the platform exposes no metrics. */
+export function formatHealth(entry: QamHealthEntry | undefined): string | null {
+  if (!entry) return null;
+  const parts: string[] = [];
+  if (typeof entry.rss_bytes === 'number') {
+    parts.push(`${Math.round(entry.rss_bytes / (1024 * 1024))} MB`);
+  }
+  if (typeof entry.cpu_seconds === 'number') {
+    parts.push(`${entry.cpu_seconds.toFixed(1)}s CPU`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 interface BoundaryState {
@@ -75,6 +98,7 @@ const QAM_CSS = `
 export function QamView(props: QamViewProps): ReactNode {
   const selected =
     props.plugins.find((plugin) => plugin.name === props.selected) ?? props.plugins[0];
+  const health = selected ? formatHealth(props.health?.[selected.name]) : null;
   return createElement(
     'div',
     { className: 'zerodeck-qam-root' },
@@ -173,6 +197,13 @@ export function QamView(props: QamViewProps): ReactNode {
                       { style: { opacity: 0.7 } },
                       `${selected.version ?? 'unknown'} · ${selected.state}`,
                     ),
+                    health
+                      ? createElement(
+                          'span',
+                          { 'data-testid': 'zerodeck-plugin-health', style: { opacity: 0.7 } },
+                          ` · ${health}`,
+                        )
+                      : null,
                   ),
                   props.actionError
                     ? createElement(

@@ -28,7 +28,11 @@ use crate::ws::errors::ws_error;
 pub(crate) fn is_replay_safe(route: &str) -> bool {
     matches!(
         route,
-        "utilities/ping" | "utilities/filepicker" | "loader/get_plugins" | "loader/get_settings"
+        "utilities/ping"
+            | "utilities/filepicker"
+            | "loader/get_plugins"
+            | "loader/get_settings"
+            | "zerodeck/health"
     )
 }
 
@@ -55,6 +59,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "loader/set_plugin_order" => dispatch_set_plugin_order(&state, &call).await,
         "loader/get_settings" => dispatch_get_settings(&state, &call),
         "loader/set_setting" => dispatch_set_setting(&state, &call).await,
+        "zerodeck/health" => dispatch_health(&state, &call),
         "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
         "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(
@@ -266,6 +271,35 @@ async fn dispatch_set_plugin_order(state: &AppState, call: &WsCallPayload) -> Ws
         Err(msg) => return ws_error(call.id, "ValueError", msg, None),
     };
     reply_done(call.id, manager.set_plugin_order(order).await)
+}
+
+/// Reports each plugin's state plus its worker's RSS and cumulative CPU time when the platform
+/// exposes them. This is a read-only route, safe to replay.
+fn dispatch_health(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+    let manager = match require_manager(state, call.id) {
+        Ok(manager) => manager,
+        Err(error) => return error,
+    };
+    let resources: std::collections::HashMap<_, _> =
+        manager.worker_resources().into_iter().collect();
+    let entries = manager
+        .list_plugins()
+        .into_iter()
+        .map(|plugin| {
+            let sample = resources.get(&plugin.name);
+            json!({
+                "name": plugin.name,
+                "state": format!("{:?}", plugin.state),
+                "pid": sample.map(|sample| sample.pid),
+                "rss_bytes": sample.and_then(|sample| sample.rss_bytes),
+                "cpu_seconds": sample.and_then(|sample| sample.cpu_seconds),
+            })
+        })
+        .collect();
+    WsServerMessage::Reply {
+        id: call.id,
+        result: Value::Array(entries),
+    }
 }
 
 fn dispatch_cef_confirm(state: &AppState, call: &WsCallPayload) -> WsServerMessage {

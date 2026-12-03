@@ -108,6 +108,9 @@ pub struct PreviewSession {
     /// Channel the anchor belonged to, when known.
     #[serde(default)]
     pub anchor_channel: Option<Channel>,
+    /// Preview replaced by this one, when switching preview builds without leaving the session.
+    #[serde(default)]
+    pub previous_preview: Option<GenerationId>,
     /// Unix seconds when the preview was entered.
     pub entered_at: u64,
     /// Descriptor expiry; an expired session cannot start a new activation.
@@ -121,6 +124,7 @@ impl PreviewDescriptor {
         &self,
         anchor: Option<GenerationId>,
         anchor_channel: Option<Channel>,
+        previous_preview: Option<GenerationId>,
         entered_at: u64,
     ) -> PreviewSession {
         PreviewSession {
@@ -133,6 +137,7 @@ impl PreviewDescriptor {
             digest: GenerationId::new(&self.digest).expect("validated descriptor digest"),
             anchor,
             anchor_channel,
+            previous_preview,
             entered_at,
             expires: self.expires,
         }

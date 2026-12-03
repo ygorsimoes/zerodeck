@@ -324,6 +324,7 @@ mod tests {
                 digest: candidate.clone(),
                 anchor: Some(base),
                 anchor_channel: None,
+                previous_preview: None,
                 entered_at: 1,
                 expires: u64::MAX,
             }),

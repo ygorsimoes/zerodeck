@@ -1544,6 +1544,7 @@ async fn a_preview_activates_and_leave_clears_the_session() {
         digest: candidate.clone(),
         anchor: Some(base.clone()),
         anchor_channel: Some(Channel::Stable),
+        previous_preview: None,
         entered_at: entered,
         expires: entered + 3_600,
     };
@@ -1594,6 +1595,7 @@ async fn an_expired_preview_never_activates() {
         digest: candidate.clone(),
         anchor: Some(base.clone()),
         anchor_channel: None,
+        previous_preview: None,
         entered_at: entered - 100,
         expires: entered - 1,
     };

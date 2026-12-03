@@ -341,6 +341,9 @@ enum PreviewCommand {
         /// Confirm entering the preview (required outside `--check`).
         #[arg(long)]
         yes: bool,
+        /// Replace the active preview while keeping the original pre-preview anchor.
+        #[arg(long)]
+        replace: bool,
         /// Start a stopped managed service as part of activation.
         #[arg(long)]
         start: bool,
@@ -476,6 +479,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 archive,
                 check,
                 yes,
+                replace,
                 start,
             } => {
                 run_preview_install(
@@ -486,6 +490,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                     &archive,
                     check,
                     yes,
+                    replace,
                     start,
                 )
                 .await
@@ -602,6 +607,20 @@ async fn run_update(
     })?;
     let store = GenerationStore::new(root)?;
     let state = state_store(root);
+    let persisted = state.read()?;
+    if persisted.preview.is_some() {
+        if check_only {
+            // A timer check may report the last verified channel candidate, but it must not fetch
+            // metadata, move a sequence floor or supersede the preview authorization.
+            match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization())
+            {
+                Ok(Some(release)) => print_release("available (preview active)", &release),
+                _ => println!("zerodeckctl: a development preview is active; no channel candidate"),
+            }
+            return Ok(None);
+        }
+        return Err(UpdateError::PreviewActive);
+    }
     // `Catalog::load` updates the persisted verification floor even for `--check-only`; take the
     // exclusive guard so two updates cannot interleave their catalog-state writes.
     let guard = acquire_maintenance_exclusive(&store)?;
@@ -625,7 +644,7 @@ async fn run_update(
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
-    policy = policy.with_quarantined(state.read()?.quarantined);
+    policy = policy.with_quarantined(persisted.quarantined);
 
     // `--check-only` must not supersede the authorization of the release already staged.
     if check_only {
@@ -1289,6 +1308,7 @@ async fn run_preview_install(
     archive: &Path,
     check: bool,
     yes: bool,
+    replace: bool,
     start: bool,
 ) -> Result<(), UpdateError> {
     let now = SystemTime::now()
@@ -1303,6 +1323,13 @@ async fn run_preview_install(
     }
     let verified = verify_preview_archive(archive, &preview)?;
     let release = preview_release(&preview)?;
+    let state = state_store(root);
+    if state.read()?.preview.is_some() && !replace {
+        return Err(UpdateError::PreviewRejected(
+            "a preview is already active; pass --replace to switch builds or run `preview leave` first"
+                .to_owned(),
+        ));
+    }
     if check {
         println!(
             "preview: PR #{} ({} scope) {} {}",
@@ -1341,8 +1368,11 @@ async fn run_preview_install(
         if persisted.pending.is_some() {
             return Err(UpdateError::DuplicateTransaction);
         }
-        if persisted.preview.is_some() {
-            return Err(UpdateError::PreviewActive);
+        if persisted.preview.is_some() && !replace {
+            return Err(UpdateError::PreviewRejected(
+                "a preview is already active; pass --replace to switch builds or run `preview leave` first"
+                    .to_owned(),
+            ));
         }
         let requests = ApplyRequestStore::for_state(&state);
         if requests.read_optional()?.is_some() {
@@ -1352,7 +1382,14 @@ async fn run_preview_install(
             return Err(UpdateError::StartRequired);
         }
         let current = store.current_reference()?;
-        let session = preview.session(current.clone(), None, now);
+        let existing = persisted.preview.clone();
+        let anchor = existing
+            .as_ref()
+            .and_then(|session| session.anchor.clone())
+            .or_else(|| current.clone());
+        let anchor_channel = existing.as_ref().and_then(|session| session.anchor_channel);
+        let previous_preview = existing.as_ref().map(|session| session.digest.clone());
+        let session = preview.session(anchor, anchor_channel, previous_preview, now);
         let request = ApplyRequest::preview(release, session, current, start);
         requests.enqueue(&request)?;
         request

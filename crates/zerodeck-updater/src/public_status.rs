@@ -45,6 +45,8 @@ pub struct PublicPreview {
     pub build_id: String,
     pub digest: GenerationId,
     pub anchor: Option<GenerationId>,
+    #[serde(default)]
+    pub previous_preview: Option<GenerationId>,
     pub expires: u64,
 }
 
@@ -96,6 +98,7 @@ fn public_preview(session: &PreviewSession) -> PublicPreview {
         build_id: session.build_id.clone(),
         digest: session.digest.clone(),
         anchor: session.anchor.clone(),
+        previous_preview: session.previous_preview.clone(),
         expires: session.expires,
     }
 }

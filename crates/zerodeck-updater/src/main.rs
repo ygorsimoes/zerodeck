@@ -14,14 +14,14 @@ use semver::Version;
 use url::Url;
 use zerodeck_updater::{
     APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
-    Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
-    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, UninstallOptions,
-    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
-    bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
-    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_release, verify_preview_archive,
-    verify_preview_files,
+    Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, PreviewDescriptor,
+    PreviewScope, RecoveryMode, SelectionPolicy, StateStore, SystemCommandRunner, SystemdService,
+    UninstallOptions, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin,
+    apply_pending, bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback,
+    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall,
+    plan_uninstall, prepare_bootstrap, record_failure_best_effort, record_selection_best_effort,
+    recover, recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
+    verify_preview_archive, verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -274,6 +274,33 @@ enum PreviewCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Verify and extract an authorized managed preview into the generation store.
+    ///
+    /// This never switches the active generation or starts the service.
+    Stage {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Exact candidate archive named by the descriptor.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Verify and print the plan without writing anything.
+        #[arg(long)]
+        check: bool,
+        /// Confirm staging this signed candidate (required outside `--check`).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -361,6 +388,22 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 archive,
                 json,
             } => run_preview_show(&descriptor, &signature, &keys, archive.as_deref(), json),
+            PreviewCommand::Stage {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                check,
+                yes,
+            } => run_preview_stage(
+                &cli.root,
+                &descriptor,
+                &signature,
+                &keys,
+                &archive,
+                check,
+                yes,
+            ),
         },
         Command::Logs { follow, lines } => run_logs(follow, lines),
         Command::Completions { shell } => {
@@ -783,17 +826,14 @@ fn run_unquarantine(root: &Path, digest: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
-    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
-    let state = state_store(root);
-    let persisted = state.read().map_err(status_unavailable)?;
-    let requests = ApplyRequestStore::for_state(&state);
-
-    let active = store.current_reference().map_err(status_unavailable)?;
-    if json {
-        let candidate = match Catalog::open_offline(root)
-            .and_then(|catalog| catalog.persisted_authorization())
-        {
+fn status_document(
+    root: &Path,
+    persisted: &zerodeck_updater::UpdateState,
+    requests: &ApplyRequestStore,
+    active: Option<&GenerationId>,
+) -> serde_json::Value {
+    let candidate =
+        match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
             Ok(Some(release)) => serde_json::json!({
                 "version": release.version.to_string(),
                 "build_id": release.build_id,
@@ -804,32 +844,43 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
             Ok(None) => serde_json::Value::Null,
             Err(_) => serde_json::json!("unknown"),
         };
-        let pending = persisted.pending.as_ref().map(|pending| {
-            serde_json::json!({
-                "phase": phase_name(pending.phase),
-                "candidate": pending.candidate,
-                "previous": pending.previous,
-                "was_running": pending.was_running,
-            })
-        });
-        let request = match requests.read_optional() {
-            Ok(Some(request)) => serde_json::json!({
-                "kind": apply_kind_name(request.kind),
-                "generation": request.generation,
-            }),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::json!("invalid"),
-        };
-        let document = serde_json::json!({
-            "active": active,
-            "rollback": persisted.rollback_target,
-            "candidate": candidate,
-            "quarantine": persisted.quarantined,
-            "pending": pending,
-            "request": request,
-            "last_result": redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root),
-            "last_error": redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root),
-        });
+    let pending = persisted.pending.as_ref().map(|pending| {
+        serde_json::json!({
+            "phase": phase_name(pending.phase),
+            "candidate": pending.candidate,
+            "previous": pending.previous,
+            "was_running": pending.was_running,
+        })
+    });
+    let request = match requests.read_optional() {
+        Ok(Some(request)) => serde_json::json!({
+            "kind": apply_kind_name(request.kind),
+            "generation": request.generation,
+        }),
+        Ok(None) => serde_json::Value::Null,
+        Err(_) => serde_json::json!("invalid"),
+    };
+    serde_json::json!({
+        "active": active,
+        "rollback": persisted.rollback_target,
+        "candidate": candidate,
+        "quarantine": persisted.quarantined,
+        "pending": pending,
+        "request": request,
+        "last_result": redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root),
+        "last_error": redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root),
+    })
+}
+
+fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
+    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
+    let state = state_store(root);
+    let persisted = state.read().map_err(status_unavailable)?;
+    let requests = ApplyRequestStore::for_state(&state);
+
+    let active = store.current_reference().map_err(status_unavailable)?;
+    if json {
+        let document = status_document(root, &persisted, &requests, active.as_ref());
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
@@ -955,6 +1006,84 @@ fn run_preview_show(
     println!("expires: {} (unix seconds)", preview.expires);
     println!(
         "This is a development preview, not a Stable or Testing release; it cannot authorize one."
+    );
+    Ok(())
+}
+
+fn preview_release(preview: &PreviewDescriptor) -> Result<AuthorizedRelease, UpdateError> {
+    let version = Version::parse(&preview.version).map_err(|error| {
+        UpdateError::PreviewRejected(format!("preview descriptor version: {error}"))
+    })?;
+    Ok(AuthorizedRelease {
+        // The channel is only carried for the staging identity; a preview is never persisted as a
+        // channel selection and cannot authorize Stable or Testing.
+        channel: Channel::Stable,
+        version,
+        digest: GenerationId::new(&preview.digest)?,
+        size: preview.size,
+        build_id: preview.build_id.clone(),
+        min_updater: Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("workspace version is SemVer"),
+        target: format!("preview/pr-{}/{}", preview.pr, preview.digest),
+        url: None,
+    })
+}
+
+fn run_preview_stage(
+    root: &Path,
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: &Path,
+    check: bool,
+    yes: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    if preview.scope == PreviewScope::Full {
+        return Err(UpdateError::PreviewRejected(
+            "full-scope previews need a trusted controller upgrade path; only managed previews can be staged"
+                .to_owned(),
+        ));
+    }
+    let verified = verify_preview_archive(archive, &preview)?;
+    let release = preview_release(&preview)?;
+    if check {
+        println!(
+            "preview: PR #{} ({} scope) {} {}",
+            preview.pr,
+            preview.scope.as_str(),
+            preview.version,
+            preview.build_id
+        );
+        println!(
+            "would stage {} (sha256 {}, {} bytes)",
+            preview.digest, verified.digest, verified.size
+        );
+        println!("the active generation is unchanged; pass --yes to stage");
+        return Ok(());
+    }
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to stage a preview without --yes; review the plan with --check first"
+                .to_owned(),
+        ));
+    }
+    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let store = GenerationStore::new(root)?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let digest = stage_local_archive(&release, &store, archive)?;
+    println!(
+        "staged {digest} from preview PR #{} ({} {})",
+        preview.pr, preview.version, preview.build_id
+    );
+    println!(
+        "the active generation was not changed; preview activation is not enabled in this build"
     );
     Ok(())
 }
@@ -1397,6 +1526,35 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_stage_requires_an_explicit_archive() {
+        use clap::Parser as _;
+
+        let parsed = super::Cli::try_parse_from([
+            "zerodeckctl",
+            "preview",
+            "stage",
+            "--descriptor",
+            "preview.json",
+            "--signature",
+            "preview.json.sig",
+            "--archive",
+            "managed.tar.gz",
+            "--check",
+        ])
+        .expect("parse preview stage");
+        assert!(matches!(
+            parsed.command,
+            super::Command::Preview {
+                command: super::PreviewCommand::Stage {
+                    check: true,
+                    yes: false,
+                    ..
+                }
+            }
+        ));
     }
 
     #[test]

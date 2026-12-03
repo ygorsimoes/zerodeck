@@ -54,7 +54,7 @@ pub use service::{
     ACTIVATION_DEADLINE, APPLY_BUDGET, ReleaseIdentity, Systemctl, SystemctlFuture, SystemdService,
     TokioSystemctl, verify_ready,
 };
-pub use stage::{StageFault, StageLimits, stage_release, stage_release_with};
+pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, stage_release_with};
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,

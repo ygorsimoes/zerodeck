@@ -23,7 +23,7 @@ use url::Url;
 use zerodeck_core::{CheckedHttpClient, ExtractLimits, OutboundHttpPolicy};
 use zerodeck_updater::{
     AuthorizedRelease, Channel, GenerationId, GenerationStore, StageFault, StageLimits,
-    UpdateError, stage_release_with,
+    UpdateError, stage_local_archive, stage_release_with,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -961,6 +961,67 @@ async fn stage_restages_a_partial_cached_generation() {
         "the archive must be fetched again"
     );
     assert!(generation.join("bin/zerodeckd").is_file());
+}
+
+#[test]
+fn local_archive_stages_the_same_verified_generation() {
+    let dir = TestDir::new("local-archive");
+    let store = GenerationStore::new(&dir.0).expect("open generation store");
+    let release_json = manifest("0.1.2", "build-42");
+    let bytes = build_archive(&[
+        ArchiveEntry::File {
+            path: "release.json",
+            data: &release_json,
+            mode: 0o644,
+        },
+        ArchiveEntry::File {
+            path: "bin/zerodeckd",
+            data: b"#!/bin/sh\nexit 0\n",
+            mode: 0o755,
+        },
+        ArchiveEntry::File {
+            path: "python/zerodeck_py_host/__init__.py",
+            data: b"",
+            mode: 0o644,
+        },
+        ArchiveEntry::File {
+            path: "frontend/index.js",
+            data: b"export {};\n",
+            mode: 0o644,
+        },
+    ]);
+    let archive = dir.0.join("preview.tar.gz");
+    fs::write(&archive, &bytes).expect("write archive");
+    let mut release = release_for(&bytes, Url::parse("http://example.invalid/x").expect("url"));
+    release.url = None;
+
+    // A truncated local archive is rejected before extraction.
+    let short = dir.0.join("short.tar.gz");
+    fs::write(&short, &bytes[..bytes.len() - 1]).expect("write short archive");
+    assert!(matches!(
+        stage_local_archive(&release, &store, &short),
+        Err(UpdateError::SizeMismatch { .. })
+    ));
+
+    let digest = stage_local_archive(&release, &store, &archive).expect("stage local archive");
+    assert_eq!(digest, release.digest);
+    let layout = store.verify_generation(&digest).expect("verify generation");
+    assert_eq!(
+        layout.release().version(),
+        &Version::parse("0.1.2").expect("version")
+    );
+    assert!(
+        store
+            .generation_dir(&digest)
+            .join("bin/zerodeckd")
+            .is_file()
+    );
+
+    // The verified generation is reused instead of being extracted twice.
+    assert_eq!(
+        stage_local_archive(&release, &store, &archive).expect("cached"),
+        digest
+    );
 }
 
 /// Serves the archive in `pieces` equal chunks, pausing `pause` between them.

@@ -64,3 +64,23 @@ The command is read-only: it verifies the signature, the descriptor fields, the 
 archive is supplied, its exact size and SHA-256. It never stages, extracts, elevates or activates
 anything. Without a pinned preview keyring the command fails closed; enabling previews is an
 explicit operator decision.
+
+## Staging a verified candidate
+
+```bash
+zerodeckctl preview stage \
+  --descriptor preview.json \
+  --signature preview.json.sig \
+  --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
+  --check
+```
+
+`--check` verifies and prints the plan. Replacing `--check` with `--yes` extracts the archive into
+`<root>/generations/<digest>` through the same entry limits, manifest identity check and atomic
+promotion used by a downloaded release. It does **not** switch the active generation, start the
+service, or change the Stable/Testing selection, and a later GC may remove an unactivated staging
+tree.
+
+Only `managed` scope is accepted today. `full` scope fails closed because it needs the trusted
+controller upgrade and recovery path. Preview activation, sessions and return to Stable are not
+implemented in this build; they are the next step.

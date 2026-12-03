@@ -1,0 +1,73 @@
+# ZeroDeck manual archive
+
+This directory is the entry point for a ZeroDeck release archive. It contains the daemon, the
+controller, the Python worker, the frontend bundle, the systemd units and the documentation needed to
+install and recover the loader without network access.
+
+| Path | What it is |
+|---|---|
+| `bin/zerodeckd` | The loader daemon. Started by the managed unit; do not run it by hand on a managed install. |
+| `bin/zerodeckctl` | The controller: install, update, upgrade, rollback, doctor, backup, restore and uninstall. |
+| `bootstrap.sh` | The verified administrative installer used by the release installer and by manual recovery. |
+| `install.sh` | The release installer; verifies the signed manifest and both archives before invoking the bootstrap. |
+| `ZeroDeck-Install.desktop` | Opens `install.sh` from the Desktop application menu. |
+| `trusted-root.json` | The pinned channel public keys. Root-owned; never replace it with a downloaded copy outside a bootstrap. |
+| `systemd/` | The packaged units and timer. |
+| `python/` | `zerodeck-py-host`, the stdlib-only Python worker host. |
+| `frontend/` | `index.js`, `bootstrap.js` and `fallback.js` injected into Steam. |
+| `docs/` | The Steam Deck guide, the documentation map, the release runbook and the performance method. |
+| `release.json` | The version and build identity used by the daemon and the updater. |
+
+## Install
+
+The preferred path is the installer published with the release. For a manual install, verify the
+archive digests against the release page and run the packaged helper as root:
+
+```bash
+sudo ./bootstrap.sh \
+  --package zerodeck-v<version>-linux-x86_64.tar.gz \
+  --sha256 <manual-sha256> \
+  --generation zerodeck-v<version>-linux-x86_64.managed.tar.gz \
+  --generation-sha256 <managed-sha256> \
+  --start
+```
+
+`bootstrap.sh` copies the inputs into a root-only work directory, verifies those copies, validates
+both archive layouts and the shared build identity, refuses a running Decky or an unreviewed existing
+ZeroDeck install, installs a generation under `/home/.zerodeck/generations/<sha256>`, and confirms the
+authenticated `/readyz` identity before reporting success. It never creates a sudo password, never
+disables the SteamOS read-only root and never edits Steam's remote-debugging settings.
+
+## Use
+
+```bash
+sudo /home/.zerodeck/bin/zerodeckctl status
+sudo /home/.zerodeck/bin/zerodeckctl doctor
+sudo /home/.zerodeck/bin/zerodeckctl update --check-only
+sudo /home/.zerodeck/bin/zerodeckctl update --apply
+sudo /home/.zerodeck/bin/zerodeckctl rollback
+sudo /home/.zerodeck/bin/zerodeckctl uninstall
+```
+
+See [the Steam Deck guide](docs/guides/steamdeck.md) for first use, panel troubleshooting, safe mode
+and what is preserved. [docs/RELEASE.md](docs/RELEASE.md) is the maintainer runbook for publication,
+signing, conversion and recovery. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) records the measurement
+method and budgets.
+
+## Verify this download
+
+Every release publishes `SHA256SUMS.txt` and signed build-provenance attestations. Verify the
+checksum first, then the attestation:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify zerodeck-v<version>-linux-x86_64.tar.gz --repo ygorsimoes/zerodeck
+gh attestation verify zerodeck-v<version>-linux-x86_64.managed.tar.gz --repo ygorsimoes/zerodeck
+```
+
+Do not install an archive whose digest is missing from the release or whose attestation fails.
+
+## License
+
+ZeroDeck is released under the [MIT License](LICENSE). Steam, Steam Deck and SteamOS are trademarks
+of Valve Corporation. ZeroDeck is an independent project.

@@ -65,7 +65,27 @@ export ZERODECK_EXPECTED_VERSION="${expected_version}"
 export ZERODECK_EXPECTED_BUILD_ID="${expected_build_id}"
 
 # The exact bytes that would be published (or were published) must match their checksum manifest.
-validate "${archive}" "${mode}"
+# New manual archives carry the user guide and documentation map; a historical archive that predates
+# them remains valid and is reported as legacy instead of silently passing the current checks.
+current_docs=0
+if [[ "${mode}" == "manual" ]] && tar -tzf "${archive}" | grep -q '/docs/README\.md$'; then
+    current_docs=1
+    validate "${archive}" "${mode}" --current
+else
+    validate "${archive}" "${mode}"
+fi
+
+if [[ "${mode}" == "manual" && "${current_docs}" -eq 1 ]]; then
+    extract="${tmp}/docs-extract"
+    mkdir -p "${extract}"
+    tar -xzf "${archive}" -C "${extract}"
+    wrapper="$(find "${extract}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+    "${python}" "${tests_dir}/docs-links.py" check "${wrapper}" \
+        --require README.md --require docs/README.md \
+        --require docs/guides/steamdeck.md --require docs/RELEASE.md \
+        --require docs/PERFORMANCE.md --require install.sh \
+        --require ZeroDeck-Install.desktop
+fi
 
 # A manual archive built before the hardware checklist was removed still validates: unknown docs
 # are allowed, only the documented required set is enforced.

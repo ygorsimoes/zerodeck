@@ -36,6 +36,8 @@ pub struct DoctorOptions {
     pub systemd_dir: PathBuf,
     /// Plugin store that contains `plugins/`.
     pub plugins_dir: PathBuf,
+    /// Host user home used to read the Steam client channel and PID.
+    pub steam_home: PathBuf,
     /// Per-request timeout for the daemon probes.
     pub timeout: Duration,
 }
@@ -167,7 +169,10 @@ impl DoctorReport {
 
 /// Runs every read-only check and returns the report.
 pub async fn run_doctor(options: DoctorOptions) -> DoctorReport {
-    let mut checks = vec![check_update_root(&options.root)];
+    let mut checks = vec![
+        check_update_root(&options.root),
+        check_environment(&options.steam_home),
+    ];
 
     let store = GenerationStore::open_existing(&options.root);
     let active = match &store {
@@ -251,6 +256,20 @@ fn check_update_root(root: &Path) -> Check {
             format!("{} is not a directory", root.display()),
         )
     }
+}
+
+fn check_environment(home: &Path) -> Check {
+    let environment = zerodeck_platform::detect_steam_environment(home);
+    let status = if environment
+        .os
+        .as_ref()
+        .is_some_and(|release| release.id == "steamos")
+    {
+        CheckStatus::Ok
+    } else {
+        CheckStatus::Warn
+    };
+    Check::new("environment", status, environment.summary())
 }
 
 fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Check {
@@ -733,6 +752,7 @@ mod tests {
                 ready_url: fake_daemon("200 OK", "b"),
                 systemd_dir: units,
                 plugins_dir: plugins,
+                steam_home: dir.0.join("steam-home"),
                 timeout: Duration::from_secs(2),
             }));
 
@@ -757,6 +777,7 @@ mod tests {
                 ready_url: "http://127.0.0.1:1".to_owned(),
                 systemd_dir: dir.0.join("units"),
                 plugins_dir: dir.0.join("plugins"),
+                steam_home: dir.0.join("steam-home"),
                 timeout: Duration::from_millis(200),
             }));
 
@@ -805,6 +826,7 @@ mod tests {
                 ready_url: fake_daemon("200 OK", "older-build"),
                 systemd_dir: units,
                 plugins_dir: plugins,
+                steam_home: dir.0.join("steam-home"),
                 timeout: Duration::from_secs(2),
             }));
 
@@ -829,6 +851,7 @@ mod tests {
                 ready_url: "http://127.0.0.1:1".to_owned(),
                 systemd_dir: dir.0.join("units"),
                 plugins_dir: dir.0.join("plugins"),
+                steam_home: dir.0.join("steam-home"),
                 timeout: Duration::from_millis(200),
             }));
 

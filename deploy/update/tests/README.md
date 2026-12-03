@@ -1,8 +1,8 @@
 # Updater VM gate
 
 `just check-release` also exercises the release tooling without a VM: archive/package identity,
-bootstrap and publish scripts, Ed25519 channel signing and the Stable qualification gate, and
-Stable/Testing channel selection from immutable release history.
+bootstrap and publish scripts, Ed25519 channel signing, the signed install manifest and installer,
+the Stable qualification gate, and Stable/Testing channel selection from immutable release history.
 
 `vm.sh` is the disposable Linux/systemd gate for the managed loader. It boots a caller-provided
 image under QEMU with a qcow2 overlay, installs the packaged release with the shipped
@@ -107,8 +107,10 @@ For a pre-change systemd image that already has an old ZeroDeck controller, unit
 `successful-update`, `corrupt-rollback`, `unhealthy-candidate` and `hard-poweroff-during-apply`:
 install, update, offline rollback, unhealthy rollback and one crash recovery. `corrupt-rollback`
 must stay before the last two because it restores the baseline generation they start from. The
-default `full` profile adds `sigkill-apply-helper`, `reboot-during-recovery` and `second-recovery`;
-Stable qualification uses the full set.
+default `full` profile adds `sigkill-apply-helper`, `reboot-during-recovery`,
+`second-recovery` and `uninstall`; Stable qualification uses the full set. `uninstall` runs last
+because it removes the installation, then reboots to prove the daemon does not return and
+`/home/deck/homebrew` is preserved.
 
 Each scenario verifies the active `current` digest, the running `zerodeckd` executable under
 `/home/.zerodeck/generations/<digest>/bin/`, `/readyz` version/build ID, a non-empty systemd
@@ -126,6 +128,7 @@ of `current`, `last_confirmed`, absence of a pending transaction, and `zerodeck.
 | `sigkill-apply-helper` | `SIGKILL` of the independent `zerodeckctl apply` process; `ExecStopPost` recovery restores the previous generation. |
 | `reboot-during-recovery` | A guest reboot while `zerodeck-recovery.service` is running; the next boot reconciles disk state. |
 | `second-recovery` | Repeated boot/after-apply recovery passes do not change `current` or persisted state. |
+| `uninstall` | Managed units, drop-ins, timer enablement, Desktop entries, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
 
 The reboot scenario gives `zerodeck-recovery.service` a 20 s `ExecStartPre` delay so the watcher can
 observe it `activating`, and overrides the packaged 60 s `TimeoutStartSec` to 180 s: systemd applies

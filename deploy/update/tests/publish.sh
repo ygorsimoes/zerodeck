@@ -214,8 +214,12 @@ manual="zerodeck-v1.2.3-linux-x86_64.tar.gz"
 managed="zerodeck-v1.2.3-linux-x86_64.managed.tar.gz"
 printf 'manual archive fixture\n' >"${dist}/${manual}"
 printf 'managed archive fixture\n' >"${dist}/${managed}"
+printf '#!/bin/sh\nexit 0\n' >"${dist}/install.sh"
+install_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${dist}/install.sh")"
+printf '%s  install.sh\n' "${install_sha}" >"${dist}/install.sh.sha256"
+printf '[Desktop Entry]\nName=Install ZeroDeck\n' >"${dist}/ZeroDeck-Install.desktop"
 write_sums() {
-    python3 - "${dist}" "${manual}" "${managed}" <<'PY'
+    python3 - "${dist}" "${manual}" "${managed}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" <<'PY'
 import hashlib, sys
 from pathlib import Path
 dist = Path(sys.argv[1])
@@ -237,6 +241,18 @@ draft_state() {
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["draft"])' \
         "${FAKE_GH_STATE}/release.json"
 }
+
+# The installer checksum must match install.sh before anything is uploaded.
+cp "${dist}/install.sh.sha256" "${tmp}/install.sh.sha256.backup"
+printf '%064d  install.sh\n' 0 >"${dist}/install.sh.sha256"
+write_sums
+if publish >"${tmp}/bad-installer-checksum.log" 2>&1; then
+    echo "error: a stale install.sh.sha256 was accepted" >&2
+    exit 1
+fi
+grep -q "install.sh.sha256 does not match install.sh" "${tmp}/bad-installer-checksum.log"
+cp "${tmp}/install.sh.sha256.backup" "${dist}/install.sh.sha256"
+write_sums
 
 # Missing managed asset: refuse before any release mutation.
 mkdir -p "${tmp}/missing"

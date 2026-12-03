@@ -156,7 +156,19 @@ async fn handle_readyz(State(state): State<AppState>) -> Json<Value> {
 /// Reports Steam integration health separately from daemon readiness.
 async fn handle_cef_status(State(state): State<AppState>) -> Response {
     match state.cef_supervisor() {
-        Some(supervisor) => Json(supervisor.status()).into_response(),
+        Some(supervisor) => {
+            let environment = zerodeck_platform::detect_steam_environment(
+                zerodeck_platform::PlatformPaths::from_env().user_home(),
+            );
+            let mut status = serde_json::to_value(supervisor.status())
+                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+            if let Ok(environment) = serde_json::to_value(environment)
+                && let Some(object) = status.as_object_mut()
+            {
+                object.insert("environment".to_owned(), environment);
+            }
+            Json(status).into_response()
+        }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "CEF supervisor is not running",

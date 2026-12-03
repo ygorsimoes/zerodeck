@@ -41,6 +41,22 @@ export interface QamInstalledInfo {
   python_host_ready: boolean;
 }
 
+/** SteamOS data read from `os-release` by the daemon. */
+export interface QamSteamOsRelease {
+  id: string;
+  version_id?: string | null;
+  build_id?: string | null;
+  variant_id?: string | null;
+  release_type?: string | null;
+}
+
+/** Host OS and Steam client state reported alongside `/cef/status`. */
+export interface QamSteamEnvironment {
+  os?: QamSteamOsRelease | null;
+  client_channel?: string | null;
+  client_running: boolean;
+}
+
 /** Panel area. `system` holds Updates and Diagnostics and works without plugins. */
 export type QamTab = 'plugins' | 'system';
 
@@ -68,6 +84,10 @@ export interface QamViewProps {
   update?: QamUpdateStatus | null;
   /** Installed identity from the same route; absent while the daemon is unreachable. */
   installed?: QamInstalledInfo | null;
+  /** Host OS and Steam client channel from `/cef/status`. */
+  steamEnvironment?: QamSteamEnvironment | null;
+  /** Module system the injected bootstrap found: `globals`, `webpack`, `esm-unsupported` or `unknown`. */
+  steamStrategy?: string;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
   onToggleOpen: () => void;
@@ -285,6 +305,24 @@ function fact(label: string, value: string): ReactNode {
   return createElement('div', { className: 'zerodeck-qam-fact', key: label }, `${label}: ${value}`);
 }
 
+function describeSteamOs(environment: QamSteamEnvironment | null | undefined): string {
+  const release = environment?.os;
+  if (!release) return 'não detectado';
+  const name = release.id === 'steamos' ? 'SteamOS' : release.id;
+  if (release.version_id && release.build_id)
+    return `${name} ${release.version_id} (${release.build_id})`;
+  if (release.version_id) return `${name} ${release.version_id}`;
+  if (release.build_id) return `${name} build ${release.build_id}`;
+  return name;
+}
+
+function describeSteamClient(environment: QamSteamEnvironment | null | undefined): string {
+  if (!environment) return 'não detectado';
+  const channel = environment.client_channel ?? 'canal desconhecido';
+  const running = environment.client_running ? 'em execução' : 'parado';
+  return `${channel} · ${running}`;
+}
+
 function renderPlugins(props: QamViewProps, selected: QamPluginEntry | undefined): ReactNode {
   if (!selected) {
     return createElement(
@@ -473,7 +511,21 @@ function renderSystem(props: QamViewProps): ReactNode {
       { 'data-testid': 'zerodeck-diagnostics', 'aria-label': 'Diagnóstico' },
       createElement('h3', null, 'Diagnóstico'),
       fact('Daemon', installed ? `conectado · v${installed.version}` : 'indisponível'),
-      fact('Integração Steam', props.cefState),
+      fact('Sistema', describeSteamOs(props.steamEnvironment)),
+      fact('Cliente Steam', describeSteamClient(props.steamEnvironment)),
+      fact(
+        'Integração Steam',
+        props.steamStrategy && props.steamStrategy !== 'unknown'
+          ? `${props.cefState} · ${props.steamStrategy}`
+          : props.cefState,
+      ),
+      props.steamStrategy === 'esm-unsupported'
+        ? createElement(
+            'p',
+            { className: 'zerodeck-qam-error' },
+            'Este cliente Steam usa ES modules nativos. Esta versão detecta o cliente, mas ainda não inicializa o painel nele; mude para o canal Stable da Steam ou aguarde o adaptador ESM.',
+          )
+        : null,
       fact(
         'Modo seguro',
         installed ? (installed.safe_mode ? 'ativado' : 'desativado') : 'desconhecido',

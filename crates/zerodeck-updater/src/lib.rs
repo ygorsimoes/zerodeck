@@ -16,6 +16,7 @@ mod schema;
 pub mod service;
 mod stage;
 mod state;
+mod uninstall;
 mod update_check;
 
 use std::io;
@@ -51,6 +52,10 @@ pub use stage::{StageFault, StageLimits, stage_release, stage_release_with};
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+};
+pub use uninstall::{
+    CommandRunner, MANAGED_UNITS, SystemCommandRunner, UninstallOptions, UninstallOutcome,
+    UninstallPlan, execute_uninstall, lock_for_uninstall, plan_uninstall,
 };
 pub use update_check::{
     is_recordable_failure, record_failure, record_failure_best_effort, record_selection,
@@ -350,6 +355,14 @@ pub enum UpdateError {
     /// An administrative bootstrap cannot safely replace the current controller or generation.
     #[error("bootstrap refused: {0}")]
     BootstrapRefused(String),
+
+    /// A managed uninstall cannot safely continue.
+    #[error("uninstall refused: {0}")]
+    UninstallRefused(String),
+
+    /// A managed uninstall was requested without `--yes` and must print its plan first.
+    #[error("uninstall requires confirmation; rerun with `--yes` after reviewing the plan")]
+    UninstallRequiresConfirmation,
 
     /// No release is authorized by the persisted trusted metadata.
     #[error("no staged release is authorized; run `zerodeckctl update` first")]

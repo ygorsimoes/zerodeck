@@ -1,19 +1,25 @@
 # ZeroDeck loader release, publication and channel runbook
 
-This runbook is the operational contract for `zerodeckctl` releases. It covers the two release
-assets, immutable GitHub publication, the automatically signed update channels, first-install
-bootstrap, and conversion/import. Version numbers themselves belong to Release
-Please; never edit `Cargo.toml`, `.release-please-manifest.json`, `hosts/python/pyproject.toml`,
-`frontend/package.json`, or the `Dockerfile` release markers by hand.
+This runbook is the operational contract for maintainers. It covers the release assets, immutable
+GitHub publication, the automatically signed update channels, administrative bootstrap and
+conversion. Users should read the
+[Steam Deck guide](https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md) instead; it is the
+canonical page for install, update, diagnostics and uninstall on a device.
+
+Version numbers belong to Release Please; never edit `Cargo.toml`, `.release-please-manifest.json`,
+`hosts/python/pyproject.toml`, `frontend/package.json`, or the `Dockerfile` release markers by hand.
 
 ## Assets and identities
 
-Every release publishes two assets built from the same runtime image digest:
+Every release publishes the two archives, the verified installer and its checksum:
 
 | Asset | Layout | Purpose |
 |---|---|---|
-| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bootstrap.sh`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` | manual/diagnostic install and bootstrap controller payload |
+| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bootstrap.sh`, `install.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` | manual/diagnostic install and bootstrap controller payload |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | archive root exactly `release.json`, `bin/zerodeckd`, `python/`, `frontend/` | generation payload followed by `zerodeckctl update` |
+| `install.sh` | the release installer with the pinned channel public key(s) embedded | download-and-verify entry point used by `ZeroDeck-Install.desktop` |
+| `install.sh.sha256` | `install.sh` digest | the launcher verifies the downloaded script before running it |
+| `ZeroDeck-Install.desktop` | a Plasma desktop launcher for `install.sh` | the double-click path for Steam Deck Desktop Mode |
 
 `release.json` is schema `1` and contains the workspace SemVer version and the non-empty
 `ZERODECK_BUILD_ID`, which release automation sets to `<tag>-<commit-sha>`. The daemon refuses to
@@ -42,10 +48,11 @@ same test release automation runs before upload.
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
    `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
 4. **Push the image, package by digest.** The runtime image is pushed once and every later step
-   uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both assets from
-   that image and writes `SHA256SUMS.txt`.
-5. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
-   attested with GitHub build provenance.
+   uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both archives,
+   generates `install.sh`, `install.sh.sha256` and `ZeroDeck-Install.desktop`, and writes
+   `SHA256SUMS.txt` covering every published asset.
+5. **Validate before upload.** Both archives pass `just test-release-package`; the archives and the
+   installer assets are attested with GitHub build provenance.
 6. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
    the numeric release ID (from Release Please's `upload_url` or the releases list), refuses a
    published release, re-checks draft status before every asset mutation, uploads without a
@@ -144,12 +151,30 @@ exact bytes, the channel name matches, it has not expired and its `sequence` is 
 last one it accepted (replay and freeze protection). The archive is then downloaded from the release
 and must match `digest` and `size` before anything is extracted.
 
+The same signing run writes `<channel>-install.json` and its `.sig`. That document binds the manual
+archive and the managed archive to one version, build ID and tag, so the installer verifies both
+files before running `bootstrap.sh`:
+
+```json
+{
+  "schema": 1, "channel": "stable", "sequence": 7, "expires": 1767225600,
+  "version": "0.2.0", "build_id": "v0.2.0-<commit>", "tag": "v0.2.0",
+  "manual": {"name": "zerodeck-v0.2.0-linux-x86_64.tar.gz", "digest": "<sha256>", "size": 7915424},
+  "managed": {"name": "zerodeck-v0.2.0-linux-x86_64.managed.tar.gz", "digest": "<sha256>", "size": 4581975}
+}
+```
+
+Both the manual and managed archives are checked for GitHub build provenance for the same source
+commit and build identity before either document is signed. A manual archive with a different
+`release.json` build ID is refused, so the installer cannot receive a controller from another build.
+
 Signing is automatic and lives only in `.github/workflows/channels.yml`:
 
 - the private key is the `CHANNEL_SIGNING_KEY` secret of the `release-signing` environment, which is
   restricted to protected branches; no person holds it and nothing is signed on a laptop;
-- `deploy/update/sign-channel.sh` refuses to sign unless the archive digest, `release.json` identity
-  and GitHub build provenance (exact repository, signer workflow, source commit) verify;
+- `deploy/update/sign-channel.sh` refuses to sign unless both the managed and manual archive digests,
+  `release.json` identities and GitHub build provenance (exact repository, signer workflow, source
+  commit) verify; it requires `--manual` so the install manifest is never left stale;
 - Stable also requires a VM attestation for that same managed archive digest from
   `Qualify Stable` on `main`. Qualification always updates from the newest published Stable
   release that already has VM evidence; a lower-version fixture is allowed only when no previous
@@ -221,9 +246,15 @@ channel to establish replacement trust.
 
 ## First install bootstrap
 
-Obtain the two archives and `SHA256SUMS.txt` from the release and compare the archive digests with
-the release page, then run the packaged helper as root (the channel public key and the channel and
-release URLs come from the manual archive and the project's defaults):
+The release ships `install.sh` and `ZeroDeck-Install.desktop` for the normal device path. They
+download and verify the signed install manifest, both archives and the build identity, then run the
+packaged `bootstrap.sh` from a verified copy and confirm readiness. The installer refuses a running
+Decky, a port conflict and an existing installation it does not recognize.
+
+Use the packaged helper directly for recovery, offline installation or when the installer is not
+available. Obtain the two archives and `SHA256SUMS.txt` from the release, compare the digests with
+the release page, then run the helper as root (the channel public key and the channel and release
+URLs come from the manual archive and the project's defaults):
 
 ```bash
 sudo ./bootstrap.sh \
@@ -322,7 +353,8 @@ pending. An offline rollback uses the retained generation and does not consult t
 
 ```bash
 sudo zerodeckctl update --check-only
-sudo zerodeckctl update
+sudo zerodeckctl update --apply     # download, verify and activate; no-op when already current
+sudo zerodeckctl update             # explicit two-step: stage only
 sudo zerodeckctl upgrade            # stopped service: add --start for an explicit first start
 sudo zerodeckctl upgrade --channel testing   # explicit Testing opt-in
 sudo zerodeckctl status
@@ -334,9 +366,15 @@ sudo zerodeckctl rollback           # offline, retained confirmed generation
 sudo zerodeckctl recover            # reconcile an interrupted activation
 sudo zerodeckctl recover --discard-request  # clear a stale request when nothing is pending
 sudo zerodeckctl unquarantine <generation-digest>  # only after review
+sudo zerodeckctl uninstall          # confirmation; preserves ~/homebrew
 sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <digest> \
   --directory <dir> --expected-name <manifest name>  # root-only privileged plugin code
 ```
+
+`update --apply` stages the selected release and activates that exact generation. It refuses to
+activate a candidate when another operation changed the active generation or a different candidate
+was staged in between. With no newer release it exits successfully without downloading an archive or
+restarting the daemon.
 
 `doctor` prints one `ok`/`warn`/`fail` line per check and exits `1` only when a check fails. It
 covers the update root, active generation files and executable bits, pending and quarantined
@@ -395,8 +433,20 @@ version with a different digest, or a release that requires a newer controller.
 
 ## Safe uninstall
 
-ZeroDeck never owns `/home/deck/homebrew` or Decky's files. The supported removal sequence keeps
-plugin data and generations for inspection:
+ZeroDeck never owns `/home/deck/homebrew` or Decky's files. The supported sequence is the controller
+command, which prints the plan, requires confirmation (or `--yes`) and keeps plugin data and
+generations for inspection:
+
+```bash
+sudo zerodeckctl uninstall
+```
+
+The controller stops the timer first, lets an in-flight apply finish, disables and stops the daemon
+and recovery units, removes the packaged units, the keep-list entry and `/etc/zerodeck`, and renames
+the update root to `/home/.zerodeck.removed-<timestamp>`. A durable intent file makes a rerun resume
+after an interruption. `--retain <dir>` selects another retained path; `--yes` skips the prompt.
+
+If the controller is missing or unusable, the manual fallback is:
 
 ```bash
 # Stop the timer first, then let an in-flight apply finish. Its ExecStopPost may restart the
@@ -417,21 +467,21 @@ sudo mv /home/.zerodeck "/home/.zerodeck.removed-$(date +%s)"
 ```
 
 Review `zerodeckctl status` and the retained generation before deleting the moved directory. To
-reinstall, use the verified `bootstrap.sh` flow; do not recreate `/etc/zerodeck` or the units by
-hand. Deleting the moved directory is the only destructive step and is intentionally manual.
+reinstall, use the verified installer; do not recreate `/etc/zerodeck` or the units by hand. Deleting
+the moved directory is the only destructive step and is intentionally manual.
 
 ## Verification
 
 - **VM crash gate:** CI job `vm` boots the packaged release in a KVM VM (pinned Arch Linux cloud
   image) and drives update, rollback, hard poweroff, `SIGKILL` of the apply helper, port collision,
-  corrupt rollback, reboot during recovery and a second recovery pass:
+  corrupt rollback, reboot during recovery, a second recovery pass and a managed uninstall/reboot:
   `just test-updater-vm-ci dist <tag> <candidate>`, where the candidate is the exact managed archive
   built for the commit under test and the installed baseline is an older fixture. To run it against
   another image use `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`;
   it exits `77` with `skipped: no qemu/image` when the host cannot run it, and a skip is not a pass.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
-  `deploy/update/tests/sign-channel.sh`. See [`tests/README.md`](tests/README.md).
+  `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
 - **Optional on-device checks:** nothing requires a physical Steam Deck. If you choose to validate
   on one, record the Steam/SteamOS build, the digest you installed, and what you observed (update,
   offline rollback, plugin inventory, Game Mode rendering) in the pull request or release notes.

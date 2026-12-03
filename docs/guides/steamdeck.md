@@ -1,0 +1,240 @@
+# ZeroDeck on Steam Deck
+
+This is the complete user guide: install, first use, updates, recovery and removal. It assumes stock
+SteamOS on a Steam Deck. Other Linux systems work for development, but they are not the supported
+device path.
+
+> [!IMPORTANT]
+> ZeroDeck is pre-alpha. The panel is a page overlay, not the native Steam QAM tab yet. Read
+> [Compatibility](#compatibility-and-known-limits) before installing, and keep Decky Loader if you
+> need its tab today.
+
+## Before you start
+
+- **Desktop Mode:** press **STEAM**, open **Power**, then **Switch to Desktop**.
+- **Administrator access:** the installer needs one `sudo` authorization. If you never set a
+  password, Konsole asks you to create one with `passwd`; ZeroDeck never creates or changes it.
+- **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing
+  ZeroDeck. The installer refuses to continue while Decky is active and never edits Decky's files.
+- **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
+  directory on install, update, rollback and uninstall. Back it up if it matters to you:
+  `sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz`.
+
+## Install
+
+### With the installer
+
+1. Download `ZeroDeck-Install.desktop` from the
+   [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
+2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
+3. Read the summary and approve the administrator prompt. The installer downloads the signed
+   manifest and both archives into a temporary directory, verifies their SHA-256 digests and build
+   identity, then passes the verified archives and bootstrap to the root bootstrap.
+4. When it finishes, return to Gaming Mode. The installer also adds **Update ZeroDeck**,
+   **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
+
+The installer verifies the signed install manifest and both archives before it asks for
+administrator access. It downloads as your user and only calls `sudo` for the packaged bootstrap.
+
+The installer refuses to continue when:
+
+- the manifest signature is invalid, expired or belongs to another channel;
+- an archive is missing, modified or from a different build;
+- Decky Loader is active, or another process owns port `1337`;
+- the system is not x86_64 systemd Linux, or the release has no managed generation for it.
+
+Nothing is written until those checks pass. A failed start restores the previous installation and
+keeps a backup under `/home/.zerodeck/backup/`.
+
+The installer targets the stock layout: the update root at `/home/.zerodeck`, plugins and data at
+`~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
+layout; use the packaged `bootstrap.sh` and `zerodeckctl` directly, as described in the
+[release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
+
+### Install from Konsole
+
+Use this path if your release predates the installer or you prefer the terminal. Download the manual
+archive, the managed archive and `SHA256SUMS.txt` from the release, verify the digests, then run the
+packaged helper as root:
+
+```bash
+cd ~/Downloads
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf zerodeck-v<version>-linux-x86_64.tar.gz
+cd zerodeck-v<version>-linux-x86_64
+sudo ./bootstrap.sh \
+  --package ../zerodeck-v<version>-linux-x86_64.tar.gz \
+  --sha256 <manual-sha256-from-SHA256SUMS> \
+  --generation ../zerodeck-v<version>-linux-x86_64.managed.tar.gz \
+  --generation-sha256 <managed-sha256-from-SHA256SUMS> \
+  --start
+```
+
+The hashes must come from the release page or another trusted source, not from the downloaded files
+alone. The full asset and refusal contract is in the
+[release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
+
+## Open it in Gaming Mode
+
+1. Return to Gaming Mode.
+2. Press **STEAM** and look for the **ZeroDeck** button.
+3. Open **Plugins** to manage plugins, or **ZeroDeck** for updates and diagnostics.
+
+The panel is a page overlay. It is intentionally usable before the native Steam QAM tab exists.
+Escape or the close button returns focus to Steam.
+
+### The panel did not appear
+
+Run the read-only diagnosis first:
+
+```bash
+sudo /home/.zerodeck/bin/zerodeckctl doctor
+```
+
+Then match the `steam integration` line:
+
+| State | What to do |
+|---|---|
+| `active` | The panel was confirmed. If it is hidden, open the ZeroDeck button or press `Ctrl+Shift+Z`. |
+| `waiting_for_steam` | Start Steam, wait for the Gaming Mode UI, then open the panel again. |
+| `attaching`, `bootstrapping`, `backoff` | Wait a few seconds. Repeated failures enter safe mode; see [Diagnostics and recovery](#diagnostics-and-recovery). |
+| `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then run `sudo systemctl restart zerodeck` or `POST /cef/reset`. |
+| `disabled` | `ZERODECK_DISABLE_CEF=1` is set in a drop-in. Remove it and restart the service. |
+| panel reports native ES modules | This build detects that Steam client but cannot bootstrap it yet. Switch the Steam client to Stable or wait for the ESM adapter. |
+
+Logs:
+
+```bash
+sudo journalctl -u zerodeck -f
+```
+
+Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
+
+## Update, channels and rollback
+
+The default channel is **Stable**. Testing is opt-in and should be selected explicitly.
+
+```bash
+# Check only: verifies the signed channel and records the result for the panel.
+sudo /home/.zerodeck/bin/zerodeckctl update --check-only
+
+# Download, verify and activate. With no newer release this is a no-op.
+sudo /home/.zerodeck/bin/zerodeckctl update --apply
+
+# Explicit Testing opt-in.
+sudo /home/.zerodeck/bin/zerodeckctl update --check-only --channel testing
+sudo /home/.zerodeck/bin/zerodeckctl update --apply --channel testing
+
+# Offline return to the retained confirmed generation.
+sudo /home/.zerodeck/bin/zerodeckctl rollback
+```
+
+Updates are verified against the signed channel before extraction and activated by a separate
+systemd unit. The previous generation is retained for rollback. A failed candidate is quarantined and
+the previous generation is restored; rollback never needs the network.
+
+The **ZeroDeck → Updates** area in the panel is read-only. It shows the running version, the last
+signed check and whether that authorization is still valid. Installing, changing channels and
+rolling back stay explicit commands or Desktop menu actions.
+
+### Automatic checks
+
+The installer prepares a daily `zerodeck-check.timer` but does **not** enable it. If you want the
+panel to show automatic checks:
+
+```bash
+sudo systemctl enable --now zerodeck-check.timer
+```
+
+## Diagnostics and recovery
+
+`doctor` is read-only. It prints one `ok`/`warn`/`fail` line per check, including the SteamOS
+release, the Steam client channel, the active generation, systemd units, the daemon and the plugin
+store. It exits `1` only when a check fails.
+
+```bash
+sudo /home/.zerodeck/bin/zerodeckctl doctor
+sudo /home/.zerodeck/bin/zerodeckctl doctor --json   # for a support report
+sudo /home/.zerodeck/bin/zerodeckctl status
+```
+
+Safe mode starts the daemon without executing plugin backends or loading frontends. Use a systemd
+drop-in and remove it when finished:
+
+```bash
+sudo systemctl edit zerodeck.service
+# [Service]
+# Environment=ZERODECK_SAFE_MODE=1
+sudo systemctl restart zerodeck
+```
+
+An interrupted activation is reconciled automatically on the next start. If a request is left
+behind:
+
+```bash
+sudo systemctl start zerodeck-apply.service
+sudo /home/.zerodeck/bin/zerodeckctl recover
+sudo /home/.zerodeck/bin/zerodeckctl recover --discard-request   # only when nothing is pending
+```
+
+## Uninstall
+
+```bash
+sudo /home/.zerodeck/bin/zerodeckctl uninstall
+```
+
+The command prints what it will remove and asks you to type `yes`; `--yes` skips the prompt for
+automation. It waits for an in-flight activation, disables and stops the daemon and recovery units,
+removes the packaged units, their drop-ins, the Desktop menu entries, the keep-list entry and
+`/etc/zerodeck`, and renames the update root to `/home/.zerodeck.removed-<timestamp>`.
+`--retain <dir>` chooses another retained path.
+
+| Preserved | Removed or retained |
+|---|---|
+| `~/homebrew` plugins, settings and data | `/etc/systemd/system/zerodeck*.service`, `zerodeck-check.timer` |
+| Your Steam and SteamOS configuration | `/etc/zerodeck` (trusted keys and update endpoints) |
+| Decky Loader files, if installed | `/etc/atomic-update.conf.d/zerodeck.conf` |
+| The retained generations at the printed path | ZeroDeck systemd drop-ins and Desktop menu entries |
+| | The active unit and the update root (moved, not deleted) |
+
+The retained directory is the only destructive cleanup and is intentionally manual. Review it before
+deleting. To reinstall later, use the verified installer again; do not recreate `/etc/zerodeck` or
+the units by hand.
+
+## What is preserved across SteamOS updates
+
+SteamOS replaces `/usr` and only keeps allow-listed `/etc` files. The installer:
+
+- keeps the controller and generations under `/home/.zerodeck` (persistent),
+- lists its units, enablement symlinks and `/etc/zerodeck` files in
+  `/etc/atomic-update.conf.d/zerodeck.conf` when that directory exists,
+- never touches `/usr/local` or the read-only root.
+
+If a SteamOS update removes the menu entries but the service still runs, reinstall the same release;
+the installer detects the existing installation and repairs it without touching plugins or data.
+
+## Compatibility and known limits
+
+The [compatibility matrix](https://github.com/ygorsimoes/zerodeck/blob/main/docs/architecture/compatibility-matrix.md)
+is the source of truth. In short:
+
+- **Steam client Stable (Webpack):** the tested integration.
+- **Steam client Beta with native ES modules:** detected and reported, not bootstrapped yet.
+- **SteamOS Beta/Preview:** the OS version is reported; it does not by itself decide whether the
+  panel works. The Steam client is the layer that changes the UI.
+- **Plugins:** ESM and legacy plugin bundles are supported. Plugins that require the official
+  `@decky/ui` module/scope search or Steam's internal router receive a diagnostic.
+- **Native QAM tab:** not yet. The page overlay is the current surface.
+
+The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
+your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.
+
+## Getting help
+
+1. Run `sudo /home/.zerodeck/bin/zerodeckctl doctor` and keep the output.
+2. Collect `sudo journalctl -u zerodeck -n 200 --no-pager`.
+3. Open an issue with the SteamOS version, the Steam client channel, the ZeroDeck version and what
+   you expected to happen.
+
+Security reports go through [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new),
+not public issues. See [SECURITY.md](https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md).

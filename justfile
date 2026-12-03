@@ -115,6 +115,11 @@ py-test-on version:
 py-matrix:
     for v in {{ python_versions }}; do just py-test-on "$v"; done
 
+# Documentation links: relative paths, local anchors and required pages (also checks the archive set)
+[group('checks')]
+docs-links:
+    {{ dev }} just _docs-links
+
 # Release tooling tests: publish and channel-signing scripts, bootstrap and the VM harness
 [group('checks')]
 check-release:
@@ -447,12 +452,18 @@ _test-privileged:
 _release-scripts:
     bash deploy/update/tests/release-fixture.sh
     bash deploy/update/tests/release-versions.sh
+    bash deploy/update/tests/docs-links.sh
+    bash deploy/update/tests/install.sh
     bash deploy/update/tests/bootstrap.sh
     bash deploy/update/tests/publish.sh
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh
     just _test-updater-vm-selftest
+
+[private]
+_docs-links:
+    bash deploy/update/tests/docs-links.sh
 
 [private]
 _check-release-versions:

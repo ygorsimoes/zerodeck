@@ -29,6 +29,7 @@ ExecStart=/home/.zerodeck/bin/zerodeckctl exec-current --root /home/.zerodeck
 WorkingDirectory=-/home/deck/homebrew/services
 Environment=UNPRIVILEGED_PATH=/home/deck/homebrew
 Environment=PRIVILEGED_PATH=/home/deck/homebrew
+Environment=DECKY_USER_HOME=/home/deck
 Environment=RUST_LOG=info
 
 [Install]

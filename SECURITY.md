@@ -1,63 +1,82 @@
-# Security Policy
+# Security policy
 
-Security is a foundational pillar of **ZeroDeck**. Because `zerodeckd` manages privileged plugin execution, local HTTP/WebSocket endpoints, archive extraction, and Steam CEF injection, we take every vulnerability report seriously.
+Security is a foundational part of ZeroDeck. The daemon manages privileged plugin execution, local
+HTTP/WebSocket endpoints, archive extraction and Steam CEF injection, so every report is taken
+seriously.
 
-## Supported Versions
+## Supported versions
 
-During pre-1.0 (`0.x.y`) development, security fixes target the latest minor/patch release on `main`.
+During pre-1.0 (`0.x.y`) development, security fixes target the latest release and `main`.
 
 | Version | Supported |
-|---|---|
-| Latest `0.x.y` / `main` | ✅ Yes |
-| Older snapshots | ❌ No |
+|---|:---:|
+| Latest `0.x.y` / `main` | ✅ |
+| Older snapshots | ❌ |
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues or pull requests.**
+**Do not open a public issue or pull request for a security vulnerability.**
 
-Instead, report vulnerabilities privately via **[GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new)**.
+Use [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new)
+and include:
 
-Please include as much of the following as possible:
-- Affected crate, component, or route (e.g., `zerodeck-core`, `zerodeck-server`, `zerodeck-py-host`)
-- Reproduction steps or a minimal proof-of-concept
-- Potential security impact (e.g., path traversal, privilege escalation, Zip-Slip, auth/CORS bypass)
-- Suggested mitigation or patch, if available
+- the affected crate, component or route (`zerodeck-core`, `zerodeck-server`, `zerodeck-py-host`, …);
+- reproduction steps or a minimal proof of concept;
+- the potential impact (path traversal, privilege escalation, Zip-Slip, auth/CORS bypass, …);
+- a suggested mitigation or patch, if you have one.
 
-## What to Expect
+### What to expect
 
-- **Acknowledgment:** Within 72 hours of submission.
-- **Triage & Assessment:** Confirmation of scope, severity, and remediation plan.
-- **Coordinated Disclosure:** A fix is prepared, verified against regression tests, and released before public advisory details are disclosed.
+- **Acknowledgment:** within 72 hours.
+- **Triage:** confirmation of scope, severity and remediation plan.
+- **Coordinated disclosure:** a fix is prepared, verified by regression tests and released before
+  public advisory details are disclosed.
 
-## Security Design Scope
+## Security design
 
-ZeroDeck enforces defense-in-depth across the following areas. Assets, actors, trust boundaries,
-mitigations and residual risks are recorded in
-[`docs/architecture/threat-model.md`](docs/architecture/threat-model.md).
+The [threat model](docs/architecture/threat-model.md) records assets, actors, trust boundaries,
+mitigations and residual risks. This section is the short version.
 
-**In place today** (covered by tests and CI):
-- Path-jail canonicalization (`SafePath`): canonicalized paths that cannot escape their root, symlinks included (across plugin `dist/`, `assets/`, `data/`, frontend static bundles, `file://` sideloads, and `FilePicker` roots)
-- Atomic settings writes (temp file + `fsync` + rename)
-- Zip-Slip (`enclosed_name()`), symlink, size, and `UMask=0077` permission (`0755`/`0644`) checks during archive extraction, with staged atomic swaps and rollback on failed installs/upgrades
-- Fail-closed SHA-256 verification for remote plugin archives and `remote_binary` downloads (unless explicitly disabled via `developer.allow_unverified_installs`)
-- Out-of-process plugin workers with explicit `uid`/`gid` privilege dropping for plugins without the `"root"` flag
-- Root plugins only start from root-controlled trees: before every launch, including automatic restarts, a root daemon checks the plugin tree and its ancestors for uid 0 ownership, no group or world write permission, and no symlinks. The development override `--allow-unsafe-root-plugins` / `ZERODECK_ALLOW_UNSAFE_ROOT_PLUGINS` comes only from the daemon's command line or environment, never from `loader.json`.
-- Private plugin IPC over inherited `socketpair()` FDs with sanitized `env_clear()` worker environments (no predictable `/tmp` socket paths)
-- Ephemeral auth token (`X-Decky-Auth` / `?auth=`) on mutating, IPC, `/ws` and `/fetch` endpoints, compared in constant time, plus strict `https://steamloopback.host` CORS and loopback `Host` DNS-rebinding protection
-- Loopback-only listener by default: `zerodeckd` refuses to bind a non-loopback address unless started with `--allow-non-loopback` / `ZERODECK_ALLOW_NON_LOOPBACK`, because the `Host` check can be spoofed by a remote client and `/auth/token` would then hand out the token (and with it plugin installs). The container image sets the opt-in because it must bind `0.0.0.0` inside the container; publish its port on `127.0.0.1` only
-- SSRF-hardened outbound HTTP policy (`OutboundHttpPolicy` + `CheckedHttpClient`): blocks loopback and link-local/metadata addresses (including DNS-rebinding pinning, IPv4-mapped IPv6 forms, and up to 5 redirect hops), strips sensitive headers across cross-origin redirects, and blocks hop-by-hop / auth `X-Decky-Header-*` translations on `/fetch`
-- Fuzzing of the untrusted-input parsers (WebSocket frames, worker IPC, manifests, ZIP extraction): 30 s per target on every pull request and 5 min per target nightly with a persistent corpus
-- Root-only behavior (privilege drop, worker reaping on daemon death, root plugin ownership) exercised in CI by a dedicated root container with minimal capabilities
-- Supply chain: `cargo-deny` license, advisory and source policy (`deny.toml`); GitHub Actions pinned by commit SHA and audited with `zizmor`; toolchain binaries pinned by SHA-256; release images and tarballs ship with signed build-provenance attestations and an SBOM
-- CEF isolation: loopback-only debugger and WebSocket validation, a `Runtime.evaluate`-only CDP allowlist, daemon/context/attempt-bound confirmations, heartbeat expiry and safe mode that never gates `/healthz` or `/readyz`
-- QAM enable/disable/reload actions never change a plugin's `"root"` flag; privileged execution still requires the manifest flag and a root-controlled `PRIVILEGED_PATH`
+**In place and covered by tests and CI:**
 
-The default `~deck/homebrew/plugins` remains usable for unprivileged plugins. To run privileged
-plugins, the operator must configure a root-controlled `PRIVILEGED_PATH`; the daemon does not
-automatically promote existing plugins or move user data. Privileged plugin code is installed,
-replaced and removed only by the root-only `zerodeckctl adopt-plugin` command with a verified local
-archive; the authenticated UI receives `PluginAdministrationRequiredError` for those operations and
-can still enable, disable and reload adopted plugins.
+- **Path jail.** `SafePath` canonicalizes plugin static, asset, data, frontend and `FilePicker`
+  paths; served files are opened by descriptor and symlinks, directories, FIFOs and sockets are
+  rejected. Hardlinks remain outside that guarantee.
+- **Atomic writes.** Settings and state use temp file + `fsync` + rename, so a power loss cannot
+  leave truncated JSON.
+- **Archives.** Zip-Slip (`enclosed_name()`), symlink, size and permission checks (`0755`/`0644`,
+  never `0777`), staged swaps and rollback on failed installs. Remote archives and `remote_binary`
+  downloads fail closed without a valid SHA-256 unless the developer opt-in is set.
+- **Process isolation.** Plugins without the `"root"` flag run as the unprivileged host user over an
+  inherited `socketpair()` FD with a cleared environment. Root plugins start only from a root-owned,
+  non-symlinked tree checked on every launch, including restarts. The authenticated UI cannot
+  install, replace or remove privileged code; that requires the root-only `adopt-plugin` path with a
+  verified archive.
+- **Network boundaries.** The ephemeral `X-Decky-Auth` / `?auth=` token protects mutating, IPC, `/ws`
+  and `/fetch` routes and is compared in constant time. CORS is restricted to
+  `https://steamloopback.host`, the `Host` header is checked against loopback, and the daemon refuses
+  a non-loopback bind unless `--allow-non-loopback` is set. The `/fetch` proxy blocks loopback,
+  link-local and metadata addresses, including DNS rebinding, and strips sensitive headers across
+  redirects.
+- **CEF.** The debugger must be loopback, WebSocket targets must use the same host and port, only
+  `Runtime.evaluate` is allowed, confirmations are bound to the daemon instance, target and attempt,
+  heartbeats expire, and safe mode never gates `/healthz` or `/readyz`.
+- **Supply chain.** `cargo-deny` enforces the license, advisory and source policy. Actions are pinned
+  by commit SHA and audited with `zizmor`; downloaded tools are pinned by SHA-256. Releases are
+  immutable and carry signed build-provenance attestations; the container image ships an SBOM.
+  Channels are signed with ed25519 and clients pin the public keys outside the generation.
 
-**Planned** (see the [roadmap](README.md#roadmap)):
-- Native Steam QAM tab integration
+## Residual risks
+
+These are known and documented, not silently accepted:
+
+- Plugin backends are not sandboxed beyond the privilege drop; they can read and write what the
+  running user can.
+- Plugin frontends share the Steam page with the loader; a malicious frontend is a page compromise.
+- A validate-then-open race remains possible on a tree an attacker can write concurrently.
+- A local same-user process can read the token by design.
+- A timed-out call may keep running in the worker.
+- A `"root"` plugin is root; the ownership check protects the launch path, not the code's behavior.
+
+The [threat model](docs/architecture/threat-model.md) explains each one and the conditions that
+would require a design change.

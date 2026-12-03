@@ -121,9 +121,13 @@ Connection limits:
 Steam integration has its own lifecycle and never gates daemon liveness or the updater readiness contract.
 
 - `GET /cef/status` requires `X-Decky-Auth` and returns
-  `{state, reason, attempt, context, qam_ready, consecutive_failures, retry_in_ms}`. `state` is one
-  of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`, `safe_mode`, or
-  `disabled`. `/healthz` and `/readyz` keep their existing meaning in every state.
+  `{state, reason, attempt, context, qam_ready, consecutive_failures, retry_in_ms, environment}`.
+  `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
+  `safe_mode`, or `disabled`. `environment` is `{os, client_channel, client_running}`: `os` holds
+  the `os-release` fields (`id`, `version_id`, `build_id`, `variant_id`, `release_type`) when
+  readable, and `client_channel` is `stable`, `beta`, a raw value or absent. These fields explain
+  the host; they never decide whether the panel can boot. `/healthz` and `/readyz` keep their
+  existing meaning in every state.
 - `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
 - The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument

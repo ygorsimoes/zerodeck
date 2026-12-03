@@ -298,12 +298,14 @@ jobs:
         run: |
           just verify-managed-image "${IMAGE_REF}" "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
 
-      - name: Attest both release archives
+      - name: Attest both release archives and the installer
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/zerodeck-${{ steps.identity.outputs.tag }}-linux-x86_64.tar.gz
             dist/zerodeck-${{ steps.identity.outputs.tag }}-linux-x86_64.managed.tar.gz
+            dist/install.sh
+            dist/ZeroDeck-Install.desktop
 
       - name: Upload, download and verify assets on the same draft
         env:
@@ -326,7 +328,9 @@ jobs:
           set -euo pipefail
           for archive in \
             "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
-            "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"; do
+            "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
+            "dist/install.sh" \
+            "dist/ZeroDeck-Install.desktop"; do
             gh attestation verify "${archive}" \
               --repo "${GITHUB_REPOSITORY}" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-please.yml" \

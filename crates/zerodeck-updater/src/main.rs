@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,12 +15,12 @@ use url::Url;
 use zerodeck_updater::{
     APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
     Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
-    SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
-    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, prepare_bootstrap, record_failure_best_effort,
-    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
-    stage_release,
+    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, UninstallOptions,
+    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
+    bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
+    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -69,6 +70,9 @@ enum Command {
         /// Report the selected release without downloading or staging it.
         #[arg(long)]
         check_only: bool,
+        /// Stage and activate the selected release in one command (no-op when already current).
+        #[arg(long, conflicts_with = "check_only")]
+        apply: bool,
     },
     /// Request privileged activation of the staged candidate.
     Upgrade {
@@ -97,6 +101,9 @@ enum Command {
         /// Plugin store that contains `plugins/`.
         #[arg(long, env = "PRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         plugin_root: PathBuf,
+        /// Host user home used to read the Steam client channel and PID.
+        #[arg(long, env = "DECKY_USER_HOME", default_value = "/home/deck")]
+        steam_home: PathBuf,
         /// Print the report as JSON instead of one line per check.
         #[arg(long)]
         json: bool,
@@ -124,6 +131,33 @@ enum Command {
     },
     /// Request offline restoration of the retained rollback target.
     Rollback,
+    /// Remove the managed installation; plugins, settings and data stay in the plugin home.
+    Uninstall {
+        /// Skip the confirmation prompt (for automation that already reviewed the plan).
+        #[arg(long)]
+        yes: bool,
+        /// Directory that receives the retained generations (default: `<root>.removed-<time>`).
+        #[arg(long)]
+        retain: Option<PathBuf>,
+        /// Directory containing the packaged systemd units.
+        #[arg(long, default_value = "/etc/systemd/system")]
+        systemd_dir: PathBuf,
+        /// Directory containing the trusted root and update endpoints.
+        #[arg(long, default_value = "/etc/zerodeck")]
+        config_dir: PathBuf,
+        /// `SteamOS` atomic-update keep-list entry created by the installer.
+        #[arg(long, default_value = "/etc/atomic-update.conf.d/zerodeck.conf")]
+        keep_list: PathBuf,
+        /// Plugin home that is preserved (`~/homebrew`).
+        #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
+        homebrew: PathBuf,
+        /// Host user home whose Desktop menu entries should be removed.
+        #[arg(long, env = "DECKY_USER_HOME", default_value = "/home/deck")]
+        user_home: PathBuf,
+        /// systemctl executable (tests use a fake).
+        #[arg(long, default_value = "systemctl")]
+        systemctl: PathBuf,
+    },
     /// Administrative first install or conversion to an already extracted verified generation.
     Bootstrap {
         /// Generation digest extracted under the update root's `generations/` directory.
@@ -197,20 +231,27 @@ async fn main() {
 }
 
 fn exit_code(error: &UpdateError) -> i32 {
-    if matches!(error, UpdateError::StartRequired) {
-        EXIT_REQUIRES_START
-    } else {
-        1
+    match error {
+        UpdateError::StartRequired => EXIT_REQUIRES_START,
+        UpdateError::UninstallRequiresConfirmation => 2,
+        _ => 1,
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the subcommand dispatch is intentionally one match"
+)]
 async fn run(cli: Cli) -> Result<(), UpdateError> {
     match cli.command {
         Command::Update {
             channel,
             check_only,
+            apply,
         } => {
-            let result = run_update(&cli.root, &channel, check_only).await;
+            let result = run_update(&cli.root, &channel, check_only, apply)
+                .await
+                .map(|_| ());
             // The panel reads the last check; keep the command result authoritative and only record
             // a coarse catalog failure. An invalid channel name or a local problem such as a held
             // maintenance lock leaves the previous snapshot untouched.
@@ -228,8 +269,19 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             ready_url,
             systemd_dir,
             plugin_root,
+            steam_home,
             json,
-        } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root, json).await,
+        } => {
+            run_doctor_command(
+                &cli.root,
+                &ready_url,
+                &systemd_dir,
+                &plugin_root,
+                &steam_home,
+                json,
+            )
+            .await
+        }
         Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
         Command::Restore {
             homebrew,
@@ -237,6 +289,29 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             sha256,
         } => run_restore_command(&cli.root, &homebrew, &archive, &sha256).await,
         Command::Rollback => run_rollback(&cli.root).await,
+        Command::Uninstall {
+            yes,
+            retain,
+            systemd_dir,
+            config_dir,
+            keep_list,
+            homebrew,
+            user_home,
+            systemctl,
+        } => run_uninstall(
+            &cli.root,
+            &UninstallOptions {
+                root: cli.root.clone(),
+                retain,
+                systemd_dir,
+                config_dir,
+                keep_list,
+                homebrew,
+                user_home,
+                systemctl,
+            },
+            yes,
+        ),
         Command::Bootstrap {
             generation,
             convert_existing_zerodeck,
@@ -292,7 +367,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
-async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), UpdateError> {
+async fn run_update(
+    root: &Path,
+    channel: &str,
+    check_only: bool,
+    apply: bool,
+) -> Result<Option<GenerationId>, UpdateError> {
     let channel =
         Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
     fs::create_dir_all(root).map_err(|source| UpdateError::Io {
@@ -303,7 +383,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
     let state = state_store(root);
     // `Catalog::load` updates the persisted verification floor even for `--check-only`; take the
     // exclusive guard so two updates cannot interleave their catalog-state writes.
-    let _guard = acquire_maintenance_exclusive(&store)?;
+    let guard = acquire_maintenance_exclusive(&store)?;
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
     store.sweep()?;
@@ -345,7 +425,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
                 channel_name(channel)
             ),
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let Some(release) = catalog.candidate(&policy)? else {
@@ -353,7 +433,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
             "zerodeckctl: no newer {} release is available",
             channel_name(channel)
         );
-        return Ok(());
+        return Ok(None);
     };
 
     let digest = stage_release(&release, &store).await?;
@@ -363,7 +443,70 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
         release.version,
         channel_name(release.channel)
     );
+    drop(guard);
+    if apply {
+        activate_staged_release(root, channel, &digest).await?;
+    }
+    Ok(Some(digest))
+}
+
+/// Activates the generation this command just staged.
+///
+/// The apply request is validated again under the maintenance lock by the updater. This check makes
+/// the composition safe against a concurrent update that staged a different candidate between the
+/// staging step and the request: the command refuses instead of activating an unexpected generation.
+async fn activate_staged_release(
+    root: &Path,
+    channel: Channel,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    let (store, state, service) = open_runtime(root)?;
+    let outcome = if channel == Channel::Stable {
+        enqueue_upgrade(&store, &state, &service, false).await?
+    } else {
+        enqueue_upgrade_with_channel(&store, &state, &service, false, channel).await?
+    };
+    match outcome {
+        UpgradeOutcome::RequiresStart { candidate } => {
+            println!(
+                "zerodeckctl: candidate {candidate} is staged but the managed service is stopped; \
+                 start it and rerun `update --apply` (or use `upgrade --start`)"
+            );
+            Err(UpdateError::StartRequired)
+        }
+        UpgradeOutcome::Requested { request } => {
+            ensure_request_matches_or_discard(&state, &request, expected)?;
+            start_apply_and_report(&state, expected).await
+        }
+    }
+}
+
+fn ensure_request_matches_or_discard(
+    state: &StateStore,
+    request: &zerodeck_updater::ApplyRequest,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    if let Err(error) = ensure_request_matches(request, expected) {
+        // The request was written by this call; do not leave another candidate in the slot for the
+        // next apply to consume.
+        ApplyRequestStore::for_state(state).remove()?;
+        return Err(error);
+    }
     Ok(())
+}
+
+fn ensure_request_matches(
+    request: &zerodeck_updater::ApplyRequest,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    if &request.generation == expected {
+        Ok(())
+    } else {
+        Err(UpdateError::ActivationFailed(format!(
+            "another update staged {} while this command staged {expected}; rerun `update --apply`",
+            request.generation
+        )))
+    }
 }
 
 async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), UpdateError> {
@@ -393,6 +536,74 @@ async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
     let (store, state, _service) = open_runtime(root)?;
     let request = enqueue_rollback(&store, &state)?;
     start_apply_and_report(&state, &request.generation).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the plan and confirmation are one user-facing flow"
+)]
+fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(), UpdateError> {
+    if zerodeck_platform::current_process_identity().euid != 0 {
+        return Err(UpdateError::UninstallRefused(
+            "uninstall must run as root (use sudo)".to_owned(),
+        ));
+    }
+    // Serialize with update, rollback and activation. A root that does not exist has nothing to lock.
+    let _guard = lock_for_uninstall(root)?;
+    let Some(plan) = plan_uninstall(options)? else {
+        println!("zerodeckctl: no managed ZeroDeck installation was found");
+        return Ok(());
+    };
+
+    println!("zerodeckctl: uninstall plan");
+    for unit in &plan.units {
+        println!("  remove unit {}", unit.display());
+    }
+    println!("  remove config {}", plan.config_dir.display());
+    println!("  remove keep-list {}", plan.keep_list.display());
+    if let Some(retain) = &plan.retain {
+        println!("  retain generations at {}", retain.display());
+    }
+    println!(
+        "  preserve plugins, settings and data at {}",
+        plan.homebrew.display()
+    );
+    if !yes {
+        if std::io::stdin().is_terminal() {
+            print!("Type 'yes' to remove ZeroDeck: ");
+            std::io::stdout().flush().map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot prompt: {error}"))
+            })?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot read confirmation: {error}"))
+            })?;
+            if answer.trim() != "yes" {
+                println!("zerodeckctl: uninstall cancelled");
+                return Err(UpdateError::UninstallRequiresConfirmation);
+            }
+        } else {
+            println!("zerodeckctl: rerun with `--yes` to continue");
+            return Err(UpdateError::UninstallRequiresConfirmation);
+        }
+    }
+
+    let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
+    println!(
+        "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
+        outcome.removed_units, outcome.config_removed
+    );
+    if let Some(retained) = &outcome.retained {
+        println!(
+            "zerodeckctl: retained generations at {}",
+            retained.display()
+        );
+    }
+    println!(
+        "zerodeckctl: preserved plugins, settings and data at {}",
+        plan.homebrew.display()
+    );
+    Ok(())
 }
 
 #[allow(
@@ -558,6 +769,7 @@ async fn run_doctor_command(
     ready_url: &str,
     systemd_dir: &Path,
     plugin_root: &Path,
+    steam_home: &Path,
     json: bool,
 ) -> Result<(), UpdateError> {
     let report = run_doctor(DoctorOptions {
@@ -565,6 +777,7 @@ async fn run_doctor_command(
         ready_url: ready_url.to_owned(),
         systemd_dir: systemd_dir.to_path_buf(),
         plugins_dir: plugin_root.join("plugins"),
+        steam_home: steam_home.to_path_buf(),
         timeout: Duration::from_secs(2),
     })
     .await;
@@ -949,5 +1162,61 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_apply_and_check_only_conflict() {
+        use clap::Parser as _;
+
+        let parsed =
+            super::Cli::try_parse_from(["zerodeckctl", "update", "--apply", "--check-only"]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn update_apply_rejects_a_request_for_another_generation() {
+        use zerodeck_updater::{ApplyRequest, GenerationId};
+
+        let staged = GenerationId::new("a".repeat(64)).expect("staged");
+        let other = GenerationId::new("b".repeat(64)).expect("other");
+        let request = ApplyRequest::rollback(other, None);
+        let error = super::ensure_request_matches(&request, &staged)
+            .expect_err("a different generation must be refused");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::ActivationFailed(_)
+        ));
+    }
+
+    #[test]
+    fn update_apply_discards_a_mismatched_request() {
+        use zerodeck_updater::{ApplyRequest, ApplyRequestStore, GenerationId};
+
+        let root =
+            std::env::temp_dir().join(format!("zerodeck-apply-slot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("state")).expect("state dir");
+        let state = super::state_store(&root);
+        let requests = ApplyRequestStore::for_state(&state);
+        let expected = GenerationId::new("d".repeat(64)).expect("expected");
+        let other = GenerationId::new("e".repeat(64)).expect("other");
+        let request = ApplyRequest::rollback(other, None);
+        requests.enqueue(&request).expect("enqueue");
+        let error = super::ensure_request_matches_or_discard(&state, &request, &expected)
+            .expect_err("mismatch must fail");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::ActivationFailed(_)
+        ));
+        assert!(requests.read_optional().expect("read").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_apply_accepts_the_request_it_staged() {
+        use zerodeck_updater::{ApplyRequest, GenerationId};
+
+        let staged = GenerationId::new("c".repeat(64)).expect("staged");
+        let request = ApplyRequest::rollback(staged.clone(), None);
+        super::ensure_request_matches(&request, &staged).expect("matching generation");
     }
 }

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod environment;
 mod error;
 mod fs;
 #[cfg(unix)]
@@ -14,6 +15,7 @@ mod privilege;
 mod safe_path;
 mod sync;
 
+pub use environment::{detect_steam_environment, load_os_release, parse_os_release};
 pub use error::PlatformError;
 pub use fs::atomic_write;
 #[cfg(unix)]

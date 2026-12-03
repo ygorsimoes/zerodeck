@@ -165,6 +165,9 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/install.sh.sha256
+            dist/ZeroDeck-Install.desktop
           if-no-files-found: error
           retention-days: 1
 
@@ -192,6 +195,9 @@ jobs:
           path: |
             vm-baseline/*.tar.gz
             vm-baseline/SHA256SUMS.txt
+            vm-baseline/install.sh
+            vm-baseline/install.sh.sha256
+            vm-baseline/ZeroDeck-Install.desktop
           if-no-files-found: error
           retention-days: 1
 

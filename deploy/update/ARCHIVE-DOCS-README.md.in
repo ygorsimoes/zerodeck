@@ -1,0 +1,16 @@
+# ZeroDeck documentation in this archive
+
+This release archive is self-contained for installation, recovery and measurement:
+
+| Page | What it covers |
+|---|---|
+| [Steam Deck guide](guides/steamdeck.md) | Install, first use, update, rollback, diagnostics and uninstall. |
+| [Release runbook](RELEASE.md) | Publication, signing, administrative bootstrap, conversion and recovery. |
+| [Performance method](PERFORMANCE.md) | Budgets, measurement commands and how to read the numbers. |
+| [Archive README](../README.md) | Layout, install commands and download verification. |
+
+The complete documentation, including the compatibility matrix, wire protocol and security policy,
+is published at <https://github.com/ygorsimoes/zerodeck/tree/main/docs>.
+
+Use the checksums and build-provenance attestations from the release page before installing. The
+archive does not include a copy of the source tree.

@@ -254,7 +254,12 @@ def validate_managed(archive: Path, members: dict[str, tarfile.TarInfo], handle:
     return version, build_id
 
 
-def validate_manual(archive: Path, members: dict[str, tarfile.TarInfo], handle: tarfile.TarFile) -> tuple[str, str]:
+def validate_manual(
+    archive: Path,
+    members: dict[str, tarfile.TarInfo],
+    handle: tarfile.TarFile,
+    current: bool = False,
+) -> tuple[str, str]:
     top_level = {name.split("/", 1)[0] for name in members}
     if len(top_level) != 1:
         fail(f"manual archive must contain exactly one wrapper directory, found {sorted(top_level)}")
@@ -271,6 +276,14 @@ def validate_manual(archive: Path, members: dict[str, tarfile.TarInfo], handle: 
     require_file(members, f"{wrapper}/LICENSE")
     require_file(members, f"{wrapper}/README.md")
     require_file(members, f"{wrapper}/docs/RELEASE.md")
+    if current:
+        # New archives carry the user guide and the documentation map. Older releases remain valid
+        # inputs for the VM baseline and are validated without this flag.
+        require_file(members, f"{wrapper}/docs/README.md")
+        require_file(members, f"{wrapper}/docs/guides/steamdeck.md")
+        require_file(members, f"{wrapper}/docs/PERFORMANCE.md")
+        require_file(members, f"{wrapper}/install.sh", 0o755)
+        require_file(members, f"{wrapper}/ZeroDeck-Install.desktop")
     require_nonempty_tree(members, f"{wrapper}/python")
     require_nonempty_tree(members, f"{wrapper}/frontend")
     require_dir(members, f"{wrapper}/systemd")
@@ -287,13 +300,13 @@ def validate_manual(archive: Path, members: dict[str, tarfile.TarInfo], handle: 
     return version, build_id
 
 
-def validate(archive: Path, mode: str) -> tuple[str, str]:
+def validate(archive: Path, mode: str, current: bool = False) -> tuple[str, str]:
     handle, members = open_archive(archive)
     try:
         if mode == "managed":
             identity = validate_managed(archive, members, handle)
         elif mode == "manual":
-            identity = validate_manual(archive, members, handle)
+            identity = validate_manual(archive, members, handle, current=current)
         else:
             fail(f"unknown archive mode: {mode!r}")
     finally:
@@ -424,7 +437,8 @@ def main(argv: list[str]) -> int:
             archive = Path(argv[2]).resolve()
             if not archive.is_file():
                 fail(f"archive does not exist: {archive}")
-            version, build_id = validate(archive, argv[3])
+            current = len(argv) > 4 and argv[4] == "--current"
+            version, build_id = validate(archive, argv[3], current=current)
             print(f"release archive valid: {archive.name} version={version} build_id={build_id}")
             return 0
         if command == "identity":

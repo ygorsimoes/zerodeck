@@ -6,6 +6,7 @@ import {
   type QamHealthEntry,
   type QamInstalledInfo,
   type QamPluginEntry,
+  type QamSteamEnvironment,
   type QamTab,
   type QamUpdateStatus,
   QamView,
@@ -20,15 +21,28 @@ export interface QamAppProps {
   onReady?: () => void;
 }
 
-async function fetchCefState(origin: string, token: string | undefined): Promise<string> {
+interface CefSnapshot {
+  state: string;
+  environment: QamSteamEnvironment | null;
+}
+
+async function fetchCefState(origin: string, token: string | undefined): Promise<CefSnapshot> {
   try {
     const headers: Record<string, string> = token ? { 'X-Decky-Auth': token } : {};
     const response = await fetch(`${origin}/cef/status`, { headers });
-    if (!response.ok) return `unavailable (HTTP ${response.status})`;
-    const status = (await response.json()) as { state?: string };
-    return status.state ?? 'unknown';
+    if (!response.ok) {
+      return { state: `unavailable (HTTP ${response.status})`, environment: null };
+    }
+    const status = (await response.json()) as {
+      state?: string;
+      environment?: QamSteamEnvironment | null;
+    };
+    return { state: status.state ?? 'unknown', environment: status.environment ?? null };
   } catch (err: unknown) {
-    return `unavailable (${err instanceof Error ? err.message : String(err)})`;
+    return {
+      state: `unavailable (${err instanceof Error ? err.message : String(err)})`,
+      environment: null,
+    };
   }
 }
 
@@ -46,6 +60,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [selected, setSelected] = useState<string | undefined>();
   const [tab, setTab] = useState<QamTab>('plugins');
   const [cefState, setCefState] = useState('unknown');
+  const [steamEnvironment, setSteamEnvironment] = useState<QamSteamEnvironment | null>(null);
   const [health, setHealth] = useState<Record<string, QamHealthEntry>>({});
   const [update, setUpdate] = useState<QamUpdateStatus | null>(null);
   const [installed, setInstalled] = useState<QamInstalledInfo | null>(null);
@@ -131,13 +146,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (inFlight) return;
       inFlight = true;
       try {
-        const [state, entries, status] = await Promise.all([
+        const [cef, entries, status] = await Promise.all([
           fetchCefState(props.origin, props.getToken()),
           props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
           props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
         ]);
         if (cancelled) return;
-        setCefState(state);
+        setCefState(cef.state);
+        setSteamEnvironment(cef.environment);
         setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
         setUpdate(status?.update ?? null);
         setInstalled(status?.installed ?? null);
@@ -248,6 +264,8 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     selected,
     errors,
     cefState,
+    steamEnvironment,
+    steamStrategy: (globalThis as { __zerodeckSteamStrategy?: string }).__zerodeckSteamStrategy,
     tab,
     busy,
     actionError,

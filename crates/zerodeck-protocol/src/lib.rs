@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod environment;
 mod error;
 mod ipc;
 mod manifest;
@@ -9,6 +10,7 @@ pub mod release;
 pub mod update;
 mod ws;
 
+pub use environment::{SteamEnvironment, SteamOsRelease};
 pub use error::ProtocolError;
 pub use ipc::{
     PluginIpcError, PluginIpcFromWorker, PluginIpcToWorker, PluginIpcType, WorkerStartup,

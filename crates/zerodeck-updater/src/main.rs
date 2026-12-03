@@ -97,6 +97,9 @@ enum Command {
         /// Plugin store that contains `plugins/`.
         #[arg(long, env = "PRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         plugin_root: PathBuf,
+        /// Host user home used to read the Steam client channel and PID.
+        #[arg(long, env = "DECKY_USER_HOME", default_value = "/home/deck")]
+        steam_home: PathBuf,
         /// Print the report as JSON instead of one line per check.
         #[arg(long)]
         json: bool,
@@ -228,8 +231,19 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             ready_url,
             systemd_dir,
             plugin_root,
+            steam_home,
             json,
-        } => run_doctor_command(&cli.root, &ready_url, &systemd_dir, &plugin_root, json).await,
+        } => {
+            run_doctor_command(
+                &cli.root,
+                &ready_url,
+                &systemd_dir,
+                &plugin_root,
+                &steam_home,
+                json,
+            )
+            .await
+        }
         Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
         Command::Restore {
             homebrew,
@@ -558,6 +572,7 @@ async fn run_doctor_command(
     ready_url: &str,
     systemd_dir: &Path,
     plugin_root: &Path,
+    steam_home: &Path,
     json: bool,
 ) -> Result<(), UpdateError> {
     let report = run_doctor(DoctorOptions {
@@ -565,6 +580,7 @@ async fn run_doctor_command(
         ready_url: ready_url.to_owned(),
         systemd_dir: systemd_dir.to_path_buf(),
         plugins_dir: plugin_root.join("plugins"),
+        steam_home: steam_home.to_path_buf(),
         timeout: Duration::from_secs(2),
     })
     .await;

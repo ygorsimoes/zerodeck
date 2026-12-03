@@ -197,6 +197,29 @@ test('the ZeroDeck area works without plugins and reports the last check', () =>
   assert.doesNotMatch(html, /No plugins installed/);
 });
 
+test('diagnostics report SteamOS, the Steam client and an unsupported ESM client', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      installed: { version: '0.1.2', build_id: 'dev', safe_mode: false, python_host_ready: true },
+      steamEnvironment: {
+        os: { id: 'steamos', version_id: '3.9.5', build_id: '20261023.100' },
+        client_channel: 'beta',
+        client_running: true,
+      },
+      steamStrategy: 'esm-unsupported',
+      now: 1_700_000_100_000,
+    }),
+  );
+  assert.match(html, /Sistema: SteamOS 3\.9\.5 \(20261023\.100\)/);
+  assert.match(html, /Cliente Steam: beta · em execução/);
+  assert.match(html, /Integração Steam: active · esm-unsupported/);
+  assert.match(html, /ES modules nativos/);
+});
+
 test('an expired update result is never presented as current', () => {
   const html = renderToStaticMarkup(
     createElement(QamView, {

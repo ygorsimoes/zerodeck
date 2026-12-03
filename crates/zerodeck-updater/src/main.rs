@@ -13,14 +13,15 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
-    APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
-    Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, PreviewDescriptor,
-    PreviewScope, RecoveryMode, SelectionPolicy, StateStore, SystemCommandRunner, SystemdService,
-    UninstallOptions, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin,
-    apply_pending, bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback,
-    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall,
-    plan_uninstall, prepare_bootstrap, record_failure_best_effort, record_selection_best_effort,
-    recover, recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
+    APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore, AuthorizedRelease,
+    BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId,
+    GenerationStore, PreviewDescriptor, PreviewScope, RecoveryMode, SelectionPolicy, StateStore,
+    SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
+    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
+    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
+    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
     verify_preview_archive, verify_preview_files,
 };
 
@@ -301,6 +302,43 @@ enum PreviewCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Verify, stage and activate an authorized managed preview.
+    Install {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Exact candidate archive named by the descriptor.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Verify and print the plan without staging or activating.
+        #[arg(long)]
+        check: bool,
+        /// Confirm entering the preview (required outside `--check`).
+        #[arg(long)]
+        yes: bool,
+        /// Start a stopped managed service as part of activation.
+        #[arg(long)]
+        start: bool,
+    },
+    /// Leave an active preview and restore the pre-preview anchor offline.
+    Leave {
+        /// Restore the retained pre-preview generation without network access.
+        #[arg(long)]
+        offline: bool,
+        /// Confirm leaving the preview (required).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -404,6 +442,30 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 check,
                 yes,
             ),
+            PreviewCommand::Install {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                check,
+                yes,
+                start,
+            } => {
+                run_preview_install(
+                    &cli.root,
+                    &descriptor,
+                    &signature,
+                    &keys,
+                    &archive,
+                    check,
+                    yes,
+                    start,
+                )
+                .await
+            }
+            PreviewCommand::Leave { offline, yes } => {
+                run_preview_leave(&cli.root, offline, yes).await
+            }
         },
         Command::Logs { follow, lines } => run_logs(follow, lines),
         Command::Completions { shell } => {
@@ -860,6 +922,16 @@ fn status_document(
         Ok(None) => serde_json::Value::Null,
         Err(_) => serde_json::json!("invalid"),
     };
+    let preview = persisted.preview.as_ref().map(|session| {
+        serde_json::json!({
+            "pr": session.pr,
+            "version": session.version,
+            "build_id": session.build_id,
+            "digest": session.digest,
+            "anchor": session.anchor,
+            "expires": session.expires,
+        })
+    });
     serde_json::json!({
         "active": active,
         "rollback": persisted.rollback_target,
@@ -867,6 +939,7 @@ fn status_document(
         "quarantine": persisted.quarantined,
         "pending": pending,
         "request": request,
+        "preview": preview,
         "last_result": redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root),
         "last_error": redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root),
     })
@@ -933,6 +1006,19 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         ),
         Ok(None) => println!("request: none"),
         Err(_) => println!("request: invalid"),
+    }
+    match &persisted.preview {
+        Some(session) => println!(
+            "preview: pr={} version={} digest={} anchor={}",
+            session.pr,
+            session.version,
+            session.digest,
+            session
+                .anchor
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string)
+        ),
+        None => println!("preview: none"),
     }
     println!(
         "last_result: {}",
@@ -1086,6 +1172,142 @@ fn run_preview_stage(
         "the active generation was not changed; preview activation is not enabled in this build"
     );
     Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one admin flow; grouping by descriptor would not reduce the parameters"
+)]
+async fn run_preview_install(
+    root: &Path,
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: &Path,
+    check: bool,
+    yes: bool,
+    start: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    if preview.scope == PreviewScope::Full {
+        return Err(UpdateError::PreviewRejected(
+            "full-scope previews need a trusted controller upgrade path; only managed previews can be installed"
+                .to_owned(),
+        ));
+    }
+    let verified = verify_preview_archive(archive, &preview)?;
+    let release = preview_release(&preview)?;
+    if check {
+        println!(
+            "preview: PR #{} ({} scope) {} {}",
+            preview.pr,
+            preview.scope.as_str(),
+            preview.version,
+            preview.build_id
+        );
+        println!(
+            "would install {} (sha256 {}, {} bytes)",
+            preview.digest, verified.digest, verified.size
+        );
+        println!("the pre-preview generation is retained as the offline anchor");
+        return Ok(());
+    }
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to install a preview without --yes; review the plan with --check first"
+                .to_owned(),
+        ));
+    }
+    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let store = GenerationStore::new(root)?;
+    {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        stage_local_archive(&release, &store, archive)?;
+    }
+
+    let (store, state, service) = open_runtime(root)?;
+    let request = {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let persisted = state.read()?;
+        if persisted.pending.is_some() {
+            return Err(UpdateError::DuplicateTransaction);
+        }
+        if persisted.preview.is_some() {
+            return Err(UpdateError::PreviewActive);
+        }
+        let requests = ApplyRequestStore::for_state(&state);
+        if requests.read_optional()?.is_some() {
+            return Err(UpdateError::RequestPending);
+        }
+        if !service.is_active().await? && !start {
+            return Err(UpdateError::StartRequired);
+        }
+        let current = store.current_reference()?;
+        let session = preview.session(current.clone(), None, now);
+        let request = ApplyRequest::preview(release, session, current, start);
+        requests.enqueue(&request)?;
+        request
+    };
+    println!(
+        "entering preview PR #{} ({} {}); the pre-preview generation is retained offline",
+        preview.pr, preview.version, preview.build_id
+    );
+    start_apply_and_report(&state, &request.generation).await
+}
+
+async fn run_preview_leave(root: &Path, offline: bool, yes: bool) -> Result<(), UpdateError> {
+    if !offline {
+        return Err(UpdateError::PreviewRejected(
+            "leaving to a channel is not enabled in this build; use `preview leave --offline`"
+                .to_owned(),
+        ));
+    }
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to leave the preview without --yes".to_owned(),
+        ));
+    }
+    let (store, state, _service) = open_runtime(root)?;
+    let request = {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let mut persisted = state.read()?;
+        let session = persisted
+            .preview
+            .clone()
+            .ok_or(UpdateError::PreviewActive)?;
+        let anchor = session.anchor.clone().ok_or_else(|| {
+            UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
+        })?;
+        store.verify_generation(&anchor)?;
+        let current = store.current_reference()?;
+        if current.as_ref() == Some(&anchor) {
+            persisted.preview = None;
+            state.write(&persisted)?;
+            println!("already at the pre-preview generation {anchor}");
+            return Ok(());
+        }
+        if persisted.pending.is_some() {
+            return Err(UpdateError::DuplicateTransaction);
+        }
+        let requests = ApplyRequestStore::for_state(&state);
+        if requests.read_optional()?.is_some() {
+            return Err(UpdateError::RequestPending);
+        }
+        // The rollback path requires the anchor to be the retained rollback target.
+        persisted.rollback_target = Some(anchor.clone());
+        state.write(&persisted)?;
+        let request = ApplyRequest::rollback(anchor, current);
+        requests.enqueue(&request)?;
+        request
+    };
+    println!("leaving the preview and restoring the pre-preview generation");
+    start_apply_and_report(&state, &request.generation).await
 }
 
 /// Fixed journal arguments: the unit is a constant, so no user input reaches the command line and
@@ -1470,6 +1692,7 @@ fn apply_kind_name(kind: zerodeck_updater::ApplyKind) -> &'static str {
     match kind {
         zerodeck_updater::ApplyKind::Upgrade => "upgrade",
         zerodeck_updater::ApplyKind::Rollback => "rollback",
+        zerodeck_updater::ApplyKind::Preview => "preview",
     }
 }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zerodeck_platform::atomic_write_mode;
 
+use crate::preview::PreviewSession;
 use crate::{AuthorizedRelease, GenerationId, StateStore, UpdateError};
 
 /// Current on-disk [`ApplyRequest`] schema version.
@@ -24,6 +25,8 @@ pub enum ApplyKind {
     Upgrade,
     /// Restore the retained, previously confirmed offline rollback target.
     Rollback,
+    /// Enter a development preview authorized by its own signed descriptor.
+    Preview,
 }
 
 /// One privileged activation request written by `zerodeckctl` and consumed by `apply`.
@@ -41,9 +44,12 @@ pub struct ApplyRequest {
     /// The active reference the operator observed when enqueueing the request.
     #[serde(default)]
     pub expected_active: Option<GenerationId>,
-    /// Signed release metadata for an upgrade; absent for an explicit rollback.
+    /// Signed release metadata for an upgrade or preview; absent for an explicit rollback.
     #[serde(default)]
     pub release: Option<AuthorizedRelease>,
+    /// Durable preview session carried into activation.
+    #[serde(default)]
+    pub preview: Option<PreviewSession>,
     /// Whether the operator explicitly authorized starting a stopped service.
     #[serde(default)]
     pub start_service: bool,
@@ -64,6 +70,27 @@ impl ApplyRequest {
             generation: release.digest.clone(),
             expected_active,
             release: Some(release),
+            preview: None,
+            start_service,
+        }
+    }
+
+    /// Creates a request to enter a verified development preview.
+    #[must_use]
+    pub fn preview(
+        release: AuthorizedRelease,
+        session: PreviewSession,
+        expected_active: Option<GenerationId>,
+        start_service: bool,
+    ) -> Self {
+        Self {
+            schema: APPLY_REQUEST_SCHEMA,
+            id: Uuid::new_v4(),
+            kind: ApplyKind::Preview,
+            generation: release.digest.clone(),
+            expected_active,
+            release: Some(release),
+            preview: Some(session),
             start_service,
         }
     }
@@ -78,6 +105,7 @@ impl ApplyRequest {
             generation: target,
             expected_active,
             release: None,
+            preview: None,
             start_service: false,
         }
     }
@@ -91,10 +119,10 @@ impl ApplyRequest {
             )));
         }
         match self.kind {
-            ApplyKind::Upgrade => {
+            ApplyKind::Upgrade | ApplyKind::Preview => {
                 let release = self.release.as_ref().ok_or_else(|| {
                     UpdateError::InvalidApplyRequest(
-                        "an upgrade request requires signed release metadata".to_owned(),
+                        "an upgrade or preview request requires release metadata".to_owned(),
                     )
                 })?;
                 if release.digest != self.generation {
@@ -103,8 +131,34 @@ impl ApplyRequest {
                             .to_owned(),
                     ));
                 }
+                match (self.kind, &self.preview) {
+                    (ApplyKind::Preview, Some(session)) => {
+                        if session.digest != self.generation {
+                            return Err(UpdateError::InvalidApplyRequest(
+                                "the preview session digest differs from the request generation"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    (ApplyKind::Preview, None) => {
+                        return Err(UpdateError::InvalidApplyRequest(
+                            "a preview request requires a durable session".to_owned(),
+                        ));
+                    }
+                    (_, Some(_)) => {
+                        return Err(UpdateError::InvalidApplyRequest(
+                            "only a preview request may carry a preview session".to_owned(),
+                        ));
+                    }
+                    (_, None) => {}
+                }
             }
             ApplyKind::Rollback => {
+                if self.preview.is_some() {
+                    return Err(UpdateError::InvalidApplyRequest(
+                        "a rollback request must not carry a preview session".to_owned(),
+                    ));
+                }
                 if self.release.is_some() {
                     return Err(UpdateError::InvalidApplyRequest(
                         "a rollback request must not carry catalog metadata".to_owned(),

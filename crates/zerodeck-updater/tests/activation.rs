@@ -29,10 +29,10 @@ use zerodeck_updater::{
     APPLY_REQUEST_SCHEMA, ActivationCheckpoint, ActivationFault, ApplyKind, ApplyRequest,
     ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker, CATALOG_STATE_SCHEMA, Catalog,
     CatalogState, CatalogStateStore, Channel, DAEMON_UNIT, GenerationId, GenerationStore,
-    PendingTransaction, RecoveryMode, SelectionRecord, StateStore, Systemctl, SystemctlFuture,
-    SystemdService, TransactionPhase, UpdateError, UpdateState, UpgradeOutcome, apply_pending,
-    apply_pending_with, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, recover,
-    recover_with,
+    PREVIEW_SESSION_SCHEMA, PendingTransaction, PreviewScope, PreviewSession, RecoveryMode,
+    SelectionRecord, StateStore, Systemctl, SystemctlFuture, SystemdService, TransactionPhase,
+    UpdateError, UpdateState, UpgradeOutcome, apply_pending, apply_pending_with, enqueue_rollback,
+    enqueue_upgrade, enqueue_upgrade_with_channel, recover, recover_with,
 };
 
 const TOKEN: &str = "activation-test-token";
@@ -1521,6 +1521,97 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
 }
 
 #[tokio::test]
+async fn a_preview_activates_and_leave_clears_the_session() {
+    let harness = Harness::new("preview-activate").await;
+    let (base, _) = harness.add_generation('a', "0.1.3", "build-base");
+    // A preview may be numerically lower than the installed Stable; the descriptor authorizes it.
+    let (candidate, release) = harness.add_generation('b', "0.1.2", "build-preview");
+    harness.write_state(&UpdateState {
+        last_confirmed: Some(base.clone()),
+        ..UpdateState::new()
+    });
+    harness.store.switch_to(&base).expect("activate base");
+    harness.set_running(true);
+
+    let entered = now();
+    let session = PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr: 123,
+        tested_sha: "c".repeat(40),
+        scope: PreviewScope::Managed,
+        version: "0.1.2".to_owned(),
+        build_id: "build-preview".to_owned(),
+        digest: candidate.clone(),
+        anchor: Some(base.clone()),
+        anchor_channel: Some(Channel::Stable),
+        entered_at: entered,
+        expires: entered + 3_600,
+    };
+    harness.enqueue(&ApplyRequest::preview(
+        release,
+        session.clone(),
+        Some(base.clone()),
+        false,
+    ));
+    harness.apply().await.expect("preview activation");
+
+    let state = harness.read_state();
+    assert_eq!(harness.current(), Some(candidate.clone()));
+    assert_eq!(state.preview, Some(session));
+    assert_eq!(state.rollback_target, Some(base.clone()));
+    // GC must keep the pre-preview anchor even after the rollback target rotates later.
+    harness.store.gc(&state, &[]).expect("collect");
+    assert!(harness.store.generation_dir(&base).is_dir());
+
+    // Returning to the anchor is an ordinary rollback and leaves the preview session.
+    harness.enqueue(&ApplyRequest::rollback(base.clone(), Some(candidate)));
+    harness.apply().await.expect("leave preview");
+    let state = harness.read_state();
+    assert_eq!(harness.current(), Some(base));
+    assert!(state.preview.is_none());
+}
+
+#[tokio::test]
+async fn an_expired_preview_never_activates() {
+    let harness = Harness::new("preview-expired").await;
+    let (base, _) = harness.add_generation('a', "0.1.3", "build-base");
+    let (candidate, release) = harness.add_generation('b', "0.1.4", "build-preview");
+    harness.write_state(&UpdateState {
+        last_confirmed: Some(base.clone()),
+        ..UpdateState::new()
+    });
+    harness.store.switch_to(&base).expect("activate base");
+    harness.set_running(true);
+
+    let entered = now();
+    let session = PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr: 124,
+        tested_sha: "d".repeat(40),
+        scope: PreviewScope::Managed,
+        version: "0.1.4".to_owned(),
+        build_id: "build-preview".to_owned(),
+        digest: candidate.clone(),
+        anchor: Some(base.clone()),
+        anchor_channel: None,
+        entered_at: entered - 100,
+        expires: entered - 1,
+    };
+    harness.enqueue(&ApplyRequest::preview(
+        release,
+        session,
+        Some(base.clone()),
+        false,
+    ));
+    let error = harness.apply().await.expect_err("expired preview");
+    assert!(
+        matches!(error, UpdateError::PreviewRejected(_)),
+        "{error:?}"
+    );
+    assert_eq!(harness.current(), Some(base));
+}
+
+#[tokio::test]
 async fn upgrade_requires_start_for_a_first_install() {
     let harness = Harness::new("first-install").await;
     let (candidate, candidate_release) = harness.add_generation('b', "2.0.0", "build-new");
@@ -1709,6 +1800,7 @@ async fn malformed_apply_requests_are_rejected_without_stopping() {
         generation: previous.clone(),
         expected_active: Some(previous.clone()),
         release: None,
+        preview: None,
         start_service: true,
     };
     fs::write(
@@ -2146,6 +2238,7 @@ async fn duplicate_pending_transaction_is_rejected_without_touching_the_service(
             was_running: true,
             start_attempted: true,
             rollback_target: None,
+            preview: None,
         }),
         ..UpdateState::new()
     });
@@ -2425,6 +2518,7 @@ fn recover_discards_a_stale_request_only_without_a_pending_transaction() {
         generation,
         expected_active: None,
         release: None,
+        preview: None,
         start_service: false,
     };
     requests.write(&request).expect("seed stale request");
@@ -2453,6 +2547,7 @@ fn recover_discards_a_stale_request_only_without_a_pending_transaction() {
         was_running: false,
         start_attempted: false,
         rollback_target: None,
+        preview: None,
     });
     state.write(&pending_state).expect("write pending state");
     requests.write(&request).expect("seed request");
@@ -2761,6 +2856,7 @@ async fn first_install_pre_start_interruption_does_not_quarantine() {
             was_running: false,
             start_attempted: false,
             rollback_target: None,
+            preview: None,
         }),
         ..UpdateState::new()
     });

@@ -136,6 +136,7 @@ pub fn prepare_bootstrap(
         was_running: false,
         start_attempted: false,
         rollback_target: rollback_target.clone(),
+        preview: None,
     };
     persisted.pending = Some(transaction.clone());
     state.write(&persisted)?;

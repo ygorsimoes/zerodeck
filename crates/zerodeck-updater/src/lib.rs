@@ -45,8 +45,9 @@ pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
-    PreviewDescriptor, PreviewScope, VerifiedPreviewArchive, is_expired, verify_preview_archive,
-    verify_preview_descriptor, verify_preview_files,
+    PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
+    VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
+    verify_preview_files,
 };
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};
@@ -161,6 +162,12 @@ pub enum UpdateError {
     /// A development preview descriptor or archive failed verification.
     #[error("preview rejected: {0}")]
     PreviewRejected(String),
+
+    /// A development preview session is active and must be left explicitly.
+    #[error(
+        "a development preview is active; use `preview leave` before changing channels or rolling back"
+    )]
+    PreviewActive,
 
     /// The channel document is malformed or names a different channel.
     #[error("invalid channel document: {0}")]

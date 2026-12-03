@@ -17,8 +17,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::UpdateError;
 use crate::catalog::{parse_trusted_keys, signature_matches};
+use crate::{Channel, GenerationId, UpdateError};
 
 /// Schema of a preview descriptor document.
 pub const PREVIEW_DESCRIPTOR_SCHEMA: u32 = 1;
@@ -81,6 +81,70 @@ pub struct PreviewDescriptor {
     pub size: u64,
     /// Unix seconds after which the descriptor cannot start a new activation.
     pub expires: u64,
+}
+
+/// Schema of a durable preview session.
+pub const PREVIEW_SESSION_SCHEMA: u32 = 1;
+
+/// Durable record of an entered preview, kept until the operator leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSession {
+    /// Session schema.
+    pub schema: u32,
+    /// Pull request the candidate came from.
+    pub pr: u64,
+    /// Commit CI actually tested.
+    pub tested_sha: String,
+    /// What the preview may replace.
+    pub scope: PreviewScope,
+    /// Candidate version.
+    pub version: String,
+    /// Candidate build identity.
+    pub build_id: String,
+    /// Installed preview generation.
+    pub digest: GenerationId,
+    /// Generation that was confirmed before entering the preview. Kept out of GC.
+    pub anchor: Option<GenerationId>,
+    /// Channel the anchor belonged to, when known.
+    #[serde(default)]
+    pub anchor_channel: Option<Channel>,
+    /// Unix seconds when the preview was entered.
+    pub entered_at: u64,
+    /// Descriptor expiry; an expired session cannot start a new activation.
+    pub expires: u64,
+}
+
+impl PreviewDescriptor {
+    /// Builds the durable session for this descriptor.
+    #[must_use]
+    pub fn session(
+        &self,
+        anchor: Option<GenerationId>,
+        anchor_channel: Option<Channel>,
+        entered_at: u64,
+    ) -> PreviewSession {
+        PreviewSession {
+            schema: PREVIEW_SESSION_SCHEMA,
+            pr: self.pr,
+            tested_sha: self.tested_sha.clone(),
+            scope: self.scope,
+            version: self.version.clone(),
+            build_id: self.build_id.clone(),
+            digest: GenerationId::new(&self.digest).expect("validated descriptor digest"),
+            anchor,
+            anchor_channel,
+            entered_at,
+            expires: self.expires,
+        }
+    }
+}
+
+impl PreviewSession {
+    /// Whether the session's authorization can still start a new activation.
+    #[must_use]
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires <= now
+    }
 }
 
 /// Archive bytes that matched a descriptor.

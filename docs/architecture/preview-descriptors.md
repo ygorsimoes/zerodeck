@@ -82,5 +82,38 @@ service, or change the Stable/Testing selection, and a later GC may remove an un
 tree.
 
 Only `managed` scope is accepted today. `full` scope fails closed because it needs the trusted
-controller upgrade and recovery path. Preview activation, sessions and return to Stable are not
-implemented in this build; they are the next step.
+controller upgrade and recovery path.
+
+## Entering and leaving a preview
+
+```bash
+zerodeckctl preview install \
+  --descriptor preview.json \
+  --signature preview.json.sig \
+  --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
+  --check
+```
+
+`preview install --check` verifies and prints the plan. With `--yes` it stages the exact archive,
+records a durable `PreviewSession` (PR, tested commit, scope, build, digest, expiry and the
+pre-preview **anchor**) and requests activation through the same apply unit, readiness check and
+crash recovery as a channel upgrade. The anchor is kept out of garbage collection even after
+several previews.
+
+While a session is active, ordinary `update`, `upgrade` and `rollback` refuse with `PreviewActive`.
+A preview may be numerically older than the installed Stable; the signed descriptor is the
+authorization, and the normal downgrade checks do not apply to it. The signed channel selection is
+never rewritten by entering a preview.
+
+```bash
+zerodeckctl preview leave --offline --yes
+```
+
+This restores the retained pre-preview anchor without network access. Confirming the anchor clears
+the session. Leaving to a freshly verified channel is not enabled in this build: `preview leave`
+requires `--offline`, and users who want to follow Stable again should leave offline and then run a
+normal update.
+
+A failed preview trial is rolled back by the existing activation quarantine/recovery path; the
+session record is only written when the candidate confirms. Descriptors expire, and an expired
+session cannot start a new activation.

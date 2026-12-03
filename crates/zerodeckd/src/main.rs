@@ -904,6 +904,7 @@ mod tests {
         let status = |state: &str, reason: Option<&str>| CefStatus {
             state: state.to_owned(),
             reason: reason.map(str::to_owned),
+            reason_code: None,
             attempt: None,
             context: None,
             qam_ready: false,

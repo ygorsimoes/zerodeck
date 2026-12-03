@@ -1,4 +1,5 @@
-import { installSteamGlobalsDetailed } from './steam-globals.ts';
+import { reportBootstrap } from './cef-report.ts';
+import { installSteamGlobalsWithEsm } from './steam-globals.ts';
 
 interface BootstrapState {
   status: 'pending' | 'loading' | 'failed' | 'active';
@@ -46,23 +47,53 @@ function setStatus(status: BootstrapState['status']): void {
   }
 }
 
-// The injected page bootstrap reuses only an active mount, so this module runs once per attempt.
-// A retry tears the previous loader down through `zerodeck:bootstrap-retry` before loading a fresh
-// `index.js?cef_attempt=...`.
-const steam = installSteamGlobalsDetailed();
-const steamScope = globalThis as { __zerodeckSteamStrategy?: string };
-steamScope.__zerodeckSteamStrategy = steam.strategy;
-if (steam.ok) {
-  setStatus('loading');
-  loadModule('index.js', 'index');
-} else {
+/** Shows the dependency-free fallback banner and lets the page record the failure. */
+function fail(reason: string, strategy: string): void {
   setStatus('failed');
-  const message = `ZeroDeck could not start the plugin loader: ${steam.reason ?? 'Steam integration is unavailable'}.`;
+  const message = `ZeroDeck could not start the plugin loader: ${reason}.`;
   console.error(`[ZeroDeck] ${message}`);
   window.dispatchEvent(
     new CustomEvent('zerodeck:bootstrap-error', {
-      detail: { message, strategy: steam.strategy },
+      detail: { message, strategy },
     }),
   );
   loadModule('fallback.js', 'fallback');
 }
+
+// The injected page bootstrap reuses only an active mount, so this module runs once per attempt.
+// A retry tears the previous loader down through `zerodeck:bootstrap-retry` before loading a fresh
+// `index.js?cef_attempt=...`.
+async function boot(): Promise<void> {
+  const steam = await installSteamGlobalsWithEsm();
+  const steamScope = globalThis as { __zerodeckSteamStrategy?: string };
+  steamScope.__zerodeckSteamStrategy = steam.strategy;
+
+  if (steam.ok) {
+    setStatus('loading');
+    // The panel confirms `ready` only after React commits; this report explains the runtime first.
+    void reportBootstrap(base, injected, { outcome: 'ready', strategy: steam.strategy });
+    loadModule('index.js', 'index');
+    return;
+  }
+
+  const reason = steam.reason ?? 'Steam integration is unavailable';
+  // A native ES module client is a recognized runtime this build cannot bootstrap. It is reported
+  // as incompatible so the daemon does not mistake it for repeated crashes. Any other failure keeps
+  // the normal backoff/safe-mode policy.
+  if (steam.strategy === 'esm') {
+    void reportBootstrap(base, injected, {
+      outcome: 'incompatible',
+      strategy: steam.strategy,
+      reason,
+    });
+  } else {
+    void reportBootstrap(base, injected, {
+      outcome: 'failed',
+      strategy: steam.strategy,
+      reason,
+    });
+  }
+  fail(reason, steam.strategy);
+}
+
+void boot();

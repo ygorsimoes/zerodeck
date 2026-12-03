@@ -35,7 +35,7 @@ test('detects an ES module Steam client without pretending it is Webpack', () =>
   const environment = detectSteamEnvironment(scopeWith(true, false));
   assert.equal(environment.mode, 'esm');
   assert.equal(environment.hasEsmLibrary, true);
-  assert.equal(selectBootstrapStrategy(environment), 'esm-unsupported');
+  assert.equal(selectBootstrapStrategy(environment), 'esm');
 });
 
 test('prefers preinstalled React globals over client detection', () => {
@@ -52,7 +52,7 @@ test('reports a bounded reason for an ES module client instead of a Webpack-only
     scopeWith(true, false) as Parameters<typeof installSteamGlobalsDetailed>[0],
   );
   assert.equal(result.ok, false);
-  assert.equal(result.strategy, 'esm-unsupported');
+  assert.equal(result.strategy, 'esm');
   assert.match(result.reason ?? '', /ES module/);
   assert.doesNotMatch(result.reason ?? '', /webpackChunksteamui/);
 });

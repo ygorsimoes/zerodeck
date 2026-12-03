@@ -91,7 +91,9 @@ The important consequences:
 
 - **Daemon API:** every mutating route requires the ephemeral token; browser origins other than
   Steam's are rejected; non-loopback `Host` values are rejected; the daemon refuses to bind a
-  non-loopback address unless `--allow-non-loopback` is set explicitly.
+  non-loopback address unless `--allow-non-loopback` is set explicitly. A CEF bootstrap report is
+  accepted only for the daemon instance, target and attempt the supervisor created, and its text is
+  capped at 200 characters, so a page cannot overwrite another attempt's diagnosis.
 - **Plugin files:** every served path and picker listing resolves inside a canonicalized root;
   served bytes and metadata come from the descriptor opened through the jail; the installer swaps a
   fully validated staging tree, journals the replacement and records its artifact digest.

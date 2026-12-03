@@ -11,8 +11,8 @@ use crate::{CdpTabDescriptor, CefError, is_gamepadui_tab, is_loopback_ws_url};
 /// Public snapshot of the Steam integration, independent from daemon health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CefStatus {
-    /// Machine phase: `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
-    /// `safe_mode`, or `disabled`.
+    /// Machine phase: `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,
+    /// `backoff`, `safe_mode`, or `disabled`.
     pub state: String,
     /// Most recent reason for the current phase, when one exists.
     pub reason: Option<String>,
@@ -26,6 +26,88 @@ pub struct CefStatus {
     pub consecutive_failures: usize,
     /// Milliseconds until the next automatic attempt while in `backoff`.
     pub retry_in_ms: Option<u64>,
+    /// What the injected bootstrap reported about the page runtime.
+    #[serde(default)]
+    pub client: CefClientStatus,
+}
+
+/// Runtime capability reported by the injected page bootstrap.
+///
+/// An incompatible client is a stable property of that Steam page, not a loader crash: it is kept
+/// apart from the failure budget so the panel is not hidden behind safe mode while waiting for a
+/// client update that finally exposes the React runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CefClientStatus {
+    /// `unknown`, `ready` or `incompatible`.
+    pub runtime: String,
+    /// Bootstrap strategy: `globals`, `webpack`, `esm` or `unknown`.
+    pub strategy: Option<String>,
+    /// Bounded explanation when the runtime cannot start the loader.
+    pub reason: Option<String>,
+}
+
+impl Default for CefClientStatus {
+    fn default() -> Self {
+        Self {
+            runtime: "unknown".to_owned(),
+            strategy: None,
+            reason: None,
+        }
+    }
+}
+
+impl CefClientStatus {
+    fn incompatible(report: &BootstrapReport) -> Self {
+        Self {
+            runtime: "incompatible".to_owned(),
+            strategy: bounded(report.strategy.clone()),
+            reason: bounded(report.reason.clone()),
+        }
+    }
+
+    fn ready(report: &BootstrapReport) -> Self {
+        Self {
+            runtime: "ready".to_owned(),
+            strategy: bounded(report.strategy.clone()),
+            reason: None,
+        }
+    }
+}
+
+/// Outcome the injected bootstrap reports for one injection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapOutcome {
+    /// React and the loader module started.
+    Ready,
+    /// The page exposes a module system this build cannot bootstrap.
+    Incompatible,
+    /// The page looked bootstrappable but the loader could not start.
+    Failed,
+}
+
+/// Bootstrap report bound to one daemon instance, CEF target and attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapReport {
+    /// Daemon instance that created the attempt.
+    pub instance: String,
+    /// CEF target the bootstrap ran in.
+    pub context: String,
+    /// Attempt id carried by the injected bootstrap.
+    pub attempt: String,
+    /// Result of the bootstrap attempt.
+    pub outcome: BootstrapOutcome,
+    /// Detected strategy, when one exists.
+    #[serde(default)]
+    pub strategy: Option<String>,
+    /// Explanation for `incompatible` or `failed`.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Caps diagnostic text so a page cannot grow the supervisor state or logs without bound.
+fn bounded(value: Option<String>) -> Option<String> {
+    value.map(|value| value.chars().take(200).collect())
 }
 
 /// Confirmation sent by the injected frontend for one specific injection attempt.
@@ -59,6 +141,10 @@ pub struct CefTiming {
     pub heartbeat_timeout: Duration,
     pub retry_base: Duration,
     pub retry_max: Duration,
+    /// How long an incompatible client waits before the supervisor probes the page again. A Steam
+    /// update or page reload can expose a runtime the previous probe did not see; the probe never
+    /// consumes the failure budget.
+    pub incompatible_probe: Duration,
     pub failure_window: Duration,
     pub failures_before_safe_mode: usize,
 }
@@ -71,6 +157,7 @@ impl Default for CefTiming {
             heartbeat_timeout: Duration::from_secs(30),
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
+            incompatible_probe: Duration::from_secs(60),
             failure_window: Duration::from_secs(60),
             failures_before_safe_mode: 3,
         }
@@ -83,6 +170,9 @@ pub(crate) enum Phase {
     Attaching,
     Bootstrapping,
     Active,
+    /// The page runtime cannot start this loader build. Probed again on context change or after
+    /// the configured interval, without consuming the failure budget.
+    Incompatible,
     Backoff,
     SafeMode,
     Disabled,
@@ -95,6 +185,7 @@ impl Phase {
             Self::Attaching => "attaching",
             Self::Bootstrapping => "bootstrapping",
             Self::Active => "active",
+            Self::Incompatible => "incompatible",
             Self::Backoff => "backoff",
             Self::SafeMode => "safe_mode",
             Self::Disabled => "disabled",
@@ -119,6 +210,8 @@ pub(crate) struct CefMachine {
     reason: Option<String>,
     attempt: Option<InjectionAttempt>,
     qam_ready: bool,
+    client: CefClientStatus,
+    next_probe_at: Option<Instant>,
     failures: VecDeque<Instant>,
     next_retry_at: Option<Instant>,
     next_discovery_at: Instant,
@@ -140,6 +233,8 @@ impl CefMachine {
             reason: None,
             attempt: None,
             qam_ready: false,
+            client: CefClientStatus::default(),
+            next_probe_at: None,
             failures: VecDeque::new(),
             next_retry_at: None,
             next_discovery_at: now,
@@ -160,6 +255,7 @@ impl CefMachine {
             retry_in_ms: self.next_retry_at.map(|retry| {
                 u64::try_from(retry.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
             }),
+            client: self.client.clone(),
         }
     }
 
@@ -184,8 +280,82 @@ impl CefMachine {
             self.qam_ready = true;
             self.reason = None;
             self.confirm_deadline = None;
+            if self.client.runtime != "ready" {
+                "ready".clone_into(&mut self.client.runtime);
+            }
         } else if self.phase == Phase::Bootstrapping {
             self.reason = Some("bundle connected; waiting for QAM mount".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Records the runtime outcome reported by the injected bootstrap.
+    ///
+    /// An `incompatible` outcome is a property of the page, not a loader failure: it does not touch
+    /// the failure budget and is retried only on a context change or after `incompatible_probe`.
+    /// Reports from an older attempt are stale. A report that arrives after the panel is already
+    /// active is ignored, so a late or duplicated message can never downgrade a healthy mount.
+    pub(crate) fn report_bootstrap(
+        &mut self,
+        report: &BootstrapReport,
+        now: Instant,
+    ) -> Result<(), CefError> {
+        let Some(attempt) = &self.attempt else {
+            return Err(CefError::StaleConfirmation);
+        };
+        if attempt.instance != report.instance
+            || attempt.context != report.context
+            || attempt.attempt != report.attempt
+        {
+            return Err(CefError::StaleConfirmation);
+        }
+
+        match self.phase {
+            Phase::Active => {
+                // A confirmation already proved the page healthy; only a `ready` repeat is useful.
+                if report.outcome == BootstrapOutcome::Ready && self.client.runtime != "ready" {
+                    self.client = CefClientStatus::ready(report);
+                }
+                return Ok(());
+            }
+            Phase::Incompatible => {
+                // Duplicated incompatible reports from the same page are idempotent.
+                if report.outcome == BootstrapOutcome::Incompatible
+                    && self.client == CefClientStatus::incompatible(report)
+                {
+                    return Ok(());
+                }
+                return Err(CefError::StaleConfirmation);
+            }
+            Phase::Bootstrapping => {}
+            _ => return Err(CefError::StaleConfirmation),
+        }
+
+        match report.outcome {
+            BootstrapOutcome::Ready => {
+                self.client = CefClientStatus::ready(report);
+            }
+            BootstrapOutcome::Incompatible => {
+                self.client = CefClientStatus::incompatible(report);
+                self.phase = Phase::Incompatible;
+                self.reason = None;
+                self.qam_ready = false;
+                self.confirm_deadline = None;
+                self.last_heartbeat = None;
+                self.injection_in_flight = false;
+                self.next_retry_at = None;
+                self.next_probe_at = Some(now + self.timing.incompatible_probe);
+            }
+            BootstrapOutcome::Failed => {
+                self.client = CefClientStatus {
+                    runtime: "unknown".to_owned(),
+                    strategy: bounded(report.strategy.clone()),
+                    reason: bounded(report.reason.clone()),
+                };
+                let reason = bounded(report.reason.clone())
+                    .unwrap_or_else(|| "frontend bootstrap failed".to_owned());
+                self.record_failure(reason, now);
+            }
         }
         Ok(())
     }
@@ -214,6 +384,8 @@ impl CefMachine {
         self.reason = Some(reason.into());
         self.attempt = None;
         self.qam_ready = false;
+        self.client = CefClientStatus::default();
+        self.next_probe_at = None;
         self.confirm_deadline = None;
         self.last_heartbeat = None;
         self.injection_in_flight = false;
@@ -228,6 +400,8 @@ impl CefMachine {
             self.failures.clear();
             self.attempt = None;
             self.qam_ready = false;
+            self.client = CefClientStatus::default();
+            self.next_probe_at = None;
             self.last_heartbeat = None;
             self.next_retry_at = None;
             self.next_discovery_at = now;
@@ -240,12 +414,21 @@ impl CefMachine {
     }
 
     pub(crate) fn on_discovery_error(&mut self, error: &str, now: Instant) {
+        if self.phase == Phase::Incompatible {
+            // Keep the runtime diagnosis; a transient debugger error must not replace it.
+            self.next_probe_at = Some(now + self.timing.poll_interval);
+            return;
+        }
         self.reason = Some(format!("Steam CEF debugger unavailable: {error}"));
         match self.phase {
             Phase::WaitingForSteam | Phase::Active | Phase::Bootstrapping => {
                 self.next_discovery_at = now + self.timing.poll_interval;
             }
-            Phase::Attaching | Phase::Backoff | Phase::SafeMode | Phase::Disabled => {}
+            Phase::Attaching
+            | Phase::Incompatible
+            | Phase::Backoff
+            | Phase::SafeMode
+            | Phase::Disabled => {}
         }
     }
 
@@ -262,11 +445,16 @@ impl CefMachine {
         });
 
         let Some(tab) = candidate else {
-            if matches!(self.phase, Phase::Active | Phase::Bootstrapping) {
+            if matches!(
+                self.phase,
+                Phase::Active | Phase::Bootstrapping | Phase::Incompatible
+            ) {
                 self.phase = Phase::WaitingForSteam;
                 self.reason = Some("GamepadUI context is gone".to_owned());
                 self.attempt = None;
                 self.qam_ready = false;
+                self.client = CefClientStatus::default();
+                self.next_probe_at = None;
                 self.confirm_deadline = None;
             } else if self.phase == Phase::WaitingForSteam {
                 self.reason = None;
@@ -278,6 +466,21 @@ impl CefMachine {
         let Some(websocket_url) = tab.websocket_debugger_url.clone() else {
             return;
         };
+
+        if self.phase == Phase::Incompatible {
+            let same_context = self.attempt.as_ref().is_some_and(|attempt| {
+                attempt.context == tab.id && attempt.websocket_url == websocket_url
+            });
+            let probe_due = self.next_probe_at.is_none_or(|probe| now >= probe);
+            if same_context && !probe_due {
+                self.next_discovery_at = now + self.timing.poll_interval;
+                return;
+            }
+            // The page may have been reloaded or replaced by a client update. Forget the previous
+            // diagnosis and probe this context again with a fresh attempt.
+            self.client = CefClientStatus::default();
+            self.next_probe_at = None;
+        }
 
         if let Some(attempt) = &self.attempt
             && attempt.context == tab.id
@@ -373,6 +576,14 @@ impl CefMachine {
                     Decision::Wait(self.next_discovery_at.saturating_duration_since(now))
                 }
             }
+            Phase::Incompatible => {
+                let due = self.next_probe_at.unwrap_or(now);
+                if now >= due {
+                    Decision::Discover
+                } else {
+                    Decision::Wait(due.saturating_duration_since(now))
+                }
+            }
             Phase::Backoff => {
                 let retry = self.next_retry_at.unwrap_or(now);
                 if now >= retry {
@@ -435,7 +646,10 @@ impl CefMachine {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CefConfirmation, CefMachine, CefTiming, Decision, InjectionAttempt, Phase};
+    use super::{
+        BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefMachine, CefTiming,
+        Decision, InjectionAttempt, Phase,
+    };
     use crate::{CdpTabDescriptor, CefError};
 
     fn tab(id: &str) -> CdpTabDescriptor {
@@ -707,5 +921,196 @@ mod tests {
             machine.status(heartbeat_at + Duration::from_secs(5)).state,
             Phase::Active.as_str()
         );
+    }
+
+    fn report(
+        attempt: &InjectionAttempt,
+        outcome: BootstrapOutcome,
+        reason: Option<&str>,
+    ) -> BootstrapReport {
+        BootstrapReport {
+            instance: attempt.instance.clone(),
+            context: attempt.context.clone(),
+            attempt: attempt.attempt.clone(),
+            outcome,
+            strategy: Some("esm".to_owned()),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn incompatible_runtime_is_reported_without_consuming_the_failure_budget() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+
+        machine
+            .report_bootstrap(
+                &report(
+                    &attempt,
+                    BootstrapOutcome::Incompatible,
+                    Some("Steam uses native ES modules"),
+                ),
+                now,
+            )
+            .expect("report");
+
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::Incompatible.as_str());
+        assert_eq!(status.client.runtime, "incompatible");
+        assert_eq!(
+            status.client.reason.as_deref(),
+            Some("Steam uses native ES modules")
+        );
+        assert_eq!(status.consecutive_failures, 0);
+        assert!(matches!(machine.next_decision(now), Decision::Wait(_)));
+
+        // Waiting for a probe must never turn into safe mode on its own.
+        let probe = now + CefTiming::default().incompatible_probe;
+        assert!(matches!(machine.next_decision(probe), Decision::Discover));
+        assert_eq!(machine.status(probe).state, Phase::Incompatible.as_str());
+    }
+
+    #[test]
+    fn duplicate_incompatible_reports_are_idempotent() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        let first = report(&attempt, BootstrapOutcome::Incompatible, Some("no bridge"));
+
+        machine.report_bootstrap(&first, now).expect("first");
+        machine
+            .report_bootstrap(&first, now + Duration::from_secs(1))
+            .expect("duplicate");
+
+        let status = machine.status(now + Duration::from_secs(1));
+        assert_eq!(status.state, Phase::Incompatible.as_str());
+        assert_eq!(status.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn late_incompatible_report_cannot_downgrade_an_active_mount() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("confirm");
+        assert_eq!(machine.status(now).state, Phase::Active.as_str());
+
+        machine
+            .report_bootstrap(
+                &report(&attempt, BootstrapOutcome::Incompatible, Some("late")),
+                now + Duration::from_secs(1),
+            )
+            .expect("ignored");
+
+        let status = machine.status(now + Duration::from_secs(1));
+        assert_eq!(status.state, Phase::Active.as_str());
+        assert!(status.qam_ready);
+        assert_eq!(status.client.runtime, "ready");
+        assert!(status.client.reason.is_none());
+    }
+
+    #[test]
+    fn stale_reports_from_other_attempts_are_rejected() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        let mut stale = report(&attempt, BootstrapOutcome::Incompatible, Some("old page"));
+        stale.attempt = "attempt-from-another-page".to_owned();
+
+        assert!(matches!(
+            machine.report_bootstrap(&stale, now),
+            Err(CefError::StaleConfirmation)
+        ));
+        assert_eq!(machine.status(now).state, Phase::Bootstrapping.as_str());
+    }
+
+    #[test]
+    fn a_new_context_clears_the_incompatible_diagnosis_immediately() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .report_bootstrap(
+                &report(&attempt, BootstrapOutcome::Incompatible, Some("no bridge")),
+                now,
+            )
+            .expect("report");
+
+        machine.on_tabs(&[tab("ctx-1")], now + Duration::from_secs(1));
+        assert_eq!(
+            machine.status(now + Duration::from_secs(1)).state,
+            Phase::Incompatible.as_str()
+        );
+
+        machine.on_tabs(&[tab("ctx-2")], now + Duration::from_secs(2));
+        let status = machine.status(now + Duration::from_secs(2));
+        assert_eq!(status.state, Phase::Attaching.as_str());
+        assert_eq!(status.client, CefClientStatus::default());
+
+        let fresh = match machine.next_decision(now + Duration::from_secs(2)) {
+            Decision::Inject(fresh) => fresh,
+            other => panic!("expected a fresh injection, got {other:?}"),
+        };
+        assert_ne!(fresh.attempt, attempt.attempt);
+    }
+
+    #[test]
+    fn the_probe_interval_reattempts_an_incompatible_client() {
+        let now = Instant::now();
+        let timing = CefTiming {
+            incompatible_probe: Duration::from_secs(5),
+            ..CefTiming::default()
+        };
+        let mut machine = CefMachine::new("instance-a".to_owned(), timing, true, now);
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .report_bootstrap(
+                &report(&attempt, BootstrapOutcome::Incompatible, Some("no bridge")),
+                now,
+            )
+            .expect("report");
+
+        let probe = now + Duration::from_secs(5);
+        assert!(matches!(machine.next_decision(probe), Decision::Discover));
+        machine.on_tabs(&[tab("ctx-1")], probe);
+        let status = machine.status(probe);
+        assert_eq!(status.state, Phase::Attaching.as_str());
+        assert_eq!(status.client, CefClientStatus::default());
+    }
+
+    #[test]
+    fn a_ready_report_does_not_claim_the_qam_is_mounted() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .report_bootstrap(&report(&attempt, BootstrapOutcome::Ready, None), now)
+            .expect("report");
+
+        let status = machine.status(now);
+        assert_eq!(status.client.runtime, "ready");
+        assert!(!status.qam_ready);
+        assert_eq!(status.state, Phase::Bootstrapping.as_str());
+    }
+
+    #[test]
+    fn a_failed_report_still_uses_the_failure_budget() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .report_bootstrap(
+                &report(&attempt, BootstrapOutcome::Failed, Some("React missing")),
+                now,
+            )
+            .expect("report");
+
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::Backoff.as_str());
+        assert_eq!(status.consecutive_failures, 1);
+        assert_eq!(status.client.reason.as_deref(), Some("React missing"));
     }
 }

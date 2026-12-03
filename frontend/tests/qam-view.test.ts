@@ -210,13 +210,13 @@ test('diagnostics report SteamOS, the Steam client and an unsupported ESM client
         client_channel: 'beta',
         client_running: true,
       },
-      steamStrategy: 'esm-unsupported',
+      steamStrategy: 'esm',
       now: 1_700_000_100_000,
     }),
   );
   assert.match(html, /Sistema: SteamOS 3\.9\.5 \(20261023\.100\)/);
   assert.match(html, /Cliente Steam: beta · em execução/);
-  assert.match(html, /Integração Steam: active · esm-unsupported/);
+  assert.match(html, /Integração Steam: active · esm/);
   assert.match(html, /ES modules nativos/);
 });
 

@@ -134,12 +134,12 @@ export function installSteamGlobalsDetailed(
       reason: 'Steam webpack is present but no React/ReactDOM module was found',
     };
   }
-  if (strategy === 'esm-unsupported') {
+  if (strategy === 'esm') {
     return {
       ok: false,
       strategy,
       reason:
-        'Steam is using native ES modules; this build has no ES module bridge and will not start plugins',
+        'Steam is using native ES modules; this build must resolve them through the module bridge',
     };
   }
   return {
@@ -147,6 +147,124 @@ export function installSteamGlobalsDetailed(
     strategy,
     reason: 'Steam exposed neither React globals nor a known module system',
   };
+}
+
+/** Injects the module bridge (Steam's native ES module client) dependencies. */
+export interface EsmBridgeDeps {
+  /** Loads one Steam module URL; injectable so tests never touch the network. */
+  importModule?: (url: string) => Promise<Record<string, unknown>>;
+  /** Document used to find Steam's module scripts. */
+  document?: Pick<Document, 'querySelectorAll'>;
+  /** Maximum number of module scripts imported in one probe. */
+  limit?: number;
+  /** Overall budget for resolving Steam's module scripts; a stalled import is abandoned. */
+  budgetMs?: number;
+}
+
+const DEFAULT_ESM_BUDGET_MS = 5_000;
+
+/** Rejects when `promise` does not settle inside `milliseconds`, without cancelling the import. */
+function withTimeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Steam module import timed out')), milliseconds);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/** Imports Steam's module scripts and adopts the first set that exposes React, ReactDOM and JSX. */
+export async function installSteamGlobalsFromEsm(
+  scope: GlobalScope = globalThis as GlobalScope,
+  deps: EsmBridgeDeps = {},
+): Promise<SteamGlobalsInstallResult> {
+  const document = deps.document ?? scope.document;
+  const limit = deps.limit ?? 8;
+  if (!document?.querySelectorAll) {
+    return {
+      ok: false,
+      strategy: 'esm',
+      reason: 'the page exposes no document to resolve Steam module scripts from',
+    };
+  }
+
+  const sources = new Set<string>();
+  for (const element of Array.from(document.querySelectorAll('script[type="module"][src]'))) {
+    const src = element.getAttribute('src')?.trim();
+    if (!src) continue;
+    sources.add(src);
+    if (sources.size >= limit) break;
+  }
+  if (sources.size === 0) {
+    return {
+      ok: false,
+      strategy: 'esm',
+      reason: 'Steam exposed an ES module library but no module script could be resolved',
+    };
+  }
+
+  const importModule =
+    deps.importModule ??
+    ((url: string) => import(/* @vite-ignore */ url) as Promise<Record<string, unknown>>);
+
+  const modules: unknown[] = [];
+  let budget = deps.budgetMs ?? DEFAULT_ESM_BUDGET_MS;
+  for (const src of sources) {
+    if (budget <= 0) break;
+    let url: string;
+    try {
+      url = new URL(src, scope.location?.href).href;
+    } catch {
+      continue;
+    }
+    const started = Date.now();
+    try {
+      const namespace = await withTimeout(importModule(url), budget);
+      modules.push(namespace);
+      if (namespace && typeof namespace === 'object' && 'default' in namespace) {
+        modules.push(namespace.default);
+      }
+    } catch {
+      // A Steam asset may be a worker, a chunk without exports or a stalled request; the remaining
+      // budget still lets the next script run.
+    } finally {
+      budget -= Date.now() - started;
+    }
+  }
+
+  const selected = selectSteamGlobals(modules);
+  if (!selected) {
+    return {
+      ok: false,
+      strategy: 'esm',
+      reason: `resolved ${sources.size} Steam module scripts without a React runtime`,
+    };
+  }
+  scope.SP_REACT = selected.react;
+  scope.SP_REACTDOM = selected.reactDom;
+  scope.SP_JSX = selected.jsx;
+  return { ok: true, strategy: 'esm' };
+}
+
+/**
+ * Resolves Steam globals for the detected client: preinstalled globals and Webpack stay synchronous,
+ * while a native ES module client imports Steam's own module scripts and adopts their runtime. The
+ * bridge never loads React from a third party and never mutates Steam's module registry.
+ */
+export async function installSteamGlobalsWithEsm(
+  scope: GlobalScope = globalThis as GlobalScope,
+  deps: EsmBridgeDeps = {},
+): Promise<SteamGlobalsInstallResult> {
+  const environment = detectSteamEnvironment(scope);
+  const strategy = selectBootstrapStrategy(environment);
+  if (strategy === 'globals' || strategy === 'webpack') {
+    const direct = installSteamGlobalsDetailed(scope);
+    if (direct.ok || !environment.hasEsmLibrary) return direct;
+    return installSteamGlobalsFromEsm(scope, deps);
+  }
+  if (strategy === 'esm') return installSteamGlobalsFromEsm(scope, deps);
+  return installSteamGlobalsDetailed(scope);
 }
 
 /** Installs Steam globals from the page's module cache. Returns false when React is unavailable. */

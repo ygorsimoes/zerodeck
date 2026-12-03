@@ -620,12 +620,22 @@ async fn check_steam(client: &Client, base: &str, token: &str) -> Check {
         Ok(response) if response.status().is_success() => {
             let body: serde_json::Value = response.json().await.unwrap_or_default();
             let state = body["state"].as_str().unwrap_or("unknown");
+            let runtime = body["client"]["runtime"].as_str().unwrap_or("unknown");
+            let mut detail = state.to_owned();
+            if let Some(strategy) = body["client"]["strategy"].as_str() {
+                detail = format!("{detail} · {strategy}");
+            }
+            if runtime == "incompatible"
+                && let Some(reason) = body["client"]["reason"].as_str()
+            {
+                detail = format!("{detail} · {reason}");
+            }
             let status = if state == "active" {
                 CheckStatus::Ok
             } else {
                 CheckStatus::Warn
             };
-            Check::new("steam integration", status, state)
+            Check::new("steam integration", status, detail)
         }
         Ok(response) => Check::new(
             "steam integration",

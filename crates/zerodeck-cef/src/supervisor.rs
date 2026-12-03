@@ -8,7 +8,9 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::driver::CefDriver;
-use crate::state::{CefConfirmation, CefMachine, CefStatus, CefTiming, Decision, InjectionAttempt};
+use crate::state::{
+    BootstrapReport, CefConfirmation, CefMachine, CefStatus, CefTiming, Decision, InjectionAttempt,
+};
 use crate::{CefError, is_loopback_http_url};
 
 /// Supervisor configuration owned by the daemon.
@@ -95,6 +97,24 @@ impl CefSupervisor {
             let mut machine = self.machine();
             machine.heartbeat(confirmation, Instant::now())?;
         }
+        Ok(())
+    }
+
+    /// Records the runtime outcome reported by the injected bootstrap.
+    ///
+    /// The report is bound to the current instance, context and attempt. Incompatible runtimes
+    /// leave the failure budget untouched and are retried on a context change or after the probe
+    /// interval, so a Steam update can recover without a daemon restart.
+    ///
+    /// # Errors
+    /// Returns [`CefError::StaleConfirmation`] for a report that does not belong to the current
+    /// attempt or that would downgrade an active mount.
+    pub fn report_bootstrap(&self, report: &BootstrapReport) -> Result<(), CefError> {
+        {
+            let mut machine = self.machine();
+            machine.report_bootstrap(report, Instant::now())?;
+        }
+        self.publish();
         Ok(())
     }
 
@@ -341,6 +361,7 @@ mod tests {
             heartbeat_timeout: Duration::from_secs(5),
             retry_base: Duration::from_millis(5),
             retry_max: Duration::from_millis(20),
+            incompatible_probe: Duration::from_millis(50),
             failure_window: Duration::from_secs(1),
             failures_before_safe_mode: 3,
         }

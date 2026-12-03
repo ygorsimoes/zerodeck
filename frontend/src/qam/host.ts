@@ -3,9 +3,11 @@ import { createElement } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
+import { findNativeQamContainer, type QamSurface } from './native.ts';
 
 interface SteamReactDom {
   createRoot?: (container: Element) => { render: (node: unknown) => void; unmount?: () => void };
+  createPortal?: (node: unknown, container: Element) => unknown;
 }
 
 export interface QamHostOptions {
@@ -18,14 +20,17 @@ export interface QamHostOptions {
 }
 
 /**
- * Mounts the ZeroDeck panel as a page overlay. The Steam QAM tab adapter is intentionally separate:
- * it requires a React tree patch that this page-only host does not attempt.
+ * Mounts the ZeroDeck panel into Steam's Quick Access Menu when the page offers a native container,
+ * and keeps the page overlay otherwise. The panel tree is identical in both surfaces: only the
+ * portal target changes, so a client without native integration never loses the menu.
  */
 export class QamHost {
   private readonly options: QamHostOptions;
   private mounted = false;
   private container?: Element;
   private root?: { render: (node: unknown) => void; unmount?: () => void };
+  /** Active surface after `mount()`; `null` before mounting or after `unmount()`. */
+  surface: QamSurface | null = null;
 
   constructor(options: QamHostOptions) {
     this.options = options;
@@ -38,27 +43,39 @@ export class QamHost {
       console.warn('[ZeroDeck] Steam ReactDOM is unavailable; QAM host not mounted');
       return false;
     }
+
+    const native = findNativeQamContainer();
+    const surface: QamSurface = native ? 'native' : 'overlay';
     const container = document.createElement('div');
     container.id = 'zerodeck-qam-host';
+    // A portal renders into Steam's container, not into the host, so the host stays hidden.
+    if (surface === 'native') container.style.display = 'none';
     document.body.appendChild(container);
-    this.container = container;
+
     const root = reactDom.createRoot(container);
-    this.root = root;
+    const panel = createElement(QamApp, {
+      router: this.options.router,
+      loader: this.options.loader,
+      origin: this.options.origin,
+      getToken: this.options.getToken,
+      onReady: this.options.onReady,
+      surface,
+    });
     root.render(
-      createElement(QamApp, {
-        router: this.options.router,
-        loader: this.options.loader,
-        origin: this.options.origin,
-        getToken: this.options.getToken,
-        onReady: this.options.onReady,
-      }),
+      surface === 'native' && reactDom.createPortal && native
+        ? reactDom.createPortal(panel, native)
+        : panel,
     );
+
     window.addEventListener('keydown', this.onKeyDown);
+    this.container = container;
+    this.root = root;
+    this.surface = surface;
     this.mounted = true;
     return true;
   }
 
-  /** Releases the container, listener and React root so a retried mount starts clean. */
+  /** Releases the host, listener and React root so a retried mount starts clean. */
   unmount(): void {
     if (!this.mounted) return;
     window.removeEventListener('keydown', this.onKeyDown);
@@ -70,6 +87,7 @@ export class QamHost {
     this.container?.remove();
     this.container = undefined;
     this.root = undefined;
+    this.surface = null;
     this.mounted = false;
   }
 

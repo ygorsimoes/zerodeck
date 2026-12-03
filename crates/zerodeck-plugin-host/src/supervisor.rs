@@ -901,6 +901,15 @@ async fn validate_worker_launch(
     if spec.backend.is_some() && spec.privilege_target() == PrivilegeTarget::Root {
         return Err(HostError::NativeRootPlugin(spec.manifest.name.clone()));
     }
+    // A root daemon refuses privileged code from a writable tree; an unprivileged daemon cannot
+    // grant root at all. Refusing before the launch keeps a `root` plugin from running with fewer
+    // privileges than it declared, which would surface as misleading partial failures.
+    #[cfg(unix)]
+    if spec.privilege_target() == PrivilegeTarget::Root && current_process_identity().euid != 0 {
+        return Err(HostError::RootPluginRequiresPrivileges(
+            spec.manifest.name.clone(),
+        ));
+    }
     #[cfg(unix)]
     if spec.privilege_target() == PrivilegeTarget::Root && current_process_identity().euid == 0 {
         if allow_unsafe_root_plugins.load(Ordering::Relaxed) {

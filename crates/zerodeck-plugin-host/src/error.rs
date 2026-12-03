@@ -60,6 +60,12 @@ pub enum HostError {
     #[error("plugin `{0}` cannot use a native backend with the `root` flag")]
     NativeRootPlugin(String),
 
+    /// A `"root"` plugin was refused because the daemon itself runs without privileges.
+    #[error(
+        "plugin `{0}` declares the `root` flag, but this daemon runs without privileges and cannot grant them"
+    )]
+    RootPluginRequiresPrivileges(String),
+
     /// Worker returned a structured exception for an RPC invocation.
     #[error("plugin call failed ({name}): {message}")]
     PluginCallFailed {

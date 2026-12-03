@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use uuid::Uuid;
 use zerodeck_cef::{CefConfig, CefSupervisor};
 use zerodeck_core::{
@@ -73,6 +73,13 @@ pub struct ServerConfig {
     /// Maximum number of calls one connection may have waiting for a free slot; calls beyond
     /// in-flight + queued are rejected with `TooManyPendingCalls`.
     pub ws_max_queued_calls: usize,
+    /// Maximum number of calls across every WebSocket connection.
+    pub ws_max_in_flight_calls_global: usize,
+    /// End-to-end deadline for one WebSocket or legacy HTTP call, including admission and queueing.
+    pub rpc_timeout: Duration,
+    /// Deadline for install/uninstall administration calls, which legitimately download and
+    /// extract large archives and must not be cancelled by the short plugin-call budget.
+    pub install_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -99,6 +106,9 @@ impl Default for ServerConfig {
             ws_sync_cache_ttl: Duration::from_secs(300),
             ws_max_in_flight_calls: 64,
             ws_max_queued_calls: 1024,
+            ws_max_in_flight_calls_global: 256,
+            rpc_timeout: Duration::from_secs(60),
+            install_timeout: Duration::from_mins(30),
         }
     }
 }
@@ -122,6 +132,7 @@ struct AppStateInner {
     backend: PluginBackend,
     http_client: CheckedHttpClient,
     ws_sync_cache: Arc<WsSyncCache>,
+    global_call_slots: Arc<Semaphore>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
 }
 
@@ -200,6 +211,8 @@ impl AppState {
             config.ws_sync_cache_capacity,
             config.ws_sync_cache_ttl,
         ));
+        let global_call_slots =
+            Arc::new(Semaphore::new(config.ws_max_in_flight_calls_global.max(1)));
         Self {
             inner: Arc::new(AppStateInner {
                 csrf_token: Uuid::new_v4().to_string(),
@@ -207,6 +220,7 @@ impl AppState {
                 backend,
                 http_client,
                 ws_sync_cache,
+                global_call_slots,
                 cef_supervisor,
             }),
         }
@@ -235,6 +249,10 @@ impl AppState {
 
     pub(crate) fn ws_sync_cache(&self) -> &Arc<WsSyncCache> {
         &self.inner.ws_sync_cache
+    }
+
+    pub(crate) fn global_call_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inner.global_call_slots)
     }
 
     /// Steam CEF supervisor when the daemon started one.

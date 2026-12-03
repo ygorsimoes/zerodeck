@@ -18,7 +18,7 @@ use crate::settings::insert_dotted;
 use crate::{
     CheckedHttpClient, CoreError, DiscoveredPlugin, FilePicker, FilePickerListing, FilePickerQuery,
     InstallOutcome, InstallPluginRequest, InstallerLimits, OutboundHttpPolicy, PendingReplacement,
-    SettingsManager, commit_staged_plugin_keeping_previous, discover_plugins,
+    SettingsManager, StagedPluginInstall, commit_staged_plugin_keeping_previous, discover_plugins,
     prepare_staged_plugin,
 };
 
@@ -464,32 +464,9 @@ impl PluginManager {
             false
         };
 
-        let commit_target = target_path.clone();
-        let committed = run_blocking(move || {
-            Ok(commit_staged_plugin_keeping_previous(
-                staged,
-                &commit_target,
-            ))
-        })
-        .await?;
-        let (outcome, pending) = match committed {
-            Ok(committed) => committed,
-            Err(err) => {
-                if had_running_worker
-                    && let Some(prev) = &existing
-                    && !prev.passive
-                    && !self.disabled_set().contains(&prev.manifest.name)
-                {
-                    let _ = self.spawn_checked(prev).await;
-                }
-                return Err(err);
-            }
-        };
-
-        let discover_path = target_path.clone();
-        let discover_dir = outcome.directory.clone();
-        let discovered =
-            run_blocking(move || discover_single_plugin(&discover_path, discover_dir)).await?;
+        let (outcome, pending, discovered) = self
+            .commit_and_discover(staged, target_path, existing.as_ref(), had_running_worker)
+            .await?;
         self.upsert_plugin_entry(discovered.clone());
 
         let is_disabled = self.disabled_set().contains(&discovered.manifest.name);
@@ -503,7 +480,17 @@ impl PluginManager {
         match spawn_result {
             Ok(()) => {
                 if let Err(err) = run_blocking(move || pending.confirm()).await {
-                    warn!(error = %err, "failed to remove the plugin replaced by an install");
+                    // `confirm` rolls the candidate back if it cannot durably record confirmation.
+                    // Stop the candidate worker and restore the previous inventory entry instead
+                    // of telling the caller the install succeeded.
+                    self.restore_after_failed_confirmation(
+                        &discovered,
+                        existing.as_ref(),
+                        had_running_worker,
+                    )
+                    .await;
+                    self.emit_plugins_changed();
+                    return Err(err);
                 }
                 self.emit_plugins_changed();
                 Ok(outcome)
@@ -514,6 +501,69 @@ impl PluginManager {
                 self.emit_plugins_changed();
                 Err(err)
             }
+        }
+    }
+
+    /// Commits a staged plugin and discovers the installed tree, restoring the previous tree if
+    /// either step fails after the old worker was stopped.
+    async fn commit_and_discover(
+        &self,
+        staged: StagedPluginInstall,
+        target_path: PathBuf,
+        existing: Option<&DiscoveredPlugin>,
+        had_running_worker: bool,
+    ) -> Result<(InstallOutcome, PendingReplacement, DiscoveredPlugin), CoreError> {
+        let commit_target = target_path.clone();
+        let committed = run_blocking(move || {
+            Ok(commit_staged_plugin_keeping_previous(
+                staged,
+                &commit_target,
+            ))
+        })
+        .await?;
+        let (outcome, pending) = match committed {
+            Ok(committed) => committed,
+            Err(err) => {
+                self.restart_after_install_failure(existing, had_running_worker)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let discover_path = target_path;
+        let discover_dir = outcome.directory.clone();
+        let discovered = match run_blocking(move || {
+            discover_single_plugin(&discover_path, discover_dir)
+        })
+        .await
+        {
+            Ok(discovered) => discovered,
+            Err(err) => {
+                // The swap happened but the new tree cannot be discovered. Restore the parked
+                // tree and restart the worker this install stopped before returning.
+                if let Err(rollback_err) = run_blocking(move || pending.rollback()).await {
+                    warn!(error = %rollback_err, "failed to restore a plugin after discovery failed");
+                }
+                self.restart_after_install_failure(existing, had_running_worker)
+                    .await;
+                self.emit_plugins_changed();
+                return Err(err);
+            }
+        };
+        Ok((outcome, pending, discovered))
+    }
+
+    async fn restart_after_install_failure(
+        &self,
+        existing: Option<&DiscoveredPlugin>,
+        had_running_worker: bool,
+    ) {
+        if had_running_worker
+            && let Some(prev) = existing
+            && !prev.passive
+            && !self.disabled_set().contains(&prev.manifest.name)
+        {
+            let _ = self.spawn_checked(prev).await;
         }
     }
 
@@ -555,6 +605,38 @@ impl PluginManager {
         }
     }
 
+    /// Restores the inventory and worker after a candidate could not be durably confirmed.
+    async fn restore_after_failed_confirmation(
+        &self,
+        failed: &DiscoveredPlugin,
+        previous: Option<&DiscoveredPlugin>,
+        had_running_worker: bool,
+    ) {
+        let _ = shutdown_worker_if_present(&self.supervisor, &failed.manifest.name, false).await;
+        self.remove_plugin_entry(&failed.directory);
+        let Some(previous) = previous else {
+            return;
+        };
+        let path = self.paths.plugins_dir().join(&previous.directory);
+        let directory = previous.directory.clone();
+        match run_blocking(move || discover_single_plugin(&path, directory)).await {
+            Ok(restored) => {
+                self.upsert_plugin_entry(restored.clone());
+                if had_running_worker
+                    && !restored.passive
+                    && !self.disabled_set().contains(&restored.manifest.name)
+                    && let Err(err) = self.spawn_checked(&restored).await
+                {
+                    warn!(error = %err, "failed to restart a plugin after confirmation failed");
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to rediscover a plugin after confirmation failed");
+                self.remove_plugin_entry(&previous.directory);
+            }
+        }
+    }
+
     /// Stops and removes an installed plugin, optionally deleting its settings and runtime data.
     pub async fn uninstall_plugin(
         &self,
@@ -575,7 +657,9 @@ impl PluginManager {
 
         shutdown_worker_if_present(&self.supervisor, &plugin.manifest.name, true).await?;
 
-        remove_path_if_exists(&self.paths.plugins_dir().join(&plugin.directory))?;
+        let plugins_dir = self.paths.plugins_dir();
+        crate::installer::remove_plugin_install_state(&plugins_dir, &plugin.directory)?;
+        remove_path_if_exists(&plugins_dir.join(&plugin.directory))?;
         if purge_data {
             remove_path_if_exists(&self.paths.settings_dir().join(&plugin.directory))?;
             remove_path_if_exists(&self.paths.data_dir().join(&plugin.directory))?;
@@ -699,6 +783,49 @@ impl PluginManager {
         scope: PluginFileScope,
         rel_path: &str,
     ) -> Result<PathBuf, CoreError> {
+        let (base_root, scope_root, effective_rel) =
+            self.plugin_file_scope(plugin_id, scope, rel_path)?;
+        let base_jail = SafePath::new(&base_root)?;
+        let scope_jail = SafePath::new(&scope_root)?;
+        if !scope_jail.root().starts_with(base_jail.root()) {
+            return Err(CoreError::Platform(PlatformError::PathEscape {
+                candidate: scope_jail.root().to_path_buf(),
+                root: base_jail.root().to_path_buf(),
+            }));
+        }
+
+        resolve_static_file(&scope_root, &effective_rel)
+    }
+
+    /// Opens a plugin-scoped file through [`SafePath`] and returns the validated object.
+    ///
+    /// Unlike [`Self::resolve_plugin_file`], the file is opened while walking the jail, so a
+    /// symlink or directory swapped after validation cannot redirect the bytes served.
+    pub fn open_plugin_file(
+        &self,
+        plugin_id: &str,
+        scope: PluginFileScope,
+        rel_path: &str,
+    ) -> Result<zerodeck_platform::OpenedPath, CoreError> {
+        let (base_root, scope_root, effective_rel) =
+            self.plugin_file_scope(plugin_id, scope, rel_path)?;
+        let base_jail = SafePath::new(&base_root)?;
+        let scope_jail = SafePath::new(&scope_root)?;
+        if !scope_jail.root().starts_with(base_jail.root()) {
+            return Err(CoreError::Platform(PlatformError::PathEscape {
+                candidate: scope_jail.root().to_path_buf(),
+                root: base_jail.root().to_path_buf(),
+            }));
+        }
+        scope_jail.open(&effective_rel).map_err(CoreError::Platform)
+    }
+
+    fn plugin_file_scope(
+        &self,
+        plugin_id: &str,
+        scope: PluginFileScope,
+        rel_path: &str,
+    ) -> Result<(PathBuf, PathBuf, String), CoreError> {
         let plugin = self
             .find_plugin_by_id(plugin_id)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_id.to_owned())))?;
@@ -722,18 +849,8 @@ impl PluginManager {
                 (plugin_root.clone(), plugin_root.join("dist"), "index.js")
             }
         };
-
         validate_rel_path_components(&scope_root, effective_rel)?;
-        let base_jail = SafePath::new(&base_root)?;
-        let scope_jail = SafePath::new(&scope_root)?;
-        if !scope_jail.root().starts_with(base_jail.root()) {
-            return Err(CoreError::Platform(PlatformError::PathEscape {
-                candidate: scope_jail.root().to_path_buf(),
-                root: base_jail.root().to_path_buf(),
-            }));
-        }
-
-        resolve_static_file(&scope_root, effective_rel)
+        Ok((base_root, scope_root, effective_rel.to_owned()))
     }
 
     /// Resolves a relative file path inside `root` through [`SafePath`] and ensures it points to a
@@ -867,7 +984,13 @@ impl PluginManager {
             return Err(CoreError::SafeMode);
         }
         let name = &plugin.manifest.name;
-        let python_host_missing = lock_unpoisoned(&self.python_host_missing).clone();
+        // Compiled native backends do not use `zerodeck-py-host`, so a missing Python host must
+        // not block them.
+        let python_host_missing = if plugin.backend.is_some() {
+            None
+        } else {
+            lock_unpoisoned(&self.python_host_missing).clone()
+        };
         match python_host_missing {
             None => Ok(lock_unpoisoned(&self.failure_reasons)
                 .remove(name)
@@ -926,6 +1049,7 @@ impl PluginManager {
                 .plugins_dir()
                 .join(&plugin.directory)
                 .join("main.py"),
+            backend: plugin.backend.clone(),
         }
     }
 
@@ -1242,6 +1366,7 @@ mod administration_tests {
                 Vec::new()
             },
             api_version: 1,
+            backend: None,
         }
     }
 

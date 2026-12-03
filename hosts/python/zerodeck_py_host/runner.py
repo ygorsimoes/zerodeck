@@ -18,7 +18,7 @@ from typing import Any, cast
 from . import helpers as helpers_mod
 from . import settings as settings_mod
 from .decky_api import EmitCallback, build_decky_module
-from .ipc import JsonLineTransport
+from .ipc import DEFAULT_MAX_IN_FLIGHT, JsonLineTransport
 
 
 class PluginRunner:
@@ -285,11 +285,27 @@ def _error_detail(exc: BaseException) -> dict[str, str]:
     }
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
 async def _run_worker(args: argparse.Namespace) -> None:
     if args.fd is not None:
-        transport = await JsonLineTransport.from_fd(args.fd)
+        transport = await JsonLineTransport.from_fd(
+            args.fd,
+            max_in_flight=args.max_in_flight,
+        )
     elif args.socket_path is not None:
-        transport = await JsonLineTransport.from_socket_path(args.socket_path)
+        transport = await JsonLineTransport.from_socket_path(
+            args.socket_path,
+            max_in_flight=args.max_in_flight,
+        )
     else:
         raise ValueError("either --fd or --socket-path must be provided")
 
@@ -373,6 +389,12 @@ def main() -> None:
     parser.add_argument("--plugin-name", required=True)
     parser.add_argument("--generation", default=None)
     parser.add_argument("--api-version", type=int, default=0)
+    parser.add_argument(
+        "--max-in-flight",
+        type=_positive_int,
+        default=DEFAULT_MAX_IN_FLIGHT,
+        help="maximum concurrent IPC calls dispatched by the plugin host",
+    )
     parser.add_argument("--fd", type=int, default=None)
     parser.add_argument("--socket-path", default=None)
     parsed = parser.parse_args()

@@ -18,6 +18,26 @@ never gate a merge or a channel.
 
 Steam startup, plugin import time and the device's thermal state are external to these budgets.
 
+## Concurrency budgets
+
+These caps bound resource use so one plugin or client cannot exhaust the daemon. They are
+correctness guards, not performance targets: hitting one queues, rejects or times out work, and is
+not a latency or throughput regression.
+
+| Guard | Default | Setting |
+|---|---:|---|
+| Calls per plugin | **16** concurrent; extra calls wait for a slot | `SupervisorConfig::max_concurrent_calls` |
+| Queued caller IPC bytes per plugin | **8 MiB** | `SupervisorConfig::max_queued_call_bytes`; released when the writer dequeues the line |
+| Calls per WebSocket connection | **64** in flight + **1024** queued | `ServerConfig::ws_max_in_flight_calls`, `ws_max_queued_calls` |
+| Calls across all WebSocket connections | **256** | `ServerConfig::ws_max_in_flight_calls_global` |
+| Inbound WebSocket message | **16 MiB** | `ServerConfig::ws_max_message_bytes` |
+| IPC newline-delimited JSON line or call | **4 MiB** | `MAX_IPC_LINE_BYTES`, `IPC_READER_LIMIT` |
+| Python worker concurrent dispatches | **32** | `DEFAULT_MAX_IN_FLIGHT`, `--max-in-flight` |
+
+The server deadline (`ServerConfig::rpc_timeout`) and supervisor deadline
+(`SupervisorConfig::call_timeout`) are both 60 s by default; they bound waiting and queueing, not
+plugin work. A timed-out Python method still runs.
+
 ## Method
 
 - `ZERODECK_NATIVE=1 just perf` builds the release daemon on the host and runs

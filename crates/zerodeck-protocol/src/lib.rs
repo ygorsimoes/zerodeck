@@ -130,6 +130,20 @@ mod tests {
     }
 
     #[test]
+    fn manifest_backend_is_optional_present_and_roundtrips() {
+        let raw = r#"{"name": "Native", "author": "Alice", "backend": "bin/backend"}"#;
+        let plugin: PluginManifest = serde_json::from_str(raw).expect("native plugin.json");
+        assert_eq!(plugin.backend.as_deref(), Some("bin/backend"));
+
+        let encoded = serde_json::to_value(&plugin).expect("serialize manifest");
+        assert_eq!(encoded["backend"], json!("bin/backend"));
+
+        let absent: PluginManifest = serde_json::from_str(r#"{"name": "Legacy", "author": "Bob"}"#)
+            .expect("plugin without backend");
+        assert_eq!(absent.backend, None);
+    }
+
+    #[test]
     fn ws_full_sync_and_missing_fields_are_validated() {
         let sync_raw = r#"{"type": 4, "messages": [{"type": 0, "id": 7, "route": "utilities/ping", "args": []}]}"#;
         let parsed = WsClientMessage::from_json_str(sync_raw).expect("valid FULL_SYNC");

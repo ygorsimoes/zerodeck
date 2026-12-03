@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
@@ -243,6 +244,18 @@ async fn send_frames(socket: &mut WebSocket, frames: Vec<WsServerMessage>) -> Re
     Ok(())
 }
 
+/// Install and uninstall are administration calls: they may download and extract an archive for
+/// minutes. Cancelling one at the plugin-call deadline can leave a worker and inventory that
+/// disagree with the restored tree, so they get their own budget.
+pub(crate) fn call_timeout(config: &crate::state::ServerConfig, route: &str) -> Duration {
+    match route {
+        "loader/install_plugin" | "utilities/install_plugin" | "loader/uninstall_plugin" => {
+            config.install_timeout
+        }
+        _ => config.rpc_timeout,
+    }
+}
+
 fn spawn_ws_call(
     state: &AppState,
     scope: &SyncScope,
@@ -255,28 +268,48 @@ fn spawn_ws_call(
     let state = state.clone();
     let scope = scope.clone();
     let permits = Arc::clone(&limiter.permits);
+    let global_slots = state.global_call_slots();
     let outbox = outbox.clone();
     let cache = Arc::clone(state.ws_sync_cache());
+    let timeout = call_timeout(state.config(), &call.route);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let call_id = call.id;
+    let route = call.route.clone();
     tokio::spawn(async move {
         let _pending = pending;
-        // The semaphore is never closed, so acquiring only waits for a free slot.
-        let Ok(_permit) = permits.acquire_owned().await else {
-            return;
-        };
-        let reply = match mode {
-            SyncReplayMode::Fresh => {
-                cache
-                    .execute(scope, call, |c| dispatch_call(state.clone(), c))
-                    .await
+        let reply = async {
+            // The semaphores are never closed, so acquiring only waits for a free slot.
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+            };
+            let Ok(_global) = global_slots.acquire_owned().await else {
+                return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+            };
+            match mode {
+                SyncReplayMode::Fresh => {
+                    cache
+                        .execute(scope, call, |c| dispatch_call(state.clone(), c))
+                        .await
+                }
+                SyncReplayMode::Replay { safe_to_execute } => {
+                    cache
+                        .execute_replay(scope, call, safe_to_execute, |c| {
+                            dispatch_call(state.clone(), c)
+                        })
+                        .await
+                }
             }
-            SyncReplayMode::Replay { safe_to_execute } => {
-                cache
-                    .execute_replay(scope, call, safe_to_execute, |c| {
-                        dispatch_call(state.clone(), c)
-                    })
-                    .await
-            }
         };
-        let _ = outbox.send(reply).await;
+        let reply = match tokio::time::timeout_at(deadline, reply).await {
+            Ok(reply) => reply,
+            Err(_) => ws_error(
+                call_id,
+                "CallTimeoutError",
+                format!("call `{route}` did not finish within {timeout:?}"),
+                None,
+            ),
+        };
+        // A client that stops reading must not pin this task after its deadline.
+        let _ = tokio::time::timeout_at(deadline, outbox.send(reply)).await;
     });
 }

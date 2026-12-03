@@ -523,14 +523,197 @@ pub fn commit_staged_plugin(
     Ok(outcome)
 }
 
+const INSTALL_JOURNAL_PREFIX: &str = ".zerodeck-install-";
+const INSTALL_JOURNAL_SUFFIX: &str = ".json";
+const INSTALL_JOURNAL_SCHEMA: u32 = 1;
+const INSTALL_ID_FILE: &str = ".zerodeck-install-id";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstallJournalState {
+    /// The journal exists, but the swap may not have started or completed.
+    Prepared,
+    /// The candidate is in place and has not been confirmed by a ready worker.
+    Published,
+    /// The candidate was confirmed; only cleanup remains.
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InstallJournal {
+    schema: u32,
+    directory: String,
+    candidate_revision: String,
+    install_id: String,
+    previous: Option<String>,
+    state: InstallJournalState,
+}
+
+fn install_journal_path(plugins_dir: &Path, directory: &str) -> PathBuf {
+    plugins_dir.join(format!(
+        "{INSTALL_JOURNAL_PREFIX}{directory}{INSTALL_JOURNAL_SUFFIX}"
+    ))
+}
+
+fn write_install_journal(path: &Path, journal: &InstallJournal) -> Result<(), CoreError> {
+    let mut bytes =
+        serde_json::to_vec_pretty(journal).map_err(|source| CoreError::InstallJournal {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)?;
+    Ok(())
+}
+
+fn read_install_journal(path: &Path) -> Result<InstallJournal, CoreError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(CoreError::AmbiguousPluginInstall {
+            directory: path
+                .file_stem()
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
+            reason: "installation journal is not a regular file or is too large".to_owned(),
+        });
+    }
+    let bytes = fs::read(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let journal: InstallJournal =
+        serde_json::from_slice(&bytes).map_err(|source| CoreError::InstallJournal {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if journal.schema != INSTALL_JOURNAL_SCHEMA {
+        return Err(CoreError::AmbiguousPluginInstall {
+            directory: journal.directory,
+            reason: format!("unsupported journal schema {}", journal.schema),
+        });
+    }
+    validate_journal(&journal)?;
+    Ok(journal)
+}
+
+fn validate_journal(journal: &InstallJournal) -> Result<(), CoreError> {
+    let ambiguous = |reason: String| CoreError::AmbiguousPluginInstall {
+        directory: journal.directory.clone(),
+        reason,
+    };
+    let mut components = Path::new(&journal.directory).components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) || journal.directory.starts_with('.')
+        || journal.directory.contains('/')
+        || journal.directory.contains('\\')
+        || journal.directory.contains('\0')
+    {
+        return Err(ambiguous(format!(
+            "unsafe journal directory `{}`",
+            journal.directory
+        )));
+    }
+    if journal.candidate_revision.is_empty() || journal.candidate_revision.len() > 128 {
+        return Err(ambiguous(
+            "journal candidate revision is empty or too long".to_owned(),
+        ));
+    }
+    if journal.install_id.is_empty() || journal.install_id.len() > 64 {
+        return Err(ambiguous(
+            "journal install identity is empty or too long".to_owned(),
+        ));
+    }
+    if let Some(previous) = &journal.previous {
+        let expected_prefix = format!(".{}.previous-", journal.directory);
+        let mut components = Path::new(previous).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        ) || !previous.starts_with(&expected_prefix)
+            || previous.contains('/')
+            || previous.contains('\\')
+            || previous.contains('\0')
+        {
+            return Err(ambiguous(format!("unsafe parked tree name `{previous}`")));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the journal and parked trees that belong to `directory`.
+///
+/// Uninstall calls this before deleting the target so a later startup cannot restore a plugin the
+/// user removed. Errors are returned rather than ignored: leaving recoverable state behind would
+/// resurrect the plugin.
+pub(crate) fn remove_plugin_install_state(
+    plugins_dir: &Path,
+    directory: &str,
+) -> Result<(), CoreError> {
+    remove_file_if_exists(&install_journal_path(plugins_dir, directory))?;
+    let prefix = format!(".{directory}.previous-");
+    for entry in fs::read_dir(plugins_dir).map_err(|source| CoreError::Io {
+        path: plugins_dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: plugins_dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            remove_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_target_install_id(target: &Path) -> Result<Option<String>, CoreError> {
+    let path = target.join(INSTALL_ID_FILE);
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let install_id = raw.trim();
+            if install_id.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(install_id.to_owned()))
+            }
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(CoreError::Io { path, source }),
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// A committed replacement whose previous tree stays parked until the caller decides.
 ///
-/// [`PendingReplacement::confirm`] discards the parked tree; [`PendingReplacement::rollback`]
-/// restores it, removing the tree that replaced it.
+/// [`PendingReplacement::confirm`] records the confirmation durably, then discards the parked
+/// tree. [`PendingReplacement::rollback`] restores it, removing the tree that replaced it.
+///
+/// Dropping an unfinalized replacement attempts a best-effort rollback, so an early return cannot
+/// leave an unconfirmed candidate installed without a durable recovery record.
 #[derive(Debug)]
 pub struct PendingReplacement {
     target: PathBuf,
     previous: Option<PathBuf>,
+    journal_path: PathBuf,
+    directory: String,
+    candidate_revision: String,
+    install_id: String,
+    finalized: bool,
 }
 
 impl PendingReplacement {
@@ -542,28 +725,76 @@ impl PendingReplacement {
 
     /// Discards the parked previous tree after the installed plugin is confirmed.
     ///
+    /// The confirmation is written before cleanup, so a crash during cleanup leaves a durable
+    /// record that startup recovery finishes instead of rolling the confirmed plugin back.
+    ///
     /// # Errors
-    /// Returns [`CoreError::Io`] when the parked tree cannot be removed; the installed tree stays.
-    pub fn confirm(self) -> Result<(), CoreError> {
-        match self.previous {
-            Some(previous) => remove_tree(&previous),
-            None => Ok(()),
+    /// Returns [`CoreError::Io`] when the journal or parked tree cannot be written or removed.
+    pub fn confirm(mut self) -> Result<(), CoreError> {
+        self.finalized = true;
+        if let Err(err) = write_install_journal(
+            &self.journal_path,
+            &InstallJournal {
+                schema: INSTALL_JOURNAL_SCHEMA,
+                directory: self.directory.clone(),
+                candidate_revision: self.candidate_revision.clone(),
+                install_id: self.install_id.clone(),
+                previous: self
+                    .previous
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned()),
+                state: InstallJournalState::Confirmed,
+            },
+        ) {
+            // The durable state still says unconfirmed. Let Drop restore the previous tree instead
+            // of reporting a successful install whose next boot would silently undo it.
+            self.finalized = false;
+            return Err(err);
         }
+        if let Some(previous) = &self.previous {
+            remove_tree(previous)?;
+        }
+        remove_file_if_exists(&self.journal_path)
     }
 
     /// Restores the parked previous tree and removes the installed tree that replaced it.
     ///
     /// # Errors
-    /// Returns [`CoreError::Io`] when either tree cannot be moved.
-    pub fn rollback(self) -> Result<(), CoreError> {
-        remove_tree(&self.target)?;
-        if let Some(previous) = self.previous {
-            fs::rename(&previous, &self.target).map_err(|source| CoreError::Io {
-                path: self.target.clone(),
-                source,
-            })?;
+    /// Returns [`CoreError::Io`] when either tree cannot be moved. The journal stays in place so a
+    /// later startup recovery can retry.
+    pub fn rollback(mut self) -> Result<(), CoreError> {
+        self.finalized = true;
+        rollback_unconfirmed(
+            &self.target,
+            self.previous.as_deref(),
+            &self.install_id,
+            InstallJournalState::Published,
+            &self.directory,
+            &self.journal_path,
+        )
+    }
+}
+
+impl Drop for PendingReplacement {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
         }
-        Ok(())
+        if let Err(err) = rollback_unconfirmed(
+            &self.target,
+            self.previous.as_deref(),
+            &self.install_id,
+            InstallJournalState::Published,
+            &self.directory,
+            &self.journal_path,
+        ) {
+            warn!(
+                error = %err,
+                target = %self.target.display(),
+                "failed to roll back an unfinalized plugin replacement; startup recovery will retry"
+            );
+        }
     }
 }
 
@@ -585,18 +816,75 @@ pub fn commit_staged_plugin_keeping_previous(
         source,
     })?;
     let final_dest = canonical_parent.join(&dir_name);
+    let journal_path = install_journal_path(&canonical_parent, &dir_name);
+    if journal_path.exists() {
+        return Err(CoreError::AmbiguousPluginInstall {
+            directory: dir_name,
+            reason: "an earlier installation journal was not reconciled".to_owned(),
+        });
+    }
 
     set_dir_permissions(&staged.plugin_stage_dir)?;
     write_revision(&staged.plugin_stage_dir, &staged.zip_sha256)?;
+    let install_id = Uuid::new_v4().to_string();
+    write_install_identity(&staged.plugin_stage_dir, &install_id)?;
+    sync_tree(&staged.plugin_stage_dir)?;
 
-    let previous = swap_staged_into_place(
-        &staged.plugin_stage_dir,
-        &final_dest,
-        &canonical_parent,
-        &dir_name,
-    )?;
+    let existing = match fs::symlink_metadata(&final_dest) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: final_dest,
+                source,
+            });
+        }
+    };
+    let backup =
+        existing.then(|| canonical_parent.join(format!(".{dir_name}.previous-{}", Uuid::new_v4())));
+    let journal = InstallJournal {
+        schema: INSTALL_JOURNAL_SCHEMA,
+        directory: dir_name.clone(),
+        candidate_revision: staged.zip_sha256.clone(),
+        install_id: install_id.clone(),
+        previous: backup
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned()),
+        state: InstallJournalState::Prepared,
+    };
+    write_install_journal(&journal_path, &journal)?;
 
+    let swapped = swap_staged_into_place(&staged.plugin_stage_dir, &final_dest, backup.as_deref());
+    let previous = match swapped {
+        Ok(previous) => previous,
+        Err(err) => {
+            let _ = remove_file_if_exists(&journal_path);
+            return Err(err);
+        }
+    };
     staged.committed = true;
+
+    if let Err(err) = write_install_journal(
+        &journal_path,
+        &InstallJournal {
+            state: InstallJournalState::Published,
+            ..journal
+        },
+    ) {
+        // The candidate is in place but its publication was not recorded. Roll it back now; if
+        // that also fails, the prepared journal remains for startup recovery.
+        let _ = rollback_unconfirmed(
+            &final_dest,
+            previous.as_deref(),
+            &install_id,
+            InstallJournalState::Prepared,
+            &dir_name,
+            &journal_path,
+        );
+        return Err(err);
+    }
+
     if let Err(err) = fs::remove_dir_all(&staged.staging_root) {
         warn!(
             path = %staged.staging_root.display(),
@@ -607,7 +895,7 @@ pub fn commit_staged_plugin_keeping_previous(
 
     let outcome = InstallOutcome {
         name: staged.manifest.name.clone(),
-        directory: dir_name,
+        directory: dir_name.clone(),
         version: staged.package.as_ref().and_then(|pkg| pkg.version.clone()),
         sha256: staged.zip_sha256.clone(),
         replaced_existing: previous.is_some(),
@@ -617,24 +905,34 @@ pub fn commit_staged_plugin_keeping_previous(
         PendingReplacement {
             target: final_dest,
             previous,
+            journal_path,
+            directory: dir_name,
+            candidate_revision: staged.zip_sha256.clone(),
+            install_id,
+            finalized: false,
         },
     ))
 }
 
-/// Restores or discards trees parked by an interrupted plugin replacement.
+/// Restores or finishes trees parked by an interrupted plugin replacement.
 ///
-/// The installer parks the replaced tree as `.<directory>.previous-<uuid>` before renaming the
-/// staged tree into place. A crash between those renames leaves the target missing; a crash after
-/// the swap leaves a stale parked tree. A backup is restored only when exactly one exists and the
-/// target is absent; otherwise the installed tree wins and the backups are discarded.
+/// A durable journal is written before the target is moved and is updated after the candidate is
+/// published. Startup recovery therefore knows whether a present target is an unconfirmed
+/// candidate or the last confirmed installation, instead of treating existence as confirmation.
+///
+/// Legacy parked trees without a journal are restored only when the target is absent and exactly
+/// one backup exists. A backup beside a present target is ambiguous, so it is preserved and
+/// reported rather than deleted.
 ///
 /// # Errors
-/// Returns [`CoreError::Io`] when the plugins directory cannot be read or a tree cannot be moved.
+/// Returns [`CoreError::Io`] when the plugins directory cannot be read or a tree cannot be moved,
+/// and [`CoreError::AmbiguousPluginInstall`] when recovery cannot prove which version is valid.
 pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreError> {
     if !plugins_dir.exists() {
         return Ok(());
     }
 
+    let mut journals: Vec<PathBuf> = Vec::new();
     let mut parked: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut staging: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(plugins_dir).map_err(|source| CoreError::Io {
@@ -646,6 +944,10 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
             source,
         })?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(INSTALL_JOURNAL_PREFIX) && name.ends_with(INSTALL_JOURNAL_SUFFIX) {
+            journals.push(entry.path());
+            continue;
+        }
         let Some(hidden) = name.strip_prefix('.') else {
             continue;
         };
@@ -666,6 +968,16 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
         }
     }
 
+    journals.sort();
+    let mut referenced_backups = std::collections::HashSet::new();
+    for journal_path in journals {
+        let journal = read_install_journal(&journal_path)?;
+        if let Some(previous) = &journal.previous {
+            referenced_backups.insert(previous.clone());
+        }
+        reconcile_journal(plugins_dir, &journal_path, &journal)?;
+    }
+
     // An interrupted extraction only wastes space; discovery already ignores hidden directories.
     for path in staging {
         let _ = remove_tree(&path);
@@ -674,11 +986,25 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
     let mut directories: Vec<(String, Vec<PathBuf>)> = parked.into_iter().collect();
     directories.sort_by(|a, b| a.0.cmp(&b.0));
     for (directory, backups) in directories {
+        let backups: Vec<PathBuf> = backups
+            .into_iter()
+            .filter(|backup| {
+                backup.file_name().is_none_or(|name| {
+                    !referenced_backups.contains(&name.to_string_lossy().into_owned())
+                })
+            })
+            .collect();
+        if backups.is_empty() {
+            continue;
+        }
         let target = plugins_dir.join(&directory);
         if target.exists() {
-            for backup in backups {
-                remove_tree(&backup)?;
-            }
+            warn!(
+                directory = %directory,
+                count = backups.len(),
+                "a parked plugin tree exists beside an installed target without a journal; \
+                 preserving it for an administrator"
+            );
             continue;
         }
         if let [backup] = backups.as_slice() {
@@ -697,10 +1023,202 @@ pub fn reconcile_plugin_installations(plugins_dir: &Path) -> Result<(), CoreErro
     Ok(())
 }
 
+fn reconcile_journal(
+    plugins_dir: &Path,
+    journal_path: &Path,
+    journal: &InstallJournal,
+) -> Result<(), CoreError> {
+    let target = plugins_dir.join(&journal.directory);
+    let previous = journal.previous.as_ref().map(|name| plugins_dir.join(name));
+    match journal.state {
+        InstallJournalState::Confirmed => {
+            // Cleanup failure is not ambiguity: the installed tree is already confirmed. Keep the
+            // journal so a later startup retries, but never make the daemon unbootable for it.
+            if let Some(previous) = previous
+                && let Err(err) = remove_tree(&previous)
+            {
+                warn!(path = %previous.display(), error = %err, "failed to clean up a confirmed plugin replacement");
+                return Ok(());
+            }
+            remove_file_if_exists(journal_path)
+        }
+        InstallJournalState::Prepared | InstallJournalState::Published => rollback_unconfirmed(
+            &target,
+            previous.as_deref(),
+            &journal.install_id,
+            journal.state,
+            &journal.directory,
+            journal_path,
+        ),
+    }
+}
+
+/// Restores the last confirmed tree for an unconfirmed candidate.
+///
+/// The candidate is removed only when its unique install marker proves it is the tree this journal
+/// installed. A `prepared` journal whose swap never started leaves the old tree in place; a
+/// `published` journal with a missing or mismatched marker is ambiguous and stops startup.
+fn rollback_unconfirmed(
+    target: &Path,
+    previous: Option<&Path>,
+    install_id: &str,
+    state: InstallJournalState,
+    directory: &str,
+    journal_path: &Path,
+) -> Result<(), CoreError> {
+    let exists = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    };
+    let target_exists = exists(target)?;
+    let previous_exists = match previous {
+        Some(path) => exists(path)?,
+        None => false,
+    };
+    let target_identity = if target_exists {
+        read_target_install_id(target)?
+    } else {
+        None
+    };
+    let ambiguous = |reason: &str| CoreError::AmbiguousPluginInstall {
+        directory: directory.to_owned(),
+        reason: reason.to_owned(),
+    };
+
+    if previous_exists {
+        if target_exists {
+            match target_identity.as_deref() {
+                Some(id) if id == install_id => remove_tree(target)?,
+                Some(id) => {
+                    return Err(ambiguous(&format!(
+                        "target install identity `{id}` does not match the unconfirmed candidate"
+                    )));
+                }
+                None => {
+                    return Err(ambiguous(
+                        "target has no install identity beside a parked previous tree",
+                    ));
+                }
+            }
+        }
+        let previous = previous.expect("previous_exists implies a path");
+        fs::rename(previous, target).map_err(|source| CoreError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        return remove_file_if_exists(journal_path);
+    }
+
+    if let Some(_previous) = previous {
+        // The journal expected a parked tree but it is gone.
+        if !target_exists {
+            return Err(ambiguous(
+                "the target and the parked previous tree are both missing",
+            ));
+        }
+        match target_identity.as_deref() {
+            // The swap completed but its backup vanished: never promote the candidate.
+            Some(id) if id == install_id => {
+                return Err(ambiguous(
+                    "the parked previous tree is missing beside an unconfirmed candidate",
+                ));
+            }
+            // The swap never started (prepared state, target still the old tree). The old tree
+            // has no install marker, or a different one; it is not ours to delete.
+            _ if state == InstallJournalState::Prepared => {
+                return remove_file_if_exists(journal_path);
+            }
+            _ => {
+                return Err(ambiguous(
+                    "the parked previous tree is missing and the target is not the candidate",
+                ));
+            }
+        }
+    }
+
+    // First install: there was never a previous tree.
+    if target_exists {
+        match target_identity.as_deref() {
+            Some(id) if id == install_id => remove_tree(target)?,
+            Some(id) => {
+                return Err(ambiguous(&format!(
+                    "target install identity `{id}` does not match the unconfirmed first install"
+                )));
+            }
+            None => {
+                // A published first install with no marker cannot be proven to be the candidate.
+                // A prepared journal with an unrelated target is also not ours to delete.
+                return Err(ambiguous(
+                    "target has no install identity for an unconfirmed first install",
+                ));
+            }
+        }
+    } else if state == InstallJournalState::Published {
+        return Err(ambiguous(
+            "the published candidate is missing and no previous tree exists",
+        ));
+    }
+    remove_file_if_exists(journal_path)
+}
+
 /// Writes the artifact identity recorded alongside an installed plugin.
 fn write_revision(plugin_dir: &Path, revision: &str) -> Result<(), CoreError> {
     let path = plugin_dir.join(PLUGIN_REVISION_FILE);
-    fs::write(&path, format!("{revision}\n")).map_err(|source| CoreError::Io { path, source })
+    atomic_write(&path, format!("{revision}\n").as_bytes()).map_err(CoreError::Platform)
+}
+
+/// Writes the unique identity that lets recovery distinguish this installed tree from the previous
+/// tree even when both come from the same archive.
+fn write_install_identity(plugin_dir: &Path, install_id: &str) -> Result<(), CoreError> {
+    let path = plugin_dir.join(INSTALL_ID_FILE);
+    atomic_write(&path, format!("{install_id}\n").as_bytes()).map_err(CoreError::Platform)
+}
+
+/// Flushes a staged plugin tree before the journal can confirm it.
+///
+/// A durable journal is not enough if the candidate's files are still in the page cache: after a
+/// power loss, recovery could keep a confirmed tree whose bytes were never written.
+#[cfg(not(unix))]
+fn sync_tree(_root: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_tree(root: &Path) -> Result<(), CoreError> {
+    for entry in fs::read_dir(root).map_err(|source| CoreError::Io {
+        path: root.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            sync_tree(&path)?;
+        } else if metadata.is_file() {
+            File::open(&path)
+                .and_then(|file| file.sync_all())
+                .map_err(|source| CoreError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+        }
+    }
+    File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|source| CoreError::Io {
+            path: root.to_path_buf(),
+            source,
+        })
 }
 
 /// Removes a file or directory tree, tolerating an absent path.
@@ -1283,42 +1801,29 @@ fn split_target_dir(target_dir: &Path) -> Result<(PathBuf, String), CoreError> {
 fn swap_staged_into_place(
     plugin_stage_dir: &Path,
     final_dest: &Path,
-    canonical_parent: &Path,
-    dir_name: &str,
+    backup: Option<&Path>,
 ) -> Result<Option<PathBuf>, CoreError> {
     let io_err = |path: &Path| {
         let path = path.to_path_buf();
         move |source| CoreError::Io { path, source }
     };
 
-    let existing_meta = match fs::symlink_metadata(final_dest) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(CoreError::Io {
-                path: final_dest.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    let Some(_existing_meta) = existing_meta else {
+    let Some(backup) = backup else {
         fs::rename(plugin_stage_dir, final_dest).map_err(io_err(final_dest))?;
         return Ok(None);
     };
 
-    let backup = canonical_parent.join(format!(".{dir_name}.previous-{}", Uuid::new_v4()));
-    fs::rename(final_dest, &backup).map_err(io_err(final_dest))?;
+    fs::rename(final_dest, backup).map_err(io_err(final_dest))?;
 
     if let Err(source) = fs::rename(plugin_stage_dir, final_dest) {
-        let _ = fs::rename(&backup, final_dest);
+        let _ = fs::rename(backup, final_dest);
         return Err(CoreError::Io {
             path: final_dest.to_path_buf(),
             source,
         });
     }
 
-    Ok(Some(backup))
+    Ok(Some(backup.to_path_buf()))
 }
 
 fn ensure_dir_0755(path: &Path) -> Result<(), CoreError> {

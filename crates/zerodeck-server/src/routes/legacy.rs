@@ -1,5 +1,7 @@
 //! Legacy `/methods/*` HTTP RPC endpoints.
 
+use std::time::Duration;
+
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -57,6 +59,17 @@ pub(crate) async fn handle_legacy_method(
     }
 }
 
+fn gateway_timeout(method: &str, timeout: Duration) -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({
+            "success": false,
+            "result": format!("plugin call `{method}` did not finish within {timeout:?}"),
+        })),
+    )
+        .into_response()
+}
+
 async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Response {
     let Ok(req) = serde_json::from_slice::<LegacyHttpPluginCall>(body) else {
         return (
@@ -96,10 +109,15 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
         .args
         .unwrap_or_else(|| if legacy { json!({}) } else { json!([]) });
 
-    match manager
-        .call_plugin_method(&req.plugin_name, &req.method_name, args, legacy)
-        .await
-    {
+    let call = manager.call_plugin_method(&req.plugin_name, &req.method_name, args, legacy);
+    let Ok(call) = tokio::time::timeout(state.config().rpc_timeout, call).await else {
+        return gateway_timeout(&req.method_name, state.config().rpc_timeout);
+    };
+    plugin_call_response(call)
+}
+
+fn plugin_call_response(call: Result<Value, CoreError>) -> Response {
+    match call {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({ "success": true, "result": result })),
@@ -133,6 +151,11 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
             .into_response(),
         Err(err @ CoreError::Host(HostError::CallTimeout { .. })) => (
             StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "success": false, "result": err.to_string() })),
+        )
+            .into_response(),
+        Err(err @ CoreError::Host(HostError::CallTooLarge { .. })) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({ "success": false, "result": err.to_string() })),
         )
             .into_response(),

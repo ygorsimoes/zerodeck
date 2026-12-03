@@ -38,6 +38,12 @@ pub(crate) fn core_error_to_ws(id: u64, err: CoreError) -> WsServerMessage {
             format!("plugin call `{method}` did not finish within {timeout:?}"),
             None,
         ),
+        CoreError::Host(HostError::CallTooLarge { method, max_bytes }) => ws_error(
+            id,
+            "ValueError",
+            format!("plugin call `{method}` exceeds the {max_bytes}-byte IPC limit"),
+            None,
+        ),
         CoreError::PluginDisabled(name) => ws_error(
             id,
             "PluginDisabledError",

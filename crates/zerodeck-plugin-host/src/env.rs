@@ -16,6 +16,8 @@ pub struct PluginSpawnSpec {
     pub host_user_home: PathBuf,
     pub loader_version: String,
     pub entrypoint: PathBuf,
+    /// Absolute path to a compiled native backend executable, when the plugin declares one.
+    pub backend: Option<PathBuf>,
 }
 
 impl PluginSpawnSpec {

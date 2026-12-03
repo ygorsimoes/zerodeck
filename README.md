@@ -46,17 +46,21 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | HTTP + WebSocket server using Decky's message format, with an ephemeral auth token | ✅ |
 | CORS locked to Steam's UI origin (`https://steamloopback.host`) | ✅ |
 | Plugin discovery from `plugin.json` / `package.json` (legacy and ES module plugins) | ✅ |
-| `SafePath` jail: canonicalized paths that can't escape their root, symlinks included | ✅ |
+| `SafePath` jail: served files opened by descriptor (`openat` + `O_NOFOLLOW`), symlinks rejected | ✅ |
 | Atomic settings writes (temp file + `fsync` + rename): no corrupted JSON on power loss | ✅ |
 | Zip-Slip-safe extraction and fail-closed SHA-256 verification for downloads | ✅ |
+| Durable plugin install journal: unconfirmed updates roll back; ambiguous stores stop startup | ✅ |
 | Python worker with `decky` / `decky_plugin`, `settings`, and `helpers` compatibility | ✅ |
+| Compiled native backends (`plugin.json` `backend`) over a private `DECKY_PLUGIN_SOCKET` | ✅ |
 | Supervised plugin processes with restart, backoff, and crash-loop guard | ✅ |
 | Private plugin IPC over inherited `socketpair()` FDs (no `/tmp` sockets) | ✅ |
 | Plugins drop to the `deck` user unless they declare `"root"` | ✅ |
-| Plugin static, asset and data routes behind the path jail | ✅ |
+| Plugin static, asset and data routes served by descriptor from behind the path jail | ✅ |
 | SSRF-guarded `/fetch` CORS proxy, `FilePicker`, and staged ZIP/`remote_binary` installer | ✅ |
 | WebSocket `FULL_SYNC` at-most-once replay negotiation and `"debug"` plugin hot-reload | ✅ |
-| Plugin frontend runtime (ESM/legacy) with a clean-room `@decky/ui` subset and page QAM host | ✅ |
+| Bounded RPC calls: end-to-end deadlines plus per-connection, global and per-plugin budgets | ✅ |
+| Plugin frontend bundle runtime (ESM/legacy) with a clean-room `@decky/ui` subset and page QAM host | ✅ |
+| Steam client detection: Webpack bootstraps; native ESM is reported unsupported | ✅ |
 | Panel with separate Plugins and ZeroDeck areas, plugin management and diagnostics | ✅ |
 | Read-only update visibility: last signed check, channel and validity (`zerodeck/update_status`) | ✅ |
 | Per-plugin worker RSS and CPU samples in the panel (Linux) | ✅ |
@@ -64,6 +68,10 @@ plugin contracts, rebuilt from scratch as a native daemon.
 | Injection as a native tab inside Steam's internal Quick Access Menu tree | 🚧 |
 
 ✅ shipped and tested · 🚧 in progress (see [Roadmap](#roadmap))
+
+Steam's native ES module client is detected and reported as unsupported: the loader only bootstraps
+through Steam's Webpack chunks or preinstalled React globals, and does not yet ship an ES module
+bridge.
 
 ## Performance
 

@@ -4,6 +4,12 @@
  * during module evaluation.
  */
 
+import {
+  type BootstrapStrategy,
+  detectSteamEnvironment,
+  selectBootstrapStrategy,
+} from './steam/adapter.ts';
+
 export interface SteamGlobals {
   react: Record<string, unknown>;
   reactDom: Record<string, unknown>;
@@ -88,20 +94,62 @@ function findWebpackRequire(scope: GlobalScope): WebpackRequire | undefined {
   return webpackRequire;
 }
 
+/** Result of installing Steam globals, including why a page could not be bootstrapped. */
+export interface SteamGlobalsInstallResult {
+  ok: boolean;
+  strategy: BootstrapStrategy;
+  reason?: string;
+}
+
+/**
+ * Installs Steam globals and reports the detected strategy. The plain [`installSteamGlobals`]
+ * wrapper keeps the original boolean contract for callers that only need success/failure.
+ */
+export function installSteamGlobalsDetailed(
+  scope: GlobalScope = globalThis as GlobalScope,
+): SteamGlobalsInstallResult {
+  const environment = detectSteamEnvironment(scope);
+  const strategy = selectBootstrapStrategy(environment);
+  if (strategy === 'globals') {
+    if (scope.SP_REACT && scope.SP_REACTDOM) {
+      scope.SP_JSX ??= createJsxFallback(scope.SP_REACT);
+      return { ok: true, strategy };
+    }
+  }
+  if (strategy === 'webpack') {
+    const require = findWebpackRequire(scope);
+    const modules = Object.values(require?.c ?? {})
+      .map((module) => module.exports)
+      .filter((exports) => exports !== undefined);
+    const selected = selectSteamGlobals(modules);
+    if (selected) {
+      scope.SP_REACT = selected.react;
+      scope.SP_REACTDOM = selected.reactDom;
+      scope.SP_JSX = selected.jsx;
+      return { ok: true, strategy };
+    }
+    return {
+      ok: false,
+      strategy,
+      reason: 'Steam webpack is present but no React/ReactDOM module was found',
+    };
+  }
+  if (strategy === 'esm-unsupported') {
+    return {
+      ok: false,
+      strategy,
+      reason:
+        'Steam is using native ES modules; this build has no ES module bridge and will not start plugins',
+    };
+  }
+  return {
+    ok: false,
+    strategy,
+    reason: 'Steam exposed neither React globals nor a known module system',
+  };
+}
+
 /** Installs Steam globals from the page's module cache. Returns false when React is unavailable. */
 export function installSteamGlobals(scope: GlobalScope = globalThis as GlobalScope): boolean {
-  if (scope.SP_REACT && scope.SP_REACTDOM) {
-    scope.SP_JSX ??= createJsxFallback(scope.SP_REACT);
-    return true;
-  }
-  const require = findWebpackRequire(scope);
-  const modules = Object.values(require?.c ?? {})
-    .map((module) => module.exports)
-    .filter((exports) => exports !== undefined);
-  const selected = selectSteamGlobals(modules);
-  if (!selected) return false;
-  scope.SP_REACT = selected.react;
-  scope.SP_REACTDOM = selected.reactDom;
-  scope.SP_JSX = selected.jsx;
-  return true;
+  return installSteamGlobalsDetailed(scope).ok;
 }

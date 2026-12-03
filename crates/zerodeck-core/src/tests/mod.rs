@@ -30,6 +30,23 @@ impl TestDir {
         fs::create_dir_all(&path).expect("create temp test dir");
         Self(path)
     }
+
+    /// Short root for tests that bind a Unix socket: `sun_path` is limited to ~104 bytes on
+    /// macOS, while the default per-user temp directory is already longer than that.
+    #[cfg(unix)]
+    fn short(_label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "z{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create short temp test dir");
+        Self(path)
+    }
 }
 
 impl Drop for TestDir {

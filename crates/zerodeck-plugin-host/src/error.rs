@@ -36,6 +36,10 @@ pub enum HostError {
     #[error("plugin worker IPC frame exceeded maximum size")]
     FrameTooLarge,
 
+    /// A caller tried to send a plugin call larger than the IPC line limit.
+    #[error("plugin call `{method}` exceeds the {max_bytes}-byte IPC limit")]
+    CallTooLarge { method: String, max_bytes: usize },
+
     /// Worker did not complete startup within the configured timeout.
     #[error("plugin worker startup timed out")]
     StartupTimeout,
@@ -51,6 +55,10 @@ pub enum HostError {
     /// Privileged execution was refused because the plugin code is not root controlled.
     #[error("{0}")]
     UnsafeRootPlugin(zerodeck_platform::OwnershipViolation),
+
+    /// A `"root"` plugin declared a native backend, which is never launched privileged.
+    #[error("plugin `{0}` cannot use a native backend with the `root` flag")]
+    NativeRootPlugin(String),
 
     /// Worker returned a structured exception for an RPC invocation.
     #[error("plugin call failed ({name}): {message}")]

@@ -175,6 +175,55 @@ fn check_config_standalone_does_not_require_python_host() {
 }
 
 #[test]
+fn daemon_refuses_to_start_with_an_ambiguous_plugin_installation() {
+    let home = TempHome::new("ambiguous-install");
+    let plugins = home.0.join("plugins");
+    let target = plugins.join("demo");
+    std::fs::create_dir_all(&target).expect("create candidate tree");
+    std::fs::write(
+        target.join("plugin.json"),
+        r#"{"name":"Demo","author":"Alice","api_version":1}"#,
+    )
+    .expect("write manifest");
+    std::fs::write(target.join(".zerodeck-revision"), "candidate\n").expect("write revision");
+    std::fs::write(
+        plugins.join(".zerodeck-install-demo.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "directory": "demo",
+            "candidate_revision": "candidate",
+            "previous": ".demo.previous-missing",
+            "state": "published",
+        }))
+        .expect("serialize journal"),
+    )
+    .expect("write journal");
+
+    // A validation-only run stays read-only and therefore reports the layout, not recovery state.
+    let check = daemon_command(&home, "127.0.0.1", free_port("127.0.0.1"))
+        .arg("--check-config")
+        .status()
+        .expect("run --check-config");
+    assert!(check.success(), "--check-config must not reconcile");
+    assert!(plugins.join(".zerodeck-install-demo.json").exists());
+
+    let output = daemon_command(&home, "127.0.0.1", free_port("127.0.0.1"))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run zerodeckd");
+    assert!(
+        !output.status.success(),
+        "an ambiguous installation must stop the daemon"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("reconcile interrupted plugin installations")
+            && stderr.contains("ambiguous"),
+        "stderr should explain the refusal: {stderr}"
+    );
+}
+
+#[test]
 fn check_config_tolerates_a_broken_plugin() {
     let home = TempHome::new("check-config-broken");
     let plugin = home.0.join("plugins").join("broken");

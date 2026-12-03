@@ -557,6 +557,71 @@ async fn python_host_missing_marks_plugins_failed_with_reason() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn native_backend_starts_even_when_python_host_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::short("zdmn");
+    let paths = manager_test_paths(&dir.0);
+    let plugin = paths.plugins_dir().join("native");
+    fs::create_dir_all(plugin.join("bin")).expect("create native plugin dir");
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"Native","author":"Alice","api_version":1,"backend":"bin/backend"}"#,
+    )
+    .expect("write native plugin.json");
+    let backend = plugin.join("bin/backend");
+    fs::write(
+        &backend,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import socket
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["DECKY_PLUGIN_SOCKET"])
+for line in sock.makefile("rb"):
+    message = json.loads(line)
+    if message.get("type") == 0:
+        sock.sendall(
+            json.dumps(
+                {
+                    "type": 1,
+                    "id": message["id"],
+                    "success": True,
+                    "res": message.get("args"),
+                }
+            ).encode()
+            + b"\n"
+        )
+"#,
+    )
+    .expect("write native backend");
+    let mut permissions = fs::metadata(&backend)
+        .expect("stat native backend")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&backend, permissions).expect("chmod native backend");
+
+    let manager = test_manager_open(&paths);
+    manager.set_python_host_missing(Some("zerodeck_py_host is not importable".to_owned()));
+    manager.start_all().await.expect("start_all");
+
+    let summary = manager
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "Native")
+        .expect("native plugin is discovered");
+    assert_eq!(summary.state, zerodeck_plugin_host::PluginState::Running);
+    assert_eq!(summary.failure_reason, None);
+    assert_eq!(
+        call_plugin_ok(&manager, "Native", "echo").await,
+        serde_json::json!([])
+    );
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn reload_rejects_rename_onto_another_directorys_name() {
     let dir = TestDir::new("mgr-reload-dup-name");
     let paths = manager_test_paths(&dir.0);

@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from typing import cast
+
+from zerodeck_py_host.ipc import JsonLineTransport
+
+
+class _FakeReader:
+    """Returns queued lines then EOF, counting how many reads the transport performs."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self._pending = [line.encode("utf-8") + b"\n" for line in lines]
+        self.reads = 0
+
+    async def readline(self) -> bytes:
+        self.reads += 1
+        if self._pending:
+            return self._pending.pop(0)
+        return b""
+
+
+class _FakeWriter:
+    def __init__(self) -> None:
+        self.writes: list[bytes] = []
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def _transport(
+    reader: _FakeReader,
+    writer: _FakeWriter,
+    *,
+    max_in_flight: int = 32,
+) -> JsonLineTransport:
+    return JsonLineTransport(
+        cast(asyncio.StreamReader, reader),
+        cast(asyncio.StreamWriter, writer),
+        max_in_flight=max_in_flight,
+    )
+
+
+class JsonLineTransportConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatch_concurrency_never_exceeds_max_in_flight(self) -> None:
+        reader = _FakeReader([json.dumps({"id": index}) for index in range(6)])
+        writer = _FakeWriter()
+        transport = _transport(reader, writer, max_in_flight=2)
+
+        release = asyncio.Event()
+        all_started = asyncio.Event()
+        active = 0
+        peak = 0
+        started = 0
+
+        async def on_message(_line: str) -> str | None:
+            nonlocal active, peak, started
+            active += 1
+            started += 1
+            peak = max(peak, active)
+            if started == 2:
+                all_started.set()
+            try:
+                await release.wait()
+            finally:
+                active -= 1
+            return None
+
+        serve_task = asyncio.create_task(transport.serve(on_message))
+        await asyncio.wait_for(all_started.wait(), timeout=1)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(peak, 2)
+        self.assertEqual(started, 2)
+        self.assertEqual(reader.reads, 2)
+
+        release.set()
+        await asyncio.wait_for(serve_task, timeout=1)
+        self.assertEqual(peak, 2)
+        self.assertEqual(started, 6)
+
+    async def test_blocked_dispatch_stops_the_reader_at_the_cap(self) -> None:
+        reader = _FakeReader([json.dumps({"id": index}) for index in range(4)])
+        writer = _FakeWriter()
+        transport = _transport(reader, writer, max_in_flight=1)
+
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def on_message(line: str) -> str | None:
+            started.set()
+            await release.wait()
+            return line
+
+        serve_task = asyncio.create_task(transport.serve(on_message))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(reader.reads, 1)
+
+        release.set()
+        await asyncio.wait_for(serve_task, timeout=1)
+        # Four dispatched lines plus the final EOF read.
+        self.assertEqual(reader.reads, 5)
+
+    async def test_eof_waits_for_in_flight_dispatch(self) -> None:
+        reader = _FakeReader([json.dumps({"id": "slow"})])
+        writer = _FakeWriter()
+        transport = _transport(reader, writer, max_in_flight=4)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def on_message(_line: str) -> str | None:
+            started.set()
+            await release.wait()
+            return json.dumps({"id": "slow"})
+
+        serve_task = asyncio.create_task(transport.serve(on_message))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertFalse(serve_task.done())
+
+        release.set()
+        await asyncio.wait_for(serve_task, timeout=1)
+        self.assertEqual(writer.writes, [b'{"id": "slow"}\n'])
+
+    async def test_dispatch_failure_is_logged_and_reader_keeps_reading(self) -> None:
+        reader = _FakeReader(["boom", "ok"])
+        writer = _FakeWriter()
+        transport = _transport(reader, writer, max_in_flight=1)
+
+        async def on_message(line: str) -> str | None:
+            if line == "boom":
+                raise RuntimeError("dispatch boom")
+            return json.dumps({"line": line})
+
+        with self.assertLogs("zerodeck_py_host.ipc", level="ERROR") as logs:
+            await asyncio.wait_for(transport.serve(on_message), timeout=1)
+
+        self.assertTrue(any("IPC dispatch failed" in line for line in logs.output))
+        self.assertEqual(writer.writes, [b'{"line": "ok"}\n'])
+
+
+class JsonLineTransportConfigTests(unittest.TestCase):
+    def test_max_in_flight_must_be_positive(self) -> None:
+        for value in (0, -1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _transport(_FakeReader([]), _FakeWriter(), max_in_flight=value)
+
+
+if __name__ == "__main__":
+    unittest.main()

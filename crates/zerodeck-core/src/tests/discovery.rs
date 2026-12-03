@@ -128,6 +128,145 @@ fn discover_plugins_skips_duplicate_names_keeping_first_directory() {
     assert_eq!(plugins[0].directory, "a-copy");
 }
 
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(path.parent().expect("executable parent")).expect("create executable dir");
+    fs::write(path, contents).expect("write executable");
+    let mut permissions = fs::metadata(path).expect("stat executable").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod executable");
+}
+
+#[cfg(unix)]
+fn write_native_plugin(root: &std::path::Path, directory: &str, backend: &str) {
+    let plugin = root.join(directory);
+    fs::create_dir_all(&plugin).expect("create native plugin dir");
+    fs::write(
+        plugin.join("plugin.json"),
+        format!(r#"{{"name": "{directory}", "author": "Alice", "backend": "{backend}"}}"#),
+    )
+    .expect("write native plugin.json");
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_accepts_valid_native_backend() {
+    let dir = TestDir::new("discover-native");
+    write_native_plugin(&dir.0, "native-plugin", "bin/backend");
+    write_executable(
+        &dir.0.join("native-plugin/bin/backend"),
+        "#!/bin/sh\necho native\n",
+    );
+
+    let plugins = discover_plugins(&dir.0).expect("discover native plugin");
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].manifest.backend.as_deref(), Some("bin/backend"));
+    assert_eq!(
+        plugins[0].backend.as_deref(),
+        Some(dir.0.join("native-plugin/bin/backend").as_path())
+    );
+    assert!(!plugins[0].passive);
+    assert!(plugins[0].has_entrypoint);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_skips_missing_native_backend_even_with_main_py() {
+    let dir = TestDir::new("discover-native-missing");
+    write_native_plugin(&dir.0, "missing-backend", "bin/backend");
+    fs::write(dir.0.join("missing-backend/main.py"), "class Plugin: pass").expect("write main.py");
+
+    let plugins = discover_plugins(&dir.0).expect("discovery must tolerate a missing backend");
+    assert_eq!(plugins.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_skips_absolute_native_backend() {
+    let dir = TestDir::new("discover-native-absolute");
+    write_native_plugin(&dir.0, "absolute-backend", "/bin/sh");
+
+    let plugins = discover_plugins(&dir.0).expect("discovery must tolerate an absolute backend");
+    assert_eq!(plugins.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_skips_traversal_native_backend() {
+    let dir = TestDir::new("discover-native-traversal");
+    write_native_plugin(&dir.0, "traversal-backend", "../outside-backend");
+    write_executable(&dir.0.join("outside-backend"), "#!/bin/sh\n");
+
+    let plugins = discover_plugins(&dir.0).expect("discovery must tolerate a traversal backend");
+    assert_eq!(plugins.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_skips_symlinked_native_backend_components() {
+    let dir = TestDir::new("discover-native-symlink");
+    let outside = dir.0.join("outside");
+    fs::create_dir_all(&outside).expect("create outside dir");
+    write_executable(&outside.join("backend"), "#!/bin/sh\n");
+
+    let final_link = dir.0.join("final-link");
+    fs::create_dir_all(&final_link).expect("create final link plugin");
+    fs::write(
+        final_link.join("plugin.json"),
+        r#"{"name": "FinalLink", "author": "Alice", "backend": "bin/backend"}"#,
+    )
+    .expect("write plugin.json");
+    fs::create_dir_all(final_link.join("bin")).expect("create bin");
+    std::os::unix::fs::symlink(outside.join("backend"), final_link.join("bin/backend"))
+        .expect("symlink final backend");
+
+    let directory_link = dir.0.join("directory-link");
+    fs::create_dir_all(&directory_link).expect("create directory link plugin");
+    fs::write(
+        directory_link.join("plugin.json"),
+        r#"{"name": "DirectoryLink", "author": "Alice", "backend": "bin/backend"}"#,
+    )
+    .expect("write plugin.json");
+    std::os::unix::fs::symlink(outside, directory_link.join("bin"))
+        .expect("symlink backend directory");
+
+    let plugins = discover_plugins(&dir.0).expect("discovery must tolerate symlinked backends");
+    assert_eq!(plugins.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_skips_non_executable_native_backend() {
+    let dir = TestDir::new("discover-native-mode");
+    write_native_plugin(&dir.0, "not-executable", "bin/backend");
+    let backend = dir.0.join("not-executable/bin/backend");
+    fs::create_dir_all(backend.parent().expect("backend parent")).expect("create bin");
+    fs::write(&backend, "#!/bin/sh\n").expect("write backend");
+
+    let plugins =
+        discover_plugins(&dir.0).expect("discovery must tolerate a non-executable backend");
+    assert_eq!(plugins.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_plugins_refuses_root_flagged_native_backend() {
+    let dir = TestDir::new("discover-native-root");
+    let plugin = dir.0.join("root-native");
+    fs::create_dir_all(&plugin).expect("create root native plugin dir");
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name": "RootNative", "author": "Alice", "flags": ["root"], "backend": "bin/backend"}"#,
+    )
+    .expect("write plugin.json");
+    write_executable(&plugin.join("bin/backend"), "#!/bin/sh\n");
+
+    let plugins = discover_plugins(&dir.0).expect("discovery must tolerate a root native plugin");
+    assert_eq!(plugins.len(), 0);
+}
+
 #[test]
 fn discover_plugins_ignores_hidden_staging_directories() {
     let dir = TestDir::new("discover-hidden");

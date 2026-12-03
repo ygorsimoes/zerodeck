@@ -140,6 +140,42 @@ function DropdownItem(props: Props): ReactNode {
   );
 }
 
+function checkboxChecked(props: Props): boolean {
+  const value = props.checked ?? props.value ?? props.selected;
+  return typeof value === 'boolean' ? value : false;
+}
+
+/** Returns the value a controlled checkbox should report after the user toggles it. */
+export function nextCheckboxState(props: Props): boolean {
+  return !checkboxChecked(props);
+}
+
+function DialogCheckbox(props: Props): ReactNode {
+  return createElement(
+    'label',
+    {
+      className: 'zerodeck-dialog-checkbox',
+      style: { display: 'flex', alignItems: 'center', gap: '8px' },
+    },
+    createElement('input', {
+      type: 'checkbox',
+      checked: checkboxChecked(props),
+      disabled: Boolean(props.disabled),
+      onChange: () => {
+        const onChange = (props.onChange ?? props.onClick) as
+          | ((checked: boolean) => void)
+          | undefined;
+        onChange?.(nextCheckboxState(props));
+      },
+    }),
+    props.label ? createElement('span', null, String(props.label)) : null,
+    props.children,
+    props.description
+      ? createElement('span', { style: { opacity: 0.8 } }, String(props.description))
+      : null,
+  );
+}
+
 function DialogButton(props: Props): ReactNode {
   return createElement(
     'button',
@@ -228,6 +264,7 @@ function ConfirmModal(props: Props): ReactNode {
     { onCancel: props.onCancel },
     props.strTitle ? createElement('h3', null, String(props.strTitle)) : null,
     props.strDescription ? createElement('p', null, String(props.strDescription)) : null,
+    props.children,
     createElement(
       'div',
       { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
@@ -284,6 +321,7 @@ const dflBase: Record<string, unknown> = {
   ButtonItem,
   ConfirmModal,
   DialogButton,
+  DialogCheckbox,
   Dropdown,
   DialogButtonPrimary: DialogButton,
   DialogButtonSecondary: DialogButton,
@@ -319,6 +357,11 @@ const dflBase: Record<string, unknown> = {
   createScopeMapping: () => new Map(),
   createVarMapping: () => new Map(),
 };
+
+/** Whether an export is implemented here or resolves to the diagnostic fallback. */
+export function isKnownDflExport(name: string): boolean {
+  return Object.hasOwn(dflBase, name);
+}
 
 /**
  * Clean-room `window.DFL` surface for plugins built with `@decky/rollup`. Unknown PascalCase exports

@@ -635,6 +635,7 @@ async fn run_daemon(
         // systemd sets this for every service process and the updater compares it with the unit's
         // current `InvocationID` before accepting `/readyz` as the freshly started daemon.
         invocation_id: std::env::var("INVOCATION_ID").unwrap_or_default(),
+        rpc_timeout: rpc_call_timeout(),
         ..ServerConfig::default()
     };
     let manager = start_plugin_manager(
@@ -722,11 +723,11 @@ async fn main() -> Result<()> {
     let settings = SettingsManager::open(paths.settings_dir().join("loader.json"))
         .context("load loader settings")?;
     // Repair an interrupted plugin replacement before discovery decides what is installed. The
-    // validation-only mode stays read-only.
-    if !cli.check_config
-        && let Err(err) = zerodeck_core::reconcile_plugin_installations(&paths.plugins_dir())
-    {
-        warn!(error = %err, "failed to reconcile interrupted plugin installations");
+    // validation-only mode stays read-only. Failure is fatal: starting with an unconfirmed or
+    // ambiguous candidate would silently promote code the loader never validated.
+    if !cli.check_config {
+        zerodeck_core::reconcile_plugin_installations(&paths.plugins_dir())
+            .context("reconcile interrupted plugin installations")?;
     }
     let plugins = discover_plugins(&paths.plugins_dir()).context("discover plugins")?;
 

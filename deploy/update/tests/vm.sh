@@ -30,6 +30,8 @@ ssh_port="0"
 manual=""
 managed=""
 candidate=""
+candidate_manual=""
+installer_bundle=""
 sha256sums=""
 manual_sha256=""
 managed_sha256=""
@@ -82,6 +84,11 @@ Optional:
   --candidate PATH          Managed archive for a genuinely newer release. If omitted the harness
                             repacks the installed generation with a different digest and the same
                             release identity; that proves apply/rollback but not a version upgrade.
+  --candidate-manual PATH   Manual archive for the same candidate. Enables a clean candidate
+                            bootstrap through the production stdin handoff and a candidate uninstall.
+  --installer-bundle DIR    Published installer plus a signed channel manifest under metadata/ and
+                            the selected archives under targets/. Enables the published-installer
+                            scenario; see qualify-stable.sh for the layout.
   --mode auto|clean|convert  Auto-detect an existing /home/.zerodeck/current and pass
                             --convert-existing-zerodeck when present (default: auto).
   --image-sha256 HEX        Required image digest; a mismatch fails before QEMU starts.
@@ -146,6 +153,8 @@ parse_args() {
             --manual) need_value "$@"; manual="$2"; shift 2 ;;
             --managed) need_value "$@"; managed="$2"; shift 2 ;;
             --candidate) need_value "$@"; candidate="$2"; shift 2 ;;
+            --candidate-manual) need_value "$@"; candidate_manual="$2"; shift 2 ;;
+            --installer-bundle) need_value "$@"; installer_bundle="$2"; shift 2 ;;
             --mode) need_value "$@"; install_mode="$2"; shift 2 ;;
             --sha256sums) need_value "$@"; sha256sums="$2"; shift 2 ;;
             --manual-sha256) need_value "$@"; manual_sha256="$2"; shift 2 ;;
@@ -574,7 +583,32 @@ set -euo pipefail
 dir="$1"
 shift
 cd "${dir}"
-bash ./bootstrap.sh "$@"
+# Mirror install.sh exactly: the verified script arrives on stdin and is not opened as a
+# user-writable path for root execution. /dev/stdin also defines BASH_SOURCE for older bootstraps.
+bash /dev/stdin "$@" <bootstrap.sh
+SCRIPT
+}
+
+install_candidate_bootstrap() {
+    local bootstrap_args=(
+        --package candidate-manual.tar.gz
+        --sha256 "${candidate_manual_digest}"
+        --generation candidate-generation.managed.tar.gz
+        --generation-sha256 "${candidate_digest}"
+        --trusted-root trusted-root.json
+        --trusted-root-sha256 "${trusted_root_digest}"
+        --start
+    )
+    upload "${candidate_manual}" "${guest_dir}/candidate-manual.tar.gz"
+    upload "${candidate}" "${guest_dir}/candidate-generation.managed.tar.gz"
+    upload "${work}/candidate-bootstrap.sh" "${guest_dir}/candidate-bootstrap.sh"
+    upload "${work}/trusted-root.json" "${guest_dir}/trusted-root.json"
+    guest_root_script <<'SCRIPT' "${guest_dir}" "${bootstrap_args[@]}"
+set -euo pipefail
+dir="$1"
+shift
+cd "${dir}"
+bash /dev/stdin "$@" <candidate-bootstrap.sh
 SCRIPT
 }
 
@@ -1376,6 +1410,121 @@ SCRIPT
     verify_guest "${managed_digest}" "${managed_version}" "${managed_build}" "second-recovery" no
 }
 
+scenario_candidate_clean_install() {
+    log "scenario: clean candidate bootstrap through the stdin handoff"
+    clear_managed_installation
+    install_candidate_bootstrap
+    verify_guest "${candidate_digest}" "${candidate_version}" "${candidate_build}" \
+        "candidate-clean-install"
+    local status
+    status="$(guest_root_cmd "${ZERODECK_CTL}" status)"
+    printf '%s\n' "${status}" | grep -q "^active: ${candidate_digest}$"
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+test -f /home/deck/homebrew/plugins/keep-me/data
+SCRIPT
+}
+
+# The disposable VM must start the candidate from a clean root even when the installed baseline
+# controller predates `zerodeckctl uninstall`. This only deletes harness-owned state; it never relies
+# on a new subcommand being present in an old generation.
+clear_managed_installation() {
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+systemctl stop zerodeck.service >/dev/null 2>&1 || true
+systemctl disable zerodeck.service zerodeck-recovery.service zerodeck-check.timer \
+    >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/zerodeck.service \
+    /etc/systemd/system/zerodeck-apply.service \
+    /etc/systemd/system/zerodeck-recovery.service \
+    /etc/systemd/system/zerodeck-check.service \
+    /etc/systemd/system/zerodeck-check.timer \
+    /etc/atomic-update.conf.d/zerodeck.conf
+rm -rf /etc/systemd/system/zerodeck.service.d /etc/zerodeck
+systemctl daemon-reload
+if [[ -e /home/.zerodeck ]]; then
+    mv /home/.zerodeck "/home/.zerodeck.removed-$(date +%s)-${RANDOM}"
+fi
+test ! -e /home/.zerodeck
+mkdir -p /home/deck/homebrew/plugins/keep-me
+printf 'keep\n' >/home/deck/homebrew/plugins/keep-me/data
+SCRIPT
+}
+
+scenario_published_installer() {
+    log "scenario: published installer installs the signed Stable release"
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+# The preceding uninstall scenario leaves a clean root. Never remove the installed Stable
+# controller here: an older Stable may not implement `uninstall`, and that is not this gate.
+test ! -e /home/.zerodeck
+test -f /home/deck/homebrew/plugins/keep-me/data
+SCRIPT
+    tar -czf "${work}/installer-bundle.tar.gz" -C "${installer_bundle}" .
+    upload "${work}/installer-bundle.tar.gz" "${guest_dir}/installer-bundle.tar.gz"
+    guest_root_script <<'SCRIPT' "${guest_dir}" "${installer_stable_tag}" "${installer_tag}"
+set -euo pipefail
+dir="$1"
+stable_tag="$2"
+installer_tag="$3"
+cd "${dir}"
+rm -rf installer-bundle
+mkdir -p installer-bundle
+tar -xzf installer-bundle.tar.gz -C installer-bundle
+cd installer-bundle
+port="$(python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"
+python3 -m http.server "${port}" --bind 127.0.0.1 >server.log 2>&1 &
+server_pid=$!
+trap 'kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true' EXIT
+bound=0
+for _ in {1..100}; do
+    if python3 - "${port}" <<'PY' 2>/dev/null
+import socket, sys
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1):
+    pass
+PY
+    then
+        bound=1
+        break
+    fi
+    sleep 0.1
+done
+[[ "${bound}" -eq 1 ]] || { echo "installer bundle HTTP server did not start" >&2; exit 1; }
+for tool in curl openssl sha256sum; do
+    command -v "${tool}" >/dev/null 2>&1 || {
+        echo "published-installer scenario requires ${tool} in the guest" >&2
+        exit 1
+    }
+done
+output="$(bash install.sh --allow-http \
+    --metadata-url "http://127.0.0.1:${port}/metadata" \
+    --targets-url "http://127.0.0.1:${port}/targets" --yes 2>&1)"
+printf '%s\n' "${output}"
+grep -q "is installed" <<<"${output}" || {
+    echo "the published installer did not report success" >&2
+    exit 1
+}
+if [[ "${installer_tag}" != "${stable_tag}" ]]; then
+    grep -q "Stable can lag" <<<"${output}" || {
+        echo "the published installer did not explain the launcher/Stable version difference" >&2
+        exit 1
+    }
+fi
+SCRIPT
+    verify_guest "${installer_managed_digest}" "${installer_version}" "${installer_build}" \
+        "published-installer"
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+test -f /home/deck/homebrew/plugins/keep-me/data
+SCRIPT
+}
+
 scenario_uninstall() {
     log "scenario: managed uninstall preserves user data and does not return after reboot"
     guest_root_script <<'SCRIPT'
@@ -1442,7 +1591,16 @@ run_profile_scenarios() {
         run_scenario "sigkill-apply-helper" scenario_sigkill_apply
         run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
         run_scenario "second-recovery" scenario_second_recovery
+        if [[ -n "${candidate_manual}" ]]; then
+            run_scenario "candidate-clean-install" scenario_candidate_clean_install
+        fi
         run_scenario "uninstall" scenario_uninstall
+        if [[ -n "${installer_bundle}" ]]; then
+            run_scenario "published-installer" scenario_published_installer
+        fi
+    elif [[ -n "${candidate_manual}" ]]; then
+        # PR gate: exercise the candidate's own bootstrap/controller after the rollback scenarios.
+        run_scenario "candidate-clean-install" scenario_candidate_clean_install
     fi
 }
 
@@ -1542,6 +1700,73 @@ PY
     if [[ -n "${candidate_sha256}" && -z "${candidate}" ]]; then
         die "--candidate-sha256 requires --candidate"
     fi
+    if [[ -n "${candidate_manual}" ]]; then
+        [[ -n "${candidate}" ]] || die "--candidate-manual requires --candidate"
+        [[ -f "${candidate_manual}" ]] || die "candidate manual archive not found: ${candidate_manual}"
+        candidate_manual_digest="$(check_digest "${candidate_manual}" "" "candidate manual")"
+        local manual_identity manual_version manual_build
+        manual_identity="$(archive_identity "${candidate_manual}" manual)"
+        manual_version="$(printf '%s\n' "${manual_identity}" | sed -n '1p')"
+        manual_build="$(printf '%s\n' "${manual_identity}" | sed -n '2p')"
+        [[ "${manual_version}" == "${candidate_version}" && "${manual_build}" == "${candidate_build}" ]] || \
+            die "candidate manual and managed archives have different release identities"
+        validate_archive "${candidate_manual}" manual "${manual_version}" "${manual_build}"
+    fi
+}
+
+prepare_installer_bundle_inputs() {
+    local manifest="${installer_bundle}/metadata/stable-install.json"
+    local installer="${installer_bundle}/install.sh"
+    local manual managed manual_identity managed_identity
+    [[ -f "${manifest}" && -f "${manifest}.sig" && -f "${installer}" ]] || \
+        die "installer bundle needs install.sh, metadata/stable-install.json and its .sig"
+    installer_tag="$(sed -n 's/^INSTALLER_TAG="\(.*\)"$/\1/p' "${installer}" | sed -n '1p')"
+    [[ -n "${installer_tag}" ]] || die "installer bundle has no packaged INSTALLER_TAG"
+    read -r installer_stable_tag installer_version installer_build \
+        installer_manual_name installer_manual_digest installer_manual_size \
+        installer_managed_name installer_managed_digest installer_managed_size < <(
+        "${PYTHON}" - "${manifest}" <<'PY'
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+if document.get("schema") != 1 or document.get("channel") != "stable":
+    raise SystemExit("installer bundle manifest is not a stable install manifest")
+values = [
+    document.get("tag", ""),
+    document.get("version", ""),
+    document.get("build_id", ""),
+    document["manual"]["name"],
+    document["manual"]["digest"],
+    str(document["manual"]["size"]),
+    document["managed"]["name"],
+    document["managed"]["digest"],
+    str(document["managed"]["size"]),
+]
+print("\t".join(values))
+PY
+    )
+    [[ -n "${installer_stable_tag}" && -n "${installer_version}" && -n "${installer_build}" ]] || \
+        die "installer bundle manifest is incomplete"
+    manual="${installer_bundle}/targets/${installer_stable_tag}/${installer_manual_name}"
+    managed="${installer_bundle}/targets/${installer_stable_tag}/${installer_managed_name}"
+    check_digest "${manual}" "${installer_manual_digest}" "installer bundle manual archive" >/dev/null
+    check_digest "${managed}" "${installer_managed_digest}" "installer bundle managed archive" >/dev/null
+    [[ "$(archive_size "${manual}")" == "${installer_manual_size}" ]] || \
+        die "installer bundle manual size does not match the signed manifest"
+    [[ "$(archive_size "${managed}")" == "${installer_managed_size}" ]] || \
+        die "installer bundle managed size does not match the signed manifest"
+    manual_identity="$(archive_identity "${manual}" manual)"
+    managed_identity="$(archive_identity "${managed}" managed)"
+    [[ "$(printf '%s\n' "${manual_identity}" | sed -n '1p')" == "${installer_version}" && \
+        "$(printf '%s\n' "${manual_identity}" | sed -n '2p')" == "${installer_build}" ]] || \
+        die "installer bundle manual identity does not match the signed manifest"
+    [[ "$(printf '%s\n' "${managed_identity}" | sed -n '1p')" == "${installer_version}" && \
+        "$(printf '%s\n' "${managed_identity}" | sed -n '2p')" == "${installer_build}" ]] || \
+        die "installer bundle managed identity does not match the signed manifest"
+    validate_archive "${manual}" manual "${installer_version}" "${installer_build}"
+    validate_archive "${managed}" managed "${installer_version}" "${installer_build}"
+    log "installer bundle: ${installer_tag} installer -> Stable ${installer_stable_tag} (${installer_version})"
 }
 
 main() {
@@ -1579,6 +1804,9 @@ main() {
     prepare_work
     trap cleanup EXIT INT TERM
     prepare_release_inputs
+    if [[ -n "${installer_bundle}" ]]; then
+        prepare_installer_bundle_inputs
+    fi
     choose_ports
     prepare_ssh
     create_overlay
@@ -1590,6 +1818,9 @@ main() {
     [[ -n "${guest_dir}" ]] || die "could not create a guest work directory"
     log "guest work directory: ${guest_dir}"
     extract_bootstrap "${manual}" "${work}/bootstrap.sh"
+    if [[ -n "${candidate_manual}" ]]; then
+        extract_bootstrap "${candidate_manual}" "${work}/candidate-bootstrap.sh"
+    fi
     write_trusted_root "${work}/trusted-root.json"
     trusted_root_digest="$(check_digest "${work}/trusted-root.json" "" "trusted root")"
 

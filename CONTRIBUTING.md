@@ -105,7 +105,7 @@ in its terminal runs directly.
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
 | `vm-baseline` | `just build-vm-candidate 0.0.0 vm-baseline all` | |
-| `vm` | `just test-updater-vm-ci <dist> <tag> <candidate> <digest>` on KVM | |
+| `vm` | `just test-updater-vm-ci <dist> <tag> <candidate> <digest> <candidate-manual>` on KVM | |
 | `privileged` | `just test-privileged` | |
 | `coverage` | `just coverage` (artifact only; never uploaded to a third party) | |
 | `fuzz` | `just fuzz-all 30` | |

@@ -132,7 +132,8 @@ document = json.load(open(sys.argv[1], encoding="utf-8"))
 print(" ".join(document["keys"]))
 PY
 )"
-    sed "s|__ZERODECK_TRUSTED_KEYS__|${trusted_keys}|" deploy/update/install.sh \
+    sed -e "s|__ZERODECK_TRUSTED_KEYS__|${trusted_keys}|" \
+        -e "s|__ZERODECK_TAG__|${tag}|g" deploy/update/install.sh \
         >"${stage_manual}/install.sh"
     sed "s|__ZERODECK_TAG__|${tag}|g" deploy/update/ZeroDeck-Install.desktop.in \
         >"${stage_manual}/ZeroDeck-Install.desktop"

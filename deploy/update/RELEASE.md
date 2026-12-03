@@ -187,7 +187,11 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
   qualified result, the channels run leaves Stable unchanged, so qualify the intended release
   before its 90-day document expires. The qualification
   workflow enforces the baseline from immutable release history, and `sign-channel.sh` trusts only
-  attestations from that workflow on `main`;
+  attestations from that workflow on `main`. The qualification VM also installs the candidate's
+  packaged `bootstrap.sh` through the production stdin handoff, and, when a signed Stable manifest
+  exists, runs the candidate's published `install.sh` against that manifest and the Stable archives in
+  a clean VM before uninstalling it. A launcher that fails after `sudo`, or a Stable target that does
+  not start, therefore blocks Stable instead of reaching users;
 - documents are valid for 90 days and the daily run re-signs the selected release, so a channel
   that has a qualified target does not expire. A release that was never made immutable or is still
   a draft is never signed.
@@ -248,8 +252,11 @@ channel to establish replacement trust.
 
 The release ships `install.sh` and `ZeroDeck-Install.desktop` for the normal device path. They
 download and verify the signed install manifest, both archives and the build identity, then run the
-packaged `bootstrap.sh` from a verified copy and confirm readiness. The installer refuses a running
-Decky, a port conflict and an existing installation it does not recognize.
+packaged `bootstrap.sh` from a verified copy and confirm readiness. Before downloading the archives,
+the installer prints the launcher tag, channel and selected release, explains when Stable lags a newer
+published release, prompts once, and gives actionable `passwd` guidance when `sudo -n` shows that no
+password is available. The installer refuses a running Decky, a port conflict and an existing
+installation it does not recognize.
 
 Use the packaged helper directly for recovery, offline installation or when the installer is not
 available. Obtain the two archives and `SHA256SUMS.txt` from the release, compare the digests with
@@ -474,10 +481,14 @@ the moved directory is the only destructive step and is intentionally manual.
 
 - **VM crash gate:** CI job `vm` boots the packaged release in a KVM VM (pinned Arch Linux cloud
   image) and drives update, rollback, hard poweroff, `SIGKILL` of the apply helper, port collision,
-  corrupt rollback, reboot during recovery, a second recovery pass and a managed uninstall/reboot:
-  `just test-updater-vm-ci dist <tag> <candidate>`, where the candidate is the exact managed archive
-  built for the commit under test and the installed baseline is an older fixture. To run it against
-  another image use `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`;
+  corrupt rollback, reboot during recovery, a second recovery pass, a clean candidate bootstrap
+  through the production stdin handoff, and a managed uninstall/reboot:
+  `just test-updater-vm-ci dist <tag> <candidate> <candidate-sha256> <candidate-manual>`, where the
+  candidate is the exact managed and manual archive built for the commit under test and the installed
+  baseline is an older fixture. Stable qualification additionally passes `--installer-bundle` built by
+  `qualify-stable.sh`, which serves the published installer and the signed Stable manifest in the
+  guest. To run it against another image use
+  `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`;
   it exits `77` with `skipped: no qemu/image` when the host cannot run it, and a skip is not a pass.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by

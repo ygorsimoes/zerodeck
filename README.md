@@ -37,17 +37,23 @@ existing `~/homebrew` plugins, and refuses to run on top of a running Decky inst
    [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest) and open it from
    **Dolphin**. If the latest release predates the installer, follow the Konsole steps in the
    [Steam Deck guide](docs/guides/steamdeck.md#install-from-konsole).
-3. **Confirm the launch** if KDE asks whether to execute the file, then approve the single
-   administrator prompt. The installer shows what it is downloading and verifies every byte before
-   installing.
+3. **Confirm the launch** if KDE asks whether to execute the file. The installer verifies the signed
+   manifest, then shows the installer version, channel and selected release before downloading the
+   archives. Approve it once and enter the password of your desktop account (the password is not
+   echoed). If you never set one, answer `N`, run `passwd` in Konsole, and start again.
 4. **Return to Gaming Mode** and open the panel as described below.
 
 What the installer does:
 
+- Shows the launcher tag, channel and target version before it downloads the archives. Stable can lag
+  the newest published release until that release passes VM qualification; the installer says so and
+  never falls back to Testing silently.
 - Detects an existing Decky Loader, a ZeroDeck install, a port conflict and unsupported systems
   before changing anything.
 - Verifies the signed install manifest, both archives and their build identity. A modified file,
   an expired manifest or a mixed release stops before the first write.
+- Bounds every download, checks free space before downloading and removes its temporary directory on
+  success, failure or interrupt.
 - Installs `zerodeckd` as a managed systemd service and confirms the authenticated `/readyz`
   identity before reporting success.
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's

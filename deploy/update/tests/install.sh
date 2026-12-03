@@ -10,7 +10,7 @@ export FIXTURE_REPO_ROOT="${repo_root}"
 source "${tests_dir}/fixtures.sh"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-install-test.XXXXXX")"
-trap 'if [[ -n "${server_pid:-}" ]]; then kill "${server_pid}" 2>/dev/null || true; fi; rm -rf "${tmp}"' EXIT
+trap 'fixture_stop_ready_server; if [[ -n "${server_pid:-}" ]]; then kill "${server_pid}" 2>/dev/null || true; fi; if [[ "${ZERODECK_KEEP_TMP:-0}" == "1" ]]; then echo "kept test dir: ${tmp}" >&2; else rm -rf "${tmp}"; fi' EXIT
 
 version="0.1.0"
 build_id="fixture-build-v0.1.0-deadbeef"
@@ -31,9 +31,22 @@ import sys
 print(open(sys.argv[1], "rb").read()[-32:].hex())
 PY
 )"
-sed "s|__ZERODECK_TRUSTED_KEYS__|${pub_hex}|" "${repo_root}/deploy/update/install.sh" \
-    >"${tmp}/install.sh"
-chmod 0755 "${tmp}/install.sh"
+
+write_installer() {
+    local destination="$1" launcher_tag="$2"
+    sed -e "s|__ZERODECK_TRUSTED_KEYS__|${pub_hex}|" \
+        -e "s|__ZERODECK_TAG__|${launcher_tag}|g" \
+        "${repo_root}/deploy/update/install.sh" >"${destination}"
+    chmod 0755 "${destination}"
+}
+
+# The launcher that shipped these bytes can be newer than the signed channel target.
+write_installer "${tmp}/install.sh" "v0.2.0"
+grep -q '^INSTALLER_TAG="v0.2.0"$' "${tmp}/install.sh" || {
+    echo "error: the installer tag substitution did not run" >&2
+    grep -n INSTALLER_TAG "${tmp}/install.sh" >&2
+    exit 1
+}
 
 manual_sha="$(fixture_sha256 "${assets}/${manual_name}")"
 manual_size="$(wc -c <"${assets}/${manual_name}" | tr -d ' ')"
@@ -99,12 +112,6 @@ run_installer() {
         --targets-url "http://127.0.0.1:${port}" --check "$@"
 }
 
-write_manifest
-start_server
-run_installer >"${tmp}/check.log"
-grep -q "check passed" "${tmp}/check.log"
-grep -q "Verified ZeroDeck ${version}" "${tmp}/check.log"
-
 expect_failure() {
     local label="$1"
     shift
@@ -114,6 +121,19 @@ expect_failure() {
         exit 1
     fi
 }
+
+write_manifest
+start_server
+if ! run_installer >"${tmp}/check.log" 2>&1; then
+    echo "error: the installer check failed" >&2
+    cat "${tmp}/check.log" >&2
+    exit 1
+fi
+grep -q "installer v0.2.0" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+grep -q "channel stable -> ZeroDeck ${version} (${tag})" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+grep -q "Stable can lag" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+grep -q "check passed" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+grep -q "Verified ZeroDeck ${version}" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 
 # A modified archive is refused even when its length still matches the signed manifest.
 cp "${served}/${tag}/${manual_name}" "${tmp}/manual.backup"
@@ -140,14 +160,138 @@ PY
 expect_failure bad-signature run_installer
 cp "${tmp}/manifest.backup" "${served}/stable-install.json"
 
-# An expired manifest is refused before any download.
+# An expired manifest is refused before any archive download.
 expires=1
 write_manifest
 expect_failure expired-manifest run_installer
+expires="$(python3 -c 'import time; print(int(time.time()) + 3600)')"
+write_manifest
 
-# The launcher template downloads the installer and its checksum, then verifies it.
-grep -q 'install.sh -o zerodeck-install.sh' "${repo_root}/deploy/update/ZeroDeck-Install.desktop.in"
-grep -q 'install.sh.sha256' "${repo_root}/deploy/update/ZeroDeck-Install.desktop.in"
-grep -q 'sha256sum -c' "${repo_root}/deploy/update/ZeroDeck-Install.desktop.in"
+# Refusing the confirmation must stop before the archive downloads, and the first-run account
+# without a sudo password must see actionable guidance. The stub sudo reports that a password is
+# required, exactly like a fresh deck account with no password configured.
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/sudo" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${ZERODECK_TEST_SUDO_LOG:-/dev/null}"
+if [[ "${1:-}" == "-n" ]]; then
+    exit 1
+fi
+[[ "${1:-}" == "bash" && "${2:-}" == "/dev/stdin" ]] || {
+    echo "unexpected sudo invocation: $*" >&2
+    exit 2
+}
+shift 2
+[[ "${1:-}" == "--" ]] && shift
+exec bash /dev/stdin "$@" \
+    --root "${ZERODECK_TEST_BASE}/var/lib/zerodeck" \
+    --controller-root "${ZERODECK_TEST_BASE}/usr/local/lib/zerodeck" \
+    --systemd-dir "${ZERODECK_TEST_BASE}/etc/systemd/system" \
+    --config-dir "${ZERODECK_TEST_BASE}/etc/zerodeck" \
+    --data-dir "${ZERODECK_TEST_BASE}/home/deck/homebrew" \
+    --keep-list-dir "${ZERODECK_TEST_BASE}/etc/atomic-update.conf.d" \
+    --ready-url "http://127.0.0.1:${ZERODECK_TEST_READY_PORT}" \
+    --systemctl "${ZERODECK_TEST_SYSTEMCTL}"
+SCRIPT
+chmod 0755 "${tmp}/bin/sudo"
+
+server_lines_before="$(wc -l <"${tmp}/server.log")"
+if printf 'n\n' | PATH="${tmp}/bin:${PATH}" ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+    "${tmp}/install.sh" \
+    --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" >"${tmp}/cancel.log" 2>&1; then
+    echo "error: a declined confirmation unexpectedly installed" >&2
+    cat "${tmp}/cancel.log" >&2
+    exit 1
+fi
+grep -q "administrator access" "${tmp}/cancel.log"
+grep -q "passwd" "${tmp}/cancel.log"
+grep -q "cancelled" "${tmp}/cancel.log"
+if tail -n "+$((server_lines_before + 1))" "${tmp}/server.log" | grep -q '\.tar\.gz'; then
+    echo "error: the installer downloaded archives before confirmation" >&2
+    tail -n "+$((server_lines_before + 1))" "${tmp}/server.log" >&2
+    exit 1
+fi
+
+# ── Full install through the exact `sudo bash /dev/stdin` handoff used on a device ───────────────
+test_base="${tmp}/install-base"
+mkdir -p "${test_base}" "${tmp}/install-tmp"
+
+mkdir -p "${tmp}/systemctl-state"
+export FAKE_SYSTEMCTL_LOG="${tmp}/systemctl.log"
+export FAKE_SYSTEMCTL_STATE="${tmp}/systemctl-state"
+export FAKE_ZERODECK_ACTIVE=1
+export ZERODECK_TEST_BASE="${test_base}"
+export ZERODECK_TEST_SYSTEMCTL="${tmp}/fake-systemctl"
+export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo.log"
+fixture_fake_systemctl "${ZERODECK_TEST_SYSTEMCTL}"
+ZERODECK_TEST_READY_PORT="$(fixture_ready_server "${version}" "${build_id}" \
+    "${tmp}/ready-port" "${tmp}/ready-server.py")"
+export ZERODECK_TEST_READY_PORT
+
+PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp" \
+ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_APPLICATIONS_DIR="${test_base}/applications" \
+    "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/install.log" 2>&1
+grep -q "ZeroDeck ${version} is installed" "${tmp}/install.log"
+grep -q -- "--trusted-root" "${ZERODECK_TEST_SUDO_LOG}"
+grep -q -- "--sha256 ${manual_sha}" "${ZERODECK_TEST_SUDO_LOG}"
+grep -q -- "--generation-sha256 ${managed_sha}" "${ZERODECK_TEST_SUDO_LOG}"
+[[ -f "${test_base}/var/lib/zerodeck/current" ]] || {
+    echo "the installer did not switch the active generation" >&2; exit 1;
+}
+[[ -x "${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" ]] || {
+    echo "the installer did not install the controller" >&2; exit 1;
+}
+[[ -f "${test_base}/applications/zerodeck-update.desktop" ]] || {
+    echo "the installer did not write the Desktop menu entries" >&2; exit 1;
+}
+if compgen -G "${tmp}/install-tmp/zerodeck-install.*" >/dev/null; then
+    echo "the successful installer left a temporary directory behind" >&2
+    exit 1
+fi
+
+# ── A failed start must propagate the error and still remove the work directory ────────────────
+failed_base="${tmp}/failed-base"
+mkdir -p "${failed_base}" "${tmp}/install-tmp-fail"
+export FAKE_START_FAIL=1
+export ZERODECK_TEST_BASE="${failed_base}"
+if PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-fail" \
+    ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+    ZERODECK_INSTALL_APPLICATIONS_DIR="${failed_base}/applications" \
+        "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+        --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/failed-install.log" 2>&1; then
+    echo "error: a failed start was reported as a successful install" >&2
+    cat "${tmp}/failed-install.log" >&2
+    exit 1
+fi
+grep -q "rolled back" "${tmp}/failed-install.log" || {
+    echo "a failed start did not report the bootstrap rollback" >&2
+    cat "${tmp}/failed-install.log" >&2
+    exit 1
+}
+[[ ! -e "${failed_base}/applications/zerodeck-update.desktop" ]] || {
+    echo "a failed install wrote Desktop menu entries" >&2; exit 1;
+}
+if compgen -G "${tmp}/install-tmp-fail/zerodeck-install.*" >/dev/null; then
+    echo "the failed installer left a temporary directory behind" >&2
+    exit 1
+fi
+unset FAKE_START_FAIL
+
+# The launcher downloads into a private temporary directory, verifies the installer and keeps the
+# terminal open on early failures. It must never execute from a predictable /tmp path.
+launcher="${repo_root}/deploy/update/ZeroDeck-Install.desktop.in"
+grep -q 'mktemp -d' "${launcher}"
+grep -q 'install.sh.sha256' "${launcher}"
+grep -q 'sha256sum -c install.sh.sha256' "${launcher}"
+grep -q 'ZERODECK_INSTALL_PAUSE=1 bash install.sh' "${launcher}"
+grep -q "Press Enter to close" "${launcher}"
+if grep -q 'cd /tmp &&' "${launcher}"; then
+    echo "error: the launcher still uses the predictable /tmp working directory" >&2
+    exit 1
+fi
 
 echo "install manifest and installer tests passed"

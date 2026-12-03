@@ -12,8 +12,10 @@ device path.
 ## Before you start
 
 - **Desktop Mode:** press **STEAM**, open **Power**, then **Switch to Desktop**.
-- **Administrator access:** the installer needs one `sudo` authorization. If you never set a
-  password, Konsole asks you to create one with `passwd`; ZeroDeck never creates or changes it.
+- **Administrator access:** the installer asks once for the password of your desktop account
+  (usually `deck`) and the input stays invisible. If you never set one, the installer tells you to
+  cancel, run `passwd` in Konsole and start again. ZeroDeck never creates or changes your password
+  and never enables passwordless sudo.
 - **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing
   ZeroDeck. The installer refuses to continue while Decky is active and never edits Decky's files.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
@@ -27,14 +29,38 @@ device path.
 1. Download `ZeroDeck-Install.desktop` from the
    [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
 2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
-3. Read the summary and approve the administrator prompt. The installer downloads the signed
-   manifest and both archives into a temporary directory, verifies their SHA-256 digests and build
-   identity, then passes the verified archives and bootstrap to the root bootstrap.
+3. Read the summary. It shows the installer version, the channel and the release the signed manifest
+   selected, then asks for confirmation before downloading the archives. Approve it and enter your
+   desktop password (the input is invisible).
 4. When it finishes, return to Gaming Mode. The installer also adds **Update ZeroDeck**,
    **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
 
-The installer verifies the signed install manifest and both archives before it asks for
-administrator access. It downloads as your user and only calls `sudo` for the packaged bootstrap.
+The installer verifies the signed install manifest and both archives before it changes anything. It
+downloads as your user and only calls `sudo` for the packaged bootstrap. A failed install leaves the
+previous generation in place, keeps a backup under `/home/.zerodeck/backup/`, and closes the terminal
+only after you acknowledge the error.
+
+### Stable can lag the newest release
+
+A launcher downloaded from one release can install an older Stable release, because Stable only moves
+after the newer release passes the qualification VM. That is intentional: a newer launcher is not a
+newer payload. The installer prints lines like:
+
+```text
+install.sh: installer v0.1.2
+install.sh: channel stable -> ZeroDeck 0.1.1 (v0.1.1)
+install.sh: note: Stable can lag a published release until its VM qualification passes
+```
+
+Stable remains the default. To opt into Testing at install time, download `install.sh` and
+`install.sh.sha256` from the release, verify the checksum, and run:
+
+```bash
+sha256sum -c install.sh.sha256
+bash install.sh --channel testing
+```
+
+There is no silent fallback: Testing is used only when you pass `--channel testing`.
 
 The installer refuses to continue when:
 

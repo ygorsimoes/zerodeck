@@ -22,6 +22,36 @@ FIXTURE_NEW_SHA="$(fixture_sha256 "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86
 export FIXTURE_QUALIFIED_BASELINE="v0.1.0"
 export FIXTURE_EXPECTED_BASELINE="v0.1.0"
 
+# The published-installer scenario needs a signed Stable manifest and the candidate's installer
+# asset. The signature bytes are not verified by this host-side test; vm.sh and install.sh own that.
+python3 - "${FIXTURE_PACKAGES}" "${tmp}/stable-install.json" <<'PY'
+import hashlib, json, os, sys
+packages, out = sys.argv[1:3]
+tag = "v0.1.0"
+def asset(name):
+    path = os.path.join(packages, name)
+    return {
+        "name": name,
+        "digest": hashlib.sha256(open(path, "rb").read()).hexdigest(),
+        "size": os.path.getsize(path),
+    }
+document = {
+    "schema": 1, "channel": "stable", "sequence": 1, "expires": 4102444800,
+    "version": "0.1.0", "build_id": "fixture-old", "tag": tag,
+    "manual": asset(f"zerodeck-{tag}-linux-x86_64.tar.gz"),
+    "managed": asset(f"zerodeck-{tag}-linux-x86_64.managed.tar.gz"),
+}
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(document, handle)
+PY
+printf '%064d\n' 0 >"${tmp}/stable-install.json.sig"
+export FIXTURE_STABLE_MANIFEST="${tmp}/stable-install.json"
+export FIXTURE_STABLE_SIGNATURE="${tmp}/stable-install.json.sig"
+printf '#!/usr/bin/env bash\nINSTALLER_TAG="v0.1.2"\n' >"${FIXTURE_PACKAGES}/install.sh"
+chmod 0755 "${FIXTURE_PACKAGES}/install.sh"
+fixture_sha256 "${FIXTURE_PACKAGES}/install.sh" >"${tmp}/installer-sha"
+printf '%s  install.sh\n' "$(cat "${tmp}/installer-sha")" >"${FIXTURE_PACKAGES}/install.sh.sha256"
+
 cat >"${tmp}/gh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -36,16 +66,40 @@ case "$1/$2" in
   api/repos/fixture/repo/commits/*)
     printf 'a%.0s' {1..40}
     ;;
+  api/repos/fixture/repo/contents/stable-install.json\?ref=channels)
+    [[ "${FIXTURE_HAS_STABLE:-1}" == 1 ]] || exit 1
+    python3 - "${FIXTURE_STABLE_MANIFEST}" <<'PY'
+import base64, json, sys
+print(json.dumps({"content": base64.b64encode(open(sys.argv[1], "rb").read()).decode(), "encoding": "base64"}))
+PY
+    ;;
+  api/repos/fixture/repo/contents/stable-install.json.sig\?ref=channels)
+    [[ "${FIXTURE_HAS_STABLE:-1}" == 1 ]] || exit 1
+    python3 - "${FIXTURE_STABLE_SIGNATURE}" <<'PY'
+import base64, json, sys
+print(json.dumps({"content": base64.b64encode(open(sys.argv[1], "rb").read()).decode(), "encoding": "base64"}))
+PY
+    ;;
   release/download)
     tag="$3"
     dir=""
+    patterns=()
     for ((i = 4; i <= $#; i++)); do
       if [[ "${!i}" == "--dir" ]]; then
         j=$((i + 1))
         dir="${!j}"
+      elif [[ "${!i}" == "--pattern" ]]; then
+        j=$((i + 1))
+        patterns+=("${!j}")
       fi
     done
-    cp "${FIXTURE_PACKAGES}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" "${dir}/"
+    for pattern in "${patterns[@]}"; do
+      [[ -f "${FIXTURE_PACKAGES}/${pattern}" ]] || {
+        printf 'fixture has no asset %s for %s\n' "${pattern}" "${tag}" >&2
+        exit 1
+      }
+      cp "${FIXTURE_PACKAGES}/${pattern}" "${dir}/"
+    done
     ;;
   attestation/verify)
     archive="$3"
@@ -91,10 +145,23 @@ baseline_dir="$1"
 baseline_tag="$2"
 candidate="$3"
 candidate_sha="$4"
+candidate_manual="${5:-}"
+installer_bundle="${6:-}"
 [[ "${baseline_tag}" == "${FIXTURE_EXPECTED_BASELINE}" ]]
 [[ "${candidate_sha}" == "${FIXTURE_NEW_SHA}" ]]
 [[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.managed.tar.gz" ]]
+[[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.tar.gz" ]]
 printf '%s  %s\n' "${FIXTURE_NEW_SHA}" "${candidate}" | sha256sum --check --status
+if [[ -n "${candidate_manual}" ]]; then
+    [[ -f "${candidate_manual}" ]]
+fi
+if [[ -n "${installer_bundle}" ]]; then
+    [[ -f "${installer_bundle}/install.sh" ]]
+    [[ -f "${installer_bundle}/metadata/stable-install.json" ]]
+    [[ -f "${installer_bundle}/metadata/stable-install.json.sig" ]]
+    [[ -f "${installer_bundle}/targets/v0.1.0/zerodeck-v0.1.0-linux-x86_64.tar.gz" ]]
+    [[ -f "${installer_bundle}/targets/v0.1.0/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz" ]]
+fi
 [[ "${FIXTURE_REJECT_VM:-0}" == 0 ]]
 SCRIPT
 
@@ -123,6 +190,10 @@ assert result["archiveSha256"] == os.environ["FIXTURE_NEW_SHA"], result
 assert result["baselineTag"] == "v0.1.0", result
 assert result["baselineKind"] == "release" and result["result"] == "passed", result
 PY
+[[ -f "${tmp}/ok/installer-bundle/install.sh" ]]
+[[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json" ]]
+[[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json.sig" ]]
+[[ -f "${tmp}/ok/installer-bundle/targets/v0.1.0/zerodeck-v0.1.0-linux-x86_64.tar.gz" ]]
 
 # A first release uses a lower-version fixture only when no immutable stable release exists.
 cat >"${FIXTURE_RELEASES}" <<'JSON'
@@ -131,6 +202,7 @@ cat >"${FIXTURE_RELEASES}" <<'JSON'
 ]
 JSON
 FIXTURE_EXPECTED_BASELINE="v0.0.0" \
+FIXTURE_HAS_STABLE=0 \
     FIXTURE_NEW_SHA="$(fixture_sha256 "${FIXTURE_PACKAGES}/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz")" \
     qualify v0.1.0 "${tmp}/first"
 python3 - "${tmp}/first/stable-vm.json" <<'PY'

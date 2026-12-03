@@ -24,6 +24,7 @@ body:
         - "📡 WebSocket Protocol (zerodeck-protocol / WSRouter)"
         - "🐳 Docker / Compose"
         - "⚙️ CI / Build / Tooling"
+        - "📦 Installer / Release / Updater"
     validations:
       required: true
 

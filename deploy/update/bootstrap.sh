@@ -32,7 +32,14 @@ package=""
 package_sha=""
 generation=""
 generation_sha=""
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd)"
+# The installer pipes this script into `bash /dev/stdin`; that handoff defines BASH_SOURCE as
+# /dev/stdin. Other callers may still use `bash -s`, which has no source file. Leave script_dir empty
+# in that case instead of silently resolving the caller's working directory, and require an explicit
+# trusted root (see the default-trusted-root branch below).
+script_dir=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 trusted_root=""
 trusted_root_sha=""
 # Signed channel documents live on a dedicated branch; release archives on GitHub releases.
@@ -116,6 +123,9 @@ done
 [[ -n "${generation}" ]] || usage
 if [[ -z "${trusted_root}" ]]; then
     # The public key ships inside the verified manual archive, next to this script.
+    [[ -n "${script_dir}" ]] || die "${PROGRAM} was started without a source file (for example \
+         through 'bash -s'); pass --trusted-root PATH --trusted-root-sha256 HEX, or run the \
+         packaged bootstrap from the file extracted from the verified archive"
     trusted_root="${script_dir}/trusted-root.json"
     [[ -z "${trusted_root_sha}" ]] || die "--trusted-root-sha256 needs --trusted-root"
     [[ -f "${trusted_root}" ]] || die "trusted-root.json not found next to ${PROGRAM}"

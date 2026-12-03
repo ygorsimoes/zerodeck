@@ -24,6 +24,74 @@ fixture_trusted_root() {
     printf '{"keys": ["%s"]}\n' "$(printf '11%.0s' {1..32})" >"${destination}"
 }
 
+# fixture_ready_server <version> <build-id> <port-file> <script>
+# Starts the authenticated /readyz fixture used by the bootstrap and installer tests. Prints the port.
+fixture_ready_server() {
+    local version="$1" build_id="$2" port_file="$3" script="$4"
+    cat >"${script}" <<'PY'
+import http.server
+import json
+import sys
+
+version, build_id = sys.argv[1:3]
+port_file = sys.argv[3]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/auth/token":
+            body = b"fixture-ready-token"
+        elif self.path == "/readyz":
+            if self.headers.get("X-Decky-Auth") != "fixture-ready-token":
+                self.send_response(403)
+                self.end_headers()
+                return
+            body = json.dumps({
+                "version": version,
+                "build_id": build_id,
+                "python_host_ready": True,
+                "invocation_id": "fixture-invocation",
+            }).encode()
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+    python3 "${script}" "${version}" "${build_id}" "${port_file}" \
+        >"${port_file}.log" 2>&1 &
+    FIXTURE_READY_PID=$!
+    local _
+    for _ in {1..100}; do
+        [[ -s "${port_file}" ]] && break
+        sleep 0.05
+    done
+    if [[ ! -s "${port_file}" ]]; then
+        kill "${FIXTURE_READY_PID}" 2>/dev/null || true
+        echo "readiness fixture did not start" >&2
+        return 1
+    fi
+    cat "${port_file}"
+}
+
+fixture_stop_ready_server() {
+    if [[ -n "${FIXTURE_READY_PID:-}" ]]; then
+        kill "${FIXTURE_READY_PID}" 2>/dev/null || true
+        wait "${FIXTURE_READY_PID}" 2>/dev/null || true
+        FIXTURE_READY_PID=""
+    fi
+}
+
 fixture_fake_controller() {
     local destination="$1"
     cat >"${destination}" <<'SCRIPT'

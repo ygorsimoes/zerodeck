@@ -148,13 +148,13 @@ sync-release-locks:
 # `skipped: no qemu/image` when they are absent. Pass `-` as candidate to test the installed
 # generation's apply/rollback path.
 [group('checks')]
-test-updater-vm image ssh_key ssh_user manual managed candidate="-":
-    just _test-updater-vm "{{ image }}" "{{ ssh_key }}" "{{ ssh_user }}" "{{ manual }}" "{{ managed }}" "{{ candidate }}"
+test-updater-vm image ssh_key ssh_user manual managed candidate="-" candidate_manual="":
+    just _test-updater-vm "{{ image }}" "{{ ssh_key }}" "{{ ssh_user }}" "{{ manual }}" "{{ managed }}" "{{ candidate }}" "{{ candidate_manual }}"
 
 # Run the updater VM gate against the pinned Arch cloud image (needs KVM, qemu, cloud-image-utils)
 [group('checks')]
-test-updater-vm-ci dist_dir tag candidate candidate_sha256="":
-    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}" "{{ candidate_sha256 }}"
+test-updater-vm-ci dist_dir tag candidate candidate_sha256="" candidate_manual="" installer_bundle="":
+    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}" "{{ candidate_sha256 }}" "{{ candidate_manual }}" "{{ installer_bundle }}"
 
 # Install the Linux CI runner's QEMU tools and allow the runner to open KVM.
 [group('checks')]
@@ -477,7 +477,7 @@ _check-release-versions:
     bash deploy/update/tests/release-versions.sh
 
 [private]
-_test-updater-vm image ssh_key ssh_user manual managed candidate:
+_test-updater-vm image ssh_key ssh_user manual managed candidate candidate_manual:
     #!/usr/bin/env bash
     set -euo pipefail
     args=(
@@ -489,6 +489,9 @@ _test-updater-vm image ssh_key ssh_user manual managed candidate:
     )
     if [[ "{{ candidate }}" != "-" ]]; then
         args+=(--candidate "{{ candidate }}")
+    fi
+    if [[ -n "{{ candidate_manual }}" ]]; then
+        args+=(--candidate-manual "{{ candidate_manual }}")
     fi
     exec bash deploy/update/tests/vm.sh "${args[@]}"
 

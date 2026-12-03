@@ -48,9 +48,97 @@ PY
     printf '%s\n' "${source_sha}"
 }
 
+# prepare_installer_bundle <destination>
+# Fetches the real published installer asset and the signed Stable manifest with its selected
+# archives into the bundle consumed by vm.sh --installer-bundle. Prints the selected Stable tag when a
+# bundle is available; returns 1 when Stable or the installer asset does not exist yet.
+prepare_installer_bundle() {
+    local destination="$1" contents stable_tag
+    rm -rf "${destination}"
+    mkdir -p "${destination}/metadata" "${destination}/targets" || return 1
+    if ! contents="$("${gh_bin}" api "repos/${repo}/contents/stable-install.json?ref=channels" 2>/dev/null)"; then
+        return 1
+    fi
+    python3 - "${destination}/metadata/stable-install.json" "${contents}" <<'PY' || return 1
+import base64
+import json
+import sys
+
+document = json.loads(sys.argv[2])
+content = document.get("content")
+if not isinstance(content, str) or not content:
+    raise SystemExit("channels response has no install manifest content")
+open(sys.argv[1], "wb").write(base64.b64decode(content))
+PY
+    if ! contents="$("${gh_bin}" api "repos/${repo}/contents/stable-install.json.sig?ref=channels" 2>/dev/null)"; then
+        echo "qualify-stable: stable-install.json exists without its signature" >&2
+        exit 1
+    fi
+    python3 - "${destination}/metadata/stable-install.json.sig" "${contents}" <<'PY' || return 1
+import base64
+import json
+import sys
+
+document = json.loads(sys.argv[2])
+content = document.get("content")
+if not isinstance(content, str) or not content:
+    raise SystemExit("channels response has no install signature content")
+open(sys.argv[1], "wb").write(base64.b64decode(content))
+PY
+    stable_tag="$(python3 - "${destination}/metadata/stable-install.json" <<'PY'
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+if document.get("schema") != 1 or document.get("channel") != "stable":
+    raise SystemExit("stable install manifest has an unexpected schema or channel")
+tag = document.get("tag")
+if not isinstance(tag, str) or not tag:
+    raise SystemExit("stable install manifest has no tag")
+print(tag)
+PY
+)" || return 1
+    local stable_dir="${destination}/targets/${stable_tag}"
+    mkdir -p "${stable_dir}" || return 1
+    download_verified "${stable_tag}" "${stable_dir}" "" .managed >/dev/null || return 1
+    python3 - "${destination}/metadata/stable-install.json" "${stable_dir}" <<'PY' || return 1
+import json
+import os
+import sys
+
+manifest, targets = sys.argv[1:3]
+document = json.load(open(manifest, encoding="utf-8"))
+for key in ("manual", "managed"):
+    asset = document.get(key)
+    if not isinstance(asset, dict):
+        raise SystemExit(f"stable install manifest has no {key} asset")
+    path = os.path.join(targets, asset.get("name", ""))
+    if not os.path.isfile(path):
+        raise SystemExit(f"stable install manifest asset is missing: {path}")
+    if os.path.getsize(path) != asset.get("size"):
+        raise SystemExit(f"stable install manifest size mismatch for {path}")
+PY
+    local launcher_dir="${destination}/launcher"
+    mkdir -p "${launcher_dir}" || return 1
+    if ! "${gh_bin}" release download "${tag}" --repo "${repo}" \
+        --pattern install.sh --pattern install.sh.sha256 --dir "${launcher_dir}" >&2; then
+        echo "qualify-stable: ${tag} has no published installer; skipping the published-installer scenario" >&2
+        return 1
+    fi
+    (cd "${launcher_dir}" && sha256sum --check --strict install.sh.sha256 >/dev/null) || {
+        echo "qualify-stable: the published installer does not match install.sh.sha256" >&2
+        exit 1
+    }
+    cp "${launcher_dir}/install.sh" "${destination}/install.sh"
+    chmod 0755 "${destination}/install.sh"
+    rm -rf "${launcher_dir}"
+    printf '%s\n' "${stable_tag}"
+}
+
 candidate_dir="${out}/candidate"
-source_sha="$(download_verified "${tag}" "${candidate_dir}" .managed)"
+source_sha="$(download_verified "${tag}" "${candidate_dir}" "" .managed)"
 candidate="${candidate_dir}/zerodeck-${tag}-linux-x86_64.managed.tar.gz"
+candidate_manual="${candidate_dir}/zerodeck-${tag}-linux-x86_64.tar.gz"
 digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"
 
 # Pick the baseline from immutable release history. Stable is only a baseline when its exact
@@ -111,7 +199,19 @@ else
     bash "${here}/build-candidate.sh" "${baseline_tag#v}" "${baseline_dir}" all
 fi
 
-bash "${here}/vm-ci.sh" "${baseline_dir}" "${baseline_tag}" "${candidate}" "${digest}"
+installer_bundle=""
+if stable_bundle_tag="$(prepare_installer_bundle "${out}/installer-bundle")"; then
+    installer_bundle="${out}/installer-bundle"
+    echo "qualify-stable: published installer ${tag} -> signed Stable ${stable_bundle_tag}" >&2
+else
+    echo "qualify-stable: no signed Stable installer bundle; skipping the published-installer scenario" >&2
+fi
+
+vm_args=("${baseline_dir}" "${baseline_tag}" "${candidate}" "${digest}" "${candidate_manual}")
+if [[ -n "${installer_bundle}" ]]; then
+    vm_args+=("${installer_bundle}")
+fi
+bash "${here}/vm-ci.sh" "${vm_args[@]}"
 printf '%s  %s\n' "${digest}" "${candidate}" | sha256sum --check --status
 python3 - "${out}/stable-vm.json" "${tag}" "${source_sha}" "${digest}" \
     "${baseline_tag}" "${baseline_kind}" <<'PY'

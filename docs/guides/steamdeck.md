@@ -100,7 +100,7 @@ Then match the `steam integration` line:
 | `attaching`, `bootstrapping`, `backoff` | Wait a few seconds. Repeated failures enter safe mode; see [Diagnostics and recovery](#diagnostics-and-recovery). |
 | `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then run `sudo systemctl restart zerodeck` or `POST /cef/reset`. |
 | `disabled` | `ZERODECK_DISABLE_CEF=1` is set in a drop-in. Remove it and restart the service. |
-| panel reports native ES modules | This build detects that Steam client but cannot bootstrap it yet. Switch the Steam client to Stable or wait for the ESM adapter. |
+| panel reports native ES modules | The loader detected Steam's ES module runtime but could not resolve React from its module scripts. Restart Steam and run `zerodeckctl doctor`; the diagnosis clears when the Steam context changes. Plugins and their data are not affected. |
 
 Logs:
 
@@ -219,12 +219,14 @@ The [compatibility matrix](https://github.com/ygorsimoes/zerodeck/blob/main/docs
 is the source of truth. In short:
 
 - **Steam client Stable (Webpack):** the tested integration.
-- **Steam client Beta with native ES modules:** detected and reported, not bootstrapped yet.
+- **Steam client Beta with native ES modules:** detected; the loader resolves React from Steam's
+  module scripts. A physical ESM client is not yet verified.
 - **SteamOS Beta/Preview:** the OS version is reported; it does not by itself decide whether the
   panel works. The Steam client is the layer that changes the UI.
 - **Plugins:** ESM and legacy plugin bundles are supported. Plugins that require the official
   `@decky/ui` module/scope search or Steam's internal router receive a diagnostic.
-- **Native QAM tab:** not yet. The page overlay is the current surface.
+- **Native QAM tab:** partial. The panel portals into a container Steam offers; until a client build
+  exposes one, the page overlay is the supported surface.
 
 The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
 your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.

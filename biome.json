@@ -23,6 +23,13 @@
     }
   },
   "files": {
-    "includes": ["**", "!dist", "!**/dist", "!**/node_modules", "!**/target"]
+    "includes": [
+      "**",
+      "!dist",
+      "!**/dist",
+      "!**/dist-e2e",
+      "!**/node_modules",
+      "!**/target"
+    ]
   }
 }

@@ -22,7 +22,8 @@
 
 > [!IMPORTANT]
 > **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, but the panel is
-> a page overlay: the native Steam QAM tab is still ahead. If you need that tab today, keep Decky
+> a page overlay until Steam offers a native QAM container: the native Steam QAM surface is still
+> being verified. If you need that tab today, keep Decky
 > Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
 > is tested.
 
@@ -75,9 +76,10 @@ tab adapter is the main remaining integration milestone.
   `sudo /home/.zerodeck/bin/zerodeckctl doctor`. The
   `steam integration` line reports whether the daemon found Steam and whether the page could load
   the panel.
-- If the line says the Steam client uses **native ES modules**, the daemon is healthy but this
-  build cannot bootstrap that page yet. The matrix lists the supported clients. You can switch the
-  Steam client back to Stable or wait for the ESM adapter; plugins and their data are not affected.
+- If the line says the Steam client uses **native ES modules**, the loader tried to resolve React from
+  Steam's module scripts and could not. Restart Steam, run `zerodeckctl doctor` again, and check the
+  matrix; plugins and their data are not affected. The diagnostic clears when the Steam context
+  changes, so a client update does not leave the loader stuck.
 - If the line says `waiting_for_steam`, start Steam, wait for the Gaming Mode UI to load, and open
   the panel again.
 
@@ -88,7 +90,7 @@ There are three independent things to check. A change in one does not imply a ch
 | Layer | What it means | Status |
 |---|---|---|
 | **SteamOS** | The system image (Stable, Beta, Preview). | Read and reported by the installer and `doctor`. |
-| **Steam client** | The UI layer. Stable uses Webpack; recent Beta builds use native ES modules. | Webpack and preinstalled React globals bootstrap. ESM is detected and reported, not bootstrapped yet. |
+| **Steam client** | The UI layer. Stable uses Webpack; recent Beta builds use native ES modules. | Webpack and preinstalled React globals bootstrap synchronously. A native ES module client resolves React from Steam's own module scripts; a physical ESM client is not yet verified. |
 | **ZeroDeck** | The loader release channel. Stable is the default; Testing is opt-in. | Signed channels, offline rollback and explicit activation. |
 
 Other guarantees:
@@ -101,8 +103,8 @@ Other guarantees:
 | Private plugin IPC, supervised workers and bounded RPC calls | ✅ |
 | Plugin install, enable/disable, reload and ordering | ✅ |
 | Panel with Plugins and ZeroDeck areas, updates and diagnostics | ✅ |
-| Native Steam QAM tab | 🚧 |
-| Steam client native ES modules | 🚧 detected, not bootstrapped |
+| Native Steam QAM tab | 🚧 portal adapter, overlay fallback |
+| Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
 **Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. The installer
@@ -185,7 +187,8 @@ rules. AI coding agents should read [AGENTS.md](AGENTS.md).
 - [x] **Foundation:** workspace, protocol, path jail, plugin discovery and HTTP/WebSocket server.
 - [x] **Plugin host:** privilege drop, socketpair IPC, supervisor and Python compatibility.
 - [x] **Steam integration:** CEF injection, recovery, panel and managed updates.
-- [ ] **Next:** native Steam QAM tab, Steam client ESM bridge and the plugin store.
+- [ ] **Next:** verify the native QAM surface and the Steam ESM bridge on a physical client, then
+      the plugin store.
 
 ## FAQ
 

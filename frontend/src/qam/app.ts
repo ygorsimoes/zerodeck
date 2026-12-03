@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
+import type { QamSurface } from './native.ts';
 import {
   type QamHealthEntry,
   type QamInstalledInfo,
@@ -19,6 +20,8 @@ export interface QamAppProps {
   getToken: () => string | undefined;
   /** Runs after React commits the panel host. */
   onReady?: () => void;
+  /** Surface the host mounted into: Steam's Quick Access Menu or the page overlay. */
+  surface?: QamSurface;
 }
 
 interface CefSnapshot {
@@ -266,6 +269,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     cefState,
     steamEnvironment,
     steamStrategy: (globalThis as { __zerodeckSteamStrategy?: string }).__zerodeckSteamStrategy,
+    surface: props.surface,
     tab,
     busy,
     actionError,

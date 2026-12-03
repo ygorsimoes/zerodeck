@@ -99,7 +99,7 @@ check-python:
 # Frontend: biome, tsc, build, tests
 [group('checks')]
 check-frontend:
-    {{ dev }} just _fe-deps _fe-lint _fe-build _fe-test
+    {{ dev }} just _fe-deps _fe-lint _fe-build _fe-build-e2e _fe-test
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
@@ -124,6 +124,13 @@ docs-links:
 [group('checks')]
 check-release:
     {{ dev }} just _release-scripts
+
+# Browser E2E: load the packaged frontend in headless Chrome against a running daemon. The daemon
+# must serve the production bundle plus `harness.js` and `e2e.html` (see docs/guides/steamdeck.md).
+# Exits 77 when no Chrome/Chromium is available; set CHROME_PATH to point at a specific build.
+[group('checks')]
+browser-smoke base="http://127.0.0.1:1337":
+    just _browser-smoke "{{ base }}"
 
 # Release version markers: manifests, Dockerfile, Python, frontend and both Rust lockfiles agree
 [group('checks')]
@@ -415,7 +422,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-deps _fe-lint _fe-build _fe-test _release-scripts
+_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-deps _fe-lint _fe-build _fe-build-e2e _fe-test _release-scripts
 
 [private]
 _fmt: _fe-deps
@@ -577,6 +584,14 @@ _fe-lint:
 [private]
 _fe-build:
     pnpm --dir frontend build
+
+[private]
+_fe-build-e2e:
+    pnpm --dir frontend build:e2e
+
+[private]
+_browser-smoke base:
+    node deploy/update/tests/browser-smoke.mjs "{{ base }}"
 
 [private]
 _fe-test:

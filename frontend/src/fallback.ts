@@ -2,8 +2,8 @@
 // without Steam React globals.
 const strategy = (globalThis as { __zerodeckSteamStrategy?: string }).__zerodeckSteamStrategy;
 const message =
-  strategy === 'esm-unsupported'
-    ? 'ZeroDeck detected a Steam client that uses native ES modules. This build has no ES module bridge yet, so plugins were not started. Check for a ZeroDeck update.'
+  strategy === 'esm'
+    ? 'ZeroDeck detected a Steam client that uses native ES modules but could not resolve React from it, so plugins were not started. Restart Steam or check the ZeroDeck diagnostics.'
     : 'ZeroDeck could not start its plugin loader. Check the CEF state and the daemon logs, then restart Steam or use the ZeroDeck recovery path.';
 
 console.error(`[ZeroDeck:Fallback] ${message}`);

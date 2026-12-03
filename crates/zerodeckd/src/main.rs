@@ -909,6 +909,7 @@ mod tests {
             qam_ready: false,
             consecutive_failures: 0,
             retry_in_ms: None,
+            client: zerodeck_cef::CefClientStatus::default(),
         };
         let (tx, rx) = watch::channel(status("waiting_for_steam", None));
         let task = spawn_cef_persistence(rx, marker.clone());

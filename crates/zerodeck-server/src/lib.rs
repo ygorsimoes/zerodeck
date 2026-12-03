@@ -170,6 +170,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_bootstrap_report_requires_auth_and_rejects_a_stale_attempt() {
+        let state = AppState::builder(ServerConfig::default())
+            .cef_supervisor(cef_supervisor())
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "instance": "daemon-test",
+            "context": "1",
+            "attempt": "stale",
+            "outcome": "incompatible",
+            "strategy": "esm",
+            "reason": "no bridge"
+        })
+        .to_string();
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cef/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .expect("build bootstrap request"),
+            )
+            .await
+            .expect("call /cef/bootstrap");
+        assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+
+        let conflict = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cef/bootstrap")
+                    .header("content-type", "application/json")
+                    .header("X-Decky-Auth", token)
+                    .body(Body::from(body))
+                    .expect("build authenticated bootstrap request"),
+            )
+            .await
+            .expect("call /cef/bootstrap");
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn auth_token_advertises_at_most_once_full_sync_to_the_steam_origin() {
         let state = AppState::builder(ServerConfig::default())
             .build()

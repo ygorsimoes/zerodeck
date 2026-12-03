@@ -45,12 +45,12 @@ export function detectSteamEnvironment(
   };
 }
 
-export type BootstrapStrategy = 'globals' | 'webpack' | 'esm-unsupported' | 'unknown';
+export type BootstrapStrategy = 'globals' | 'webpack' | 'esm' | 'unknown';
 
 /** Chooses the bootstrap path that can actually run in the detected page. */
 export function selectBootstrapStrategy(environment: SteamEnvironment): BootstrapStrategy {
   if (environment.hasReactGlobals) return 'globals';
   if (environment.hasWebpackChunk) return 'webpack';
-  if (environment.hasEsmLibrary) return 'esm-unsupported';
+  if (environment.hasEsmLibrary) return 'esm';
   return 'unknown';
 }

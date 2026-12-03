@@ -1,5 +1,7 @@
 import { Component, createElement, type ReactNode } from 'react';
 
+import type { QamSurface } from './native.ts';
+
 export interface QamPluginEntry {
   name: string;
   version?: string | null;
@@ -86,8 +88,10 @@ export interface QamViewProps {
   installed?: QamInstalledInfo | null;
   /** Host OS and Steam client channel from `/cef/status`. */
   steamEnvironment?: QamSteamEnvironment | null;
-  /** Module system the injected bootstrap found: `globals`, `webpack`, `esm-unsupported` or `unknown`. */
+  /** Module system the injected bootstrap found: `globals`, `webpack`, `esm` or `unknown`. */
   steamStrategy?: string;
+  /** Surface the panel mounted into: Steam's Quick Access Menu or the page overlay. */
+  surface?: QamSurface;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
   onToggleOpen: () => void;
@@ -514,16 +518,24 @@ function renderSystem(props: QamViewProps): ReactNode {
       fact('Sistema', describeSteamOs(props.steamEnvironment)),
       fact('Cliente Steam', describeSteamClient(props.steamEnvironment)),
       fact(
+        'Superfície',
+        props.surface === 'native'
+          ? 'menu rápido da Steam'
+          : props.surface === 'overlay'
+            ? 'sobreposição na página'
+            : 'desconhecida',
+      ),
+      fact(
         'Integração Steam',
         props.steamStrategy && props.steamStrategy !== 'unknown'
           ? `${props.cefState} · ${props.steamStrategy}`
           : props.cefState,
       ),
-      props.steamStrategy === 'esm-unsupported'
+      props.steamStrategy === 'esm'
         ? createElement(
             'p',
             { className: 'zerodeck-qam-error' },
-            'Este cliente Steam usa ES modules nativos. Esta versão detecta o cliente, mas ainda não inicializa o painel nele; mude para o canal Stable da Steam ou aguarde o adaptador ESM.',
+            'Este cliente Steam usa ES modules nativos e o ZeroDeck não conseguiu resolver React a partir deles. Reinicie a Steam ou consulte o diagnóstico no modo Desktop.',
           )
         : null,
       fact(

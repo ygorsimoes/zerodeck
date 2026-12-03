@@ -165,6 +165,26 @@ overlay drive and SSH forward are constructed, a mismatching guest identity prop
 failure, QEMU is killed, the temporary work directory is removed, and the source image is
 byte-identical afterwards. It is part of `just check`/`just ci` through `_release-scripts`.
 
+## Browser smoke
+
+`deploy/update/tests/browser-smoke.mjs` loads the packaged frontend in headless Chrome against a
+running daemon. It opens the panel, opens the `CI Echo UI` fixture, asserts that the fixture's Python
+backend answered over WebSocket, and proves that closing and reopening the panel keeps a single host
+and a single panel.
+
+```bash
+pnpm --dir frontend build
+pnpm --dir frontend build:e2e
+cp frontend/e2e/e2e.html frontend/dist/
+cp frontend/dist-e2e/harness.js frontend/dist-e2e/chunk-*.js frontend/dist/
+just browser-smoke http://127.0.0.1:1337
+```
+
+The daemon must serve the production bundle and the copied `harness.js`/`e2e.html` from its frontend
+directory (`ZERODECK_FRONTEND_DIR`). Set `CHROME_PATH` to select a browser; without one the script
+exits `77` with `skipped:` and must not be recorded as a pass. The harness is a browser check, not a
+Steam client check: ESM bootstrap and native QAM still require physical-device evidence.
+
 ## Optional on-device checks
 
 The VM gate cannot show SteamOS-specific behavior, and it does not need to: physical validation is

@@ -26,9 +26,12 @@ documentation, not from copied loader code.
 | `DeckyPluginLoader` | Loader instance exposing `plugins()` for the Quick Access Menu. |
 | `__zerodeckFrontendBase` | Daemon frontend base URL set by the injected bootstrap before it loads `index.js`. |
 
-The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from
-`webpackChunksteamui` before the loader is imported. If Steam's React globals cannot be found, it
-loads the dependency-free `frontend/fallback.js` banner and never reports the panel as ready.
+The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from the
+preinstalled globals or `webpackChunksteamui` before the loader is imported. On a native ES module
+client it imports Steam's own module scripts (bounded to eight, deduplicated, shape-matched) and
+adopts the runtime they export; it never bundles or downloads a third-party React. If neither path
+yields React, it loads the dependency-free `frontend/fallback.js` banner, reports the runtime to the
+daemon and never reports the panel as ready.
 
 The injected page bootstrap keeps a per-page state (`window.__zerodeckBootstrap`) with `pending`,
 `loading`, `failed` and `active` phases. A new injection reuses only an `active` mount; a pending or
@@ -128,24 +131,27 @@ included in a ZeroDeck release archive. Per-contract coverage and known gaps are
 
 ## Quick Access Menu host
 
-The QAM host mounts `#zerodeck-qam-host` as a page overlay with Steam's ReactDOM. It uses two areas:
+The QAM host keeps one React tree and chooses its surface at mount time. When Steam offers a
+container through `__zerodeckQamContainer` or a `[data-zerodeck-qam-container]` element, the panel is
+rendered into it with `createPortal`; otherwise the host appends `#zerodeck-qam-host` as a page
+overlay. The panel is identical in both surfaces, so a client without native integration never
+loses the menu, and the diagnostics report which surface is active. The panel uses two areas:
 **Plugins** lists enabled and disabled plugins vertically, shows each state, and opens a detail with
 the plugin's `content` inside an error boundary; enable/disable, reload and order controls sit in a
 collapsed **Gerenciar** section, so opening a plugin and managing it are separate actions. **ZeroDeck**
 works with no plugins installed and holds **Atualizações** (running version, last signed check,
 eligible release and whether the authorization is still valid, from `zerodeck/update_status`) and
-**Diagnóstico** (daemon identity, Steam integration, safe mode, Python-host readiness and plugin
-failure count). Opening the panel sets `useQuickAccessVisible` to true; Escape and the toggle button
-close it, and closing returns focus to the element that opened it. A floating `ZeroDeck` button and
-`Ctrl+Shift+Z` toggle the panel, so it works before any Steam-internal React tree integration
-exists.
+**Diagnóstico** (daemon identity, Steam integration and runtime, active surface, safe mode,
+Python-host readiness and plugin failure count). Opening the panel sets `useQuickAccessVisible` to
+true; Escape and the toggle button close it, and closing returns focus to the element that opened
+it. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the panel.
 
 The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
 tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its
 bootstrap/backoff path. Active pages also send `zerodeck/cef/heartbeat` every 10 s; a missing
 heartbeat for 30 s returns the supervisor to discovery.
 
-**Known limitation:** this is a page overlay, not a tab injected into Steam's internal
-QuickAccessMenuBrowserView React tree. The tab adapter needs the Steam module/scope resolution path
-described above. It is a follow-up milestone, validated on a real device only if someone chooses to;
-it does not gate merges or releases. The overlay is the functional QAM surface today.
+**Known limitation:** the native surface is a portal into a container Steam must expose. A client
+build that does not offer one keeps the overlay. Native QAM on a physical device remains a
+verification milestone; it does not gate merges or releases. The overlay is the functional QAM
+surface today.

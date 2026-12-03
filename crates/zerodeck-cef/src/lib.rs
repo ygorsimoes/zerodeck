@@ -11,7 +11,9 @@ mod tab;
 
 pub use driver::{CefDriver, DriverFuture, LiveCefDriver};
 pub use error::CefError;
-pub use state::{CefConfirmation, CefStatus, CefTiming};
+pub use state::{
+    BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefStatus, CefTiming,
+};
 pub use supervisor::{CefHandle, CefSupervisor, CefSupervisorConfig, spawn_supervisor};
 pub use tab::{
     CdpTabDescriptor, CefConfig, connect_cdp, fetch_tabs, is_gamepadui_tab, is_loopback_http_url,

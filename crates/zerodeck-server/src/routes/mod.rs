@@ -62,6 +62,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
         .route("/cef/status", get(handle_cef_status))
+        .route("/cef/bootstrap", post(handle_cef_bootstrap))
         .route("/cef/reset", post(handle_cef_reset))
         .route("/auth/token", get(handle_auth_token))
         .route("/ws", get(handle_ws_upgrade))
@@ -174,6 +175,33 @@ async fn handle_cef_status(State(state): State<AppState>) -> Response {
             "CEF supervisor is not running",
         )
             .into_response(),
+    }
+}
+
+/// Records the runtime result the injected bootstrap observed, bound to the current attempt.
+///
+/// This is the only way an incompatible Steam client reaches the supervisor: the page itself
+/// reports that it cannot start the loader, so an unsupported runtime is not misread as repeated
+/// crashes. A stale attempt is rejected instead of overwriting a newer diagnosis.
+async fn handle_cef_bootstrap(
+    State(state): State<AppState>,
+    Json(report): Json<zerodeck_cef::BootstrapReport>,
+) -> Response {
+    let Some(supervisor) = state.cef_supervisor() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CEF supervisor is not running",
+        )
+            .into_response();
+    };
+    match supervisor.report_bootstrap(&report) {
+        Ok(()) => Json(json!({ "accepted": true })).into_response(),
+        Err(zerodeck_cef::CefError::StaleConfirmation) => (
+            StatusCode::CONFLICT,
+            "bootstrap report does not match the current daemon instance, context and attempt",
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
 }
 

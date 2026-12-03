@@ -565,6 +565,41 @@ sock.close()
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn supervisor_refuses_root_plugin_when_the_daemon_is_unprivileged() {
+        if zerodeck_platform::current_process_identity().euid == 0 {
+            // The privileged suite covers the root daemon; this assertion is for the default user.
+            return;
+        }
+        let dir = TestDir::short("zdru");
+        let paths = test_paths(&dir.0);
+        let supervisor = PluginSupervisor::new(paths.clone(), fast_supervisor_config())
+            .expect("init supervisor");
+        let spec = write_plugin(
+            &paths,
+            "root_unprivileged",
+            &PluginManifest {
+                name: "RootUnprivileged".to_owned(),
+                author: "Alice".to_owned(),
+                flags: vec!["root".to_owned()],
+                api_version: 1,
+                backend: None,
+            },
+            "class Plugin:\n    async def _main(self):\n        pass\n",
+        );
+
+        let err = supervisor
+            .spawn_plugin(spec)
+            .await
+            .expect_err("an unprivileged daemon cannot grant root");
+        assert!(matches!(
+            err,
+            HostError::RootPluginRequiresPrivileges(ref name) if name == "RootUnprivileged"
+        ));
+        supervisor.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn worker_is_not_running_before_migration_finishes() {
         let dir = TestDir::new("sup-migration-ready");
         let paths = test_paths(&dir.0);

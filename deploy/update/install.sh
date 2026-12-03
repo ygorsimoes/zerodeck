@@ -161,6 +161,7 @@ for name in ("manual", "managed"):
     if not isinstance(asset.get("size"), int) or asset["size"] <= 0:
         raise SystemExit(f"install manifest has an invalid {name} size")
 values = {
+    "sequence": str(document["sequence"]),
     "version": document["version"],
     "build_id": document["build_id"],
     "tag": document["tag"],
@@ -196,8 +197,8 @@ with socket.socket() as sock:
     try:
         sock.connect(("127.0.0.1", 1337))
     except OSError:
-        sys.exit(0)
-sys.exit(1)
+        sys.exit(1)
+sys.exit(0)
 PY
     then
         if [[ -e /home/.zerodeck/current ]] && systemctl is-active --quiet zerodeck.service; then
@@ -287,7 +288,7 @@ fi
 verify_signature "${manifest}" "${signature}" "${keys}" || \
     die "the install manifest signature is not valid for the pinned ZeroDeck keys"
 
-version="" build_id="" tag="" manual_name="" manual_digest="" manual_size=""
+version="" build_id="" tag="" sequence="" manual_name="" manual_digest="" manual_size=""
 managed_name="" managed_digest="" managed_size=""
 if ! manifest_values "${manifest}" "${CHANNEL}" >"${work}/manifest.tsv" 2>"${work}/manifest.err"; then
     cat "${work}/manifest.err" >&2
@@ -295,6 +296,7 @@ if ! manifest_values "${manifest}" "${CHANNEL}" >"${work}/manifest.tsv" 2>"${wor
 fi
 while IFS=$'\t' read -r key value; do
     case "${key}" in
+        sequence) sequence="${value}" ;;
         version) version="${value}" ;;
         build_id) build_id="${value}" ;;
         tag) tag="${value}" ;;
@@ -306,8 +308,33 @@ while IFS=$'\t' read -r key value; do
         managed_size) managed_size="${value}" ;;
     esac
 done <"${work}/manifest.tsv"
-[[ -n "${version}" && -n "${tag}" && -n "${manual_digest}" && -n "${managed_digest}" ]] || \
-    die "the signed install manifest is incomplete"
+[[ -n "${version}" && -n "${tag}" && -n "${sequence}" && -n "${manual_digest}" && \
+    -n "${managed_digest}" ]] || die "the signed install manifest is incomplete"
+if [[ -f /home/.zerodeck/current ]]; then
+    python3 - "${version}" <<'PY' || \
+        die "the signed install manifest is older than the installed generation"
+import json
+import sys
+from pathlib import Path
+def key(version):
+    main, _, prerelease = version.partition("-")
+    try:
+        numbers = tuple(int(part) for part in main.split("."))
+    except ValueError:
+        return None
+    return (numbers, 0 if not prerelease else -1, prerelease)
+current = Path("/home/.zerodeck/current")
+try:
+    generation = current.read_text(encoding="utf-8").strip()
+    release = Path("/home/.zerodeck/generations") / generation / "release.json"
+    installed = json.load(open(release, encoding="utf-8")).get("version", "")
+except (OSError, ValueError):
+    raise SystemExit(0)
+wanted, found = key(sys.argv[1]), key(installed)
+if wanted is not None and found is not None and wanted < found:
+    raise SystemExit(1)
+PY
+fi
 
 manual="${work}/${manual_name}"
 managed="${work}/${managed_name}"
@@ -353,18 +380,23 @@ if [[ "${ASSUME_YES}" -eq 0 ]]; then
     [[ "${answer}" =~ ^[Yy]$ ]] || die "cancelled"
 fi
 
+root_digest="$(sha256_file "${wrapper}/trusted-root.json")"
 bootstrap_args=(
     --package "${manual}"
     --sha256 "${manual_digest}"
     --generation "${managed}"
     --generation-sha256 "${managed_digest}"
+    --trusted-root "${wrapper}/trusted-root.json"
+    --trusted-root-sha256 "${root_digest}"
     --start
 )
 if [[ -e /home/.zerodeck/current ]]; then
     bootstrap_args+=(--convert-existing-zerodeck)
     info "Existing installation detected; converting and retaining the previous generation"
 fi
-sudo "${wrapper}/bootstrap.sh" "${bootstrap_args[@]}"
+# Pipe the verified bootstrap into root's bash instead of executing a user-writable path. The
+# bootstrap copies and re-verifies every input against the signed digests.
+sudo bash -s -- "${bootstrap_args[@]}" <"${wrapper}/bootstrap.sh"
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
 
 cat <<EOF

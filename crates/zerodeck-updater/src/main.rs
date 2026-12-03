@@ -469,7 +469,12 @@ async fn activate_staged_release(
             Err(UpdateError::StartRequired)
         }
         UpgradeOutcome::Requested { request } => {
-            ensure_request_matches(&request, expected)?;
+            if let Err(error) = ensure_request_matches(&request, expected) {
+                // The request was written by this call; do not leave another candidate in the slot
+                // for the next apply to consume.
+                ApplyRequestStore::for_state(&state).remove()?;
+                return Err(error);
+            }
             start_apply_and_report(&state, expected).await
         }
     }

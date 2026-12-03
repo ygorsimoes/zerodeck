@@ -32,7 +32,7 @@ package=""
 package_sha=""
 generation=""
 generation_sha=""
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd)"
 trusted_root=""
 trusted_root_sha=""
 # Signed channel documents live on a dedicated branch; release archives on GitHub releases.
@@ -66,7 +66,7 @@ usage: ${PROGRAM} --package <manual.tar.gz> --sha256 <hex>
 
 The package and generation hashes must come from outside the downloaded files (the release's
 SHA256SUMS or another trusted channel). trusted-root.json holds the channel public key(s); it
-ships next to this script and is installed as the trust anchor for `zerodeckctl update`.
+ships next to this script and is installed as the trust anchor for \`zerodeckctl update\`.
 EOF
     exit 2
 }

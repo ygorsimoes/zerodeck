@@ -88,7 +88,68 @@ export interface EventMessage {
 }
 
 type MessageToBackend = CallMessage | ReceivedResponseMessage | FullSyncMessage;
-type MessageFromBackend = ReplyMessage | ErrorMessage | DiscardMessage | EventMessage;
+export type MessageFromBackend = ReplyMessage | ErrorMessage | DiscardMessage | EventMessage;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Call ids cross the wire as unsigned 64-bit integers, but JavaScript numbers cannot represent all of
+ * them. A frame outside the safe range cannot address a call this client created, so it is ignored
+ * instead of settling the wrong one.
+ */
+function isFrameId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Validates one server frame at the untrusted ingress boundary.
+ *
+ * Returns `null` for malformed JSON, a client-only direction, an id outside the safe integer range
+ * or a missing required field. Unknown discriminators are ignored, not rejected, so a newer daemon
+ * can add frames without breaking an older page. The caller must never settle a pending call from a
+ * `null` result: an unparsable reply leaves the call's outcome unknown, which is safer than guessing.
+ */
+export function parseServerMessage(raw: string): MessageFromBackend | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || typeof value.type !== 'number' || !Number.isInteger(value.type)) {
+    return null;
+  }
+  switch (value.type) {
+    case MessageType.Reply:
+      if (!isFrameId(value.id) || !Object.hasOwn(value, 'result')) return null;
+      return { type: MessageType.Reply, id: value.id, result: value.result };
+    case MessageType.Discard:
+      if (!isFrameId(value.id)) return null;
+      return { type: MessageType.Discard, id: value.id };
+    case MessageType.Error: {
+      const error = value.error;
+      if (!isFrameId(value.id) || !isRecord(error)) return null;
+      const { name, error: message, traceback } = error;
+      if (typeof name !== 'string' || typeof message !== 'string') return null;
+      if (traceback !== undefined && traceback !== null && typeof traceback !== 'string') {
+        return null;
+      }
+      return {
+        type: MessageType.Error,
+        id: value.id,
+        error: { name, error: message, traceback: traceback ?? null },
+      };
+    }
+    case MessageType.Event:
+      if (typeof value.event !== 'string' || !Array.isArray(value.args)) return null;
+      return { type: MessageType.Event, event: value.event, args: value.args };
+    default:
+      // CALL/FULL_SYNC/RECEIVED_RESPONSE travel the other way; unknown future frames are skipped.
+      return null;
+  }
+}
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -384,11 +445,11 @@ export class WSRouter {
   }
 
   private handleRawMessage(raw: string): void {
-    let data: MessageFromBackend;
-    try {
-      data = JSON.parse(raw) as MessageFromBackend;
-    } catch (err: unknown) {
-      console.error('[ZeroDeck] failed to parse WebSocket JSON frame', err);
+    const data = parseServerMessage(raw);
+    if (data === null) {
+      // Never include the frame: payloads can carry plugin data or credentials. A malformed or
+      // future frame leaves pending calls pending instead of settling them with a wrong value.
+      console.warn('[ZeroDeck] ignored an invalid or unknown WebSocket frame');
       return;
     }
     switch (data.type) {

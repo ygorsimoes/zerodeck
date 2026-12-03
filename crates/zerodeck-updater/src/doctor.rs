@@ -79,6 +79,8 @@ pub struct Check {
     pub name: String,
     pub status: CheckStatus,
     pub detail: String,
+    /// Stable machine-readable category, when the check has one (`--json` `code`).
+    pub code: Option<String>,
 }
 
 impl Check {
@@ -87,7 +89,13 @@ impl Check {
             name: name.into(),
             status,
             detail: detail.into(),
+            code: None,
         }
+    }
+
+    fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 }
 
@@ -152,11 +160,15 @@ impl DoctorReport {
             .checks
             .iter()
             .map(|check| {
-                serde_json::json!({
+                let mut value = serde_json::json!({
                     "name": check.name,
                     "status": check.status.as_str(),
                     "detail": check.detail,
-                })
+                });
+                if let Some(code) = &check.code {
+                    value["code"] = serde_json::Value::String(code.clone());
+                }
+                value
             })
             .collect();
         serde_json::to_string_pretty(&serde_json::json!({
@@ -610,6 +622,32 @@ async fn check_readiness(
     }
 }
 
+/// What a person should try next for a `/cef/status` reason code.
+///
+/// The daemon owns the codes; the CLI owns the wording, so a daemon update never ships user copy
+/// and an older daemon still produces a runnable plan.
+fn cef_next_action(code: &str) -> Option<&'static str> {
+    match code {
+        "debugger_unavailable" => Some(
+            "start Steam, then confirm the local debugger is reachable on 127.0.0.1:8080 and reopen the panel",
+        ),
+        "context_gone" => Some("wait for the Gaming Mode UI, then open the panel again"),
+        "bootstrap_failed" => {
+            Some("restart Steam and reopen the panel; repeated failures consume the attempt budget")
+        }
+        "confirmation_timeout" => Some(
+            "the page loaded the bundle but did not mount; wait for Steam to become idle and reopen the panel",
+        ),
+        "waiting_for_qam_mount" => Some("the bundle connected; wait a moment or reopen the panel"),
+        "heartbeat_lost" => Some("the mounted panel stopped responding; reopen it"),
+        "runtime_incompatible" => Some(
+            "this Steam client cannot bootstrap the loader; restart Steam or use a supported client",
+        ),
+        "safe_mode" => Some("fix the reported cause, then restart zerodeck or POST /cef/reset"),
+        _ => None,
+    }
+}
+
 async fn check_steam(client: &Client, base: &str, token: &str) -> Check {
     match client
         .get(format!("{base}{CEF_PATH}"))
@@ -621,32 +659,49 @@ async fn check_steam(client: &Client, base: &str, token: &str) -> Check {
             let body: serde_json::Value = response.json().await.unwrap_or_default();
             let state = body["state"].as_str().unwrap_or("unknown");
             let runtime = body["client"]["runtime"].as_str().unwrap_or("unknown");
+            let code = body["reason_code"].as_str().map(str::to_owned);
             let mut detail = state.to_owned();
             if let Some(strategy) = body["client"]["strategy"].as_str() {
                 detail = format!("{detail} · {strategy}");
             }
-            if runtime == "incompatible"
+            if let Some(reason) = body["reason"].as_str() {
+                // The top-level reason explains discovery and supervision failures, not only an
+                // incompatible runtime; omitting it left the physical failure with no next step.
+                detail = format!("{detail} · {reason}");
+            } else if runtime == "incompatible"
                 && let Some(reason) = body["client"]["reason"].as_str()
             {
                 detail = format!("{detail} · {reason}");
+            }
+            if let Some(action) = code.as_deref().and_then(cef_next_action) {
+                detail = format!("{detail} · next: {action}");
             }
             let status = if state == "active" {
                 CheckStatus::Ok
             } else {
                 CheckStatus::Warn
             };
-            Check::new("steam integration", status, detail)
+            let check = Check::new("steam integration", status, detail);
+            match code {
+                Some(code) => check.with_code(code),
+                None => check,
+            }
         }
         Ok(response) => Check::new(
             "steam integration",
             CheckStatus::Warn,
-            format!("{CEF_PATH} answered HTTP {}", response.status()),
-        ),
+            format!(
+                "{CEF_PATH} answered HTTP {} (the CEF supervisor is disabled or unavailable)",
+                response.status()
+            ),
+        )
+        .with_code("cef_status_unavailable"),
         Err(err) => Check::new(
             "steam integration",
             CheckStatus::Warn,
             format!("{CEF_PATH} failed: {err}"),
-        ),
+        )
+        .with_code("cef_status_unavailable"),
     }
 }
 
@@ -678,6 +733,15 @@ mod tests {
     /// Serves the daemon endpoints doctor probes, with `health_status` controlling `/healthz` and
     /// `build_id` reported by `/readyz`.
     fn fake_daemon(health_status: &'static str, build_id: &'static str) -> String {
+        fake_daemon_with_cef(health_status, build_id, "200 OK", r#"{"state":"active"}"#)
+    }
+
+    fn fake_daemon_with_cef(
+        health_status: &'static str,
+        build_id: &'static str,
+        cef_status: &'static str,
+        cef_body: &'static str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
         let port = listener.local_addr().expect("addr").port();
         thread::spawn(move || {
@@ -700,7 +764,7 @@ mod tests {
                             r#"{{"version":"0.1.1","build_id":"{build_id}","python_host_ready":true,"safe_mode":false,"invocation_id":"i"}}"#
                         ),
                     ),
-                    "/cef/status" => ("200 OK", r#"{"state":"active"}"#.to_owned()),
+                    "/cef/status" => (cef_status, cef_body.to_owned()),
                     _ => ("404 Not Found", "{}".to_owned()),
                 };
                 let response = format!(
@@ -875,6 +939,96 @@ mod tests {
                 && matches!(check["status"].as_str(), Some("ok" | "warn" | "fail"))
                 && check["detail"].is_string()
         }));
+    }
+
+    #[test]
+    fn steam_discovery_reason_is_shown_with_a_next_action() {
+        let dir = TempDir::new("steam-reason");
+        write_generation(&dir.0);
+        let plugins = dir.0.join("plugins");
+        std::fs::create_dir_all(&plugins).expect("plugins");
+        let units = dir.0.join("units");
+        std::fs::create_dir_all(&units).expect("units");
+        for unit in EXPECTED_UNITS {
+            std::fs::write(units.join(unit), "").expect("unit");
+        }
+
+        let report = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_doctor(DoctorOptions {
+                root: dir.0.clone(),
+                ready_url: fake_daemon_with_cef(
+                    "200 OK",
+                    "b",
+                    "200 OK",
+                    r#"{"state":"waiting_for_steam","reason":"Steam CEF debugger unavailable: connection refused","reason_code":"debugger_unavailable","client":{"runtime":"unknown"}}"#,
+                ),
+                systemd_dir: units,
+                plugins_dir: plugins,
+                steam_home: dir.0.join("steam-home"),
+                timeout: Duration::from_secs(2),
+            }));
+
+        let steam = report
+            .checks
+            .iter()
+            .find(|check| check.name == "steam integration")
+            .expect("steam check");
+        assert_eq!(steam.status, CheckStatus::Warn);
+        assert!(
+            steam.detail.contains("connection refused"),
+            "{}",
+            steam.detail
+        );
+        assert!(steam.detail.contains("next:"), "{}", steam.detail);
+        assert_eq!(steam.code.as_deref(), Some("debugger_unavailable"));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&report.render_json()).expect("json report");
+        let json_steam = value["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["name"] == "steam integration")
+            .expect("json steam");
+        assert_eq!(json_steam["code"].as_str(), Some("debugger_unavailable"));
+    }
+
+    #[test]
+    fn unavailable_cef_supervisor_is_not_reported_as_steam_closed() {
+        let dir = TempDir::new("steam-disabled");
+        write_generation(&dir.0);
+        let plugins = dir.0.join("plugins");
+        std::fs::create_dir_all(&plugins).expect("plugins");
+        let units = dir.0.join("units");
+        std::fs::create_dir_all(&units).expect("units");
+        for unit in EXPECTED_UNITS {
+            std::fs::write(units.join(unit), "").expect("unit");
+        }
+
+        let report = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_doctor(DoctorOptions {
+                root: dir.0.clone(),
+                ready_url: fake_daemon_with_cef(
+                    "200 OK",
+                    "b",
+                    "503 Service Unavailable",
+                    "CEF supervisor is unavailable",
+                ),
+                systemd_dir: units,
+                plugins_dir: plugins,
+                steam_home: dir.0.join("steam-home"),
+                timeout: Duration::from_secs(2),
+            }));
+
+        let steam = report
+            .checks
+            .iter()
+            .find(|check| check.name == "steam integration")
+            .expect("steam check");
+        assert!(steam.detail.contains("disabled or unavailable"));
+        assert_eq!(steam.code.as_deref(), Some("cef_status_unavailable"));
     }
 
     #[test]

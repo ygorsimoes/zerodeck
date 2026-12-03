@@ -132,6 +132,12 @@ check-release:
 browser-smoke base="http://127.0.0.1:1337":
     just _browser-smoke "{{ base }}"
 
+# Packaged Playwright suite: exercises the production bundle and a real worker RPC through the daemon
+# serving `e2e.html`/`harness.js`. Requires a running daemon and `playwright install chromium`.
+[group('checks')]
+browser-e2e base="http://127.0.0.1:1337":
+    ZERODECK_E2E_URL="{{ base }}" pnpm --dir frontend exec playwright test
+
 # Release version markers: manifests, Dockerfile, Python, frontend and both Rust lockfiles agree
 [group('checks')]
 check-release-versions:

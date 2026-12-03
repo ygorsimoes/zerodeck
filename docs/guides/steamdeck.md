@@ -100,6 +100,28 @@ The hashes must come from the release page or another trusted source, not from t
 alone. The full asset and refusal contract is in the
 [release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
 
+## The `zerodeck` command
+
+The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
+Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
+installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
+the absolute fallback.
+
+The link is a convenience, not a privilege grant:
+
+| Command | Needs `sudo`? | Effect |
+|---|---|---|
+| `zerodeck status`, `zerodeck status --json`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
+| `zerodeck update --check-only` | Yes | Verifies the signed channel and records the result; it writes verification state. |
+| `zerodeck update`, `zerodeck rollback` | Yes | Stages or activates a generation. |
+| `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
+| `zerodeck completions bash` | No | Prints a completion script for the public command. |
+| `zerodeck uninstall` | Yes | Removes managed files and keeps plugins, settings and data. |
+
+`uninstall` removes the link only while it still resolves to the managed controller. A link or file
+you created yourself is left alone, and the absolute path
+`/home/.zerodeck/bin/zerodeckctl` keeps working if the link is removed.
+
 ## Open it in Gaming Mode
 
 1. Return to Gaming Mode.
@@ -111,11 +133,29 @@ Escape or the close button returns focus to Steam.
 
 ### The panel did not appear
 
-Run the read-only diagnosis first:
+Run the read-only diagnosis first. On current controllers this is:
 
 ```bash
 sudo /home/.zerodeck/bin/zerodeckctl doctor
 ```
+
+The installer only writes Desktop actions the installed controller actually accepts. A controller
+that predates `doctor` (0.1.1) gets a read-only **ZeroDeck Diagnostics** helper instead, which runs
+as your desktop user and never elevates. It prints the service state, a bounded recent log and the
+daemon's `/readyz` and `/cef/status` responses. The installer also omits any unsupported privileged
+action and lists it at the end of the install. The equivalent manual checks are:
+
+```bash
+systemctl status zerodeck --no-pager -l
+journalctl -u zerodeck -b -n 40 --no-pager
+TOKEN="$(curl -sS http://127.0.0.1:1337/auth/token)"
+curl -sS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/readyz
+curl -sS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
+```
+
+A healthy service and a healthy plugin runtime do not prove that the Steam overlay reached the
+page. Read the two separately: `/readyz` answers for the daemon generation, `/cef/status` answers
+for the Steam integration.
 
 Then match the `steam integration` line:
 
@@ -153,6 +193,14 @@ sudo /home/.zerodeck/bin/zerodeckctl update --apply --channel testing
 
 # Offline return to the retained confirmed generation.
 sudo /home/.zerodeck/bin/zerodeckctl rollback
+```
+
+Controller `0.1.1` has no `--apply`; it stages and activates in two steps. The Desktop **Update
+ZeroDeck** action uses this form automatically when it detects that controller:
+
+```bash
+sudo /home/.zerodeck/bin/zerodeckctl update
+sudo /home/.zerodeck/bin/zerodeckctl upgrade --start
 ```
 
 Updates are verified against the signed channel before extraction and activated by a separate

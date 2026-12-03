@@ -130,6 +130,15 @@ gh attestation verify verify/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz \
 
 Do not publish until every command above succeeds and the source commit is the intended one.
 
+## Development previews
+
+A preview is an explicitly opted-in, development-only candidate from one pull request. It is not a
+release and never enters Stable or Testing. The signed descriptor format, the separate preview
+keyring and the read-only verification command are documented in
+[`docs/architecture/preview-descriptors.md`](../../docs/architecture/preview-descriptors.md). Only
+verification ships today: `zerodeckctl preview show` checks the signature, the exact tested commit,
+run/attempt, artifact id, digest, size and expiry without staging or activating anything.
+
 ## Channels and signing
 
 `zerodeckctl update` follows one small signed document per channel, served from the `channels`

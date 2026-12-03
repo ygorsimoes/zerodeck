@@ -169,6 +169,9 @@ pub async fn enqueue_upgrade_with_channel(
     if persisted.pending.is_some() {
         return Err(UpdateError::DuplicateTransaction);
     }
+    if persisted.preview.is_some() {
+        return Err(UpdateError::PreviewActive);
+    }
     let requests = ApplyRequestStore::for_state(state);
     if requests.read_optional()?.is_some() {
         return Err(UpdateError::RequestPending);
@@ -269,6 +272,9 @@ pub fn enqueue_rollback(
     if persisted.pending.is_some() {
         return Err(UpdateError::DuplicateTransaction);
     }
+    if persisted.preview.is_some() {
+        return Err(UpdateError::PreviewActive);
+    }
     let requests = ApplyRequestStore::for_state(state);
     if requests.read_optional()?.is_some() {
         return Err(UpdateError::RequestPending);
@@ -359,6 +365,8 @@ pub async fn apply_pending_with(
         was_running: prepared.was_running,
         start_attempted: false,
         rollback_target: None,
+        preview: request.preview.clone(),
+        preview_exit: request.preview_exit,
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -451,6 +459,40 @@ async fn prepare_apply(
             // immediately before persisting intent or stopping the daemon.
             catalog.authorize_staged(release, SystemTime::now())?;
         }
+        ApplyKind::Preview => {
+            let release = request.release.as_ref().ok_or_else(|| {
+                UpdateError::InvalidApplyRequest(
+                    "a preview request requires release metadata".to_owned(),
+                )
+            })?;
+            let session = request.preview.as_ref().ok_or_else(|| {
+                UpdateError::InvalidApplyRequest(
+                    "a preview request requires a durable session".to_owned(),
+                )
+            })?;
+            if session.digest != request.generation {
+                return Err(UpdateError::InvalidApplyRequest(
+                    "the preview session digest differs from the requested generation".to_owned(),
+                ));
+            }
+            if candidate.release().version() != &release.version
+                || candidate.release().build_id() != release.build_id
+            {
+                return Err(UpdateError::InvalidApplyRequest(
+                    "the staged generation does not match the preview identity".to_owned(),
+                ));
+            }
+            // A preview does not consult the channel catalog, but it still expires and stays
+            // separate from a version downgrade: the descriptor is the authorization.
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            if session.is_expired(now) {
+                return Err(UpdateError::PreviewRejected(
+                    "preview authorization is expired".to_owned(),
+                ));
+            }
+        }
         ApplyKind::Rollback => {
             if persisted.rollback_target.as_ref() != Some(&request.generation) {
                 return Err(UpdateError::RequestKindMismatch);
@@ -461,7 +503,10 @@ async fn prepare_apply(
     }
 
     let was_running = service.is_active().await?;
-    if !was_running && !request.start_service && request.kind == ApplyKind::Upgrade {
+    if !was_running
+        && !request.start_service
+        && matches!(request.kind, ApplyKind::Upgrade | ApplyKind::Preview)
+    {
         return Err(UpdateError::StartRequired);
     }
 
@@ -500,6 +545,7 @@ fn discard_terminal_pre_intent_request(error: &UpdateError) -> bool {
             | UpdateError::CatalogNotLoaded
             | UpdateError::NoStagedRelease
             | UpdateError::StartRequired
+            | UpdateError::PreviewRejected(_)
     )
 }
 
@@ -521,6 +567,8 @@ fn offline_rollback(
         was_running: false,
         start_attempted: false,
         rollback_target: None,
+        preview: None,
+        preview_exit: false,
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;

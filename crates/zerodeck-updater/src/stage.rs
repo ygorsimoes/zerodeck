@@ -119,6 +119,65 @@ pub async fn stage_release_with(
         });
     }
 
+    let (final_dir, generations, staging) = create_staging(store, release)?;
+
+    let outcome = stage_into(release, client, limits, fault, &staging).await;
+    if let Err(error) = outcome {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    promote_staging(release, store, &staging, &final_dir, &generations)
+}
+
+/// Installs an already-downloaded archive whose bytes the caller verified against a signed,
+/// pinned authorization. The active reference is never changed.
+///
+/// Used by the development preview path: the archive is local, but extraction, entry limits,
+/// manifest identity and the atomic promotion are the same as a downloaded release.
+pub fn stage_local_archive(
+    release: &AuthorizedRelease,
+    store: &GenerationStore,
+    archive: &Path,
+) -> Result<GenerationId, UpdateError> {
+    if let Some(cached) = cached_generation(release, store)? {
+        return Ok(cached);
+    }
+    let metadata = fs::metadata(archive).map_err(|source| UpdateError::Io {
+        path: archive.to_path_buf(),
+        source,
+    })?;
+    if metadata.len() != release.size {
+        return Err(UpdateError::SizeMismatch {
+            url: archive.display().to_string(),
+            expected: release.size,
+            actual: metadata.len(),
+        });
+    }
+    let (final_dir, generations, staging) = create_staging(store, release)?;
+    let outcome = (|| {
+        let tree = staging.join(TREE_DIR);
+        fs::create_dir(&tree).map_err(|source| UpdateError::Io {
+            path: tree.clone(),
+            source,
+        })?;
+        set_mode(&tree, 0o755)?;
+        extract_archive(archive, &tree, ExtractLimits::default(), &NoFault)?;
+        let manifest = read_release_manifest(&tree)?;
+        verify_manifest(&manifest, release)?;
+        sync_directory(&tree)
+    })();
+    if let Err(error) = outcome {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    promote_staging(release, store, &staging, &final_dir, &generations)
+}
+
+fn create_staging(
+    store: &GenerationStore,
+    release: &AuthorizedRelease,
+) -> Result<(PathBuf, PathBuf, PathBuf), UpdateError> {
     let final_dir = store.generation_dir(&release.digest);
     let generations = final_dir
         .parent()
@@ -136,37 +195,40 @@ pub async fn stage_release_with(
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
+    Ok((final_dir, generations, staging))
+}
 
-    let outcome = stage_into(release, client, limits, fault, &staging).await;
-    if let Err(error) = outcome {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-
+fn promote_staging(
+    release: &AuthorizedRelease,
+    store: &GenerationStore,
+    staging: &Path,
+    final_dir: &Path,
+    generations: &Path,
+) -> Result<GenerationId, UpdateError> {
     let tree = staging.join(TREE_DIR);
-    match fs::rename(&tree, &final_dir) {
+    match fs::rename(&tree, final_dir) {
         Ok(()) => {}
         Err(error) if final_dir.is_dir() => {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(staging);
             if cached_generation(release, store)?.is_some() {
                 return Ok(release.digest.clone());
             }
             return Err(UpdateError::Io {
-                path: final_dir,
+                path: final_dir.to_path_buf(),
                 source: error,
             });
         }
         Err(source) => {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(staging);
             return Err(UpdateError::Io {
-                path: final_dir,
+                path: final_dir.to_path_buf(),
                 source,
             });
         }
     }
 
-    let _ = fs::remove_dir_all(&staging);
-    sync_directory(&generations)?;
+    let _ = fs::remove_dir_all(staging);
+    sync_directory(generations)?;
     Ok(release.digest.clone())
 }
 

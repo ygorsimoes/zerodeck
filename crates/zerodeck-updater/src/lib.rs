@@ -11,6 +11,7 @@ mod catalog;
 pub mod doctor;
 mod generation;
 mod plugin_adoption;
+mod preview;
 mod request;
 mod schema;
 pub mod service;
@@ -42,13 +43,19 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
+pub use preview::{
+    MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
+    PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
+    VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
+    verify_preview_files,
+};
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};
 pub use service::{
     ACTIVATION_DEADLINE, APPLY_BUDGET, ReleaseIdentity, Systemctl, SystemctlFuture, SystemdService,
     TokioSystemctl, verify_ready,
 };
-pub use stage::{StageFault, StageLimits, stage_release, stage_release_with};
+pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, stage_release_with};
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
@@ -140,6 +147,10 @@ pub enum UpdateError {
         source: io::Error,
     },
 
+    /// An external read-only helper (for example `journalctl`) failed.
+    #[error("`{program}` failed: {status}")]
+    ExternalCommand { program: String, status: String },
+
     /// A channel file could not be fetched.
     #[error("cannot fetch `{url}`: {reason}")]
     ChannelFetch { url: String, reason: String },
@@ -147,6 +158,16 @@ pub enum UpdateError {
     /// The channel document is not signed by a trusted key.
     #[error("channel signature rejected: {0}")]
     ChannelSignature(String),
+
+    /// A development preview descriptor or archive failed verification.
+    #[error("preview rejected: {0}")]
+    PreviewRejected(String),
+
+    /// A development preview session is active and must be left explicitly.
+    #[error(
+        "a development preview is active; use `preview leave` before changing channels or rolling back"
+    )]
+    PreviewActive,
 
     /// The channel document is malformed or names a different channel.
     #[error("invalid channel document: {0}")]

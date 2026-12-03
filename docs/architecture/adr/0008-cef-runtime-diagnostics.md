@@ -25,8 +25,11 @@ An `incompatible` report moves the machine to a distinct `incompatible` phase:
 - A later report for an old attempt is stale; an `incompatible`/`failed` report that arrives after
   the panel is already active is ignored. A duplicated `incompatible` report for the same page is
   idempotent.
-- `/cef/status` exposes `client.runtime`, `client.strategy` and `client.reason`, and `doctor` prints
-  them under `steam integration`.
+- `/cef/status` exposes `client.runtime`, `client.strategy` and `client.reason`, plus a stable
+  top-level `reason_code` for discovery, attachment, confirmation and supervision outcomes.
+  `doctor` prints them under `steam integration`, including the top-level reason and a next action
+  derived from the code, so a reachable Steam client with an unreachable debugger is not reported
+  as merely `waiting_for_steam`.
 
 ## Consequences
 

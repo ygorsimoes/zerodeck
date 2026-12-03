@@ -548,7 +548,7 @@ impl Catalog {
     }
 }
 
-fn parse_trusted_keys(bytes: &[u8]) -> Result<Vec<VerifyingKey>, UpdateError> {
+pub(crate) fn parse_trusted_keys(bytes: &[u8]) -> Result<Vec<VerifyingKey>, UpdateError> {
     let invalid = |reason: String| UpdateError::InvalidTrustedKeys(reason);
     let document: TrustedKeys = serde_json::from_slice(bytes)
         .map_err(|error| invalid(format!("malformed keys document: {error}")))?;
@@ -568,17 +568,36 @@ fn parse_trusted_keys(bytes: &[u8]) -> Result<Vec<VerifyingKey>, UpdateError> {
         .collect()
 }
 
+fn parse_detached_signature(signature_hex: &[u8]) -> Option<Signature> {
+    let raw: [u8; 64] = hex::decode(String::from_utf8_lossy(signature_hex).trim())
+        .ok()
+        .and_then(|raw| raw.try_into().ok())?;
+    Some(Signature::from_bytes(&raw))
+}
+
+/// Whether one of the pinned keys signs these exact bytes.
+///
+/// Used by the preview authorization domain, which has its own error wording but the same
+/// cryptography and pinned-key format as the release channel.
+pub(crate) fn signature_matches(
+    keys: &[VerifyingKey],
+    document: &[u8],
+    signature_hex: &[u8],
+) -> bool {
+    parse_detached_signature(signature_hex).is_some_and(|signature| {
+        keys.iter()
+            .any(|key| key.verify_strict(document, &signature).is_ok())
+    })
+}
+
 fn verify_signature(
     keys: &[VerifyingKey],
     document: &[u8],
     signature_hex: &[u8],
 ) -> Result<(), UpdateError> {
     let invalid = |reason: &str| UpdateError::ChannelSignature(reason.to_owned());
-    let raw: [u8; 64] = hex::decode(String::from_utf8_lossy(signature_hex).trim())
-        .ok()
-        .and_then(|raw| raw.try_into().ok())
+    let signature = parse_detached_signature(signature_hex)
         .ok_or_else(|| invalid("the signature is not 64 bytes of hex"))?;
-    let signature = Signature::from_bytes(&raw);
     keys.iter()
         .any(|key| key.verify_strict(document, &signature).is_ok())
         .then_some(())

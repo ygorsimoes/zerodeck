@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use crate::preview::PreviewSession;
 use crate::schema::{Schema, SchemaFile};
 use crate::{AuthorizedRelease, Channel, GenerationId};
 
@@ -30,6 +31,9 @@ pub struct UpdateState {
     /// The single in-flight activation transaction, when one exists.
     #[serde(default)]
     pub pending: Option<PendingTransaction>,
+    /// The development preview the installation is currently in, until the operator leaves it.
+    #[serde(default)]
+    pub preview: Option<PreviewSession>,
     /// Redacted terminal result of the most recent activation or recovery, for `status`.
     #[serde(default)]
     pub last_result: Option<String>,
@@ -48,6 +52,7 @@ impl UpdateState {
             rollback_target: None,
             quarantined: Vec::new(),
             pending: None,
+            preview: None,
             last_result: None,
             last_error: None,
         }
@@ -63,14 +68,29 @@ impl UpdateState {
         };
         let requested_rollback = pending
             .rollback_target
+            .clone()
             .filter(|generation| generation != &pending.candidate);
-        let previous = self.last_confirmed.replace(pending.candidate.clone());
+        let confirmed_preview = pending.preview.clone();
+        let preview_exit = pending.preview_exit;
+        let candidate = pending.candidate.clone();
+        let previous = self.last_confirmed.replace(candidate.clone());
         if let Some(requested) = requested_rollback {
             self.rollback_target = Some(requested);
         } else if let Some(previous) = previous
-            && previous != pending.candidate
+            && previous != candidate
         {
             self.rollback_target = Some(previous);
+        }
+        if let Some(session) = confirmed_preview {
+            self.preview = Some(session);
+        } else if preview_exit
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|session| session.anchor.as_ref() == Some(&candidate))
+        {
+            // Returning to the pre-preview anchor leaves the preview.
+            self.preview = None;
         }
     }
 
@@ -120,6 +140,12 @@ pub struct PendingTransaction {
     /// that generation through GC instead of deriving the target only from the old confirmation.
     #[serde(default)]
     pub rollback_target: Option<GenerationId>,
+    /// Preview session this transaction is entering, when the candidate is a preview.
+    #[serde(default)]
+    pub preview: Option<PreviewSession>,
+    /// Whether confirming this transaction leaves the active preview session.
+    #[serde(default)]
+    pub preview_exit: bool,
 }
 
 /// Durable progress markers for a pending activation.
@@ -271,7 +297,40 @@ mod tests {
             was_running: true,
             start_attempted: true,
             rollback_target: None,
+            preview: None,
+            preview_exit: false,
         }
+    }
+
+    #[test]
+    fn a_preview_exit_clears_the_session() {
+        use crate::{PreviewScope, PreviewSession};
+
+        let base = generation_id('a');
+        let candidate = generation_id('b');
+        let mut state = UpdateState {
+            last_confirmed: Some(candidate.clone()),
+            preview: Some(PreviewSession {
+                schema: crate::PREVIEW_SESSION_SCHEMA,
+                pr: 7,
+                tested_sha: "c".repeat(40),
+                scope: PreviewScope::Managed,
+                version: "0.1.4".to_owned(),
+                build_id: "build-preview".to_owned(),
+                digest: candidate.clone(),
+                anchor: Some(base),
+                anchor_channel: None,
+                entered_at: 1,
+                expires: u64::MAX,
+            }),
+            ..UpdateState::new()
+        };
+        state.pending = Some(PendingTransaction {
+            preview_exit: true,
+            ..pending(None, generation_id('d'))
+        });
+        state.confirm();
+        assert!(state.preview.is_none());
     }
 
     #[test]

@@ -7,20 +7,22 @@ use std::fs;
 use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
-    APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
-    Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
-    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, UninstallOptions,
-    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
-    bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
+    APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore, AuthorizedRelease,
+    BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId,
+    GenerationStore, PreviewDescriptor, PreviewScope, RecoveryMode, SelectionPolicy, StateStore,
+    SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
+    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
+    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
     enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
     prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_release,
+    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
+    verify_preview_archive, verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -89,7 +91,11 @@ enum Command {
         channel: String,
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
-    Status,
+    Status {
+        /// Print machine-readable JSON instead of the line-oriented summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read-only diagnostics for the installation, the daemon and the plugin store.
     Doctor {
         /// Base URL of the running daemon.
@@ -107,6 +113,30 @@ enum Command {
         /// Print the report as JSON instead of one line per check.
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect an opt-in development preview descriptor (read-only).
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommand,
+    },
+    /// Show bounded, redacted service log entries (read-only).
+    Logs {
+        /// Keep printing new entries until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// Number of recent entries to show per unit.
+        #[arg(
+            long,
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u16).range(1..=1000)
+        )]
+        lines: u16,
+    },
+    /// Print a shell completion script for the public `zerodeck` command.
+    Completions {
+        /// Shell to generate completions for.
+        #[arg(value_enum, default_value_t = clap_complete::Shell::Bash)]
+        shell: clap_complete::Shell,
     },
     /// Export plugin settings and data to a verified archive.
     Backup {
@@ -221,9 +251,121 @@ enum Command {
     ExecCurrent,
 }
 
+#[derive(Debug, Subcommand)]
+enum PreviewCommand {
+    /// Verify a signed preview descriptor and, optionally, the exact candidate archive.
+    Show {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Candidate archive whose size and digest must match the descriptor.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Print the verified descriptor as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and extract an authorized managed preview into the generation store.
+    ///
+    /// This never switches the active generation or starts the service.
+    Stage {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Exact candidate archive named by the descriptor.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Verify and print the plan without writing anything.
+        #[arg(long)]
+        check: bool,
+        /// Confirm staging this signed candidate (required outside `--check`).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Verify, stage and activate an authorized managed preview.
+    Install {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Exact candidate archive named by the descriptor.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Verify and print the plan without staging or activating.
+        #[arg(long)]
+        check: bool,
+        /// Confirm entering the preview (required outside `--check`).
+        #[arg(long)]
+        yes: bool,
+        /// Start a stopped managed service as part of activation.
+        #[arg(long)]
+        start: bool,
+    },
+    /// Leave an active preview: restore the anchor offline or select a fresh channel release.
+    Leave {
+        /// Restore the retained pre-preview generation without network access.
+        #[arg(long)]
+        offline: bool,
+        /// Select and activate the freshest signed release of this channel (may be older).
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"]))]
+        channel: Option<String>,
+        /// Confirm leaving the preview (required).
+        #[arg(long)]
+        yes: bool,
+        /// Start a stopped managed service as part of the activation.
+        #[arg(long)]
+        start: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    // `~/.local/bin/zerodeck` is a link to this binary. Help and usage should show the name the
+    // user invoked, while `zerodeckctl` stays the administrative contract used by systemd and docs.
+    let invoked = std::env::args_os()
+        .next()
+        .and_then(|path| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "zerodeckctl".to_owned());
+    let name = if invoked == "zerodeck" {
+        "zerodeck"
+    } else {
+        "zerodeckctl"
+    };
+    let matches = Cli::command().name(name).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Err(error) = run(cli).await {
         eprintln!("zerodeckctl: {error}");
         std::process::exit(exit_code(&error));
@@ -264,7 +406,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             result
         }
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
-        Command::Status => run_status(&cli.root),
+        Command::Status { json } => run_status(&cli.root, json),
         Command::Doctor {
             ready_url,
             systemd_dir,
@@ -281,6 +423,64 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 json,
             )
             .await
+        }
+        Command::Preview { command } => match command {
+            PreviewCommand::Show {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                json,
+            } => run_preview_show(&descriptor, &signature, &keys, archive.as_deref(), json),
+            PreviewCommand::Stage {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                check,
+                yes,
+            } => run_preview_stage(
+                &cli.root,
+                &descriptor,
+                &signature,
+                &keys,
+                &archive,
+                check,
+                yes,
+            ),
+            PreviewCommand::Install {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                check,
+                yes,
+                start,
+            } => {
+                run_preview_install(
+                    &cli.root,
+                    &descriptor,
+                    &signature,
+                    &keys,
+                    &archive,
+                    check,
+                    yes,
+                    start,
+                )
+                .await
+            }
+            PreviewCommand::Leave {
+                offline,
+                channel,
+                yes,
+                start,
+            } => run_preview_leave(&cli.root, offline, channel.as_deref(), yes, start).await,
+        },
+        Command::Logs { follow, lines } => run_logs(follow, lines),
+        Command::Completions { shell } => {
+            let mut command = Cli::command().name("zerodeck");
+            clap_complete::generate(shell, &mut command, "zerodeck", &mut std::io::stdout());
+            Ok(())
         }
         Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
         Command::Restore {
@@ -697,13 +897,76 @@ fn run_unquarantine(root: &Path, digest: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn run_status(root: &Path) -> Result<(), UpdateError> {
+fn status_document(
+    root: &Path,
+    persisted: &zerodeck_updater::UpdateState,
+    requests: &ApplyRequestStore,
+    active: Option<&GenerationId>,
+) -> serde_json::Value {
+    let candidate =
+        match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
+            Ok(Some(release)) => serde_json::json!({
+                "version": release.version.to_string(),
+                "build_id": release.build_id,
+                "digest": release.digest,
+                "channel": release.channel.as_str(),
+                "size": release.size,
+            }),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => serde_json::json!("unknown"),
+        };
+    let pending = persisted.pending.as_ref().map(|pending| {
+        serde_json::json!({
+            "phase": phase_name(pending.phase),
+            "candidate": pending.candidate,
+            "previous": pending.previous,
+            "was_running": pending.was_running,
+        })
+    });
+    let request = match requests.read_optional() {
+        Ok(Some(request)) => serde_json::json!({
+            "kind": apply_kind_name(request.kind),
+            "generation": request.generation,
+        }),
+        Ok(None) => serde_json::Value::Null,
+        Err(_) => serde_json::json!("invalid"),
+    };
+    let preview = persisted.preview.as_ref().map(|session| {
+        serde_json::json!({
+            "pr": session.pr,
+            "version": session.version,
+            "build_id": session.build_id,
+            "digest": session.digest,
+            "anchor": session.anchor,
+            "expires": session.expires,
+        })
+    });
+    serde_json::json!({
+        "active": active,
+        "rollback": persisted.rollback_target,
+        "candidate": candidate,
+        "quarantine": persisted.quarantined,
+        "pending": pending,
+        "request": request,
+        "preview": preview,
+        "last_result": redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root),
+        "last_error": redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root),
+    })
+}
+
+fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
     let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let state = state_store(root);
     let persisted = state.read().map_err(status_unavailable)?;
     let requests = ApplyRequestStore::for_state(&state);
 
     let active = store.current_reference().map_err(status_unavailable)?;
+    if json {
+        let document = status_document(root, &persisted, &requests, active.as_ref());
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+
     println!(
         "active: {}",
         active.map_or_else(|| "none".to_owned(), |generation| generation.to_string())
@@ -753,6 +1016,19 @@ fn run_status(root: &Path) -> Result<(), UpdateError> {
         Ok(None) => println!("request: none"),
         Err(_) => println!("request: invalid"),
     }
+    match &persisted.preview {
+        Some(session) => println!(
+            "preview: pr={} version={} digest={} anchor={}",
+            session.pr,
+            session.version,
+            session.digest,
+            session
+                .anchor
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string)
+        ),
+        None => println!("preview: none"),
+    }
     println!(
         "last_result: {}",
         redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root)
@@ -762,6 +1038,424 @@ fn run_status(root: &Path) -> Result<(), UpdateError> {
         redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root)
     );
     Ok(())
+}
+
+fn run_preview_show(
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: Option<&Path>,
+    json: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    let verified = match archive {
+        Some(path) => Some(verify_preview_archive(path, &preview)?),
+        None => None,
+    };
+    if json {
+        let document = serde_json::json!({
+            "pr": preview.pr,
+            "scope": preview.scope.as_str(),
+            "version": preview.version,
+            "build_id": preview.build_id,
+            "digest": preview.digest,
+            "size": preview.size,
+            "head_sha": preview.head_sha,
+            "tested_sha": preview.tested_sha,
+            "base_sha": preview.base_sha,
+            "run_id": preview.run_id,
+            "run_attempt": preview.run_attempt,
+            "artifact_id": preview.artifact_id,
+            "expires": preview.expires,
+            "archive_verified": verified.is_some(),
+            "archive_size": verified.as_ref().map(|archive| archive.size),
+        });
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    println!(
+        "preview: PR #{} ({} scope)",
+        preview.pr,
+        preview.scope.as_str()
+    );
+    println!("version: {}", preview.version);
+    println!("build:   {}", preview.build_id);
+    println!(
+        "tested:  {} (head {}, base {})",
+        preview.tested_sha, preview.head_sha, preview.base_sha
+    );
+    println!(
+        "source:  run {} attempt {} artifact {}",
+        preview.run_id, preview.run_attempt, preview.artifact_id
+    );
+    match &verified {
+        Some(archive) => println!(
+            "archive: sha256 {} size {} (verified)",
+            archive.digest, archive.size
+        ),
+        None => println!("archive: not provided; digest and size were not checked"),
+    }
+    println!("expires: {} (unix seconds)", preview.expires);
+    println!(
+        "This is a development preview, not a Stable or Testing release; it cannot authorize one."
+    );
+    Ok(())
+}
+
+fn preview_release(preview: &PreviewDescriptor) -> Result<AuthorizedRelease, UpdateError> {
+    let version = Version::parse(&preview.version).map_err(|error| {
+        UpdateError::PreviewRejected(format!("preview descriptor version: {error}"))
+    })?;
+    Ok(AuthorizedRelease {
+        // The channel is only carried for the staging identity; a preview is never persisted as a
+        // channel selection and cannot authorize Stable or Testing.
+        channel: Channel::Stable,
+        version,
+        digest: GenerationId::new(&preview.digest)?,
+        size: preview.size,
+        build_id: preview.build_id.clone(),
+        min_updater: Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("workspace version is SemVer"),
+        target: format!("preview/pr-{}/{}", preview.pr, preview.digest),
+        url: None,
+    })
+}
+
+fn run_preview_stage(
+    root: &Path,
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: &Path,
+    check: bool,
+    yes: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    if preview.scope == PreviewScope::Full {
+        return Err(UpdateError::PreviewRejected(
+            "full-scope previews need a trusted controller upgrade path; only managed previews can be staged"
+                .to_owned(),
+        ));
+    }
+    let verified = verify_preview_archive(archive, &preview)?;
+    let release = preview_release(&preview)?;
+    if check {
+        println!(
+            "preview: PR #{} ({} scope) {} {}",
+            preview.pr,
+            preview.scope.as_str(),
+            preview.version,
+            preview.build_id
+        );
+        println!(
+            "would stage {} (sha256 {}, {} bytes)",
+            preview.digest, verified.digest, verified.size
+        );
+        println!("the active generation is unchanged; pass --yes to stage");
+        return Ok(());
+    }
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to stage a preview without --yes; review the plan with --check first"
+                .to_owned(),
+        ));
+    }
+    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let store = GenerationStore::new(root)?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let digest = stage_local_archive(&release, &store, archive)?;
+    println!(
+        "staged {digest} from preview PR #{} ({} {})",
+        preview.pr, preview.version, preview.build_id
+    );
+    println!(
+        "the active generation was not changed; preview activation is not enabled in this build"
+    );
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one admin flow; grouping by descriptor would not reduce the parameters"
+)]
+async fn run_preview_install(
+    root: &Path,
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: &Path,
+    check: bool,
+    yes: bool,
+    start: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    if preview.scope == PreviewScope::Full {
+        return Err(UpdateError::PreviewRejected(
+            "full-scope previews need a trusted controller upgrade path; only managed previews can be installed"
+                .to_owned(),
+        ));
+    }
+    let verified = verify_preview_archive(archive, &preview)?;
+    let release = preview_release(&preview)?;
+    if check {
+        println!(
+            "preview: PR #{} ({} scope) {} {}",
+            preview.pr,
+            preview.scope.as_str(),
+            preview.version,
+            preview.build_id
+        );
+        println!(
+            "would install {} (sha256 {}, {} bytes)",
+            preview.digest, verified.digest, verified.size
+        );
+        println!("the pre-preview generation is retained as the offline anchor");
+        return Ok(());
+    }
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to install a preview without --yes; review the plan with --check first"
+                .to_owned(),
+        ));
+    }
+    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let store = GenerationStore::new(root)?;
+    {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        stage_local_archive(&release, &store, archive)?;
+    }
+
+    let (store, state, service) = open_runtime(root)?;
+    let request = {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let persisted = state.read()?;
+        if persisted.pending.is_some() {
+            return Err(UpdateError::DuplicateTransaction);
+        }
+        if persisted.preview.is_some() {
+            return Err(UpdateError::PreviewActive);
+        }
+        let requests = ApplyRequestStore::for_state(&state);
+        if requests.read_optional()?.is_some() {
+            return Err(UpdateError::RequestPending);
+        }
+        if !service.is_active().await? && !start {
+            return Err(UpdateError::StartRequired);
+        }
+        let current = store.current_reference()?;
+        let session = preview.session(current.clone(), None, now);
+        let request = ApplyRequest::preview(release, session, current, start);
+        requests.enqueue(&request)?;
+        request
+    };
+    println!(
+        "entering preview PR #{} ({} {}); the pre-preview generation is retained offline",
+        preview.pr, preview.version, preview.build_id
+    );
+    start_apply_and_report(&state, &request.generation).await
+}
+
+/// Stages the freshest signed release of `channel` without the installed-version downgrade guard.
+///
+/// Only an explicit `preview leave --channel` path may select a numerically older release; the
+/// normal update path keeps enforcing downgrade and version-reuse rules.
+async fn stage_channel_for_leave(
+    root: &Path,
+    channel: Channel,
+) -> Result<Option<(AuthorizedRelease, GenerationId)>, UpdateError> {
+    let store = GenerationStore::new(root)?;
+    let state = state_store(root);
+    let guard = acquire_maintenance_exclusive(&store)?;
+    store.sweep()?;
+    let metadata_url = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
+    let targets_url = environment_url("ZERODECK_UPDATE_TARGETS_URL")?;
+    let trusted_root_path = update_setting("ZERODECK_UPDATE_TRUSTED_ROOT")?;
+    let trusted_root = fs::read(&trusted_root_path).map_err(|source| UpdateError::Io {
+        path: PathBuf::from(&trusted_root_path),
+        source,
+    })?;
+    let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
+    let policy = SelectionPolicy::new(crate_version())
+        .with_channel(channel)
+        .with_prereleases(channel == Channel::Testing)
+        .with_quarantined(state.read()?.quarantined);
+    let Some(release) = catalog.candidate(&policy)? else {
+        return Ok(None);
+    };
+    let digest = stage_release(&release, &store).await?;
+    store.verify_generation(&digest)?;
+    drop(guard);
+    Ok(Some((release, digest)))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the offline and channel leave plans share validation and are one user-facing flow"
+)]
+async fn run_preview_leave(
+    root: &Path,
+    offline: bool,
+    channel: Option<&str>,
+    yes: bool,
+    start: bool,
+) -> Result<(), UpdateError> {
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to leave the preview without --yes".to_owned(),
+        ));
+    }
+    match (offline, channel) {
+        (true, None) | (false, Some(_)) => {}
+        (true, Some(_)) => {
+            return Err(UpdateError::PreviewRejected(
+                "choose either --offline or --channel, not both".to_owned(),
+            ));
+        }
+        (false, None) => {
+            return Err(UpdateError::PreviewRejected(
+                "choose --offline or --channel stable|testing".to_owned(),
+            ));
+        }
+    }
+    if let Some(channel) = channel {
+        let channel = Channel::parse(channel)
+            .ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
+        let (store, state, service) = open_runtime(root)?;
+        {
+            let _guard = acquire_maintenance_exclusive(&store)?;
+            if state.read()?.preview.is_none() {
+                return Err(UpdateError::PreviewRejected(
+                    "no preview is active".to_owned(),
+                ));
+            }
+        }
+        let Some((release, digest)) = stage_channel_for_leave(root, channel).await? else {
+            println!(
+                "zerodeckctl: no newer {} release is available; the preview is still active",
+                channel_name(channel)
+            );
+            return Ok(());
+        };
+        let request = {
+            let _guard = acquire_maintenance_exclusive(&store)?;
+            let persisted = state.read()?;
+            if persisted.preview.is_none() {
+                return Err(UpdateError::PreviewRejected(
+                    "no preview is active".to_owned(),
+                ));
+            }
+            if persisted.pending.is_some() {
+                return Err(UpdateError::DuplicateTransaction);
+            }
+            let requests = ApplyRequestStore::for_state(&state);
+            if requests.read_optional()?.is_some() {
+                return Err(UpdateError::RequestPending);
+            }
+            if !service.is_active().await? && !start {
+                return Err(UpdateError::StartRequired);
+            }
+            let current = store.current_reference()?;
+            let request = ApplyRequest::upgrade_exit_preview(release, current, start);
+            requests.enqueue(&request)?;
+            request
+        };
+        println!(
+            "leaving the preview for {} ({digest})",
+            channel_name(channel)
+        );
+        return start_apply_and_report(&state, &request.generation).await;
+    }
+
+    let (store, state, _service) = open_runtime(root)?;
+    let request = {
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let mut persisted = state.read()?;
+        let session = persisted
+            .preview
+            .clone()
+            .ok_or(UpdateError::PreviewActive)?;
+        let anchor = session.anchor.clone().ok_or_else(|| {
+            UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
+        })?;
+        store.verify_generation(&anchor)?;
+        let current = store.current_reference()?;
+        if current.as_ref() == Some(&anchor) {
+            persisted.preview = None;
+            state.write(&persisted)?;
+            println!("already at the pre-preview generation {anchor}");
+            return Ok(());
+        }
+        if persisted.pending.is_some() {
+            return Err(UpdateError::DuplicateTransaction);
+        }
+        let requests = ApplyRequestStore::for_state(&state);
+        if requests.read_optional()?.is_some() {
+            return Err(UpdateError::RequestPending);
+        }
+        // The rollback path requires the anchor to be the retained rollback target.
+        persisted.rollback_target = Some(anchor.clone());
+        state.write(&persisted)?;
+        let request = ApplyRequest::rollback(anchor, current);
+        requests.enqueue(&request)?;
+        request
+    };
+    println!("leaving the preview and restoring the pre-preview generation");
+    start_apply_and_report(&state, &request.generation).await
+}
+
+/// Fixed journal arguments: the unit is a constant, so no user input reaches the command line and
+/// the output stays bounded. Following passes through untouched; the caller forwards Ctrl-C.
+fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
+    let mut args = vec![
+        "--unit".to_owned(),
+        "zerodeck.service".to_owned(),
+        "--no-pager".to_owned(),
+        "--lines".to_owned(),
+        lines.to_string(),
+    ];
+    if follow {
+        args.push("--follow".to_owned());
+    }
+    args
+}
+
+fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
+    let mut command = std::process::Command::new("journalctl");
+    command.args(journal_arguments(follow, lines));
+    if follow {
+        // `exec` keeps the terminal, Ctrl-C and exit status in the user's shell.
+        let source = command.exec();
+        return Err(UpdateError::Io {
+            path: PathBuf::from("journalctl"),
+            source,
+        });
+    }
+    let status = command.status().map_err(|source| UpdateError::Io {
+        path: PathBuf::from("journalctl"),
+        source,
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(UpdateError::ExternalCommand {
+        program: "journalctl".to_owned(),
+        status: format!("{status}; reading the ZeroDeck journal may require the adm group or sudo"),
+    })
 }
 
 async fn run_doctor_command(
@@ -1106,6 +1800,7 @@ fn apply_kind_name(kind: zerodeck_updater::ApplyKind) -> &'static str {
     match kind {
         zerodeck_updater::ApplyKind::Upgrade => "upgrade",
         zerodeck_updater::ApplyKind::Rollback => "rollback",
+        zerodeck_updater::ApplyKind::Preview => "preview",
     }
 }
 
@@ -1162,6 +1857,115 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_stage_requires_an_explicit_archive() {
+        use clap::Parser as _;
+
+        let parsed = super::Cli::try_parse_from([
+            "zerodeckctl",
+            "preview",
+            "stage",
+            "--descriptor",
+            "preview.json",
+            "--signature",
+            "preview.json.sig",
+            "--archive",
+            "managed.tar.gz",
+            "--check",
+        ])
+        .expect("parse preview stage");
+        assert!(matches!(
+            parsed.command,
+            super::Command::Preview {
+                command: super::PreviewCommand::Stage {
+                    check: true,
+                    yes: false,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn status_json_is_explicit_opt_in() {
+        use clap::Parser as _;
+
+        let text = super::Cli::try_parse_from(["zerodeckctl", "status"]).expect("parse status");
+        assert!(matches!(
+            text.command,
+            super::Command::Status { json: false }
+        ));
+        let json =
+            super::Cli::try_parse_from(["zerodeckctl", "status", "--json"]).expect("parse json");
+        assert!(matches!(
+            json.command,
+            super::Command::Status { json: true }
+        ));
+    }
+
+    #[test]
+    fn preview_show_defaults_to_the_opt_in_keyring() {
+        use clap::Parser as _;
+        use std::path::PathBuf;
+
+        let parsed = super::Cli::try_parse_from([
+            "zerodeckctl",
+            "preview",
+            "show",
+            "--descriptor",
+            "preview.json",
+            "--signature",
+            "preview.json.sig",
+        ])
+        .expect("parse preview show");
+        match parsed.command {
+            super::Command::Preview {
+                command: super::PreviewCommand::Show { keys, archive, .. },
+            } => {
+                assert_eq!(keys, PathBuf::from("/etc/zerodeck/preview-root.json"));
+                assert!(archive.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn journal_arguments_are_fixed_and_bounded() {
+        assert_eq!(
+            super::journal_arguments(false, 50),
+            vec!["--unit", "zerodeck.service", "--no-pager", "--lines", "50"]
+        );
+        assert!(super::journal_arguments(true, 5).ends_with(&["--follow".to_owned()]));
+    }
+
+    #[test]
+    fn completion_scripts_use_the_public_name() {
+        use clap::CommandFactory as _;
+
+        let mut command = super::Cli::command().name("zerodeck");
+        let mut buffer = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut command,
+            "zerodeck",
+            &mut buffer,
+        );
+        let text = String::from_utf8(buffer).expect("utf8");
+        assert!(text.contains("zerodeck"), "{text}");
+    }
+
+    #[test]
+    fn the_public_link_shows_the_invoked_name() {
+        use clap::CommandFactory as _;
+
+        let help = super::Cli::command()
+            .name("zerodeck")
+            .render_help()
+            .to_string();
+        assert!(help.contains("zerodeck"), "{help}");
+        assert!(!help.contains("zerodeckctl"), "{help}");
     }
 
     #[test]

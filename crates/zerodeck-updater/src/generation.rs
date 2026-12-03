@@ -431,6 +431,13 @@ impl GenerationStore {
             }
             keep.insert(pending.candidate.clone());
         }
+        if let Some(preview) = &state.preview {
+            // The pre-preview anchor is the offline return target even after several previews.
+            keep.insert(preview.digest.clone());
+            if let Some(anchor) = &preview.anchor {
+                keep.insert(anchor.clone());
+            }
+        }
         if let Some(current) = self.current_reference()? {
             keep.insert(current);
         }
@@ -645,6 +652,8 @@ mod tests {
                 was_running: true,
                 start_attempted: true,
                 rollback_target: None,
+                preview: None,
+                preview_exit: false,
             }),
             ..UpdateState::new()
         };

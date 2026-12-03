@@ -29,7 +29,7 @@ const PROVENANCE_FILE: &str = "steam-integration.json";
 pub enum SteamPrerequisite {
     /// Something already answers on the loopback debugger port.
     DebuggerReachable,
-    /// A marker already exists (ZeroDeck may or may not have created it).
+    /// A marker already exists (`ZeroDeck` may or may not have created it).
     MarkerPresent,
     /// Steam is running and its marker is absent.
     MarkerAbsent,
@@ -82,7 +82,7 @@ pub enum MarkerChange {
     Unchanged,
     /// A new marker was created and recorded.
     Created(MarkerProvenance),
-    /// A marker recorded as ZeroDeck's own was removed.
+    /// A marker recorded as `ZeroDeck`'s own was removed.
     Removed,
     /// A pre-existing or shared marker was retained.
     Retained(String),
@@ -203,7 +203,7 @@ pub fn enable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
     Ok(MarkerChange::Created(provenance))
 }
 
-/// Removes the marker only when a valid provenance record says ZeroDeck created it and the file is
+/// Removes the marker only when a valid provenance record says `ZeroDeck` created it and the file is
 /// still the empty, user-owned marker at the recorded path.
 pub fn disable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
     let path = provenance_path(home);

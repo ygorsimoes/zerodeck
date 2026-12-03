@@ -28,7 +28,7 @@ impl Drop for TempRoot {
 #[test]
 fn status_falls_back_to_the_public_snapshot_when_private_state_is_unreadable() {
     let root = TempRoot::new("public");
-    let generation = GenerationId::new(&"a".repeat(64)).expect("generation");
+    let generation = GenerationId::new("a".repeat(64)).expect("generation");
     let state = UpdateState {
         last_confirmed: Some(generation.clone()),
         ..UpdateState::new()

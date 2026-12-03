@@ -23,7 +23,7 @@ pub struct SteamOsRelease {
 
 /// State of Steam's remote-debugging activation marker.
 ///
-/// The marker enables the loopback CEF endpoint ZeroDeck attaches to. Its absence is reported as
+/// The marker enables the loopback CEF endpoint `ZeroDeck` attaches to. Its absence is reported as
 /// its own state instead of being inferred from a refused connection: Steam may be stopped, starting,
 /// or using a different client root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

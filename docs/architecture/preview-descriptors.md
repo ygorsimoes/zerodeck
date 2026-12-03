@@ -84,6 +84,25 @@ tree.
 Only `managed` scope is accepted today. `full` scope fails closed because it needs the trusted
 controller upgrade and recovery path.
 
+## Importing an approved bundle
+
+The approval workflow publishes one directory with the signed descriptor, its signature, exactly one
+`payload/<managed>.tar.gz` and `qualification.json`. Import verifies all four before copying them
+under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
+the same digest.
+
+```bash
+zerodeck preview import --bundle ./approved-preview --check
+zerodeck preview import --bundle ./approved-preview --yes
+zerodeck preview list --pr 123
+```
+
+After import, an install resolves the immutable record by identity rather than a mutable path:
+
+```bash
+zerodeck preview install --pr 123 --run 987654 --attempt 1 --sha <tested-sha> --check
+```
+
 ## Entering and leaving a preview
 
 ```bash
@@ -117,6 +136,11 @@ Offline leave restores the anchor without network access. Channel leave verifies
 release for that channel and activates it through the normal apply path; the downgrade guard is
 relaxed only for this explicit leave transition, and normal `update` keeps enforcing downgrade and
 version-reuse rules afterwards. Confirming either transition clears the session.
+
+Switching directly between preview builds requires `preview install --replace`. The new session keeps
+the original pre-preview anchor and records the replaced preview as `previous_preview`; both stay out
+of GC. While a preview is active, channel `update`/`upgrade` refuse and `update --check-only` reports
+without fetching metadata or moving a sequence floor.
 
 The channel-leave path is implemented but not yet exercised by a VM scenario; the offline path and
 session lifecycle are covered by the activation tests.

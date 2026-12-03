@@ -27,9 +27,16 @@ An `incompatible` report moves the machine to a distinct `incompatible` phase:
   idempotent.
 - `/cef/status` exposes `client.runtime`, `client.strategy` and `client.reason`, plus a stable
   top-level `reason_code` for discovery, attachment, confirmation and supervision outcomes.
+  Discovery distinguishes a refused endpoint (`debugger_unavailable`) from a timeout
+  (`debugger_timeout`) and a reachable endpoint with no eligible `GamepadUI` target
+  (`no_eligible_context`). `environment.cef_marker` reports the marker's existence separately from
+  the Steam PID and from the debugger connection.
   `doctor` prints them under `steam integration`, including the top-level reason and a next action
   derived from the code, so a reachable Steam client with an unreachable debugger is not reported
   as merely `waiting_for_steam`.
+- Missing Steam, a missing marker, an unreachable debugger and a missing target are expected
+  prerequisites: they never consume the injection failure budget or enter safe mode. The
+  supervisor re-probes them on its normal discovery interval.
 
 ## Consequences
 

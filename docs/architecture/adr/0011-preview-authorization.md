@@ -1,0 +1,41 @@
+# 0011 — Importable preview authorization
+
+## Context
+
+A maintainer needs to install one exact CI-tested pull-request build on a development Deck without
+publishing it as Stable or Testing. The CI artifact is not a trust anchor by itself, and the Deck
+must remain able to return to a known-good release offline.
+
+## Decision
+
+- Preview authorization is a separate signing domain with a dedicated keyring
+  (`/etc/zerodeck/preview-root.json`). A preview key cannot sign a Stable/Testing channel document,
+  and channel roots never verify a preview.
+- A trusted, reviewed publisher verifies the same-repository PR, workflow, event, tested SHA,
+  run/attempt, artifact id, archive size/digest and required jobs, then signs a short-lived
+  descriptor. The descriptor names bytes, not a branch.
+- The approved bundle contains `descriptor.json`, `descriptor.json.sig`, exactly one
+  `payload/*.tar.gz` and `qualification.json`. `zerodeck preview import` verifies the whole bundle
+  before copying it under `<root>/previews/<pr>/<digest>/`; import never stages or activates.
+- `zerodeck preview install --pr … --run … --attempt … --sha …` resolves the immutable record and
+  activates through the normal apply, readiness, quarantine and boot-recovery path.
+- A preview may be numerically older than the installed Stable. It keeps the original pre-preview
+  anchor and the previous preview generation out of GC. Replacing an active preview requires
+  `--replace`; entering, replacing and leaving never rewrite the signed channel selection.
+- While a preview is active, `update` and `upgrade` refuse. `update --check-only` reports the
+  persisted channel candidate without fetching metadata or moving a sequence floor.
+- Leaving offline restores the anchor without network access; leaving to a channel selects a fresh
+  signed release and relaxes the downgrade guard only for that explicit transition.
+- Only managed previews (daemon, frontend and Python host) are accepted. Controller, bootstrap or
+  systemd changes need a separate full-install qualification and are refused rather than claimed
+  as covered.
+
+## Consequences
+
+- A maintainer can install exact CI bytes after review without a public release or a PAT on the
+  Deck.
+- The preview cannot be confused with a channel release, and the return path survives network
+  loss.
+- A stale or revoked descriptor cannot start a new activation; an already-running preview keeps
+  working until the operator leaves it.
+- Full-install previews and a required hosted publisher remain follow-up work.

@@ -20,6 +20,7 @@ ALLOW_HTTP=0
 UNINSTALL=0
 RETAIN=""
 REMOVE_STEAM_DEBUGGING=0
+ADD_PATH=0
 # `ask` (default), `yes` or `no`. Only an explicit opt-in changes Steam's user-owned marker.
 STEAM_DEBUGGING="ask"
 # Desktop actions written by this run and the ones the installed controller cannot support.
@@ -51,6 +52,7 @@ Install or repair ZeroDeck on a Steam Deck.
                              Never change Steam's CEF marker (the default when noninteractive)
   --uninstall [--retain DIR] Remove the managed installation and keep user data
   --remove-steam-debugging   Also remove a CEF marker that ZeroDeck created (uninstall only)
+  --add-path                 Add ~/.local/bin to the login shell PATH with a marked, reversible block
   --help                     Show this message
 
 The installer shows the launcher tag, channel and selected release before it downloads the archives.
@@ -168,6 +170,7 @@ while [[ $# -gt 0 ]]; do
         --enable-steam-debugging) STEAM_DEBUGGING="yes"; shift ;;
         --no-enable-steam-debugging) STEAM_DEBUGGING="no"; shift ;;
         --remove-steam-debugging) REMOVE_STEAM_DEBUGGING=1; shift ;;
+        --add-path) ADD_PATH=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1" ;;
@@ -615,6 +618,38 @@ steam_preflight() {
     fi
 }
 
+# A user-level link is only useful when the login shell can see its directory. The block is opt-in,
+# marked and idempotent; the absolute controller path remains the recovery path if it is removed.
+install_path_snippet() {
+    [[ -n "${USER_COMMAND}" ]] || return 0
+    local directory file begin end
+    directory="$(dirname "${USER_COMMAND}")"
+    case ":${PATH}:" in
+        *":${directory}:"*) return 0 ;;
+    esac
+    if [[ "${ADD_PATH}" -ne 1 ]]; then
+        info "${directory} is not on PATH; use ${USER_COMMAND} or rerun with --add-path"
+        return 0
+    fi
+    file="$(target_home)/.profile"
+    begin="# >>> zerodeck PATH >>>"
+    end="# <<< zerodeck PATH <<<"
+    touch "${file}" || {
+        warn "cannot create ${file}; add ${directory} to PATH manually"
+        return 0
+    }
+    if grep -qF "${begin}" "${file}"; then
+        return 0
+    fi
+    {
+        printf '\n%s\n' "${begin}"
+        printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH";; esac\n' \
+            "${directory}" "${directory}"
+        printf '%s\n' "${end}"
+    } >>"${file}"
+    info "Added ${directory} to ${file}; open a new terminal to use zerodeck"
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
     controller="/home/.zerodeck/bin/zerodeckctl"
     [[ -x "${controller}" ]] || die "no managed ZeroDeck installation was found at ${controller}"
@@ -848,6 +883,7 @@ else
 fi
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
 install_user_command || true
+install_path_snippet || true
 
 controller="$(controller_path)"
 cat <<EOF

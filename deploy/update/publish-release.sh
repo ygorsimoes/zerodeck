@@ -51,7 +51,7 @@ curl_bin="$(command -v -- "${curl_bin}")" || { echo "publish: curl executable no
 manual="zerodeck-${tag}-linux-x86_64.tar.gz"
 managed="zerodeck-${tag}-linux-x86_64.managed.tar.gz"
 checksums="SHA256SUMS.txt"
-assets=("${manual}" "${managed}" "${checksums}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop")
+assets=("${manual}" "${managed}" "${checksums}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" "zerodeck-install-linux-x86_64")
 checksum_assets=()
 for asset in "${assets[@]}"; do
     [[ "${asset}" == "${checksums}" ]] || checksum_assets+=("${asset}")

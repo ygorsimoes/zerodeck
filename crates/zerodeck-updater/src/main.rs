@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use semver::Version;
@@ -20,7 +20,8 @@ use zerodeck_updater::{
     bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
     enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
     prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_release,
+    recover_before_boot, restore_backup, run_doctor, stage_release, verify_preview_archive,
+    verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -107,6 +108,11 @@ enum Command {
         /// Print the report as JSON instead of one line per check.
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect an opt-in development preview descriptor (read-only).
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommand,
     },
     /// Show bounded, redacted service log entries (read-only).
     Logs {
@@ -240,6 +246,32 @@ enum Command {
     ExecCurrent,
 }
 
+#[derive(Debug, Subcommand)]
+enum PreviewCommand {
+    /// Verify a signed preview descriptor and, optionally, the exact candidate archive.
+    Show {
+        /// Signed JSON descriptor.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// Detached ed25519 signature, hex over the exact descriptor bytes.
+        #[arg(long)]
+        signature: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Candidate archive whose size and digest must match the descriptor.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Print the verified descriptor as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     // `~/.local/bin/zerodeck` is a link to this binary. Help and usage should show the name the
@@ -317,6 +349,15 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             )
             .await
         }
+        Command::Preview { command } => match command {
+            PreviewCommand::Show {
+                descriptor,
+                signature,
+                keys,
+                archive,
+                json,
+            } => run_preview_show(&descriptor, &signature, &keys, archive.as_deref(), json),
+        },
         Command::Logs { follow, lines } => run_logs(follow, lines),
         Command::Completions { shell } => {
             let mut command = Cli::command().name("zerodeck");
@@ -805,6 +846,71 @@ fn run_status(root: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
+fn run_preview_show(
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    archive: Option<&Path>,
+    json: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let preview = verify_preview_files(descriptor, signature, keys, now)?;
+    let verified = match archive {
+        Some(path) => Some(verify_preview_archive(path, &preview)?),
+        None => None,
+    };
+    if json {
+        let document = serde_json::json!({
+            "pr": preview.pr,
+            "scope": preview.scope.as_str(),
+            "version": preview.version,
+            "build_id": preview.build_id,
+            "digest": preview.digest,
+            "size": preview.size,
+            "head_sha": preview.head_sha,
+            "tested_sha": preview.tested_sha,
+            "base_sha": preview.base_sha,
+            "run_id": preview.run_id,
+            "run_attempt": preview.run_attempt,
+            "artifact_id": preview.artifact_id,
+            "expires": preview.expires,
+            "archive_verified": verified.is_some(),
+            "archive_size": verified.as_ref().map(|archive| archive.size),
+        });
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    println!(
+        "preview: PR #{} ({} scope)",
+        preview.pr,
+        preview.scope.as_str()
+    );
+    println!("version: {}", preview.version);
+    println!("build:   {}", preview.build_id);
+    println!(
+        "tested:  {} (head {}, base {})",
+        preview.tested_sha, preview.head_sha, preview.base_sha
+    );
+    println!(
+        "source:  run {} attempt {} artifact {}",
+        preview.run_id, preview.run_attempt, preview.artifact_id
+    );
+    match &verified {
+        Some(archive) => println!(
+            "archive: sha256 {} size {} (verified)",
+            archive.digest, archive.size
+        ),
+        None => println!("archive: not provided; digest and size were not checked"),
+    }
+    println!("expires: {} (unix seconds)", preview.expires);
+    println!(
+        "This is a development preview, not a Stable or Testing release; it cannot authorize one."
+    );
+    Ok(())
+}
+
 /// Fixed journal arguments: the unit is a constant, so no user input reaches the command line and
 /// the output stays bounded. Following passes through untouched; the caller forwards Ctrl-C.
 fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
@@ -1243,6 +1349,32 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_show_defaults_to_the_opt_in_keyring() {
+        use clap::Parser as _;
+        use std::path::PathBuf;
+
+        let parsed = super::Cli::try_parse_from([
+            "zerodeckctl",
+            "preview",
+            "show",
+            "--descriptor",
+            "preview.json",
+            "--signature",
+            "preview.json.sig",
+        ])
+        .expect("parse preview show");
+        match parsed.command {
+            super::Command::Preview {
+                command: super::PreviewCommand::Show { keys, archive, .. },
+            } => {
+                assert_eq!(keys, PathBuf::from("/etc/zerodeck/preview-root.json"));
+                assert!(archive.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ METADATA_URL="https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
 TARGETS_URL="https://github.com/ygorsimoes/zerodeck/releases/download"
 TRUSTED_KEYS="__ZERODECK_TRUSTED_KEYS__"
 INSTALLER_TAG="__ZERODECK_TAG__"
+INSTALLER_SHA256="__ZERODECK_INSTALLER_SHA256__"
 TRUSTED_ROOT=""
 ASSUME_YES=0
 CHECK_ONLY=0
@@ -668,6 +669,32 @@ fi
 verify_signature "${manifest}" "${signature}" "${keys}" || \
     die "the install manifest signature is not valid for the pinned ZeroDeck keys"
 
+# The pinned helper gives the installer the same typed manifest/plan checks the controller uses.
+# Older releases have no helper asset, so the shell path above remains the compatibility floor.
+installer_helper=""
+if [[ "${INSTALLER_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+    installer_helper="${work}/zerodeck-install"
+    download "${TARGETS_URL}/${INSTALLER_TAG}/zerodeck-install-linux-x86_64" \
+        "${installer_helper}" $((64 * 1024 * 1024))
+    actual_helper_digest="$(sha256_file "${installer_helper}")"
+    [[ "${actual_helper_digest}" == "${INSTALLER_SHA256}" ]] || \
+        die "the install helper does not match its pinned digest"
+    chmod 0755 "${installer_helper}"
+    keys_json="${work}/trusted-keys.json"
+    python3 - "${keys_json}" ${keys} <<'PY'
+import json, sys
+keys = sys.argv[2:]
+if not keys or any(len(key) != 64 for key in keys):
+    raise SystemExit("trusted keys are not 32-byte hex values")
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump({"keys": keys}, handle)
+PY
+    "${installer_helper}" verify \
+        --manifest "${manifest}" --signature "${signature}" --keys "${keys_json}" \
+        --channel "${CHANNEL}" >/dev/null || \
+        die "the install helper rejected the signed install manifest"
+fi
+
 version="" build_id="" tag="" sequence="" manual_name="" manual_digest="" manual_size=""
 managed_name="" managed_digest="" managed_size=""
 if ! manifest_values "${manifest}" "${CHANNEL}" >"${work}/manifest.tsv" 2>"${work}/manifest.err"; then
@@ -729,6 +756,28 @@ available_kib="$(df -Pk "${work}" | awk 'NR == 2 {print $4}')"
 (( available_kib >= required_kib )) || \
     die "not enough free space in ${work}: need ${required_kib} KiB, have ${available_kib} KiB"
 info "download $(( (manual_size + managed_size + 1023) / 1024 )) KiB after confirmation"
+
+if [[ -n "${installer_helper}" ]]; then
+    plan_args=(plan --manifest "${manifest}" --signature "${signature}" \
+        --keys "${keys_json}" --channel "${CHANNEL}" \
+        --free-bytes "$((available_kib * 1024))")
+    installed_version="$(python3 - <<'PY'
+import json
+from pathlib import Path
+try:
+    current = Path("/home/.zerodeck/current").read_text(encoding="utf-8").strip()
+    release = Path("/home/.zerodeck/generations") / current / "release.json"
+    print(json.load(open(release, encoding="utf-8")).get("version", ""))
+except (OSError, ValueError):
+    print("")
+PY
+)"
+    if [[ -n "${installed_version}" ]]; then
+        plan_args+=(--installed-version "${installed_version}")
+    fi
+    "${installer_helper}" "${plan_args[@]}" >/dev/null || \
+        die "the install helper rejected the plan (downgrade, disk space or identity)"
+fi
 
 if [[ "${CHECK_ONLY}" -eq 0 ]]; then
     confirm_install

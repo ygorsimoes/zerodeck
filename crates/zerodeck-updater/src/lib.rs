@@ -10,6 +10,7 @@ mod bootstrap;
 mod catalog;
 pub mod doctor;
 mod generation;
+mod install_manifest;
 mod plugin_adoption;
 mod preview;
 pub mod public_status;
@@ -45,6 +46,11 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
+pub use install_manifest::{
+    INSTALL_MANIFEST_SCHEMA, InstallAsset, InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES,
+    MAX_INSTALL_MANIFEST_BYTES, plan_install, verify_install_manifest,
+    verify_install_manifest_files,
+};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
     PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
@@ -139,6 +145,10 @@ pub enum UpdateError {
     /// The kernel boot ID could not be read, so boot recovery cannot be attested.
     #[error("cannot read the kernel boot id at `{0}`")]
     BootIdUnavailable(std::path::PathBuf),
+
+    /// An install manifest or install plan was rejected before any mutation.
+    #[error("install rejected: {0}")]
+    InstallRejected(String),
 
     /// Explicit Steam CEF provisioning could not proceed safely.
     #[error("steam integration: {0}")]

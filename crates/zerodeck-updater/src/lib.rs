@@ -13,6 +13,7 @@ mod generation;
 mod install_manifest;
 mod plugin_adoption;
 mod preview;
+mod preview_bundle;
 pub mod public_status;
 mod request;
 mod schema;
@@ -56,6 +57,10 @@ pub use preview::{
     PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
     VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
     verify_preview_files,
+};
+pub use preview_bundle::{
+    PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,
+    list_previews, read_record, resolve_record, verify_preview_bundle,
 };
 pub use public_status::{
     PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus,

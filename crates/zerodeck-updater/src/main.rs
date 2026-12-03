@@ -319,12 +319,12 @@ enum PreviewCommand {
     },
     /// Verify, stage and activate an authorized managed preview.
     Install {
-        /// Signed JSON descriptor.
+        /// Signed JSON descriptor (or use --pr/--run/--attempt/--sha for an imported bundle).
         #[arg(long)]
-        descriptor: PathBuf,
+        descriptor: Option<PathBuf>,
         /// Detached ed25519 signature, hex over the exact descriptor bytes.
         #[arg(long)]
-        signature: PathBuf,
+        signature: Option<PathBuf>,
         /// Pinned preview keyring (opt-in; absent unless previews were enabled).
         #[arg(
             long,
@@ -334,7 +334,19 @@ enum PreviewCommand {
         keys: PathBuf,
         /// Exact candidate archive named by the descriptor.
         #[arg(long)]
-        archive: PathBuf,
+        archive: Option<PathBuf>,
+        /// Imported PR number.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Imported workflow run id.
+        #[arg(long)]
+        run: Option<u64>,
+        /// Imported workflow run attempt.
+        #[arg(long)]
+        attempt: Option<u32>,
+        /// Imported tested commit.
+        #[arg(long)]
+        sha: Option<String>,
         /// Verify and print the plan without staging or activating.
         #[arg(long)]
         check: bool,
@@ -347,6 +359,37 @@ enum PreviewCommand {
         /// Start a stopped managed service as part of activation.
         #[arg(long)]
         start: bool,
+    },
+    /// Verify and import an approved preview bundle without staging or activating it.
+    Import {
+        /// Directory containing descriptor.json, its signature, payload/ and qualification.json.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Verify and print the plan without copying.
+        #[arg(long)]
+        check: bool,
+        /// Confirm importing the verified bundle.
+        #[arg(long)]
+        yes: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List imported preview bundles (read-only).
+    List {
+        /// Only show this pull request.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Leave an active preview: restore the anchor offline or select a fresh channel release.
     Leave {
@@ -477,24 +520,71 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 signature,
                 keys,
                 archive,
+                pr,
+                run,
+                attempt,
+                sha,
                 check,
                 yes,
                 replace,
                 start,
             } => {
-                run_preview_install(
-                    &cli.root,
-                    &descriptor,
-                    &signature,
-                    &keys,
-                    &archive,
-                    check,
-                    yes,
-                    replace,
-                    start,
-                )
-                .await
+                if let Some(pr) = pr {
+                    let run = run.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--run is required with --pr".to_owned())
+                    })?;
+                    let attempt = attempt.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--attempt is required with --pr".to_owned())
+                    })?;
+                    let sha = sha.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--sha is required with --pr".to_owned())
+                    })?;
+                    let (record, directory) =
+                        zerodeck_updater::resolve_record(&cli.root, pr, run, attempt, &sha)?;
+                    run_preview_install(
+                        &cli.root,
+                        &directory.join(&record.descriptor),
+                        &directory.join(&record.signature),
+                        &keys,
+                        &directory.join(&record.archive),
+                        check,
+                        yes,
+                        replace,
+                        start,
+                    )
+                    .await
+                } else {
+                    let descriptor = descriptor.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--descriptor or --pr is required".to_owned())
+                    })?;
+                    let signature = signature.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--signature or --pr is required".to_owned())
+                    })?;
+                    let archive = archive.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--archive or --pr is required".to_owned())
+                    })?;
+                    run_preview_install(
+                        &cli.root,
+                        &descriptor,
+                        &signature,
+                        &keys,
+                        &archive,
+                        check,
+                        yes,
+                        replace,
+                        start,
+                    )
+                    .await
+                }
             }
+            PreviewCommand::Import {
+                bundle,
+                keys,
+                check,
+                yes,
+                json,
+            } => run_preview_import(&cli.root, &bundle, &keys, check, yes, json),
+            PreviewCommand::List { pr, json } => run_preview_list(&cli.root, pr, json),
             PreviewCommand::Leave {
                 offline,
                 channel,
@@ -1296,9 +1386,103 @@ fn run_preview_stage(
     Ok(())
 }
 
+fn run_preview_import(
+    root: &Path,
+    bundle: &Path,
+    keys: &Path,
+    check: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), UpdateError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let verified = zerodeck_updater::verify_preview_bundle(bundle, keys, now)?;
+    if check {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pr": verified.descriptor.pr,
+                    "run_id": verified.descriptor.run_id,
+                    "run_attempt": verified.descriptor.run_attempt,
+                    "tested_sha": verified.descriptor.tested_sha,
+                    "digest": verified.descriptor.digest,
+                    "size": verified.descriptor.size,
+                    "action": "would-import",
+                })
+            );
+        } else {
+            println!(
+                "preview bundle: PR #{} run {} attempt {} {}",
+                verified.descriptor.pr,
+                verified.descriptor.run_id,
+                verified.descriptor.run_attempt,
+                verified.descriptor.tested_sha
+            );
+            println!(
+                "would import {} ({} bytes); activation still requires `preview install`",
+                verified.descriptor.digest, verified.descriptor.size
+            );
+        }
+        return Ok(());
+    }
+    let record = zerodeck_updater::import_preview_bundle(root, bundle, keys, now, yes)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "imported preview PR #{} run {} attempt {} ({}); install with --pr {} --run {} --attempt {} --sha {}",
+            record.pr,
+            record.run_id,
+            record.run_attempt,
+            record.digest,
+            record.pr,
+            record.run_id,
+            record.run_attempt,
+            record.tested_sha
+        );
+    }
+    Ok(())
+}
+
+fn run_preview_list(root: &Path, pr: Option<u64>, json: bool) -> Result<(), UpdateError> {
+    let records = zerodeck_updater::list_previews(root, pr)?;
+    if json {
+        let values: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(record, directory)| {
+                serde_json::json!({
+                    "pr": record.pr,
+                    "run_id": record.run_id,
+                    "run_attempt": record.run_attempt,
+                    "tested_sha": record.tested_sha,
+                    "digest": record.digest,
+                    "imported_at": record.imported_at,
+                    "bundle": directory,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&values)?);
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!("preview: none imported");
+        return Ok(());
+    }
+    for (record, _) in records {
+        println!(
+            "preview: pr={} run={} attempt={} sha={} digest={}",
+            record.pr, record.run_id, record.run_attempt, record.tested_sha, record.digest
+        );
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "one admin flow; grouping by descriptor would not reduce the parameters"
+    clippy::fn_params_excessive_bools,
+    reason = "one admin flow; each flag is an explicit user confirmation or mode"
 )]
 async fn run_preview_install(
     root: &Path,

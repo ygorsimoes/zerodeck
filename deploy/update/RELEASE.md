@@ -452,7 +452,7 @@ the moved directory is the only destructive step and is intentionally manual.
 
 - **VM crash gate:** CI job `vm` boots the packaged release in a KVM VM (pinned Arch Linux cloud
   image) and drives update, rollback, hard poweroff, `SIGKILL` of the apply helper, port collision,
-  corrupt rollback, reboot during recovery and a second recovery pass:
+  corrupt rollback, reboot during recovery, a second recovery pass and a managed uninstall/reboot:
   `just test-updater-vm-ci dist <tag> <candidate>`, where the candidate is the exact managed archive
   built for the commit under test and the installed baseline is an older fixture. To run it against
   another image use `just test-updater-vm <image> <key> <user> <manual> <managed> [<next-managed>]`;

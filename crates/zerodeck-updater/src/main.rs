@@ -14,12 +14,12 @@ use url::Url;
 use zerodeck_updater::{
     APPLY_UNIT, AdoptPluginRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker,
     Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, RecoveryMode,
-    SelectionPolicy, StateStore, SystemdService, UpdateError, UpgradeOutcome,
-    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, prepare_bootstrap, record_failure_best_effort,
-    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
-    stage_release,
+    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, UninstallOptions,
+    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
+    bootstrap_generation, confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
+    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, stage_release,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -130,6 +130,30 @@ enum Command {
     },
     /// Request offline restoration of the retained rollback target.
     Rollback,
+    /// Remove the managed installation; plugins, settings and data stay in the plugin home.
+    Uninstall {
+        /// Skip the confirmation prompt (for automation that already reviewed the plan).
+        #[arg(long)]
+        yes: bool,
+        /// Directory that receives the retained generations (default: `<root>.removed-<time>`).
+        #[arg(long)]
+        retain: Option<PathBuf>,
+        /// Directory containing the packaged systemd units.
+        #[arg(long, default_value = "/etc/systemd/system")]
+        systemd_dir: PathBuf,
+        /// Directory containing the trusted root and update endpoints.
+        #[arg(long, default_value = "/etc/zerodeck")]
+        config_dir: PathBuf,
+        /// `SteamOS` atomic-update keep-list entry created by the installer.
+        #[arg(long, default_value = "/etc/atomic-update.conf.d/zerodeck.conf")]
+        keep_list: PathBuf,
+        /// Plugin home that is preserved (`~/homebrew`).
+        #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
+        homebrew: PathBuf,
+        /// systemctl executable (tests use a fake).
+        #[arg(long, default_value = "systemctl")]
+        systemctl: PathBuf,
+    },
     /// Administrative first install or conversion to an already extracted verified generation.
     Bootstrap {
         /// Generation digest extracted under the update root's `generations/` directory.
@@ -203,13 +227,17 @@ async fn main() {
 }
 
 fn exit_code(error: &UpdateError) -> i32 {
-    if matches!(error, UpdateError::StartRequired) {
-        EXIT_REQUIRES_START
-    } else {
-        1
+    match error {
+        UpdateError::StartRequired => EXIT_REQUIRES_START,
+        UpdateError::UninstallRequiresConfirmation => 2,
+        _ => 1,
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the subcommand dispatch is intentionally one match"
+)]
 async fn run(cli: Cli) -> Result<(), UpdateError> {
     match cli.command {
         Command::Update {
@@ -257,6 +285,27 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             sha256,
         } => run_restore_command(&cli.root, &homebrew, &archive, &sha256).await,
         Command::Rollback => run_rollback(&cli.root).await,
+        Command::Uninstall {
+            yes,
+            retain,
+            systemd_dir,
+            config_dir,
+            keep_list,
+            homebrew,
+            systemctl,
+        } => run_uninstall(
+            &cli.root,
+            &UninstallOptions {
+                root: cli.root.clone(),
+                retain,
+                systemd_dir,
+                config_dir,
+                keep_list,
+                homebrew,
+                systemctl,
+            },
+            yes,
+        ),
         Command::Bootstrap {
             generation,
             convert_existing_zerodeck,
@@ -467,6 +516,55 @@ async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
     let (store, state, _service) = open_runtime(root)?;
     let request = enqueue_rollback(&store, &state)?;
     start_apply_and_report(&state, &request.generation).await
+}
+
+fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(), UpdateError> {
+    if zerodeck_platform::current_process_identity().euid != 0 {
+        return Err(UpdateError::UninstallRefused(
+            "uninstall must run as root (use sudo)".to_owned(),
+        ));
+    }
+    // Serialize with update, rollback and activation. A root that does not exist has nothing to lock.
+    let _guard = lock_for_uninstall(root)?;
+    let Some(plan) = plan_uninstall(options)? else {
+        println!("zerodeckctl: no managed ZeroDeck installation was found");
+        return Ok(());
+    };
+
+    println!("zerodeckctl: uninstall plan");
+    for unit in &plan.units {
+        println!("  remove unit {}", unit.display());
+    }
+    println!("  remove config {}", plan.config_dir.display());
+    println!("  remove keep-list {}", plan.keep_list.display());
+    if let Some(retain) = &plan.retain {
+        println!("  retain generations at {}", retain.display());
+    }
+    println!(
+        "  preserve plugins, settings and data at {}",
+        plan.homebrew.display()
+    );
+    if !yes {
+        println!("zerodeckctl: rerun with `--yes` to continue");
+        return Err(UpdateError::UninstallRequiresConfirmation);
+    }
+
+    let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
+    println!(
+        "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
+        outcome.removed_units, outcome.config_removed
+    );
+    if let Some(retained) = &outcome.retained {
+        println!(
+            "zerodeckctl: retained generations at {}",
+            retained.display()
+        );
+    }
+    println!(
+        "zerodeckctl: preserved plugins, settings and data at {}",
+        plan.homebrew.display()
+    );
+    Ok(())
 }
 
 #[allow(

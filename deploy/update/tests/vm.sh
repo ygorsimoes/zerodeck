@@ -1376,6 +1376,40 @@ SCRIPT
     verify_guest "${managed_digest}" "${managed_version}" "${managed_build}" "second-recovery" no
 }
 
+scenario_uninstall() {
+    log "scenario: managed uninstall preserves user data and does not return after reboot"
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+mkdir -p /home/deck/homebrew/plugins/keep-me
+printf 'keep\n' >/home/deck/homebrew/plugins/keep-me/data
+/home/.zerodeck/bin/zerodeckctl uninstall --yes
+test ! -e /home/.zerodeck
+test ! -e /etc/systemd/system/zerodeck.service
+test -f /home/deck/homebrew/plugins/keep-me/data
+compgen -G '/home/.zerodeck.removed-*' >/dev/null
+if systemctl is-active --quiet zerodeck.service; then
+    echo "zerodeck.service is still active after uninstall" >&2
+    exit 1
+fi
+SCRIPT
+    guest_root_cmd systemctl reboot >/dev/null 2>&1 || true
+    wait_ssh_down
+    wait_ssh
+    guest_root_script <<'SCRIPT'
+set -euo pipefail
+test ! -e /home/.zerodeck
+test -f /home/deck/homebrew/plugins/keep-me/data
+if systemctl is-active --quiet zerodeck.service; then
+    echo "zerodeck.service returned after reboot" >&2
+    exit 1
+fi
+if systemctl list-unit-files 'zerodeck*' --no-legend | grep -q zerodeck; then
+    echo "a ZeroDeck unit remains after uninstall" >&2
+    exit 1
+fi
+SCRIPT
+}
+
 run_scenario() {
     local name="$1" function="$2"
     local started=$SECONDS
@@ -1400,6 +1434,7 @@ run_profile_scenarios() {
         run_scenario "sigkill-apply-helper" scenario_sigkill_apply
         run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
         run_scenario "second-recovery" scenario_second_recovery
+        run_scenario "uninstall" scenario_uninstall
     fi
 }
 

@@ -11,12 +11,15 @@ Version numbers belong to Release Please; never edit `Cargo.toml`, `.release-ple
 
 ## Assets and identities
 
-Every release publishes two assets built from the same runtime image digest:
+Every release publishes the two archives, the verified installer and its checksum:
 
 | Asset | Layout | Purpose |
 |---|---|---|
-| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bootstrap.sh`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` | manual/diagnostic install and bootstrap controller payload |
+| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bootstrap.sh`, `install.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` | manual/diagnostic install and bootstrap controller payload |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | archive root exactly `release.json`, `bin/zerodeckd`, `python/`, `frontend/` | generation payload followed by `zerodeckctl update` |
+| `install.sh` | the release installer with the pinned channel public key(s) embedded | download-and-verify entry point used by `ZeroDeck-Install.desktop` |
+| `install.sh.sha256` | `install.sh` digest | the launcher verifies the downloaded script before running it |
+| `ZeroDeck-Install.desktop` | a Plasma desktop launcher for `install.sh` | the double-click path for Steam Deck Desktop Mode |
 
 `release.json` is schema `1` and contains the workspace SemVer version and the non-empty
 `ZERODECK_BUILD_ID`, which release automation sets to `<tag>-<commit-sha>`. The daemon refuses to
@@ -45,10 +48,11 @@ same test release automation runs before upload.
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
    `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
 4. **Push the image, package by digest.** The runtime image is pushed once and every later step
-   uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both assets from
-   that image and writes `SHA256SUMS.txt`.
-5. **Validate before upload.** Both archives pass `just test-release-package`; both archives are
-   attested with GitHub build provenance.
+   uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both archives,
+   generates `install.sh`, `install.sh.sha256` and `ZeroDeck-Install.desktop`, and writes
+   `SHA256SUMS.txt` covering every published asset.
+5. **Validate before upload.** Both archives pass `just test-release-package`; the archives and the
+   installer assets are attested with GitHub build provenance.
 6. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
    the numeric release ID (from Release Please's `upload_url` or the releases list), refuses a
    published release, re-checks draft status before every asset mutation, uploads without a
@@ -146,6 +150,23 @@ manual archive as `trusted-root.json`) and rejects a document unless the signatu
 exact bytes, the channel name matches, it has not expired and its `sequence` is not lower than the
 last one it accepted (replay and freeze protection). The archive is then downloaded from the release
 and must match `digest` and `size` before anything is extracted.
+
+The same signing run writes `<channel>-install.json` and its `.sig`. That document binds the manual
+archive and the managed archive to one version, build ID and tag, so the installer verifies both
+files before running `bootstrap.sh`:
+
+```json
+{
+  "schema": 1, "channel": "stable", "sequence": 7, "expires": 1767225600,
+  "version": "0.2.0", "build_id": "v0.2.0-<commit>", "tag": "v0.2.0",
+  "manual": {"name": "zerodeck-v0.2.0-linux-x86_64.tar.gz", "digest": "<sha256>", "size": 7915424},
+  "managed": {"name": "zerodeck-v0.2.0-linux-x86_64.managed.tar.gz", "digest": "<sha256>", "size": 4581975}
+}
+```
+
+Both the manual and managed archives are checked for GitHub build provenance for the same source
+commit and build identity before either document is signed. A manual archive with a different
+`release.json` build ID is refused, so the installer cannot receive a controller from another build.
 
 Signing is automatic and lives only in `.github/workflows/channels.yml`:
 

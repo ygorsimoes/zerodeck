@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install ZeroDeck
+Comment=Verify and install ZeroDeck on this Steam Deck
+Exec=sh -c "cd /tmp && curl -fsSL --proto '=https' --tlsv1.2 https://github.com/ygorsimoes/zerodeck/releases/download/__ZERODECK_TAG__/install.sh -o zerodeck-install.sh && curl -fsSL --proto '=https' --tlsv1.2 https://github.com/ygorsimoes/zerodeck/releases/download/__ZERODECK_TAG__/install.sh.sha256 -o zerodeck-install.sh.sha256 && sed 's/install.sh/zerodeck-install.sh/' zerodeck-install.sh.sha256 | sha256sum -c - && ZERODECK_INSTALL_PAUSE=1 sh zerodeck-install.sh"
+Terminal=true
+Icon=system-software-install
+Categories=System;

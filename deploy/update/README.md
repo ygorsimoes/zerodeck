@@ -11,8 +11,8 @@ documentation; the user guide is [`docs/guides/steamdeck.md`](../../docs/guides/
 | `publish-release.sh` | Uploads to a draft release, re-downloads and verifies, then publishes. |
 | `sign-channel.sh` | Verifies a published archive and writes the signed channel documents. |
 | `update-channels.sh` | Selects and signs Stable/Testing from immutable release history. |
-| `install.sh` | Downloads and verifies a release, then hands it to `bootstrap.sh`. |
-| `ZeroDeck-Install.desktop` | Desktop launcher for `install.sh`. |
+| `install.sh` | Release installer template; packaging injects the pinned channel keys and emits the release asset. |
+| `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | The README template placed at the root of every manual archive. |
 | `RELEASE.md` | The full release, signing and recovery runbook. |
 | `tests/` | Shell and VM tests for the release tooling and updater. |

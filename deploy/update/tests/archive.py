@@ -282,6 +282,8 @@ def validate_manual(
         require_file(members, f"{wrapper}/docs/README.md")
         require_file(members, f"{wrapper}/docs/guides/steamdeck.md")
         require_file(members, f"{wrapper}/docs/PERFORMANCE.md")
+        require_file(members, f"{wrapper}/install.sh", 0o755)
+        require_file(members, f"{wrapper}/ZeroDeck-Install.desktop")
     require_nonempty_tree(members, f"{wrapper}/python")
     require_nonempty_tree(members, f"{wrapper}/frontend")
     require_dir(members, f"{wrapper}/systemd")

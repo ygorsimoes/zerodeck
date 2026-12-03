@@ -453,6 +453,7 @@ _release-scripts:
     bash deploy/update/tests/release-fixture.sh
     bash deploy/update/tests/release-versions.sh
     bash deploy/update/tests/docs-links.sh
+    bash deploy/update/tests/install.sh
     bash deploy/update/tests/bootstrap.sh
     bash deploy/update/tests/publish.sh
     bash deploy/update/tests/sign-channel.sh

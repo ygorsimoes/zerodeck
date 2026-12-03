@@ -13,6 +13,7 @@
 set -euo pipefail
 
 archive="" tag="" channel="" repository="" source_sha="" sequence="" key="" out=""
+manual=""
 min_updater="0.1.0"
 expires_days="90"
 signer_workflow=""
@@ -33,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     [[ $# -ge 2 ]] || usage
     case "$1" in
         --archive) archive="$2" ;;
+        --manual) manual="$2" ;;
         --tag) tag="$2" ;;
         --channel) channel="$2" ;;
         --repository) repository="$2" ;;
@@ -55,6 +57,7 @@ done
 [[ "${source_sha}" =~ ^[0-9a-f]{40}$ ]] || die "--source-sha must be a 40-character commit"
 [[ "${sequence}" =~ ^[0-9]+$ && "${expires_days}" =~ ^[0-9]+$ ]] || die "--sequence/--expires-days must be integers"
 [[ -f "${archive}" && -f "${key}" ]] || die "archive or key not found"
+[[ -z "${manual}" || -f "${manual}" ]] || die "manual archive not found: ${manual}"
 version="${tag#v}"
 if [[ "${channel}" == stable && "${version}" == *-* ]]; then
     die "a prerelease cannot be signed into the stable channel"
@@ -95,6 +98,40 @@ PY
     --source-digest "${source_sha}" \
     --deny-self-hosted-runners >/dev/null
 
+manual_sha=""
+manual_size=""
+if [[ -n "${manual}" ]]; then
+    manual_sha="$(python3 - "${manual}" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+)"
+    manual_size="$(wc -c <"${manual}" | tr -d ' ')"
+    manual_build_id="$(python3 - "${manual}" "${version}" <<'PY'
+import json, sys, tarfile
+archive, version = sys.argv[1:3]
+with tarfile.open(archive, "r:gz") as handle:
+    names = [name for name in handle.getnames() if name.count("/") == 1 and name.endswith("/release.json")]
+    if len(names) != 1:
+        raise SystemExit("sign-channel: the manual archive must contain one release.json")
+    document = json.load(handle.extractfile(names[0]))
+if document.get("schema") != 1 or document.get("version") != version:
+    raise SystemExit(f"sign-channel: manual release.json is not schema 1 for version {version}")
+build_id = document.get("build_id", "")
+if not build_id.strip():
+    raise SystemExit("sign-channel: manual release.json has no build_id")
+print(build_id)
+PY
+)"
+    [[ "${manual_build_id}" == "${build_id}" ]] || \
+        die "manual and managed archives were not built from the same inputs"
+    "${gh_bin}" attestation verify "${manual}" \
+        --repo "${repository}" \
+        --signer-workflow "${signer_workflow}" \
+        --source-digest "${source_sha}" \
+        --deny-self-hosted-runners >/dev/null
+fi
+
 if [[ "${channel}" == stable ]]; then
     if ! "${gh_bin}" attestation verify "${archive}" \
         --repo "${repository}" \
@@ -130,9 +167,10 @@ with open(path, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PY
 
-# Detached ed25519 signature over the exact document bytes, stored as hex.
-"${openssl_bin}" pkeyutl -sign -rawin -inkey "${key}" -in "${document}" -out "${document}.sig.bin"
-python3 - "${document}.sig.bin" "${document}.sig" <<'PY'
+sign_document() {
+    local document="$1"
+    "${openssl_bin}" pkeyutl -sign -rawin -inkey "${key}" -in "${document}" -out "${document}.sig.bin"
+    python3 - "${document}.sig.bin" "${document}.sig" <<'PY'
 import os, sys
 raw = open(sys.argv[1], "rb").read()
 if len(raw) != 64:
@@ -140,4 +178,34 @@ if len(raw) != 64:
 open(sys.argv[2], "w").write(raw.hex() + "\n")
 os.remove(sys.argv[1])
 PY
+}
+
+# Detached ed25519 signatures over the exact document bytes, stored as hex.
+sign_document "${document}"
+
+if [[ -n "${manual}" ]]; then
+    install_document="${out}/${channel}-install.json"
+    python3 - "${install_document}" "${channel}" "${sequence}" "${expires_days}" "${version}" \
+        "${build_id}" "${tag}" "$(basename "${manual}")" "${manual_sha}" "${manual_size}" \
+        "$(basename "${archive}")" "${sha256}" "${size}" <<'PY'
+import json, sys, time
+(path, channel, sequence, days, version, build_id, tag, manual_name, manual_sha, manual_size,
+ managed_name, managed_sha, managed_size) = sys.argv[1:14]
+document = {
+    "schema": 1,
+    "channel": channel,
+    "sequence": int(sequence),
+    "expires": int(time.time()) + int(days) * 86400,
+    "version": version,
+    "build_id": build_id,
+    "tag": tag,
+    "manual": {"name": manual_name, "digest": manual_sha, "size": int(manual_size)},
+    "managed": {"name": managed_name, "digest": managed_sha, "size": int(managed_size)},
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(document, handle, indent=2)
+    handle.write("\n")
+PY
+    sign_document "${install_document}"
+fi
 echo "sign-channel: signed ${channel} -> ${tag} (sequence ${sequence}, sha256 ${sha256})"

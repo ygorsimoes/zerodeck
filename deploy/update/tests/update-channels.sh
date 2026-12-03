@@ -43,6 +43,7 @@ case "$1/$2" in
       fi
     done
     cp "${FIXTURE_PACKAGES}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" "${dir}/"
+    cp "${FIXTURE_PACKAGES}/zerodeck-${tag}-linux-x86_64.tar.gz" "${dir}/"
     ;;
   attestation/verify)
     archive="$3"

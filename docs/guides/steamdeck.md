@@ -18,7 +18,7 @@ device path.
   ZeroDeck. The installer refuses to continue while Decky is active and never edits Decky's files.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
   directory on install, update, rollback and uninstall. Back it up if it matters to you:
-  `sudo zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz`.
+  `sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz`.
 
 ## Install
 
@@ -30,7 +30,11 @@ device path.
 3. Read the summary and approve the administrator prompt. The installer downloads the signed
    manifest and both archives into a temporary directory, verifies their SHA-256 digests and build
    identity, then runs the packaged bootstrap from a verified copy.
-4. When it finishes, return to Gaming Mode.
+4. When it finishes, return to Gaming Mode. The installer also adds **Update ZeroDeck**,
+   **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
+
+The installer verifies the signed install manifest and both archives before it asks for
+administrator access. It downloads as your user and only calls `sudo` for the packaged bootstrap.
 
 The installer refuses to continue when:
 
@@ -41,6 +45,11 @@ The installer refuses to continue when:
 
 Nothing is written until those checks pass. A failed start restores the previous installation and
 keeps a backup under `/home/.zerodeck/backup/`.
+
+The installer targets the stock layout: the update root at `/home/.zerodeck`, plugins and data at
+`~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
+layout; use the packaged `bootstrap.sh` and `zerodeckctl` directly, as described in the
+[release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
 
 ### Install from Konsole
 

@@ -57,13 +57,17 @@ PY
 }
 
 sign_release() {
-    local channel="$1" tag="$2" sequence="$3" asset source_sha
+    local channel="$1" tag="$2" sequence="$3" asset manual_asset source_sha
     asset="zerodeck-${tag}-linux-x86_64.managed.tar.gz"
+    manual_asset="zerodeck-${tag}-linux-x86_64.tar.gz"
     "${gh_bin}" release download "${tag}" --repo "${repository}" --pattern "${asset}" \
+        --dir "${work}" --clobber >&2 || return
+    "${gh_bin}" release download "${tag}" --repo "${repository}" --pattern "${manual_asset}" \
         --dir "${work}" --clobber >&2 || return
     source_sha="$("${gh_bin}" api "repos/${repository}/commits/${tag}" --jq .sha)" || return
     bash "${here}/sign-channel.sh" \
-        --archive "${work}/${asset}" --tag "${tag}" --channel "${channel}" \
+        --archive "${work}/${asset}" --manual "${work}/${manual_asset}" --tag "${tag}" \
+        --channel "${channel}" \
         --repository "${repository}" --source-sha "${source_sha}" \
         --sequence "${sequence}" --key "${key}" --out "${dir}"
 }

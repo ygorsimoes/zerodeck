@@ -34,7 +34,7 @@ existing `~/homebrew` plugins, and refuses to run on top of a running Decky inst
 1. **Switch to Desktop Mode:** press **STEAM**, open **Power**, choose **Switch to Desktop**.
 2. **Download `ZeroDeck-Install.desktop`** from the
    [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest) and open it from
-   **Dolphin**. If your release predates the installer, follow the Konsole steps in the
+   **Dolphin**. If the latest release predates the installer, follow the Konsole steps in the
    [Steam Deck guide](docs/guides/steamdeck.md#install-from-konsole).
 3. **Confirm the launch** if KDE asks whether to execute the file, then approve the single
    administrator prompt. The installer shows what it is downloading and verifies every byte before
@@ -52,12 +52,13 @@ What the installer does:
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 
-**Update:** open **ZeroDeck → Update** in the Desktop application menu, or run
-`sudo zerodeckctl update --apply` in Konsole. With no newer release it finishes without downloading
-or restarting anything.
+**Update:** open **Update ZeroDeck** in the Desktop application menu, or run
+`sudo /home/.zerodeck/bin/zerodeckctl update --apply` in Konsole. With no newer release it finishes
+without downloading or restarting anything.
 
-**Uninstall:** open **ZeroDeck → Uninstall** in the Desktop application menu, or run
-`sudo zerodeckctl uninstall`. Plugins, settings and data under `~/homebrew` are preserved.
+**Uninstall:** open **Uninstall ZeroDeck** in the Desktop application menu, or run
+`sudo /home/.zerodeck/bin/zerodeckctl uninstall`. Plugins, settings and data under `~/homebrew` are
+preserved.
 
 ## Open it in Gaming Mode
 
@@ -70,7 +71,8 @@ tab adapter is the main remaining integration milestone.
 
 **The panel did not appear?**
 
-- Open **ZeroDeck → Diagnostics** in Desktop Mode, or run `sudo zerodeckctl doctor`. The
+- Open **ZeroDeck Diagnostics** in Desktop Mode, or run
+  `sudo /home/.zerodeck/bin/zerodeckctl doctor`. The
   `steam integration` line reports whether the daemon found Steam and whether the page could load
   the panel.
 - If the line says the Steam client uses **native ES modules**, the daemon is healthy but this
@@ -112,13 +114,13 @@ Run these in Konsole. `zerodeckctl` lives at `/home/.zerodeck/bin/zerodeckctl`; 
 wraps the same commands.
 
 ```bash
-sudo zerodeckctl status                 # active generation, rollback target, pending request
-sudo zerodeckctl update --check-only    # verify the signed channel and report without installing
-sudo zerodeckctl update --apply         # download, verify, activate; no-op when already current
-sudo zerodeckctl doctor                 # read-only diagnosis: generation, units, daemon, Steam, plugins
-sudo zerodeckctl rollback               # offline return to the retained confirmed generation
-sudo zerodeckctl backup --output ~/zerodeck-settings.tar.gz
-sudo zerodeckctl uninstall              # confirmation; keeps plugins, settings and data
+sudo /home/.zerodeck/bin/zerodeckctl status
+sudo /home/.zerodeck/bin/zerodeckctl update --check-only
+sudo /home/.zerodeck/bin/zerodeckctl update --apply
+sudo /home/.zerodeck/bin/zerodeckctl doctor
+sudo /home/.zerodeck/bin/zerodeckctl rollback
+sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings.tar.gz
+sudo /home/.zerodeck/bin/zerodeckctl uninstall
 ```
 
 The [Steam Deck guide](docs/guides/steamdeck.md) covers first use, channel changes, safe mode,

@@ -9,6 +9,8 @@ install and recover the loader without network access.
 | `bin/zerodeckd` | The loader daemon. Started by the managed unit; do not run it by hand on a managed install. |
 | `bin/zerodeckctl` | The controller: install, update, upgrade, rollback, doctor, backup, restore and uninstall. |
 | `bootstrap.sh` | The verified administrative installer used by the release installer and by manual recovery. |
+| `install.sh` | The release installer; verifies the signed manifest and both archives before invoking the bootstrap. |
+| `ZeroDeck-Install.desktop` | Opens `install.sh` from the Desktop application menu. |
 | `trusted-root.json` | The pinned channel public keys. Root-owned; never replace it with a downloaded copy outside a bootstrap. |
 | `systemd/` | The packaged units and timer. |
 | `python/` | `zerodeck-py-host`, the stdlib-only Python worker host. |

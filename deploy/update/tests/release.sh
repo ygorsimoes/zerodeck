@@ -83,7 +83,8 @@ if [[ "${mode}" == "manual" && "${current_docs}" -eq 1 ]]; then
     "${python}" "${tests_dir}/docs-links.py" check "${wrapper}" \
         --require README.md --require docs/README.md \
         --require docs/guides/steamdeck.md --require docs/RELEASE.md \
-        --require docs/PERFORMANCE.md
+        --require docs/PERFORMANCE.md --require install.sh \
+        --require ZeroDeck-Install.desktop
 fi
 
 # A manual archive built before the hardware checklist was removed still validates: unknown docs

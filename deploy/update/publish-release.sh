@@ -51,8 +51,10 @@ curl_bin="$(command -v -- "${curl_bin}")" || { echo "publish: curl executable no
 manual="zerodeck-${tag}-linux-x86_64.tar.gz"
 managed="zerodeck-${tag}-linux-x86_64.managed.tar.gz"
 checksums="SHA256SUMS.txt"
-assets=("${manual}" "${managed}" "${checksums}")
+assets=("${manual}" "${managed}" "${checksums}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop")
+checksum_assets=()
 for asset in "${assets[@]}"; do
+    [[ "${asset}" == "${checksums}" ]] || checksum_assets+=("${asset}")
     [[ -f "${dist}/${asset}" ]] || { echo "publish: missing release asset: ${dist}/${asset}" >&2; exit 1; }
 done
 
@@ -69,7 +71,7 @@ PY
     fi
 }
 
-python3 - "${dist}/${checksums}" "${manual}" "${managed}" <<'PY'
+python3 - "${dist}/${checksums}" "${checksum_assets[@]}" <<'PY'
 import hashlib
 import re
 import sys
@@ -277,7 +279,7 @@ if [[ "$(awk -F'\t' '$1 == "draft" {print $2}' "${tmp}/release.meta")" == "0" ]]
     exit 1
 fi
 
-for asset in "${manual}" "${managed}" "${checksums}"; do
+for asset in "${assets[@]}"; do
     expected="$(sha256_file "${dist}/${asset}")"
     assert_draft_before_mutation || exit 1
     id="$(asset_id "${asset}")"

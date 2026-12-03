@@ -69,6 +69,9 @@ enum Command {
         /// Report the selected release without downloading or staging it.
         #[arg(long)]
         check_only: bool,
+        /// Stage and activate the selected release in one command (no-op when already current).
+        #[arg(long, conflicts_with = "check_only")]
+        apply: bool,
     },
     /// Request privileged activation of the staged candidate.
     Upgrade {
@@ -212,8 +215,11 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         Command::Update {
             channel,
             check_only,
+            apply,
         } => {
-            let result = run_update(&cli.root, &channel, check_only).await;
+            let result = run_update(&cli.root, &channel, check_only, apply)
+                .await
+                .map(|_| ());
             // The panel reads the last check; keep the command result authoritative and only record
             // a coarse catalog failure. An invalid channel name or a local problem such as a held
             // maintenance lock leaves the previous snapshot untouched.
@@ -306,7 +312,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
-async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), UpdateError> {
+async fn run_update(
+    root: &Path,
+    channel: &str,
+    check_only: bool,
+    apply: bool,
+) -> Result<Option<GenerationId>, UpdateError> {
     let channel =
         Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
     fs::create_dir_all(root).map_err(|source| UpdateError::Io {
@@ -317,7 +328,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
     let state = state_store(root);
     // `Catalog::load` updates the persisted verification floor even for `--check-only`; take the
     // exclusive guard so two updates cannot interleave their catalog-state writes.
-    let _guard = acquire_maintenance_exclusive(&store)?;
+    let guard = acquire_maintenance_exclusive(&store)?;
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
     store.sweep()?;
@@ -359,7 +370,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
                 channel_name(channel)
             ),
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let Some(release) = catalog.candidate(&policy)? else {
@@ -367,7 +378,7 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
             "zerodeckctl: no newer {} release is available",
             channel_name(channel)
         );
-        return Ok(());
+        return Ok(None);
     };
 
     let digest = stage_release(&release, &store).await?;
@@ -377,7 +388,56 @@ async fn run_update(root: &Path, channel: &str, check_only: bool) -> Result<(), 
         release.version,
         channel_name(release.channel)
     );
-    Ok(())
+    drop(guard);
+    if apply {
+        activate_staged_release(root, channel, &digest).await?;
+    }
+    Ok(Some(digest))
+}
+
+/// Activates the generation this command just staged.
+///
+/// The apply request is validated again under the maintenance lock by the updater. This check makes
+/// the composition safe against a concurrent update that staged a different candidate between the
+/// staging step and the request: the command refuses instead of activating an unexpected generation.
+async fn activate_staged_release(
+    root: &Path,
+    channel: Channel,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    let (store, state, service) = open_runtime(root)?;
+    let outcome = if channel == Channel::Stable {
+        enqueue_upgrade(&store, &state, &service, false).await?
+    } else {
+        enqueue_upgrade_with_channel(&store, &state, &service, false, channel).await?
+    };
+    match outcome {
+        UpgradeOutcome::RequiresStart { candidate } => {
+            println!(
+                "zerodeckctl: candidate {candidate} is staged but the managed service is stopped; \
+                 start it and rerun `update --apply` (or use `upgrade --start`)"
+            );
+            Err(UpdateError::StartRequired)
+        }
+        UpgradeOutcome::Requested { request } => {
+            ensure_request_matches(&request, expected)?;
+            start_apply_and_report(&state, expected).await
+        }
+    }
+}
+
+fn ensure_request_matches(
+    request: &zerodeck_updater::ApplyRequest,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    if &request.generation == expected {
+        Ok(())
+    } else {
+        Err(UpdateError::ActivationFailed(format!(
+            "another update staged {} while this command staged {expected}; rerun `update --apply`",
+            request.generation
+        )))
+    }
 }
 
 async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), UpdateError> {
@@ -965,5 +1025,38 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_apply_and_check_only_conflict() {
+        use clap::Parser as _;
+
+        let parsed =
+            super::Cli::try_parse_from(["zerodeckctl", "update", "--apply", "--check-only"]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn update_apply_rejects_a_request_for_another_generation() {
+        use zerodeck_updater::{ApplyRequest, GenerationId};
+
+        let staged = GenerationId::new("a".repeat(64)).expect("staged");
+        let other = GenerationId::new("b".repeat(64)).expect("other");
+        let request = ApplyRequest::rollback(other, None);
+        let error = super::ensure_request_matches(&request, &staged)
+            .expect_err("a different generation must be refused");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::ActivationFailed(_)
+        ));
+    }
+
+    #[test]
+    fn update_apply_accepts_the_request_it_staged() {
+        use zerodeck_updater::{ApplyRequest, GenerationId};
+
+        let staged = GenerationId::new("c".repeat(64)).expect("staged");
+        let request = ApplyRequest::rollback(staged.clone(), None);
+        super::ensure_request_matches(&request, &staged).expect("matching generation");
     }
 }

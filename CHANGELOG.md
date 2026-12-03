@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/ygorsimoes/zerodeck/compare/v0.1.2...v0.1.3) (2026-12-03)
+
+
+### 🐛 Bug Fixes
+
+* **installer:** harden Steam Deck install and qualification gate ([e9f89ad](https://github.com/ygorsimoes/zerodeck/commit/e9f89ad3bf3bf3f53729947c0a2c9069a094f264))
+
 ## [0.1.2](https://github.com/ygorsimoes/zerodeck/compare/v0.1.1...v0.1.2) (2026-12-03)
 
 

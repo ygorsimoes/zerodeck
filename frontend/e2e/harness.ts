@@ -2,8 +2,9 @@
  * Browser harness for the packaged frontend.
  *
  * Steam normally owns the React runtime. A plain browser has none, so this entry bundles React and
- * installs the globals the production bundle externalizes before importing the real bootstrap. The
- * bootstrap then loads `index.js` from the daemon, exactly as it does inside Steam.
+ * installs the globals the production bundle externalizes. It then loads the **packaged**
+ * `bootstrap.js` from the daemon, exactly as Steam does; bundling the source bootstrap here would
+ * let the browser suite pass while the archive's real bootstrap is broken.
  */
 import * as React from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
@@ -21,4 +22,5 @@ scope.SP_JSX = {
 scope.__zerodeckFrontendBase = new URL('/frontend/', window.location.href).href;
 scope.__zerodeckCef = {};
 
-await import('../src/bootstrap.ts');
+const bootstrapUrl = new URL('bootstrap.js', scope.__zerodeckFrontendBase as string).href;
+await import(/* @vite-ignore */ bootstrapUrl);

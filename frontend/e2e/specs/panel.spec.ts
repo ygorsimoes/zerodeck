@@ -30,6 +30,25 @@ test('the packaged panel mounts, calls the fixture backend and keeps one host', 
   await expect(page.getByTestId('zerodeck-qam-panel')).toHaveCount(1);
 });
 
+test('the packaged bootstrap mounts the panel', async ({ page }) => {
+  await page.goto('/frontend/e2e.html');
+  await expect(page.getByTestId('zerodeck-qam-toggle')).toBeVisible();
+});
+
+test('the packaged bootstrap is what mounts the panel', async ({ page }) => {
+  // If the harness bundled its own copy of the bootstrap, replacing the served module would not
+  // prevent the mount. This keeps the browser gate honest about the archive's bytes.
+  await page.route('**/frontend/bootstrap.js*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/javascript',
+      body: '/* packaged bootstrap intentionally replaced */',
+    }),
+  );
+  await page.goto('/frontend/e2e.html');
+  await expect(page.getByTestId('zerodeck-qam-toggle')).toHaveCount(0);
+});
+
 test('the daemon serves the packaged production bundle', async ({ request }) => {
   for (const file of ['index.js', 'bootstrap.js', 'fallback.js']) {
     const response = await request.get(`/frontend/${file}`);

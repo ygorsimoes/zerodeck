@@ -90,7 +90,11 @@ enum Command {
         channel: String,
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
-    Status,
+    Status {
+        /// Print machine-readable JSON instead of the line-oriented summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read-only diagnostics for the installation, the daemon and the plugin store.
     Doctor {
         /// Base URL of the running daemon.
@@ -331,7 +335,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             result
         }
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
-        Command::Status => run_status(&cli.root),
+        Command::Status { json } => run_status(&cli.root, json),
         Command::Doctor {
             ready_url,
             systemd_dir,
@@ -779,13 +783,57 @@ fn run_unquarantine(root: &Path, digest: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn run_status(root: &Path) -> Result<(), UpdateError> {
+fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
     let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let state = state_store(root);
     let persisted = state.read().map_err(status_unavailable)?;
     let requests = ApplyRequestStore::for_state(&state);
 
     let active = store.current_reference().map_err(status_unavailable)?;
+    if json {
+        let candidate = match Catalog::open_offline(root)
+            .and_then(|catalog| catalog.persisted_authorization())
+        {
+            Ok(Some(release)) => serde_json::json!({
+                "version": release.version.to_string(),
+                "build_id": release.build_id,
+                "digest": release.digest,
+                "channel": release.channel.as_str(),
+                "size": release.size,
+            }),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => serde_json::json!("unknown"),
+        };
+        let pending = persisted.pending.as_ref().map(|pending| {
+            serde_json::json!({
+                "phase": phase_name(pending.phase),
+                "candidate": pending.candidate,
+                "previous": pending.previous,
+                "was_running": pending.was_running,
+            })
+        });
+        let request = match requests.read_optional() {
+            Ok(Some(request)) => serde_json::json!({
+                "kind": apply_kind_name(request.kind),
+                "generation": request.generation,
+            }),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => serde_json::json!("invalid"),
+        };
+        let document = serde_json::json!({
+            "active": active,
+            "rollback": persisted.rollback_target,
+            "candidate": candidate,
+            "quarantine": persisted.quarantined,
+            "pending": pending,
+            "request": request,
+            "last_result": redact_status_text(persisted.last_result.as_deref().unwrap_or("none"), root),
+            "last_error": redact_status_text(persisted.last_error.as_deref().unwrap_or("none"), root),
+        });
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+
     println!(
         "active: {}",
         active.map_or_else(|| "none".to_owned(), |generation| generation.to_string())
@@ -1349,6 +1397,23 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_json_is_explicit_opt_in() {
+        use clap::Parser as _;
+
+        let text = super::Cli::try_parse_from(["zerodeckctl", "status"]).expect("parse status");
+        assert!(matches!(
+            text.command,
+            super::Command::Status { json: false }
+        ));
+        let json =
+            super::Cli::try_parse_from(["zerodeckctl", "status", "--json"]).expect("parse json");
+        assert!(matches!(
+            json.command,
+            super::Command::Status { json: true }
+        ));
     }
 
     #[test]

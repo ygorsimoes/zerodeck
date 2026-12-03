@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.2](https://github.com/ygorsimoes/zerodeck/compare/v0.1.1...v0.1.2) (2026-12-03)
+
+
+### ✨ Features
+
+* **ctl:** harden doctor, stream installs, and record ADRs ([#39](https://github.com/ygorsimoes/zerodeck/issues/39)) ([18619f7](https://github.com/ygorsimoes/zerodeck/commit/18619f7e634b89e69074e820b0e221a4c31a6f2a))
+* **diagnostics:** add safe mode, doctor, and panel diagnostics ([#37](https://github.com/ygorsimoes/zerodeck/issues/37)) ([d80f2be](https://github.com/ygorsimoes/zerodeck/commit/d80f2be1bc29346c12101fd9777412f7ec69a2a6))
+* harden plugin runtime and Steam compatibility ([#42](https://github.com/ygorsimoes/zerodeck/issues/42)) ([9556abf](https://github.com/ygorsimoes/zerodeck/commit/9556abfe66c2049d5c54e1ecab3ab03bc780a601))
+* **operations:** add verified backup/restore and shorten the PR VM gate ([#38](https://github.com/ygorsimoes/zerodeck/issues/38)) ([905e374](https://github.com/ygorsimoes/zerodeck/commit/905e37417dbf975e7d5d490adb997374f3deb958))
+* **panel:** show signed update status and reorganize the panel ([#41](https://github.com/ygorsimoes/zerodeck/issues/41)) ([7ece423](https://github.com/ygorsimoes/zerodeck/commit/7ece4233599c5c6cc3b920575fe6ccc2d90e03c1))
+* **plugins:** report per-worker resource usage in the panel ([#40](https://github.com/ygorsimoes/zerodeck/issues/40)) ([fdafacf](https://github.com/ygorsimoes/zerodeck/commit/fdafacfb6ff0ca680268e324ed6a4c9248f0f8f1))
+* **steam-deck:** simplify install and document Steam compatibility ([#43](https://github.com/ygorsimoes/zerodeck/issues/43)) ([2fe372d](https://github.com/ygorsimoes/zerodeck/commit/2fe372d5ad72687b87f1c74d3639d592b213cc1c))
+* **steam:** report runtime capability and bootstrap native ESM clients ([#44](https://github.com/ygorsimoes/zerodeck/issues/44)) ([629b190](https://github.com/ygorsimoes/zerodeck/commit/629b190a02002e16b98574793f58d4ebf15cc713))
+
+
+### 🐛 Bug Fixes
+
+* **deps:** update ed25519-dalek to 3.0.0 for RUSTSEC-2026-0620 ([#34](https://github.com/ygorsimoes/zerodeck/issues/34)) ([8b225ae](https://github.com/ygorsimoes/zerodeck/commit/8b225aed19dd202d955088cc931d587cb0bb9d9a))
+* **runtime:** harden plugin loading, RPC timeouts, and updates ([#35](https://github.com/ygorsimoes/zerodeck/issues/35)) ([5e18575](https://github.com/ygorsimoes/zerodeck/commit/5e18575e9a5a04be5c7ba6199e300f2c31d96e49))
+
+
+### 📚 Documentation
+
+* **security:** record assets, trust boundaries and residual risks ([#36](https://github.com/ygorsimoes/zerodeck/issues/36)) ([d288f80](https://github.com/ygorsimoes/zerodeck/commit/d288f80a265698d9fdbb02f88d41dad18219d54b))
+
 ## [0.1.1](https://github.com/ygorsimoes/zerodeck/compare/v0.1.0...v0.1.1) (2026-11-28)
 
 

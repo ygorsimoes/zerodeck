@@ -17,6 +17,7 @@ mod schema;
 pub mod service;
 mod stage;
 mod state;
+mod steam_integration;
 mod uninstall;
 mod update_check;
 
@@ -59,6 +60,10 @@ pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, sta
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+};
+pub use steam_integration::{
+    CEF_MARKER, MarkerChange, MarkerProvenance, SteamPrerequisite, disable_marker, enable_marker,
+    inspect_steam_prerequisite,
 };
 pub use uninstall::{
     CommandRunner, MANAGED_UNITS, SystemCommandRunner, UninstallOptions, UninstallOutcome,
@@ -130,6 +135,10 @@ pub enum UpdateError {
     /// The kernel boot ID could not be read, so boot recovery cannot be attested.
     #[error("cannot read the kernel boot id at `{0}`")]
     BootIdUnavailable(std::path::PathBuf),
+
+    /// Explicit Steam CEF provisioning could not proceed safely.
+    #[error("steam integration: {0}")]
+    SteamIntegration(String),
 
     /// An atomic filesystem operation failed.
     #[error(transparent)]

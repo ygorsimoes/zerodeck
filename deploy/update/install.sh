@@ -18,6 +18,9 @@ CHECK_ONLY=0
 ALLOW_HTTP=0
 UNINSTALL=0
 RETAIN=""
+REMOVE_STEAM_DEBUGGING=0
+# `ask` (default), `yes` or `no`. Only an explicit opt-in changes Steam's user-owned marker.
+STEAM_DEBUGGING="ask"
 # Desktop actions written by this run and the ones the installed controller cannot support.
 MENU_INSTALLED=()
 MENU_UNAVAILABLE=()
@@ -42,7 +45,11 @@ Install or repair ZeroDeck on a Steam Deck.
   --metadata-url URL         Signed channel directory (default: project channels branch)
   --targets-url URL          Release asset directory (default: project releases)
   --allow-http               Allow plain HTTP (local tests only; never use for a real install)
+  --enable-steam-debugging   Create Steam's CEF marker after an explicit decision (restart required)
+  --no-enable-steam-debugging
+                             Never change Steam's CEF marker (the default when noninteractive)
   --uninstall [--retain DIR] Remove the managed installation and keep user data
+  --remove-steam-debugging   Also remove a CEF marker that ZeroDeck created (uninstall only)
   --help                     Show this message
 
 The installer shows the launcher tag, channel and selected release before it downloads the archives.
@@ -157,6 +164,9 @@ while [[ $# -gt 0 ]]; do
         --check|--dry-run) CHECK_ONLY=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         --allow-http) ALLOW_HTTP=1; shift ;;
+        --enable-steam-debugging) STEAM_DEBUGGING="yes"; shift ;;
+        --no-enable-steam-debugging) STEAM_DEBUGGING="no"; shift ;;
+        --remove-steam-debugging) REMOVE_STEAM_DEBUGGING=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1" ;;
@@ -564,12 +574,57 @@ install_user_command() {
     info "Public command installed: ${link} -> ${target}"
 }
 
+# Runs the verified payload's user-facing preflight. The payload predates the subcommand on old
+# Stable releases: print the read-only result and never provision anything in that case.
+steam_preflight() {
+    local controller="${wrapper}/bin/zerodeckctl" output answer
+    [[ -x "${controller}" ]] || {
+        info "this payload has no user-runnable controller; Steam was not changed"
+        return 0
+    }
+    if ! "${controller}" steam-preflight --help >/dev/null 2>&1; then
+        info "this payload predates the Steam preflight; enable CEF debugging manually if needed"
+        return 0
+    fi
+    output="$("${controller}" steam-preflight --home "$(target_home)" 2>&1)" || {
+        warn "${output:-the Steam preflight failed}; Steam was not changed"
+        return 0
+    }
+    info "${output}"
+    case "${output}" in
+        *"steam debugging: marker_absent"*|*"steam debugging: steam_not_running"*) ;;
+        *) return 0 ;;
+    esac
+    [[ "${STEAM_DEBUGGING}" == "no" ]] && return 0
+    if [[ "${STEAM_DEBUGGING}" == "ask" ]]; then
+        if [[ "${ASSUME_YES}" -eq 1 ]] || [[ ! -t 0 ]]; then
+            info "Steam was not changed; pass --enable-steam-debugging to opt in"
+            return 0
+        fi
+        read -r -p "${PROGRAM}: enable Steam CEF debugging? It requires quitting and restarting Steam. [y/N] " answer || return 0
+        [[ "${answer}" =~ ^[Yy]$ ]] || {
+            info "Steam was not changed"
+            return 0
+        }
+    fi
+    if "${controller}" steam-preflight --home "$(target_home)" --enable-marker; then
+        info "Steam CEF debugging is enabled; quit Steam completely and start it again"
+    else
+        warn "the CEF marker could not be enabled; the daemon is still installed"
+    fi
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
     controller="/home/.zerodeck/bin/zerodeckctl"
     [[ -x "${controller}" ]] || die "no managed ZeroDeck installation was found at ${controller}"
     args=(uninstall --user-home "$(target_home)")
     [[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
     [[ -n "${RETAIN}" ]] && args+=(--retain "${RETAIN}")
+    if [[ "${REMOVE_STEAM_DEBUGGING}" -eq 1 ]] \
+        && "${controller}" steam-preflight --help >/dev/null 2>&1; then
+        "${controller}" steam-preflight --home "$(target_home)" --disable-marker || \
+            warn "the CEF marker was retained"
+    fi
     explain_sudo
     if [[ "$(id -u)" -eq 0 ]]; then
         exec "${controller}" "${args[@]}"
@@ -717,6 +772,8 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     info "check passed; nothing was installed"
     exit 0
 fi
+
+steam_preflight
 
 root_digest="$(sha256_file "${wrapper}/trusted-root.json")"
 bootstrap_args=(

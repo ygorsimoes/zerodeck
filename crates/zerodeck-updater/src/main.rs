@@ -18,11 +18,11 @@ use zerodeck_updater::{
     GenerationStore, PreviewDescriptor, PreviewScope, RecoveryMode, SelectionPolicy, StateStore,
     SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
-    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
-    verify_preview_archive, verify_preview_files,
+    confirm_bootstrap, create_backup, disable_marker, enable_marker, enqueue_rollback,
+    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, inspect_steam_prerequisite,
+    lock_for_uninstall, plan_uninstall, prepare_bootstrap, record_failure_best_effort,
+    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
+    stage_local_archive, stage_release, verify_preview_archive, verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -93,6 +93,21 @@ enum Command {
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status {
         /// Print machine-readable JSON instead of the line-oriented summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or explicitly provision Steam's CEF remote-debugging marker (run as the desktop user).
+    SteamPreflight {
+        /// Steam user home (default: the invoking user's `$HOME`).
+        #[arg(long, env = "DECKY_USER_HOME")]
+        home: Option<PathBuf>,
+        /// Create the marker after an explicit user decision.
+        #[arg(long, conflicts_with = "disable_marker")]
+        enable_marker: bool,
+        /// Remove a marker that this tool created and still owns.
+        #[arg(long, conflicts_with = "enable_marker")]
+        disable_marker: bool,
+        /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -407,6 +422,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         }
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
         Command::Status { json } => run_status(&cli.root, json),
+        Command::SteamPreflight {
+            home,
+            enable_marker,
+            disable_marker,
+            json,
+        } => run_steam_preflight(home, enable_marker, disable_marker, json),
         Command::Doctor {
             ready_url,
             systemd_dir,
@@ -1456,6 +1477,91 @@ fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
         program: "journalctl".to_owned(),
         status: format!("{status}; reading the ZeroDeck journal may require the adm group or sudo"),
     })
+}
+
+fn run_steam_preflight(
+    home: Option<PathBuf>,
+    enable: bool,
+    disable: bool,
+    json: bool,
+) -> Result<(), UpdateError> {
+    let home = home
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or_else(|| {
+            UpdateError::SteamIntegration(
+                "no Steam home was given and HOME is not set; pass --home".to_owned(),
+            )
+        })?;
+    let (action, detail) = if enable {
+        match enable_marker(&home)? {
+            zerodeck_updater::MarkerChange::Created(provenance) => (
+                "created",
+                format!(
+                    "{} (recorded in the user's state directory)",
+                    provenance.path.display()
+                ),
+            ),
+            zerodeck_updater::MarkerChange::Unchanged => (
+                "unchanged",
+                "the marker or a reachable debugger is already present".to_owned(),
+            ),
+            zerodeck_updater::MarkerChange::Retained(reason) => ("retained", reason),
+            zerodeck_updater::MarkerChange::Removed => ("removed", String::new()),
+        }
+    } else if disable {
+        match disable_marker(&home)? {
+            zerodeck_updater::MarkerChange::Removed => {
+                ("removed", "ZeroDeck-created marker removed".to_owned())
+            }
+            zerodeck_updater::MarkerChange::Retained(reason) => ("retained", reason),
+            zerodeck_updater::MarkerChange::Unchanged => ("unchanged", String::new()),
+            zerodeck_updater::MarkerChange::Created(_) => ("created", String::new()),
+        }
+    } else {
+        let prerequisite = inspect_steam_prerequisite(&home);
+        let detail = match prerequisite {
+            zerodeck_updater::SteamPrerequisite::DebuggerReachable => {
+                "the loopback debugger already answers; no marker is needed"
+            }
+            zerodeck_updater::SteamPrerequisite::MarkerPresent => {
+                "the marker exists; fully restart Steam if the debugger is unreachable"
+            }
+            zerodeck_updater::SteamPrerequisite::MarkerAbsent => {
+                "Steam is running and the marker is absent; enabling it requires a Steam restart"
+            }
+            zerodeck_updater::SteamPrerequisite::SteamNotRunning => {
+                "the marker is absent; start Steam once before enabling it"
+            }
+            zerodeck_updater::SteamPrerequisite::Ambiguous => {
+                "more than one Steam root exists; refusing to guess"
+            }
+            zerodeck_updater::SteamPrerequisite::Unknown => "no native Steam root was found",
+        };
+        ("observed", detail.to_owned())
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "action": action,
+                "prerequisite": inspect_steam_prerequisite(&home).as_str(),
+                "detail": detail,
+            })
+        );
+    } else {
+        println!(
+            "steam debugging: {} · {}",
+            inspect_steam_prerequisite(&home).as_str(),
+            detail
+        );
+        if action == "created" {
+            println!(
+                "Quit Steam completely and start it again (or reboot) before reopening the panel."
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_doctor_command(

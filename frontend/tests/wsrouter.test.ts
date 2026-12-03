@@ -77,6 +77,33 @@ test('WSRouter.call sends CALL and resolves REPLY with RECEIVED_RESPONSE ack', a
   });
 });
 
+test('an invalid frame never settles a pending call', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    baseUrl: 'ws://127.0.0.1:1337',
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const connPromise = router.connect('tok-invalid');
+  sockets[0].emit('open', {});
+  await connPromise;
+
+  const callPromise = router.call('utilities/ping');
+  // Missing `result`, a wrong-direction CALL and malformed JSON must all be ignored.
+  sockets[0].emit('message', { data: '{"type":1,"id":1}' });
+  sockets[0].emit('message', { data: '{"type":0,"id":1,"route":"x","args":[]}' });
+  sockets[0].emit('message', { data: 'not json' });
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'pong' }),
+  });
+
+  assert.equal(await callPromise, 'pong');
+});
+
 test('WSRouter rejects with PyError on ERROR (-1)', async () => {
   const sockets: MockWebSocket[] = [];
   const router = new WSRouter({

@@ -1,10 +1,13 @@
 # ZeroDeck loader release, publication and channel runbook
 
-This runbook is the operational contract for `zerodeckctl` releases. It covers the two release
-assets, immutable GitHub publication, the automatically signed update channels, first-install
-bootstrap, and conversion/import. Version numbers themselves belong to Release
-Please; never edit `Cargo.toml`, `.release-please-manifest.json`, `hosts/python/pyproject.toml`,
-`frontend/package.json`, or the `Dockerfile` release markers by hand.
+This runbook is the operational contract for maintainers. It covers the release assets, immutable
+GitHub publication, the automatically signed update channels, administrative bootstrap and
+conversion. Users should read the
+[Steam Deck guide](https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md) instead; it is the
+canonical page for install, update, diagnostics and uninstall on a device.
+
+Version numbers belong to Release Please; never edit `Cargo.toml`, `.release-please-manifest.json`,
+`hosts/python/pyproject.toml`, `frontend/package.json`, or the `Dockerfile` release markers by hand.
 
 ## Assets and identities
 
@@ -221,9 +224,15 @@ channel to establish replacement trust.
 
 ## First install bootstrap
 
-Obtain the two archives and `SHA256SUMS.txt` from the release and compare the archive digests with
-the release page, then run the packaged helper as root (the channel public key and the channel and
-release URLs come from the manual archive and the project's defaults):
+The release ships `install.sh` and `ZeroDeck-Install.desktop` for the normal device path. They
+download and verify the signed install manifest, both archives and the build identity, then run the
+packaged `bootstrap.sh` from a verified copy and confirm readiness. The installer refuses a running
+Decky, a port conflict and an existing installation it does not recognize.
+
+Use the packaged helper directly for recovery, offline installation or when the installer is not
+available. Obtain the two archives and `SHA256SUMS.txt` from the release, compare the digests with
+the release page, then run the helper as root (the channel public key and the channel and release
+URLs come from the manual archive and the project's defaults):
 
 ```bash
 sudo ./bootstrap.sh \
@@ -322,7 +331,8 @@ pending. An offline rollback uses the retained generation and does not consult t
 
 ```bash
 sudo zerodeckctl update --check-only
-sudo zerodeckctl update
+sudo zerodeckctl update --apply     # download, verify and activate; no-op when already current
+sudo zerodeckctl update             # explicit two-step: stage only
 sudo zerodeckctl upgrade            # stopped service: add --start for an explicit first start
 sudo zerodeckctl upgrade --channel testing   # explicit Testing opt-in
 sudo zerodeckctl status
@@ -334,9 +344,15 @@ sudo zerodeckctl rollback           # offline, retained confirmed generation
 sudo zerodeckctl recover            # reconcile an interrupted activation
 sudo zerodeckctl recover --discard-request  # clear a stale request when nothing is pending
 sudo zerodeckctl unquarantine <generation-digest>  # only after review
+sudo zerodeckctl uninstall          # confirmation; preserves ~/homebrew
 sudo zerodeckctl adopt-plugin --plugin-root <root> --archive <zip> --sha256 <digest> \
   --directory <dir> --expected-name <manifest name>  # root-only privileged plugin code
 ```
+
+`update --apply` stages the selected release and activates that exact generation. It refuses to
+activate a candidate when another operation changed the active generation or a different candidate
+was staged in between. With no newer release it exits successfully without downloading an archive or
+restarting the daemon.
 
 `doctor` prints one `ok`/`warn`/`fail` line per check and exits `1` only when a check fails. It
 covers the update root, active generation files and executable bits, pending and quarantined
@@ -395,8 +411,20 @@ version with a different digest, or a release that requires a newer controller.
 
 ## Safe uninstall
 
-ZeroDeck never owns `/home/deck/homebrew` or Decky's files. The supported removal sequence keeps
-plugin data and generations for inspection:
+ZeroDeck never owns `/home/deck/homebrew` or Decky's files. The supported sequence is the controller
+command, which prints the plan, requires confirmation (or `--yes`) and keeps plugin data and
+generations for inspection:
+
+```bash
+sudo zerodeckctl uninstall
+```
+
+The controller stops the timer first, lets an in-flight apply finish, disables and stops the daemon
+and recovery units, removes the packaged units, the keep-list entry and `/etc/zerodeck`, and renames
+the update root to `/home/.zerodeck.removed-<timestamp>`. A durable intent file makes a rerun resume
+after an interruption. `--retain <dir>` selects another retained path; `--yes` skips the prompt.
+
+If the controller is missing or unusable, the manual fallback is:
 
 ```bash
 # Stop the timer first, then let an in-flight apply finish. Its ExecStopPost may restart the
@@ -417,8 +445,8 @@ sudo mv /home/.zerodeck "/home/.zerodeck.removed-$(date +%s)"
 ```
 
 Review `zerodeckctl status` and the retained generation before deleting the moved directory. To
-reinstall, use the verified `bootstrap.sh` flow; do not recreate `/etc/zerodeck` or the units by
-hand. Deleting the moved directory is the only destructive step and is intentionally manual.
+reinstall, use the verified installer; do not recreate `/etc/zerodeck` or the units by hand. Deleting
+the moved directory is the only destructive step and is intentionally manual.
 
 ## Verification
 
@@ -431,7 +459,7 @@ hand. Deleting the moved directory is the only destructive step and is intention
   it exits `77` with `skipped: no qemu/image` when the host cannot run it, and a skip is not a pass.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
-  `deploy/update/tests/sign-channel.sh`. See [`tests/README.md`](tests/README.md).
+  `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
 - **Optional on-device checks:** nothing requires a physical Steam Deck. If you choose to validate
   on one, record the Steam/SteamOS build, the digest you installed, and what you observed (update,
   offline rollback, plugin inventory, Game Mode rendering) in the pull request or release notes.

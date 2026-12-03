@@ -108,7 +108,7 @@ stage_manual=""
 if [[ "${mode}" == "manual" || "${mode}" == "all" ]]; then
     stage_manual="${work}/manual/zerodeck-${tag}-linux-${arch_name}"
     mkdir -p "${stage_manual}/bin" "${stage_manual}/python" "${stage_manual}/frontend" \
-        "${stage_manual}/systemd" "${stage_manual}/docs"
+        "${stage_manual}/systemd" "${stage_manual}/docs/guides"
     container="$(docker create "${image}")"
     docker cp "${container}:/usr/local/bin/zerodeckd" "${stage_manual}/bin/zerodeckd"
     docker cp "${container}:/usr/local/lib/zerodeck/bin/zerodeckctl" \
@@ -120,13 +120,24 @@ if [[ "${mode}" == "manual" || "${mode}" == "all" ]]; then
     cp deploy/systemd/*.service deploy/systemd/*.timer "${stage_manual}/systemd/"
     cp deploy/update/bootstrap.sh "${stage_manual}/bootstrap.sh"
     cp deploy/update/trusted-root.json "${stage_manual}/trusted-root.json"
+    cp deploy/update/ARCHIVE-README.md.in "${stage_manual}/README.md"
+    cp deploy/update/ARCHIVE-DOCS-README.md.in "${stage_manual}/docs/README.md"
+    cp docs/guides/steamdeck.md "${stage_manual}/docs/guides/steamdeck.md"
     cp deploy/update/RELEASE.md "${stage_manual}/docs/RELEASE.md"
     cp docs/architecture/performance-budget.md "${stage_manual}/docs/PERFORMANCE.md"
-    cp LICENSE README.md "${stage_manual}/"
+    cp LICENSE "${stage_manual}/"
     chmod 0755 "${stage_manual}/bin/zerodeckd" "${stage_manual}/bin/zerodeckctl" \
         "${stage_manual}/bootstrap.sh"
-    chmod 0644 "${stage_manual}"/systemd/* "${stage_manual}"/docs/* \
-        "${stage_manual}/LICENSE" "${stage_manual}/README.md" "${stage_manual}/trusted-root.json"
+    chmod 0644 "${stage_manual}"/systemd/* "${stage_manual}"/docs/*.md \
+        "${stage_manual}"/docs/guides/*.md "${stage_manual}/LICENSE" \
+        "${stage_manual}/README.md" "${stage_manual}/trusted-root.json"
+    for required in README.md LICENSE docs/README.md docs/guides/steamdeck.md \
+        docs/RELEASE.md docs/PERFORMANCE.md; do
+        if [[ ! -s "${stage_manual}/${required}" ]]; then
+            echo "error: manual archive is missing ${required}" >&2
+            exit 1
+        fi
+    done
     verify_frontend_bundle "${stage_manual}/frontend"
 fi
 

@@ -2,9 +2,11 @@
 # Run the updater VM gate against a pinned Arch Linux cloud image (systemd, SSH, passwordless sudo).
 #
 #   deploy/update/tests/vm-ci.sh <dist-dir> <tag> <candidate-managed-archive> [candidate-sha256]
+#       [candidate-manual-archive] [installer-bundle-dir]
 #
 # Needs qemu-system-x86_64, qemu-img, cloud-localds (cloud-image-utils), curl, ssh-keygen and the
-# archives written by `just dist <tag>` plus a newer managed archive from `just build-vm-candidate`. The image digest is pinned here and verified before use.
+# archives written by `just dist <tag>` plus a newer managed archive from `just build-vm-candidate`.
+# The image digest is pinned here and verified before use.
 # This is a generic systemd VM, not SteamOS: it proves update, rollback and crash recovery.
 # SteamOS-specific persistence differs on a real device and is not an automated gate.
 set -euo pipefail
@@ -13,16 +15,24 @@ IMAGE_URL="https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x8
 IMAGE_SHA256="dbd02830f6eb0fe07ef6e5edaddbae8b577ce4296d9e79118904704cce0a1f60"
 GUEST_USER="arch"
 
-[[ $# -eq 3 || $# -eq 4 ]] || {
-    echo "usage: vm-ci.sh <dist-dir> <tag> <candidate-managed-archive> [candidate-sha256]" >&2
+if [[ $# -lt 3 || $# -gt 6 ]]; then
+    echo "usage: vm-ci.sh <dist-dir> <tag> <candidate-managed-archive> [candidate-sha256] [candidate-manual-archive] [installer-bundle-dir]" >&2
     exit 2
-}
+fi
 dist="$1"
 tag="$2"
 candidate="$3"
-candidate_digest=()
-if [[ $# -eq 4 && -n "$4" ]]; then
-    candidate_digest=(--candidate-sha256 "$4")
+candidate_sha256=""
+candidate_manual=""
+installer_bundle=""
+if [[ $# -ge 4 ]]; then
+    candidate_sha256="$4"
+fi
+if [[ $# -ge 5 && -n "$5" ]]; then
+    candidate_manual="$5"
+fi
+if [[ $# -ge 6 && -n "$6" ]]; then
+    installer_bundle="$6"
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-vm-ci.XXXXXX")"
@@ -47,12 +57,26 @@ YAML
 printf 'instance-id: zerodeck-vm-ci\nlocal-hostname: zerodeck-vm\n' >"${work}/meta-data"
 cloud-localds "${work}/seed.img" "${work}/user-data" "${work}/meta-data"
 
+candidate_args=()
+if [[ -n "${candidate_sha256}" ]]; then
+    candidate_args=(--candidate-sha256 "${candidate_sha256}")
+fi
+manual_args=()
+if [[ -n "${candidate_manual}" ]]; then
+    manual_args=(--candidate-manual "${candidate_manual}")
+fi
+bundle_args=()
+if [[ -n "${installer_bundle}" ]]; then
+    bundle_args=(--installer-bundle "${installer_bundle}")
+fi
+
 bash "${here}/vm.sh" \
     --image "${work}/base.qcow2" --image-sha256 "${IMAGE_SHA256}" \
     --ssh-key "${work}/key" --ssh-user "${GUEST_USER}" \
     --manual "${dist}/zerodeck-${tag}-linux-x86_64.tar.gz" \
     --managed "${dist}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" \
-    --candidate "${candidate}" "${candidate_digest[@]}" \
+    --candidate "${candidate}" "${candidate_args[@]}" \
+    "${manual_args[@]}" "${bundle_args[@]}" \
     --profile "${ZERODECK_VM_PROFILE:-full}" \
     "${work_dir_args[@]}" \
     --accel kvm \

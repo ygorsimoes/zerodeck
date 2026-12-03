@@ -12,14 +12,16 @@ The source image is never opened for writing. Every run uses a new overlay and Q
 removed by an `EXIT` trap, including on failure or interrupt.
 
 In CI the `vm` job runs it on KVM against a pinned Arch Linux cloud image
-(`just test-updater-vm-ci <dist> <tag> <candidate>`, see `vm-ci.sh`). That is a generic systemd VM, not SteamOS;
+(`just test-updater-vm-ci <dist> <tag> <candidate> <candidate-sha256> <candidate-manual>`, see
+`vm-ci.sh`). That is a generic systemd VM, not SteamOS;
 SteamOS-specific behavior is validated on a real device only if someone chooses to. The harness
 itself is exercised without QEMU by `vm.sh --self-test`.
 
 CI splits the inputs: the required `docker` job uploads the exact PR package (smoke-tested, with
 `SHA256SUMS.txt`) and the parallel `vm-baseline` job uploads an older `v0.0.0` fixture. The `vm`
-job checks both manifests, confirms the candidate build identity, installs the baseline and
-updates to the PR artifact.
+job checks both manifests, confirms the candidate build identity, installs the baseline, updates to
+the PR artifact, and then runs the candidate's own manual/bootstrap through the production stdin
+handoff.
 
 ## Requirements
 
@@ -33,7 +35,11 @@ updates to the PR artifact.
 - For a real cross-version update, a managed archive from a genuinely newer release. Without it the
   harness repacks the installed generation into a distinct digest with the same release identity;
   that exercises apply, verification, rollback and crash recovery, but is **not** a version upgrade.
-  The harness records this distinction in its log.
+  The harness records this distinction in its log. Pass the matching candidate manual archive with
+  `--candidate-manual` to add the clean candidate bootstrap and uninstall scenarios.
+- For the published-installer scenario, a bundle with `install.sh`, `metadata/stable-install.json`
+  and its `.sig`, and `targets/<stable-tag>/` containing the archives named by that manifest.
+  `qualify-stable.sh` builds it automatically; see its `prepare_installer_bundle` function.
 
 KVM is optional. Without it QEMU uses TCG and is significantly slower; allow several minutes per
 boot and use `--scenario-timeout`.
@@ -58,8 +64,12 @@ just test-updater-vm \
   deck \
   dist/zerodeck-v0.1.0-linux-x86_64.tar.gz \
   dist/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz \
-  dist/zerodeck-v0.2.0-linux-x86_64.managed.tar.gz
+  dist/zerodeck-v0.2.0-linux-x86_64.managed.tar.gz \
+  dist/zerodeck-v0.2.0-linux-x86_64.tar.gz
 ```
+
+The last positional value is the candidate manual archive. For `vm-ci.sh` directly, pass an empty
+string for the candidate digest position when you do not have a pinned digest.
 
 For a pre-change image with an existing loader, add `--mode convert` (or leave the default
 `--mode auto`). The conversion path retains the previous generation as the rollback target.
@@ -86,6 +96,8 @@ bash deploy/update/tests/vm.sh \
 | `--image-sha256` | Fail before QEMU if the image does not match the supplied digest. |
 | `--sha256sums` | Check the release archives against the adjacent `SHA256SUMS.txt`. |
 | `--manual-sha256`, `--managed-sha256`, `--candidate-sha256` | Explicit trusted digests; they override/complete the manifest. |
+| `--candidate-manual` | Candidate manual archive; adds the clean candidate bootstrap and candidate uninstall scenarios. |
+| `--installer-bundle` | Published installer plus a signed Stable manifest and archives; adds the published-installer scenario. |
 | `--mode auto\|clean\|convert` | Auto-detect an existing ZeroDeck installation and pass `--convert-existing-zerodeck`, or force clean/convert. Use `convert` for a pre-change image with an old loader already installed. |
 | `--work-dir` | Keep the overlay, console log, QEMU log and scenario output in this directory. |
 | `--accel auto\|tcg\|kvm\|hvf` | Default picks KVM only when `/dev/kvm` is writable, otherwise TCG. |
@@ -105,12 +117,17 @@ For a pre-change systemd image that already has an old ZeroDeck controller, unit
 
 `vm.sh --profile pr` (used by the PR `vm` job) runs `bootstrap`, `port-collision`,
 `successful-update`, `corrupt-rollback`, `unhealthy-candidate` and `hard-poweroff-during-apply`:
-install, update, offline rollback, unhealthy rollback and one crash recovery. `corrupt-rollback`
-must stay before the last two because it restores the baseline generation they start from. The
-default `full` profile adds `sigkill-apply-helper`, `reboot-during-recovery`,
-`second-recovery` and `uninstall`; Stable qualification uses the full set. `uninstall` runs last
-because it removes the installation, then reboots to prove the daemon does not return and
-`/home/deck/homebrew` is preserved.
+install, update, offline rollback, unhealthy rollback and one crash recovery. With
+`--candidate-manual` it also ends with `candidate-clean-install`, which proves the PR's own
+bootstrap and controller through the production stdin handoff. `corrupt-rollback` must stay before
+the last two because it restores the baseline generation they start from. The default `full` profile
+adds `sigkill-apply-helper`, `reboot-during-recovery`, `second-recovery`,
+`candidate-clean-install` (when supplied), `uninstall` and `published-installer` (when a bundle is
+supplied); Stable qualification uses the full set. `candidate-clean-install` clears the disposable
+guest root without calling the old controller's `uninstall`, so a baseline that predates that
+subcommand cannot block qualification. `uninstall` then proves the candidate controller removes the
+installation and preserves `~/homebrew` across a reboot. `published-installer` runs last because it
+leaves the signed Stable release installed.
 
 Each scenario verifies the active `current` digest, the running `zerodeckd` executable under
 `/home/.zerodeck/generations/<digest>/bin/`, `/readyz` version/build ID, a non-empty systemd
@@ -128,6 +145,8 @@ of `current`, `last_confirmed`, absence of a pending transaction, and `zerodeck.
 | `sigkill-apply-helper` | `SIGKILL` of the independent `zerodeckctl apply` process; `ExecStopPost` recovery restores the previous generation. |
 | `reboot-during-recovery` | A guest reboot while `zerodeck-recovery.service` is running; the next boot reconciles disk state. |
 | `second-recovery` | Repeated boot/after-apply recovery passes do not change `current` or persisted state. |
+| `candidate-clean-install` | The candidate manual's `bootstrap.sh` runs through `bash /dev/stdin` (the exact installer handoff) from a cleared guest root and installs a clean generation. |
+| `published-installer` | The published `install.sh` runs from a loopback copy of the signed Stable manifest and archives in a clean guest, explains a launcher/Stable version difference, and confirms the running identity. |
 | `uninstall` | Managed units, drop-ins, timer enablement, Desktop entries, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
 
 The reboot scenario gives `zerodeck-recovery.service` a 20 s `ExecStartPre` delay so the watcher can

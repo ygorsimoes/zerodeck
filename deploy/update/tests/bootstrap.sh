@@ -93,6 +93,70 @@ expect_failure invalid-root run_bootstrap "$(base_for "${root}")" "${manual}" "$
     "${managed}" "${managed_sha}" "${tmp}/invalid-root.json" "${invalid_root_sha}"
 [[ ! -e "${controller}/bin/zerodeckctl" ]] || { echo "invalid root installed a controller" >&2; exit 1; }
 
+# ── stdin handoff: `bash -s` has no source file, so fail closed instead of using the cwd ───────
+read -r root controller units config < <(new_install stdin-no-root)
+if (cd "${tmp}" && bash -s -- \
+    --package "${manual}" --sha256 "${manual_sha}" \
+    --generation "${managed}" --generation-sha256 "${managed_sha}" \
+    --root "${root}" \
+    --controller-root "${controller}" \
+    --systemd-dir "${units}" \
+    --config-dir "${config}" \
+    --systemctl "${systemctl}" \
+    <"${repo_root}/deploy/update/bootstrap.sh") >"${tmp}/stdin-no-root.log" 2>&1; then
+    echo "error: stdin startup without --trusted-root unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q "pass --trusted-root" "${tmp}/stdin-no-root.log" || {
+    echo "stdin startup without a trusted root did not explain the fix" >&2
+    cat "${tmp}/stdin-no-root.log" >&2
+    exit 1
+}
+[[ ! -e "${root}" ]] || { echo "stdin refusal created the update root" >&2; exit 1; }
+
+read -r root controller units config < <(new_install stdin-explicit-root)
+if ! (cd "${tmp}" && bash /dev/stdin \
+    --package "${manual}" --sha256 "${manual_sha}" \
+    --generation "${managed}" --generation-sha256 "${managed_sha}" \
+    --trusted-root "${trusted_root}" --trusted-root-sha256 "${root_sha}" \
+    --root "${root}" \
+    --controller-root "${controller}" \
+    --systemd-dir "${units}" \
+    --config-dir "${config}" \
+    --systemctl "${systemctl}" \
+    --dry-run \
+    <"${repo_root}/deploy/update/bootstrap.sh") >"${tmp}/stdin-explicit-root.log" 2>&1; then
+    echo "error: stdin startup with an explicit trusted root failed" >&2
+    cat "${tmp}/stdin-explicit-root.log" >&2
+    exit 1
+fi
+grep -q "would install generation" "${tmp}/stdin-explicit-root.log" || {
+    echo "stdin startup with an explicit trusted root did not reach the plan" >&2
+    cat "${tmp}/stdin-explicit-root.log" >&2
+    exit 1
+}
+
+# `/dev/stdin` is the production handoff. It defines BASH_SOURCE, so the packaged bootstrap must not
+# silently accept the working directory as its trusted-root location.
+read -r root controller units config < <(new_install stdin-dev-stdin-no-root)
+if (cd "${tmp}" && bash /dev/stdin \
+    --package "${manual}" --sha256 "${manual_sha}" \
+    --generation "${managed}" --generation-sha256 "${managed_sha}" \
+    --root "${root}" \
+    --controller-root "${controller}" \
+    --systemd-dir "${units}" \
+    --config-dir "${config}" \
+    --systemctl "${systemctl}" \
+    <"${repo_root}/deploy/update/bootstrap.sh") >"${tmp}/stdin-dev-stdin-no-root.log" 2>&1; then
+    echo "error: /dev/stdin startup without --trusted-root unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -q "trusted-root.json not found" "${tmp}/stdin-dev-stdin-no-root.log" || {
+    echo "/dev/stdin startup without a trusted root did not fail closed" >&2
+    cat "${tmp}/stdin-dev-stdin-no-root.log" >&2
+    exit 1
+}
+
 # ── Running Decky refuses and leaves Decky's files untouched ──────────────────────────────────
 decky_home="${tmp}/decky-home"
 mkdir -p "${decky_home}/plugins/example"

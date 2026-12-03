@@ -237,8 +237,13 @@ jobs:
           # The uploaded artifact name is derived from this run; accept exactly that file, so a
           # stale or renamed archive in the artifact cannot silently become the update target.
           candidate="package/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
+          manual="package/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz"
           [[ -f "${candidate}" ]] || {
             echo "error: expected PR managed archive not found: ${candidate}" >&2
+            exit 1
+          }
+          [[ -f "${manual}" ]] || {
+            echo "error: expected PR manual archive not found: ${manual}" >&2
             exit 1
           }
           mapfile -t archives < <(find package -maxdepth 1 -name '*.managed.tar.gz' -print)
@@ -257,8 +262,11 @@ jobs:
           fi
           digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"
           echo "update gate: baseline v0.0.0 -> PR ${build} (${digest})"
-          echo "ZERODECK_VM_CANDIDATE=${candidate}" >>"${GITHUB_ENV}"
-          echo "ZERODECK_VM_CANDIDATE_DIGEST=${digest}" >>"${GITHUB_ENV}"
+          {
+            echo "ZERODECK_VM_CANDIDATE=${candidate}"
+            echo "ZERODECK_VM_CANDIDATE_DIGEST=${digest}"
+            echo "ZERODECK_VM_CANDIDATE_MANUAL=${manual}"
+          } >>"${GITHUB_ENV}"
       - name: Updater VM gate (PR artifact as the update target)
         env:
           ZERODECK_VM_WORK_DIR: ${{ runner.temp }}/vm-work
@@ -269,7 +277,8 @@ jobs:
           set -euo pipefail
           started=$SECONDS
           just test-updater-vm-ci baseline v0.0.0 \
-            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}" 2>&1 | tee vm-gate.log
+            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}" \
+            "${ZERODECK_VM_CANDIDATE_MANUAL}" 2>&1 | tee vm-gate.log
           elapsed=$((SECONDS - started))
           {
             echo "### Updater VM gate"

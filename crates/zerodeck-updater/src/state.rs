@@ -172,6 +172,10 @@ impl Schema for UpdateState {
     fn schema(&self) -> u32 {
         self.schema
     }
+
+    fn after_write(&self, path: &std::path::Path) {
+        crate::public_status::write_best_effort(path, self);
+    }
 }
 
 /// JSON persistence for [`UpdateState`].

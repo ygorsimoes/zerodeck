@@ -18,6 +18,9 @@ pub trait Schema: Serialize + DeserializeOwned {
 
     /// The schema version recorded in this document.
     fn schema(&self) -> u32;
+
+    /// Runs after a successful atomic write, for documents that also publish a redacted sidecar.
+    fn after_write(&self, _path: &Path) {}
 }
 
 /// Atomic JSON persistence for one [`Schema`] document.
@@ -116,6 +119,7 @@ impl<T: Schema> SchemaFile<T> {
         let mut bytes = serde_json::to_vec_pretty(document)?;
         bytes.push(b'\n');
         atomic_write_mode(&self.path, &bytes, self.mode)?;
+        document.after_write(&self.path);
         Ok(())
     }
 }

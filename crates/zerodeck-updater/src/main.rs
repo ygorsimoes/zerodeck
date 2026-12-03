@@ -975,10 +975,83 @@ fn status_document(
     })
 }
 
+fn is_unprivileged_status_error(error: &UpdateError) -> bool {
+    matches!(
+        error,
+        UpdateError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
+fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
+    let Some(status) = zerodeck_updater::public_status::read_status(root)? else {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": zerodeck_updater::PUBLIC_STATUS_SCHEMA,
+                    "available": false,
+                    "detail": "no public status snapshot; run `sudo zerodeckctl status` once",
+                })
+            );
+        } else {
+            println!(
+                "status: unavailable (no public snapshot; run `sudo zerodeckctl status` once)"
+            );
+        }
+        return Ok(());
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!(
+        "active: {}",
+        status
+            .active
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    println!(
+        "rollback: {}",
+        status
+            .rollback
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    match &status.pending {
+        Some(pending) => println!(
+            "pending: {} candidate={} was_running={}",
+            pending.phase, pending.candidate, pending.was_running
+        ),
+        None => println!("pending: none"),
+    }
+    match &status.preview {
+        Some(preview) => println!(
+            "preview: pr={} version={} digest={}",
+            preview.pr, preview.version, preview.digest
+        ),
+        None => println!("preview: none"),
+    }
+    println!("quarantine: {}", status.quarantined);
+    println!("controller: {}", status.controller_version);
+    println!("source: public snapshot; run `sudo zerodeckctl status` for private detail");
+    Ok(())
+}
+
 fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
-    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let state = state_store(root);
-    let persisted = state.read().map_err(status_unavailable)?;
+    let persisted = match state.read() {
+        Ok(persisted) => persisted,
+        Err(error) if is_unprivileged_status_error(&error) => {
+            return run_public_status(root, json);
+        }
+        Err(error) => return Err(status_unavailable(error)),
+    };
+    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let requests = ApplyRequestStore::for_state(&state);
 
     let active = store.current_reference().map_err(status_unavailable)?;

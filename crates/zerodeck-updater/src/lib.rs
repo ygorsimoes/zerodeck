@@ -12,6 +12,7 @@ pub mod doctor;
 mod generation;
 mod plugin_adoption;
 mod preview;
+pub mod public_status;
 mod request;
 mod schema;
 pub mod service;
@@ -49,6 +50,9 @@ pub use preview::{
     PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
     VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
     verify_preview_files,
+};
+pub use public_status::{
+    PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus,
 };
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};

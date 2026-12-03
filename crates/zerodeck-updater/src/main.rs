@@ -108,6 +108,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show bounded, redacted service log entries (read-only).
+    Logs {
+        /// Keep printing new entries until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// Number of recent entries to show per unit.
+        #[arg(
+            long,
+            default_value_t = 100,
+            value_parser = clap::value_parser!(u16).range(1..=1000)
+        )]
+        lines: u16,
+    },
+    /// Print a shell completion script for the public `zerodeck` command.
+    Completions {
+        /// Shell to generate completions for.
+        #[arg(value_enum, default_value_t = clap_complete::Shell::Bash)]
+        shell: clap_complete::Shell,
+    },
     /// Export plugin settings and data to a verified archive.
     Backup {
         /// Daemon home containing `settings/` and `data/`.
@@ -297,6 +316,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 json,
             )
             .await
+        }
+        Command::Logs { follow, lines } => run_logs(follow, lines),
+        Command::Completions { shell } => {
+            let mut command = Cli::command().name("zerodeck");
+            clap_complete::generate(shell, &mut command, "zerodeck", &mut std::io::stdout());
+            Ok(())
         }
         Command::Backup { homebrew, output } => run_backup_command(&homebrew, &output),
         Command::Restore {
@@ -780,6 +805,46 @@ fn run_status(root: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
+/// Fixed journal arguments: the unit is a constant, so no user input reaches the command line and
+/// the output stays bounded. Following passes through untouched; the caller forwards Ctrl-C.
+fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
+    let mut args = vec![
+        "--unit".to_owned(),
+        "zerodeck.service".to_owned(),
+        "--no-pager".to_owned(),
+        "--lines".to_owned(),
+        lines.to_string(),
+    ];
+    if follow {
+        args.push("--follow".to_owned());
+    }
+    args
+}
+
+fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
+    let mut command = std::process::Command::new("journalctl");
+    command.args(journal_arguments(follow, lines));
+    if follow {
+        // `exec` keeps the terminal, Ctrl-C and exit status in the user's shell.
+        let source = command.exec();
+        return Err(UpdateError::Io {
+            path: PathBuf::from("journalctl"),
+            source,
+        });
+    }
+    let status = command.status().map_err(|source| UpdateError::Io {
+        path: PathBuf::from("journalctl"),
+        source,
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(UpdateError::ExternalCommand {
+        program: "journalctl".to_owned(),
+        status: format!("{status}; reading the ZeroDeck journal may require the adm group or sudo"),
+    })
+}
+
 async fn run_doctor_command(
     root: &Path,
     ready_url: &str,
@@ -1178,6 +1243,31 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_arguments_are_fixed_and_bounded() {
+        assert_eq!(
+            super::journal_arguments(false, 50),
+            vec!["--unit", "zerodeck.service", "--no-pager", "--lines", "50"]
+        );
+        assert!(super::journal_arguments(true, 5).ends_with(&["--follow".to_owned()]));
+    }
+
+    #[test]
+    fn completion_scripts_use_the_public_name() {
+        use clap::CommandFactory as _;
+
+        let mut command = super::Cli::command().name("zerodeck");
+        let mut buffer = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut command,
+            "zerodeck",
+            &mut buffer,
+        );
+        let text = String::from_utf8(buffer).expect("utf8");
+        assert!(text.contains("zerodeck"), "{text}");
     }
 
     #[test]

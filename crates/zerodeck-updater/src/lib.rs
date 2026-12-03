@@ -140,6 +140,10 @@ pub enum UpdateError {
         source: io::Error,
     },
 
+    /// An external read-only helper (for example `journalctl`) failed.
+    #[error("`{program}` failed: {status}")]
+    ExternalCommand { program: String, status: String },
+
     /// A channel file could not be fetched.
     #[error("cannot fetch `{url}`: {reason}")]
     ChannelFetch { url: String, reason: String },

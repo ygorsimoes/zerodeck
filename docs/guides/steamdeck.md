@@ -112,8 +112,10 @@ The link is a convenience, not a privilege grant:
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
 | `zerodeck status`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
-| `zerodeck update --check` | Yes | Verifies the signed channel and records the result; it writes verification state. |
+| `zerodeck update --check-only` | Yes | Verifies the signed channel and records the result; it writes verification state. |
 | `zerodeck update`, `zerodeck rollback` | Yes | Stages or activates a generation. |
+| `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
+| `zerodeck completions bash` | No | Prints a completion script for the public command. |
 | `zerodeck uninstall` | Yes | Removes managed files and keeps plugins, settings and data. |
 
 `uninstall` removes the link only while it still resolves to the managed controller. A link or file

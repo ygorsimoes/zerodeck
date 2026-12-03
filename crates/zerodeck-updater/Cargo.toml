@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 futures-util.workspace = true

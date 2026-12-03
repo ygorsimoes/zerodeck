@@ -172,8 +172,9 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
 
 - the private key is the `CHANNEL_SIGNING_KEY` secret of the `release-signing` environment, which is
   restricted to protected branches; no person holds it and nothing is signed on a laptop;
-- `deploy/update/sign-channel.sh` refuses to sign unless the archive digest, `release.json` identity
-  and GitHub build provenance (exact repository, signer workflow, source commit) verify;
+- `deploy/update/sign-channel.sh` refuses to sign unless both the managed and manual archive digests,
+  `release.json` identities and GitHub build provenance (exact repository, signer workflow, source
+  commit) verify; it requires `--manual` so the install manifest is never left stale;
 - Stable also requires a VM attestation for that same managed archive digest from
   `Qualify Stable` on `main`. Qualification always updates from the newest published Stable
   release that already has VM evidence; a lower-version fixture is allowed only when no previous

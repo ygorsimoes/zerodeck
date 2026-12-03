@@ -115,9 +115,16 @@ expect_failure() {
     fi
 }
 
-# A modified archive is refused even when the signed manifest is valid.
+# A modified archive is refused even when its length still matches the signed manifest.
 cp "${served}/${tag}/${manual_name}" "${tmp}/manual.backup"
-printf 'tampered\n' >>"${served}/${tag}/${manual_name}"
+python3 - "${served}/${tag}/${manual_name}" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+data = bytearray(path.read_bytes())
+data[len(data) // 2] ^= 0xFF
+path.write_bytes(data)
+PY
 expect_failure tampered-archive run_installer
 cp "${tmp}/manual.backup" "${served}/${tag}/${manual_name}"
 

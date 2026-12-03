@@ -1382,9 +1382,17 @@ scenario_uninstall() {
 set -euo pipefail
 mkdir -p /home/deck/homebrew/plugins/keep-me
 printf 'keep\n' >/home/deck/homebrew/plugins/keep-me/data
+systemctl enable --now zerodeck-check.timer
+mkdir -p /etc/systemd/system/zerodeck.service.d /home/deck/.local/share/applications
+printf '[Service]\nEnvironment=ZERODECK_SAFE_MODE=1\n' \
+    >/etc/systemd/system/zerodeck.service.d/safe.conf
+touch /home/deck/.local/share/applications/zerodeck-update.desktop
 /home/.zerodeck/bin/zerodeckctl uninstall --yes
 test ! -e /home/.zerodeck
 test ! -e /etc/systemd/system/zerodeck.service
+test ! -e /etc/systemd/system/zerodeck.service.d
+test ! -e /etc/systemd/system/timers.target.wants/zerodeck-check.timer
+test ! -e /home/deck/.local/share/applications/zerodeck-update.desktop
 test -f /home/deck/homebrew/plugins/keep-me/data
 compgen -G '/home/.zerodeck.removed-*' >/dev/null
 if systemctl is-active --quiet zerodeck.service; then

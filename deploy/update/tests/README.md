@@ -128,7 +128,7 @@ of `current`, `last_confirmed`, absence of a pending transaction, and `zerodeck.
 | `sigkill-apply-helper` | `SIGKILL` of the independent `zerodeckctl apply` process; `ExecStopPost` recovery restores the previous generation. |
 | `reboot-during-recovery` | A guest reboot while `zerodeck-recovery.service` is running; the next boot reconciles disk state. |
 | `second-recovery` | Repeated boot/after-apply recovery passes do not change `current` or persisted state. |
-| `uninstall` | Managed units, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
+| `uninstall` | Managed units, drop-ins, timer enablement, Desktop entries, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
 
 The reboot scenario gives `zerodeck-recovery.service` a 20 s `ExecStartPre` delay so the watcher can
 observe it `activating`, and overrides the packaged 60 s `TimeoutStartSec` to 180 s: systemd applies

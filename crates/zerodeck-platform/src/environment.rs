@@ -81,7 +81,7 @@ pub fn detect_steam_environment(home: &Path) -> SteamEnvironment {
     let os = load_os_release(Path::new(OS_RELEASE), Path::new(OS_RELEASE_FALLBACK));
     let roots = steam_roots(home);
     let client_channel = roots.iter().find_map(|root| read_channel(root));
-    let client_running = roots.iter().any(|root| root.join("steam.pid").is_file());
+    let client_running = steam_pid_paths(home).iter().any(|path| read_live_pid(path));
     SteamEnvironment {
         os,
         client_channel,
@@ -95,6 +95,32 @@ fn steam_roots(home: &Path) -> [PathBuf; 3] {
         home.join(".local/share/Steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
     ]
+}
+
+fn steam_pid_paths(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".steam/steam.pid"),
+        home.join(".local/share/Steam/steam.pid"),
+        home.join(".var/app/com.valvesoftware.Steam/.steam/steam.pid"),
+    ]
+}
+
+fn read_live_pid(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).is_dir()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 fn read_channel(root: &Path) -> Option<String> {
@@ -178,9 +204,34 @@ mod tests {
         let root = home.0.join(".steam/steam");
         fs::create_dir_all(root.join("package")).expect("create package dir");
         fs::write(root.join("package/beta"), "publicbeta\n").expect("write beta");
-        fs::write(root.join("steam.pid"), "123\n").expect("write pid");
+        fs::write(
+            home.0.join(".steam/steam.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .expect("write pid");
         let environment = detect_steam_environment(&home.0);
         assert_eq!(environment.client_channel.as_deref(), Some("beta"));
+        assert!(environment.client_running);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_pid_is_not_a_running_client() {
+        let home = TempDir::new("stale-pid");
+        let root = home.0.join(".steam");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("steam.pid"), "999999\n").expect("write pid");
+        let environment = detect_steam_environment(&home.0);
+        assert!(!environment.client_running);
+    }
+
+    #[test]
+    fn detects_a_flatpak_client_pid() {
+        let home = TempDir::new("flatpak");
+        let root = home.0.join(".var/app/com.valvesoftware.Steam/.steam");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("steam.pid"), format!("{}\n", std::process::id())).expect("write pid");
+        let environment = detect_steam_environment(&home.0);
         assert!(environment.client_running);
     }
 

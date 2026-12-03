@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verify one published loader release and write its signed channel document.
 #
-#   sign-channel.sh --archive zerodeck-v0.1.0-linux-x86_64.managed.tar.gz --tag v0.1.0 \
+#   sign-channel.sh --archive zerodeck-v0.1.0-linux-x86_64.managed.tar.gz \
+#     --manual zerodeck-v0.1.0-linux-x86_64.tar.gz --tag v0.1.0 \
 #     --channel stable --repository owner/repo --source-sha <40-hex> --sequence 3 \
 #     --key signing-key.pem --out channels/
 #
@@ -57,7 +58,8 @@ done
 [[ "${source_sha}" =~ ^[0-9a-f]{40}$ ]] || die "--source-sha must be a 40-character commit"
 [[ "${sequence}" =~ ^[0-9]+$ && "${expires_days}" =~ ^[0-9]+$ ]] || die "--sequence/--expires-days must be integers"
 [[ -f "${archive}" && -f "${key}" ]] || die "archive or key not found"
-[[ -z "${manual}" || -f "${manual}" ]] || die "manual archive not found: ${manual}"
+[[ -n "${manual}" ]] || die "--manual is required so both release assets are bound to the manifest"
+[[ -f "${manual}" ]] || die "manual archive not found: ${manual}"
 version="${tag#v}"
 if [[ "${channel}" == stable && "${version}" == *-* ]]; then
     die "a prerelease cannot be signed into the stable channel"

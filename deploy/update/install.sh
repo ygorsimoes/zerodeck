@@ -177,6 +177,19 @@ for key, value in values.items():
 PY
 }
 
+existing_installation() {
+    local path
+    for path in \
+        /home/.zerodeck/current \
+        /home/.zerodeck/state/update.json \
+        /home/.zerodeck/bin/zerodeckctl \
+        /etc/systemd/system/zerodeck.service \
+        /etc/systemd/system/zerodeck-apply.service; do
+        [[ -e "${path}" ]] && return 0
+    done
+    return 1
+}
+
 preflight() {
     [[ "$(uname -m)" == "x86_64" ]] || die "ZeroDeck releases currently target x86_64 SteamOS"
     for tool in curl tar python3 openssl sudo systemctl; do
@@ -201,7 +214,7 @@ with socket.socket() as sock:
 sys.exit(0)
 PY
     then
-        if [[ -e /home/.zerodeck/current ]] && systemctl is-active --quiet zerodeck.service; then
+        if existing_installation && systemctl is-active --quiet zerodeck.service; then
             info "the existing ZeroDeck service is using port 1337; it will be restarted"
         else
             die "port 1337 is already in use; stop the other service (Decky or Syncthing) before installing"
@@ -249,7 +262,7 @@ EOF
 if [[ "${UNINSTALL}" -eq 1 ]]; then
     controller="/home/.zerodeck/bin/zerodeckctl"
     [[ -x "${controller}" ]] || die "no managed ZeroDeck installation was found"
-    args=(uninstall)
+    args=(uninstall --user-home "${HOME}")
     [[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
     [[ -n "${RETAIN}" ]] && args+=(--retain "${RETAIN}")
     exec sudo "${controller}" "${args[@]}"
@@ -390,7 +403,7 @@ bootstrap_args=(
     --trusted-root-sha256 "${root_digest}"
     --start
 )
-if [[ -e /home/.zerodeck/current ]]; then
+if existing_installation; then
     bootstrap_args+=(--convert-existing-zerodeck)
     info "Existing installation detected; converting and retaining the previous generation"
 fi

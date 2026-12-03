@@ -60,7 +60,7 @@ Every release publishes `SHA256SUMS.txt` and signed build-provenance attestation
 checksum first, then the attestation:
 
 ```bash
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 gh attestation verify zerodeck-v<version>-linux-x86_64.tar.gz --repo ygorsimoes/zerodeck
 gh attestation verify zerodeck-v<version>-linux-x86_64.managed.tar.gz --repo ygorsimoes/zerodeck
 ```

@@ -105,6 +105,16 @@ releases
 FIXTURE_QUALIFIED="v0.1.0" run_channels "${tmp}/fallback"
 verify_signature "${tmp}/fallback/stable.json"
 verify_signature "${tmp}/fallback/testing.json"
+verify_signature "${tmp}/fallback/stable-install.json"
+verify_signature "${tmp}/fallback/testing-install.json"
+python3 - "${tmp}/fallback/stable-install.json" <<'PY'
+import json, sys
+document = json.load(open(sys.argv[1]))
+assert document["schema"] == 1 and document["channel"] == "stable", document
+assert document["manual"]["digest"] and document["managed"]["digest"], document
+assert document["manual"]["name"].endswith(".tar.gz"), document
+assert not document["manual"]["name"].endswith(".managed.tar.gz"), document
+PY
 [[ "$(document_field "${tmp}/fallback/stable.json" target)" == \
    "v0.1.0/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz" ]]
 [[ "$(document_field "${tmp}/fallback/testing.json" target)" == \

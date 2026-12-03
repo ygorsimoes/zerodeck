@@ -101,6 +101,25 @@ for name in expected:
         raise SystemExit(f"publish: local checksum mismatch for {name}")
 PY
 
+# The desktop launcher verifies the downloaded installer against this detached checksum before it
+# runs it. A manifest entry for the checksum file alone is not enough; validate the pair.
+python3 - "${dist}" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+dist = Path(sys.argv[1])
+lines = (dist / "install.sh.sha256").read_text(encoding="utf-8").splitlines()
+if len(lines) != 1:
+    raise SystemExit("publish: install.sh.sha256 must contain exactly one entry")
+parts = lines[0].split(None, 1)
+if len(parts) != 2 or parts[1].lstrip("*") != "install.sh":
+    raise SystemExit("publish: install.sh.sha256 does not name install.sh")
+digest = hashlib.sha256((dist / "install.sh").read_bytes()).hexdigest()
+if parts[0] != digest:
+    raise SystemExit("publish: install.sh.sha256 does not match install.sh")
+PY
+
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-publish.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
 

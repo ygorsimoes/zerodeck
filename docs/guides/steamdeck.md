@@ -183,17 +183,19 @@ sudo /home/.zerodeck/bin/zerodeckctl recover --discard-request   # only when not
 sudo /home/.zerodeck/bin/zerodeckctl uninstall
 ```
 
-The command prints what it will remove and waits for confirmation. `--yes` skips the prompt for
+The command prints what it will remove and asks you to type `yes`; `--yes` skips the prompt for
 automation. It waits for an in-flight activation, disables and stops the daemon and recovery units,
-removes the packaged units, the keep-list entry and `/etc/zerodeck`, and renames the update root to
-`/home/.zerodeck.removed-<timestamp>`. `--retain <dir>` chooses another retained path.
+removes the packaged units, their drop-ins, the Desktop menu entries, the keep-list entry and
+`/etc/zerodeck`, and renames the update root to `/home/.zerodeck.removed-<timestamp>`.
+`--retain <dir>` chooses another retained path.
 
 | Preserved | Removed or retained |
 |---|---|
 | `~/homebrew` plugins, settings and data | `/etc/systemd/system/zerodeck*.service`, `zerodeck-check.timer` |
 | Your Steam and SteamOS configuration | `/etc/zerodeck` (trusted keys and update endpoints) |
 | Decky Loader files, if installed | `/etc/atomic-update.conf.d/zerodeck.conf` |
-| The retained generations at the printed path | The active unit and the update root (moved, not deleted) |
+| The retained generations at the printed path | ZeroDeck systemd drop-ins and Desktop menu entries |
+| | The active unit and the update root (moved, not deleted) |
 
 The retained directory is the only destructive cleanup and is intentionally manual. Review it before
 deleting. To reinstall later, use the verified installer again; do not recreate `/etc/zerodeck` or
@@ -225,8 +227,7 @@ is the source of truth. In short:
 - **Native QAM tab:** not yet. The page overlay is the current surface.
 
 The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
-your decision; ZeroDeck only reports what it observes and recommends a loader version when a signed
-compatibility record for that exact client exists.
+your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.
 
 ## Getting help
 

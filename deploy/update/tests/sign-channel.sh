@@ -70,8 +70,9 @@ export GH_BIN="${fake_gh}"
 
 sign_ok() {
     bash "${repo_root}/deploy/update/sign-channel.sh" \
-        --archive "${managed}" --tag "${tag}" --channel "${1:-stable}" --repository fixture/repo \
-        --source-sha "${source_sha}" --sequence 7 --key "${key}" --out "${2:-${tmp}/out}"
+        --archive "${managed}" --manual "${manual}" --tag "${tag}" --channel "${1:-stable}" \
+        --repository fixture/repo --source-sha "${source_sha}" --sequence 7 --key "${key}" \
+        --out "${2:-${tmp}/out}"
 }
 
 sign_ok stable "${tmp}/out" >"${tmp}/ok.log"
@@ -154,13 +155,16 @@ grep -Fq -- "attestation verify ${managed} --repo fixture/repo --signer-workflow
 # A prerelease never enters Stable; a tampered or mismatched archive never enters any channel.
 prerelease_tag="v0.1.0-rc.1"
 expect_failure prerelease bash "${repo_root}/deploy/update/sign-channel.sh" \
-    --archive "${managed}" --tag "${prerelease_tag}" --channel stable --repository fixture/repo \
-    --source-sha "${source_sha}" --sequence 1 --key "${key}" --out "${tmp}/out3"
+    --archive "${managed}" --manual "${manual}" --tag "${prerelease_tag}" --channel stable \
+    --repository fixture/repo --source-sha "${source_sha}" --sequence 1 --key "${key}" \
+    --out "${tmp}/out3"
 expect_failure wrong-version bash "${repo_root}/deploy/update/sign-channel.sh" \
-    --archive "${managed}" --tag "v9.9.9" --channel testing --repository fixture/repo \
-    --source-sha "${source_sha}" --sequence 1 --key "${key}" --out "${tmp}/out4"
+    --archive "${managed}" --manual "${manual}" --tag "v9.9.9" --channel testing \
+    --repository fixture/repo --source-sha "${source_sha}" --sequence 1 --key "${key}" \
+    --out "${tmp}/out4"
 [[ ! -e "${tmp}/out3/stable.json" && ! -e "${tmp}/out4/testing.json" ]]
 expect_failure bad-sha bash "${repo_root}/deploy/update/sign-channel.sh" \
-    --archive "${managed}" --tag "${tag}" --channel stable --repository fixture/repo \
-    --source-sha "short" --sequence 1 --key "${key}" --out "${tmp}/out5"
+    --archive "${managed}" --manual "${manual}" --tag "${tag}" --channel stable \
+    --repository fixture/repo --source-sha "short" --sequence 1 --key "${key}" \
+    --out "${tmp}/out5"
 echo "sign-channel tests passed"

@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -150,6 +151,9 @@ enum Command {
         /// Plugin home that is preserved (`~/homebrew`).
         #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         homebrew: PathBuf,
+        /// Host user home whose Desktop menu entries should be removed.
+        #[arg(long, env = "DECKY_USER_HOME", default_value = "/home/deck")]
+        user_home: PathBuf,
         /// systemctl executable (tests use a fake).
         #[arg(long, default_value = "systemctl")]
         systemctl: PathBuf,
@@ -292,6 +296,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             config_dir,
             keep_list,
             homebrew,
+            user_home,
             systemctl,
         } => run_uninstall(
             &cli.root,
@@ -302,6 +307,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 config_dir,
                 keep_list,
                 homebrew,
+                user_home,
                 systemctl,
             },
             yes,
@@ -469,15 +475,24 @@ async fn activate_staged_release(
             Err(UpdateError::StartRequired)
         }
         UpgradeOutcome::Requested { request } => {
-            if let Err(error) = ensure_request_matches(&request, expected) {
-                // The request was written by this call; do not leave another candidate in the slot
-                // for the next apply to consume.
-                ApplyRequestStore::for_state(&state).remove()?;
-                return Err(error);
-            }
+            ensure_request_matches_or_discard(&state, &request, expected)?;
             start_apply_and_report(&state, expected).await
         }
     }
+}
+
+fn ensure_request_matches_or_discard(
+    state: &StateStore,
+    request: &zerodeck_updater::ApplyRequest,
+    expected: &GenerationId,
+) -> Result<(), UpdateError> {
+    if let Err(error) = ensure_request_matches(request, expected) {
+        // The request was written by this call; do not leave another candidate in the slot for the
+        // next apply to consume.
+        ApplyRequestStore::for_state(state).remove()?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn ensure_request_matches(
@@ -523,6 +538,10 @@ async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
     start_apply_and_report(&state, &request.generation).await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the plan and confirmation are one user-facing flow"
+)]
 fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(), UpdateError> {
     if zerodeck_platform::current_process_identity().euid != 0 {
         return Err(UpdateError::UninstallRefused(
@@ -550,8 +569,23 @@ fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(
         plan.homebrew.display()
     );
     if !yes {
-        println!("zerodeckctl: rerun with `--yes` to continue");
-        return Err(UpdateError::UninstallRequiresConfirmation);
+        if std::io::stdin().is_terminal() {
+            print!("Type 'yes' to remove ZeroDeck: ");
+            std::io::stdout().flush().map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot prompt: {error}"))
+            })?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot read confirmation: {error}"))
+            })?;
+            if answer.trim() != "yes" {
+                println!("zerodeckctl: uninstall cancelled");
+                return Err(UpdateError::UninstallRequiresConfirmation);
+            }
+        } else {
+            println!("zerodeckctl: rerun with `--yes` to continue");
+            return Err(UpdateError::UninstallRequiresConfirmation);
+        }
     }
 
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
@@ -1152,6 +1186,29 @@ mod tests {
             error,
             zerodeck_updater::UpdateError::ActivationFailed(_)
         ));
+    }
+
+    #[test]
+    fn update_apply_discards_a_mismatched_request() {
+        use zerodeck_updater::{ApplyRequest, ApplyRequestStore, GenerationId};
+
+        let root =
+            std::env::temp_dir().join(format!("zerodeck-apply-slot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("state")).expect("state dir");
+        let state = super::state_store(&root);
+        let requests = ApplyRequestStore::for_state(&state);
+        let expected = GenerationId::new("d".repeat(64)).expect("expected");
+        let other = GenerationId::new("e".repeat(64)).expect("other");
+        let request = ApplyRequest::rollback(other, None);
+        requests.enqueue(&request).expect("enqueue");
+        let error = super::ensure_request_matches_or_discard(&state, &request, &expected)
+            .expect_err("mismatch must fail");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::ActivationFailed(_)
+        ));
+        assert!(requests.read_optional().expect("read").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

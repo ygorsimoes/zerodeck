@@ -35,6 +35,7 @@ pub struct UninstallOptions {
     pub config_dir: PathBuf,
     pub keep_list: PathBuf,
     pub homebrew: PathBuf,
+    pub user_home: PathBuf,
     pub systemctl: PathBuf,
 }
 
@@ -48,8 +49,11 @@ pub struct UninstallPlan {
     pub config_dir: PathBuf,
     pub keep_list: PathBuf,
     pub homebrew: PathBuf,
+    pub user_home: PathBuf,
     pub systemctl: PathBuf,
     pub units: Vec<PathBuf>,
+    pub dropin_dirs: Vec<PathBuf>,
+    pub desktop_entries: Vec<PathBuf>,
 }
 
 /// Result of executing a plan.
@@ -122,6 +126,10 @@ struct UninstallIntent {
 ///
 /// A pending activation or an unconsumed apply request blocks removal: finishing or discarding it
 /// first keeps the generation store consistent.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the refusal checks are intentionally explicit"
+)]
 pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan>, UpdateError> {
     if options.root.is_symlink() {
         return Err(UpdateError::UninstallRefused(format!(
@@ -130,18 +138,37 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         )));
     }
     let root_exists = options.root.is_dir();
-    let homebrew =
-        fs::canonicalize(&options.homebrew).unwrap_or_else(|_| absolute(&options.homebrew));
-    if root_exists {
-        let root = fs::canonicalize(&options.root).map_err(|source| UpdateError::Io {
-            path: options.root.clone(),
-            source,
-        })?;
-        if root == homebrew || root.starts_with(&homebrew) || homebrew.starts_with(&root) {
+    let homebrew = canonical_or_absolute(&options.homebrew);
+    let config_dir = canonical_or_absolute(&options.config_dir);
+    let keep_list = canonical_or_absolute(&options.keep_list);
+    let systemd_dir = canonical_or_absolute(&options.systemd_dir);
+    let user_home = canonical_or_absolute(&options.user_home);
+    let root = if root_exists {
+        Some(
+            fs::canonicalize(&options.root).map_err(|source| UpdateError::Io {
+                path: options.root.clone(),
+                source,
+            })?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(root) = &root {
+        if overlaps(root, &homebrew) {
             return Err(UpdateError::UninstallRefused(format!(
                 "the update root {} and the plugin home {} overlap; refusing to remove either",
                 root.display(),
                 homebrew.display()
+            )));
+        }
+        let managed = root.join("current").is_file()
+            || root.join("state/update.json").is_file()
+            || root.join("generations").is_dir();
+        if !managed {
+            return Err(UpdateError::UninstallRefused(format!(
+                "{} is not a managed ZeroDeck update root; refusing to rename it",
+                root.display()
             )));
         }
         let state = StateStore::new(root.join("state/update.json"));
@@ -162,17 +189,75 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         }
     }
 
+    for (label, path) in [
+        ("configuration directory", &config_dir),
+        ("atomic-update keep-list", &keep_list),
+        ("systemd directory", &systemd_dir),
+    ] {
+        if overlaps(path, &homebrew) {
+            return Err(UpdateError::UninstallRefused(format!(
+                "the {label} {} overlaps the plugin home {}; refusing to remove it",
+                path.display(),
+                homebrew.display()
+            )));
+        }
+        if let Some(root) = &root
+            && overlaps(path, root)
+        {
+            return Err(UpdateError::UninstallRefused(format!(
+                "the {label} {} overlaps the update root {}",
+                path.display(),
+                root.display()
+            )));
+        }
+    }
+
     let units: Vec<PathBuf> = MANAGED_UNITS
         .iter()
-        .map(|unit| options.systemd_dir.join(unit))
+        .map(|unit| systemd_dir.join(unit))
         .collect();
+    let dropin_dirs: Vec<PathBuf> = MANAGED_UNITS
+        .iter()
+        .map(|unit| systemd_dir.join(format!("{unit}.d")))
+        .collect();
+    let applications = user_home.join(".local/share/applications");
+    let desktop_entries: Vec<PathBuf> = [
+        "zerodeck-update.desktop",
+        "zerodeck-doctor.desktop",
+        "zerodeck-uninstall.desktop",
+    ]
+    .iter()
+    .map(|name| applications.join(name))
+    .collect();
+    for entry in &desktop_entries {
+        if overlaps(entry, &homebrew) || root.as_ref().is_some_and(|root| overlaps(entry, root)) {
+            return Err(UpdateError::UninstallRefused(format!(
+                "the Desktop entry {} overlaps a preserved path",
+                entry.display()
+            )));
+        }
+    }
+
     let has_units = units.iter().any(|unit| unit.exists());
-    let has_config = options.config_dir.exists() || options.keep_list.exists();
+    let has_config = config_dir.exists() || keep_list.exists();
+    let sidecar = sidecar_path(&options.root);
     if !root_exists && !has_units && !has_config {
+        if sidecar.exists() {
+            remove_file(&sidecar)?;
+        }
         return Ok(None);
     }
 
-    let sidecar = sidecar_path(&options.root);
+    // A sidecar whose retained tree already exists while the update root is present is left over
+    // from an earlier uninstall followed by a reinstall. Do not reuse it for the new removal.
+    if root_exists
+        && sidecar.exists()
+        && let Some(intent) = read_intent(&sidecar)?
+        && intent.retain.as_ref().is_some_and(|retain| retain.exists())
+    {
+        remove_file(&sidecar)?;
+    }
+
     let retain = if root_exists {
         Some(resolve_retain(options, &sidecar)?)
     } else {
@@ -182,18 +267,50 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         root: options.root.clone(),
         retain,
         sidecar,
-        systemd_dir: options.systemd_dir.clone(),
-        config_dir: options.config_dir.clone(),
-        keep_list: options.keep_list.clone(),
+        systemd_dir,
+        config_dir,
+        keep_list,
         homebrew,
+        user_home,
         systemctl: options.systemctl.clone(),
         units,
+        dropin_dirs,
+        desktop_entries,
     }))
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    let absolute = absolute(path);
+    if let Ok(canonical) = fs::canonicalize(&absolute) {
+        return canonical;
+    }
+    // Resolve the nearest existing ancestor so a not-yet-created child is compared against the
+    // real path of the tree it would be created in (macOS `/var` -> `/private/var`, for example).
+    let mut candidate = absolute.as_path();
+    let mut remainder = Vec::new();
+    while let Some(parent) = candidate.parent() {
+        if let Some(name) = candidate.file_name() {
+            remainder.push(name.to_os_string());
+        }
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            let mut resolved = canonical;
+            for part in remainder.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        candidate = parent;
+    }
+    absolute
 }
 
 fn resolve_retain(options: &UninstallOptions, sidecar: &Path) -> Result<PathBuf, UpdateError> {
     if let Some(retain) = &options.retain {
-        let retain = absolute(retain);
+        let retain = canonical_or_absolute(retain);
         let homebrew =
             fs::canonicalize(&options.homebrew).unwrap_or_else(|_| absolute(&options.homebrew));
         if retain.starts_with(&homebrew) {
@@ -303,8 +420,12 @@ fn execute_uninstall_with(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Stop new work first. A missing unit or a stopped timer is not an error.
-    let _ = runner.run(&plan.systemctl, &["stop", "zerodeck-check.timer"]);
+    // Stop new work first. A missing unit or a stopped timer is not an error. `disable` also removes
+    // the enablement symlink so the timer cannot come back after the unit file is deleted.
+    let _ = runner.run(
+        &plan.systemctl,
+        &["disable", "--now", "zerodeck-check.timer"],
+    );
     let _ = runner.run(
         &plan.systemctl,
         &[
@@ -314,6 +435,11 @@ fn execute_uninstall_with(
             "zerodeck-recovery.service",
         ],
     );
+    if runner.is_active(&plan.systemctl, "zerodeck.service")? {
+        return Err(UpdateError::UninstallRefused(
+            "zerodeck.service is still active; stop it and rerun uninstall".to_owned(),
+        ));
+    }
 
     let mut removed_units = 0;
     for unit in &plan.units {
@@ -322,6 +448,12 @@ fn execute_uninstall_with(
         }
     }
     remove_file(&plan.keep_list)?;
+    for directory in &plan.dropin_dirs {
+        remove_tree(directory)?;
+    }
+    for entry in &plan.desktop_entries {
+        remove_file(entry)?;
+    }
     let config_removed = remove_tree(&plan.config_dir)?;
     // A daemon-reload failure must not leave the units half-removed without telling the operator.
     runner.run(&plan.systemctl, &["daemon-reload"])?;
@@ -508,6 +640,7 @@ mod tests {
             config_dir: base.join("config"),
             keep_list: base.join("keep-list.conf"),
             homebrew: homebrew.to_path_buf(),
+            user_home: base.join("user-home"),
             systemctl: PathBuf::from("/bin/fake-systemctl"),
         }
     }
@@ -520,8 +653,23 @@ mod tests {
         fs::create_dir_all(&homebrew).expect("homebrew");
         fs::create_dir_all(dir.0.join("systemd")).expect("systemd");
         fs::create_dir_all(dir.0.join("config")).expect("config");
+        fs::create_dir_all(root.join("generations")).expect("generations marker");
+        fs::create_dir_all(dir.0.join("user-home/.local/share/applications"))
+            .expect("applications");
         for unit in super::MANAGED_UNITS {
             fs::write(dir.0.join("systemd").join(unit), "").expect("unit");
+            fs::create_dir_all(dir.0.join("systemd").join(format!("{unit}.d"))).expect("drop-in");
+        }
+        for name in [
+            "zerodeck-update.desktop",
+            "zerodeck-doctor.desktop",
+            "zerodeck-uninstall.desktop",
+        ] {
+            fs::write(
+                dir.0.join("user-home/.local/share/applications").join(name),
+                "",
+            )
+            .expect("desktop entry");
         }
         fs::write(dir.0.join("config/trusted-root.json"), "{}").expect("config file");
         fs::write(dir.0.join("keep-list.conf"), "").expect("keep list");
@@ -590,9 +738,23 @@ mod tests {
         assert!(!plan.config_dir.exists());
         assert!(!plan.keep_list.exists());
         assert!(!plan.sidecar.exists());
+        for directory in &plan.dropin_dirs {
+            assert!(
+                !directory.exists(),
+                "drop-in remains: {}",
+                directory.display()
+            );
+        }
+        for entry in &plan.desktop_entries {
+            assert!(
+                !entry.exists(),
+                "Desktop entry remains: {}",
+                entry.display()
+            );
+        }
         assert!(homebrew.join("plugin.py").is_file());
         let calls = runner.calls.borrow().join("\n");
-        assert!(calls.contains("stop zerodeck-check.timer"));
+        assert!(calls.contains("disable --now zerodeck-check.timer"));
         assert!(calls.contains("disable --now zerodeck.service zerodeck-recovery.service"));
         assert!(calls.contains("daemon-reload"));
     }
@@ -641,6 +803,73 @@ mod tests {
         ))
         .expect("plan");
         assert!(plan.is_none());
+    }
+
+    #[test]
+    fn refuses_a_directory_that_is_not_a_managed_update_root() {
+        let dir = TempDir::new("unmarked");
+        let root = dir.0.join("root");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("unrelated"), "").expect("file");
+        let error = plan_uninstall(&options(&dir.0, &root, &dir.0.join("homebrew")))
+            .expect_err("an unmarked directory must be refused");
+        assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    #[test]
+    fn refuses_a_config_directory_inside_the_plugin_home() {
+        let (_dir, mut options, _root, homebrew) = managed_fixture("config-overlap");
+        options.config_dir = homebrew.join("config");
+        let error = plan_uninstall(&options).expect_err("config overlap must be refused");
+        assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    #[test]
+    fn refuses_a_keep_list_inside_the_update_root() {
+        let (_dir, mut options, root, _homebrew) = managed_fixture("keep-overlap");
+        options.keep_list = root.join("keep-list.conf");
+        let error = plan_uninstall(&options).expect_err("keep-list overlap must be refused");
+        assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    #[test]
+    fn clears_a_stale_sidecar_when_nothing_remains() {
+        let (_dir, options, root, _homebrew) = managed_fixture("stale-sidecar");
+        let sidecar = super::sidecar_path(&options.root);
+        let intent = serde_json::json!({
+            "schema": 1,
+            "root": root,
+            "retain": null,
+            "created_at": 0,
+        });
+        fs::write(&sidecar, intent.to_string()).expect("intent");
+        fs::remove_dir_all(&root).expect("remove root");
+        fs::remove_dir_all(&options.systemd_dir).expect("remove units");
+        fs::remove_dir_all(&options.config_dir).expect("remove config");
+        fs::remove_file(&options.keep_list).expect("remove keep list");
+        let plan = plan_uninstall(&options).expect("plan");
+        assert!(plan.is_none());
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn does_not_reuse_a_stale_retained_path_after_reinstall() {
+        let (_dir, options, root, _homebrew) = managed_fixture("stale-retain");
+        let sidecar = super::sidecar_path(&options.root);
+        let old_retain = root.with_extension("old");
+        fs::create_dir_all(&old_retain).expect("old retain");
+        let intent = serde_json::json!({
+            "schema": 1,
+            "root": root,
+            "retain": old_retain,
+            "created_at": 0,
+        });
+        fs::write(&sidecar, intent.to_string()).expect("intent");
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert_ne!(plan.retain.as_ref(), Some(&old_retain));
+        assert!(!sidecar.exists());
     }
 
     #[test]

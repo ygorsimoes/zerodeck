@@ -97,6 +97,47 @@ fixture_fake_controller() {
     cat >"${destination}" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
+# Which CLI surface this fake controller exposes. The installer must discover desktop-action
+# capabilities from the installed binary, not from the launcher or channel version (#49).
+capabilities="${FAKE_CONTROLLER_CAPABILITIES-update upgrade update-apply doctor uninstall uninstall-user-home}"
+has() { [[ " ${capabilities} " == *" $1 "* ]]; }
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "Usage: zerodeckctl <COMMAND>"
+    has update && echo "  update"
+    has upgrade && echo "  upgrade"
+    has doctor && echo "  doctor"
+    has uninstall && echo "  uninstall"
+    has backup && echo "  backup"
+    echo "  bootstrap"
+    exit 0
+fi
+if [[ "${1:-}" == "update" && "${2:-}" == "--help" ]]; then
+    has update || exit 2
+    echo "Usage: zerodeckctl update [OPTIONS]"
+    echo "      --channel <CHANNEL>"
+    echo "      --check-only"
+    has update-apply && echo "      --apply"
+    exit 0
+fi
+if [[ "${1:-}" == "upgrade" && "${2:-}" == "--help" ]]; then
+    has upgrade || exit 2
+    echo "Usage: zerodeckctl upgrade [OPTIONS]"
+    echo "      --start"
+    exit 0
+fi
+if [[ "${1:-}" == "doctor" && "${2:-}" == "--help" ]]; then
+    has doctor || exit 2
+    echo "Usage: zerodeckctl doctor [OPTIONS]"
+    echo "      --json"
+    exit 0
+fi
+if [[ "${1:-}" == "uninstall" && "${2:-}" == "--help" ]]; then
+    has uninstall || exit 2
+    echo "Usage: zerodeckctl uninstall [OPTIONS]"
+    echo "      --yes"
+    has uninstall-user-home && echo "      --user-home <DIR>"
+    exit 0
+fi
 root=""
 command=""
 generation=""

@@ -18,6 +18,9 @@ CHECK_ONLY=0
 ALLOW_HTTP=0
 UNINSTALL=0
 RETAIN=""
+# Desktop actions written by this run and the ones the installed controller cannot support.
+MENU_INSTALLED=()
+MENU_UNAVAILABLE=()
 MAX_MANIFEST_BYTES=$((1024 * 1024))
 MAX_SIGNATURE_BYTES=$((64 * 1024))
 MAX_DOWNLOAD_SECONDS=900
@@ -85,6 +88,61 @@ target_home() {
         fi
     fi
     printf '%s' "${HOME}"
+}
+
+controller_path() {
+    printf '%s' "${ZERODECK_INSTALL_CONTROLLER:-/home/.zerodeck/bin/zerodeckctl}"
+}
+
+sudo_prefix() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        printf ''
+    else
+        printf 'sudo '
+    fi
+}
+
+# A desktop entry interpolates the controller path into an Exec line, so only a plain absolute path
+# is accepted there. Anything else (whitespace, quotes, shell metacharacters) falls back to omitting
+# the privileged action instead of writing a line that could run something else.
+desktop_exec_safe() {
+    [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ ]]
+}
+
+# Prints the installed controller's own help text for one subcommand. Only the Clap parser runs:
+# probing never stages, starts, installs or removes anything.
+controller_help() {
+    local controller
+    controller="$(controller_path)"
+    [[ -x "${controller}" ]] || return 1
+    "${controller}" "$@" --help 2>/dev/null
+}
+
+# Capabilities come from the installed controller, not from the launcher or channel version: a new
+# launcher can install an older Stable payload (#49).
+controller_supports() {
+    local help
+    case "$1" in
+        doctor)
+            controller_help doctor >/dev/null || return 1
+            ;;
+        update-apply)
+            help="$(controller_help update)" || return 1
+            grep -q -- '--apply' <<<"${help}" || return 1
+            ;;
+        update-upgrade)
+            controller_help update >/dev/null || return 1
+            help="$(controller_help upgrade)" || return 1
+            grep -q -- '--start' <<<"${help}" || return 1
+            ;;
+        uninstall)
+            controller_help uninstall >/dev/null || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
 }
 
 while [[ $# -gt 0 ]]; do
@@ -292,40 +350,163 @@ confirm_install() {
     [[ "${answer}" =~ ^[Yy]$ ]] || die "cancelled"
 }
 
+# Legacy controllers have no `doctor`. This helper is read-only, runs as the desktop user (never
+# through sudo) and prints the two scopes separately: service/daemon readiness and Steam CEF
+# integration. The auth token stays in memory and is never printed.
+install_diagnostics_helper() {
+    local directory script
+    directory="${XDG_DATA_HOME:-$(target_home)/.local/share}/zerodeck"
+    script="${directory}/zerodeck-diagnostics.sh"
+    desktop_exec_safe "${directory}/x" || return 1
+    mkdir -p "${directory}"
+    cat >"${script}" <<'SCRIPT'
+#!/usr/bin/env bash
+# Read-only ZeroDeck diagnostics for controllers that do not ship `zerodeckctl doctor`.
+set -uo pipefail
+base="${ZERODECK_DIAGNOSTICS_URL:-http://127.0.0.1:1337}"
+section() { printf '\n== %s ==\n' "$1"; }
+bounded() { head -c 4000; }
+
+section "ZeroDeck service"
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl status zerodeck.service --no-pager -l 2>&1 | bounded
+else
+    echo "systemctl is not available"
+fi
+
+section "Recent log (current boot)"
+if command -v journalctl >/dev/null 2>&1; then
+    journalctl -u zerodeck.service -b -n 40 --no-pager 2>&1 | bounded
+else
+    echo "journalctl is not available"
+fi
+
+section "Daemon readiness"
+ready=""
+if command -v curl >/dev/null 2>&1; then
+    token="$(curl -fsS --max-time 3 "${base}/auth/token" 2>/dev/null)" || token=""
+    if [[ -z "${token}" ]]; then
+        echo "the daemon did not answer ${base}/auth/token (not running, or another address/port)"
+    else
+        ready="$(curl -fsS --max-time 3 -H "X-Decky-Auth: ${token}" "${base}/readyz" 2>/dev/null)" || ready=""
+        if [[ -z "${ready}" ]]; then
+            echo "the daemon did not answer /readyz"
+        else
+            printf '%s\n' "${ready}" | bounded
+        fi
+    fi
+else
+    echo "curl is not available"
+fi
+
+section "Steam integration"
+if [[ -n "${ready}" ]]; then
+    token="$(curl -fsS --max-time 3 "${base}/auth/token" 2>/dev/null)" || token=""
+    cef="$(curl -fsS --max-time 3 -H "X-Decky-Auth: ${token}" "${base}/cef/status" 2>/dev/null)" || cef=""
+    if [[ -z "${cef}" ]]; then
+        echo "the daemon did not answer /cef/status (CEF supervisor unavailable)"
+    else
+        printf '%s\n' "${cef}" | bounded
+    fi
+fi
+
+printf '\nA working service does not prove the Steam overlay is mounted.\n'
+printf 'If the panel is still missing, see the Steam Deck guide:\n'
+printf 'https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md\n'
+SCRIPT
+    chmod 0755 "${script}"
+    printf '%s' "${script}"
+}
+
 install_menu_entries() {
-    local applications="${ZERODECK_INSTALL_APPLICATIONS_DIR:-${XDG_DATA_HOME:-$(target_home)/.local/share}/applications}"
+    local applications controller prefix
+    applications="${ZERODECK_INSTALL_APPLICATIONS_DIR:-${XDG_DATA_HOME:-$(target_home)/.local/share}/applications}"
+    controller="$(controller_path)"
+    prefix="$(sudo_prefix)"
+    MENU_INSTALLED=()
+    MENU_UNAVAILABLE=()
     mkdir -p "${applications}"
-    cat >"${applications}/zerodeck-update.desktop" <<'EOF'
-[Desktop Entry]
+
+    write_entry() {
+        printf '%s' "$2" >"${applications}/$1"
+        chmod 0644 "${applications}/$1"
+        MENU_INSTALLED+=("$1")
+    }
+
+    if ! desktop_exec_safe "${controller}"; then
+        warn "the controller path cannot be embedded in a desktop entry: ${controller}"
+        MENU_UNAVAILABLE=(update diagnostics uninstall)
+        info "no privileged desktop actions were written"
+        return 0
+    fi
+
+    if controller_supports update-apply; then
+        write_entry zerodeck-update.desktop "[Desktop Entry]
 Type=Application
 Name=Update ZeroDeck
 Comment=Verify and install the latest signed ZeroDeck release
-Exec=sudo /home/.zerodeck/bin/zerodeckctl update --apply
+Exec=${prefix}${controller} update --apply
 Terminal=true
 Icon=system-software-update
 Categories=System;
-EOF
-    cat >"${applications}/zerodeck-doctor.desktop" <<'EOF'
-[Desktop Entry]
+"
+    elif controller_supports update-upgrade; then
+        # 0.1.1 stages with `update` and activates with `upgrade --start`; both are fixed,
+        # root-owned absolute paths inside one authorized shell.
+        write_entry zerodeck-update.desktop "[Desktop Entry]
+Type=Application
+Name=Update ZeroDeck
+Comment=Verify and install the latest signed ZeroDeck release
+Exec=${prefix}bash -c \"${controller} update && ${controller} upgrade --start\"
+Terminal=true
+Icon=system-software-update
+Categories=System;
+"
+    else
+        MENU_UNAVAILABLE+=(update)
+    fi
+
+    if controller_supports doctor; then
+        write_entry zerodeck-doctor.desktop "[Desktop Entry]
 Type=Application
 Name=ZeroDeck Diagnostics
 Comment=Read-only diagnosis of the ZeroDeck installation
-Exec=sudo /home/.zerodeck/bin/zerodeckctl doctor
+Exec=${prefix}${controller} doctor
 Terminal=true
 Icon=utilities-system-monitor
 Categories=System;
-EOF
-    cat >"${applications}/zerodeck-uninstall.desktop" <<'EOF'
-[Desktop Entry]
+"
+    else
+        local helper
+        if helper="$(install_diagnostics_helper)"; then
+            write_entry zerodeck-doctor.desktop "[Desktop Entry]
+Type=Application
+Name=ZeroDeck Diagnostics
+Comment=Read-only diagnosis of the ZeroDeck installation
+Exec=bash \"${helper}\"
+Terminal=true
+Icon=utilities-system-monitor
+Categories=System;
+"
+        else
+            MENU_UNAVAILABLE+=(diagnostics)
+        fi
+    fi
+
+    if controller_supports uninstall; then
+        write_entry zerodeck-uninstall.desktop "[Desktop Entry]
 Type=Application
 Name=Uninstall ZeroDeck
 Comment=Remove ZeroDeck and keep plugins, settings and data
-Exec=sudo /home/.zerodeck/bin/zerodeckctl uninstall
+Exec=${prefix}${controller} uninstall
 Terminal=true
 Icon=edit-delete
 Categories=System;
-EOF
-    chmod 0644 "${applications}"/zerodeck-*.desktop
+"
+    else
+        MENU_UNAVAILABLE+=(uninstall)
+    fi
+
     info "Desktop menu entries installed in ${applications}"
 }
 
@@ -507,15 +688,33 @@ else
 fi
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
 
+controller="$(controller_path)"
 cat <<EOF
 ${PROGRAM}: ZeroDeck ${version} is installed.
 
+Runtime: the managed generation is installed and the daemon has started.
+Steam:   Gaming Mode overlay availability was not verified by the installer. A running service
+         does not prove that Steam loaded the panel.
+
 Next steps:
-  1. Return to Gaming Mode.
-  2. Press STEAM and open the ZeroDeck button.
-  3. Read the Steam Deck guide if the panel does not appear:
+  1. Restart Steam (or return to Gaming Mode if Steam is not running).
+  2. Press STEAM and open the ZeroDeck panel.
+  3. If it does not appear, run "ZeroDeck Diagnostics" from the Desktop menu and follow
      https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md
 
 Desktop menu:
-  Update ZeroDeck, ZeroDeck Diagnostics and Uninstall ZeroDeck.
 EOF
+for entry in "${MENU_INSTALLED[@]}"; do
+    case "${entry}" in
+        zerodeck-update.desktop) printf '  - Update ZeroDeck\n' ;;
+        zerodeck-doctor.desktop) printf '  - ZeroDeck Diagnostics\n' ;;
+        zerodeck-uninstall.desktop) printf '  - Uninstall ZeroDeck\n' ;;
+    esac
+done
+if [[ "${#MENU_UNAVAILABLE[@]}" -gt 0 ]]; then
+    printf 'Unavailable with the installed controller: %s\n' "${MENU_UNAVAILABLE[*]}"
+fi
+if [[ " ${MENU_UNAVAILABLE[*]} " == *" update "* ]]; then
+    printf 'Update ZeroDeck from the signed channel with:\n'
+    printf '  sudo %s update && sudo %s upgrade --start\n' "${controller}" "${controller}"
+fi

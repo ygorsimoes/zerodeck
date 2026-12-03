@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "channel": "testing",
+  "sequence": 1796309660,
+  "expires": 1804085696,
+  "version": "0.1.2",
+  "build_id": "v0.1.2-268ee8a9c4a65f16232258299505d2113929da75",
+  "tag": "v0.1.2",
+  "manual": {
+    "name": "zerodeck-v0.1.2-linux-x86_64.tar.gz",
+    "digest": "3865dc13ba2df0e3af2456d9b6eaa6ea80819d3508c31e925e6beffa83e4aeb4",
+    "size": 8292774
+  },
+  "managed": {
+    "name": "zerodeck-v0.1.2-linux-x86_64.managed.tar.gz",
+    "digest": "baf5b6c0cc7909cb8910673dff3d5ed8dc80c0baae4bc067d8452feb5651a678",
+    "size": 4770235
+  }
+}

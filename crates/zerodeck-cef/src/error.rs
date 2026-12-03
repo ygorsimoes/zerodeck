@@ -43,3 +43,15 @@ pub enum CefError {
     #[error("invalid CDP response: {0}")]
     CdpResponse(String),
 }
+
+impl CefError {
+    /// Whether this discovery failure ran out of time rather than being refused immediately.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::CdpTimeout => true,
+            Self::Http(error) => error.is_timeout(),
+            _ => false,
+        }
+    }
+}

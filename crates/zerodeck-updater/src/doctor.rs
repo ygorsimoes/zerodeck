@@ -631,6 +631,22 @@ fn cef_next_action(code: &str) -> Option<&'static str> {
         "debugger_unavailable" => Some(
             "start Steam, then confirm the local debugger is reachable on 127.0.0.1:8080 and reopen the panel",
         ),
+        "debugger_timeout" => {
+            Some("Steam's debugger did not answer; wait for Steam to finish starting, then retry")
+        }
+        "no_eligible_context" => {
+            Some("Steam is reachable but its GamepadUI context is not; open Gaming Mode and retry")
+        }
+        "steam_not_running" => Some("start Steam, then reopen the panel"),
+        "marker_absent" => Some(
+            "CEF remote debugging is not enabled; rerun the installer with Steam debugging enabled or set it in Steam's developer settings",
+        ),
+        "marker_present" => Some(
+            "CEF remote debugging is enabled; fully restart Steam if the debugger is still unreachable",
+        ),
+        "marker_unknown" => Some(
+            "the Steam root could not be identified; confirm which Steam client and user profile are in use",
+        ),
         "context_gone" => Some("wait for the Gaming Mode UI, then open the panel again"),
         "bootstrap_failed" => {
             Some("restart Steam and reopen the panel; repeated failures consume the attempt budget")

@@ -206,6 +206,10 @@ impl Phase {
 pub(crate) enum CefReasonCode {
     /// The local CDP endpoint could not be reached or answered unusably.
     DebuggerUnavailable,
+    /// The local CDP endpoint did not answer before the discovery deadline.
+    DebuggerTimeout,
+    /// Steam answered but exposed no eligible `GamepadUI` target.
+    NoEligibleContext,
     /// The `GamepadUI` context that was in use disappeared.
     ContextGone,
     /// The injected bundle reported that it could not start.
@@ -226,6 +230,8 @@ impl CefReasonCode {
     fn as_str(self) -> &'static str {
         match self {
             Self::DebuggerUnavailable => "debugger_unavailable",
+            Self::DebuggerTimeout => "debugger_timeout",
+            Self::NoEligibleContext => "no_eligible_context",
             Self::ContextGone => "context_gone",
             Self::BootstrapFailed => "bootstrap_failed",
             Self::ConfirmationTimeout => "confirmation_timeout",
@@ -466,13 +472,25 @@ impl CefMachine {
     }
 
     pub(crate) fn on_discovery_error(&mut self, error: &str, now: Instant) {
+        self.on_discovery_failure(error, CefReasonCode::DebuggerUnavailable, now);
+    }
+
+    pub(crate) fn on_discovery_timeout(&mut self, error: &str, now: Instant) {
+        self.on_discovery_failure(error, CefReasonCode::DebuggerTimeout, now);
+    }
+
+    fn on_discovery_failure(&mut self, error: &str, code: CefReasonCode, now: Instant) {
         if self.phase == Phase::Incompatible {
             // Keep the runtime diagnosis; a transient debugger error must not replace it.
             self.next_probe_at = Some(now + self.timing.poll_interval);
             return;
         }
-        self.reason = Some(format!("Steam CEF debugger unavailable: {error}"));
-        self.reason_code = Some(CefReasonCode::DebuggerUnavailable);
+        let label = match code {
+            CefReasonCode::DebuggerTimeout => "Steam CEF debugger timed out",
+            _ => "Steam CEF debugger unavailable",
+        };
+        self.reason = Some(format!("{label}: {error}"));
+        self.reason_code = Some(code);
         match self.phase {
             Phase::WaitingForSteam | Phase::Active | Phase::Bootstrapping => {
                 self.next_discovery_at = now + self.timing.poll_interval;
@@ -511,8 +529,13 @@ impl CefMachine {
                 self.next_probe_at = None;
                 self.confirm_deadline = None;
             } else if self.phase == Phase::WaitingForSteam {
-                self.reason = None;
-                self.reason_code = None;
+                // `/json` answered, so the debugger is reachable but this client exposes no target
+                // this loader can attach to. This is an expected prerequisite, not an injection
+                // failure: it never consumes the failure budget.
+                self.reason = Some(
+                    "Steam is reachable but no eligible GamepadUI context is available".to_owned(),
+                );
+                self.reason_code = Some(CefReasonCode::NoEligibleContext);
             }
             self.next_discovery_at = now + self.timing.poll_interval;
             return;
@@ -913,6 +936,27 @@ mod tests {
         assert_eq!(status.state, Phase::Active.as_str());
         assert!(status.reason.is_some());
         assert_eq!(status.reason_code.as_deref(), Some("debugger_unavailable"));
+    }
+
+    #[test]
+    fn discovery_timeout_has_its_own_reason_code() {
+        let now = Instant::now();
+        let mut machine = machine();
+        machine.on_discovery_timeout("request timed out", now);
+        let status = machine.status(now);
+        assert_eq!(status.reason_code.as_deref(), Some("debugger_timeout"));
+        assert_eq!(status.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_reachable_debugger_without_an_eligible_target_is_reported() {
+        let now = Instant::now();
+        let mut machine = machine();
+        machine.on_tabs(&[], now);
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::WaitingForSteam.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("no_eligible_context"));
+        assert_eq!(status.consecutive_failures, 0);
     }
 
     #[test]

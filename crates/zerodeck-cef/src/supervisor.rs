@@ -158,6 +158,14 @@ impl CefSupervisor {
         self.publish();
     }
 
+    pub(crate) fn on_discovery_timeout(&self, error: &str) {
+        {
+            let mut machine = self.machine();
+            machine.on_discovery_timeout(error, Instant::now());
+        }
+        self.publish();
+    }
+
     pub(crate) fn on_injection_result(&self, result: Result<(), CefError>) {
         {
             let mut machine = self.machine();
@@ -241,6 +249,9 @@ pub fn spawn_supervisor(driver: Arc<dyn CefDriver>, supervisor: Arc<CefSuperviso
                     };
                     match result {
                         Ok(tabs) => supervisor.on_tabs(&tabs),
+                        Err(err) if err.is_timeout() => {
+                            supervisor.on_discovery_timeout(&err.to_string());
+                        }
                         Err(err) => supervisor.on_discovery_error(&err.to_string()),
                     }
                 }

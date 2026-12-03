@@ -209,6 +209,7 @@ test('diagnostics report SteamOS, the Steam client and an unsupported ESM client
         os: { id: 'steamos', version_id: '3.9.5', build_id: '20261023.100' },
         client_channel: 'beta',
         client_running: true,
+        cef_marker: 'absent',
       },
       steamStrategy: 'esm',
       now: 1_700_000_100_000,
@@ -216,6 +217,7 @@ test('diagnostics report SteamOS, the Steam client and an unsupported ESM client
   );
   assert.match(html, /Sistema: SteamOS 3\.9\.5 \(20261023\.100\)/);
   assert.match(html, /Cliente Steam: beta · em execução/);
+  assert.match(html, /Depuração CEF: desativada/);
   assert.match(html, /Integração Steam: active · esm/);
   assert.match(html, /ES modules nativos/);
 });

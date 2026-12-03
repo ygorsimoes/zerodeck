@@ -204,6 +204,25 @@ directory (`ZERODECK_FRONTEND_DIR`). Set `CHROME_PATH` to select a browser; with
 exits `77` with `skipped:` and must not be recorded as a pass. The harness is a browser check, not a
 Steam client check: ESM bootstrap and native QAM still require physical-device evidence.
 
+### Packaged Playwright suite
+
+`frontend/e2e/specs/` contains Playwright tests for the same packaged page: mount, fixture worker RPC,
+close/reopen with a single host, and the production bundle routes. They are deliberately not a dev
+server test:
+
+```bash
+# once, or in CI before the run
+pnpm --dir frontend exec playwright install chromium
+
+just browser-smoke   # prepare the daemon with e2e assets as above
+just browser-e2e http://127.0.0.1:1337
+```
+
+`ZERODECK_E2E_URL` selects the daemon; traces and video stay off until a redaction check for auth
+tokens and payloads exists. The suite is not yet a required CI job: it needs a packaged daemon with
+the e2e assets and a pinned Chromium target. Failure screenshots go to `frontend/test-results/`,
+which is git-ignored.
+
 ## Optional on-device checks
 
 The VM gate cannot show SteamOS-specific behavior, and it does not need to: physical validation is

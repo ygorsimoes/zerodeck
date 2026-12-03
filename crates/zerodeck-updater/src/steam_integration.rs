@@ -88,9 +88,14 @@ pub enum MarkerChange {
     Retained(String),
 }
 
-/// Existing native Steam roots for `home`, in detection order.
+/// Existing native Steam roots for `home`, deduplicated after resolving symlinks.
+///
+/// A stock deck commonly has `~/.steam/steam` as a symlink into `~/.local/share/Steam`. Treating
+/// both names as two clients would make every install ambiguous, so the canonical root is the
+/// identity.
 #[must_use]
 pub fn steam_roots(home: &Path) -> Vec<PathBuf> {
+    let mut seen = std::collections::BTreeSet::new();
     [
         home.join(".steam/steam"),
         home.join(".local/share/Steam"),
@@ -98,6 +103,8 @@ pub fn steam_roots(home: &Path) -> Vec<PathBuf> {
     ]
     .into_iter()
     .filter(|root| root.is_dir())
+    .filter_map(|root| fs::canonicalize(root).ok())
+    .filter(|root| seen.insert(root.clone()))
     .collect()
 }
 
@@ -165,6 +172,15 @@ pub fn enable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
             "no native Steam root was found; start Steam once, then retry",
         ));
     };
+    let canonical_home = fs::canonicalize(home).map_err(|source| UpdateError::Io {
+        path: home.to_path_buf(),
+        source,
+    })?;
+    if !root.starts_with(&canonical_home) {
+        return Err(integration_error(
+            "the detected Steam root resolves outside the user's home; refusing to write",
+        ));
+    }
     if probe_debugger() {
         return Ok(MarkerChange::Unchanged);
     }
@@ -407,6 +423,27 @@ mod tests {
             inspect_with_debugger(&home.0, true),
             SteamPrerequisite::DebuggerReachable
         );
+    }
+
+    #[test]
+    fn a_symlinked_steam_root_is_one_client_and_can_be_enabled() {
+        let home = TempHome::new("symlink-root");
+        let real = home.0.join(".local/share/Steam");
+        fs::create_dir_all(&real).expect("real root");
+        fs::create_dir_all(home.0.join(".steam")).expect("steam parent");
+        std::os::unix::fs::symlink(&real, home.0.join(".steam/steam")).expect("root link");
+
+        let change = enable_marker(&home.0).expect("enable through a symlinked root");
+        assert!(matches!(change, MarkerChange::Created(_)));
+        assert_eq!(
+            inspect_with_debugger(&home.0, false),
+            SteamPrerequisite::MarkerPresent
+        );
+        assert!(real.join(CEF_MARKER).is_file());
+        assert!(matches!(
+            disable_marker(&home.0).expect("disable"),
+            MarkerChange::Removed
+        ));
     }
 
     #[test]

@@ -1517,7 +1517,7 @@ async fn run_preview_install(
     let verified = verify_preview_archive(archive, &preview)?;
     let release = preview_release(&preview)?;
     let state = state_store(root);
-    if state.read()?.preview.is_some() && !replace {
+    if !check && state.read()?.preview.is_some() && !replace {
         return Err(UpdateError::PreviewRejected(
             "a preview is already active; pass --replace to switch builds or run `preview leave` first"
                 .to_owned(),

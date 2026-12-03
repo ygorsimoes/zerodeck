@@ -21,6 +21,8 @@ RETAIN=""
 # Desktop actions written by this run and the ones the installed controller cannot support.
 MENU_INSTALLED=()
 MENU_UNAVAILABLE=()
+# `~/.local/bin/zerodeck` when this run created (or already owned) it.
+USER_COMMAND=""
 MAX_MANIFEST_BYTES=$((1024 * 1024))
 MAX_SIGNATURE_BYTES=$((64 * 1024))
 MAX_DOWNLOAD_SECONDS=900
@@ -510,6 +512,58 @@ Categories=System;
     info "Desktop menu entries installed in ${applications}"
 }
 
+# The public command is a user-level link to the verified root-owned controller. It is a
+# convenience, not a trust anchor: a missing path or the exact same link is the only thing this
+# replaces, and uninstall removes it only while it still resolves to the managed controller.
+install_user_command() {
+    local directory link target owner
+    directory="${ZERODECK_INSTALL_USER_BIN_DIR:-${XDG_BIN_HOME:-$(target_home)/.local/bin}}"
+    link="${directory}/zerodeck"
+    target="$(controller_path)"
+    if ! desktop_exec_safe "${target}"; then
+        warn "not publishing zerodeck: unusable controller path ${target}"
+        return 1
+    fi
+    [[ -x "${target}" ]] || {
+        warn "not publishing zerodeck: ${target} is not executable"
+        return 1
+    }
+    # The production controller is root-owned. Tests and redirected installs opt out explicitly.
+    if [[ -z "${ZERODECK_INSTALL_CONTROLLER:-}" ]]; then
+        owner="$(stat -c '%u' "${target}" 2>/dev/null || stat -f '%u' "${target}" 2>/dev/null || echo unknown)"
+        [[ "${owner}" == "0" ]] || {
+            warn "not publishing zerodeck: ${target} is not owned by root (uid ${owner})"
+            return 1
+        }
+    fi
+    if [[ -d "${directory}" ]]; then
+        owner="$(stat -c '%u' "${directory}" 2>/dev/null || stat -f '%u' "${directory}" 2>/dev/null || echo unknown)"
+        [[ "${owner}" == "$(id -u)" ]] || {
+            warn "not writing ${link}: ${directory} is not owned by this user"
+            return 1
+        }
+    fi
+    mkdir -p "${directory}"
+    if [[ -L "${link}" ]]; then
+        if [[ "$(readlink "${link}")" == "${target}" ]]; then
+            USER_COMMAND="${link}"
+            return 0
+        fi
+        warn "not replacing an existing zerodeck link: ${link} -> $(readlink "${link}")"
+        return 1
+    fi
+    if [[ -e "${link}" ]]; then
+        warn "not replacing an existing zerodeck command: ${link}"
+        return 1
+    fi
+    ln -s "${target}" "${link}" || {
+        warn "cannot create the zerodeck link at ${link}"
+        return 1
+    }
+    USER_COMMAND="${link}"
+    info "Public command installed: ${link} -> ${target}"
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
     controller="/home/.zerodeck/bin/zerodeckctl"
     [[ -x "${controller}" ]] || die "no managed ZeroDeck installation was found at ${controller}"
@@ -687,6 +741,7 @@ else
     sudo bash /dev/stdin "${bootstrap_args[@]}" <"${wrapper}/bootstrap.sh"
 fi
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
+install_user_command || true
 
 controller="$(controller_path)"
 cat <<EOF
@@ -711,6 +766,17 @@ for entry in "${MENU_INSTALLED[@]}"; do
         zerodeck-uninstall.desktop) printf '  - Uninstall ZeroDeck\n' ;;
     esac
 done
+if [[ -n "${USER_COMMAND}" ]]; then
+    printf '\nPublic command: %s\n' "${USER_COMMAND}"
+    case ":${PATH}:" in
+        *":$(dirname "${USER_COMMAND}"):"*) ;;
+        *)
+            printf 'It is not on PATH in this session. Open a new terminal, or add:\n'
+            printf '  export PATH="%s:$PATH"\n' "$(dirname "${USER_COMMAND}")"
+            ;;
+    esac
+    printf 'The absolute controller path keeps working if the link is removed:\n  %s\n' "${controller}"
+fi
 if [[ "${#MENU_UNAVAILABLE[@]}" -gt 0 ]]; then
     printf 'Unavailable with the installed controller: %s\n' "${MENU_UNAVAILABLE[*]}"
 fi

@@ -100,6 +100,26 @@ The hashes must come from the release page or another trusted source, not from t
 alone. The full asset and refusal contract is in the
 [release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
 
+## The `zerodeck` command
+
+The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
+Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
+installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
+the absolute fallback.
+
+The link is a convenience, not a privilege grant:
+
+| Command | Needs `sudo`? | Effect |
+|---|---|---|
+| `zerodeck status`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
+| `zerodeck update --check` | Yes | Verifies the signed channel and records the result; it writes verification state. |
+| `zerodeck update`, `zerodeck rollback` | Yes | Stages or activates a generation. |
+| `zerodeck uninstall` | Yes | Removes managed files and keeps plugins, settings and data. |
+
+`uninstall` removes the link only while it still resolves to the managed controller. A link or file
+you created yourself is left alone, and the absolute path
+`/home/.zerodeck/bin/zerodeckctl` keeps working if the link is removed.
+
 ## Open it in Gaming Mode
 
 1. Return to Gaming Mode.

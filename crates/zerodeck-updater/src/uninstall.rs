@@ -54,6 +54,11 @@ pub struct UninstallPlan {
     pub units: Vec<PathBuf>,
     pub dropin_dirs: Vec<PathBuf>,
     pub desktop_entries: Vec<PathBuf>,
+    /// `~/.local/bin/zerodeck` when it still resolves to this installation's controller.
+    ///
+    /// The reminder is a convenience link, never a trust anchor: a user-created file or a link to
+    /// something else is preserved.
+    pub user_command: Option<PathBuf>,
 }
 
 /// Result of executing a plan.
@@ -238,6 +243,18 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         }
     }
 
+    let user_command = user_home.join(".local/bin/zerodeck");
+    let user_command_is_managed = || {
+        let is_link = fs::symlink_metadata(&user_command)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        match (&root, is_link) {
+            (Some(root), true) => fs::canonicalize(&user_command)
+                .is_ok_and(|target| target == root.join("bin/zerodeckctl")),
+            _ => false,
+        }
+    };
+    let user_command = user_command_is_managed().then_some(user_command);
+
     let has_units = units.iter().any(|unit| unit.exists());
     let has_config = config_dir.exists() || keep_list.exists();
     let sidecar = sidecar_path(&options.root);
@@ -276,6 +293,7 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         units,
         dropin_dirs,
         desktop_entries,
+        user_command,
     }))
 }
 
@@ -453,6 +471,9 @@ fn execute_uninstall_with(
     }
     for entry in &plan.desktop_entries {
         remove_file(entry)?;
+    }
+    if let Some(user_command) = &plan.user_command {
+        remove_file(user_command)?;
     }
     let config_removed = remove_tree(&plan.config_dir)?;
     // A daemon-reload failure must not leave the units half-removed without telling the operator.
@@ -757,6 +778,42 @@ mod tests {
         assert!(calls.contains("disable --now zerodeck-check.timer"));
         assert!(calls.contains("disable --now zerodeck.service zerodeck-recovery.service"));
         assert!(calls.contains("daemon-reload"));
+    }
+
+    #[test]
+    fn removes_the_installer_owned_user_command() {
+        let (_dir, options, root, _homebrew) = managed_fixture("user-command");
+        // The plan canonicalizes `user_home`; resolve the parent so both sides name the same path.
+        fs::create_dir_all(options.user_home.join(".local/bin")).expect("user bin");
+        let bin = fs::canonicalize(options.user_home.join(".local/bin")).expect("resolved bin");
+        fs::create_dir_all(root.join("bin")).expect("controller dir");
+        let controller = root.join("bin/zerodeckctl");
+        fs::write(&controller, "").expect("controller");
+        let link = bin.join("zerodeck");
+        std::os::unix::fs::symlink(&controller, &link).expect("installer link");
+
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert_eq!(plan.user_command.as_deref(), Some(link.as_path()));
+        execute_uninstall(&plan, &RecordingRunner::default()).expect("execute");
+        assert!(!link.exists());
+    }
+
+    #[test]
+    fn preserves_a_user_created_user_command() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("user-command-owned");
+        fs::create_dir_all(options.user_home.join(".local/bin")).expect("user bin");
+        let bin = fs::canonicalize(options.user_home.join(".local/bin")).expect("resolved bin");
+        let link = bin.join("zerodeck");
+        fs::write(&link, "#!/bin/sh\necho mine\n").expect("user file");
+
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert!(plan.user_command.is_none());
+        execute_uninstall(&plan, &RecordingRunner::default()).expect("execute");
+        assert!(link.is_file(), "a user-owned command was removed");
     }
 
     #[test]

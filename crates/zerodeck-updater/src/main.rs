@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
@@ -223,7 +223,23 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    // `~/.local/bin/zerodeck` is a link to this binary. Help and usage should show the name the
+    // user invoked, while `zerodeckctl` stays the administrative contract used by systemd and docs.
+    let invoked = std::env::args_os()
+        .next()
+        .and_then(|path| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "zerodeckctl".to_owned());
+    let name = if invoked == "zerodeck" {
+        "zerodeck"
+    } else {
+        "zerodeckctl"
+    };
+    let matches = Cli::command().name(name).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Err(error) = run(cli).await {
         eprintln!("zerodeckctl: {error}");
         std::process::exit(exit_code(&error));
@@ -1162,6 +1178,18 @@ mod tests {
         ));
         assert!(requests.read_optional().expect("read").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_public_link_shows_the_invoked_name() {
+        use clap::CommandFactory as _;
+
+        let help = super::Cli::command()
+            .name("zerodeck")
+            .render_help()
+            .to_string();
+        assert!(help.contains("zerodeck"), "{help}");
+        assert!(!help.contains("zerodeckctl"), "{help}");
     }
 
     #[test]

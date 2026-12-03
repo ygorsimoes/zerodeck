@@ -233,6 +233,7 @@ export ZERODECK_TEST_READY_PORT
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${test_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${test_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/install.log" 2>&1
@@ -261,6 +262,15 @@ grep -q "zerodeckctl doctor" "${test_base}/applications/zerodeck-doctor.desktop"
 grep -q "zerodeckctl uninstall" "${test_base}/applications/zerodeck-uninstall.desktop" || {
     echo "the Uninstall entry did not use the controller's uninstall capability" >&2; exit 1;
 }
+[[ -L "${test_base}/user-bin/zerodeck" ]] || {
+    echo "the installer did not publish the public zerodeck command" >&2; exit 1;
+}
+[[ "$(readlink "${test_base}/user-bin/zerodeck")" == "${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" ]] || {
+    echo "the public zerodeck command does not point at the managed controller" >&2; exit 1;
+}
+grep -q "Public command installed" "${tmp}/install.log" || {
+    echo "the installer did not report the public command" >&2; exit 1;
+}
 if compgen -G "${tmp}/install-tmp/zerodeck-install.*" >/dev/null; then
     echo "the successful installer left a temporary directory behind" >&2
     exit 1
@@ -278,6 +288,7 @@ export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-legacy.log"
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-legacy" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${legacy_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${legacy_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${legacy_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/legacy-install.log" 2>&1
@@ -309,6 +320,10 @@ grep -q "Unavailable with the installed controller: uninstall" "${tmp}/legacy-in
 # ── An unrecognised controller gets no privileged desktop actions at all ──────────────────────
 unknown_base="${tmp}/unknown-base"
 mkdir -p "${unknown_base}" "${tmp}/install-tmp-unknown"
+# A user-owned command at the target name must never be replaced, even when capabilities are
+# unknown; the installer reports it instead.
+mkdir -p "${unknown_base}/user-bin"
+printf '#!/bin/sh\necho mine\n' >"${unknown_base}/user-bin/zerodeck"
 FAKE_CONTROLLER_CAPABILITIES=""
 export FAKE_CONTROLLER_CAPABILITIES
 export ZERODECK_TEST_BASE="${unknown_base}"
@@ -316,6 +331,7 @@ export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-unknown.log"
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-unknown" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${unknown_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${unknown_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${unknown_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/unknown-install.log" 2>&1
@@ -331,6 +347,14 @@ grep -q "Unavailable with the installed controller: update uninstall" "${tmp}/un
     echo "the installer did not report the omitted privileged actions" >&2
     cat "${tmp}/unknown-install.log" >&2
     exit 1
+}
+grep -q "not replacing an existing zerodeck command" "${tmp}/unknown-install.log" || {
+    echo "the installer did not report the preserved user command" >&2
+    cat "${tmp}/unknown-install.log" >&2
+    exit 1
+}
+grep -q 'echo mine' "${unknown_base}/user-bin/zerodeck" || {
+    echo "the installer replaced a user-owned zerodeck command" >&2; exit 1;
 }
 unset FAKE_CONTROLLER_CAPABILITIES
 

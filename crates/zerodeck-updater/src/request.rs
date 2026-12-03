@@ -50,6 +50,9 @@ pub struct ApplyRequest {
     /// Durable preview session carried into activation.
     #[serde(default)]
     pub preview: Option<PreviewSession>,
+    /// Whether a successful activation leaves the active preview session.
+    #[serde(default)]
+    pub preview_exit: bool,
     /// Whether the operator explicitly authorized starting a stopped service.
     #[serde(default)]
     pub start_service: bool,
@@ -71,6 +74,27 @@ impl ApplyRequest {
             expected_active,
             release: Some(release),
             preview: None,
+            preview_exit: false,
+            start_service,
+        }
+    }
+
+    /// Creates a request to leave an active preview for a freshly verified channel release.
+    #[must_use]
+    pub fn upgrade_exit_preview(
+        release: AuthorizedRelease,
+        expected_active: Option<GenerationId>,
+        start_service: bool,
+    ) -> Self {
+        Self {
+            schema: APPLY_REQUEST_SCHEMA,
+            id: Uuid::new_v4(),
+            kind: ApplyKind::Upgrade,
+            generation: release.digest.clone(),
+            expected_active,
+            release: Some(release),
+            preview: None,
+            preview_exit: true,
             start_service,
         }
     }
@@ -91,6 +115,7 @@ impl ApplyRequest {
             expected_active,
             release: Some(release),
             preview: Some(session),
+            preview_exit: false,
             start_service,
         }
     }
@@ -106,6 +131,7 @@ impl ApplyRequest {
             expected_active,
             release: None,
             preview: None,
+            preview_exit: false,
             start_service: false,
         }
     }
@@ -152,9 +178,14 @@ impl ApplyRequest {
                     }
                     (_, None) => {}
                 }
+                if self.preview_exit && self.kind != ApplyKind::Upgrade {
+                    return Err(UpdateError::InvalidApplyRequest(
+                        "only an upgrade request can leave a preview".to_owned(),
+                    ));
+                }
             }
             ApplyKind::Rollback => {
-                if self.preview.is_some() {
+                if self.preview.is_some() || self.preview_exit {
                     return Err(UpdateError::InvalidApplyRequest(
                         "a rollback request must not carry a preview session".to_owned(),
                     ));

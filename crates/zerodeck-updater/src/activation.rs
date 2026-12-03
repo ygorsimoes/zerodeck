@@ -366,6 +366,7 @@ pub async fn apply_pending_with(
         start_attempted: false,
         rollback_target: None,
         preview: request.preview.clone(),
+        preview_exit: request.preview_exit,
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -567,6 +568,7 @@ fn offline_rollback(
         start_attempted: false,
         rollback_target: None,
         preview: None,
+        preview_exit: false,
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;

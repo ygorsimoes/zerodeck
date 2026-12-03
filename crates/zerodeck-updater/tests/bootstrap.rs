@@ -121,6 +121,7 @@ fn bootstrap_refuses_a_pending_activation_before_touching_state() {
         start_attempted: false,
         rollback_target: None,
         preview: None,
+        preview_exit: false,
     });
     state_store(&dir.0).write(&state).expect("seed pending");
     let before = fs::read(state_store(&dir.0).path()).expect("read state bytes");
@@ -194,6 +195,7 @@ fn bootstrap_refuses_an_unconsumed_apply_request() {
         generation: generation.clone(),
         release: None,
         preview: None,
+        preview_exit: false,
         expected_active: None,
         start_service: false,
     };

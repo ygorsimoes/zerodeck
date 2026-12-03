@@ -1801,6 +1801,7 @@ async fn malformed_apply_requests_are_rejected_without_stopping() {
         expected_active: Some(previous.clone()),
         release: None,
         preview: None,
+        preview_exit: false,
         start_service: true,
     };
     fs::write(
@@ -2239,6 +2240,7 @@ async fn duplicate_pending_transaction_is_rejected_without_touching_the_service(
             start_attempted: true,
             rollback_target: None,
             preview: None,
+            preview_exit: false,
         }),
         ..UpdateState::new()
     });
@@ -2519,6 +2521,7 @@ fn recover_discards_a_stale_request_only_without_a_pending_transaction() {
         expected_active: None,
         release: None,
         preview: None,
+        preview_exit: false,
         start_service: false,
     };
     requests.write(&request).expect("seed stale request");
@@ -2548,6 +2551,7 @@ fn recover_discards_a_stale_request_only_without_a_pending_transaction() {
         start_attempted: false,
         rollback_target: None,
         preview: None,
+        preview_exit: false,
     });
     state.write(&pending_state).expect("write pending state");
     requests.write(&request).expect("seed request");
@@ -2857,6 +2861,7 @@ async fn first_install_pre_start_interruption_does_not_quarantine() {
             start_attempted: false,
             rollback_target: None,
             preview: None,
+            preview_exit: false,
         }),
         ..UpdateState::new()
     });

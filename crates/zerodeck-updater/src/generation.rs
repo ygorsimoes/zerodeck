@@ -653,6 +653,7 @@ mod tests {
                 start_attempted: true,
                 rollback_target: None,
                 preview: None,
+                preview_exit: false,
             }),
             ..UpdateState::new()
         };

@@ -106,13 +106,20 @@ authorization, and the normal downgrade checks do not apply to it. The signed ch
 never rewritten by entering a preview.
 
 ```bash
+# Restore the retained pre-preview anchor without network access.
 zerodeckctl preview leave --offline --yes
+
+# Or select the freshest signed Stable/Testing release, even if it is numerically older.
+zerodeckctl preview leave --channel stable --yes
 ```
 
-This restores the retained pre-preview anchor without network access. Confirming the anchor clears
-the session. Leaving to a freshly verified channel is not enabled in this build: `preview leave`
-requires `--offline`, and users who want to follow Stable again should leave offline and then run a
-normal update.
+Offline leave restores the anchor without network access. Channel leave verifies the freshest signed
+release for that channel and activates it through the normal apply path; the downgrade guard is
+relaxed only for this explicit leave transition, and normal `update` keeps enforcing downgrade and
+version-reuse rules afterwards. Confirming either transition clears the session.
+
+The channel-leave path is implemented but not yet exercised by a VM scenario; the offline path and
+session lifecycle are covered by the activation tests.
 
 A failed preview trial is rolled back by the existing activation quarantine/recovery path; the
 session record is only written when the candidate confirms. Descriptors expire, and an expired

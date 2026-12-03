@@ -330,14 +330,20 @@ enum PreviewCommand {
         #[arg(long)]
         start: bool,
     },
-    /// Leave an active preview and restore the pre-preview anchor offline.
+    /// Leave an active preview: restore the anchor offline or select a fresh channel release.
     Leave {
         /// Restore the retained pre-preview generation without network access.
         #[arg(long)]
         offline: bool,
+        /// Select and activate the freshest signed release of this channel (may be older).
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"]))]
+        channel: Option<String>,
         /// Confirm leaving the preview (required).
         #[arg(long)]
         yes: bool,
+        /// Start a stopped managed service as part of the activation.
+        #[arg(long)]
+        start: bool,
     },
 }
 
@@ -463,9 +469,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 )
                 .await
             }
-            PreviewCommand::Leave { offline, yes } => {
-                run_preview_leave(&cli.root, offline, yes).await
-            }
+            PreviewCommand::Leave {
+                offline,
+                channel,
+                yes,
+                start,
+            } => run_preview_leave(&cli.root, offline, channel.as_deref(), yes, start).await,
         },
         Command::Logs { follow, lines } => run_logs(follow, lines),
         Command::Completions { shell } => {
@@ -1261,18 +1270,117 @@ async fn run_preview_install(
     start_apply_and_report(&state, &request.generation).await
 }
 
-async fn run_preview_leave(root: &Path, offline: bool, yes: bool) -> Result<(), UpdateError> {
-    if !offline {
-        return Err(UpdateError::PreviewRejected(
-            "leaving to a channel is not enabled in this build; use `preview leave --offline`"
-                .to_owned(),
-        ));
-    }
+/// Stages the freshest signed release of `channel` without the installed-version downgrade guard.
+///
+/// Only an explicit `preview leave --channel` path may select a numerically older release; the
+/// normal update path keeps enforcing downgrade and version-reuse rules.
+async fn stage_channel_for_leave(
+    root: &Path,
+    channel: Channel,
+) -> Result<Option<(AuthorizedRelease, GenerationId)>, UpdateError> {
+    let store = GenerationStore::new(root)?;
+    let state = state_store(root);
+    let guard = acquire_maintenance_exclusive(&store)?;
+    store.sweep()?;
+    let metadata_url = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
+    let targets_url = environment_url("ZERODECK_UPDATE_TARGETS_URL")?;
+    let trusted_root_path = update_setting("ZERODECK_UPDATE_TRUSTED_ROOT")?;
+    let trusted_root = fs::read(&trusted_root_path).map_err(|source| UpdateError::Io {
+        path: PathBuf::from(&trusted_root_path),
+        source,
+    })?;
+    let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
+    let policy = SelectionPolicy::new(crate_version())
+        .with_channel(channel)
+        .with_prereleases(channel == Channel::Testing)
+        .with_quarantined(state.read()?.quarantined);
+    let Some(release) = catalog.candidate(&policy)? else {
+        return Ok(None);
+    };
+    let digest = stage_release(&release, &store).await?;
+    store.verify_generation(&digest)?;
+    drop(guard);
+    Ok(Some((release, digest)))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the offline and channel leave plans share validation and are one user-facing flow"
+)]
+async fn run_preview_leave(
+    root: &Path,
+    offline: bool,
+    channel: Option<&str>,
+    yes: bool,
+    start: bool,
+) -> Result<(), UpdateError> {
     if !yes {
         return Err(UpdateError::PreviewRejected(
             "refusing to leave the preview without --yes".to_owned(),
         ));
     }
+    match (offline, channel) {
+        (true, None) | (false, Some(_)) => {}
+        (true, Some(_)) => {
+            return Err(UpdateError::PreviewRejected(
+                "choose either --offline or --channel, not both".to_owned(),
+            ));
+        }
+        (false, None) => {
+            return Err(UpdateError::PreviewRejected(
+                "choose --offline or --channel stable|testing".to_owned(),
+            ));
+        }
+    }
+    if let Some(channel) = channel {
+        let channel = Channel::parse(channel)
+            .ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
+        let (store, state, service) = open_runtime(root)?;
+        {
+            let _guard = acquire_maintenance_exclusive(&store)?;
+            if state.read()?.preview.is_none() {
+                return Err(UpdateError::PreviewRejected(
+                    "no preview is active".to_owned(),
+                ));
+            }
+        }
+        let Some((release, digest)) = stage_channel_for_leave(root, channel).await? else {
+            println!(
+                "zerodeckctl: no newer {} release is available; the preview is still active",
+                channel_name(channel)
+            );
+            return Ok(());
+        };
+        let request = {
+            let _guard = acquire_maintenance_exclusive(&store)?;
+            let persisted = state.read()?;
+            if persisted.preview.is_none() {
+                return Err(UpdateError::PreviewRejected(
+                    "no preview is active".to_owned(),
+                ));
+            }
+            if persisted.pending.is_some() {
+                return Err(UpdateError::DuplicateTransaction);
+            }
+            let requests = ApplyRequestStore::for_state(&state);
+            if requests.read_optional()?.is_some() {
+                return Err(UpdateError::RequestPending);
+            }
+            if !service.is_active().await? && !start {
+                return Err(UpdateError::StartRequired);
+            }
+            let current = store.current_reference()?;
+            let request = ApplyRequest::upgrade_exit_preview(release, current, start);
+            requests.enqueue(&request)?;
+            request
+        };
+        println!(
+            "leaving the preview for {} ({digest})",
+            channel_name(channel)
+        );
+        return start_apply_and_report(&state, &request.generation).await;
+    }
+
     let (store, state, _service) = open_runtime(root)?;
     let request = {
         let _guard = acquire_maintenance_exclusive(&store)?;

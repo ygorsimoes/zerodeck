@@ -71,6 +71,7 @@ impl UpdateState {
             .clone()
             .filter(|generation| generation != &pending.candidate);
         let confirmed_preview = pending.preview.clone();
+        let preview_exit = pending.preview_exit;
         let candidate = pending.candidate.clone();
         let previous = self.last_confirmed.replace(candidate.clone());
         if let Some(requested) = requested_rollback {
@@ -82,10 +83,11 @@ impl UpdateState {
         }
         if let Some(session) = confirmed_preview {
             self.preview = Some(session);
-        } else if self
-            .preview
-            .as_ref()
-            .is_some_and(|session| session.anchor.as_ref() == Some(&candidate))
+        } else if preview_exit
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|session| session.anchor.as_ref() == Some(&candidate))
         {
             // Returning to the pre-preview anchor leaves the preview.
             self.preview = None;
@@ -141,6 +143,9 @@ pub struct PendingTransaction {
     /// Preview session this transaction is entering, when the candidate is a preview.
     #[serde(default)]
     pub preview: Option<PreviewSession>,
+    /// Whether confirming this transaction leaves the active preview session.
+    #[serde(default)]
+    pub preview_exit: bool,
 }
 
 /// Durable progress markers for a pending activation.
@@ -293,7 +298,39 @@ mod tests {
             start_attempted: true,
             rollback_target: None,
             preview: None,
+            preview_exit: false,
         }
+    }
+
+    #[test]
+    fn a_preview_exit_clears_the_session() {
+        use crate::{PreviewScope, PreviewSession};
+
+        let base = generation_id('a');
+        let candidate = generation_id('b');
+        let mut state = UpdateState {
+            last_confirmed: Some(candidate.clone()),
+            preview: Some(PreviewSession {
+                schema: crate::PREVIEW_SESSION_SCHEMA,
+                pr: 7,
+                tested_sha: "c".repeat(40),
+                scope: PreviewScope::Managed,
+                version: "0.1.4".to_owned(),
+                build_id: "build-preview".to_owned(),
+                digest: candidate.clone(),
+                anchor: Some(base),
+                anchor_channel: None,
+                entered_at: 1,
+                expires: u64::MAX,
+            }),
+            ..UpdateState::new()
+        };
+        state.pending = Some(PendingTransaction {
+            preview_exit: true,
+            ..pending(None, generation_id('d'))
+        });
+        state.confirm();
+        assert!(state.preview.is_none());
     }
 
     #[test]

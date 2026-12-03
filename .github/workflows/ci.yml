@@ -168,6 +168,7 @@ jobs:
             dist/install.sh
             dist/install.sh.sha256
             dist/ZeroDeck-Install.desktop
+            dist/zerodeck-install-linux-x86_64
           if-no-files-found: error
           retention-days: 1
 
@@ -198,6 +199,7 @@ jobs:
             vm-baseline/install.sh
             vm-baseline/install.sh.sha256
             vm-baseline/ZeroDeck-Install.desktop
+            vm-baseline/zerodeck-install-linux-x86_64
           if-no-files-found: error
           retention-days: 1
 

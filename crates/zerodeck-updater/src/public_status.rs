@@ -121,18 +121,21 @@ fn unix_now() -> u64 {
 }
 
 /// Public sidecar path for a private `state/update.json` path.
+///
+/// It lives beside `state/`, not inside it: the state directory is `0700`, so a snapshot there would
+/// be unreadable by the desktop user it exists for.
 #[must_use]
 pub fn public_path(state_path: &Path) -> PathBuf {
-    state_path.parent().map_or_else(
+    state_path.parent().and_then(Path::parent).map_or_else(
         || PathBuf::from("public-status.json"),
-        |state| state.join("public-status.json"),
+        |root| root.join("public-status.json"),
     )
 }
 
 /// Public sidecar path under an update root.
 #[must_use]
 pub fn root_public_path(root: &Path) -> PathBuf {
-    root.join("state/public-status.json")
+    root.join("public-status.json")
 }
 
 /// Writes the public snapshot; called after a successful private write.

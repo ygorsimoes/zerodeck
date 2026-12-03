@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -333,6 +334,16 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
     let state = StateStore::new(root.join("state/update.json"));
     let persisted = match state.read() {
         Ok(persisted) => persisted,
+        Err(err) if is_permission_denied(&err) => match crate::public_status::read_status(root) {
+            Ok(Some(public)) => return checks_from_public(root, active, &public),
+            _ => {
+                return vec![Check::new(
+                    "update state",
+                    CheckStatus::Warn,
+                    "private state is not readable and no public snapshot exists; run with sudo for full detail",
+                )];
+            }
+        },
         Err(err) => {
             return vec![Check::new(
                 "update state",
@@ -375,6 +386,64 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
         ));
     }
     checks
+}
+
+fn is_permission_denied(error: &crate::UpdateError) -> bool {
+    matches!(
+        error,
+        crate::UpdateError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+fn checks_from_public(
+    root: &Path,
+    active: Option<&crate::GenerationId>,
+    public: &crate::PublicStatus,
+) -> Vec<Check> {
+    let mut checks = vec![Check::new(
+        "update state",
+        CheckStatus::Warn,
+        "private state is not readable; reporting the public snapshot (run with sudo for full detail)",
+    )];
+    check_public_sidecar(root, "update state", &mut checks);
+    match &public.pending {
+        Some(pending) => checks.push(Check::new(
+            "pending transaction",
+            CheckStatus::Warn,
+            format!("candidate {} ({})", pending.candidate, pending.phase),
+        )),
+        None => checks.push(Check::new("pending transaction", CheckStatus::Ok, "none")),
+    }
+    if public.quarantined == 0 {
+        checks.push(Check::new("quarantine", CheckStatus::Ok, "none"));
+    } else {
+        checks.push(Check::new(
+            "quarantine",
+            CheckStatus::Warn,
+            format!("{} generation(s) need review", public.quarantined),
+        ));
+    }
+    if let Some(active) = active {
+        checks.push(check_confirmation(
+            active,
+            public.last_confirmed.as_ref(),
+            public.pending.is_some(),
+        ));
+    }
+    checks
+}
+
+fn check_public_sidecar(root: &Path, label: &str, checks: &mut Vec<Check>) {
+    if let Ok(metadata) = fs::metadata(crate::public_status::root_public_path(root))
+        && metadata.permissions().mode() & 0o004 == 0
+    {
+        checks.push(Check::new(
+            label,
+            CheckStatus::Warn,
+            "the public status snapshot is not readable by other users",
+        ));
+    }
 }
 
 fn check_confirmation(

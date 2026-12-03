@@ -1153,6 +1153,15 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
 
 fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
     let state = state_store(root);
+    if !root.is_dir() {
+        return Err(UpdateError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "update root not found"),
+        });
+    }
+    if !state.path().exists() {
+        return run_public_status(root, json);
+    }
     let persisted = match state.read() {
         Ok(persisted) => persisted,
         Err(error) if is_unprivileged_status_error(&error) => {

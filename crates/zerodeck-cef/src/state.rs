@@ -16,6 +16,11 @@ pub struct CefStatus {
     pub state: String,
     /// Most recent reason for the current phase, when one exists.
     pub reason: Option<String>,
+    /// Stable machine-readable category for `reason`, so clients never parse the message.
+    ///
+    /// Missing on responses from older daemons; consumers must treat absence as `unknown`.
+    #[serde(default)]
+    pub reason_code: Option<String>,
     /// Identifier of the injection attempt the frontend must confirm, when one is outstanding.
     pub attempt: Option<String>,
     /// CEF target id of the current attempt.
@@ -193,6 +198,45 @@ impl Phase {
     }
 }
 
+/// Stable categories for [`CefStatus::reason`].
+///
+/// These are part of the public `/cef/status` contract: clients branch on the code and only
+/// display the human message. New variants may be added; existing names never change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CefReasonCode {
+    /// The local CDP endpoint could not be reached or answered unusably.
+    DebuggerUnavailable,
+    /// The `GamepadUI` context that was in use disappeared.
+    ContextGone,
+    /// The injected bundle reported that it could not start.
+    BootstrapFailed,
+    /// The bundle connected but the page did not confirm the panel mount in time.
+    ConfirmationTimeout,
+    /// The bundle connected but never mounted the panel.
+    WaitingForQamMount,
+    /// A mounted frontend stopped sending heartbeats.
+    HeartbeatLost,
+    /// The page runtime cannot bootstrap this loader build.
+    RuntimeIncompatible,
+    /// Repeated failures stopped automatic injection.
+    SafeMode,
+}
+
+impl CefReasonCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DebuggerUnavailable => "debugger_unavailable",
+            Self::ContextGone => "context_gone",
+            Self::BootstrapFailed => "bootstrap_failed",
+            Self::ConfirmationTimeout => "confirmation_timeout",
+            Self::WaitingForQamMount => "waiting_for_qam_mount",
+            Self::HeartbeatLost => "heartbeat_lost",
+            Self::RuntimeIncompatible => "runtime_incompatible",
+            Self::SafeMode => "safe_mode",
+        }
+    }
+}
+
 /// What the supervisor loop should do next.
 #[derive(Debug)]
 pub(crate) enum Decision {
@@ -208,6 +252,7 @@ pub(crate) struct CefMachine {
     timing: CefTiming,
     phase: Phase,
     reason: Option<String>,
+    reason_code: Option<CefReasonCode>,
     attempt: Option<InjectionAttempt>,
     qam_ready: bool,
     client: CefClientStatus,
@@ -231,6 +276,7 @@ impl CefMachine {
                 Phase::Disabled
             },
             reason: None,
+            reason_code: None,
             attempt: None,
             qam_ready: false,
             client: CefClientStatus::default(),
@@ -248,6 +294,7 @@ impl CefMachine {
         CefStatus {
             state: self.phase.as_str().to_owned(),
             reason: self.reason.clone(),
+            reason_code: self.reason_code.map(|code| code.as_str().to_owned()),
             attempt: self.attempt.as_ref().map(|a| a.attempt.clone()),
             context: self.attempt.as_ref().map(|a| a.context.clone()),
             qam_ready: self.qam_ready,
@@ -279,12 +326,14 @@ impl CefMachine {
             self.phase = Phase::Active;
             self.qam_ready = true;
             self.reason = None;
+            self.reason_code = None;
             self.confirm_deadline = None;
             if self.client.runtime != "ready" {
                 "ready".clone_into(&mut self.client.runtime);
             }
         } else if self.phase == Phase::Bootstrapping {
             self.reason = Some("bundle connected; waiting for QAM mount".to_owned());
+            self.reason_code = Some(CefReasonCode::WaitingForQamMount);
         }
         Ok(())
     }
@@ -339,6 +388,7 @@ impl CefMachine {
                 self.client = CefClientStatus::incompatible(report);
                 self.phase = Phase::Incompatible;
                 self.reason = None;
+                self.reason_code = Some(CefReasonCode::RuntimeIncompatible);
                 self.qam_ready = false;
                 self.confirm_deadline = None;
                 self.last_heartbeat = None;
@@ -354,7 +404,7 @@ impl CefMachine {
                 };
                 let reason = bounded(report.reason.clone())
                     .unwrap_or_else(|| "frontend bootstrap failed".to_owned());
-                self.record_failure(reason, now);
+                self.record_failure(reason, CefReasonCode::BootstrapFailed, now);
             }
         }
         Ok(())
@@ -382,6 +432,7 @@ impl CefMachine {
     pub(crate) fn enter_safe_mode(&mut self, reason: impl Into<String>) {
         self.phase = Phase::SafeMode;
         self.reason = Some(reason.into());
+        self.reason_code = Some(CefReasonCode::SafeMode);
         self.attempt = None;
         self.qam_ready = false;
         self.client = CefClientStatus::default();
@@ -397,6 +448,7 @@ impl CefMachine {
         if was_safe {
             self.phase = Phase::WaitingForSteam;
             self.reason = None;
+            self.reason_code = None;
             self.failures.clear();
             self.attempt = None;
             self.qam_ready = false;
@@ -410,7 +462,7 @@ impl CefMachine {
     }
 
     pub(crate) fn report_failure(&mut self, reason: impl Into<String>, now: Instant) {
-        self.record_failure(reason.into(), now);
+        self.record_failure(reason.into(), CefReasonCode::BootstrapFailed, now);
     }
 
     pub(crate) fn on_discovery_error(&mut self, error: &str, now: Instant) {
@@ -420,6 +472,7 @@ impl CefMachine {
             return;
         }
         self.reason = Some(format!("Steam CEF debugger unavailable: {error}"));
+        self.reason_code = Some(CefReasonCode::DebuggerUnavailable);
         match self.phase {
             Phase::WaitingForSteam | Phase::Active | Phase::Bootstrapping => {
                 self.next_discovery_at = now + self.timing.poll_interval;
@@ -451,6 +504,7 @@ impl CefMachine {
             ) {
                 self.phase = Phase::WaitingForSteam;
                 self.reason = Some("GamepadUI context is gone".to_owned());
+                self.reason_code = Some(CefReasonCode::ContextGone);
                 self.attempt = None;
                 self.qam_ready = false;
                 self.client = CefClientStatus::default();
@@ -458,6 +512,7 @@ impl CefMachine {
                 self.confirm_deadline = None;
             } else if self.phase == Phase::WaitingForSteam {
                 self.reason = None;
+                self.reason_code = None;
             }
             self.next_discovery_at = now + self.timing.poll_interval;
             return;
@@ -499,6 +554,7 @@ impl CefMachine {
         });
         self.phase = Phase::Attaching;
         self.reason = None;
+        self.reason_code = None;
         self.qam_ready = false;
         self.confirm_deadline = None;
         self.injection_in_flight = false;
@@ -511,10 +567,15 @@ impl CefMachine {
             Ok(()) => {
                 self.phase = Phase::Bootstrapping;
                 self.reason = None;
+                self.reason_code = None;
                 self.confirm_deadline = Some(now + self.timing.confirm_timeout);
                 self.next_discovery_at = now + self.timing.poll_interval;
             }
-            Err(err) => self.record_failure(format!("bootstrap injection failed: {err}"), now),
+            Err(err) => self.record_failure(
+                format!("bootstrap injection failed: {err}"),
+                CefReasonCode::BootstrapFailed,
+                now,
+            ),
         }
     }
 
@@ -526,6 +587,7 @@ impl CefMachine {
         {
             self.phase = Phase::WaitingForSteam;
             self.reason = Some("frontend heartbeat lost".to_owned());
+            self.reason_code = Some(CefReasonCode::HeartbeatLost);
             self.attempt = None;
             self.qam_ready = false;
             self.last_heartbeat = None;
@@ -536,7 +598,11 @@ impl CefMachine {
                 .confirm_deadline
                 .is_some_and(|deadline| now >= deadline)
         {
-            self.record_failure("frontend did not confirm the injection".to_owned(), now);
+            self.record_failure(
+                "frontend did not confirm the injection".to_owned(),
+                CefReasonCode::ConfirmationTimeout,
+                now,
+            );
         }
 
         match self.phase {
@@ -599,7 +665,7 @@ impl CefMachine {
         }
     }
 
-    fn record_failure(&mut self, reason: String, now: Instant) {
+    fn record_failure(&mut self, reason: String, code: CefReasonCode, now: Instant) {
         self.failures.push_back(now);
         while self
             .failures
@@ -615,6 +681,7 @@ impl CefMachine {
         self.last_heartbeat = None;
         self.injection_in_flight = false;
         self.reason = Some(reason);
+        self.reason_code = Some(code);
 
         if self.failures.len() >= self.timing.failures_before_safe_mode.max(1) {
             self.enter_safe_mode("repeated bootstrap failures");
@@ -760,7 +827,9 @@ mod tests {
                 assert_eq!(machine.status(now).state, Phase::Backoff.as_str());
             }
         }
-        assert_eq!(machine.status(now).state, Phase::SafeMode.as_str());
+        let safe = machine.status(now);
+        assert_eq!(safe.state, Phase::SafeMode.as_str());
+        assert_eq!(safe.reason_code.as_deref(), Some("safe_mode"));
         assert!(machine.reset_safe_mode(now + Duration::from_secs(4)));
         assert_eq!(machine.status(now).state, Phase::WaitingForSteam.as_str());
         assert!(!machine.reset_safe_mode(now));
@@ -840,8 +909,10 @@ mod tests {
             .confirm(&confirmation(&attempt), now)
             .expect("confirm");
         machine.on_discovery_error("connection refused", now);
-        assert_eq!(machine.status(now).state, Phase::Active.as_str());
-        assert!(machine.status(now).reason.is_some());
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::Active.as_str());
+        assert!(status.reason.is_some());
+        assert_eq!(status.reason_code.as_deref(), Some("debugger_unavailable"));
     }
 
     #[test]
@@ -855,6 +926,7 @@ mod tests {
         machine.on_tabs(&[], now + Duration::from_millis(1));
         let status = machine.status(now + Duration::from_millis(1));
         assert_eq!(status.state, Phase::WaitingForSteam.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("context_gone"));
         assert!(status.attempt.is_none());
         assert!(status.context.is_none());
     }
@@ -869,7 +941,9 @@ mod tests {
             machine.next_decision(after_timeout),
             Decision::Wait(_)
         ));
-        assert_eq!(machine.status(after_timeout).state, Phase::Backoff.as_str());
+        let status = machine.status(after_timeout);
+        assert_eq!(status.state, Phase::Backoff.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("confirmation_timeout"));
         assert!(matches!(
             machine.confirm(&confirmation(&attempt), after_timeout),
             Err(CefError::StaleConfirmation)
@@ -900,6 +974,7 @@ mod tests {
         assert!(matches!(machine.next_decision(stale), Decision::Discover));
         let status = machine.status(stale);
         assert_eq!(status.state, Phase::WaitingForSteam.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("heartbeat_lost"));
         assert!(status.attempt.is_none());
     }
 
@@ -921,6 +996,42 @@ mod tests {
             machine.status(heartbeat_at + Duration::from_secs(5)).state,
             Phase::Active.as_str()
         );
+    }
+
+    #[test]
+    fn a_connected_but_unmounted_bundle_reports_waiting_for_qam_mount() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        let mut connected = confirmation(&attempt);
+        connected.qam_ready = false;
+        machine.confirm(&connected, now).expect("confirm");
+
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::Bootstrapping.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("waiting_for_qam_mount"));
+
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("mount");
+        assert!(machine.status(now).reason_code.is_none());
+    }
+
+    #[test]
+    fn a_failed_bootstrap_reports_a_stable_code() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .report_bootstrap(
+                &report(&attempt, BootstrapOutcome::Failed, Some("React missing")),
+                now,
+            )
+            .expect("report");
+
+        let status = machine.status(now);
+        assert_eq!(status.state, Phase::Backoff.as_str());
+        assert_eq!(status.reason_code.as_deref(), Some("bootstrap_failed"));
     }
 
     fn report(
@@ -963,6 +1074,7 @@ mod tests {
             Some("Steam uses native ES modules")
         );
         assert_eq!(status.consecutive_failures, 0);
+        assert_eq!(status.reason_code.as_deref(), Some("runtime_incompatible"));
         assert!(matches!(machine.next_decision(now), Decision::Wait(_)));
 
         // Waiting for a probe must never turn into safe mode on its own.

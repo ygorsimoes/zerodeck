@@ -143,6 +143,7 @@ async fn cef_status_is_authenticated_and_does_not_change_readiness() {
         .expect("read /cef/status");
     let status: serde_json::Value = serde_json::from_slice(&body).expect("cef status json");
     assert_eq!(status["state"], serde_json::json!("waiting_for_steam"));
+    assert!(status["reason_code"].is_null());
 
     let ready_before = readyz_json(&app, &token).await;
     supervisor.enter_safe_mode("test safe mode");
@@ -165,6 +166,7 @@ async fn cef_status_is_authenticated_and_does_not_change_readiness() {
         .expect("read /cef/status");
     let safe_status: serde_json::Value = serde_json::from_slice(&body).expect("cef status json");
     assert_eq!(safe_status["state"], serde_json::json!("safe_mode"));
+    assert_eq!(safe_status["reason_code"], serde_json::json!("safe_mode"));
 
     let reset = app
         .oneshot(

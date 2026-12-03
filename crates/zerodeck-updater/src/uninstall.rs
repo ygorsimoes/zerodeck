@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,9 @@ pub struct UninstallOutcome {
 /// Injectable systemd runner so the filesystem plan is testable without root or a unit manager.
 pub trait CommandRunner {
     fn run(&self, program: &Path, args: &[&str]) -> Result<(), UpdateError>;
+
+    /// Returns whether `unit` is active; an unknown or failed unit is not active.
+    fn is_active(&self, program: &Path, unit: &str) -> Result<bool, UpdateError>;
 }
 
 /// Runs `systemctl` on the host.
@@ -92,6 +95,17 @@ impl CommandRunner for SystemCommandRunner {
                 stderr
             }
         )))
+    }
+
+    fn is_active(&self, program: &Path, unit: &str) -> Result<bool, UpdateError> {
+        let output = Command::new(program)
+            .args(["is-active", "--quiet", unit])
+            .output()
+            .map_err(|source| UpdateError::Io {
+                path: program.to_path_buf(),
+                source,
+            })?;
+        Ok(output.status.success())
     }
 }
 
@@ -268,10 +282,29 @@ pub fn execute_uninstall(
     plan: &UninstallPlan,
     runner: &dyn CommandRunner,
 ) -> Result<UninstallOutcome, UpdateError> {
+    execute_uninstall_with(plan, runner, Duration::from_secs(240))
+}
+
+fn execute_uninstall_with(
+    plan: &UninstallPlan,
+    runner: &dyn CommandRunner,
+    apply_wait: Duration,
+) -> Result<UninstallOutcome, UpdateError> {
     write_intent(plan)?;
+    // Let an activation that is already running finish before the units disappear. Killing it
+    // would leave exactly the recovery transaction this command is trying to avoid.
+    let deadline = Instant::now() + apply_wait;
+    while runner.is_active(&plan.systemctl, "zerodeck-apply.service")? {
+        if Instant::now() >= deadline {
+            return Err(UpdateError::UninstallRefused(
+                "an activation is still running; wait for it to finish and rerun uninstall"
+                    .to_owned(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // Stop new work first. A missing unit or a stopped timer is not an error.
     let _ = runner.run(&plan.systemctl, &["stop", "zerodeck-check.timer"]);
-    let _ = runner.run(&plan.systemctl, &["stop", "zerodeck-apply.service"]);
     let _ = runner.run(
         &plan.systemctl,
         &[
@@ -449,6 +482,22 @@ mod tests {
                 .push(format!("{} {}", program.display(), args.join(" ")));
             Ok(())
         }
+
+        fn is_active(&self, _program: &Path, _unit: &str) -> Result<bool, UpdateError> {
+            Ok(false)
+        }
+    }
+
+    struct AlwaysActiveRunner;
+
+    impl CommandRunner for AlwaysActiveRunner {
+        fn run(&self, _program: &Path, _args: &[&str]) -> Result<(), UpdateError> {
+            Ok(())
+        }
+
+        fn is_active(&self, _program: &Path, _unit: &str) -> Result<bool, UpdateError> {
+            Ok(true)
+        }
     }
 
     fn options(base: &Path, root: &Path, homebrew: &Path) -> UninstallOptions {
@@ -490,6 +539,19 @@ mod tests {
         let error = plan_uninstall(&options(&dir.0, &root, &homebrew))
             .expect_err("overlap must be refused");
         assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    #[test]
+    fn refuses_while_an_activation_is_still_running() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("active-apply");
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        let error =
+            super::execute_uninstall_with(&plan, &AlwaysActiveRunner, std::time::Duration::ZERO)
+                .expect_err("an active apply must block uninstall");
+        assert!(matches!(error, UpdateError::UninstallRefused(_)));
+        assert!(plan.sidecar.exists(), "the intent must be resumable");
     }
 
     #[test]

@@ -29,7 +29,7 @@ device path.
 2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
 3. Read the summary and approve the administrator prompt. The installer downloads the signed
    manifest and both archives into a temporary directory, verifies their SHA-256 digests and build
-   identity, then runs the packaged bootstrap from a verified copy.
+   identity, then passes the verified archives and bootstrap to the root bootstrap.
 4. When it finishes, return to Gaming Mode. The installer also adds **Update ZeroDeck**,
    **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
 
@@ -59,7 +59,7 @@ packaged helper as root:
 
 ```bash
 cd ~/Downloads
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf zerodeck-v<version>-linux-x86_64.tar.gz
 cd zerodeck-v<version>-linux-x86_64
 sudo ./bootstrap.sh \
@@ -184,9 +184,9 @@ sudo /home/.zerodeck/bin/zerodeckctl uninstall
 ```
 
 The command prints what it will remove and waits for confirmation. `--yes` skips the prompt for
-automation. It stops the timer and the apply unit, lets an in-flight activation finish, disables and
-stops the daemon and recovery units, removes the packaged units, the keep-list entry and
-`/etc/zerodeck`, and renames the update root to `/home/.zerodeck.removed-<timestamp>`.
+automation. It waits for an in-flight activation, disables and stops the daemon and recovery units,
+removes the packaged units, the keep-list entry and `/etc/zerodeck`, and renames the update root to
+`/home/.zerodeck.removed-<timestamp>`. `--retain <dir>` chooses another retained path.
 
 | Preserved | Removed or retained |
 |---|---|

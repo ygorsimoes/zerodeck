@@ -93,3 +93,24 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet -m "chore(channels): update signed channels"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:channels
+
+      - name: Verify the published signed channels
+        if: github.event_name == 'workflow_call' && inputs.expected_stable_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.expected_stable_tag }}
+        run: |
+          set -euo pipefail
+          content="$(gh api "repos/${GITHUB_REPOSITORY}/contents/stable.json?ref=channels" --jq .content)"
+          python3 - "${EXPECTED}" "${content}" <<'PY'
+          import base64
+          import json
+          import sys
+
+          expected, content = sys.argv[1:3]
+          document = json.loads(base64.b64decode(content))
+          if document.get("tag") != expected:
+              raise SystemExit(
+                  f"channels: the published Stable document selects {document.get('tag')}, expected {expected}"
+              )
+          PY

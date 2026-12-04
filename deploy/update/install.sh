@@ -1029,8 +1029,9 @@ install_path_snippet() {
             shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7 || true)"
             case "${shell}" in
                 */zsh)
-                    write_path_block "$(target_home)/.zshrc" "${directory}"
-                    write_path_block "$(target_home)/.zprofile" "${directory}"
+                    # ZDOTDIR overrides the startup-file directory for Zsh.
+                    write_path_block "${ZDOTDIR:-$(target_home)}/.zshrc" "${directory}"
+                    write_path_block "${ZDOTDIR:-$(target_home)}/.zprofile" "${directory}"
                     ;;
                 */fish)
                     warn "fish does not read POSIX startup files; add ${directory} to fish_user_paths or use ${USER_COMMAND}"

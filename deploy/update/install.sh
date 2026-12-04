@@ -21,6 +21,11 @@ UNINSTALL=0
 RETAIN=""
 REMOVE_STEAM_DEBUGGING=0
 ADD_PATH=0
+FORCE_REINSTALL=0
+# Root of the managed installation. Production is fixed; the release tests redirect it.
+INSTALL_ROOT="${ZERODECK_INSTALL_ROOT:-/home/.zerodeck}"
+# A versioned Desktop launcher pins its own release here, so it can never install another tag.
+PINNED_TAG="${ZERODECK_INSTALL_PINNED_TAG:-}"
 # `ask` (default), `yes` or `no`. Only an explicit opt-in changes Steam's user-owned marker.
 STEAM_DEBUGGING="ask"
 # Desktop actions written by this run and the ones the installed controller cannot support.
@@ -52,7 +57,9 @@ Install or repair ZeroDeck on a Steam Deck.
                              Never change Steam's CEF marker (the default when noninteractive)
   --uninstall [--retain DIR] Remove the managed installation and keep user data
   --remove-steam-debugging   Also remove a CEF marker that ZeroDeck created (uninstall only)
-  --add-path                 Add ~/.local/bin to the login shell PATH with a marked, reversible block
+  --add-path                 Add ~/.local/bin to the shell PATH with marked, reversible blocks
+                             (~/.bashrc and ~/.profile for Bash; ~/.zshrc for Zsh)
+  --force-reinstall          Run the host transaction even when the same build is installed
   --help                     Show this message
 
 The installer shows the launcher tag, channel and selected release before it downloads the archives.
@@ -171,6 +178,7 @@ while [[ $# -gt 0 ]]; do
         --no-enable-steam-debugging) STEAM_DEBUGGING="no"; shift ;;
         --remove-steam-debugging) REMOVE_STEAM_DEBUGGING=1; shift ;;
         --add-path) ADD_PATH=1; shift ;;
+        --force-reinstall) FORCE_REINSTALL=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1" ;;
@@ -296,9 +304,9 @@ PY
 existing_installation() {
     local path
     for path in \
-        /home/.zerodeck/current \
-        /home/.zerodeck/state/update.json \
-        /home/.zerodeck/bin/zerodeckctl \
+        "${INSTALL_ROOT}/current" \
+        "${INSTALL_ROOT}/state/update.json" \
+        "${INSTALL_ROOT}/bin/zerodeckctl" \
         /etc/systemd/system/zerodeck.service \
         /etc/systemd/system/zerodeck-apply.service; do
         [[ -e "${path}" ]] && return 0
@@ -648,36 +656,162 @@ else:
     fi
 }
 
-# A user-level link is only useful when the login shell can see its directory. The block is opt-in,
-# marked and idempotent; the absolute controller path remains the recovery path if it is removed.
-install_path_snippet() {
-    [[ -n "${USER_COMMAND}" ]] || return 0
-    local directory file begin end
-    directory="$(dirname "${USER_COMMAND}")"
-    case ":${PATH}:" in
-        *":${directory}:"*) return 0 ;;
-    esac
-    if [[ "${ADD_PATH}" -ne 1 ]]; then
-        info "${directory} is not on PATH; use ${USER_COMMAND} or rerun with --add-path"
+PATH_BLOCK_BEGIN="# >>> zerodeck PATH >>>"
+PATH_BLOCK_END="# <<< zerodeck PATH <<<"
+# Recorded as `file<TAB>sha256` for the uninstall provenance file.
+PATH_BLOCKS=()
+
+# Returns the active generation's `version<TAB>build_id`, or nothing when it is unreadable.
+installed_identity() {
+    python3 - "${INSTALL_ROOT}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+try:
+    generation = (root / "current").read_text(encoding="utf-8").strip()
+    release = json.load(open(root / "generations" / generation / "release.json", encoding="utf-8"))
+    print(f"{release.get('version', '')}\t{release.get('build_id', '')}")
+except (OSError, ValueError):
+    print("")
+PY
+}
+
+# A repeat install of the exact same verified build repairs user-level items and never opens a new
+# host transaction or a bootstrap backup (#57, CLI-07).
+same_installed_build() {
+    local identity installed_version installed_build
+    identity="$(installed_identity)"
+    [[ -n "${identity}" ]] || return 1
+    IFS=$'\t' read -r installed_version installed_build <<<"${identity}"
+    [[ "${installed_version}" == "${version}" && "${installed_build}" == "${build_id}" ]] || \
+        return 1
+    [[ -x "$(controller_path)" ]] || return 1
+    systemctl is-active --quiet zerodeck.service >/dev/null 2>&1
+}
+
+write_path_block() {
+    local file="$1" directory="$2" block digest
+    if [[ -e "${file}" && ! -f "${file}" ]]; then
+        warn "not writing ${file}: it is not a regular file"
         return 0
     fi
-    file="$(target_home)/.profile"
-    begin="# >>> zerodeck PATH >>>"
-    end="# <<< zerodeck PATH <<<"
-    touch "${file}" || {
-        warn "cannot create ${file}; add ${directory} to PATH manually"
+    mkdir -p "$(dirname "${file}")" 2>/dev/null || true
+    if [[ -f "${file}" ]] && grep -qF "${PATH_BLOCK_BEGIN}" "${file}"; then
+        return 0
+    fi
+    block="$(printf '%s\ncase ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH";; esac\n%s' \
+        "${PATH_BLOCK_BEGIN}" "${directory}" "${directory}" "${PATH_BLOCK_END}")"
+    printf '\n%s\n' "${block}" >>"${file}" || {
+        warn "cannot update ${file}; add ${directory} to PATH manually"
         return 0
     }
-    if grep -qF "${begin}" "${file}"; then
-        return 0
-    fi
-    {
-        printf '\n%s\n' "${begin}"
-        printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH";; esac\n' \
-            "${directory}" "${directory}"
-        printf '%s\n' "${end}"
-    } >>"${file}"
+    # Hash exactly the bytes written, including the trailing newline, so uninstall can prove it is
+    # still the installer's block and not a user edit.
+    digest="$(sha256_file <(printf '%s\n' "${block}"))"
+    PATH_BLOCKS+=("${file}"$'\t'"${digest}")
     info "Added ${directory} to ${file}; open a new terminal to use zerodeck"
+}
+
+# Records what this run created under the user's home. Uninstall removes only unchanged entries.
+write_integration_record() {
+    local record="${ZERODECK_INSTALL_INTEGRATION:-$(target_home)/.local/state/zerodeck/install-integration.json}"
+    [[ -n "${USER_COMMAND}" || "${#PATH_BLOCKS[@]}" -gt 0 ]] || return 0
+    mkdir -p "$(dirname "${record}")" || {
+        warn "cannot record the public command in ${record}"
+        return 0
+    }
+    python3 - "${record}" "$(id -un)" "$(target_home)" "${USER_COMMAND}" \
+        "${PATH_BLOCKS[@]}" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+BEGIN = "# >>> zerodeck PATH >>>"
+END = "# <<< zerodeck PATH <<<"
+path, user, home, link, *blocks = sys.argv[1:]
+
+
+def current_digest(file_path):
+    try:
+        lines = open(file_path, encoding="utf-8").read().splitlines(keepends=True)
+    except (OSError, UnicodeDecodeError):
+        return None
+    start = None
+    for index, line in enumerate(lines):
+        trimmed = line.rstrip("\r\n")
+        if trimmed == BEGIN:
+            start = index
+        elif trimmed == END and start is not None:
+            return hashlib.sha256("".join(lines[start : index + 1]).encode()).hexdigest()
+    return None
+
+
+previous = {}
+previous_link = None
+try:
+    prior = json.load(open(path, encoding="utf-8"))
+    previous_link = prior.get("link")
+    for entry in prior.get("shell_files", []):
+        previous[entry["path"]] = entry["sha256"]
+except (OSError, ValueError, TypeError, KeyError):
+    pass
+
+owned = {}
+for entry in blocks:
+    file_path, _, digest = entry.partition("\t")
+    owned[file_path] = digest
+# Keep earlier entries only while the file still contains the exact recorded block. A user edit or
+# removal drops the entry, so uninstall will not touch it.
+for file_path, digest in previous.items():
+    if file_path not in owned and current_digest(file_path) == digest:
+        owned[file_path] = digest
+
+document = {
+    "schema": 1,
+    "user": user,
+    "home": os.path.realpath(home),
+    "link": link or previous_link,
+    "shell_files": [{"path": file_path, "sha256": digest} for file_path, digest in owned.items()],
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(document, handle, indent=2)
+    handle.write("\n")
+PY
+    chmod 0644 "${record}" 2>/dev/null || true
+}
+
+# A user-level link is only useful when the shell can see its directory. Blocks are opt-in, marked
+# and idempotent; the absolute controller path remains the recovery path if one is removed.
+install_path_snippet() {
+    [[ -n "${USER_COMMAND}" ]] || return 0
+    local directory shell
+    directory="$(dirname "${USER_COMMAND}")"
+    if [[ ":${PATH}:" != *":${directory}:"* ]]; then
+        if [[ "${ADD_PATH}" -ne 1 ]]; then
+            info "${directory} is not on PATH; use ${USER_COMMAND} or rerun with --add-path"
+        else
+            shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7 || true)"
+            case "${shell}" in
+                */zsh)
+                    write_path_block "$(target_home)/.zshrc" "${directory}"
+                    write_path_block "$(target_home)/.zprofile" "${directory}"
+                    ;;
+                */fish)
+                    warn "fish does not read POSIX startup files; add ${directory} to fish_user_paths or use ${USER_COMMAND}"
+                    ;;
+                *)
+                    # Stock SteamOS opens Konsole with interactive Bash, which reads ~/.bashrc and
+                    # not ~/.profile; both are written so login and non-login shells work.
+                    write_path_block "$(target_home)/.bashrc" "${directory}"
+                    write_path_block "$(target_home)/.profile" "${directory}"
+                    ;;
+            esac
+        fi
+    fi
+    write_integration_record
 }
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
@@ -788,14 +922,17 @@ done <"${work}/manifest.tsv"
     -n "${managed_digest}" ]] || die "the signed install manifest is incomplete"
 info "installer $(installer_label)"
 info "channel ${CHANNEL} -> ZeroDeck ${version} (${tag})"
+if [[ -n "${PINNED_TAG}" && "${tag}" != "${PINNED_TAG}" ]]; then
+    die "this installer was published for ${PINNED_TAG}, but the signed ${CHANNEL} channel selects ${tag}; nothing was changed. Download the installer for ${tag}, or wait until ${PINNED_TAG} reaches the ${CHANNEL} channel."
+fi
 if [[ "$(installer_label)" != "development build" && "${INSTALLER_TAG}" != "${tag}" ]]; then
     info "note: this installer came from ${INSTALLER_TAG} while the signed ${CHANNEL} channel selects ${tag}"
     if [[ "${CHANNEL}" == "stable" ]]; then
         info "note: Stable can lag a published release until its VM qualification passes; use --channel testing only if you explicitly want the newer release"
     fi
 fi
-if [[ -f /home/.zerodeck/current ]]; then
-    python3 - "${version}" <<'PY' || \
+if [[ -f "${INSTALL_ROOT}/current" ]]; then
+    python3 - "${version}" "${INSTALL_ROOT}" <<'PY' || \
         die "the signed install manifest is older than the installed generation"
 import json
 import sys
@@ -807,10 +944,10 @@ def key(version):
     except ValueError:
         return None
     return (numbers, 0 if not prerelease else -1, prerelease)
-current = Path("/home/.zerodeck/current")
+root = Path(sys.argv[2])
 try:
-    generation = current.read_text(encoding="utf-8").strip()
-    release = Path("/home/.zerodeck/generations") / generation / "release.json"
+    generation = (root / "current").read_text(encoding="utf-8").strip()
+    release = root / "generations" / generation / "release.json"
     installed = json.load(open(release, encoding="utf-8")).get("version", "")
 except (OSError, ValueError):
     raise SystemExit(0)
@@ -830,12 +967,14 @@ if [[ -n "${installer_helper}" ]]; then
     plan_args=(plan --manifest "${manifest}" --signature "${signature}" \
         --keys "${keys_json}" --channel "${CHANNEL}" \
         --free-bytes "$((available_kib * 1024))")
-    installed_version="$(python3 - <<'PY'
+    installed_version="$(python3 - "${INSTALL_ROOT}" <<'PY'
 import json
+import sys
 from pathlib import Path
+root = Path(sys.argv[1])
 try:
-    current = Path("/home/.zerodeck/current").read_text(encoding="utf-8").strip()
-    release = Path("/home/.zerodeck/generations") / current / "release.json"
+    current = (root / "current").read_text(encoding="utf-8").strip()
+    release = root / "generations" / current / "release.json"
     print(json.load(open(release, encoding="utf-8")).get("version", ""))
 except (OSError, ValueError):
     print("")
@@ -846,6 +985,17 @@ PY
     fi
     "${installer_helper}" "${plan_args[@]}" >/dev/null || \
         die "the install helper rejected the plan (downgrade, disk space or identity)"
+fi
+
+# Re-running the installer for the exact same verified build is a repair of user-level items, not a
+# new host transaction: no download, no bootstrap backup and no service restart (#57, CLI-07).
+if [[ "${CHECK_ONLY}" -eq 0 && "${FORCE_REINSTALL}" -eq 0 ]] && same_installed_build; then
+    info "ZeroDeck ${version} (${build_id}) is already installed; repairing user-level items only"
+    install_menu_entries || warn "the Desktop menu entries could not be written"
+    install_user_command || true
+    install_path_snippet || true
+    info "Nothing was downloaded and the daemon was not restarted; pass --force-reinstall to run the host transaction again"
+    exit 0
 fi
 
 if [[ "${CHECK_ONLY}" -eq 0 ]]; then

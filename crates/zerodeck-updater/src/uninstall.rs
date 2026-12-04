@@ -7,11 +7,12 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     ApplyRequestStore, GenerationStore, StateStore, UpdateError, acquire_maintenance_exclusive,
@@ -39,6 +40,35 @@ pub struct UninstallOptions {
     pub systemctl: PathBuf,
 }
 
+/// One shell startup file the installer recorded, with the digest it wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathBlock {
+    pub path: PathBuf,
+    /// `None` for a legacy `.profile` block found heuristically; only the marker shape proves it.
+    pub sha256: Option<String>,
+}
+
+/// User-level artifacts recorded by `install.sh` in `~/.local/state/zerodeck`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallIntegration {
+    schema: u32,
+    #[allow(dead_code)]
+    user: String,
+    home: PathBuf,
+    #[serde(default)]
+    link: Option<PathBuf>,
+    #[serde(default)]
+    shell_files: Vec<ShellBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellBlock {
+    path: PathBuf,
+    sha256: String,
+}
+
 /// Validated, side-effect-free removal plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UninstallPlan {
@@ -59,8 +89,12 @@ pub struct UninstallPlan {
     /// The reminder is a convenience link, never a trust anchor: a user-created file or a link to
     /// something else is preserved.
     pub user_command: Option<PathBuf>,
-    /// `~/.profile` when it still holds the marked PATH block written by the installer.
-    pub path_snippet: Option<PathBuf>,
+    /// Shell startup files whose installer block still matches the recorded digest.
+    ///
+    /// A block the user edited is omitted, so an ambiguous block is preserved instead of removed.
+    pub path_snippets: Vec<PathBlock>,
+    /// The installer's user-level record, removed with the artifacts it describes.
+    pub integration_record: Option<PathBuf>,
 }
 
 /// Result of executing a plan.
@@ -246,23 +280,46 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         }
     }
 
-    let user_command = user_home.join(".local/bin/zerodeck");
-    let user_command_is_managed = || {
-        let is_link = fs::symlink_metadata(&user_command)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
-        match (&root, is_link) {
-            (Some(root), true) => fs::canonicalize(&user_command)
-                .is_ok_and(|target| target == root.join("bin/zerodeckctl")),
+    // The installer records what it created; removing only recorded, unchanged artifacts keeps a
+    // user-edited profile, a custom bin directory or a pre-existing link intact (#57, CLI-06).
+    let integration_path = user_home.join(INTEGRATION_RELATIVE);
+    let integration = read_install_integration(&user_home);
+    // A record that failed validation is preserved with its artifacts rather than silently dropped.
+    let integration_record = integration.as_ref().map(|_| integration_path.clone());
+    let (user_command, path_snippets) = if let Some(record) = &integration {
+        (
+            recorded_user_command(record, root.as_ref(), &user_home),
+            recorded_path_blocks(record, &user_home),
+        )
+    } else {
+        let legacy = user_home.join(".local/bin/zerodeck");
+        let is_link =
+            fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let managed = match (&root, is_link) {
+            (Some(root), true) => {
+                fs::canonicalize(&legacy).is_ok_and(|target| target == root.join("bin/zerodeckctl"))
+            }
             _ => false,
-        }
+        };
+        (
+            managed.then_some(legacy),
+            removable_path_snippet(&user_home)
+                .map(|path| PathBlock { path, sha256: None })
+                .into_iter()
+                .collect(),
+        )
     };
-    let user_command = user_command_is_managed().then_some(user_command);
-    let path_snippet = removable_path_snippet(&user_home);
 
     let has_units = units.iter().any(|unit| unit.exists());
     let has_config = config_dir.exists() || keep_list.exists();
     let sidecar = sidecar_path(&options.root);
-    if !root_exists && !has_units && !has_config && path_snippet.is_none() {
+    if !root_exists
+        && !has_units
+        && !has_config
+        && path_snippets.is_empty()
+        && user_command.is_none()
+        && integration_record.is_none()
+    {
         if sidecar.exists() {
             remove_file(&sidecar)?;
         }
@@ -298,7 +355,8 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         dropin_dirs,
         desktop_entries,
         user_command,
-        path_snippet,
+        path_snippets,
+        integration_record,
     }))
 }
 
@@ -378,6 +436,113 @@ fn resolve_retain(options: &UninstallOptions, sidecar: &Path) -> Result<PathBuf,
 
 const PATH_BLOCK_BEGIN: &str = "# >>> zerodeck PATH >>>";
 const PATH_BLOCK_END: &str = "# <<< zerodeck PATH <<<";
+const INTEGRATION_RELATIVE: &str = ".local/state/zerodeck/install-integration.json";
+const INTEGRATION_SHELL_FILES: &[&str] = &[
+    ".profile",
+    ".bash_profile",
+    ".bashrc",
+    ".zshrc",
+    ".zprofile",
+];
+
+/// Reads the installer's record of the user-level artifacts it created.
+///
+/// A malformed, unknown-schema or foreign-home record is ignored, so the legacy heuristic is used
+/// and an ambiguous artifact is preserved instead of removed.
+fn read_install_integration(user_home: &Path) -> Option<InstallIntegration> {
+    let bytes = fs::read(user_home.join(INTEGRATION_RELATIVE)).ok()?;
+    let record: InstallIntegration = serde_json::from_slice(&bytes).ok()?;
+    if record.schema != 1 || canonical_or_absolute(&record.home) != user_home {
+        return None;
+    }
+    Some(record)
+}
+
+fn inside_home(path: &Path, user_home: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(user_home)
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn recorded_user_command(
+    record: &InstallIntegration,
+    root: Option<&PathBuf>,
+    user_home: &Path,
+) -> Option<PathBuf> {
+    let link = record.link.as_ref()?;
+    let root = root?;
+    if !inside_home(link, user_home) || link.file_name()? != "zerodeck" {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(link).ok()?;
+    if !metadata.file_type().is_symlink() {
+        return None;
+    }
+    fs::canonicalize(link)
+        .ok()
+        .filter(|target| *target == root.join("bin/zerodeckctl"))?;
+    Some(link.clone())
+}
+
+fn recorded_path_blocks(record: &InstallIntegration, user_home: &Path) -> Vec<PathBlock> {
+    record
+        .shell_files
+        .iter()
+        .filter_map(|block| {
+            if !inside_home(&block.path, user_home) {
+                return None;
+            }
+            let name = block.path.file_name()?.to_str()?;
+            if !INTEGRATION_SHELL_FILES.contains(&name) {
+                return None;
+            }
+            let metadata = fs::symlink_metadata(&block.path).ok()?;
+            if !metadata.file_type().is_file() {
+                return None;
+            }
+            let content = fs::read_to_string(&block.path).ok()?;
+            let (digest, _, _) = block_digest(&content)?;
+            if digest != block.sha256 {
+                return None;
+            }
+            Some(PathBlock {
+                path: block.path.clone(),
+                sha256: Some(block.sha256.clone()),
+            })
+        })
+        .collect()
+}
+
+/// Returns the digest of the marked block and its first and last line indexes.
+fn block_digest(content: &str) -> Option<(String, usize, usize)> {
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut start = None;
+    let mut managed = false;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed == PATH_BLOCK_BEGIN {
+            start = Some(index);
+            managed = false;
+        } else if let Some(begin) = start {
+            if trimmed == PATH_BLOCK_END {
+                if !managed {
+                    return None;
+                }
+                let mut hasher = Sha256::new();
+                for line in &lines[begin..=index] {
+                    hasher.update(line.as_bytes());
+                }
+                return Some((hex::encode(hasher.finalize()), begin, index));
+            }
+            if line.contains("export PATH=") {
+                managed = true;
+            }
+        }
+    }
+    None
+}
 
 /// Returns `~/.profile` only when it still carries the installer's marked PATH block, so a
 /// user-edited profile without the block is never rewritten.
@@ -407,8 +572,11 @@ fn removable_path_snippet(user_home: &Path) -> Option<PathBuf> {
 }
 
 /// Removes only the first complete, managed block, preserving every other line, the mode and the
-/// owner. An edited or incomplete block is left untouched.
-fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
+/// owner. An edited, unmatched or incomplete block is left untouched.
+///
+/// `expected` is the digest recorded by the installer; a `None` digest is the legacy heuristic for
+/// a `.profile` that predates the integration record.
+fn remove_path_block(path: &Path, expected: Option<&str>) -> Result<bool, UpdateError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let metadata = match fs::symlink_metadata(path) {
@@ -428,29 +596,13 @@ fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let lines: Vec<&str> = content.split_inclusive('\n').collect();
-    let mut start = None;
-    let mut end = None;
-    let mut managed = false;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed == PATH_BLOCK_BEGIN {
-            start = Some(index);
-            end = None;
-            managed = false;
-        } else if start.is_some() && trimmed == PATH_BLOCK_END {
-            end = Some(index);
-            break;
-        } else if start.is_some() && line.contains("export PATH=") {
-            managed = true;
-        }
-    }
-    let (Some(start), Some(end)) = (start, end) else {
+    let Some((digest, start, end)) = block_digest(&content) else {
         return Ok(false);
     };
-    if !managed {
+    if expected.is_some_and(|expected| expected != digest) {
         return Ok(false);
     }
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
     let mut output = String::with_capacity(content.len());
     for (index, line) in lines.iter().enumerate() {
         if index < start || index > end {
@@ -467,6 +619,11 @@ fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
         },
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
+    remove_path_block(path, None)
 }
 
 fn sidecar_path(root: &Path) -> PathBuf {
@@ -573,10 +730,15 @@ fn execute_uninstall_with(
     if let Some(user_command) = &plan.user_command {
         remove_file(user_command)?;
     }
-    let removed_path_snippet = match &plan.path_snippet {
-        Some(profile) => remove_path_snippet(profile)?,
-        None => false,
-    };
+    let mut removed_path_snippet = false;
+    for block in &plan.path_snippets {
+        if remove_path_block(&block.path, block.sha256.as_deref())? {
+            removed_path_snippet = true;
+        }
+    }
+    if let Some(record) = &plan.integration_record {
+        remove_file(record)?;
+    }
     let config_removed = remove_tree(&plan.config_dir)?;
     // A daemon-reload failure must not leave the units half-removed without telling the operator.
     runner.run(&plan.systemctl, &["daemon-reload"])?;
@@ -702,6 +864,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use sha2::{Digest as _, Sha256};
     use uuid::Uuid;
 
     use super::{
@@ -1125,6 +1288,109 @@ mod tests {
         fs::create_dir_all(options.retain.as_ref().expect("retain")).expect("retained dir");
         let error = plan_uninstall(&options).expect_err("existing retain must be refused");
         assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    fn install_integration(
+        user_home: &Path,
+        link: Option<&Path>,
+        blocks: &[(&Path, &str)],
+    ) -> PathBuf {
+        let state = user_home.join(".local/state/zerodeck");
+        fs::create_dir_all(&state).expect("state dir");
+        let record = serde_json::json!({
+            "schema": 1,
+            "user": "deck",
+            "home": fs::canonicalize(user_home).expect("canonical home"),
+            "link": link,
+            "shell_files": blocks
+                .iter()
+                .map(|(path, digest)| serde_json::json!({ "path": path, "sha256": digest }))
+                .collect::<Vec<_>>(),
+        });
+        let path = state.join("install-integration.json");
+        fs::write(&path, record.to_string()).expect("record");
+        path
+    }
+
+    fn path_block(directory: &str) -> String {
+        format!(
+            "# >>> zerodeck PATH >>>\ncase \":$PATH:\" in *\":{directory}:\"*) ;; \
+             *) export PATH=\"{directory}:$PATH\";; esac\n# <<< zerodeck PATH <<<\n"
+        )
+    }
+
+    #[test]
+    fn removes_only_recorded_user_artifacts() {
+        let (_dir, options, root, _homebrew) = managed_fixture("integration-record");
+        let user_home = &options.user_home;
+        fs::create_dir_all(user_home.join("bin")).expect("custom bin");
+        fs::create_dir_all(root.join("bin")).expect("controller dir");
+        let controller = root.join("bin/zerodeckctl");
+        fs::write(&controller, "").expect("controller");
+        let link = user_home.join("bin/zerodeck");
+        std::os::unix::fs::symlink(&controller, &link).expect("link");
+        let block = path_block("/home/deck/bin");
+        let bashrc = user_home.join(".bashrc");
+        fs::write(
+            &bashrc,
+            format!("export EDITOR=vim\n{block}export PAGER=less\n"),
+        )
+        .expect("bashrc");
+        let digest = hex::encode(Sha256::digest(block.as_bytes()));
+        let record = install_integration(user_home, Some(&link), &[(&bashrc, &digest)]);
+
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert_eq!(plan.user_command.as_deref(), Some(link.as_path()));
+        assert_eq!(plan.path_snippets.len(), 1);
+        let outcome = execute_uninstall(&plan, &RecordingRunner::default()).expect("execute");
+
+        assert!(outcome.removed_path_snippet);
+        assert!(!link.exists());
+        assert!(!record.exists());
+        let content = fs::read_to_string(&bashrc).expect("bashrc");
+        assert!(content.contains("export EDITOR=vim"));
+        assert!(content.contains("export PAGER=less"));
+        assert!(!content.contains("zerodeck PATH"));
+    }
+
+    #[test]
+    fn preserves_a_recorded_block_that_the_user_edited() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("integration-edited");
+        let user_home = &options.user_home;
+        let block = path_block("/home/deck/bin");
+        let bashrc = user_home.join(".bashrc");
+        let edited = block.replace(":/home/deck/bin:", ":/opt/bin:");
+        fs::write(&bashrc, edited.clone()).expect("bashrc");
+        let digest = hex::encode(Sha256::digest(block.as_bytes()));
+        install_integration(user_home, None, &[(&bashrc, &digest)]);
+
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert_eq!(plan.path_snippets, Vec::<super::PathBlock>::new());
+        execute_uninstall(&plan, &RecordingRunner::default()).expect("execute");
+        assert_eq!(fs::read_to_string(&bashrc).expect("bashrc"), edited);
+    }
+
+    #[test]
+    fn ignores_a_record_that_names_paths_outside_the_user_home() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("integration-escape");
+        let user_home = &options.user_home;
+        let outside = user_home.parent().expect("parent").join("outside.sh");
+        let block = path_block("/usr/local/bin");
+        fs::write(&outside, &block).expect("outside");
+        let digest = hex::encode(Sha256::digest(block.as_bytes()));
+        install_integration(user_home, Some(&outside), &[(&outside, &digest)]);
+
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        assert!(plan.user_command.is_none());
+        assert_eq!(plan.path_snippets, Vec::<super::PathBlock>::new());
+        execute_uninstall(&plan, &RecordingRunner::default()).expect("execute");
+        assert!(outside.is_file(), "a path outside the home was removed");
     }
 
     #[test]

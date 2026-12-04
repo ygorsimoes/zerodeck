@@ -108,7 +108,8 @@ PY
 }
 
 run_installer() {
-    ZERODECK_INSTALL_SKIP_PREFLIGHT=1 "${tmp}/install.sh" \
+    ZERODECK_INSTALL_ROOT="${tmp}/check-root" ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+        "${tmp}/install.sh" \
         --allow-http --metadata-url "http://127.0.0.1:${port}" \
         --targets-url "http://127.0.0.1:${port}" --check "$@"
 }
@@ -135,6 +136,32 @@ grep -q "channel stable -> ZeroDeck ${version} (${tag})" "${tmp}/check.log" || {
 grep -q "Stable can lag" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "check passed" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "Verified ZeroDeck ${version}" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+
+# ── A versioned Desktop launcher pins its own release (REL-04) ─────────────────────────────────
+# A launcher published for v0.2.0 must not install a Stable payload that has not reached it yet.
+server_lines_before="$(wc -l <"${tmp}/server.log")"
+if ZERODECK_INSTALL_PINNED_TAG="v0.2.0" run_installer >"${tmp}/pinned-mismatch.log" 2>&1; then
+    echo "error: a pinned launcher installed a different channel tag" >&2
+    cat "${tmp}/pinned-mismatch.log" >&2
+    exit 1
+fi
+grep -q "published for v0.2.0" "${tmp}/pinned-mismatch.log" || {
+    cat "${tmp}/pinned-mismatch.log" >&2
+    exit 1
+}
+if tail -n "+$((server_lines_before + 1))" "${tmp}/server.log" | grep -q '\.tar\.gz'; then
+    echo "error: a pinned launcher downloaded archives before refusing the mismatch" >&2
+    exit 1
+fi
+if ! ZERODECK_INSTALL_PINNED_TAG="v0.1.0" run_installer >"${tmp}/pinned-match.log" 2>&1; then
+    echo "error: a launcher pinned to the selected tag was refused" >&2
+    cat "${tmp}/pinned-match.log" >&2
+    exit 1
+fi
+grep -q "check passed" "${tmp}/pinned-match.log" || {
+    cat "${tmp}/pinned-match.log" >&2
+    exit 1
+}
 
 # ── The pinned install helper is verified before its verdict is trusted ─────────────────────────
 helper_dir="${served}/v0.2.0"
@@ -242,6 +269,7 @@ chmod 0755 "${tmp}/bin/sudo"
 
 server_lines_before="$(wc -l <"${tmp}/server.log")"
 if printf 'n\n' | PATH="${tmp}/bin:${PATH}" ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+    ZERODECK_INSTALL_ROOT="${tmp}/cancel-root" \
     "${tmp}/install.sh" \
     --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" >"${tmp}/cancel.log" 2>&1; then
@@ -270,14 +298,18 @@ export ZERODECK_TEST_BASE="${test_base}"
 export ZERODECK_TEST_SYSTEMCTL="${tmp}/fake-systemctl"
 export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo.log"
 fixture_fake_systemctl "${ZERODECK_TEST_SYSTEMCTL}"
+# The installer probes `systemctl` for the same-build repair; keep that probe on the fixture too.
+ln -sf "${ZERODECK_TEST_SYSTEMCTL}" "${tmp}/bin/systemctl"
 ZERODECK_TEST_READY_PORT="$(fixture_ready_server "${version}" "${build_id}" \
     "${tmp}/ready-port" "${tmp}/ready-server.py")"
 export ZERODECK_TEST_READY_PORT
 
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${test_base}/var/lib/zerodeck" \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${test_base}/applications" \
 ZERODECK_INSTALL_USER_BIN_DIR="${test_base}/user-bin" \
+ZERODECK_INSTALL_USER_HOME="${test_base}/user-home" \
 ZERODECK_INSTALL_CONTROLLER="${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/install.log" 2>&1
@@ -320,6 +352,88 @@ if compgen -G "${tmp}/install-tmp/zerodeck-install.*" >/dev/null; then
     exit 1
 fi
 
+# ── Reinstalling the same build repairs user items without a host transaction (CLI-01/07) ─────
+mkdir -p "${tmp}/install-tmp-repair"
+: >"${ZERODECK_TEST_SUDO_LOG}"
+PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-repair" \
+ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${test_base}/var/lib/zerodeck" \
+ZERODECK_INSTALL_APPLICATIONS_DIR="${test_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${test_base}/user-bin" \
+ZERODECK_INSTALL_USER_HOME="${test_base}/user-home" \
+ZERODECK_INSTALL_CONTROLLER="${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
+    "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" --yes --add-path \
+    >"${tmp}/repair.log" 2>&1
+grep -q "already installed; repairing user-level items only" "${tmp}/repair.log" || {
+    cat "${tmp}/repair.log" >&2
+    exit 1
+}
+grep -q "Nothing was downloaded and the daemon was not restarted" "${tmp}/repair.log" || {
+    cat "${tmp}/repair.log" >&2
+    exit 1
+}
+[[ ! -s "${ZERODECK_TEST_SUDO_LOG}" ]] || {
+    echo "error: a same-build repair ran the privileged bootstrap" >&2
+    cat "${ZERODECK_TEST_SUDO_LOG}" >&2
+    exit 1
+}
+for shell_file in .bashrc .profile; do
+    file="${test_base}/user-home/${shell_file}"
+    grep -qF '# >>> zerodeck PATH >>>' "${file}" || {
+        echo "error: ${shell_file} has no installer PATH block" >&2
+        cat "${file}" >&2
+        exit 1
+    }
+    grep -qF "${test_base}/user-bin" "${file}" || {
+        echo "error: ${shell_file} does not add the command directory" >&2
+        exit 1
+    }
+done
+python3 - "${test_base}/user-home/.local/state/zerodeck/install-integration.json" \
+    "${test_base}/user-bin/zerodeck" \
+    "${test_base}/user-home/.bashrc" "${test_base}/user-home/.profile" <<'PY'
+import json
+import os
+import sys
+
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+assert record["schema"] == 1, record
+assert record["link"] == sys.argv[2], (record["link"], sys.argv[2])
+assert record["home"] == os.path.realpath(os.path.dirname(sys.argv[3])), record
+paths = {entry["path"]: entry["sha256"] for entry in record["shell_files"]}
+for path in sys.argv[3:]:
+    assert path in paths, (path, paths)
+    assert len(paths[path]) == 64, paths[path]
+PY
+
+# A second run must not duplicate the block or the record entries.
+PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-repair" \
+ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${test_base}/var/lib/zerodeck" \
+ZERODECK_INSTALL_APPLICATIONS_DIR="${test_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${test_base}/user-bin" \
+ZERODECK_INSTALL_USER_HOME="${test_base}/user-home" \
+ZERODECK_INSTALL_CONTROLLER="${test_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
+    "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" --yes --add-path \
+    >"${tmp}/repair-again.log" 2>&1
+for shell_file in .bashrc .profile; do
+    markers="$(grep -cF '# >>> zerodeck PATH >>>' "${test_base}/user-home/${shell_file}")"
+    [[ "${markers}" == "1" ]] || {
+        echo "error: ${shell_file} has ${markers} PATH blocks after a second repair" >&2
+        exit 1
+    }
+done
+python3 - "${test_base}/user-home/.local/state/zerodeck/install-integration.json" <<'PY'
+import json
+import sys
+
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+paths = {entry["path"] for entry in record["shell_files"]}
+assert len(paths) == 2, record
+PY
+
 # ── Steam preflight is driven by its JSON contract, not by human text ───────────────────────────
 steam_base="${tmp}/steam-json-base"
 mkdir -p "${steam_base}" "${tmp}/install-tmp-steam"
@@ -330,7 +444,9 @@ export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-steam.log"
 : >"${FAKE_CONTROLLER_LOG}"
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-steam" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${steam_base}/var/lib/zerodeck" \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${steam_base}/applications" \
+ZERODECK_INSTALL_USER_HOME="${steam_base}/user-home" \
 ZERODECK_INSTALL_USER_BIN_DIR="${steam_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${steam_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
@@ -364,7 +480,9 @@ export ZERODECK_TEST_BASE="${legacy_base}"
 export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-legacy.log"
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-legacy" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${legacy_base}/var/lib/zerodeck" \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${legacy_base}/applications" \
+ZERODECK_INSTALL_USER_HOME="${legacy_base}/user-home" \
 ZERODECK_INSTALL_USER_BIN_DIR="${legacy_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${legacy_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
@@ -407,7 +525,9 @@ export ZERODECK_TEST_BASE="${unknown_base}"
 export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-unknown.log"
 PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-unknown" \
 ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_ROOT="${unknown_base}/var/lib/zerodeck" \
 ZERODECK_INSTALL_APPLICATIONS_DIR="${unknown_base}/applications" \
+ZERODECK_INSTALL_USER_HOME="${unknown_base}/user-home" \
 ZERODECK_INSTALL_USER_BIN_DIR="${unknown_base}/user-bin" \
 ZERODECK_INSTALL_CONTROLLER="${unknown_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
@@ -442,7 +562,9 @@ export FAKE_START_FAIL=1
 export ZERODECK_TEST_BASE="${failed_base}"
 if PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-fail" \
     ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+    ZERODECK_INSTALL_ROOT="${failed_base}/var/lib/zerodeck" \
     ZERODECK_INSTALL_APPLICATIONS_DIR="${failed_base}/applications" \
+    ZERODECK_INSTALL_USER_HOME="${failed_base}/user-home" \
         "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
         --targets-url "http://127.0.0.1:${port}" --yes >"${tmp}/failed-install.log" 2>&1; then
     echo "error: a failed start was reported as a successful install" >&2
@@ -469,7 +591,7 @@ launcher="${repo_root}/deploy/update/ZeroDeck-Install.desktop.in"
 grep -q 'mktemp -d' "${launcher}"
 grep -q 'install.sh.sha256' "${launcher}"
 grep -q 'sha256sum -c install.sh.sha256' "${launcher}"
-grep -q 'ZERODECK_INSTALL_PAUSE=1 bash install.sh' "${launcher}"
+grep -q 'ZERODECK_INSTALL_PAUSE=1 ZERODECK_INSTALL_PINNED_TAG=__ZERODECK_TAG__ bash install.sh' "${launcher}"
 grep -q "Press Enter to close" "${launcher}"
 if grep -q 'cd /tmp &&' "${launcher}"; then
     echo "error: the launcher still uses the predictable /tmp working directory" >&2

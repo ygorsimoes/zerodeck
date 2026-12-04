@@ -82,8 +82,8 @@ pub use steam_integration::{
     inspect_steam_prerequisite,
 };
 pub use uninstall::{
-    CommandRunner, MANAGED_UNITS, SystemCommandRunner, UninstallOptions, UninstallOutcome,
-    UninstallPlan, execute_uninstall, lock_for_uninstall, plan_uninstall,
+    CommandRunner, MANAGED_UNITS, PathBlock, SystemCommandRunner, UninstallOptions,
+    UninstallOutcome, UninstallPlan, execute_uninstall, lock_for_uninstall, plan_uninstall,
 };
 pub use update_check::{
     is_recordable_failure, record_failure, record_failure_best_effort, record_selection,

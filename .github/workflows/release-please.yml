@@ -426,5 +426,4 @@ jobs:
     with:
       # Stable is only allowed to advance to the qualified candidate. Testing follows the published
       # release without that assertion, including prereleases.
-      expected_stable_tag: >-
-        ${{ !contains(needs.build.outputs.version, '-') && needs.build.outputs.tag || '' }}
+      expected_stable_tag: ${{ !contains(needs.build.outputs.version, '-') && needs.build.outputs.tag || '' }}

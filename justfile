@@ -363,6 +363,8 @@ _check-runtime tag image:
             cat "${work}/daemon.log" >&2
         fi
         docker compose down --timeout 5 >/dev/null 2>&1
+        # The derived image exists only for this run; the published tag and archives stay clean.
+        docker image rm "zerodeck:runtime-browser" >/dev/null 2>&1 || true
         remove_home_path /bootstrap/homebrew
         rm -rf "${work}"
         exit "${status}"
@@ -396,20 +398,29 @@ _check-runtime tag image:
             --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
             --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
     }
-    # Copies the test harness into the disposable container only; the image and release archives
-    # never contain it. A missing Chrome fails the required gate instead of skipping.
-    browser_gate() {
+    # The runtime container is read-only, so a derived image carries the test harness into the
+    # daemon. The published `{{ image }}` and the release archives never contain it.
+    prepare_browser() {
+        [[ "${ZERODECK_RUNTIME_BROWSER:-0}" == "1" ]] || return 0
         local harness="${ZERODECK_BROWSER_HARNESS:?set ZERODECK_BROWSER_HARNESS to harness.js/e2e.html}"
-        local container
-        container="$(docker compose ps -q zerodeckd)"
-        [[ -n "${container}" ]] || { echo "error: daemon container is not running" >&2; exit 1; }
-        docker cp "${harness}/harness.js" "${container}:/opt/zerodeck/frontend/harness.js"
-        docker cp "${harness}/e2e.html" "${container}:/opt/zerodeck/frontend/e2e.html"
+        local layer
+        layer="$(docker create "{{ image }}")"
+        docker cp "${harness}/harness.js" "${layer}:/opt/zerodeck/frontend/harness.js"
+        docker cp "${harness}/e2e.html" "${layer}:/opt/zerodeck/frontend/e2e.html"
+        docker commit "${layer}" "zerodeck:runtime-browser" >/dev/null
+        docker rm "${layer}" >/dev/null
+        printf 'services:\n  zerodeckd:\n    image: zerodeck:runtime-browser\n' \
+            >"${work}/browser-compose.yaml"
+        export COMPOSE_FILE="${PWD}/compose.yaml:${work}/browser-compose.yaml"
+    }
+    # A missing Chrome fails the required gate instead of skipping.
+    browser_gate() {
         ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
     }
     node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
     [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
+    prepare_browser
 
     install_fixture ci-echo
     start_daemon

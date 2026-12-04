@@ -542,6 +542,12 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 start,
             } => {
                 if let Some(pr) = pr {
+                    if descriptor.is_some() || signature.is_some() || archive.is_some() {
+                        return Err(UpdateError::PreviewRejected(
+                            "--pr cannot be combined with --descriptor, --signature or --archive"
+                                .to_owned(),
+                        ));
+                    }
                     let run = run.ok_or_else(|| {
                         UpdateError::PreviewRejected("--run is required with --pr".to_owned())
                     })?;

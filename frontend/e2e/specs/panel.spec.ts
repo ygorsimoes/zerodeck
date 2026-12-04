@@ -46,6 +46,9 @@ test('the packaged bootstrap is what mounts the panel', async ({ page }) => {
     }),
   );
   await page.goto('/frontend/e2e.html');
+  // Prove the harness itself ran, so this is testing the served bootstrap rather than a page that
+  // failed to load entirely.
+  expect(await page.evaluate('Boolean(window.__zerodeckFrontendBase)')).toBe(true);
   await expect(page.getByTestId('zerodeck-qam-toggle')).toHaveCount(0);
 });
 

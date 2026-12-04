@@ -418,7 +418,7 @@ fn checks_from_public(
         CheckStatus::Warn,
         "private state is not readable; reporting the public snapshot (run with sudo for full detail)",
     )];
-    check_public_sidecar(root, "update state", &mut checks);
+    check_public_sidecar(root, "public status", &mut checks);
     match &public.pending {
         Some(pending) => checks.push(Check::new(
             "pending transaction",

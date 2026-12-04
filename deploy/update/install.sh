@@ -838,11 +838,14 @@ write_path_block() {
         return 0
     fi
     mkdir -p "$(dirname "${file}")" 2>/dev/null || true
-    if [[ -f "${file}" ]] && grep -qF "${PATH_BLOCK_BEGIN}" "${file}"; then
-        return 0
-    fi
     block="$(printf '%s\ncase ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH";; esac\n%s' \
         "${PATH_BLOCK_BEGIN}" "${directory}" "${directory}" "${PATH_BLOCK_END}")"
+    if [[ -f "${file}" ]] && grep -qF "${PATH_BLOCK_BEGIN}" "${file}"; then
+        if ! grep -qF "${block}" "${file}"; then
+            warn "${file} already has a zerodeck block that does not add ${directory}; edit or remove it, then run the installer again"
+        fi
+        return 0
+    fi
     printf '\n%s\n' "${block}" >>"${file}" || {
         warn "cannot update ${file}; add ${directory} to PATH manually"
         return 0

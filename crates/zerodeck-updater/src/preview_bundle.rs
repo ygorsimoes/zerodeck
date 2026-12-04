@@ -117,6 +117,15 @@ fn require_regular(path: &Path) -> Result<(), UpdateError> {
 
 fn find_archive(directory: &Path) -> Result<PathBuf, UpdateError> {
     let payload = directory.join("payload");
+    let metadata = fs::symlink_metadata(&payload).map_err(|source| UpdateError::Io {
+        path: payload.clone(),
+        source,
+    })?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(rejected(
+            "the preview bundle payload is not a plain directory".to_owned(),
+        ));
+    }
     let entries = fs::read_dir(&payload).map_err(|source| UpdateError::Io {
         path: payload.clone(),
         source,
@@ -225,16 +234,26 @@ pub fn import_preview_bundle(
         let mut bytes = serde_json::to_vec_pretty(&record)?;
         bytes.push(b'\n');
         atomic_write_mode(&staging.join("record.json"), &bytes, 0o600)?;
+        // Prove the copied bytes still verify in their published layout before promotion.
+        verify_preview_bundle(&staging, keys, now)?;
         Ok::<_, UpdateError>(record)
     })();
     match result {
         Ok(record) => {
-            fs::rename(&staging, &target).map_err(|source| UpdateError::Io {
-                path: target.clone(),
-                source,
-            })?;
             let _ = record;
-            read_record(&target)
+            match fs::rename(&staging, &target) {
+                Ok(()) => read_record(&target),
+                // A concurrent import of the same immutable digest won the race; its copy is
+                // byte-identical because the digest and signature are fixed.
+                Err(_) if target.exists() => {
+                    let _ = fs::remove_dir_all(&staging);
+                    read_record(&target)
+                }
+                Err(source) => Err(UpdateError::Io {
+                    path: target.clone(),
+                    source,
+                }),
+            }
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
@@ -258,7 +277,32 @@ pub fn read_record(bundle: &Path) -> Result<PreviewRecord, UpdateError> {
     if record.schema != PREVIEW_RECORD_SCHEMA {
         return Err(UpdateError::UnsupportedSchema(record.schema));
     }
+    validate_record_paths(&record)?;
     Ok(record)
+}
+
+/// A stored record is data from an earlier run; never let it name a path outside the bundle.
+fn validate_record_paths(record: &PreviewRecord) -> Result<(), UpdateError> {
+    use std::path::Component;
+
+    if record.descriptor != DESCRIPTOR || record.signature != SIGNATURE {
+        return Err(rejected(
+            "the preview record names unexpected descriptor files".to_owned(),
+        ));
+    }
+    let mut parts = Path::new(&record.archive).components();
+    let payload = parts.next();
+    let name = parts.next();
+    let extra = parts.next();
+    let inside_payload = matches!(payload, Some(Component::Normal(part)) if part == "payload")
+        && matches!(name, Some(Component::Normal(_)))
+        && extra.is_none();
+    if !inside_payload || !record.archive.ends_with(".tar.gz") {
+        return Err(rejected(
+            "the preview record names an archive outside payload/".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Lists imported records, optionally filtered by PR.
@@ -427,7 +471,8 @@ fn rejected(reason: impl Into<String>) -> UpdateError {
 #[cfg(test)]
 mod tests {
     use super::{
-        import_preview_bundle, list_previews, remove_preview, resolve_record, verify_preview_bundle,
+        import_preview_bundle, list_previews, read_record, remove_preview, resolve_record,
+        verify_preview_bundle,
     };
     use crate::{PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
     use ed25519_dalek::{Signer, SigningKey};
@@ -495,6 +540,57 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_symlinked_payload_directory() {
+        use std::os::unix::fs::symlink;
+
+        let source = Temp::new("symlink-payload");
+        let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
+        let outside = Temp::new("outside-payload");
+        fs::write(
+            outside.0.join("zerodeck.managed.tar.gz"),
+            b"archive bytes",
+        )
+        .expect("outside archive");
+        fs::remove_dir_all(bundle_dir.join("payload")).expect("remove payload");
+        symlink(&outside.0, bundle_dir.join("payload")).expect("symlink payload");
+
+        assert!(
+            verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err(),
+            "a payload directory that is a symlink must be rejected before it is read"
+        );
+    }
+
+    #[test]
+    fn rejects_record_paths_that_escape_the_bundle() {
+        let root = Temp::new("record-escape");
+        let directory = root.0.join("previews/123/abc");
+        fs::create_dir_all(&directory).expect("bundle dir");
+        let digest = "a".repeat(64);
+        let record = serde_json::json!({
+            "schema": 1,
+            "pr": 123,
+            "run_id": 1,
+            "run_attempt": 1,
+            "tested_sha": "b".repeat(40),
+            "digest": digest,
+            "imported_at": 1,
+            "descriptor": "../../etc/passwd",
+            "signature": "descriptor.json.sig",
+            "archive": "/etc/shadow",
+        });
+        fs::write(
+            directory.join("record.json"),
+            serde_json::to_vec(&record).expect("record"),
+        )
+        .expect("record file");
+
+        assert!(
+            read_record(&directory).is_err(),
+            "stored paths must stay inside the bundle directory"
+        );
+    }
+
+    #[test]
     fn imports_and_lists_a_verified_bundle() {
         let root = Temp::new("root");
         let source = Temp::new("source");
@@ -506,18 +602,23 @@ mod tests {
         assert_eq!(record.pr, 123);
         let listed = list_previews(&root.0, Some(123)).expect("list");
         assert_eq!(listed.len(), 1);
-        assert_eq!(
-            resolve_record(
-                &root.0,
-                123,
-                record.run_id,
-                record.run_attempt,
-                &record.tested_sha
-            )
-            .expect("resolve")
-            .0,
-            record
-        );
+        let (resolved, directory) = resolve_record(
+            &root.0,
+            123,
+            record.run_id,
+            record.run_attempt,
+            &record.tested_sha,
+        )
+        .expect("resolve");
+        assert_eq!(resolved, record);
+        // The stored copy, not the source directory, must verify on its own.
+        verify_preview_bundle(&directory, &keys, 1_700_000_000)
+            .expect("stored bundle verifies");
+        let keys_copy = root.0.join("keys.json");
+        fs::copy(&keys, &keys_copy).expect("copy keys");
+        fs::remove_dir_all(&source.0).expect("remove source");
+        verify_preview_bundle(&directory, &keys_copy, 1_700_000_000)
+            .expect("stored bundle verifies without the source");
     }
 
     #[test]

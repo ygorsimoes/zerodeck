@@ -618,6 +618,10 @@ else:
     fi
     case "${prerequisite}" in
         marker_absent|steam_not_running) ;;
+        marker_present)
+            info "the CEF marker already exists; fully restart Steam to load it"
+            return 0
+            ;;
         *)
             if [[ "${STEAM_DEBUGGING}" == "yes" ]]; then
                 warn "CEF debugging was requested but cannot be enabled safely: ${output}"

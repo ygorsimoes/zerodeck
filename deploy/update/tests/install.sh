@@ -336,7 +336,12 @@ ZERODECK_INSTALL_CONTROLLER="${steam_base}/usr/local/lib/zerodeck/bin/zerodeckct
     "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
     --targets-url "http://127.0.0.1:${port}" --yes --enable-steam-debugging \
     >"${tmp}/steam-json.log" 2>&1
-grep -q "steam-preflight enable=1 json=1" "${FAKE_CONTROLLER_LOG}" || {
+grep -q "steam-preflight enable=0 json=1" "${FAKE_CONTROLLER_LOG}" || {
+    echo "the installer did not request the Steam preflight JSON" >&2
+    cat "${tmp}/steam-json.log" "${FAKE_CONTROLLER_LOG}" >&2
+    exit 1
+}
+grep -q "steam-preflight enable=1" "${FAKE_CONTROLLER_LOG}" || {
     echo "the installer did not act on the Steam preflight JSON" >&2
     cat "${tmp}/steam-json.log" "${FAKE_CONTROLLER_LOG}" >&2
     exit 1

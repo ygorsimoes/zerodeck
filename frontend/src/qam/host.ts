@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
-import { findNativeQamContainer, type QamSurface } from './native.ts';
+import { chooseQamSurface, type QamSurface } from './native.ts';
 
 interface SteamReactDom {
   createRoot?: (container: Element) => { render: (node: unknown) => void; unmount?: () => void };
@@ -44,28 +44,40 @@ export class QamHost {
       return false;
     }
 
-    const native = findNativeQamContainer();
-    const surface: QamSurface = native ? 'native' : 'overlay';
+    // A container without portal support, or one Steam already detached, must not hide the host:
+    // the fallback would render into it and the entry point would be unreachable (#57, UI-09).
+    const choice = chooseQamSurface(reactDom);
     const container = document.createElement('div');
     container.id = 'zerodeck-qam-host';
-    // A portal renders into Steam's container, not into the host, so the host stays hidden.
-    if (surface === 'native') container.style.display = 'none';
+    if (choice.surface === 'native') container.style.display = 'none';
     document.body.appendChild(container);
 
     const root = reactDom.createRoot(container);
-    const panel = createElement(QamApp, {
-      router: this.options.router,
-      loader: this.options.loader,
-      origin: this.options.origin,
-      getToken: this.options.getToken,
-      onReady: this.options.onReady,
-      surface,
-    });
-    root.render(
-      surface === 'native' && reactDom.createPortal && native
-        ? reactDom.createPortal(panel, native)
-        : panel,
-    );
+    const render = (surface: QamSurface, target: Element | null): void => {
+      const panel = createElement(QamApp, {
+        router: this.options.router,
+        loader: this.options.loader,
+        origin: this.options.origin,
+        getToken: this.options.getToken,
+        onReady: this.options.onReady,
+        surface,
+      });
+      root.render(
+        surface === 'native' && reactDom.createPortal && target
+          ? reactDom.createPortal(panel, target)
+          : panel,
+      );
+    };
+    let surface = choice.surface;
+    try {
+      render(surface, choice.target);
+    } catch (err: unknown) {
+      if (surface !== 'native') throw err;
+      console.warn('[ZeroDeck] the native QAM portal failed; keeping the page overlay', err);
+      surface = 'overlay';
+      container.style.display = '';
+      render(surface, null);
+    }
 
     window.addEventListener('keydown', this.onKeyDown);
     this.container = container;

@@ -9,6 +9,16 @@
 
 export type QamSurface = 'native' | 'overlay';
 
+export interface QamSurfaceChoice {
+  surface: QamSurface;
+  /** The connected Steam container to portal into, or `null` for the page overlay. */
+  target: Element | null;
+}
+
+interface PortalProvider {
+  createPortal?: unknown;
+}
+
 export interface QamTargetScope {
   __zerodeckQamContainer?: Element;
   document?: Pick<Document, 'querySelector'>;
@@ -33,4 +43,21 @@ export function findNativeQamContainer(
     }
   }
   return null;
+}
+
+/**
+ * Picks the surface only when the native path can actually render.
+ *
+ * A container without portal support, or one that Steam already detached, would otherwise hide the
+ * host and render the fallback into it (#57, UI-09). Selecting the overlay here keeps the entry
+ * visible and lets the caller mark the surface accurately.
+ */
+export function chooseQamSurface(
+  reactDom: PortalProvider | undefined,
+  find: () => Element | null = findNativeQamContainer,
+): QamSurfaceChoice {
+  if (!reactDom?.createPortal) return { surface: 'overlay', target: null };
+  const target = find();
+  if (!target || target.isConnected === false) return { surface: 'overlay', target: null };
+  return { surface: 'native', target };
 }

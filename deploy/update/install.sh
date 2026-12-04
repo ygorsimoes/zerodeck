@@ -26,13 +26,22 @@ FORCE_REINSTALL=0
 INSTALL_ROOT="${ZERODECK_INSTALL_ROOT:-/home/.zerodeck}"
 # A versioned Desktop launcher pins its own release here, so it can never install another tag.
 PINNED_TAG="${ZERODECK_INSTALL_PINNED_TAG:-}"
+# Signed, release-specific authorization published beside the channels. When present the installer
+# freezes these digests and never follows the mutable channel pointer.
+DESCRIPTOR_URL="${ZERODECK_INSTALL_DESCRIPTOR_URL:-}"
+DESCRIPTOR_SIG_URL="${ZERODECK_INSTALL_DESCRIPTOR_SIG_URL:-${DESCRIPTOR_URL}.sig}"
 # `ask` (default), `yes` or `no`. Only an explicit opt-in changes Steam's user-owned marker.
 STEAM_DEBUGGING="ask"
 # Desktop actions written by this run and the ones the installed controller cannot support.
 MENU_INSTALLED=()
 MENU_UNAVAILABLE=()
+MENU_ENTRIES=()
 # `~/.local/bin/zerodeck` when this run created (or already owned) it.
+USER_BIN_DIR=""
 USER_COMMAND=""
+# `1` only when this run created the link, so uninstall can preserve a pre-existing one.
+LINK_CREATED=0
+LINK_TARGET=""
 MAX_MANIFEST_BYTES=$((1024 * 1024))
 MAX_SIGNATURE_BYTES=$((64 * 1024))
 MAX_DOWNLOAD_SECONDS=900
@@ -113,6 +122,18 @@ controller_path() {
     printf '%s' "${ZERODECK_INSTALL_CONTROLLER:-/home/.zerodeck/bin/zerodeckctl}"
 }
 
+user_bin_dir() {
+    printf '%s' "${ZERODECK_INSTALL_USER_BIN_DIR:-${XDG_BIN_HOME:-$(target_home)/.local/bin}}"
+}
+
+path_missing() {
+    local directory="$1"
+    case ":${PATH}:" in
+        *":${directory}:"*) return 1 ;;
+    esac
+    return 0
+}
+
 sudo_prefix() {
     if [[ "$(id -u)" -eq 0 ]]; then
         printf ''
@@ -185,6 +206,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$(id -u)" -eq 0 && "${UNINSTALL}" -eq 0 ]]; then
+    die "run the installer as your desktop user; it asks for sudo only for the verified host transaction"
+fi
 [[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "testing" ]] || \
     die "--channel must be stable or testing"
 [[ "${REMOVE_STEAM_DEBUGGING}" -eq 0 || "${UNINSTALL}" -eq 1 ]] || \
@@ -289,6 +313,61 @@ values = {
     "version": document["version"],
     "build_id": document["build_id"],
     "tag": document["tag"],
+    "manual_name": document["manual"]["name"],
+    "manual_digest": document["manual"]["digest"],
+    "manual_size": str(document["manual"]["size"]),
+    "managed_name": document["managed"]["name"],
+    "managed_digest": document["managed"]["digest"],
+    "managed_size": str(document["managed"]["size"]),
+}
+for key, value in values.items():
+    print(f"{key}\t{value}")
+PY
+}
+
+# Parses the signed release-specific install descriptor written by `update-channels.sh`.
+descriptor_values() {
+    python3 - "$1" "$2" <<'PY'
+import json
+import re
+import sys
+import time
+
+path, pinned = sys.argv[1:3]
+document = json.load(open(path, encoding="utf-8"))
+if document.get("schema") != 1:
+    raise SystemExit("install descriptor schema is not 1")
+tag = document.get("tag")
+if not isinstance(tag, str) or not re.fullmatch(
+    r"v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?", tag
+):
+    raise SystemExit("install descriptor tag is not a release tag")
+if pinned and tag != pinned:
+    raise SystemExit("install descriptor is for another release")
+if not isinstance(document.get("expires"), int) or document["expires"] <= int(time.time()):
+    raise SystemExit("install descriptor is expired")
+for key in ("version", "build_id", "source_sha"):
+    if not isinstance(document.get(key), str) or not document[key]:
+        raise SystemExit(f"install descriptor has no {key}")
+expected = {
+    "manual": f"zerodeck-{tag}-linux-x86_64.tar.gz",
+    "managed": f"zerodeck-{tag}-linux-x86_64.managed.tar.gz",
+}
+for name, asset_name in expected.items():
+    asset = document.get(name)
+    if not isinstance(asset, dict):
+        raise SystemExit(f"install descriptor has no {name} asset")
+    if asset.get("name") != asset_name:
+        raise SystemExit(f"install descriptor {name} name does not match the tag")
+    if not re.fullmatch(r"[0-9a-f]{64}", asset.get("digest", "")):
+        raise SystemExit(f"install descriptor has an invalid {name} digest")
+    if not isinstance(asset.get("size"), int) or asset["size"] <= 0:
+        raise SystemExit(f"install descriptor has an invalid {name} size")
+values = {
+    "sequence": str(document.get("sequence", 0)),
+    "version": document["version"],
+    "build_id": document["build_id"],
+    "tag": tag,
     "manual_name": document["manual"]["name"],
     "manual_digest": document["manual"]["digest"],
     "manual_size": str(document["manual"]["size"]),
@@ -451,12 +530,27 @@ install_menu_entries() {
     prefix="$(sudo_prefix)"
     MENU_INSTALLED=()
     MENU_UNAVAILABLE=()
+    MENU_ENTRIES=()
     mkdir -p "${applications}"
 
     write_entry() {
-        printf '%s' "$2" >"${applications}/$1"
-        chmod 0644 "${applications}/$1"
-        MENU_INSTALLED+=("$1")
+        local name="$1" content="$2" path digest created=1
+        path="${applications}/${name}"
+        if [[ -e "${path}" ]]; then
+            if cmp -s <(printf '%s' "${content}") "${path}"; then
+                created=0
+            else
+                warn "not replacing the existing ${path}: it differs from the installer version"
+                MENU_INSTALLED+=("${name}")
+                return 0
+            fi
+        else
+            printf '%s' "${content}" >"${path}" || return 0
+            chmod 0644 "${path}" 2>/dev/null || true
+        fi
+        digest="$(sha256_file "${path}")"
+        MENU_ENTRIES+=("desktop"$'\t'"${path}"$'\t'"${digest}"$'\t'"${created}")
+        MENU_INSTALLED+=("${name}")
     }
 
     if ! desktop_exec_safe "${controller}"; then
@@ -520,11 +614,15 @@ Categories=System;
     fi
 
     if controller_supports uninstall; then
+        local uninstall_home=""
+        if desktop_exec_safe "$(target_home)"; then
+            uninstall_home=" --user-home $(target_home)"
+        fi
         write_entry zerodeck-uninstall.desktop "[Desktop Entry]
 Type=Application
 Name=Uninstall ZeroDeck
 Comment=Remove ZeroDeck and keep plugins, settings and data
-Exec=${prefix}${controller} uninstall
+Exec=${prefix}${controller} uninstall${uninstall_home}
 Terminal=true
 Icon=edit-delete
 Categories=System;
@@ -541,7 +639,8 @@ Categories=System;
 # replaces, and uninstall removes it only while it still resolves to the managed controller.
 install_user_command() {
     local directory link target owner
-    directory="${ZERODECK_INSTALL_USER_BIN_DIR:-${XDG_BIN_HOME:-$(target_home)/.local/bin}}"
+    directory="$(user_bin_dir)"
+    USER_BIN_DIR="${directory}"
     link="${directory}/zerodeck"
     target="$(controller_path)"
     if ! desktop_exec_safe "${target}"; then
@@ -571,6 +670,8 @@ install_user_command() {
     if [[ -L "${link}" ]]; then
         if [[ "$(readlink "${link}")" == "${target}" ]]; then
             USER_COMMAND="${link}"
+            LINK_TARGET="${target}"
+            LINK_CREATED=0
             return 0
         fi
         warn "not replacing an existing zerodeck link: ${link} -> $(readlink "${link}")"
@@ -585,6 +686,8 @@ install_user_command() {
         return 1
     }
     USER_COMMAND="${link}"
+    LINK_TARGET="${target}"
+    LINK_CREATED=1
     info "Public command installed: ${link} -> ${target}"
 }
 
@@ -661,38 +764,75 @@ PATH_BLOCK_END="# <<< zerodeck PATH <<<"
 # Recorded as `file<TAB>sha256` for the uninstall provenance file.
 PATH_BLOCKS=()
 
-# Returns the active generation's `version<TAB>build_id`, or nothing when it is unreadable.
-installed_identity() {
-    python3 - "${INSTALL_ROOT}" <<'PY'
+# True only when the active generation is exactly the authorized digest, durably confirmed, with no
+# pending transaction, a compatible controller, an untouched host layout and a daemon that proves
+# the same build, invocation and Python readiness. Anything unproven falls back to the host plan.
+repair_identity_ok() {
+    local current controller invocation
+    [[ -r "${INSTALL_ROOT}/current" ]] || return 1
+    current="$(tr -d '[:space:]' <"${INSTALL_ROOT}/current")"
+    [[ "${current}" == "${managed_digest}" ]] || return 1
+    controller="$(controller_path)"
+    [[ -x "${controller}" ]] || return 1
+    [[ ! -L "${controller}" ]] || return 1
+    if [[ -z "${ZERODECK_INSTALL_CONTROLLER:-}" ]]; then
+        [[ "$(stat -c '%u' "${controller}" 2>/dev/null)" == "0" ]] || return 1
+    fi
+    [[ "$("${controller}" --version 2>/dev/null)" == *" ${version}" ]] || return 1
+    local systemd_dir="${ZERODECK_INSTALL_SYSTEMD_DIR:-/etc/systemd/system}"
+    local config_dir="${ZERODECK_INSTALL_CONFIG_DIR:-/etc/zerodeck}"
+    [[ -f "${systemd_dir}/zerodeck.service" && ! -L "${systemd_dir}/zerodeck.service" ]] || \
+        return 1
+    [[ -f "${config_dir}/trusted-root.json" && ! -L "${config_dir}/trusted-root.json" ]] || \
+        return 1
+    systemctl is-active --quiet zerodeck.service || return 1
+    invocation="$(systemctl show -p InvocationID --value zerodeck.service 2>/dev/null)" || return 1
+    [[ -n "${invocation}" ]] || return 1
+    local ready="${ZERODECK_INSTALL_READY_URL:-http://127.0.0.1:1337}"
+    python3 - "${INSTALL_ROOT}" "${version}" "${build_id}" "${invocation}" "${managed_digest}" \
+        "${ready}" <<'PY'
 import json
 import sys
-from pathlib import Path
+import urllib.request
 
-root = Path(sys.argv[1])
+root, version, build_id, invocation, digest, base = sys.argv[1:7]
 try:
-    generation = (root / "current").read_text(encoding="utf-8").strip()
-    release = json.load(open(root / "generations" / generation / "release.json", encoding="utf-8"))
-    print(f"{release.get('version', '')}\t{release.get('build_id', '')}")
+    status = json.load(open(root + "/public-status.json", encoding="utf-8"))
+    release = json.load(
+        open(f"{root}/generations/{digest}/release.json", encoding="utf-8")
+    )
 except (OSError, ValueError):
-    print("")
+    raise SystemExit(1)
+if status.get("schema") != 1 or status.get("pending") is not None:
+    raise SystemExit(1)
+if status.get("current") != digest or status.get("last_confirmed") != digest:
+    raise SystemExit(1)
+if release.get("version") != version or release.get("build_id") != build_id:
+    raise SystemExit(1)
+try:
+    with urllib.request.urlopen(f"{base}/auth/token", timeout=3) as response:
+        token = response.read(4096).decode().strip()
+    request = urllib.request.Request(f"{base}/readyz", headers={"X-Decky-Auth": token})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        ready = json.load(response)
+    if ready.get("version") != version or ready.get("build_id") != build_id:
+        raise SystemExit(1)
+    if not ready.get("python_host_ready") or ready.get("invocation_id") != invocation:
+        raise SystemExit(1)
+    with urllib.request.urlopen(f"{base}/frontend/index.js", timeout=3) as response:
+        if response.status != 200:
+            raise SystemExit(1)
+except Exception:
+    raise SystemExit(1)
 PY
-}
-
-# A repeat install of the exact same verified build repairs user-level items and never opens a new
-# host transaction or a bootstrap backup (#57, CLI-07).
-same_installed_build() {
-    local identity installed_version installed_build
-    identity="$(installed_identity)"
-    [[ -n "${identity}" ]] || return 1
-    IFS=$'\t' read -r installed_version installed_build <<<"${identity}"
-    [[ "${installed_version}" == "${version}" && "${installed_build}" == "${build_id}" ]] || \
-        return 1
-    [[ -x "$(controller_path)" ]] || return 1
-    systemctl is-active --quiet zerodeck.service >/dev/null 2>&1
 }
 
 write_path_block() {
     local file="$1" directory="$2" block digest
+    if [[ "${directory}" =~ [^/A-Za-z0-9._+@-] ]]; then
+        warn "not writing ${file}: the command directory contains unsafe shell characters"
+        return 0
+    fi
     if [[ -e "${file}" && ! -f "${file}" ]]; then
         warn "not writing ${file}: it is not a regular file"
         return 0
@@ -710,86 +850,179 @@ write_path_block() {
     # Hash exactly the bytes written, including the trailing newline, so uninstall can prove it is
     # still the installer's block and not a user edit.
     digest="$(sha256_file <(printf '%s\n' "${block}"))"
-    PATH_BLOCKS+=("${file}"$'\t'"${digest}")
+    PATH_BLOCKS+=("shell"$'\t'"${file}"$'\t'"${digest}"$'\t'"1")
     info "Added ${directory} to ${file}; open a new terminal to use zerodeck"
 }
 
 # Records what this run created under the user's home. Uninstall removes only unchanged entries.
 write_integration_record() {
     local record="${ZERODECK_INSTALL_INTEGRATION:-$(target_home)/.local/state/zerodeck/install-integration.json}"
-    [[ -n "${USER_COMMAND}" || "${#PATH_BLOCKS[@]}" -gt 0 ]] || return 0
+    [[ -n "${USER_COMMAND}" || "${#PATH_BLOCKS[@]}" -gt 0 || "${#MENU_ENTRIES[@]}" -gt 0 ]] || \
+        return 0
     mkdir -p "$(dirname "${record}")" || {
         warn "cannot record the public command in ${record}"
         return 0
     }
+    local link_created_arg="${LINK_CREATED}"
     python3 - "${record}" "$(id -un)" "$(target_home)" "${USER_COMMAND}" \
-        "${PATH_BLOCKS[@]}" <<'PY'
-import hashlib
+        "${LINK_TARGET}" "${link_created_arg}" \
+        "${PATH_BLOCKS[@]}" "${MENU_ENTRIES[@]}" <<'PY'
 import json
 import os
 import sys
+import tempfile
 
-BEGIN = "# >>> zerodeck PATH >>>"
-END = "# <<< zerodeck PATH <<<"
-path, user, home, link, *blocks = sys.argv[1:]
-
-
-def current_digest(file_path):
-    try:
-        lines = open(file_path, encoding="utf-8").read().splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return None
-    start = None
-    for index, line in enumerate(lines):
-        trimmed = line.rstrip("\r\n")
-        if trimmed == BEGIN:
-            start = index
-        elif trimmed == END and start is not None:
-            return hashlib.sha256("".join(lines[start : index + 1]).encode()).hexdigest()
-    return None
-
-
+path, user, home, link, target, link_created, *entries = sys.argv[1:]
 previous = {}
-previous_link = None
 try:
-    prior = json.load(open(path, encoding="utf-8"))
-    previous_link = prior.get("link")
-    for entry in prior.get("shell_files", []):
-        previous[entry["path"]] = entry["sha256"]
-except (OSError, ValueError, TypeError, KeyError):
-    pass
+    previous = json.load(open(path, encoding="utf-8"))
+except (OSError, ValueError, TypeError):
+    previous = {}
 
-owned = {}
-for entry in blocks:
-    file_path, _, digest = entry.partition("\t")
-    owned[file_path] = digest
-# Keep earlier entries only while the file still contains the exact recorded block. A user edit or
-# removal drops the entry, so uninstall will not touch it.
-for file_path, digest in previous.items():
-    if file_path not in owned and current_digest(file_path) == digest:
-        owned[file_path] = digest
+previous_links = []
+if isinstance(previous.get("links"), list):
+    for entry in previous["links"]:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            previous_links.append({
+                "path": entry["path"],
+                "target": entry.get("target", ""),
+                "created": bool(entry.get("created", False)),
+            })
+elif isinstance(previous.get("link"), str):
+    # Schema 1 did not distinguish a created link from a pre-existing matching one.
+    previous_links.append({"path": previous["link"], "target": "", "created": False})
+
+shell_files = []
+desktop_entries = []
+for entry in entries:
+    kind, _, rest = entry.partition("\t")
+    file_path, _, rest = rest.partition("\t")
+    digest, _, created = rest.partition("\t")
+    record = {"path": file_path, "sha256": digest, "created": created == "1"}
+    if kind == "shell":
+        shell_files.append(record)
+    elif kind == "desktop":
+        desktop_entries.append(record)
+
+def merge(new, field):
+    known = {entry["path"] for entry in new}
+    merged = list(new)
+    for entry in previous.get(field, []) or []:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"] not in known:
+            merged.append({
+                "path": entry["path"],
+                "sha256": entry.get("sha256", ""),
+                "created": bool(entry.get("created", False)),
+            })
+    return merged
+
+links = previous_links
+if link:
+    previous_created = any(
+        entry["path"] == link and entry.get("created") for entry in previous_links
+    )
+    links = [{
+        "path": link,
+        "target": target,
+        "created": link_created == "1" or previous_created,
+    }]
+    for entry in previous_links:
+        if entry["path"] != link:
+            links.append(entry)
 
 document = {
-    "schema": 1,
+    "schema": 2,
     "user": user,
     "home": os.path.realpath(home),
-    "link": link or previous_link,
-    "shell_files": [{"path": file_path, "sha256": digest} for file_path, digest in owned.items()],
+    "links": links,
+    "shell_files": merge(shell_files, "shell_files"),
+    "desktop_entries": merge(desktop_entries, "desktop_entries"),
 }
-with open(path, "w", encoding="utf-8") as handle:
+directory = os.path.dirname(path)
+os.makedirs(directory, exist_ok=True)
+handle = tempfile.NamedTemporaryFile(
+    "w", encoding="utf-8", dir=directory, prefix=".install-integration.", delete=False
+)
+temporary = handle.name
+try:
     json.dump(document, handle, indent=2)
     handle.write("\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+    handle.close()
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+    directory_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+except BaseException:
+    handle.close()
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass
+    raise
 PY
     chmod 0644 "${record}" 2>/dev/null || true
+}
+
+# Asks once, with a terminal, before changing shell startup files. Noninteractive callers must pass
+# --add-path or the download entry point stays an explicit fallback.
+maybe_prompt_path_setup() {
+    [[ "${ADD_PATH}" -eq 0 && -t 0 && "$(id -u)" -ne 0 ]] || return 0
+    local directory answer
+    directory="$(user_bin_dir)"
+    path_missing "${directory}" || return 0
+    read -r -p "${PROGRAM}: add ${directory} to your shell PATH so new terminals find zerodeck? [Y/n] " answer || return 0
+    case "${answer}" in
+        ""|[Yy]) ADD_PATH=1 ;;
+        *) info "PATH unchanged; run ${directory}/zerodeck or rerun the installer with --add-path" ;;
+    esac
+}
+
+bash_login_file() {
+    local candidate
+    for candidate in .bash_profile .bash_login .profile; do
+        if [[ -f "$(target_home)/${candidate}" ]]; then
+            printf '%s' "$(target_home)/${candidate}"
+            return 0
+        fi
+    done
+    printf '%s' "$(target_home)/.profile"
+}
+
+# Checks a real non-login and login Bash with an isolated HOME, not the installer's current PATH.
+verify_shell_path() {
+    local directory="$1" found ok=1
+    for mode in interactive login; do
+        case "${mode}" in
+            interactive)
+                found="$(env -i HOME="$(target_home)" PATH=/usr/bin:/bin TERM=dumb \
+                    bash --rcfile "$(target_home)/.bashrc" -ic 'type -P zerodeck' 2>/dev/null)" || found=""
+                ;;
+            login)
+                found="$(env -i HOME="$(target_home)" PATH=/usr/bin:/bin TERM=dumb \
+                    bash -lc 'type -P zerodeck' 2>/dev/null)" || found=""
+                ;;
+        esac
+        if [[ "${found}" != "${directory}/zerodeck" ]]; then
+            warn "a fresh ${mode} Bash did not resolve zerodeck; use ${directory}/zerodeck or add it to PATH manually"
+            ok=0
+        fi
+    done
+    [[ "${ok}" -eq 1 ]] && info "verified zerodeck in a fresh interactive and login Bash"
+    return 0
 }
 
 # A user-level link is only useful when the shell can see its directory. Blocks are opt-in, marked
 # and idempotent; the absolute controller path remains the recovery path if one is removed.
 install_path_snippet() {
     [[ -n "${USER_COMMAND}" ]] || return 0
-    local directory shell
+    local directory shell login_file
     directory="$(dirname "${USER_COMMAND}")"
-    if [[ ":${PATH}:" != *":${directory}:"* ]]; then
+    if path_missing "${directory}"; then
         if [[ "${ADD_PATH}" -ne 1 ]]; then
             info "${directory} is not on PATH; use ${USER_COMMAND} or rerun with --add-path"
         else
@@ -803,15 +1036,16 @@ install_path_snippet() {
                     warn "fish does not read POSIX startup files; add ${directory} to fish_user_paths or use ${USER_COMMAND}"
                     ;;
                 *)
-                    # Stock SteamOS opens Konsole with interactive Bash, which reads ~/.bashrc and
-                    # not ~/.profile; both are written so login and non-login shells work.
+                    # Stock SteamOS opens Konsole with interactive Bash, which reads ~/.bashrc; the
+                    # login file is the first one Bash actually reads.
                     write_path_block "$(target_home)/.bashrc" "${directory}"
-                    write_path_block "$(target_home)/.profile" "${directory}"
+                    login_file="$(bash_login_file)"
+                    write_path_block "${login_file}" "${directory}"
+                    verify_shell_path "${directory}"
                     ;;
             esac
         fi
     fi
-    write_integration_record
 }
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
@@ -852,11 +1086,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-manifest="${work}/${CHANNEL}-install.json"
-signature="${manifest}.sig"
-info "Verifying the signed ${CHANNEL} install manifest"
-download "${METADATA_URL}/${CHANNEL}-install.json" "${manifest}" "${MAX_MANIFEST_BYTES}"
-download "${METADATA_URL}/${CHANNEL}-install.json.sig" "${signature}" "${MAX_SIGNATURE_BYTES}"
 keys="${TRUSTED_KEYS}"
 if [[ -n "${TRUSTED_ROOT}" ]]; then
     [[ -f "${TRUSTED_ROOT}" ]] || die "trusted root not found: ${TRUSTED_ROOT}"
@@ -869,13 +1098,31 @@ print(" ".join(document["keys"]))
 PY
 )"
 fi
-verify_signature "${manifest}" "${signature}" "${keys}" || \
-    die "the install manifest signature is not valid for the pinned ZeroDeck keys"
+
+manifest="${work}/${CHANNEL}-install.json"
+signature="${manifest}.sig"
+installer_helper=""
+if [[ -n "${DESCRIPTOR_URL}" ]]; then
+    descriptor="${work}/install-release.json"
+    descriptor_sig="${descriptor}.sig"
+    info "Verifying the signed release install descriptor for ${PINNED_TAG:-${CHANNEL}}"
+    download "${DESCRIPTOR_URL}" "${descriptor}" "${MAX_MANIFEST_BYTES}"
+    download "${DESCRIPTOR_SIG_URL}" "${descriptor_sig}" "${MAX_SIGNATURE_BYTES}"
+    verify_signature "${descriptor}" "${descriptor_sig}" "${keys}" || \
+        die "the release install descriptor signature is not valid for the pinned ZeroDeck keys"
+    descriptor_values "${descriptor}" "${PINNED_TAG}" >"${work}/manifest.tsv" || \
+        die "the signed release install descriptor is invalid or expired"
+else
+    info "Verifying the signed ${CHANNEL} install manifest"
+    download "${METADATA_URL}/${CHANNEL}-install.json" "${manifest}" "${MAX_MANIFEST_BYTES}"
+    download "${METADATA_URL}/${CHANNEL}-install.json.sig" "${signature}" "${MAX_SIGNATURE_BYTES}"
+    verify_signature "${manifest}" "${signature}" "${keys}" || \
+        die "the install manifest signature is not valid for the pinned ZeroDeck keys"
+fi
 
 # The pinned helper gives the installer the same typed manifest/plan checks the controller uses.
 # Older releases have no helper asset, so the shell path above remains the compatibility floor.
-installer_helper=""
-if [[ "${INSTALLER_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+if [[ -z "${DESCRIPTOR_URL}" && "${INSTALLER_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
     installer_helper="${work}/zerodeck-install"
     download "${TARGETS_URL}/${INSTALLER_TAG}/zerodeck-install-linux-x86_64" \
         "${installer_helper}" $((64 * 1024 * 1024))
@@ -900,9 +1147,11 @@ fi
 
 version="" build_id="" tag="" sequence="" manual_name="" manual_digest="" manual_size=""
 managed_name="" managed_digest="" managed_size=""
-if ! manifest_values "${manifest}" "${CHANNEL}" >"${work}/manifest.tsv" 2>"${work}/manifest.err"; then
-    cat "${work}/manifest.err" >&2
-    die "the signed install manifest is invalid"
+if [[ -z "${DESCRIPTOR_URL}" ]]; then
+    if ! manifest_values "${manifest}" "${CHANNEL}" >"${work}/manifest.tsv" 2>"${work}/manifest.err"; then
+        cat "${work}/manifest.err" >&2
+        die "the signed install manifest is invalid"
+    fi
 fi
 while IFS=$'\t' read -r key value; do
     case "${key}" in
@@ -956,6 +1205,21 @@ if wanted is not None and found is not None and wanted < found:
     raise SystemExit(1)
 PY
 fi
+
+maybe_prompt_path_setup
+
+# Re-running the installer for the exact authorized build is a repair of user-level items, not a new
+# host transaction: no archives, no bootstrap backup and no daemon restart (#57, CLI-07).
+if [[ "${CHECK_ONLY}" -eq 0 && "${FORCE_REINSTALL}" -eq 0 ]] && repair_identity_ok; then
+    info "ZeroDeck ${version} (${build_id}, ${managed_digest}) is installed and healthy; repairing user-level items only"
+    install_menu_entries || warn "the Desktop menu entries could not be written"
+    install_user_command || true
+    install_path_snippet || true
+    write_integration_record
+    info "No distribution archives were downloaded and the daemon was not restarted; pass --force-reinstall to run the host transaction again"
+    exit 0
+fi
+
 required_kib=$(( (manual_size + managed_size) / 1024 + MIN_FREE_KIB ))
 available_kib="$(df -Pk "${work}" | awk 'NR == 2 {print $4}')"
 [[ "${available_kib}" =~ ^[0-9]+$ ]] || die "cannot read free disk space for ${work}"
@@ -985,17 +1249,6 @@ PY
     fi
     "${installer_helper}" "${plan_args[@]}" >/dev/null || \
         die "the install helper rejected the plan (downgrade, disk space or identity)"
-fi
-
-# Re-running the installer for the exact same verified build is a repair of user-level items, not a
-# new host transaction: no download, no bootstrap backup and no service restart (#57, CLI-07).
-if [[ "${CHECK_ONLY}" -eq 0 && "${FORCE_REINSTALL}" -eq 0 ]] && same_installed_build; then
-    info "ZeroDeck ${version} (${build_id}) is already installed; repairing user-level items only"
-    install_menu_entries || warn "the Desktop menu entries could not be written"
-    install_user_command || true
-    install_path_snippet || true
-    info "Nothing was downloaded and the daemon was not restarted; pass --force-reinstall to run the host transaction again"
-    exit 0
 fi
 
 if [[ "${CHECK_ONLY}" -eq 0 ]]; then
@@ -1068,6 +1321,7 @@ fi
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
 install_user_command || true
 install_path_snippet || true
+write_integration_record
 
 controller="$(controller_path)"
 cat <<EOF

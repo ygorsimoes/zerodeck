@@ -43,6 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/auth/token":
             body = b"fixture-ready-token"
+        elif self.path == "/frontend/index.js":
+            body = b"// fixture frontend\n"
         elif self.path == "/readyz":
             if self.headers.get("X-Decky-Auth") != "fixture-ready-token":
                 self.send_response(403)
@@ -101,6 +103,10 @@ set -euo pipefail
 # capabilities from the installed binary, not from the launcher or channel version (#49).
 capabilities="${FAKE_CONTROLLER_CAPABILITIES-update upgrade update-apply doctor uninstall uninstall-user-home steam-preflight}"
 has() { [[ " ${capabilities} " == *" $1 "* ]]; }
+if [[ "${1:-}" == "--version" ]]; then
+    echo "zerodeckctl ${FAKE_CONTROLLER_VERSION:-0.1.0}"
+    exit 0
+fi
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "Usage: zerodeckctl <COMMAND>"
     has update && echo "  update"
@@ -230,6 +236,27 @@ document["last_result"] = "bootstrapped"
 document["last_error"] = None
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(document, handle)
+    handle.write("\n")
+PY2
+    python3 - "${root}" <<'PY2'
+import json
+import sys
+
+root = sys.argv[1]
+state = json.load(open(f"{root}/state/update.json", encoding="utf-8"))
+status = {
+    "schema": 1,
+    "controller_version": "0.1.0",
+    "current": state.get("current"),
+    "last_confirmed": state.get("last_confirmed"),
+    "rollback": state.get("rollback_target"),
+    "pending": state.get("pending"),
+    "preview": None,
+    "quarantined": 0,
+    "updated_at": 0,
+}
+with open(f"{root}/public-status.json", "w", encoding="utf-8") as handle:
+    json.dump(status, handle)
     handle.write("\n")
 PY2
     exit 0

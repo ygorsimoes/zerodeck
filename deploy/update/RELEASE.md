@@ -267,6 +267,12 @@ published release, prompts once, and gives actionable `passwd` guidance when `su
 password is available. The installer refuses a running Decky, a port conflict and an existing
 installation it does not recognize.
 
+A versioned `ZeroDeck-Install.desktop` pins its own tag: if the signed channel still selects another
+release, the installer stops before downloading and tells the user which installer to use. It never
+substitutes Stable N−1 for a launcher published as N. Re-running the installer for the exact build
+already active is a repair of user-level items only (link, PATH blocks, menu entries) and does not
+run the privileged bootstrap; `--force-reinstall` opts into the full transaction.
+
 Use the packaged helper directly for recovery, offline installation or when the installer is not
 available. Obtain the two archives and `SHA256SUMS.txt` from the release, compare the digests with
 the release page, then run the helper as root (the channel public key and the channel and release
@@ -502,6 +508,11 @@ the moved directory is the only destructive step and is intentionally manual.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
+- **Release ordering:** `Qualify Stable` is now a `workflow_call` dependency of the release
+  workflow, not a best-effort dispatch. A green release run therefore means the exact published
+  bytes passed the VM scenarios and the signed channels were refreshed afterwards; if qualification
+  fails, the release run fails and Stable does not move. The published page can still exist before
+  qualification completes, so a versioned launcher refuses a channel target that is not its own tag.
 - **Optional on-device checks:** nothing requires a physical Steam Deck. If you choose to validate
   on one, record the Steam/SteamOS build, the digest you installed, and what you observed (update,
   offline rollback, plugin inventory, Game Mode rendering) in the pull request or release notes.

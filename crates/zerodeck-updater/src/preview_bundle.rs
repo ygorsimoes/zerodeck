@@ -560,11 +560,8 @@ mod tests {
         let source = Temp::new("symlink-payload");
         let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
         let outside = Temp::new("outside-payload");
-        fs::write(
-            outside.0.join("zerodeck.managed.tar.gz"),
-            b"archive bytes",
-        )
-        .expect("outside archive");
+        fs::write(outside.0.join("zerodeck.managed.tar.gz"), b"archive bytes")
+            .expect("outside archive");
         fs::remove_dir_all(bundle_dir.join("payload")).expect("remove payload");
         symlink(&outside.0, bundle_dir.join("payload")).expect("symlink payload");
 
@@ -626,8 +623,7 @@ mod tests {
         .expect("resolve");
         assert_eq!(resolved, record);
         // The stored copy, not the source directory, must verify on its own.
-        verify_preview_bundle(&directory, &keys, 1_700_000_000)
-            .expect("stored bundle verifies");
+        verify_preview_bundle(&directory, &keys, 1_700_000_000).expect("stored bundle verifies");
         let keys_copy = root.0.join("keys.json");
         fs::copy(&keys, &keys_copy).expect("copy keys");
         fs::remove_dir_all(&source.0).expect("remove source");
@@ -657,8 +653,7 @@ mod tests {
             let source = Temp::new(&format!("qualification-{label}"));
             let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
             let raw = fs::read(bundle_dir.join("qualification.json")).expect("qualification");
-            let mut document: serde_json::Value =
-                serde_json::from_slice(&raw).expect("json");
+            let mut document: serde_json::Value = serde_json::from_slice(&raw).expect("json");
             document[field] = value;
             fs::write(
                 bundle_dir.join("qualification.json"),

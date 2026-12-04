@@ -420,8 +420,7 @@ fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
             });
         }
     };
-    let mode = fs::metadata(path)
-        .map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
+    let mode = fs::metadata(path).map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
     let mut output = String::with_capacity(content.len());
     let mut inside = false;
     let mut removed = false;

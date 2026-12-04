@@ -75,10 +75,14 @@ impl UpdateState {
         let candidate = pending.candidate.clone();
         // Capture the session being left before any field is replaced: the anchor is the only
         // generation that may remain a rollback target once the preview ends.
-        let leaving_preview = self.preview.as_ref().is_some_and(|session| {
-            preview_exit || session.anchor.as_ref() == Some(&candidate)
-        });
-        let anchor = self.preview.as_ref().and_then(|session| session.anchor.clone());
+        let leaving_preview = self
+            .preview
+            .as_ref()
+            .is_some_and(|session| preview_exit || session.anchor.as_ref() == Some(&candidate));
+        let anchor = self
+            .preview
+            .as_ref()
+            .and_then(|session| session.anchor.clone());
         let previous = self.last_confirmed.replace(candidate.clone());
         if let Some(requested) = requested_rollback {
             self.rollback_target = Some(requested);

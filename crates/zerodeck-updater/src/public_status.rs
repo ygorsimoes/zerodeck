@@ -181,13 +181,21 @@ fn read_current(root: &Path) -> Option<GenerationId> {
 
 /// Reads the last check's public-safe summary; a missing or stale file is simply absent.
 fn read_public_update(root: &Path) -> Option<PublicUpdate> {
-    let status = crate::update_check::check_store(root).read_optional().ok()??;
+    let status = crate::update_check::check_store(root)
+        .read_optional()
+        .ok()??;
     Some(PublicUpdate {
         checked_at: status.checked_at,
         channel: status.channel,
         outcome: status.outcome,
-        available_version: status.available.as_ref().map(|update| update.version.clone()),
-        available_digest: status.available.as_ref().map(|update| update.digest.clone()),
+        available_version: status
+            .available
+            .as_ref()
+            .map(|update| update.version.clone()),
+        available_digest: status
+            .available
+            .as_ref()
+            .map(|update| update.digest.clone()),
         valid_until: status.valid_until,
         failure: status.failure,
     })
@@ -301,7 +309,10 @@ mod tests {
         assert_eq!(status.last_confirmed, Some(current));
         let update = status.update.expect("update summary");
         assert_eq!(update.channel, "stable");
-        assert_eq!(update.outcome, zerodeck_protocol::update::UpdateOutcome::UpToDate);
+        assert_eq!(
+            update.outcome,
+            zerodeck_protocol::update::UpdateOutcome::UpToDate
+        );
         assert_eq!(update.available_version, None);
     }
 }

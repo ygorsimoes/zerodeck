@@ -2451,10 +2451,22 @@ mod tests {
         for secret in ["deadbeef", "abc123", "supersecret", "topsecret"] {
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
         }
-        assert!(!redacted.contains("127.0.0.1:8080"), "leaked CDP: {redacted}");
-        assert!(redacted.contains("/cef/status"), "dropped the diagnostic: {redacted}");
-        assert!(redacted.contains("<redacted>"), "did not mark redaction: {redacted}");
-        assert!(redacted.contains("<cdp-endpoint>"), "did not mark CDP: {redacted}");
+        assert!(
+            !redacted.contains("127.0.0.1:8080"),
+            "leaked CDP: {redacted}"
+        );
+        assert!(
+            redacted.contains("/cef/status"),
+            "dropped the diagnostic: {redacted}"
+        );
+        assert!(
+            redacted.contains("<redacted>"),
+            "did not mark redaction: {redacted}"
+        );
+        assert!(
+            redacted.contains("<cdp-endpoint>"),
+            "did not mark CDP: {redacted}"
+        );
     }
 
     #[test]

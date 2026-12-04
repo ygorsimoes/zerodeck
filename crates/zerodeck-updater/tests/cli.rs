@@ -206,7 +206,13 @@ fn logs_redact_tokens_and_cdp_endpoints_from_the_journal() {
         std::env::var("PATH").unwrap_or_default()
     );
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
-        .args(["--root", root.0.to_str().expect("path"), "logs", "--lines", "10"])
+        .args([
+            "--root",
+            root.0.to_str().expect("path"),
+            "logs",
+            "--lines",
+            "10",
+        ])
         .env("PATH", path)
         .output()
         .expect("run logs");
@@ -220,5 +226,8 @@ fn logs_redact_tokens_and_cdp_endpoints_from_the_journal() {
         assert!(!stdout.contains(secret), "leaked {secret}: {stdout}");
     }
     assert!(!stdout.contains("127.0.0.1:8080"), "leaked CDP: {stdout}");
-    assert!(stdout.contains("/cef/status"), "dropped the diagnostic: {stdout}");
+    assert!(
+        stdout.contains("/cef/status"),
+        "dropped the diagnostic: {stdout}"
+    );
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/ygorsimoes/zerodeck/compare/v0.1.4...v0.1.5) (2026-12-04)
+
+
+### 🐛 Bug Fixes
+
+* harden first install, Steam panel fallback, and release gating ([#58](https://github.com/ygorsimoes/zerodeck/issues/58)) ([fa9231f](https://github.com/ygorsimoes/zerodeck/commit/fa9231f722ac7f0945db95e17f93fece643df64f))
+
 ## [0.1.4](https://github.com/ygorsimoes/zerodeck/compare/v0.1.3...v0.1.4) (2026-12-04)
 
 

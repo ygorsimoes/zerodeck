@@ -59,6 +59,8 @@ pub struct UninstallPlan {
     /// The reminder is a convenience link, never a trust anchor: a user-created file or a link to
     /// something else is preserved.
     pub user_command: Option<PathBuf>,
+    /// `~/.profile` when it still holds the marked PATH block written by the installer.
+    pub path_snippet: Option<PathBuf>,
 }
 
 /// Result of executing a plan.
@@ -67,6 +69,7 @@ pub struct UninstallOutcome {
     pub retained: Option<PathBuf>,
     pub removed_units: usize,
     pub config_removed: bool,
+    pub removed_path_snippet: bool,
 }
 
 /// Injectable systemd runner so the filesystem plan is testable without root or a unit manager.
@@ -254,11 +257,12 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         }
     };
     let user_command = user_command_is_managed().then_some(user_command);
+    let path_snippet = removable_path_snippet(&user_home);
 
     let has_units = units.iter().any(|unit| unit.exists());
     let has_config = config_dir.exists() || keep_list.exists();
     let sidecar = sidecar_path(&options.root);
-    if !root_exists && !has_units && !has_config {
+    if !root_exists && !has_units && !has_config && path_snippet.is_none() {
         if sidecar.exists() {
             remove_file(&sidecar)?;
         }
@@ -294,6 +298,7 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         dropin_dirs,
         desktop_entries,
         user_command,
+        path_snippet,
     }))
 }
 
@@ -369,6 +374,77 @@ fn resolve_retain(options: &UninstallOptions, sidecar: &Path) -> Result<PathBuf,
         suffix += 1;
     }
     Ok(candidate)
+}
+
+const PATH_BLOCK_BEGIN: &str = "# >>> zerodeck PATH >>>";
+const PATH_BLOCK_END: &str = "# <<< zerodeck PATH <<<";
+
+/// Returns `~/.profile` only when it still carries the installer's marked PATH block, so a
+/// user-edited profile without the block is never rewritten.
+fn removable_path_snippet(user_home: &Path) -> Option<PathBuf> {
+    let profile = user_home.join(".profile");
+    let metadata = fs::symlink_metadata(&profile).ok()?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let content = fs::read_to_string(&profile).ok()?;
+    let mut inside = false;
+    let mut managed = false;
+    for line in content.lines() {
+        if line == PATH_BLOCK_BEGIN {
+            inside = true;
+            managed = false;
+        } else if line == PATH_BLOCK_END {
+            if inside && managed {
+                return Some(profile);
+            }
+            inside = false;
+        } else if inside && line.contains("export PATH=") {
+            managed = true;
+        }
+    }
+    None
+}
+
+/// Removes only the marked block, preserving every other line and the file mode.
+fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mode = fs::metadata(path)
+        .map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
+    let mut output = String::with_capacity(content.len());
+    let mut inside = false;
+    let mut removed = false;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed == PATH_BLOCK_BEGIN {
+            inside = true;
+            removed = true;
+            continue;
+        }
+        if inside {
+            if trimmed == PATH_BLOCK_END {
+                inside = false;
+            }
+            continue;
+        }
+        output.push_str(line);
+    }
+    if !removed {
+        return Ok(false);
+    }
+    zerodeck_platform::atomic_write_mode(path, output.as_bytes(), mode)?;
+    Ok(true)
 }
 
 fn sidecar_path(root: &Path) -> PathBuf {
@@ -475,6 +551,10 @@ fn execute_uninstall_with(
     if let Some(user_command) = &plan.user_command {
         remove_file(user_command)?;
     }
+    let removed_path_snippet = match &plan.path_snippet {
+        Some(profile) => remove_path_snippet(profile)?,
+        None => false,
+    };
     let config_removed = remove_tree(&plan.config_dir)?;
     // A daemon-reload failure must not leave the units half-removed without telling the operator.
     runner.run(&plan.systemctl, &["daemon-reload"])?;
@@ -505,6 +585,7 @@ fn execute_uninstall_with(
         retained,
         removed_units,
         config_removed,
+        removed_path_snippet,
     })
 }
 
@@ -697,6 +778,60 @@ mod tests {
         fs::write(homebrew.join("plugin.py"), "print('keep')\n").expect("homebrew file");
         let options = options(&dir.0, &root, &homebrew);
         (dir, options, root, homebrew)
+    }
+
+    #[test]
+    fn removes_only_the_zero_deck_path_block_from_the_profile() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("path-snippet");
+        let profile = options.user_home.join(".profile");
+        fs::write(
+            &profile,
+            concat!(
+                "export EDITOR=vim\n",
+                "# >>> zerodeck PATH >>>\n",
+                "case \":$PATH:\" in *\":/home/deck/.local/bin:\"*) ;; ",
+                "*) export PATH=\"/home/deck/.local/bin:$PATH\";; esac\n",
+                "# <<< zerodeck PATH <<<\n",
+                "export PAGER=less\n",
+            ),
+        )
+        .expect("profile");
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        let outcome = super::execute_uninstall_with(
+            &plan,
+            &RecordingRunner::default(),
+            std::time::Duration::ZERO,
+        )
+        .expect("execute");
+
+        assert!(outcome.removed_path_snippet);
+        let content = fs::read_to_string(&profile).expect("profile");
+        assert!(content.contains("export EDITOR=vim"));
+        assert!(content.contains("export PAGER=less"));
+        assert!(!content.contains("zerodeck PATH"));
+        assert!(!content.contains("export PATH="));
+    }
+
+    #[test]
+    fn leaves_a_profile_without_a_zero_deck_block_untouched() {
+        let (_dir, options, _root, _homebrew) = managed_fixture("path-none");
+        let profile = options.user_home.join(".profile");
+        let original = "export EDITOR=vim\nexport PATH=\"$HOME/bin:$PATH\"\n";
+        fs::write(&profile, original).expect("profile");
+        let plan = plan_uninstall(&options)
+            .expect("plan")
+            .expect("managed installation");
+        let outcome = super::execute_uninstall_with(
+            &plan,
+            &RecordingRunner::default(),
+            std::time::Duration::ZERO,
+        )
+        .expect("execute");
+
+        assert!(!outcome.removed_path_snippet);
+        assert_eq!(fs::read_to_string(&profile).expect("profile"), original);
     }
 
     #[test]

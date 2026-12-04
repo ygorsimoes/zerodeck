@@ -942,8 +942,8 @@ fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(
 
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
-        "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
-        outcome.removed_units, outcome.config_removed
+        "zerodeckctl: uninstalled (units_removed={}, config_removed={}, path_snippet_removed={})",
+        outcome.removed_units, outcome.config_removed, outcome.removed_path_snippet
     );
     if let Some(retained) = &outcome.retained {
         println!(

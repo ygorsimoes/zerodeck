@@ -106,7 +106,8 @@ The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned cont
 Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
 installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
 the absolute fallback. `--add-path` appends a marked, opt-in block to `~/.profile` instead of
-guessing or rewriting the whole shell configuration.
+guessing or rewriting the whole shell configuration; uninstall removes that block and the link, and
+leaves a profile without the marker untouched.
 
 The link is a convenience, not a privilege grant:
 

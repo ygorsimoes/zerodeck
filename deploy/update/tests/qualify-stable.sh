@@ -35,7 +35,8 @@ download_asset() {
         echo "qualify-stable: release ${id} has no asset ${name}" >&2
         return 1
     }
-    "${gh_bin}" api "repos/${repo}/releases/${id}/assets/${asset_id}" \
+    # Release asset bytes live at /releases/assets/<id>, not under the release-scoped metadata path.
+    "${gh_bin}" api "repos/${repo}/releases/assets/${asset_id}" \
         -H "Accept: application/octet-stream" >"${dest}" || return
     [[ -s "${dest}" ]]
 }

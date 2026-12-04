@@ -396,6 +396,17 @@ _check-runtime tag image:
             --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
             --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
     }
+    # Copies the test harness into the disposable container only; the image and release archives
+    # never contain it. A missing Chrome fails the required gate instead of skipping.
+    browser_gate() {
+        local harness="${ZERODECK_BROWSER_HARNESS:?set ZERODECK_BROWSER_HARNESS to harness.js/e2e.html}"
+        local container
+        container="$(docker compose ps -q zerodeckd)"
+        [[ -n "${container}" ]] || { echo "error: daemon container is not running" >&2; exit 1; }
+        docker cp "${harness}/harness.js" "${container}:/opt/zerodeck/frontend/harness.js"
+        docker cp "${harness}/e2e.html" "${container}:/opt/zerodeck/frontend/e2e.html"
+        ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
+    }
     node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
     [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
@@ -403,6 +414,9 @@ _check-runtime tag image:
     install_fixture ci-echo
     start_daemon
     smoke ok
+    if [[ "${ZERODECK_RUNTIME_BROWSER:-0}" == "1" ]]; then
+        browser_gate
+    fi
     stop_daemon
 
     install_fixture ci-echo-failing

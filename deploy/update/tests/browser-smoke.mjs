@@ -30,6 +30,10 @@ const CHROME_CANDIDATES = [
 
 const chrome = CHROME_CANDIDATES.find((candidate) => existsSync(candidate));
 if (!chrome) {
+  if (process.env.ZERODECK_BROWSER_REQUIRED === '1') {
+    console.error('error: no Chrome/Chromium found; the required browser gate cannot run');
+    process.exit(1);
+  }
   console.log('skipped: no Chrome/Chromium found (set CHROME_PATH)');
   process.exit(77);
 }

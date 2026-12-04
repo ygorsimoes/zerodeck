@@ -906,7 +906,17 @@ for entry in entries:
 
 def merge(new, field):
     known = {entry["path"] for entry in new}
-    merged = list(new)
+    previous_created = {
+        entry["path"]: bool(entry.get("created", False))
+        for entry in (previous.get(field, []) or [])
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    }
+    merged = []
+    for entry in new:
+        # The same unchanged artifact seen again was created by an earlier installer run.
+        if not entry["created"] and previous_created.get(entry["path"]):
+            entry["created"] = True
+        merged.append(entry)
     for entry in previous.get(field, []) or []:
         if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"] not in known:
             merged.append({
@@ -971,7 +981,7 @@ PY
 # Asks once, with a terminal, before changing shell startup files. Noninteractive callers must pass
 # --add-path or the download entry point stays an explicit fallback.
 maybe_prompt_path_setup() {
-    [[ "${ADD_PATH}" -eq 0 && -t 0 && "$(id -u)" -ne 0 ]] || return 0
+    [[ "${CHECK_ONLY}" -eq 0 && "${ADD_PATH}" -eq 0 && -t 0 && "$(id -u)" -ne 0 ]] || return 0
     local directory answer
     directory="$(user_bin_dir)"
     path_missing "${directory}" || return 0

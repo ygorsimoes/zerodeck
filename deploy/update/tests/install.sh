@@ -513,6 +513,9 @@ import sys
 record = json.load(open(sys.argv[1], encoding="utf-8"))
 paths = {entry["path"] for entry in record["shell_files"]}
 assert len(paths) == 2, record
+desktops = record["desktop_entries"]
+assert len(desktops) == 3, record
+assert all(entry["created"] for entry in desktops), desktops
 PY
 
 # A different active digest must never take the healthy repair path.

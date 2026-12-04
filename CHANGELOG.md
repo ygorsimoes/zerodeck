@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4](https://github.com/ygorsimoes/zerodeck/compare/v0.1.3...v0.1.4) (2026-12-04)
+
+
+### ✨ Features
+
+* harden Steam Deck first use, add the public CLI and preview installs ([#54](https://github.com/ygorsimoes/zerodeck/issues/54)) ([a2617d0](https://github.com/ygorsimoes/zerodeck/commit/a2617d065bcdedad2af8ef07e9eaad3bc955a8d8))
+* harden Steam Deck first-use and preview lifecycle ([#55](https://github.com/ygorsimoes/zerodeck/issues/55)) ([31b2b36](https://github.com/ygorsimoes/zerodeck/commit/31b2b36c75ad8180839a00ab48ec0b7b0f4b3bc5))
+
 ## [0.1.3](https://github.com/ygorsimoes/zerodeck/compare/v0.1.2...v0.1.3) (2026-12-03)
 
 

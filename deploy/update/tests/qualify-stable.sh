@@ -2,16 +2,42 @@
 # Qualify the exact, already published managed archive before it can enter Stable.
 set -euo pipefail
 
-[[ $# -eq 3 ]] || { echo "usage: qualify-stable.sh <repo> <tag> <output-dir>" >&2; exit 2; }
+[[ $# -ge 3 && $# -le 5 ]] || {
+    echo "usage: qualify-stable.sh <repo> <tag> <output-dir> [release-id] [source-sha]" >&2
+    exit 2
+}
 repo="$1"
 tag="$2"
 out="$3"
+release_id="${4:-}"
+source_sha_arg="${5:-}"
+if [[ -n "${release_id}" ]]; then
+    [[ "${release_id}" =~ ^[0-9]+$ ]] || { echo "qualify-stable: invalid release id" >&2; exit 2; }
+    [[ "${source_sha_arg}" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "qualify-stable: a draft qualification needs the exact source SHA" >&2
+        exit 2
+    }
+fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 gh_bin="$(command -v -- "${GH_BIN:-gh}")"
 tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z.-]+)?$'
 [[ "${tag}" =~ ${tag_pattern} ]] && [[ "${tag}" != v0.0.0 ]] || {
     echo "qualify-stable: expected a stable version with a possible predecessor" >&2
     exit 2
+}
+
+# Downloads one release asset by name. A draft is only addressable by release ID, never by tag.
+download_asset() {
+    local id="$1" name="$2" dest="$3" asset_id
+    asset_id="$("${gh_bin}" api "repos/${repo}/releases/${id}/assets?per_page=100" \
+        --jq ".[] | select(.name == \"${name}\") | .id")" || return
+    [[ "${asset_id}" =~ ^[0-9]+$ ]] || {
+        echo "qualify-stable: release ${id} has no asset ${name}" >&2
+        return 1
+    }
+    "${gh_bin}" api "repos/${repo}/releases/${id}/assets/${asset_id}" \
+        -H "Accept: application/octet-stream" >"${dest}" || return
+    [[ -s "${dest}" ]]
 }
 
 download_verified() {
@@ -46,6 +72,34 @@ PY
             --deny-self-hosted-runners >/dev/null || return
     done
     printf '%s\n' "${source_sha}"
+}
+
+# Downloads the candidate from an unpublished draft by release ID and verifies the same provenance
+# record the release workflow attested before upload.
+download_candidate() {
+    local dest="$1"
+    shift
+    local release pattern asset
+    release="$("${gh_bin}" api "repos/${repo}/releases/${release_id}")" || return
+    python3 - "${tag}" "${release}" <<'PY' || return
+import json
+import sys
+
+tag, raw = sys.argv[1:]
+release = json.loads(raw)
+if release.get("tag_name") != tag or not release.get("draft"):
+    raise SystemExit(f"qualify-stable: release {tag} is not the expected unpublished draft")
+PY
+    mkdir -p "${dest}" || return
+    for pattern in "$@"; do
+        asset="zerodeck-${tag}-linux-x86_64${pattern}.tar.gz"
+        download_asset "${release_id}" "${asset}" "${dest}/${asset}" || return
+        "${gh_bin}" attestation verify "${dest}/${asset}" \
+            --repo "${repo}" --signer-workflow "${repo}/.github/workflows/release-please.yml" \
+            --source-digest "${source_sha_arg}" --source-ref refs/heads/main \
+            --deny-self-hosted-runners >/dev/null || return
+    done
+    printf '%s\n' "${source_sha_arg}"
 }
 
 # prepare_installer_bundle <destination>
@@ -120,7 +174,10 @@ for key in ("manual", "managed"):
 PY
     local launcher_dir="${destination}/launcher"
     mkdir -p "${launcher_dir}" || return 1
-    if ! "${gh_bin}" release download "${tag}" --repo "${repo}" \
+    if [[ -n "${release_id}" ]]; then
+        download_asset "${release_id}" install.sh "${launcher_dir}/install.sh" || return 1
+        download_asset "${release_id}" install.sh.sha256 "${launcher_dir}/install.sh.sha256" || return 1
+    elif ! "${gh_bin}" release download "${tag}" --repo "${repo}" \
         --pattern install.sh --pattern install.sh.sha256 --dir "${launcher_dir}" >&2; then
         echo "qualify-stable: ${tag} has no published installer; skipping the published-installer scenario" >&2
         return 1
@@ -135,16 +192,25 @@ PY
     # older installer has no digest and keeps the legacy shell path.
     if grep -q 'INSTALLER_SHA256="[0-9a-f]\{64\}"' "${destination}/install.sh"; then
         mkdir -p "${destination}/targets/${tag}" || return 1
-        "${gh_bin}" release download "${tag}" --repo "${repo}" \
-            --pattern zerodeck-install-linux-x86_64 --dir "${destination}/targets/${tag}" >&2 || \
-            return 1
+        if [[ -n "${release_id}" ]]; then
+            download_asset "${release_id}" zerodeck-install-linux-x86_64 \
+                "${destination}/targets/${tag}/zerodeck-install-linux-x86_64" || return 1
+        else
+            "${gh_bin}" release download "${tag}" --repo "${repo}" \
+                --pattern zerodeck-install-linux-x86_64 \
+                --dir "${destination}/targets/${tag}" >&2 || return 1
+        fi
     fi
     rm -rf "${launcher_dir}"
     printf '%s\n' "${stable_tag}"
 }
 
 candidate_dir="${out}/candidate"
-source_sha="$(download_verified "${tag}" "${candidate_dir}" "" .managed)"
+if [[ -n "${release_id}" ]]; then
+    source_sha="$(download_candidate "${candidate_dir}" "" .managed)"
+else
+    source_sha="$(download_verified "${tag}" "${candidate_dir}" "" .managed)"
+fi
 candidate="${candidate_dir}/zerodeck-${tag}-linux-x86_64.managed.tar.gz"
 candidate_manual="${candidate_dir}/zerodeck-${tag}-linux-x86_64.tar.gz"
 digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"

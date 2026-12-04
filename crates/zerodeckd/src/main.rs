@@ -456,16 +456,17 @@ fn start_cef(
         }
     };
     if let Ok(raw) = std::fs::read(&marker) {
-        let reason = serde_json::from_slice::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("reason")
-                    .and_then(|reason| reason.as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "persisted CEF safe mode".to_owned());
-        supervisor.enter_safe_mode(reason);
+        let document = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+        let reason = document
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(|reason| reason.as_str())
+            .map_or_else(|| "persisted CEF safe mode".to_owned(), str::to_owned);
+        let failure = document
+            .as_ref()
+            .and_then(|value| value.get("last_failure"))
+            .and_then(|failure| serde_json::from_value(failure.clone()).ok());
+        supervisor.restore_safe_mode(reason, failure);
     }
     let persistence = spawn_cef_persistence(supervisor.subscribe(), marker);
     let handle = spawn_supervisor(Arc::new(driver), Arc::clone(&supervisor));
@@ -491,6 +492,7 @@ fn spawn_cef_persistence(
                 let payload = serde_json::json!({
                     "reason": current.reason,
                     "state": current.state,
+                    "last_failure": current.last_failure,
                 })
                 .to_string();
                 if let Err(err) = zerodeck_platform::atomic_write(&marker, payload.as_bytes()) {
@@ -911,6 +913,7 @@ mod tests {
             consecutive_failures: 0,
             retry_in_ms: None,
             client: zerodeck_cef::CefClientStatus::default(),
+            last_failure: None,
         };
         let (tx, rx) = watch::channel(status("waiting_for_steam", None));
         let task = spawn_cef_persistence(rx, marker.clone());

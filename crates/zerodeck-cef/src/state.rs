@@ -34,6 +34,22 @@ pub struct CefStatus {
     /// What the injected bootstrap reported about the page runtime.
     #[serde(default)]
     pub client: CefClientStatus,
+    /// Structured last failure, preserved separately from the `safe_mode` reason text.
+    #[serde(default)]
+    pub last_failure: Option<CefFailure>,
+}
+
+/// Bounded, machine-readable failure kept for diagnosis and persisted across a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CefFailure {
+    /// Stable reason code for the failure (`bootstrap_failed`, `attach_failed`, ...).
+    pub code: String,
+    /// Sanitized, bounded explanation.
+    pub reason: Option<String>,
+    /// Failures inside the rolling window when this one was recorded.
+    pub count: usize,
+    /// Unix timestamp, for operator context only.
+    pub at: u64,
 }
 
 /// Runtime capability reported by the injected page bootstrap.
@@ -113,6 +129,12 @@ pub struct BootstrapReport {
 /// Caps diagnostic text so a page cannot grow the supervisor state or logs without bound.
 fn bounded(value: Option<String>) -> Option<String> {
     value.map(|value| value.chars().take(200).collect())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Confirmation sent by the injected frontend for one specific injection attempt.
@@ -269,6 +291,7 @@ pub(crate) struct CefMachine {
     confirm_deadline: Option<Instant>,
     last_heartbeat: Option<Instant>,
     injection_in_flight: bool,
+    last_failure: Option<CefFailure>,
 }
 
 impl CefMachine {
@@ -293,6 +316,7 @@ impl CefMachine {
             confirm_deadline: None,
             last_heartbeat: None,
             injection_in_flight: false,
+            last_failure: None,
         }
     }
 
@@ -309,6 +333,7 @@ impl CefMachine {
                 u64::try_from(retry.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
             }),
             client: self.client.clone(),
+            last_failure: self.last_failure.clone(),
         }
     }
 
@@ -436,7 +461,18 @@ impl CefMachine {
     }
 
     pub(crate) fn enter_safe_mode(&mut self, reason: impl Into<String>) {
+        self.enter_safe_mode_with(reason, None);
+    }
+
+    pub(crate) fn enter_safe_mode_with(
+        &mut self,
+        reason: impl Into<String>,
+        failure: Option<CefFailure>,
+    ) {
         self.phase = Phase::SafeMode;
+        if failure.is_some() {
+            self.last_failure = failure;
+        }
         self.reason = Some(reason.into());
         self.reason_code = Some(CefReasonCode::SafeMode);
         self.attempt = None;
@@ -459,6 +495,7 @@ impl CefMachine {
             self.attempt = None;
             self.qam_ready = false;
             self.client = CefClientStatus::default();
+            self.last_failure = None;
             self.next_probe_at = None;
             self.last_heartbeat = None;
             self.next_retry_at = None;
@@ -689,6 +726,9 @@ impl CefMachine {
     }
 
     fn record_failure(&mut self, reason: String, code: CefReasonCode, now: Instant) {
+        // Keep the underlying failure in the safe-mode reason: "repeated bootstrap failures" alone
+        // sent the operator to the wrong next step during #57 diagnosis.
+        let safe_mode_reason = format!("repeated bootstrap failures; last: {reason}");
         self.failures.push_back(now);
         while self
             .failures
@@ -703,11 +743,17 @@ impl CefMachine {
         self.confirm_deadline = None;
         self.last_heartbeat = None;
         self.injection_in_flight = false;
-        self.reason = Some(reason);
+        self.reason = Some(reason.clone());
         self.reason_code = Some(code);
+        self.last_failure = Some(CefFailure {
+            code: code.as_str().to_owned(),
+            reason: bounded(Some(reason)),
+            count: self.failures.len(),
+            at: unix_now(),
+        });
 
         if self.failures.len() >= self.timing.failures_before_safe_mode.max(1) {
-            self.enter_safe_mode("repeated bootstrap failures");
+            self.enter_safe_mode(safe_mode_reason);
             return;
         }
 
@@ -737,8 +783,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefMachine, CefTiming,
-        Decision, InjectionAttempt, Phase,
+        BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefFailure,
+        CefMachine, CefTiming, Decision, InjectionAttempt, Phase,
     };
     use crate::{CdpTabDescriptor, CefError};
 
@@ -853,9 +899,45 @@ mod tests {
         let safe = machine.status(now);
         assert_eq!(safe.state, Phase::SafeMode.as_str());
         assert_eq!(safe.reason_code.as_deref(), Some("safe_mode"));
+        assert!(
+            safe.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("last: inject failed")),
+            "the last failure must survive safe mode: {safe:?}"
+        );
+        let failure = safe.last_failure.expect("structured failure");
+        assert_eq!(failure.code, "bootstrap_failed");
+        assert_eq!(failure.count, 3);
+        assert!(
+            failure
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("inject failed"))
+        );
         assert!(machine.reset_safe_mode(now + Duration::from_secs(4)));
         assert_eq!(machine.status(now).state, Phase::WaitingForSteam.as_str());
+        assert!(machine.status(now).last_failure.is_none());
         assert!(!machine.reset_safe_mode(now));
+    }
+
+    #[test]
+    fn structured_failure_survives_a_restored_safe_mode() {
+        let now = Instant::now();
+        let mut machine = machine();
+        machine.enter_safe_mode_with(
+            "persisted CEF safe mode",
+            Some(CefFailure {
+                code: "bootstrap_failed".to_owned(),
+                reason: Some("inject failed".to_owned()),
+                count: 3,
+                at: 1_700_000_000,
+            }),
+        );
+        let status = machine.status(now);
+        assert_eq!(status.state, "safe_mode");
+        let failure = status.last_failure.expect("restored failure");
+        assert_eq!(failure.code, "bootstrap_failed");
+        assert_eq!(failure.reason.as_deref(), Some("inject failed"));
     }
 
     #[test]

@@ -9,6 +9,16 @@
 
 export type QamSurface = 'native' | 'overlay';
 
+export interface QamSurfaceChoice {
+  surface: QamSurface;
+  /** The connected Steam container to portal into, or `null` for the page overlay. */
+  target: Element | null;
+}
+
+interface PortalProvider {
+  createPortal?: unknown;
+}
+
 export interface QamTargetScope {
   __zerodeckQamContainer?: Element;
   document?: Pick<Document, 'querySelector'>;
@@ -33,4 +43,55 @@ export function findNativeQamContainer(
     }
   }
   return null;
+}
+
+/**
+ * Picks the surface only when the native path can actually render.
+ *
+ * A container without portal support, or one that Steam already detached, would otherwise hide the
+ * host and render the fallback into it (#57, UI-09). Selecting the overlay here keeps the entry
+ * visible and lets the caller mark the surface accurately.
+ */
+export function chooseQamSurface(
+  reactDom: PortalProvider | undefined,
+  find: () => Element | null = findNativeQamContainer,
+): QamSurfaceChoice {
+  if (typeof reactDom?.createPortal !== 'function') {
+    return { surface: 'overlay', target: null };
+  }
+  const target = find();
+  if (!target || target.isConnected === false) return { surface: 'overlay', target: null };
+  return { surface: 'native', target };
+}
+
+export interface QamTargetWatch {
+  disconnect(): void;
+}
+
+/**
+ * Calls `onLost` once the native target leaves the document. A bounded observer replaces polling;
+ * it disconnects itself before the callback so a replaced page cannot loop.
+ */
+export function watchQamTarget(
+  target: Element,
+  onLost: () => void,
+  observerFactory: typeof MutationObserver | undefined = globalThis.MutationObserver,
+): QamTargetWatch | undefined {
+  if (typeof observerFactory !== 'function' || target.isConnected === false) return undefined;
+  const root = target.ownerDocument?.documentElement ?? target.ownerDocument?.body;
+  if (!root) return undefined;
+  let active = true;
+  const observer = new observerFactory(() => {
+    if (!active || target.isConnected) return;
+    active = false;
+    observer.disconnect();
+    onLost();
+  });
+  observer.observe(root, { childList: true, subtree: true });
+  return {
+    disconnect: () => {
+      active = false;
+      observer.disconnect();
+    },
+  };
 }

@@ -136,6 +136,12 @@ impl CefSupervisor {
         self.publish();
     }
 
+    /// Restores a persisted safe mode, including the structured last failure when the marker has it.
+    pub fn restore_safe_mode(&self, reason: impl Into<String>, failure: Option<crate::CefFailure>) {
+        self.machine().enter_safe_mode_with(reason, failure);
+        self.publish();
+    }
+
     /// Records a failure reported by the injected frontend and applies backoff or safe mode.
     pub fn report_failure(&self, reason: impl Into<String>) {
         self.machine().report_failure(reason, Instant::now());

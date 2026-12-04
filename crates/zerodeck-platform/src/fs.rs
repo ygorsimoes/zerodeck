@@ -52,8 +52,15 @@ fn atomic_write_inner(
             options.mode(mode);
         }
         let mut file = options.open(&tmp_path)?;
-        if let (None, Some(permissions)) = (mode, existing_permissions) {
-            file.set_permissions(permissions)?;
+        match (mode, existing_permissions) {
+            // `OpenOptions::mode` is filtered by the process umask (the privileged bootstrap runs
+            // with `umask 077`), so an explicit mode must be applied to the descriptor itself.
+            (Some(mode), _) => {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            (None, Some(permissions)) => file.set_permissions(permissions)?,
+            (None, None) => {}
         }
         file.write_all(contents)?;
         file.sync_all()?;
@@ -114,6 +121,47 @@ mod tests {
             .filter(|entry| entry.file_name() != "secret.json")
             .collect();
         assert!(leftovers.is_empty(), "temp files remain: {leftovers:?}");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_mode_survives_a_restrictive_umask() {
+        if std::env::var_os("ZERODECK_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "umask 077; ZERODECK_UMASK_CHILD=1 '{}' --exact fs::tests::explicit_mode_survives_a_restrictive_umask",
+                    exe.display()
+                ))
+                .status()
+                .expect("spawn the umask child");
+            assert!(status.success(), "the umask 077 child failed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("zerodeck-umask-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let target = dir.join("public-status.json");
+        atomic_write_mode(&target, b"{}\n", 0o644).expect("write under umask 077");
+        let mode = fs::metadata(&target).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_mode_replaces_a_narrower_existing_mode() {
+        let dir = std::env::temp_dir().join(format!("zerodeck-fs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let target = dir.join("public-status.json");
+        fs::write(&target, b"{}").expect("seed");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("seed mode");
+
+        // The privileged bootstrap runs under `umask 077`; an explicit 0644 must still be readable
+        // by the desktop user, because the public snapshot exists for `zerodeck status`.
+        atomic_write_mode(&target, b"{\"schema\":1}", 0o644).expect("write");
+
+        let mode = fs::metadata(&target).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

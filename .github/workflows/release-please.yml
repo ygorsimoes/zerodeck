@@ -86,8 +86,8 @@ jobs:
           git -C release-pr -c http.extraheader="AUTHORIZATION: basic ${auth}" \
             push --quiet origin "HEAD:${BRANCH}"
 
-  publish:
-    name: Build, verify and publish the immutable release
+  build:
+    name: Build and verify the draft candidate
     needs: release-please
     if: >-
       always() && (
@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: release-publish-${{ inputs.tag || needs.release-please.outputs.tag_name }}
+      group: release-build-${{ inputs.tag || needs.release-please.outputs.tag_name }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -106,6 +106,11 @@ jobs:
       id-token: write
       attestations: write
       actions: write
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      version: ${{ steps.identity.outputs.version }}
+      release_id: ${{ steps.identity.outputs.release_id }}
+      source_sha: ${{ steps.identity.outputs.sha }}
     steps:
       - name: Resolve the unpublished draft ID and exact commit
         id: identity
@@ -322,7 +327,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.identity.outputs.tag }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ steps.identity.outputs.sha }}
           SOURCE_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
@@ -339,28 +344,86 @@ jobs:
               --deny-self-hosted-runners
           done
 
-      - name: Publish the immutable release only after verification
-        if: github.event_name == 'push' || inputs.publish
+      - name: Keep the exact package for the publication job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-${{ steps.identity.outputs.tag }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/install.sh.sha256
+            dist/ZeroDeck-Install.desktop
+            dist/zerodeck-install-linux-x86_64
+          if-no-files-found: error
+          retention-days: 7
+
+  # Qualification runs against the unpublished draft's exact bytes. The release is not public until
+  # this succeeds, so a failed, cancelled or missing required VM gate cannot expose a Stable release.
+  qualify:
+    name: Qualify the draft candidate
+    needs: build
+    if: >-
+      needs.build.outputs.tag != '' &&
+      !contains(needs.build.outputs.version, '-')
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+      actions: write
+    uses: ./.github/workflows/qualify-stable.yml
+    with:
+      tag: ${{ needs.build.outputs.tag }}
+      release_id: ${{ needs.build.outputs.release_id }}
+      source_sha: ${{ needs.build.outputs.source_sha }}
+
+  publish:
+    name: Publish the immutable qualified release
+    needs: [build, qualify]
+    # Prereleases skip qualification by design; a Stable release cannot reach this job without it.
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.qualify.result == 'success' ||
+       (contains(needs.build.outputs.version, '-') && needs.qualify.result == 'skipped')) &&
+      (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: release-publish-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download the exact verified package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist-${{ needs.build.outputs.tag }}
+          path: dist
+      - name: Verify and publish the immutable release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.identity.outputs.tag }}
-          RELEASE_ID: ${{ steps.identity.outputs.release_id }}
+          TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_ID: ${{ needs.build.outputs.release_id }}
         run: |
           set -euo pipefail
           bash deploy/update/publish-release.sh \
             --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
             --tag "${TAG}" --dist dist --publish
 
-      - name: Ask the channels workflow to sign the new release
-        if: github.event_name == 'push' || inputs.publish
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # Best effort: the daily channels run picks the release up anyway if this dispatch fails.
-        run: gh workflow run channels.yml --repo "${GITHUB_REPOSITORY}" --ref main || echo "channels dispatch failed; the daily run will sign it"
-
-      - name: Qualify the exact published archive for Stable
-        if: (github.event_name == 'push' || inputs.publish) && !contains(steps.identity.outputs.version, '-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.identity.outputs.tag }}
-        run: gh workflow run qualify-stable.yml --repo "${GITHUB_REPOSITORY}" --ref main --raw-field "tag=${TAG}"
+  promote:
+    name: Re-sign the channels after publication
+    needs: [build, publish]
+    if: needs.publish.result == 'success'
+    permissions:
+      contents: write
+      attestations: read
+    uses: ./.github/workflows/channels.yml
+    with:
+      # Stable is only allowed to advance to the qualified candidate. Testing follows the published
+      # release without that assertion, including prereleases.
+      expected_stable_tag: ${{ !contains(needs.build.outputs.version, '-') && needs.build.outputs.tag || '' }}

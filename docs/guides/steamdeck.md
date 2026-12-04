@@ -105,9 +105,19 @@ alone. The full asset and refusal contract is in the
 The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
 Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
 installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
-the absolute fallback. `--add-path` appends a marked, opt-in block to `~/.profile` instead of
-guessing or rewriting the whole shell configuration; uninstall removes that block and the link, and
-leaves a profile without the marker untouched.
+the absolute fallback. The interactive installer offers to add a marked, opt-in block to `~/.bashrc` and the first readable
+of `~/.bash_profile`, `~/.bash_login` or `~/.profile` for Bash (or `~/.zshrc`/`~/.zprofile` for Zsh)
+instead of guessing or rewriting the whole shell configuration. Noninteractive runs pass
+`--add-path`. Both login and interactive non-login Konsole sessions then see the command, and the
+installer verifies that with a fresh isolated shell.
+
+The installer records the link, each PATH block and each Desktop entry in
+`~/.local/state/zerodeck/install-integration.json`. The privileged uninstall never edits your home:
+it re-runs `zerodeckctl uninstall --user-integration` with your user credentials, which removes only
+artifacts it recorded as created and that still match. An edited block, a manually created link or a
+profile without the marker is preserved, and the command reports what it left behind. Reinstalling the same verified build repairs only missing user-level
+items and does not download archives, create a bootstrap backup or restart the daemon; pass
+`--force-reinstall` to run the host transaction again.
 
 The link is a convenience, not a privilege grant:
 
@@ -180,7 +190,7 @@ Then match the `steam integration` line:
 | `active` | The panel was confirmed. If it is hidden, open the ZeroDeck button or press `Ctrl+Shift+Z`. |
 | `waiting_for_steam` | Start Steam, wait for the Gaming Mode UI, then open the panel again. |
 | `attaching`, `bootstrapping`, `backoff` | Wait a few seconds. Repeated failures enter safe mode; see [Diagnostics and recovery](#diagnostics-and-recovery). |
-| `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then run `sudo systemctl restart zerodeck` or `POST /cef/reset`. |
+| `safe_mode` | The supervisor stopped after repeated failures; the reason keeps the last failure. A plain restart re-reads the persisted marker and stays in safe mode. Fix the cause, then call authenticated `POST /cef/reset` (or stop the service, remove `~/homebrew/settings/cef-safe-mode.json` as the desktop user, and start it again). |
 | `disabled` | `ZERODECK_DISABLE_CEF=1` is set in a drop-in. Remove it and restart the service. |
 | panel reports native ES modules | The loader detected Steam's ES module runtime but could not resolve React from its module scripts. Restart Steam and run `zerodeckctl doctor`; the diagnosis clears when the Steam context changes. Plugins and their data are not affected. |
 

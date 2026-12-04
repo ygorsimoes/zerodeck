@@ -19,10 +19,11 @@ use zerodeck_updater::{
     SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
     confirm_bootstrap, create_backup, disable_marker, enable_marker, enqueue_rollback,
-    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, inspect_steam_prerequisite,
-    lock_for_uninstall, plan_uninstall, prepare_bootstrap, record_failure_best_effort,
-    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
-    stage_local_archive, stage_release, verify_preview_archive, verify_preview_files,
+    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, execute_user_integration,
+    inspect_steam_prerequisite, lock_for_uninstall, plan_uninstall, plan_user_integration,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
+    verify_preview_archive, verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -196,9 +197,13 @@ enum Command {
         /// Plugin home that is preserved (`~/homebrew`).
         #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
         homebrew: PathBuf,
-        /// Host user home whose Desktop menu entries should be removed.
+        /// Host user home whose user-level link, PATH blocks and Desktop entries belong to.
         #[arg(long, env = "DECKY_USER_HOME", default_value = "/home/deck")]
         user_home: PathBuf,
+        /// Remove only the user-level link, PATH blocks and Desktop entries. Run as the desktop
+        /// user, never through sudo; the privileged removal never touches these paths.
+        #[arg(long)]
+        user_integration: bool,
         /// systemctl executable (tests use a fake).
         #[arg(long, default_value = "systemctl")]
         systemctl: PathBuf,
@@ -635,21 +640,28 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             keep_list,
             homebrew,
             user_home,
+            user_integration,
             systemctl,
-        } => run_uninstall(
-            &cli.root,
-            &UninstallOptions {
-                root: cli.root.clone(),
-                retain,
-                systemd_dir,
-                config_dir,
-                keep_list,
-                homebrew,
-                user_home,
-                systemctl,
-            },
-            yes,
-        ),
+        } => {
+            if user_integration {
+                run_user_integration(&user_home, yes)
+            } else {
+                run_uninstall(
+                    &cli.root,
+                    &user_home,
+                    &UninstallOptions {
+                        root: cli.root.clone(),
+                        retain,
+                        systemd_dir,
+                        config_dir,
+                        keep_list,
+                        homebrew,
+                        systemctl,
+                    },
+                    yes,
+                )
+            }
+        }
         Command::Bootstrap {
             generation,
             convert_existing_zerodeck,
@@ -897,12 +909,192 @@ async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
     clippy::too_many_lines,
     reason = "the plan and confirmation are one user-facing flow"
 )]
-fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(), UpdateError> {
+/// Removes only the user-level integration. Must run as the desktop user; the privileged uninstall
+/// never reads the user-writable record or removes anything under the home.
+fn run_user_integration(user_home: &Path, yes: bool) -> Result<(), UpdateError> {
+    if zerodeck_platform::current_process_identity().euid == 0 {
+        return Err(UpdateError::UninstallRefused(
+            "run `uninstall --user-integration` as the desktop user, not root".to_owned(),
+        ));
+    }
+    let home = fs::canonicalize(user_home).map_err(|source| UpdateError::Io {
+        path: user_home.to_path_buf(),
+        source,
+    })?;
+    let paths = zerodeck_platform::PlatformPaths::from_env();
+    let current_home = paths.user_home();
+    let current_home =
+        fs::canonicalize(current_home).unwrap_or_else(|_| current_home.to_path_buf());
+    if home != current_home {
+        return Err(UpdateError::UninstallRefused(format!(
+            "{} is not the home of the current user",
+            home.display()
+        )));
+    }
+    let plan = plan_user_integration(&home)?;
+    println!("zerodeckctl: user integration plan");
+    println!("  home {}", home.display());
+    for link in &plan.links {
+        println!("  remove link {}", link.path.display());
+    }
+    for file in &plan.shell_files {
+        println!("  remove PATH block from {}", file.path.display());
+    }
+    for file in &plan.desktop_entries {
+        println!("  remove Desktop entry {}", file.path.display());
+    }
+    for reason in &plan.preserved {
+        println!("  preserve: {reason}");
+    }
+    if !yes {
+        if std::io::stdin().is_terminal() {
+            print!("Type 'yes' to remove the ZeroDeck user integration: ");
+            std::io::stdout().flush().map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot prompt: {error}"))
+            })?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).map_err(|error| {
+                UpdateError::UninstallRefused(format!("cannot read confirmation: {error}"))
+            })?;
+            if answer.trim() != "yes" {
+                println!("zerodeckctl: user integration cleanup cancelled");
+                return Err(UpdateError::UninstallRequiresConfirmation);
+            }
+        } else {
+            println!("zerodeckctl: rerun with `--yes` to continue");
+            return Err(UpdateError::UninstallRequiresConfirmation);
+        }
+    }
+    let outcome = execute_user_integration(&plan)?;
+    println!(
+        "zerodeckctl: removed links={}, PATH blocks={}, Desktop entries={}",
+        outcome.removed_links, outcome.removed_shell_files, outcome.removed_desktop_entries
+    );
+    for reason in &outcome.preserved {
+        println!("zerodeckctl: preserved: {reason}");
+    }
+    if outcome.record_remaining {
+        println!(
+            "zerodeckctl: unresolved user integration remains recorded in {}",
+            plan.record_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Re-executes the user-level cleanup with the invoking user's credentials.
+///
+/// The privileged process never reads the record or touches the home. `sudo` preserves `SUDO_UID`,
+/// `SUDO_GID` and `SUDO_USER`; the child runs the same binary as that user, so every path check and
+/// removal happens without root authority.
+fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (Ok(uid), Ok(gid), Ok(user)) = (
+        std::env::var("SUDO_UID"),
+        std::env::var("SUDO_GID"),
+        std::env::var("SUDO_USER"),
+    ) else {
+        println!(
+            "zerodeckctl: run `zerodeckctl uninstall --user-integration` as the desktop user to remove the link, PATH blocks and Desktop entries"
+        );
+        return Ok(());
+    };
+    let uid: u32 = uid
+        .parse()
+        .map_err(|_| UpdateError::UninstallRefused("SUDO_UID is not a numeric uid".to_owned()))?;
+    let gid: u32 = gid
+        .parse()
+        .map_err(|_| UpdateError::UninstallRefused("SUDO_GID is not a numeric gid".to_owned()))?;
+    if uid == 0 {
+        return Err(UpdateError::UninstallRefused(
+            "refusing to run user integration cleanup as root".to_owned(),
+        ));
+    }
+    let metadata = fs::metadata(user_home).map_err(|source| UpdateError::Io {
+        path: user_home.to_path_buf(),
+        source,
+    })?;
+    if metadata.uid() != uid {
+        return Err(UpdateError::UninstallRefused(format!(
+            "{} is not owned by the sudo user",
+            user_home.display()
+        )));
+    }
+    let exe = std::env::current_exe().map_err(|source| UpdateError::Io {
+        path: PathBuf::from("current executable"),
+        source,
+    })?;
+    let mut command = if let Some(runuser) = ["/usr/sbin/runuser", "/usr/bin/runuser"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+    {
+        // `runuser` resets supplementary groups and the environment, which `CommandExt::uid/gid`
+        // alone does not. No unsafe setgroups call is needed in this crate.
+        let mut command = std::process::Command::new(runuser);
+        command.args(["-u", &user, "--"]);
+        command
+    } else if ["/usr/bin/setpriv", "/bin/setpriv"]
+        .iter()
+        .map(PathBuf::from)
+        .any(|path| path.is_file())
+    {
+        let setpriv = ["/usr/bin/setpriv", "/bin/setpriv"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+            .expect("setpriv path");
+        let mut command = std::process::Command::new(setpriv);
+        command.args([
+            format!("--reuid={uid}"),
+            format!("--regid={gid}"),
+            "--init-groups".to_owned(),
+            "--".to_owned(),
+        ]);
+        command
+    } else {
+        return Err(UpdateError::UninstallRefused(
+            "neither runuser nor setpriv is available; run `zerodeckctl uninstall --user-integration` as the desktop user"
+                .to_owned(),
+        ));
+    };
+    let status = command
+        .arg(&exe)
+        .args(["uninstall", "--user-integration", "--user-home"])
+        .arg(user_home)
+        .arg("--yes")
+        .env_clear()
+        .env("HOME", user_home)
+        .env("USER", &user)
+        .env("LOGNAME", &user)
+        .env("PATH", "/usr/bin:/bin")
+        .env("DECKY_USER_HOME", user_home)
+        .status()
+        .map_err(|source| UpdateError::Io {
+            path: PathBuf::from("zerodeckctl"),
+            source,
+        })?;
+    if !status.success() {
+        println!(
+            "zerodeckctl: warning: the user-level cleanup did not complete; rerun `zerodeckctl uninstall --user-integration` as the desktop user"
+        );
+    }
+    Ok(())
+}
+
+fn run_uninstall(
+    root: &Path,
+    user_home: &Path,
+    options: &UninstallOptions,
+    yes: bool,
+) -> Result<(), UpdateError> {
     if zerodeck_platform::current_process_identity().euid != 0 {
         return Err(UpdateError::UninstallRefused(
             "uninstall must run as root (use sudo)".to_owned(),
         ));
     }
+    cleanup_user_integration_as_sudo_user(user_home)?;
     // Serialize with update, rollback and activation. A root that does not exist has nothing to lock.
     let _guard = lock_for_uninstall(root)?;
     let Some(plan) = plan_uninstall(options)? else {
@@ -945,8 +1137,11 @@ fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(
 
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
-        "zerodeckctl: uninstalled (units_removed={}, config_removed={}, path_snippet_removed={})",
-        outcome.removed_units, outcome.config_removed, outcome.removed_path_snippet
+        "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
+        outcome.removed_units, outcome.config_removed
+    );
+    println!(
+        "zerodeckctl: user-level link, PATH blocks and Desktop entries are untouched; remove them as the desktop user with `zerodeckctl uninstall --user-integration`"
     );
     if let Some(retained) = &outcome.retained {
         println!(
@@ -2380,11 +2575,16 @@ fn managed_service() -> Result<SystemdService, UpdateError> {
 }
 
 /// Looks `name` up in the environment first, then in the installer's `update.env`.
+///
+/// `ZERODECK_UPDATE_ENV_FILE` lets tests point at an isolated file, so a suite on a machine with a
+/// real installation produces the same result as the clean CI container.
 fn update_setting(name: &'static str) -> Result<String, UpdateError> {
     if let Ok(value) = std::env::var(name) {
         return Ok(value);
     }
-    fs::read_to_string(UPDATE_ENV_FILE)
+    let path = std::env::var_os("ZERODECK_UPDATE_ENV_FILE")
+        .map_or_else(|| PathBuf::from(UPDATE_ENV_FILE), PathBuf::from);
+    fs::read_to_string(path)
         .ok()
         .and_then(|contents| env_file_value(&contents, name))
         .ok_or(UpdateError::MissingEnvironment(name))

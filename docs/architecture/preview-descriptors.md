@@ -89,7 +89,10 @@ controller upgrade and recovery path.
 The approval workflow publishes one directory with the signed descriptor, its signature, exactly one
 `payload/<managed>.tar.gz` and `qualification.json`. Import verifies all four before copying them
 under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
-the same digest.
+the same digest. The qualification evidence must name the signed identity exactly: `run_id`,
+`run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and the completed `jobs`. Evidence that
+does not match those bytes is rejected before anything is copied, and the copied bundle is verified
+again in its final layout.
 
 ```bash
 sudo zerodeckctl preview import --bundle ./approved-preview --check

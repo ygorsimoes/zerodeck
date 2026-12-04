@@ -87,11 +87,15 @@ pub fn verify_preview_bundle(
     })?;
     let qualification: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|error| rejected(format!("malformed qualification evidence: {error}")))?;
-    if qualification["run_id"].as_u64() != Some(descriptor.run_id)
-        || qualification["run_attempt"].as_u64() != Some(u64::from(descriptor.run_attempt))
-    {
+    let names_signed_bytes = qualification["run_id"].as_u64() == Some(descriptor.run_id)
+        && qualification["run_attempt"].as_u64() == Some(u64::from(descriptor.run_attempt))
+        && qualification["tested_sha"].as_str() == Some(descriptor.tested_sha.as_str())
+        && qualification["artifact_id"].as_u64() == Some(descriptor.artifact_id)
+        && qualification["digest"].as_str() == Some(descriptor.digest.as_str())
+        && qualification["size"].as_u64() == Some(descriptor.size);
+    if !names_signed_bytes {
         return Err(rejected(
-            "qualification evidence does not name the signed run and attempt".to_owned(),
+            "qualification evidence does not name the signed run and bytes".to_owned(),
         ));
     }
     Ok(VerifiedPreviewBundle {
@@ -525,9 +529,19 @@ mod tests {
         .expect("signature");
         fs::create_dir_all(directory.join("payload")).expect("payload");
         fs::write(directory.join("payload/zerodeck.managed.tar.gz"), payload).expect("archive");
+        let qualification = serde_json::json!({
+            "schema": 1,
+            "run_id": 987654,
+            "run_attempt": 1,
+            "tested_sha": "b".repeat(40),
+            "artifact_id": 42,
+            "digest": hex::encode(sha2::Sha256::digest(payload)),
+            "size": payload.len(),
+            "jobs": ["rust", "docker", "vm"],
+        });
         fs::write(
             directory.join("qualification.json"),
-            r#"{"run_id":987654,"run_attempt":1,"jobs":["rust","docker","vm"]}"#,
+            serde_json::to_vec(&qualification).expect("qualification json"),
         )
         .expect("qualification");
         let keys = directory.join("keys.json");
@@ -631,6 +645,31 @@ mod tests {
         )
         .expect("qualification");
         assert!(verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn rejects_qualification_that_does_not_name_the_signed_bytes() {
+        for (label, field, value) in [
+            ("digest", "digest", serde_json::json!("f".repeat(64))),
+            ("artifact", "artifact_id", serde_json::json!(999)),
+            ("sha", "tested_sha", serde_json::json!("c".repeat(40))),
+        ] {
+            let source = Temp::new(&format!("qualification-{label}"));
+            let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
+            let raw = fs::read(bundle_dir.join("qualification.json")).expect("qualification");
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&raw).expect("json");
+            document[field] = value;
+            fs::write(
+                bundle_dir.join("qualification.json"),
+                serde_json::to_vec(&document).expect("json"),
+            )
+            .expect("qualification");
+            assert!(
+                verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err(),
+                "a qualification with a wrong {field} must be rejected"
+            );
+        }
     }
 
     #[test]

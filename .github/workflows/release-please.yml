@@ -110,7 +110,7 @@ jobs:
       tag: ${{ steps.identity.outputs.tag }}
       version: ${{ steps.identity.outputs.version }}
       release_id: ${{ steps.identity.outputs.release_id }}
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ steps.identity.outputs.sha }}
     steps:
       - name: Resolve the unpublished draft ID and exact commit
         id: identity
@@ -327,7 +327,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.identity.outputs.tag }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ steps.identity.outputs.sha }}
           SOURCE_REF: ${{ github.ref }}
         run: |
           set -euo pipefail

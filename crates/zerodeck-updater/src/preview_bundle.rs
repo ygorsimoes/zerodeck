@@ -19,6 +19,8 @@ pub const PREVIEW_RECORD_SCHEMA: u32 = 1;
 const DESCRIPTOR: &str = "descriptor.json";
 const SIGNATURE: &str = "descriptor.json.sig";
 const QUALIFICATION: &str = "qualification.json";
+/// Qualification evidence is small JSON; bound it before reading it as root.
+const MAX_QUALIFICATION_BYTES: u64 = 1024 * 1024;
 
 /// One verified, imported preview bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,17 @@ pub fn verify_preview_bundle(
     require_regular(&directory.join(SIGNATURE))?;
     let qualification_path = directory.join(QUALIFICATION);
     require_regular(&qualification_path)?;
+    let qualification_size = fs::metadata(&qualification_path)
+        .map_err(|source| UpdateError::Io {
+            path: qualification_path.clone(),
+            source,
+        })?
+        .len();
+    if qualification_size > MAX_QUALIFICATION_BYTES {
+        return Err(rejected(
+            "qualification evidence is larger than the accepted maximum".to_owned(),
+        ));
+    }
     let descriptor = verify_preview_files(
         &directory.join(DESCRIPTOR),
         &directory.join(SIGNATURE),

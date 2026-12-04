@@ -33,9 +33,10 @@ PY
 )"
 
 write_installer() {
-    local destination="$1" launcher_tag="$2"
+    local destination="$1" launcher_tag="$2" helper_sha="${3:-}"
     sed -e "s|__ZERODECK_TRUSTED_KEYS__|${pub_hex}|" \
         -e "s|__ZERODECK_TAG__|${launcher_tag}|g" \
+        -e "s|__ZERODECK_INSTALLER_SHA256__|${helper_sha}|g" \
         "${repo_root}/deploy/update/install.sh" >"${destination}"
     chmod 0755 "${destination}"
 }
@@ -134,6 +135,49 @@ grep -q "channel stable -> ZeroDeck ${version} (${tag})" "${tmp}/check.log" || {
 grep -q "Stable can lag" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "check passed" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "Verified ZeroDeck ${version}" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+
+# ── The pinned install helper is verified before its verdict is trusted ─────────────────────────
+helper_dir="${served}/v0.2.0"
+mkdir -p "${helper_dir}"
+helper="${helper_dir}/zerodeck-install-linux-x86_64"
+printf '#!/bin/sh\nexit 0\n' >"${helper}"
+chmod 0755 "${helper}"
+good_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+
+# A helper whose bytes do not match the pinned digest is refused before it runs.
+write_installer "${tmp}/install.sh" "v0.2.0" "$(printf '0%.0s' $(seq 1 64))"
+expect_failure helper-digest run_installer
+grep -q "does not match its pinned digest" "${tmp}/helper-digest.log" || {
+    cat "${tmp}/helper-digest.log" >&2
+    exit 1
+}
+
+# A pinned helper that rejects the manifest fails the install closed.
+printf '#!/bin/sh\necho "helper rejected" >&2\nexit 1\n' >"${helper}"
+chmod 0755 "${helper}"
+reject_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+write_installer "${tmp}/install.sh" "v0.2.0" "${reject_helper_sha}"
+expect_failure helper-reject run_installer
+grep -q "the install helper rejected the signed install manifest" "${tmp}/helper-reject.log" || {
+    cat "${tmp}/helper-reject.log" >&2
+    exit 1
+}
+
+# A helper that accepts the manifest lets the plan path complete.
+printf '#!/bin/sh\nexit 0\n' >"${helper}"
+chmod 0755 "${helper}"
+good_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+write_installer "${tmp}/install.sh" "v0.2.0" "${good_helper_sha}"
+if ! run_installer >"${tmp}/helper-ok.log" 2>&1; then
+    cat "${tmp}/helper-ok.log" >&2
+    exit 1
+fi
+grep -q "check passed" "${tmp}/helper-ok.log" || {
+    cat "${tmp}/helper-ok.log" >&2
+    exit 1
+}
+# Later cases exercise the shell floor without a helper.
+write_installer "${tmp}/install.sh" "v0.2.0"
 
 # A modified archive is refused even when its length still matches the signed manifest.
 cp "${served}/${tag}/${manual_name}" "${tmp}/manual.backup"

@@ -1484,9 +1484,12 @@ fn run_preview_import(
     let record = zerodeck_updater::import_preview_bundle(root, bundle, keys, now, yes)?;
     let state = state_store(root);
     let persisted = state.read()?;
-    let pruned = zerodeck_updater::prune_previews(root, &persisted, 8)?;
-    if pruned > 0 && !json {
-        println!("pruned {pruned} older imported preview(s)");
+    match zerodeck_updater::prune_previews(root, &persisted, 8) {
+        Ok(pruned) if pruned > 0 && !json => {
+            println!("pruned {pruned} older imported preview(s)");
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("zerodeckctl: warning: could not prune old previews: {error}"),
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&record)?);

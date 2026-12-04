@@ -1502,7 +1502,7 @@ for tool in curl openssl sha256sum; do
         exit 1
     }
 done
-output="$(bash install.sh --allow-http \
+output="$(ZERODECK_INSTALL_ALLOW_ROOT=1 bash install.sh --allow-http \
     --metadata-url "http://127.0.0.1:${port}/metadata" \
     --targets-url "http://127.0.0.1:${port}/targets" --yes 2>&1)"
 printf '%s\n' "${output}"

@@ -206,7 +206,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$(id -u)" -eq 0 && "${UNINSTALL}" -eq 0 ]]; then
+if [[ "$(id -u)" -eq 0 && "${UNINSTALL}" -eq 0 && "${ZERODECK_INSTALL_ALLOW_ROOT:-0}" != "1" ]]; then
     die "run the installer as your desktop user; it asks for sudo only for the verified host transaction"
 fi
 [[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "testing" ]] || \
@@ -1212,10 +1212,12 @@ maybe_prompt_path_setup
 # host transaction: no archives, no bootstrap backup and no daemon restart (#57, CLI-07).
 if [[ "${CHECK_ONLY}" -eq 0 && "${FORCE_REINSTALL}" -eq 0 ]] && repair_identity_ok; then
     info "ZeroDeck ${version} (${build_id}, ${managed_digest}) is installed and healthy; repairing user-level items only"
-    install_menu_entries || warn "the Desktop menu entries could not be written"
-    install_user_command || true
-    install_path_snippet || true
-    write_integration_record
+    if [[ "$(id -u)" -ne 0 ]]; then
+        install_menu_entries || warn "the Desktop menu entries could not be written"
+        install_user_command || true
+        install_path_snippet || true
+        write_integration_record
+    fi
     info "No distribution archives were downloaded and the daemon was not restarted; pass --force-reinstall to run the host transaction again"
     exit 0
 fi
@@ -1318,10 +1320,14 @@ if [[ "$(id -u)" -eq 0 ]]; then
 else
     sudo bash /dev/stdin "${bootstrap_args[@]}" <"${wrapper}/bootstrap.sh"
 fi
-install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
-install_user_command || true
-install_path_snippet || true
-write_integration_record
+if [[ "$(id -u)" -ne 0 ]]; then
+    install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
+    install_user_command || true
+    install_path_snippet || true
+    write_integration_record
+else
+    info "root install: user-level link, PATH and Desktop entries were skipped"
+fi
 
 controller="$(controller_path)"
 cat <<EOF

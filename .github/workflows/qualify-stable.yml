@@ -7,6 +7,12 @@ on:
         description: Published immutable release to qualify (e.g. v0.1.0)
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Published immutable release to qualify (e.g. v0.1.0)
+        required: true
+        type: string
 
 permissions: {}
 

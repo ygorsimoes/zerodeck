@@ -106,6 +106,10 @@ jobs:
       id-token: write
       attestations: write
       actions: write
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      version: ${{ steps.identity.outputs.version }}
+      published: ${{ steps.publish_release.outcome == 'success' }}
     steps:
       - name: Resolve the unpublished draft ID and exact commit
         id: identity
@@ -340,6 +344,7 @@ jobs:
           done
 
       - name: Publish the immutable release only after verification
+        id: publish_release
         if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -351,16 +356,21 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
             --tag "${TAG}" --dist dist --publish
 
-      - name: Ask the channels workflow to sign the new release
-        if: github.event_name == 'push' || inputs.publish
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # Best effort: the daily channels run picks the release up anyway if this dispatch fails.
-        run: gh workflow run channels.yml --repo "${GITHUB_REPOSITORY}" --ref main || echo "channels dispatch failed; the daily run will sign it"
-
-      - name: Qualify the exact published archive for Stable
-        if: (github.event_name == 'push' || inputs.publish) && !contains(steps.identity.outputs.version, '-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.identity.outputs.tag }}
-        run: gh workflow run qualify-stable.yml --repo "${GITHUB_REPOSITORY}" --ref main --raw-field "tag=${TAG}"
+  # Qualification is a required dependency of the release workflow, not a best-effort dispatch: the
+  # signed channels are only refreshed (by the called workflow) after the exact published bytes pass
+  # the VM scenarios, so a green release run always means the Stable candidate was qualified.
+  qualify:
+    name: Qualify the published Stable candidate
+    needs: publish
+    if: >-
+      needs.publish.outputs.published == 'true' &&
+      needs.publish.outputs.tag != '' &&
+      !contains(needs.publish.outputs.version, '-')
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+      actions: write
+    uses: ./.github/workflows/qualify-stable.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}

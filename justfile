@@ -181,14 +181,15 @@ _setup-vm-ci:
 build-vm-candidate version out_dir mode="managed":
     bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}" "{{ mode }}"
 
-# Verify the exact published Stable candidate in a Linux VM and write its attestation predicate.
+# Verify the exact Stable candidate in a Linux VM and write its attestation predicate. Pass a draft
+# release ID plus its source SHA to qualify the same bytes before publication.
 [group('checks')]
-qualify-stable $repo $tag $out_dir:
-    just _qualify-stable "$repo" "$tag" "$out_dir"
+qualify-stable $repo $tag $out_dir release_id="" source_sha="":
+    just _qualify-stable "$repo" "$tag" "$out_dir" "{{ release_id }}" "{{ source_sha }}"
 
 [private]
-_qualify-stable $repo $tag $out_dir:
-    bash deploy/update/tests/qualify-stable.sh "$repo" "$tag" "$out_dir"
+_qualify-stable $repo $tag $out_dir release_id source_sha:
+    bash deploy/update/tests/qualify-stable.sh "$repo" "$tag" "$out_dir" "{{ release_id }}" "{{ source_sha }}"
 
 # Exercise the VM harness itself with fake qemu/ssh (no image or hardware required)
 [group('checks')]

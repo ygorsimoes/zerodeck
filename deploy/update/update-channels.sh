@@ -56,6 +56,79 @@ for _, tag in sorted(entries, key=lambda entry: entry[0], reverse=True):
 PY
 }
 
+# Writes the signed, release-specific install authorization next to the channel documents.
+# It binds the immutable tag to the exact archives and installer assets, so a versioned launcher
+# does not depend on the mutable channel pointer and keeps working after Stable advances.
+write_install_descriptor() {
+    local tag="$1" source_sha="$2" managed="$3" manual="$4" release_dir assets
+    local version build_id expires size digest name
+    release_dir="${dir}/releases/${tag}"
+    assets="${work}/assets-${tag}"
+    rm -rf "${assets}"
+    mkdir -p "${release_dir}" "${assets}" || return
+    for name in install.sh ZeroDeck-Install.desktop zerodeck-install-linux-x86_64; do
+        "${gh_bin}" release download "${tag}" --repo "${repository}" \
+            --pattern "${name}" --dir "${assets}" >&2 || return
+    done
+    version="${tag#v}"
+    build_id="$(tar -xOzf "${managed}" release.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["build_id"])')" || return
+    expires="$(( $(date +%s) + 15552000 ))"
+    python3 - "${release_dir}/install-release.json" "${tag}" "${version}" "${build_id}" \
+        "${source_sha}" "${expires}" "${managed}" "${manual}" "${assets}" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+path, tag, version, build_id, source_sha, expires, managed, manual, assets = sys.argv[1:10]
+
+
+def asset(name):
+    file_path = os.path.join(assets, name)
+    digest = hashlib.sha256(open(file_path, "rb").read()).hexdigest()
+    return {"name": name, "digest": digest, "size": os.path.getsize(file_path)}
+
+
+def archive(file_path):
+    digest = hashlib.sha256(open(file_path, "rb").read()).hexdigest()
+    return {
+        "name": os.path.basename(file_path),
+        "digest": digest,
+        "size": os.path.getsize(file_path),
+    }
+
+
+document = {
+    "schema": 1,
+    "tag": tag,
+    "version": version,
+    "build_id": build_id,
+    "source_sha": source_sha,
+    "expires": int(expires),
+    "manual": archive(manual),
+    "managed": archive(managed),
+    "installer": asset("install.sh"),
+    "launcher": asset("ZeroDeck-Install.desktop"),
+    "helper": asset("zerodeck-install-linux-x86_64"),
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(document, handle, indent=2)
+    handle.write("\n")
+PY
+    "${OPENSSL_BIN:-openssl}" pkeyutl -sign -rawin -inkey "${key}" \
+        -in "${release_dir}/install-release.json" -out "${release_dir}/install-release.json.sig.bin" || return
+    python3 - "${release_dir}/install-release.json.sig.bin" \
+        "${release_dir}/install-release.json.sig" <<'PY'
+import sys
+
+raw = open(sys.argv[1], "rb").read()
+if len(raw) != 64:
+    raise SystemExit("update-channels: expected a 64-byte install descriptor signature")
+open(sys.argv[2], "w").write(raw.hex() + "\n")
+PY
+    rm -f "${release_dir}/install-release.json.sig.bin"
+}
+
 sign_release() {
     local channel="$1" tag="$2" sequence="$3" asset manual_asset source_sha
     asset="zerodeck-${tag}-linux-x86_64.managed.tar.gz"
@@ -69,7 +142,13 @@ sign_release() {
         --archive "${work}/${asset}" --manual "${work}/${manual_asset}" --tag "${tag}" \
         --channel "${channel}" \
         --repository "${repository}" --source-sha "${source_sha}" \
-        --sequence "${sequence}" --key "${key}" --out "${dir}"
+        --sequence "${sequence}" --key "${key}" --out "${dir}" || return
+    if ! write_install_descriptor "${tag}" "${source_sha}" "${work}/${asset}" \
+        "${work}/${manual_asset}"; then
+        # Historical releases without the installer assets keep their signed channel entry; their
+        # launchers predate descriptor verification.
+        echo "update-channels: ${tag} has no installer assets; channel signed without a descriptor" >&2
+    fi
 }
 
 changed=0

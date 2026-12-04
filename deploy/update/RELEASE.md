@@ -508,11 +508,20 @@ the moved directory is the only destructive step and is intentionally manual.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
-- **Release ordering:** `Qualify Stable` is now a `workflow_call` dependency of the release
-  workflow, not a best-effort dispatch. A green release run therefore means the exact published
-  bytes passed the VM scenarios and the signed channels were refreshed afterwards; if qualification
-  fails, the release run fails and Stable does not move. The published page can still exist before
-  qualification completes, so a versioned launcher refuses a channel target that is not its own tag.
+- **Release ordering:** the release workflow builds and uploads to an unpublished draft, then calls
+  `Qualify Stable` with the draft release ID and exact source SHA. The candidate stays private until
+  the VM scenarios pass; a failed, cancelled or missing required gate leaves it as a draft. Only
+  then does a separate publication job download the same `dist/` artifact, re-verify it and publish
+  the immutable release. A reusable `Channels` job signs and promotes afterwards, and the release
+  run fails unless the signed `stable.json` selects the expected tag. Prereleases skip qualification
+  and promote through the same channels job.
+- **Release install descriptor:** `update-channels.sh` writes and signs
+  `releases/<tag>/install-release.json` on the channels branch. It binds the tag, version, build ID,
+  source SHA, expiry and exact manual/managed/installer/launcher/helper digests. `ZeroDeck-Install.desktop`
+  passes its descriptor URL and tag; the installer verifies the signature and freezes those bytes,
+  so a versioned launcher keeps working after Stable advances. A missing or expired descriptor fails
+  closed; publish a fresh signature for the same immutable digest to renew it. The universal
+  installer without a descriptor continues to follow the signed channel.
 - **Optional on-device checks:** nothing requires a physical Steam Deck. If you choose to validate
   on one, record the Steam/SteamOS build, the digest you installed, and what you observed (update,
   offline rollback, plugin inventory, Game Mode rendering) in the pull request or release notes.

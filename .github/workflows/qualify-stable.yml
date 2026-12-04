@@ -10,8 +10,18 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: Published immutable release to qualify (e.g. v0.1.0)
+        description: Release tag to qualify
         required: true
+        type: string
+      release_id:
+        description: Unpublished draft release ID (empty for a published release)
+        required: false
+        default: ""
+        type: string
+      source_sha:
+        description: Exact source commit for a draft candidate
+        required: false
+        default: ""
         type: string
 
 permissions: {}
@@ -42,14 +52,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}" "${RUNNER_TEMP}/stable-qualification"
+          RELEASE_ID: ${{ inputs.release_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}" "${RUNNER_TEMP}/stable-qualification" "${RELEASE_ID}" "${SOURCE_SHA}"
       - name: Attest the VM result on the candidate archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: ${{ runner.temp }}/stable-qualification/candidate/*.managed.tar.gz
           predicate-type: https://github.com/${{ github.repository }}/attestations/stable-vm/v1
           predicate-path: ${{ runner.temp }}/stable-qualification/stable-vm.json
-      - name: Ask the channels workflow to sign the qualified Stable release
+      # A manual qualification of an already published release promotes it here. The release
+      # workflow promotes as a required job after this reusable workflow returns.
+      - name: Ask the channels workflow to sign a manually qualified release
+        if: inputs.release_id == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run channels.yml --repo "${GITHUB_REPOSITORY}" --ref main

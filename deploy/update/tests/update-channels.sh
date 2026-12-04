@@ -20,6 +20,10 @@ fixture_release_assets "${FIXTURE_PACKAGES}" 0.3.0 fixture-030 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.9.0 fixture-090 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.10.0 fixture-0100 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.2.0-rc.1 fixture-rc1 1 >/dev/null
+printf '#!/bin/sh\nexit 0\n' >"${FIXTURE_PACKAGES}/install.sh"
+printf '[Desktop Entry]\nName=Install\n' >"${FIXTURE_PACKAGES}/ZeroDeck-Install.desktop"
+printf '#!/bin/sh\nexit 0\n' >"${FIXTURE_PACKAGES}/zerodeck-install-linux-x86_64"
+chmod 0755 "${FIXTURE_PACKAGES}/install.sh" "${FIXTURE_PACKAGES}/zerodeck-install-linux-x86_64"
 openssl genpkey -algorithm ed25519 -out "${tmp}/key.pem"
 openssl pkey -in "${tmp}/key.pem" -pubout -out "${tmp}/pub.pem" 2>/dev/null
 
@@ -44,6 +48,9 @@ case "$1/$2" in
     done
     cp "${FIXTURE_PACKAGES}/zerodeck-${tag}-linux-x86_64.managed.tar.gz" "${dir}/"
     cp "${FIXTURE_PACKAGES}/zerodeck-${tag}-linux-x86_64.tar.gz" "${dir}/"
+    for name in install.sh ZeroDeck-Install.desktop zerodeck-install-linux-x86_64; do
+      [[ -e "${FIXTURE_PACKAGES}/${name}" ]] && cp "${FIXTURE_PACKAGES}/${name}" "${dir}/"
+    done
     ;;
   attestation/verify)
     archive="$3"
@@ -119,6 +126,23 @@ PY
    "v0.1.0/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz" ]]
 [[ "$(document_field "${tmp}/fallback/testing.json" target)" == \
    "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
+
+# The release-specific install descriptor binds the tag to exact bytes and a signature.
+verify_signature "${tmp}/fallback/releases/v0.1.0/install-release.json"
+python3 - "${tmp}/fallback/releases/v0.1.0/install-release.json" <<'PY'
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+assert document["schema"] == 1, document
+assert document["tag"] == "v0.1.0", document
+assert document["version"] == "0.1.0", document
+assert document["build_id"] == "fixture-old", document
+assert document["expires"] > 0, document
+assert len(document["manual"]["digest"]) == 64, document
+assert len(document["managed"]["digest"]) == 64, document
+assert document["installer"]["name"] == "install.sh", document
+PY
 
 FIXTURE_QUALIFIED="v0.1.0 v0.1.1" run_channels "${tmp}/newest"
 [[ "$(document_field "${tmp}/newest/stable.json" target)" == \

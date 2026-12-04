@@ -15,8 +15,10 @@ installing a newer launcher over an older Stable payload exposed different contr
   digest is embedded in the rendered `install.sh`, so the helper is verified before it parses the
   channel manifest. The helper cannot authenticate itself; it inherits trust from the launcher and
   the installer's pinned digest.
-- `zerodeck-updater` owns `InstallManifest`, `InstallPlan`, signature verification, sequence
-  floors, asset name/size/digest bounds, downgrade refusal and the disk-space plan. `install.sh`
+- `zerodeck-updater` owns `InstallManifest`, `InstallPlan`, signature verification, optional
+  sequence-floor checks, asset name/size/digest bounds, downgrade refusal and the disk-space plan.
+  The installer passes a floor when its local state has one; the signed channel/updater path keeps
+  enforcing its own persisted floors. `install.sh`
   keeps the no-toolchain shell floor, the `/dev/stdin` privileged handoff and root-side
   re-verification for older payloads.
 - The helper never downloads, extracts, elevates or mutates. The signed manifest still names both

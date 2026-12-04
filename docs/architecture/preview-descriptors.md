@@ -68,7 +68,7 @@ explicit operator decision.
 ## Staging a verified candidate
 
 ```bash
-zerodeckctl preview stage \
+sudo zerodeckctl preview stage \
   --descriptor preview.json \
   --signature preview.json.sig \
   --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
@@ -106,7 +106,7 @@ sudo zerodeckctl preview install --pr 123 --run 987654 --attempt 1 --sha <tested
 ## Entering and leaving a preview
 
 ```bash
-zerodeckctl preview install \
+sudo zerodeckctl preview install \
   --descriptor preview.json \
   --signature preview.json.sig \
   --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
@@ -126,10 +126,10 @@ never rewritten by entering a preview.
 
 ```bash
 # Restore the retained pre-preview anchor without network access.
-zerodeckctl preview leave --offline --yes
+sudo zerodeckctl preview leave --offline --yes
 
 # Or select the freshest signed Stable/Testing release, even if it is numerically older.
-zerodeckctl preview leave --channel stable --yes
+sudo zerodeckctl preview leave --channel stable --yes
 ```
 
 Offline leave restores the anchor without network access. Channel leave verifies the freshest signed

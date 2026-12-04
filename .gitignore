@@ -30,3 +30,6 @@ __pycache__/
 # CI caches (see .github/workflows/ci.yml) and release packaging
 .ci-cache/
 dist/
+# Test fixtures are checked in even though they live under a `dist/` directory.
+!deploy/update/tests/fixtures/*/dist/
+!deploy/update/tests/fixtures/*/dist/**

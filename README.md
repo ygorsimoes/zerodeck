@@ -56,8 +56,9 @@ What the installer does:
   success, failure or interrupt.
 - Installs `zerodeckd` as a managed systemd service and confirms the authenticated `/readyz`
   identity before reporting success.
-- Publishes `~/.local/bin/zerodeck`; add `--add-path` once to put it on the Bash or Zsh `PATH` with
-  marked, reversible blocks. Reinstalling the same build repairs only those user-level items.
+- Publishes `~/.local/bin/zerodeck` and offers to put it on the Bash or Zsh `PATH` with marked,
+  reversible blocks; pass `--add-path` in noninteractive runs. Reinstalling the same healthy build
+  repairs only those user-level items, without downloading archives or restarting the daemon.
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 

@@ -1,0 +1,44 @@
+# 0013 — Qualify the draft, then publish and verify promotion
+
+## Context
+
+Release v0.1.4 showed the release page before Stable qualification finished. A versioned Desktop
+launcher then selected the mutable Stable pointer and installed v0.1.3. Qualifying a published
+release is circular: the candidate must be immutable before it is tested, but the test result must
+gate publication. The launcher also had no release-specific authorization, so it stopped working as
+soon as Stable advanced to another tag.
+
+## Decision
+
+- The release workflow builds once, uploads and verifies assets on the unpublished draft, attests
+  the exact bytes, and keeps `dist/` as a workflow artifact. It does not publish.
+- A reusable `Qualify Stable` workflow accepts a draft **release ID** and the exact source SHA. It
+  downloads draft assets by asset ID (never by tag), verifies the release-please provenance
+  attestation, runs the same VM scenarios, and attests the VM predicate on the candidate digest.
+  The historical baseline still comes only from published immutable releases with VM evidence.
+- Only after qualification succeeds does the publication job download the same `dist/` artifact,
+  re-verify it against the draft, and publish the immutable release. A failed, cancelled or missing
+  required gate leaves the candidate as a draft.
+- A reusable `Channels` workflow performs signing and promotion after publication. The release
+  workflow passes the expected Stable tag and fails unless the signed `stable.json` selects it, so a
+  green release run means promotion was verified, not merely dispatched.
+- `update-channels.sh` writes a signed `releases/<tag>/install-release.json` beside the channel
+  documents. It binds tag, version, build ID, source SHA, expiry and the exact manual, managed,
+  installer, launcher and helper digests. The versioned launcher fetches and verifies it and installs
+  those bytes even after Stable advances; a universal installer without a descriptor keeps the
+  channel behaviour.
+- Descriptors expire. A fresh authorization for the same immutable digest can be written to the
+  channels branch without changing the published release bytes. Normal downgrade checks still apply
+  to the installed version.
+
+## Consequences
+
+- A failed VM qualification cannot expose a Stable candidate publicly.
+- Testing and prereleases are promoted by the same verified channels job; Stable only advances to
+  the qualified tag.
+- A versioned launcher remains usable for its own release, within the descriptor expiry, and never
+  follows a moving channel pointer.
+- Signing moves before publication only for the descriptor, which lives on the channels branch; the
+  release assets themselves remain built once and never rebuilt after qualification.
+- Reusable-workflow attestation identity must be verified on the first real release; signing fails
+  closed if the signer does not match.

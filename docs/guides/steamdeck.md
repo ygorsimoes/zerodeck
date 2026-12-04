@@ -105,14 +105,17 @@ alone. The full asset and refusal contract is in the
 The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
 Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
 installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
-the absolute fallback. `--add-path` appends a marked, opt-in block to `~/.bashrc` and `~/.profile`
-for Bash (or `~/.zshrc`/`~/.zprofile` for Zsh) instead of guessing or rewriting the whole shell
-configuration. Both login and interactive non-login Konsole sessions then see the command.
+the absolute fallback. The interactive installer offers to add a marked, opt-in block to `~/.bashrc` and the first readable
+of `~/.bash_profile`, `~/.bash_login` or `~/.profile` for Bash (or `~/.zshrc`/`~/.zprofile` for Zsh)
+instead of guessing or rewriting the whole shell configuration. Noninteractive runs pass
+`--add-path`. Both login and interactive non-login Konsole sessions then see the command, and the
+installer verifies that with a fresh isolated shell.
 
-The installer records the link and the exact block digest in
-`~/.local/state/zerodeck/install-integration.json`. Uninstall removes a link or block only while it
-still matches that record; an edited block or a replaced link is preserved, and a profile without
-the marker is never touched. Reinstalling the same verified build repairs only missing user-level
+The installer records the link, each PATH block and each Desktop entry in
+`~/.local/state/zerodeck/install-integration.json`. The privileged uninstall never edits your home:
+it re-runs `zerodeckctl uninstall --user-integration` with your user credentials, which removes only
+artifacts it recorded as created and that still match. An edited block, a manually created link or a
+profile without the marker is preserved, and the command reports what it left behind. Reinstalling the same verified build repairs only missing user-level
 items and does not download archives, create a bootstrap backup or restart the daemon; pass
 `--force-reinstall` to run the host transaction again.
 

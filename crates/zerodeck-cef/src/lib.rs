@@ -12,7 +12,8 @@ mod tab;
 pub use driver::{CefDriver, DriverFuture, LiveCefDriver};
 pub use error::CefError;
 pub use state::{
-    BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefStatus, CefTiming,
+    BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefFailure, CefStatus,
+    CefTiming,
 };
 pub use supervisor::{CefHandle, CefSupervisor, CefSupervisorConfig, spawn_supervisor};
 pub use tab::{

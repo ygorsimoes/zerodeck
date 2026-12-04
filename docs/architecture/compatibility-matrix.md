@@ -55,6 +55,7 @@ Statuses:
 | Plugin inventory and events | Tested | `plugin-loader.test.ts`, `crates/zerodeck-core/src/tests/manager.rs` | `loader/plugins_changed`, `zerodeck/plugin_reloaded`, `zerodeck/frontend_reloaded`. |
 | Backend/enable/disable/reload/order RPCs | Tested | `crates/zerodeck-core/src/tests/manager.rs`, `crates/zerodeck-server` tests | |
 | Safe mode (no third-party execution) | Tested | `crates/zerodeckd/tests/daemon.rs` (`safe_mode_lists_plugins_without_running_them`) | Install/enable/reload answer `SafeModeError`. |
+| Panel interaction and failure isolation | Tested | `frontend/tests/qam-interaction.test.ts` | Clicking a plugin row selects it, the close control toggles the panel, a busy plugin disables its actions and shows progress, and a throwing panel renders the boundary fallback instead of unmounting the host. |
 
 ## Packaging and Steam
 

@@ -1,9 +1,9 @@
 # Development preview descriptors
 
 A preview lets a maintainer install one exact, CI-tested pull-request build on a development
-Steam Deck without publishing a Stable or Testing release. This document defines the descriptor and
-its trust boundary. Preview activation (sessions, return to Stable and recovery) is a separate
-change; only read-only verification ships today.
+Steam Deck without publishing a Stable or Testing release. This document defines the descriptor, the
+importable bundle and the session lifecycle. Preview authorization is a separate signing domain; a
+preview never authorizes or mutates a Stable/Testing channel.
 
 ## Trust model
 

@@ -531,7 +531,7 @@ mod tests {
         fs::write(directory.join("payload/zerodeck.managed.tar.gz"), payload).expect("archive");
         let qualification = serde_json::json!({
             "schema": 1,
-            "run_id": 987654,
+            "run_id": 987_654,
             "run_attempt": 1,
             "tested_sha": "b".repeat(40),
             "artifact_id": 42,

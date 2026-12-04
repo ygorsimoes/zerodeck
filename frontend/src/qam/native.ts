@@ -56,8 +56,42 @@ export function chooseQamSurface(
   reactDom: PortalProvider | undefined,
   find: () => Element | null = findNativeQamContainer,
 ): QamSurfaceChoice {
-  if (!reactDom?.createPortal) return { surface: 'overlay', target: null };
+  if (typeof reactDom?.createPortal !== 'function') {
+    return { surface: 'overlay', target: null };
+  }
   const target = find();
   if (!target || target.isConnected === false) return { surface: 'overlay', target: null };
   return { surface: 'native', target };
+}
+
+export interface QamTargetWatch {
+  disconnect(): void;
+}
+
+/**
+ * Calls `onLost` once the native target leaves the document. A bounded observer replaces polling;
+ * it disconnects itself before the callback so a replaced page cannot loop.
+ */
+export function watchQamTarget(
+  target: Element,
+  onLost: () => void,
+  observerFactory: typeof MutationObserver | undefined = globalThis.MutationObserver,
+): QamTargetWatch | undefined {
+  if (typeof observerFactory !== 'function' || target.isConnected === false) return undefined;
+  const root = target.ownerDocument?.documentElement ?? target.ownerDocument?.body;
+  if (!root) return undefined;
+  let active = true;
+  const observer = new observerFactory(() => {
+    if (!active || target.isConnected) return;
+    active = false;
+    observer.disconnect();
+    onLost();
+  });
+  observer.observe(root, { childList: true, subtree: true });
+  return {
+    disconnect: () => {
+      active = false;
+      observer.disconnect();
+    },
+  };
 }

@@ -17,8 +17,10 @@ installing a newer launcher over an older Stable payload exposed different contr
   the installer's pinned digest.
 - `zerodeck-updater` owns `InstallManifest`, `InstallPlan`, signature verification, optional
   sequence-floor checks, asset name/size/digest bounds, downgrade refusal and the disk-space plan.
-  The installer passes a floor when its local state has one; the signed channel/updater path keeps
-  enforcing its own persisted floors. `install.sh`
+  The helper accepts `--min-sequence` for callers that have a floor, but the unprivileged installer
+  cannot read the root-owned persisted floor and does not pass one today. Install replay is
+  therefore bounded by the manifest expiry and the installed-version downgrade check; the signed
+  channel/updater path continues to enforce its own persisted floors independently. `install.sh`
   keeps the no-toolchain shell floor, the `/dev/stdin` privileged handoff and root-side
   re-verification for older payloads.
 - The helper never downloads, extracts, elevates or mutates. The signed manifest still names both

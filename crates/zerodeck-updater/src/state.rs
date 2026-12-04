@@ -73,9 +73,20 @@ impl UpdateState {
         let confirmed_preview = pending.preview.clone();
         let preview_exit = pending.preview_exit;
         let candidate = pending.candidate.clone();
+        // Capture the session being left before any field is replaced: the anchor is the only
+        // generation that may remain a rollback target once the preview ends.
+        let leaving_preview = self.preview.as_ref().is_some_and(|session| {
+            preview_exit || session.anchor.as_ref() == Some(&candidate)
+        });
+        let anchor = self.preview.as_ref().and_then(|session| session.anchor.clone());
         let previous = self.last_confirmed.replace(candidate.clone());
         if let Some(requested) = requested_rollback {
             self.rollback_target = Some(requested);
+        } else if leaving_preview {
+            // The generation we just left is the preview itself; keeping it as a plain rollback
+            // target would reactivate preview bytes after the session ends. Fall back to the
+            // pre-preview anchor, or nothing when we are already returning to it.
+            self.rollback_target = anchor.filter(|generation| generation != &candidate);
         } else if let Some(previous) = previous
             && previous != candidate
         {
@@ -336,6 +347,75 @@ mod tests {
         });
         state.confirm();
         assert!(state.preview.is_none());
+    }
+
+    fn preview_session(digest: GenerationId, anchor: GenerationId) -> crate::PreviewSession {
+        use crate::PreviewScope;
+
+        crate::PreviewSession {
+            schema: crate::PREVIEW_SESSION_SCHEMA,
+            pr: 7,
+            tested_sha: "c".repeat(40),
+            scope: PreviewScope::Managed,
+            version: "0.1.4".to_owned(),
+            build_id: "build-preview".to_owned(),
+            digest,
+            anchor: Some(anchor),
+            anchor_channel: None,
+            previous_preview: None,
+            entered_at: 1,
+            expires: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn leaving_a_preview_offline_does_not_keep_the_preview_as_rollback_target() {
+        let base = generation_id('a');
+        let candidate = generation_id('b');
+        let mut state = UpdateState {
+            last_confirmed: Some(candidate.clone()),
+            rollback_target: Some(base.clone()),
+            preview: Some(preview_session(candidate.clone(), base.clone())),
+            ..UpdateState::new()
+        };
+        // `preview leave --offline` enqueues an ordinary rollback to the anchor.
+        state.pending = Some(pending(Some(candidate), base.clone()));
+
+        state.confirm();
+
+        assert_eq!(state.last_confirmed, Some(base));
+        assert!(state.preview.is_none());
+        assert_eq!(
+            state.rollback_target, None,
+            "the preview generation must never become a plain rollback target"
+        );
+    }
+
+    #[test]
+    fn leaving_a_preview_for_a_channel_keeps_the_anchor_as_rollback_target() {
+        let base = generation_id('a');
+        let candidate = generation_id('b');
+        let channel = generation_id('c');
+        let mut state = UpdateState {
+            last_confirmed: Some(candidate.clone()),
+            rollback_target: Some(base.clone()),
+            preview: Some(preview_session(candidate, base.clone())),
+            ..UpdateState::new()
+        };
+        state.pending = Some(PendingTransaction {
+            preview_exit: true,
+            ..pending(Some(generation_id('b')), channel.clone())
+        });
+
+        state.confirm();
+
+        assert_eq!(state.last_confirmed, Some(channel));
+        assert!(state.preview.is_none());
+        assert_eq!(
+            state.rollback_target,
+            Some(base),
+            "leaving for a channel must fall back to the pre-preview anchor"
+        );
     }
 
     #[test]

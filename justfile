@@ -425,10 +425,16 @@ _check-runtime tag image:
     install_fixture ci-echo
     start_daemon
     smoke ok
-    if [[ "${ZERODECK_RUNTIME_BROWSER:-0}" == "1" ]]; then
-        browser_gate
-    fi
     stop_daemon
+
+    if [[ "${ZERODECK_RUNTIME_BROWSER:-0}" == "1" ]]; then
+        # The UI fixture renders a panel and calls its own Python backend, so the browser gate
+        # exercises packaging, discovery, IPC and rendering together.
+        install_fixture ci-echo-ui
+        start_daemon
+        browser_gate
+        stop_daemon
+    fi
 
     install_fixture ci-echo-failing
     start_daemon

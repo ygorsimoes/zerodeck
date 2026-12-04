@@ -57,7 +57,7 @@ export interface QamSteamEnvironment {
   os?: QamSteamOsRelease | null;
   client_channel?: string | null;
   client_running: boolean;
-  cef_marker?: 'present' | 'absent' | 'unknown' | null;
+  cef_marker?: 'present' | 'absent' | 'invalid' | 'unknown' | null;
 }
 
 /** Panel area. `system` holds Updates and Diagnostics and works without plugins. */
@@ -327,6 +327,8 @@ function describeCefMarker(environment: QamSteamEnvironment | null | undefined):
       return 'ativada';
     case 'absent':
       return 'desativada';
+    case 'invalid':
+      return 'inválida';
     default:
       return 'desconhecida';
   }

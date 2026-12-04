@@ -278,7 +278,8 @@ fn check_environment(home: &Path) -> Check {
         .as_ref()
         .is_some_and(|release| release.id == "steamos");
     let marker_absent = environment.cef_marker == zerodeck_protocol::CefMarkerState::Absent;
-    let status = if steamos && !marker_absent {
+    let marker_invalid = environment.cef_marker == zerodeck_protocol::CefMarkerState::Invalid;
+    let status = if steamos && !marker_absent && !marker_invalid {
         CheckStatus::Ok
     } else {
         CheckStatus::Warn
@@ -289,9 +290,16 @@ fn check_environment(home: &Path) -> Check {
             " · next: enable Steam CEF debugging (installer opt-in or Steam developer settings) and restart Steam",
         );
     }
+    if marker_invalid {
+        detail.push_str(
+            " · next: the marker path exists but is not a regular file; inspect it before enabling CEF debugging",
+        );
+    }
     let check = Check::new("environment", status, detail);
     if marker_absent {
         check.with_code("marker_absent")
+    } else if marker_invalid {
+        check.with_code("marker_invalid")
     } else {
         check
     }
@@ -809,6 +817,19 @@ mod tests {
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
+    }
+
+    #[test]
+    fn an_invalid_marker_path_is_reported_with_its_own_code() {
+        let home = TempDir::new("invalid-marker");
+        let root = home.0.join(".steam/steam");
+        std::fs::create_dir_all(root.join(".cef-enable-remote-debugging"))
+            .expect("directory marker");
+
+        let check = super::check_environment(&home.0);
+
+        assert_eq!(check.code.as_deref(), Some("marker_invalid"));
+        assert!(check.detail.contains("not a regular file"));
     }
 
     impl Drop for TempDir {

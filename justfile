@@ -343,6 +343,7 @@ _check-runtime tag image:
     # A disposable home writable by the image's own unprivileged user. A checkout directory owned by
     # the runner would still pass /healthz but every worker would fail to create its settings.
     work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-runtime.XXXXXX")"
+    browser_tag="zerodeck:runtime-browser-$(basename "${work}")"
     # The compose service mounts this instead of the checkout's `.dev-homebrew`.
     export ZERODECK_RUNTIME_HOME="${work}/homebrew"
     plugin="${ZERODECK_RUNTIME_HOME}/plugins/ci-echo-smoke"
@@ -364,7 +365,11 @@ _check-runtime tag image:
         fi
         docker compose down --timeout 5 >/dev/null 2>&1
         # The derived image exists only for this run; the published tag and archives stay clean.
-        docker image rm "zerodeck:runtime-browser" >/dev/null 2>&1 || true
+        # A failed prepare can leave the created layer behind, so remove it by label as well.
+        while IFS= read -r container; do
+            [[ -n "${container}" ]] && docker rm -f "${container}" >/dev/null 2>&1
+        done < <(docker ps -aq --filter label=zerodeck.browser=1)
+        docker image rm "${browser_tag}" >/dev/null 2>&1 || true
         remove_home_path /bootstrap/homebrew
         rm -rf "${work}"
         exit "${status}"
@@ -404,12 +409,12 @@ _check-runtime tag image:
         [[ "${ZERODECK_RUNTIME_BROWSER:-0}" == "1" ]] || return 0
         local harness="${ZERODECK_BROWSER_HARNESS:?set ZERODECK_BROWSER_HARNESS to harness.js/e2e.html}"
         local layer
-        layer="$(docker create "{{ image }}")"
+        layer="$(docker create --label zerodeck.browser=1 "{{ image }}")"
         docker cp "${harness}/harness.js" "${layer}:/opt/zerodeck/frontend/harness.js"
         docker cp "${harness}/e2e.html" "${layer}:/opt/zerodeck/frontend/e2e.html"
-        docker commit "${layer}" "zerodeck:runtime-browser" >/dev/null
+        docker commit "${layer}" "${browser_tag}" >/dev/null
         docker rm "${layer}" >/dev/null
-        printf 'services:\n  zerodeckd:\n    image: zerodeck:runtime-browser\n' \
+        printf 'services:\n  zerodeckd:\n    image: %s\n' "${browser_tag}" \
             >"${work}/browser-compose.yaml"
         export COMPOSE_FILE="${PWD}/compose.yaml:${work}/browser-compose.yaml"
     }

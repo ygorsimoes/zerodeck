@@ -475,6 +475,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 && let Some(channel) = Channel::parse(&channel)
             {
                 record_failure_best_effort(&cli.root, channel, error);
+                zerodeck_updater::public_status::refresh_from_root(&cli.root);
             }
             result
         }
@@ -756,7 +757,7 @@ async fn run_update(
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
-    policy = policy.with_quarantined(persisted.quarantined);
+    policy = policy.with_quarantined(persisted.quarantined.clone());
 
     // `--check-only` must not supersede the authorization of the release already staged.
     if check_only {
@@ -770,6 +771,8 @@ async fn run_update(
             catalog.verified_at(),
             catalog.expires_at(),
         );
+        // A check-only run does not write durable state, so refresh the public sidecar here.
+        zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
         match candidate {
             Some(release) => print_release("available", &release),
             None => println!(
@@ -1890,10 +1893,18 @@ fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
             path: PathBuf::from("journalctl"),
             source,
         })?;
-        writeln!(output, "{}", redact_log_line(&line)).map_err(|source| UpdateError::Io {
-            path: PathBuf::from("stdout"),
-            source,
-        })?;
+        if let Err(source) = writeln!(output, "{}", redact_log_line(&line)) {
+            if source.kind() == std::io::ErrorKind::BrokenPipe {
+                // `zerodeckctl logs | head` closes the pipe; that is a normal end, not a failure.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            return Err(UpdateError::Io {
+                path: PathBuf::from("stdout"),
+                source,
+            });
+        }
     }
     let status = child.wait().map_err(|source| UpdateError::Io {
         path: PathBuf::from("journalctl"),
@@ -1920,9 +1931,13 @@ fn redact_log_line(line: &str) -> String {
             continue;
         }
         let lower = word.to_ascii_lowercase();
-        if lower == "bearer" {
+        if lower == "bearer" || lower.ends_with("bearer") {
             words.push(word.to_owned());
             redact_next = true;
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "bearer") {
+            words.push(format!("{prefix}=<redacted>"));
             continue;
         }
         if lower.contains("x-decky-auth") {
@@ -1948,6 +1963,12 @@ fn redact_log_line(line: &str) -> String {
             }
             continue;
         }
+        if let Some(replaced) = redact_quoted_assignment(word, "auth")
+            .or_else(|| redact_quoted_assignment(word, "token"))
+        {
+            words.push(replaced);
+            continue;
+        }
         if let Some(prefix) = assignment_prefix(word, "auth") {
             words.push(format!("{prefix}=<redacted>"));
             continue;
@@ -1968,7 +1989,16 @@ fn redact_log_line(line: &str) -> String {
     words.join(" ")
 }
 
-/// Returns the text up to and including `key=` when the token sets that credential.
+/// Redacts the value of `"key":"value"` while keeping the surrounding token.
+fn redact_quoted_assignment(word: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = word.to_ascii_lowercase().find(&needle)?;
+    let value = start + needle.len();
+    let end = value + word[value..].find('"')?;
+    Some(format!("{}<redacted>{}", &word[..value], &word[end..]))
+}
+
+/// Returns the text up to `key` (without the `=`) when the token sets that credential.
 fn assignment_prefix<'a>(word: &'a str, key: &str) -> Option<&'a str> {
     let lower = word.to_ascii_lowercase();
     let mut start = 0;
@@ -2446,9 +2476,18 @@ mod tests {
     #[test]
     fn log_lines_redact_credentials_and_cdp_endpoints() {
         let line = "zerodeckd: GET /cef/status?auth=deadbeef X-Decky-Auth: abc123 \
-                    token=supersecret Authorization: Bearer topsecret http://127.0.0.1:8080/json";
+                    token=supersecret Authorization: Bearer topsecret Authorization:Bearer compactsecret \
+                    bearer=bearersecret {\"auth\":\"jsonsecret\",\"ok\":true} http://127.0.0.1:8080/json";
         let redacted = super::redact_log_line(line);
-        for secret in ["deadbeef", "abc123", "supersecret", "topsecret"] {
+        for secret in [
+            "deadbeef",
+            "abc123",
+            "supersecret",
+            "topsecret",
+            "compactsecret",
+            "bearersecret",
+            "jsonsecret",
+        ] {
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
         }
         assert!(

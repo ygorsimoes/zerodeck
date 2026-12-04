@@ -93,9 +93,13 @@ pub fn verify_preview_bundle(
         && qualification["artifact_id"].as_u64() == Some(descriptor.artifact_id)
         && qualification["digest"].as_str() == Some(descriptor.digest.as_str())
         && qualification["size"].as_u64() == Some(descriptor.size);
-    if !names_signed_bytes {
+    let completed_jobs = qualification["jobs"]
+        .as_array()
+        .is_some_and(|jobs| !jobs.is_empty() && jobs.iter().all(|job| job.as_str().is_some()));
+    if !names_signed_bytes || !completed_jobs {
         return Err(rejected(
-            "qualification evidence does not name the signed run and bytes".to_owned(),
+            "qualification evidence does not name the signed run, bytes and completed jobs"
+                .to_owned(),
         ));
     }
     Ok(VerifiedPreviewBundle {
@@ -238,8 +242,15 @@ pub fn import_preview_bundle(
         let mut bytes = serde_json::to_vec_pretty(&record)?;
         bytes.push(b'\n');
         atomic_write_mode(&staging.join("record.json"), &bytes, 0o600)?;
-        // Prove the copied bytes still verify in their published layout before promotion.
-        verify_preview_bundle(&staging, keys, now)?;
+        // Prove the copied bytes still verify in their published layout, and that they are the
+        // exact bundle whose identity was verified above. A source directory swapped between the
+        // first verification and the copy must not be recorded under the old identity.
+        let staged = verify_preview_bundle(&staging, keys, now)?;
+        if &staged.descriptor != descriptor {
+            return Err(rejected(
+                "the preview bundle changed while it was being imported".to_owned(),
+            ));
+        }
         Ok::<_, UpdateError>(record)
     })();
     match result {
@@ -573,32 +584,38 @@ mod tests {
 
     #[test]
     fn rejects_record_paths_that_escape_the_bundle() {
-        let root = Temp::new("record-escape");
-        let directory = root.0.join("previews/123/abc");
-        fs::create_dir_all(&directory).expect("bundle dir");
-        let digest = "a".repeat(64);
-        let record = serde_json::json!({
-            "schema": 1,
-            "pr": 123,
-            "run_id": 1,
-            "run_attempt": 1,
-            "tested_sha": "b".repeat(40),
-            "digest": digest,
-            "imported_at": 1,
-            "descriptor": "../../etc/passwd",
-            "signature": "descriptor.json.sig",
-            "archive": "/etc/shadow",
-        });
-        fs::write(
-            directory.join("record.json"),
-            serde_json::to_vec(&record).expect("record"),
-        )
-        .expect("record file");
+        for (label, field, value) in [
+            ("descriptor", "descriptor", "../../etc/passwd"),
+            ("archive", "archive", "/etc/shadow"),
+        ] {
+            let root = Temp::new(&format!("record-escape-{label}"));
+            let directory = root.0.join("previews/123/abc");
+            fs::create_dir_all(&directory).expect("bundle dir");
+            let record = serde_json::json!({
+                "schema": 1,
+                "pr": 123,
+                "run_id": 1,
+                "run_attempt": 1,
+                "tested_sha": "b".repeat(40),
+                "digest": "a".repeat(64),
+                "imported_at": 1,
+                "descriptor": "descriptor.json",
+                "signature": "descriptor.json.sig",
+                "archive": "payload/zerodeck.managed.tar.gz",
+            });
+            let mut record = record;
+            record[field] = serde_json::json!(value);
+            fs::write(
+                directory.join("record.json"),
+                serde_json::to_vec(&record).expect("record"),
+            )
+            .expect("record file");
 
-        assert!(
-            read_record(&directory).is_err(),
-            "stored paths must stay inside the bundle directory"
-        );
+            assert!(
+                read_record(&directory).is_err(),
+                "a stored {field} outside the bundle must be rejected"
+            );
+        }
     }
 
     #[test]

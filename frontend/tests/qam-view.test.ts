@@ -222,6 +222,20 @@ test('diagnostics report SteamOS, the Steam client and an unsupported ESM client
   assert.match(html, /ES modules nativos/);
 });
 
+test('an invalid CEF marker is reported as invalid, not unknown', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      steamEnvironment: { client_running: true, cef_marker: 'invalid' },
+      now: 1_700_000_100_000,
+    }),
+  );
+  assert.match(html, /Depuração CEF: inválida/);
+});
+
 test('an expired update result is never presented as current', () => {
   const html = renderToStaticMarkup(
     createElement(QamView, {

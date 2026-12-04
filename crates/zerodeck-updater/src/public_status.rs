@@ -57,6 +57,7 @@ pub struct PublicStatus {
     pub schema: u32,
     pub controller_version: String,
     /// The reference the daemon is running, read from `<root>/current`.
+    #[serde(default, alias = "active")]
     pub current: Option<GenerationId>,
     /// The last durable state confirmation.
     pub last_confirmed: Option<GenerationId>,
@@ -169,6 +170,19 @@ pub fn write_best_effort(state_path: &Path, state: &UpdateState) {
     }
     if let Err(error) = write_status(&status, &public_path(state_path)) {
         eprintln!("zerodeckctl: warning: public status could not be written: {error}");
+    }
+}
+
+/// Refreshes the sidecar from the private state on disk.
+///
+/// A check-only run records `state/update-check.json` without a durable state transition, so it
+/// calls this to keep `zerodeck status` current. A missing or unreadable state is ignored.
+pub fn refresh_from_root(root: &Path) {
+    let state_path = root.join("state").join("update.json");
+    if let Ok(bytes) = fs::read(&state_path)
+        && let Ok(state) = serde_json::from_slice::<UpdateState>(&bytes)
+    {
+        write_best_effort(&state_path, &state);
     }
 }
 
@@ -314,5 +328,55 @@ mod tests {
             zerodeck_protocol::update::UpdateOutcome::UpToDate
         );
         assert_eq!(update.available_version, None);
+    }
+
+    #[test]
+    fn a_legacy_sidecar_maps_active_to_current() {
+        let root = TempRoot::new();
+        let generation = crate::GenerationId::new("a".repeat(64)).expect("id");
+        let document = serde_json::json!({
+            "schema": 1,
+            "controller_version": "0.1.3",
+            "active": generation,
+            "last_confirmed": generation,
+            "rollback": null,
+            "pending": null,
+            "preview": null,
+            "quarantined": 0,
+            "updated_at": 1,
+        });
+        std::fs::write(
+            root_public_path(&root.0),
+            serde_json::to_vec(&document).expect("json"),
+        )
+        .expect("sidecar");
+
+        let status = read_status(&root.0).expect("read").expect("status");
+        assert_eq!(status.current, Some(generation.clone()));
+        assert_eq!(status.last_confirmed, Some(generation));
+    }
+
+    #[test]
+    fn a_check_only_run_can_refresh_the_public_summary() {
+        let root = TempRoot::new();
+        crate::update_check::record_selection(
+            &root.0,
+            crate::catalog::Channel::Stable,
+            None,
+            std::time::SystemTime::now(),
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3_600),
+        )
+        .expect("record check");
+        let state = UpdateState::new();
+        std::fs::write(
+            root.0.join("state").join("update.json"),
+            serde_json::to_vec(&state).expect("state"),
+        )
+        .expect("state file");
+
+        super::refresh_from_root(&root.0);
+
+        let status = read_status(&root.0).expect("read").expect("status");
+        assert_eq!(status.update.expect("summary").channel, "stable");
     }
 }

@@ -97,6 +97,12 @@ impl UpdateState {
             self.rollback_target = Some(previous);
         }
         if let Some(session) = confirmed_preview {
+            // A preview may replace another preview; the rollback target is always the original
+            // pre-preview anchor, never the preview generation being replaced.
+            self.rollback_target = session
+                .anchor
+                .clone()
+                .filter(|generation| generation != &candidate);
             self.preview = Some(session);
         } else if preview_exit
             || self
@@ -420,6 +426,29 @@ mod tests {
             Some(base),
             "leaving for a channel must fall back to the pre-preview anchor"
         );
+    }
+
+    #[test]
+    fn replacing_a_preview_keeps_the_original_anchor_out_of_the_rollback_target() {
+        let anchor = generation_id('a');
+        let old = generation_id('b');
+        let new = generation_id('c');
+        let mut state = UpdateState {
+            last_confirmed: Some(old.clone()),
+            rollback_target: Some(anchor.clone()),
+            preview: Some(preview_session(old.clone(), anchor.clone())),
+            ..UpdateState::new()
+        };
+        state.pending = Some(PendingTransaction {
+            preview: Some(preview_session(new.clone(), anchor.clone())),
+            rollback_target: Some(old.clone()),
+            ..pending(Some(old), new.clone())
+        });
+
+        state.confirm();
+
+        assert_eq!(state.rollback_target, Some(anchor));
+        assert_eq!(state.preview.expect("new session").digest, new);
     }
 
     #[test]

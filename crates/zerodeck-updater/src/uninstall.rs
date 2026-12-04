@@ -406,12 +406,13 @@ fn removable_path_snippet(user_home: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Removes only the marked block, preserving every other line and the file mode.
+/// Removes only the first complete, managed block, preserving every other line, the mode and the
+/// owner. An edited or incomplete block is left untouched.
 fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(UpdateError::Io {
@@ -420,29 +421,51 @@ fn remove_path_snippet(path: &Path) -> Result<bool, UpdateError> {
             });
         }
     };
-    let mode = fs::metadata(path).map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
-    let mut output = String::with_capacity(content.len());
-    let mut inside = false;
-    let mut removed = false;
-    for line in content.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed == PATH_BLOCK_BEGIN {
-            inside = true;
-            removed = true;
-            continue;
-        }
-        if inside {
-            if trimmed == PATH_BLOCK_END {
-                inside = false;
-            }
-            continue;
-        }
-        output.push_str(line);
-    }
-    if !removed {
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Ok(false);
     }
+    let content = fs::read_to_string(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut start = None;
+    let mut end = None;
+    let mut managed = false;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed == PATH_BLOCK_BEGIN {
+            start = Some(index);
+            end = None;
+            managed = false;
+        } else if start.is_some() && trimmed == PATH_BLOCK_END {
+            end = Some(index);
+            break;
+        } else if start.is_some() && line.contains("export PATH=") {
+            managed = true;
+        }
+    }
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(false);
+    };
+    if !managed {
+        return Ok(false);
+    }
+    let mut output = String::with_capacity(content.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index < start || index > end {
+            output.push_str(line);
+        }
+    }
+    let mode = metadata.permissions().mode() & 0o777;
     zerodeck_platform::atomic_write_mode(path, output.as_bytes(), mode)?;
+    // The uninstaller runs as root; keep the desktop user's ownership of their own profile.
+    std::os::unix::fs::chown(path, Some(metadata.uid()), Some(metadata.gid())).map_err(
+        |source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    )?;
     Ok(true)
 }
 
@@ -798,6 +821,7 @@ mod tests {
         let plan = plan_uninstall(&options)
             .expect("plan")
             .expect("managed installation");
+        let before = fs::metadata(&profile).expect("profile metadata");
         let outcome = super::execute_uninstall_with(
             &plan,
             &RecordingRunner::default(),
@@ -811,6 +835,25 @@ mod tests {
         assert!(content.contains("export PAGER=less"));
         assert!(!content.contains("zerodeck PATH"));
         assert!(!content.contains("export PATH="));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let after = fs::metadata(&profile).expect("profile metadata");
+            assert_eq!((before.uid(), before.gid()), (after.uid(), after.gid()));
+        }
+    }
+
+    #[test]
+    fn leaves_an_incomplete_path_block_untouched() {
+        let dir = TempDir::new("path-incomplete");
+        let profile = dir.0.join("profile");
+        let original = "# >>> zerodeck PATH >>>\nexport PATH=\"/opt/bin:$PATH\"\n";
+        fs::write(&profile, original).expect("profile");
+
+        let removed = super::remove_path_snippet(&profile).expect("remove");
+
+        assert!(!removed);
+        assert_eq!(fs::read_to_string(&profile).expect("profile"), original);
     }
 
     #[test]

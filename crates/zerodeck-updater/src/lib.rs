@@ -10,13 +10,17 @@ mod bootstrap;
 mod catalog;
 pub mod doctor;
 mod generation;
+mod install_manifest;
 mod plugin_adoption;
 mod preview;
+mod preview_bundle;
+pub mod public_status;
 mod request;
 mod schema;
 pub mod service;
 mod stage;
 mod state;
+mod steam_integration;
 mod uninstall;
 mod update_check;
 
@@ -43,11 +47,24 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
+pub use install_manifest::{
+    INSTALL_MANIFEST_SCHEMA, InstallAsset, InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES,
+    MAX_INSTALL_MANIFEST_BYTES, plan_install, verify_install_manifest,
+    verify_install_manifest_files,
+};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
     PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
     VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
     verify_preview_files,
+};
+pub use preview_bundle::{
+    PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,
+    list_previews, prune_previews, read_record, remove_preview, resolve_record,
+    verify_preview_bundle,
+};
+pub use public_status::{
+    PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus, PublicUpdate,
 };
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};
@@ -59,6 +76,10 @@ pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, sta
 pub use state::{
     CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
     StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+};
+pub use steam_integration::{
+    CEF_MARKER, MarkerChange, MarkerProvenance, SteamPrerequisite, disable_marker, enable_marker,
+    inspect_steam_prerequisite,
 };
 pub use uninstall::{
     CommandRunner, MANAGED_UNITS, SystemCommandRunner, UninstallOptions, UninstallOutcome,
@@ -130,6 +151,14 @@ pub enum UpdateError {
     /// The kernel boot ID could not be read, so boot recovery cannot be attested.
     #[error("cannot read the kernel boot id at `{0}`")]
     BootIdUnavailable(std::path::PathBuf),
+
+    /// An install manifest or install plan was rejected before any mutation.
+    #[error("install rejected: {0}")]
+    InstallRejected(String),
+
+    /// Explicit Steam CEF provisioning could not proceed safely.
+    #[error("steam integration: {0}")]
+    SteamIntegration(String),
 
     /// An atomic filesystem operation failed.
     #[error(transparent)]

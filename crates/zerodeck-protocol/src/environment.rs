@@ -21,6 +21,25 @@ pub struct SteamOsRelease {
     pub release_type: Option<String>,
 }
 
+/// State of Steam's remote-debugging activation marker.
+///
+/// The marker enables the loopback CEF endpoint `ZeroDeck` attaches to. Its absence is reported as
+/// its own state instead of being inferred from a refused connection: Steam may be stopped, starting,
+/// or using a different client root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CefMarkerState {
+    /// The marker exists under a detected Steam root as a regular file.
+    Present,
+    /// A Steam root exists and the marker does not.
+    Absent,
+    /// The marker path exists but is not a regular file (directory, symlink or unreadable).
+    Invalid,
+    /// No Steam root could be identified, so the marker cannot be judged.
+    #[default]
+    Unknown,
+}
+
 /// Host environment relevant to Steam integration.
 ///
 /// The operating system and the Steam client move independently: a stable OS can run a beta client,
@@ -34,6 +53,9 @@ pub struct SteamEnvironment {
     pub client_channel: Option<String>,
     /// Whether a Steam client PID file is present.
     pub client_running: bool,
+    /// Whether Steam's CEF remote-debugging marker is present.
+    #[serde(default)]
+    pub cef_marker: CefMarkerState,
 }
 
 impl SteamEnvironment {
@@ -62,6 +84,12 @@ impl SteamEnvironment {
             (None, true) => "Steam client (channel unknown, running)".to_owned(),
             (None, false) => "Steam client not detected".to_owned(),
         };
-        format!("{os}; {client}")
+        let debugger = match self.cef_marker {
+            CefMarkerState::Present => "CEF debugging enabled",
+            CefMarkerState::Absent => "CEF debugging not enabled",
+            CefMarkerState::Invalid => "CEF marker is not a regular file",
+            CefMarkerState::Unknown => "CEF debugging unknown",
+        };
+        format!("{os}; {client}; {debugger}")
     }
 }

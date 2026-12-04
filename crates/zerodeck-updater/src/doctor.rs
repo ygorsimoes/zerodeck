@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -272,16 +273,36 @@ fn check_update_root(root: &Path) -> Check {
 
 fn check_environment(home: &Path) -> Check {
     let environment = zerodeck_platform::detect_steam_environment(home);
-    let status = if environment
+    let steamos = environment
         .os
         .as_ref()
-        .is_some_and(|release| release.id == "steamos")
-    {
+        .is_some_and(|release| release.id == "steamos");
+    let marker_absent = environment.cef_marker == zerodeck_protocol::CefMarkerState::Absent;
+    let marker_invalid = environment.cef_marker == zerodeck_protocol::CefMarkerState::Invalid;
+    let status = if steamos && !marker_absent && !marker_invalid {
         CheckStatus::Ok
     } else {
         CheckStatus::Warn
     };
-    Check::new("environment", status, environment.summary())
+    let mut detail = environment.summary();
+    if marker_absent {
+        detail.push_str(
+            " · next: enable Steam CEF debugging (installer opt-in or Steam developer settings) and restart Steam",
+        );
+    }
+    if marker_invalid {
+        detail.push_str(
+            " · next: the marker path exists but is not a regular file; inspect it before enabling CEF debugging",
+        );
+    }
+    let check = Check::new("environment", status, detail);
+    if marker_absent {
+        check.with_code("marker_absent")
+    } else if marker_invalid {
+        check.with_code("marker_invalid")
+    } else {
+        check
+    }
 }
 
 fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Check {
@@ -333,6 +354,16 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
     let state = StateStore::new(root.join("state/update.json"));
     let persisted = match state.read() {
         Ok(persisted) => persisted,
+        Err(err) if is_permission_denied(&err) => match crate::public_status::read_status(root) {
+            Ok(Some(public)) => return checks_from_public(root, active, &public),
+            _ => {
+                return vec![Check::new(
+                    "update state",
+                    CheckStatus::Warn,
+                    "private state is not readable and no public snapshot exists; run with sudo for full detail",
+                )];
+            }
+        },
         Err(err) => {
             return vec![Check::new(
                 "update state",
@@ -375,6 +406,64 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
         ));
     }
     checks
+}
+
+fn is_permission_denied(error: &crate::UpdateError) -> bool {
+    matches!(
+        error,
+        crate::UpdateError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+fn checks_from_public(
+    root: &Path,
+    active: Option<&crate::GenerationId>,
+    public: &crate::PublicStatus,
+) -> Vec<Check> {
+    let mut checks = vec![Check::new(
+        "update state",
+        CheckStatus::Warn,
+        "private state is not readable; reporting the public snapshot (run with sudo for full detail)",
+    )];
+    check_public_sidecar(root, "public status", &mut checks);
+    match &public.pending {
+        Some(pending) => checks.push(Check::new(
+            "pending transaction",
+            CheckStatus::Warn,
+            format!("candidate {} ({})", pending.candidate, pending.phase),
+        )),
+        None => checks.push(Check::new("pending transaction", CheckStatus::Ok, "none")),
+    }
+    if public.quarantined == 0 {
+        checks.push(Check::new("quarantine", CheckStatus::Ok, "none"));
+    } else {
+        checks.push(Check::new(
+            "quarantine",
+            CheckStatus::Warn,
+            format!("{} generation(s) need review", public.quarantined),
+        ));
+    }
+    if let Some(active) = active {
+        checks.push(check_confirmation(
+            active,
+            public.last_confirmed.as_ref(),
+            public.pending.is_some(),
+        ));
+    }
+    checks
+}
+
+fn check_public_sidecar(root: &Path, label: &str, checks: &mut Vec<Check>) {
+    if let Ok(metadata) = fs::metadata(crate::public_status::root_public_path(root))
+        && metadata.permissions().mode() & 0o004 == 0
+    {
+        checks.push(Check::new(
+            label,
+            CheckStatus::Warn,
+            "the public status snapshot is not readable by other users",
+        ));
+    }
 }
 
 fn check_confirmation(
@@ -631,6 +720,12 @@ fn cef_next_action(code: &str) -> Option<&'static str> {
         "debugger_unavailable" => Some(
             "start Steam, then confirm the local debugger is reachable on 127.0.0.1:8080 and reopen the panel",
         ),
+        "debugger_timeout" => {
+            Some("Steam's debugger did not answer; wait for Steam to finish starting, then retry")
+        }
+        "no_eligible_context" => {
+            Some("Steam is reachable but its GamepadUI context is not; open Gaming Mode and retry")
+        }
         "context_gone" => Some("wait for the Gaming Mode UI, then open the panel again"),
         "bootstrap_failed" => {
             Some("restart Steam and reopen the panel; repeated failures consume the attempt budget")
@@ -722,6 +817,19 @@ mod tests {
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
+    }
+
+    #[test]
+    fn an_invalid_marker_path_is_reported_with_its_own_code() {
+        let home = TempDir::new("invalid-marker");
+        let root = home.0.join(".steam/steam");
+        std::fs::create_dir_all(root.join(".cef-enable-remote-debugging"))
+            .expect("directory marker");
+
+        let check = super::check_environment(&home.0);
+
+        assert_eq!(check.code.as_deref(), Some("marker_invalid"));
+        assert!(check.detail.contains("not a regular file"));
     }
 
     impl Drop for TempDir {

@@ -437,6 +437,9 @@ impl GenerationStore {
             if let Some(anchor) = &preview.anchor {
                 keep.insert(anchor.clone());
             }
+            if let Some(previous) = &preview.previous_preview {
+                keep.insert(previous.clone());
+            }
         }
         if let Some(current) = self.current_reference()? {
             keep.insert(current);

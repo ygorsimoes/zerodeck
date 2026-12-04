@@ -111,9 +111,22 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: biome, tsc, build, tests
         run: just check-frontend
+      - name: Stage the packaged browser harness
+        run: |
+          set -euo pipefail
+          mkdir -p browser-harness
+          cp frontend/dist-e2e/harness.js frontend/e2e/e2e.html browser-harness/
+      - name: Keep the browser harness for the runtime gate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-harness
+          path: browser-harness/
+          if-no-files-found: error
+          retention-days: 1
 
   docker:
     name: docker
+    needs: [frontend]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -131,6 +144,11 @@ jobs:
         run: just lint-infra
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Download the packaged browser harness
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-harness
+          path: browser-harness
       - name: Build runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -145,6 +163,9 @@ jobs:
           cache-from: type=gha,scope=runtime
           cache-to: type=gha,mode=max,scope=runtime,ignore-error=true
       - name: Smoke the packaged image and validate its release archives
+        env:
+          ZERODECK_RUNTIME_BROWSER: "1"
+          ZERODECK_BROWSER_HARNESS: ${{ github.workspace }}/browser-harness
         run: |
           set -euo pipefail
           started=$SECONDS
@@ -168,6 +189,7 @@ jobs:
             dist/install.sh
             dist/install.sh.sha256
             dist/ZeroDeck-Install.desktop
+            dist/zerodeck-install-linux-x86_64
           if-no-files-found: error
           retention-days: 1
 
@@ -198,6 +220,7 @@ jobs:
             vm-baseline/install.sh
             vm-baseline/install.sh.sha256
             vm-baseline/ZeroDeck-Install.desktop
+            vm-baseline/zerodeck-install-linux-x86_64
           if-no-files-found: error
           retention-days: 1
 

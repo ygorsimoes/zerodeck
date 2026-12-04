@@ -12,12 +12,17 @@ METADATA_URL="https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
 TARGETS_URL="https://github.com/ygorsimoes/zerodeck/releases/download"
 TRUSTED_KEYS="__ZERODECK_TRUSTED_KEYS__"
 INSTALLER_TAG="__ZERODECK_TAG__"
+INSTALLER_SHA256="__ZERODECK_INSTALLER_SHA256__"
 TRUSTED_ROOT=""
 ASSUME_YES=0
 CHECK_ONLY=0
 ALLOW_HTTP=0
 UNINSTALL=0
 RETAIN=""
+REMOVE_STEAM_DEBUGGING=0
+ADD_PATH=0
+# `ask` (default), `yes` or `no`. Only an explicit opt-in changes Steam's user-owned marker.
+STEAM_DEBUGGING="ask"
 # Desktop actions written by this run and the ones the installed controller cannot support.
 MENU_INSTALLED=()
 MENU_UNAVAILABLE=()
@@ -42,7 +47,12 @@ Install or repair ZeroDeck on a Steam Deck.
   --metadata-url URL         Signed channel directory (default: project channels branch)
   --targets-url URL          Release asset directory (default: project releases)
   --allow-http               Allow plain HTTP (local tests only; never use for a real install)
+  --enable-steam-debugging   Create Steam's CEF marker after an explicit decision (restart required)
+  --no-enable-steam-debugging
+                             Never change Steam's CEF marker (the default when noninteractive)
   --uninstall [--retain DIR] Remove the managed installation and keep user data
+  --remove-steam-debugging   Also remove a CEF marker that ZeroDeck created (uninstall only)
+  --add-path                 Add ~/.local/bin to the login shell PATH with a marked, reversible block
   --help                     Show this message
 
 The installer shows the launcher tag, channel and selected release before it downloads the archives.
@@ -157,6 +167,10 @@ while [[ $# -gt 0 ]]; do
         --check|--dry-run) CHECK_ONLY=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         --allow-http) ALLOW_HTTP=1; shift ;;
+        --enable-steam-debugging) STEAM_DEBUGGING="yes"; shift ;;
+        --no-enable-steam-debugging) STEAM_DEBUGGING="no"; shift ;;
+        --remove-steam-debugging) REMOVE_STEAM_DEBUGGING=1; shift ;;
+        --add-path) ADD_PATH=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1" ;;
@@ -165,6 +179,8 @@ done
 
 [[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "testing" ]] || \
     die "--channel must be stable or testing"
+[[ "${REMOVE_STEAM_DEBUGGING}" -eq 0 || "${UNINSTALL}" -eq 1 ]] || \
+    die "--remove-steam-debugging is only valid with --uninstall"
 METADATA_URL="${METADATA_URL%/}"
 TARGETS_URL="${TARGETS_URL%/}"
 [[ "${METADATA_URL}" =~ ^https?:// ]] || die "--metadata-url must be an http(s) URL"
@@ -564,12 +580,121 @@ install_user_command() {
     info "Public command installed: ${link} -> ${target}"
 }
 
+# Runs the verified payload's user-facing preflight. The payload predates the subcommand on old
+# Stable releases: print the read-only result and never provision anything in that case.
+steam_preflight() {
+    local controller="${wrapper}/bin/zerodeckctl" output answer parsed prerequisite detail
+    [[ -x "${controller}" ]] || {
+        info "this payload has no user-runnable controller; Steam was not changed"
+        return 0
+    }
+    if ! "${controller}" steam-preflight --help >/dev/null 2>&1; then
+        info "this payload predates the Steam preflight; enable CEF debugging manually if needed"
+        return 0
+    fi
+    # Read the structured contract; a payload that only knows the human line falls back below.
+    output="$("${controller}" steam-preflight --home "$(target_home)" --json 2>&1)" || {
+        warn "${output:-the Steam preflight failed}; Steam was not changed"
+        return 0
+    }
+    parsed="$(printf '%s' "${output}" | python3 -c 'import json, sys
+try:
+    document = json.load(sys.stdin)
+except (json.JSONDecodeError, UnicodeDecodeError):
+    print("")
+else:
+    print(document.get("prerequisite", ""), "|", document.get("detail", ""))')"
+    if [[ -n "${parsed}" ]]; then
+        prerequisite="${parsed%% | *}"
+        detail="${parsed#* | }"
+        info "steam debugging: ${prerequisite} · ${detail}"
+    else
+        prerequisite=""
+        info "${output}"
+        case "${output}" in
+            *"steam debugging: marker_absent"*) prerequisite=marker_absent ;;
+            *"steam debugging: steam_not_running"*) prerequisite=steam_not_running ;;
+        esac
+    fi
+    case "${prerequisite}" in
+        marker_absent|steam_not_running) ;;
+        marker_present)
+            info "the CEF marker already exists; fully restart Steam to load it"
+            return 0
+            ;;
+        *)
+            if [[ "${STEAM_DEBUGGING}" == "yes" ]]; then
+                warn "CEF debugging was requested but cannot be enabled safely: ${output}"
+            fi
+            return 0
+            ;;
+    esac
+    [[ "${STEAM_DEBUGGING}" == "no" ]] && return 0
+    if [[ "${STEAM_DEBUGGING}" == "ask" ]]; then
+        if [[ "${ASSUME_YES}" -eq 1 ]] || [[ ! -t 0 ]]; then
+            info "Steam was not changed; pass --enable-steam-debugging to opt in"
+            return 0
+        fi
+        read -r -p "${PROGRAM}: enable Steam CEF debugging? It requires quitting and restarting Steam. [y/N] " answer || return 0
+        [[ "${answer}" =~ ^[Yy]$ ]] || {
+            info "Steam was not changed"
+            return 0
+        }
+    fi
+    if "${controller}" steam-preflight --home "$(target_home)" --enable-marker; then
+        info "Steam CEF debugging is enabled; quit Steam completely and start it again"
+    else
+        warn "the CEF marker could not be enabled; the daemon is still installed"
+    fi
+}
+
+# A user-level link is only useful when the login shell can see its directory. The block is opt-in,
+# marked and idempotent; the absolute controller path remains the recovery path if it is removed.
+install_path_snippet() {
+    [[ -n "${USER_COMMAND}" ]] || return 0
+    local directory file begin end
+    directory="$(dirname "${USER_COMMAND}")"
+    case ":${PATH}:" in
+        *":${directory}:"*) return 0 ;;
+    esac
+    if [[ "${ADD_PATH}" -ne 1 ]]; then
+        info "${directory} is not on PATH; use ${USER_COMMAND} or rerun with --add-path"
+        return 0
+    fi
+    file="$(target_home)/.profile"
+    begin="# >>> zerodeck PATH >>>"
+    end="# <<< zerodeck PATH <<<"
+    touch "${file}" || {
+        warn "cannot create ${file}; add ${directory} to PATH manually"
+        return 0
+    }
+    if grep -qF "${begin}" "${file}"; then
+        return 0
+    fi
+    {
+        printf '\n%s\n' "${begin}"
+        printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH";; esac\n' \
+            "${directory}" "${directory}"
+        printf '%s\n' "${end}"
+    } >>"${file}"
+    info "Added ${directory} to ${file}; open a new terminal to use zerodeck"
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
     controller="/home/.zerodeck/bin/zerodeckctl"
     [[ -x "${controller}" ]] || die "no managed ZeroDeck installation was found at ${controller}"
     args=(uninstall --user-home "$(target_home)")
     [[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
     [[ -n "${RETAIN}" ]] && args+=(--retain "${RETAIN}")
+    if [[ "${REMOVE_STEAM_DEBUGGING}" -eq 1 ]] \
+        && "${controller}" steam-preflight --help >/dev/null 2>&1; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            warn "run --remove-steam-debugging as the desktop user; the CEF marker was retained"
+        else
+            "${controller}" steam-preflight --home "$(target_home)" --disable-marker || \
+                warn "the CEF marker was retained"
+        fi
+    fi
     explain_sudo
     if [[ "$(id -u)" -eq 0 ]]; then
         exec "${controller}" "${args[@]}"
@@ -612,6 +737,32 @@ PY
 fi
 verify_signature "${manifest}" "${signature}" "${keys}" || \
     die "the install manifest signature is not valid for the pinned ZeroDeck keys"
+
+# The pinned helper gives the installer the same typed manifest/plan checks the controller uses.
+# Older releases have no helper asset, so the shell path above remains the compatibility floor.
+installer_helper=""
+if [[ "${INSTALLER_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+    installer_helper="${work}/zerodeck-install"
+    download "${TARGETS_URL}/${INSTALLER_TAG}/zerodeck-install-linux-x86_64" \
+        "${installer_helper}" $((64 * 1024 * 1024))
+    actual_helper_digest="$(sha256_file "${installer_helper}")"
+    [[ "${actual_helper_digest}" == "${INSTALLER_SHA256}" ]] || \
+        die "the install helper does not match its pinned digest"
+    chmod 0755 "${installer_helper}"
+    keys_json="${work}/trusted-keys.json"
+    python3 - "${keys_json}" ${keys} <<'PY'
+import json, sys
+keys = sys.argv[2:]
+if not keys or any(len(key) != 64 for key in keys):
+    raise SystemExit("trusted keys are not 32-byte hex values")
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump({"keys": keys}, handle)
+PY
+    "${installer_helper}" verify \
+        --manifest "${manifest}" --signature "${signature}" --keys "${keys_json}" \
+        --channel "${CHANNEL}" >/dev/null || \
+        die "the install helper rejected the signed install manifest"
+fi
 
 version="" build_id="" tag="" sequence="" manual_name="" manual_digest="" manual_size=""
 managed_name="" managed_digest="" managed_size=""
@@ -675,6 +826,28 @@ available_kib="$(df -Pk "${work}" | awk 'NR == 2 {print $4}')"
     die "not enough free space in ${work}: need ${required_kib} KiB, have ${available_kib} KiB"
 info "download $(( (manual_size + managed_size + 1023) / 1024 )) KiB after confirmation"
 
+if [[ -n "${installer_helper}" ]]; then
+    plan_args=(plan --manifest "${manifest}" --signature "${signature}" \
+        --keys "${keys_json}" --channel "${CHANNEL}" \
+        --free-bytes "$((available_kib * 1024))")
+    installed_version="$(python3 - <<'PY'
+import json
+from pathlib import Path
+try:
+    current = Path("/home/.zerodeck/current").read_text(encoding="utf-8").strip()
+    release = Path("/home/.zerodeck/generations") / current / "release.json"
+    print(json.load(open(release, encoding="utf-8")).get("version", ""))
+except (OSError, ValueError):
+    print("")
+PY
+)"
+    if [[ -n "${installed_version}" ]]; then
+        plan_args+=(--installed-version "${installed_version}")
+    fi
+    "${installer_helper}" "${plan_args[@]}" >/dev/null || \
+        die "the install helper rejected the plan (downgrade, disk space or identity)"
+fi
+
 if [[ "${CHECK_ONLY}" -eq 0 ]]; then
     confirm_install
 fi
@@ -718,6 +891,8 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     exit 0
 fi
 
+steam_preflight
+
 root_digest="$(sha256_file "${wrapper}/trusted-root.json")"
 bootstrap_args=(
     --package "${manual}"
@@ -742,6 +917,7 @@ else
 fi
 install_menu_entries || warn "the installation succeeded but the Desktop menu entries could not be written"
 install_user_command || true
+install_path_snippet || true
 
 controller="$(controller_path)"
 cat <<EOF

@@ -10,7 +10,7 @@ pub mod release;
 pub mod update;
 mod ws;
 
-pub use environment::{SteamEnvironment, SteamOsRelease};
+pub use environment::{CefMarkerState, SteamEnvironment, SteamOsRelease};
 pub use error::ProtocolError;
 pub use ipc::{
     PluginIpcError, PluginIpcFromWorker, PluginIpcToWorker, PluginIpcType, WorkerStartup,

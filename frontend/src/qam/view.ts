@@ -57,6 +57,7 @@ export interface QamSteamEnvironment {
   os?: QamSteamOsRelease | null;
   client_channel?: string | null;
   client_running: boolean;
+  cef_marker?: 'present' | 'absent' | 'invalid' | 'unknown' | null;
 }
 
 /** Panel area. `system` holds Updates and Diagnostics and works without plugins. */
@@ -320,6 +321,19 @@ function describeSteamOs(environment: QamSteamEnvironment | null | undefined): s
   return name;
 }
 
+function describeCefMarker(environment: QamSteamEnvironment | null | undefined): string {
+  switch (environment?.cef_marker) {
+    case 'present':
+      return 'ativada';
+    case 'absent':
+      return 'desativada';
+    case 'invalid':
+      return 'inválida';
+    default:
+      return 'desconhecida';
+  }
+}
+
 function describeSteamClient(environment: QamSteamEnvironment | null | undefined): string {
   if (!environment) return 'não detectado';
   const channel = environment.client_channel ?? 'canal desconhecido';
@@ -517,6 +531,7 @@ function renderSystem(props: QamViewProps): ReactNode {
       fact('Daemon', installed ? `conectado · v${installed.version}` : 'indisponível'),
       fact('Sistema', describeSteamOs(props.steamEnvironment)),
       fact('Cliente Steam', describeSteamClient(props.steamEnvironment)),
+      fact('Depuração CEF', describeCefMarker(props.steamEnvironment)),
       fact(
         'Superfície',
         props.surface === 'native'

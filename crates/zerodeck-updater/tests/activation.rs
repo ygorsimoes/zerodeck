@@ -608,6 +608,18 @@ where
     }
 }
 
+/// Acquires the exclusive maintenance guard, tolerating a transient descriptor copy held by a
+/// concurrent test's `fork` before `exec`.
+async fn lock_exclusive_when_free(store: &GenerationStore) -> MaintenanceLock {
+    for _ in 0..100 {
+        if let Ok(guard) = MaintenanceLock::try_exclusive(&store.lock_path()) {
+            return guard;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("could not acquire the maintenance lock");
+}
+
 #[derive(Debug)]
 struct CrashAt {
     checkpoint: ActivationCheckpoint,
@@ -1163,8 +1175,7 @@ async fn activation_does_not_block_boot_recovery_or_interleave_with_plugins() {
     // failed process's exclusive guard instead of stealing it, then restart the previous daemon.
     let stopped = crashed_at(ActivationCheckpoint::AfterStop).await;
     assert!(!stopped.runtime.active.load(Ordering::SeqCst));
-    let guard = MaintenanceLock::try_exclusive(&stopped.store.lock_path())
-        .expect("test owns the exclusive guard");
+    let guard = lock_exclusive_when_free(&stopped.store).await;
     let store = stopped.store.clone();
     let state = stopped.state.clone();
     let service = stopped.service.clone();
@@ -1544,6 +1555,7 @@ async fn a_preview_activates_and_leave_clears_the_session() {
         digest: candidate.clone(),
         anchor: Some(base.clone()),
         anchor_channel: Some(Channel::Stable),
+        previous_preview: None,
         entered_at: entered,
         expires: entered + 3_600,
     };
@@ -1569,6 +1581,10 @@ async fn a_preview_activates_and_leave_clears_the_session() {
     let state = harness.read_state();
     assert_eq!(harness.current(), Some(base));
     assert!(state.preview.is_none());
+    assert_eq!(
+        state.rollback_target, None,
+        "a plain rollback after leaving must not reactivate the preview generation"
+    );
 }
 
 #[tokio::test]
@@ -1594,6 +1610,7 @@ async fn an_expired_preview_never_activates() {
         digest: candidate.clone(),
         anchor: Some(base.clone()),
         anchor_channel: None,
+        previous_preview: None,
         entered_at: entered - 100,
         expires: entered - 1,
     };

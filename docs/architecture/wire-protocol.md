@@ -124,13 +124,16 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
   `{state, reason, reason_code, attempt, context, qam_ready, consecutive_failures, retry_in_ms, environment}`.
   `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
   `safe_mode`, or `disabled`. `reason_code` is the stable category for `reason`
-  (`debugger_unavailable`, `context_gone`, `bootstrap_failed`, `confirmation_timeout`,
-  `waiting_for_qam_mount`, `heartbeat_lost`, `runtime_incompatible`, `safe_mode`); clients branch on
-  the code and only display the message. It is absent on responses from older daemons, so absence
-  means `unknown`. `environment` is `{os, client_channel, client_running}`: `os` holds
-  the `os-release` fields (`id`, `version_id`, `build_id`, `variant_id`, `release_type`) when
-  readable, and `client_channel` is `stable`, `beta`, a raw value or absent. These fields explain
-  the host; they never decide whether the panel can boot. `/healthz` and `/readyz` keep their
+  (`debugger_unavailable`, `debugger_timeout`, `no_eligible_context`, `context_gone`,
+  `bootstrap_failed`, `confirmation_timeout`, `waiting_for_qam_mount`, `heartbeat_lost`,
+  `runtime_incompatible`, `safe_mode`); clients branch on the code and only display the message.
+  It is absent on responses from older daemons, so absence means `unknown`. `environment` is
+  `{os, client_channel, client_running, cef_marker}`: `os` holds the `os-release` fields (`id`,
+  `version_id`, `build_id`, `variant_id`, `release_type`) when readable, `client_channel` is
+  `stable`, `beta`, a raw value or absent, and `cef_marker` is `present`, `absent`, `invalid` (the
+  path exists but is not a regular file) or `unknown`.
+  These fields explain the host; they never decide whether the panel can boot, and a refused
+  connection is never used to infer that the marker is absent. `/healthz` and `/readyz` keep their
   existing meaning in every state.
 - `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.

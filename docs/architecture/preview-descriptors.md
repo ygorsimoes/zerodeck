@@ -1,9 +1,9 @@
 # Development preview descriptors
 
 A preview lets a maintainer install one exact, CI-tested pull-request build on a development
-Steam Deck without publishing a Stable or Testing release. This document defines the descriptor and
-its trust boundary. Preview activation (sessions, return to Stable and recovery) is a separate
-change; only read-only verification ships today.
+Steam Deck without publishing a Stable or Testing release. This document defines the descriptor, the
+importable bundle and the session lifecycle. Preview authorization is a separate signing domain; a
+preview never authorizes or mutates a Stable/Testing channel.
 
 ## Trust model
 
@@ -68,7 +68,7 @@ explicit operator decision.
 ## Staging a verified candidate
 
 ```bash
-zerodeckctl preview stage \
+sudo zerodeckctl preview stage \
   --descriptor preview.json \
   --signature preview.json.sig \
   --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
@@ -84,10 +84,32 @@ tree.
 Only `managed` scope is accepted today. `full` scope fails closed because it needs the trusted
 controller upgrade and recovery path.
 
+## Importing an approved bundle
+
+The approval workflow publishes one directory with the signed descriptor, its signature, exactly one
+`payload/<managed>.tar.gz` and `qualification.json`. Import verifies all four before copying them
+under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
+the same digest. The qualification evidence must name the signed identity exactly: `run_id`,
+`run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and the completed `jobs`. Evidence that
+does not match those bytes is rejected before anything is copied, and the copied bundle is verified
+again in its final layout.
+
+```bash
+sudo zerodeckctl preview import --bundle ./approved-preview --check
+sudo zerodeckctl preview import --bundle ./approved-preview --yes
+sudo zerodeckctl preview list --pr 123
+```
+
+After import, an install resolves the immutable record by identity rather than a mutable path:
+
+```bash
+sudo zerodeckctl preview install --pr 123 --run 987654 --attempt 1 --sha <tested-sha> --check
+```
+
 ## Entering and leaving a preview
 
 ```bash
-zerodeckctl preview install \
+sudo zerodeckctl preview install \
   --descriptor preview.json \
   --signature preview.json.sig \
   --archive zerodeck-v0.1.4-linux-x86_64.managed.tar.gz \
@@ -107,16 +129,21 @@ never rewritten by entering a preview.
 
 ```bash
 # Restore the retained pre-preview anchor without network access.
-zerodeckctl preview leave --offline --yes
+sudo zerodeckctl preview leave --offline --yes
 
 # Or select the freshest signed Stable/Testing release, even if it is numerically older.
-zerodeckctl preview leave --channel stable --yes
+sudo zerodeckctl preview leave --channel stable --yes
 ```
 
 Offline leave restores the anchor without network access. Channel leave verifies the freshest signed
 release for that channel and activates it through the normal apply path; the downgrade guard is
 relaxed only for this explicit leave transition, and normal `update` keeps enforcing downgrade and
 version-reuse rules afterwards. Confirming either transition clears the session.
+
+Switching directly between preview builds requires `preview install --replace`. The new session keeps
+the original pre-preview anchor and records the replaced preview as `previous_preview`; both stay out
+of GC. While a preview is active, channel `update`/`upgrade` refuse and `update --check-only` reports
+without fetching metadata or moving a sequence floor.
 
 The channel-leave path is implemented but not yet exercised by a VM scenario; the offline path and
 session lifecycle are covered by the activation tests.

@@ -200,9 +200,12 @@ just browser-smoke http://127.0.0.1:1337
 ```
 
 The daemon must serve the production bundle and the copied `harness.js`/`e2e.html` from its frontend
-directory (`ZERODECK_FRONTEND_DIR`). Set `CHROME_PATH` to select a browser; without one the script
-exits `77` with `skipped:` and must not be recorded as a pass. The harness is a browser check, not a
-Steam client check: ESM bootstrap and native QAM still require physical-device evidence.
+directory (`ZERODECK_FRONTEND_DIR`). Set `CHROME_PATH` to select a browser; locally, without one the
+script exits `77` with `skipped:` and must not be recorded as a pass. The required `docker` job sets
+`ZERODECK_RUNTIME_BROWSER=1`: it copies the built harness into the disposable container and sets
+`ZERODECK_BROWSER_REQUIRED=1`, so a missing Chrome fails the gate instead of skipping it. The image
+and release archives never contain the harness. This is a browser check, not a Steam client check:
+ESM bootstrap and native QAM still require physical-device evidence.
 
 ### Packaged Playwright suite
 
@@ -219,9 +222,9 @@ just browser-e2e http://127.0.0.1:1337
 ```
 
 `ZERODECK_E2E_URL` selects the daemon; traces and video stay off until a redaction check for auth
-tokens and payloads exists. The suite is not yet a required CI job: it needs a packaged daemon with
-the e2e assets and a pinned Chromium target. Failure screenshots go to `frontend/test-results/`,
-which is git-ignored.
+tokens and payloads exists. The Playwright suite remains the expanded host entry point, not a
+required CI job: the required gate currently runs the CDP smoke above against the packaged daemon.
+Failure screenshots go to `frontend/test-results/`, which is git-ignored.
 
 ## Optional on-device checks
 

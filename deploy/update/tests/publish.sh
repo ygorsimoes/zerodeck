@@ -218,8 +218,9 @@ printf '#!/bin/sh\nexit 0\n' >"${dist}/install.sh"
 install_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${dist}/install.sh")"
 printf '%s  install.sh\n' "${install_sha}" >"${dist}/install.sh.sha256"
 printf '[Desktop Entry]\nName=Install ZeroDeck\n' >"${dist}/ZeroDeck-Install.desktop"
+printf '#!/bin/sh\nexit 0\n' >"${dist}/zerodeck-install-linux-x86_64"
 write_sums() {
-    python3 - "${dist}" "${manual}" "${managed}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" <<'PY'
+    python3 - "${dist}" "${manual}" "${managed}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" "zerodeck-install-linux-x86_64" <<'PY'
 import hashlib, sys
 from pathlib import Path
 dist = Path(sys.argv[1])

@@ -30,6 +30,10 @@ const CHROME_CANDIDATES = [
 
 const chrome = CHROME_CANDIDATES.find((candidate) => existsSync(candidate));
 if (!chrome) {
+  if (process.env.ZERODECK_BROWSER_REQUIRED === '1') {
+    console.error('error: no Chrome/Chromium found; the required browser gate cannot run');
+    process.exit(1);
+  }
   console.log('skipped: no Chrome/Chromium found (set CHROME_PATH)');
   process.exit(77);
 }
@@ -118,8 +122,20 @@ try {
 
   let nextId = 1;
   const pending = new Map();
+  const consoleLines = [];
   socket.addEventListener('message', (event) => {
     const frame = JSON.parse(String(event.data));
+    if (frame.method === 'Runtime.consoleAPICalled') {
+      const values = (frame.params.args || [])
+        .map((argument) => argument.value ?? argument.description ?? '')
+        .join(' ');
+      consoleLines.push(`console.${frame.params.type}: ${values}`);
+      return;
+    }
+    if (frame.method === 'Log.entryAdded') {
+      consoleLines.push(`log.${frame.params.entry.level}: ${frame.params.entry.text}`);
+      return;
+    }
     if (typeof frame.id !== 'number') return;
     const waiter = pending.get(frame.id);
     if (!waiter) return;
@@ -149,14 +165,23 @@ try {
   }
 
   async function waitFor(expression, description) {
-    while (Date.now() < deadline) {
+    const stop = Date.now() + 45_000;
+    while (Date.now() < stop) {
       if (await evaluate(expression)) return;
       await sleep(200);
     }
-    throw new Error(`timed out waiting for ${description}`);
+    const text = await evaluate(`document.body?.innerText?.slice(0, 3000) || ''`).catch(
+      () => '',
+    );
+    throw new Error(
+      `timed out waiting for ${description}; page text: ${text}; browser log: ${consoleLines
+        .slice(-15)
+        .join(' | ')}`,
+    );
   }
 
   await send('Runtime.enable');
+  await send('Log.enable');
   await waitFor(
     `document.readyState === 'complete' && !!document.querySelector('[data-testid="zerodeck-qam-toggle"]')`,
     'the ZeroDeck toggle',
@@ -168,6 +193,11 @@ try {
     'the ZeroDeck panel',
   );
 
+  await waitFor(
+    `!![...document.querySelectorAll('[data-testid="zerodeck-plugin-list"] button')]
+       .find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))`,
+    'the CI Echo UI plugin row',
+  );
   await evaluate(
     `[...document.querySelectorAll('[data-testid="zerodeck-plugin-list"] button')]
        .find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))?.click()`,

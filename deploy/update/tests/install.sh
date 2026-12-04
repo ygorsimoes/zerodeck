@@ -33,9 +33,10 @@ PY
 )"
 
 write_installer() {
-    local destination="$1" launcher_tag="$2"
+    local destination="$1" launcher_tag="$2" helper_sha="${3:-}"
     sed -e "s|__ZERODECK_TRUSTED_KEYS__|${pub_hex}|" \
         -e "s|__ZERODECK_TAG__|${launcher_tag}|g" \
+        -e "s|__ZERODECK_INSTALLER_SHA256__|${helper_sha}|g" \
         "${repo_root}/deploy/update/install.sh" >"${destination}"
     chmod 0755 "${destination}"
 }
@@ -134,6 +135,49 @@ grep -q "channel stable -> ZeroDeck ${version} (${tag})" "${tmp}/check.log" || {
 grep -q "Stable can lag" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "check passed" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
 grep -q "Verified ZeroDeck ${version}" "${tmp}/check.log" || { cat "${tmp}/check.log" >&2; exit 1; }
+
+# ── The pinned install helper is verified before its verdict is trusted ─────────────────────────
+helper_dir="${served}/v0.2.0"
+mkdir -p "${helper_dir}"
+helper="${helper_dir}/zerodeck-install-linux-x86_64"
+printf '#!/bin/sh\nexit 0\n' >"${helper}"
+chmod 0755 "${helper}"
+good_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+
+# A helper whose bytes do not match the pinned digest is refused before it runs.
+write_installer "${tmp}/install.sh" "v0.2.0" "$(printf '0%.0s' $(seq 1 64))"
+expect_failure helper-digest run_installer
+grep -q "does not match its pinned digest" "${tmp}/helper-digest.log" || {
+    cat "${tmp}/helper-digest.log" >&2
+    exit 1
+}
+
+# A pinned helper that rejects the manifest fails the install closed.
+printf '#!/bin/sh\necho "helper rejected" >&2\nexit 1\n' >"${helper}"
+chmod 0755 "${helper}"
+reject_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+write_installer "${tmp}/install.sh" "v0.2.0" "${reject_helper_sha}"
+expect_failure helper-reject run_installer
+grep -q "the install helper rejected the signed install manifest" "${tmp}/helper-reject.log" || {
+    cat "${tmp}/helper-reject.log" >&2
+    exit 1
+}
+
+# A helper that accepts the manifest lets the plan path complete.
+printf '#!/bin/sh\nexit 0\n' >"${helper}"
+chmod 0755 "${helper}"
+good_helper_sha="$(sha256sum "${helper}" | awk '{print $1}')"
+write_installer "${tmp}/install.sh" "v0.2.0" "${good_helper_sha}"
+if ! run_installer >"${tmp}/helper-ok.log" 2>&1; then
+    cat "${tmp}/helper-ok.log" >&2
+    exit 1
+fi
+grep -q "check passed" "${tmp}/helper-ok.log" || {
+    cat "${tmp}/helper-ok.log" >&2
+    exit 1
+}
+# Later cases exercise the shell floor without a helper.
+write_installer "${tmp}/install.sh" "v0.2.0"
 
 # A modified archive is refused even when its length still matches the signed manifest.
 cp "${served}/${tag}/${manual_name}" "${tmp}/manual.backup"
@@ -275,6 +319,39 @@ if compgen -G "${tmp}/install-tmp/zerodeck-install.*" >/dev/null; then
     echo "the successful installer left a temporary directory behind" >&2
     exit 1
 fi
+
+# ── Steam preflight is driven by its JSON contract, not by human text ───────────────────────────
+steam_base="${tmp}/steam-json-base"
+mkdir -p "${steam_base}" "${tmp}/install-tmp-steam"
+export FAKE_CONTROLLER_LOG="${tmp}/steam-controller.log"
+export FAKE_STEAM_PREREQUISITE=marker_absent
+export ZERODECK_TEST_BASE="${steam_base}"
+export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-steam.log"
+: >"${FAKE_CONTROLLER_LOG}"
+PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-steam" \
+ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_APPLICATIONS_DIR="${steam_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${steam_base}/user-bin" \
+ZERODECK_INSTALL_CONTROLLER="${steam_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
+    "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" --yes --enable-steam-debugging \
+    >"${tmp}/steam-json.log" 2>&1
+grep -q "steam-preflight enable=0 json=1" "${FAKE_CONTROLLER_LOG}" || {
+    echo "the installer did not request the Steam preflight JSON" >&2
+    cat "${tmp}/steam-json.log" "${FAKE_CONTROLLER_LOG}" >&2
+    exit 1
+}
+grep -q "steam-preflight enable=1" "${FAKE_CONTROLLER_LOG}" || {
+    echo "the installer did not act on the Steam preflight JSON" >&2
+    cat "${tmp}/steam-json.log" "${FAKE_CONTROLLER_LOG}" >&2
+    exit 1
+}
+grep -q "Steam CEF debugging is enabled" "${tmp}/steam-json.log" || {
+    echo "the installer did not confirm the opt-in marker creation" >&2
+    cat "${tmp}/steam-json.log" >&2
+    exit 1
+}
+unset FAKE_CONTROLLER_LOG FAKE_STEAM_PREREQUISITE
 
 # ── An older controller gets only the actions it can actually run (#49) ────────────────────────
 # 0.1.1 stages with `update --check`-style `update` and activates with `upgrade --start`; it has no

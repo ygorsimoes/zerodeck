@@ -3,11 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zerodeck_protocol::{SteamEnvironment, SteamOsRelease};
+use zerodeck_protocol::{CefMarkerState, SteamEnvironment, SteamOsRelease};
 
 /// Canonical `os-release` locations, in the order the specification requires.
 const OS_RELEASE: &str = "/etc/os-release";
 const OS_RELEASE_FALLBACK: &str = "/usr/lib/os-release";
+/// Marker Steam reads at startup to open its loopback CEF debugger.
+const CEF_MARKER: &str = ".cef-enable-remote-debugging";
 
 /// Parses the subset of `os-release` `ZeroDeck` reports.
 ///
@@ -82,10 +84,39 @@ pub fn detect_steam_environment(home: &Path) -> SteamEnvironment {
     let roots = steam_roots(home);
     let client_channel = roots.iter().find_map(|root| read_channel(root));
     let client_running = steam_pid_paths(home).iter().any(|path| read_live_pid(path));
+    let cef_marker = read_cef_marker(&roots);
     SteamEnvironment {
         os,
         client_channel,
         client_running,
+        cef_marker,
+    }
+}
+
+/// Reads the remote-debugging marker without following a marker symlink.
+///
+/// A Steam root that exists but has no marker is `Absent`; no root at all is `Unknown`.
+fn read_cef_marker(roots: &[PathBuf]) -> CefMarkerState {
+    let mut root_exists = false;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        root_exists = true;
+        match fs::symlink_metadata(root.join(CEF_MARKER)) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                return CefMarkerState::Present;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return CefMarkerState::Invalid,
+        }
+    }
+    if root_exists {
+        CefMarkerState::Absent
+    } else {
+        CefMarkerState::Unknown
     }
 }
 
@@ -144,6 +175,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{detect_steam_environment, load_os_release, parse_os_release};
+    use zerodeck_protocol::CefMarkerState;
 
     struct TempDir(PathBuf);
 
@@ -252,5 +284,42 @@ mod tests {
         let environment = detect_steam_environment(&home.0);
         assert!(environment.client_channel.is_none());
         assert!(!environment.client_running);
+    }
+
+    #[test]
+    fn reports_cef_marker_presence_without_inferring_it_from_pid_state() {
+        let home = TempDir::new("marker");
+        let root = home.0.join(".steam/steam");
+        fs::create_dir_all(&root).expect("create steam root");
+        assert_eq!(
+            detect_steam_environment(&home.0).cef_marker,
+            CefMarkerState::Absent
+        );
+
+        fs::write(root.join(".cef-enable-remote-debugging"), "").expect("write marker");
+        let environment = detect_steam_environment(&home.0);
+        assert_eq!(environment.cef_marker, CefMarkerState::Present);
+        assert!(!environment.client_running);
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_regular_file_is_invalid() {
+        let home = TempDir::new("marker-invalid");
+        let root = home.0.join(".steam/steam");
+        fs::create_dir_all(root.join(".cef-enable-remote-debugging")).expect("directory marker");
+        assert_eq!(
+            detect_steam_environment(&home.0).cef_marker,
+            CefMarkerState::Invalid
+        );
+
+        fs::remove_dir(root.join(".cef-enable-remote-debugging")).expect("remove directory");
+        let target = home.0.join("elsewhere");
+        fs::write(&target, "").expect("target");
+        std::os::unix::fs::symlink(&target, root.join(".cef-enable-remote-debugging"))
+            .expect("marker link");
+        assert_eq!(
+            detect_steam_environment(&home.0).cef_marker,
+            CefMarkerState::Invalid
+        );
     }
 }

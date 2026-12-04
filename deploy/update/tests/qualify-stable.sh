@@ -131,6 +131,14 @@ PY
     }
     cp "${launcher_dir}/install.sh" "${destination}/install.sh"
     chmod 0755 "${destination}/install.sh"
+    # New installers pin their helper digest. Serve the matching asset from the launcher tag; an
+    # older installer has no digest and keeps the legacy shell path.
+    if grep -q 'INSTALLER_SHA256="[0-9a-f]\{64\}"' "${destination}/install.sh"; then
+        mkdir -p "${destination}/targets/${tag}" || return 1
+        "${gh_bin}" release download "${tag}" --repo "${repo}" \
+            --pattern zerodeck-install-linux-x86_64 --dir "${destination}/targets/${tag}" >&2 || \
+            return 1
+    fi
     rm -rf "${launcher_dir}"
     printf '%s\n' "${stable_tag}"
 }

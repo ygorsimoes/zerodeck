@@ -18,11 +18,11 @@ use zerodeck_updater::{
     GenerationStore, PreviewDescriptor, PreviewScope, RecoveryMode, SelectionPolicy, StateStore,
     SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
     acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, create_backup, enqueue_rollback, enqueue_upgrade,
-    enqueue_upgrade_with_channel, execute_uninstall, lock_for_uninstall, plan_uninstall,
-    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
-    verify_preview_archive, verify_preview_files,
+    confirm_bootstrap, create_backup, disable_marker, enable_marker, enqueue_rollback,
+    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, inspect_steam_prerequisite,
+    lock_for_uninstall, plan_uninstall, prepare_bootstrap, record_failure_best_effort,
+    record_selection_best_effort, recover, recover_before_boot, restore_backup, run_doctor,
+    stage_local_archive, stage_release, verify_preview_archive, verify_preview_files,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -93,6 +93,21 @@ enum Command {
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status {
         /// Print machine-readable JSON instead of the line-oriented summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or explicitly provision Steam's CEF remote-debugging marker (run as the desktop user).
+    SteamPreflight {
+        /// Steam user home (default: the invoking user's `$HOME`).
+        #[arg(long, env = "DECKY_USER_HOME")]
+        home: Option<PathBuf>,
+        /// Create the marker after an explicit user decision.
+        #[arg(long, conflicts_with = "disable_marker")]
+        enable_marker: bool,
+        /// Remove a marker that this tool created and still owns.
+        #[arg(long, conflicts_with = "enable_marker")]
+        disable_marker: bool,
+        /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -304,12 +319,12 @@ enum PreviewCommand {
     },
     /// Verify, stage and activate an authorized managed preview.
     Install {
-        /// Signed JSON descriptor.
+        /// Signed JSON descriptor (or use --pr/--run/--attempt/--sha for an imported bundle).
         #[arg(long)]
-        descriptor: PathBuf,
+        descriptor: Option<PathBuf>,
         /// Detached ed25519 signature, hex over the exact descriptor bytes.
         #[arg(long)]
-        signature: PathBuf,
+        signature: Option<PathBuf>,
         /// Pinned preview keyring (opt-in; absent unless previews were enabled).
         #[arg(
             long,
@@ -319,16 +334,74 @@ enum PreviewCommand {
         keys: PathBuf,
         /// Exact candidate archive named by the descriptor.
         #[arg(long)]
-        archive: PathBuf,
+        archive: Option<PathBuf>,
+        /// Imported PR number.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Imported workflow run id.
+        #[arg(long)]
+        run: Option<u64>,
+        /// Imported workflow run attempt.
+        #[arg(long)]
+        attempt: Option<u32>,
+        /// Imported tested commit.
+        #[arg(long)]
+        sha: Option<String>,
         /// Verify and print the plan without staging or activating.
         #[arg(long)]
         check: bool,
         /// Confirm entering the preview (required outside `--check`).
         #[arg(long)]
         yes: bool,
+        /// Replace the active preview while keeping the original pre-preview anchor.
+        #[arg(long)]
+        replace: bool,
         /// Start a stopped managed service as part of activation.
         #[arg(long)]
         start: bool,
+    },
+    /// Verify and import an approved preview bundle without staging or activating it.
+    Import {
+        /// Directory containing descriptor.json, its signature, payload/ and qualification.json.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Pinned preview keyring (opt-in; absent unless previews were enabled).
+        #[arg(
+            long,
+            env = "ZERODECK_PREVIEW_ROOT",
+            default_value = "/etc/zerodeck/preview-root.json"
+        )]
+        keys: PathBuf,
+        /// Verify and print the plan without copying.
+        #[arg(long)]
+        check: bool,
+        /// Confirm importing the verified bundle.
+        #[arg(long)]
+        yes: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List imported preview bundles (read-only).
+    List {
+        /// Only show this pull request.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an inactive imported preview bundle.
+    Remove {
+        /// Pull request number.
+        #[arg(long)]
+        pr: u64,
+        /// Tested archive digest.
+        #[arg(long)]
+        digest: String,
+        /// Confirm removal.
+        #[arg(long)]
+        yes: bool,
     },
     /// Leave an active preview: restore the anchor offline or select a fresh channel release.
     Leave {
@@ -402,11 +475,18 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 && let Some(channel) = Channel::parse(&channel)
             {
                 record_failure_best_effort(&cli.root, channel, error);
+                zerodeck_updater::public_status::refresh_from_root(&cli.root);
             }
             result
         }
         Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
         Command::Status { json } => run_status(&cli.root, json),
+        Command::SteamPreflight {
+            home,
+            enable_marker,
+            disable_marker,
+            json,
+        } => run_steam_preflight(home, enable_marker, disable_marker, json),
         Command::Doctor {
             ready_url,
             systemd_dir,
@@ -453,21 +533,79 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 signature,
                 keys,
                 archive,
+                pr,
+                run,
+                attempt,
+                sha,
                 check,
                 yes,
+                replace,
                 start,
             } => {
-                run_preview_install(
-                    &cli.root,
-                    &descriptor,
-                    &signature,
-                    &keys,
-                    &archive,
-                    check,
-                    yes,
-                    start,
-                )
-                .await
+                if let Some(pr) = pr {
+                    if descriptor.is_some() || signature.is_some() || archive.is_some() {
+                        return Err(UpdateError::PreviewRejected(
+                            "--pr cannot be combined with --descriptor, --signature or --archive"
+                                .to_owned(),
+                        ));
+                    }
+                    let run = run.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--run is required with --pr".to_owned())
+                    })?;
+                    let attempt = attempt.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--attempt is required with --pr".to_owned())
+                    })?;
+                    let sha = sha.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--sha is required with --pr".to_owned())
+                    })?;
+                    let (record, directory) =
+                        zerodeck_updater::resolve_record(&cli.root, pr, run, attempt, &sha)?;
+                    run_preview_install(
+                        &cli.root,
+                        &directory.join(&record.descriptor),
+                        &directory.join(&record.signature),
+                        &keys,
+                        &directory.join(&record.archive),
+                        check,
+                        yes,
+                        replace,
+                        start,
+                    )
+                    .await
+                } else {
+                    let descriptor = descriptor.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--descriptor or --pr is required".to_owned())
+                    })?;
+                    let signature = signature.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--signature or --pr is required".to_owned())
+                    })?;
+                    let archive = archive.ok_or_else(|| {
+                        UpdateError::PreviewRejected("--archive or --pr is required".to_owned())
+                    })?;
+                    run_preview_install(
+                        &cli.root,
+                        &descriptor,
+                        &signature,
+                        &keys,
+                        &archive,
+                        check,
+                        yes,
+                        replace,
+                        start,
+                    )
+                    .await
+                }
+            }
+            PreviewCommand::Import {
+                bundle,
+                keys,
+                check,
+                yes,
+                json,
+            } => run_preview_import(&cli.root, &bundle, &keys, check, yes, json),
+            PreviewCommand::List { pr, json } => run_preview_list(&cli.root, pr, json),
+            PreviewCommand::Remove { pr, digest, yes } => {
+                run_preview_remove(&cli.root, pr, &digest, yes)
             }
             PreviewCommand::Leave {
                 offline,
@@ -581,9 +719,24 @@ async fn run_update(
     })?;
     let store = GenerationStore::new(root)?;
     let state = state_store(root);
-    // `Catalog::load` updates the persisted verification floor even for `--check-only`; take the
-    // exclusive guard so two updates cannot interleave their catalog-state writes.
+    // Take the exclusive maintenance guard before reading the preview flag. A concurrent
+    // `preview install`/`leave` commits under this lock; reading first could let a timer check load
+    // and persist a channel floor while a preview is active.
     let guard = acquire_maintenance_exclusive(&store)?;
+    let persisted = state.read()?;
+    if persisted.preview.is_some() {
+        if check_only {
+            // A timer check may report the last verified channel candidate, but it must not fetch
+            // metadata, move a sequence floor or supersede the preview authorization.
+            match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization())
+            {
+                Ok(Some(release)) => print_release("available (preview active)", &release),
+                _ => println!("zerodeckctl: a development preview is active; no channel candidate"),
+            }
+            return Ok(None);
+        }
+        return Err(UpdateError::PreviewActive);
+    }
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
     store.sweep()?;
@@ -604,7 +757,7 @@ async fn run_update(
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
-    policy = policy.with_quarantined(state.read()?.quarantined);
+    policy = policy.with_quarantined(persisted.quarantined.clone());
 
     // `--check-only` must not supersede the authorization of the release already staged.
     if check_only {
@@ -618,6 +771,8 @@ async fn run_update(
             catalog.verified_at(),
             catalog.expires_at(),
         );
+        // A check-only run does not write durable state, so refresh the public sidecar here.
+        zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
         match candidate {
             Some(release) => print_release("available", &release),
             None => println!(
@@ -790,8 +945,8 @@ fn run_uninstall(root: &Path, options: &UninstallOptions, yes: bool) -> Result<(
 
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
-        "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
-        outcome.removed_units, outcome.config_removed
+        "zerodeckctl: uninstalled (units_removed={}, config_removed={}, path_snippet_removed={})",
+        outcome.removed_units, outcome.config_removed, outcome.removed_path_snippet
     );
     if let Some(retained) = &outcome.retained {
         println!(
@@ -954,10 +1109,137 @@ fn status_document(
     })
 }
 
+fn is_unprivileged_status_error(error: &UpdateError) -> bool {
+    matches!(
+        error,
+        UpdateError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
+fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
+    let Ok(Some(status)) = zerodeck_updater::public_status::read_status(root) else {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": zerodeck_updater::PUBLIC_STATUS_SCHEMA,
+                    "available": false,
+                    "detail": "no readable public status snapshot; it is refreshed on the next install, update or check",
+                })
+            );
+        } else {
+            println!(
+                "status: unavailable (no readable public snapshot; it is refreshed on the next install, update or check)"
+            );
+        }
+        return Ok(());
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!(
+        "current: {}",
+        status
+            .current
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    println!(
+        "last confirmed: {}",
+        status
+            .last_confirmed
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    println!(
+        "rollback: {}",
+        status
+            .rollback
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    match &status.pending {
+        Some(pending) => println!(
+            "pending: {} candidate={} was_running={}",
+            pending.phase, pending.candidate, pending.was_running
+        ),
+        None => println!("pending: none"),
+    }
+    match &status.preview {
+        Some(preview) => println!(
+            "preview: pr={} version={} digest={}",
+            preview.pr, preview.version, preview.digest
+        ),
+        None => println!("preview: none"),
+    }
+    match &status.update {
+        Some(update) => {
+            println!(
+                "last check: {} {} (checked at {})",
+                update.channel,
+                update_outcome_name(update.outcome),
+                update.checked_at
+            );
+            if let Some(version) = &update.available_version {
+                println!("available: {version}");
+            }
+            if let Some(failure) = &update.failure {
+                println!("check failure: {}", update_failure_name(*failure));
+            }
+        }
+        None => println!("last check: none"),
+    }
+    println!("quarantine: {}", status.quarantined);
+    println!("controller: {}", status.controller_version);
+    println!("source: public snapshot; run `sudo zerodeckctl status` for private detail");
+    Ok(())
+}
+
+fn update_outcome_name(outcome: zerodeck_protocol::update::UpdateOutcome) -> &'static str {
+    use zerodeck_protocol::update::UpdateOutcome;
+
+    match outcome {
+        UpdateOutcome::UpToDate => "up-to-date",
+        UpdateOutcome::Available => "available",
+        UpdateOutcome::Failed => "failed",
+    }
+}
+
+fn update_failure_name(failure: zerodeck_protocol::update::UpdateCheckFailure) -> &'static str {
+    use zerodeck_protocol::update::UpdateCheckFailure;
+
+    match failure {
+        UpdateCheckFailure::Unreachable => "unreachable",
+        UpdateCheckFailure::Rejected => "rejected",
+        UpdateCheckFailure::Expired => "expired",
+        UpdateCheckFailure::Invalid => "invalid",
+    }
+}
+
 fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
-    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let state = state_store(root);
-    let persisted = state.read().map_err(status_unavailable)?;
+    if !root.is_dir() {
+        return Err(UpdateError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "update root not found"),
+        });
+    }
+    if !state.path().exists() {
+        return run_public_status(root, json);
+    }
+    let persisted = match state.read() {
+        Ok(persisted) => persisted,
+        Err(error) if is_unprivileged_status_error(&error) => {
+            return run_public_status(root, json);
+        }
+        Err(error) => return Err(status_unavailable(error)),
+    };
+    let store = GenerationStore::open_existing(root).map_err(status_unavailable)?;
     let requests = ApplyRequestStore::for_state(&state);
 
     let active = store.current_reference().map_err(status_unavailable)?;
@@ -1183,9 +1465,140 @@ fn run_preview_stage(
     Ok(())
 }
 
+fn require_root_for_previews() -> Result<(), UpdateError> {
+    if rustix::process::geteuid().as_raw() == 0 {
+        Ok(())
+    } else {
+        Err(UpdateError::PreviewRejected(
+            "preview records live in the root-owned update root; run this command with sudo"
+                .to_owned(),
+        ))
+    }
+}
+
+fn run_preview_import(
+    root: &Path,
+    bundle: &Path,
+    keys: &Path,
+    check: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let verified = zerodeck_updater::verify_preview_bundle(bundle, keys, now)?;
+    if check {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pr": verified.descriptor.pr,
+                    "run_id": verified.descriptor.run_id,
+                    "run_attempt": verified.descriptor.run_attempt,
+                    "tested_sha": verified.descriptor.tested_sha,
+                    "digest": verified.descriptor.digest,
+                    "size": verified.descriptor.size,
+                    "action": "would-import",
+                })
+            );
+        } else {
+            println!(
+                "preview bundle: PR #{} run {} attempt {} {}",
+                verified.descriptor.pr,
+                verified.descriptor.run_id,
+                verified.descriptor.run_attempt,
+                verified.descriptor.tested_sha
+            );
+            println!(
+                "would import {} ({} bytes); activation still requires `preview install`",
+                verified.descriptor.digest, verified.descriptor.size
+            );
+        }
+        return Ok(());
+    }
+    let record = zerodeck_updater::import_preview_bundle(root, bundle, keys, now, yes)?;
+    let state = state_store(root);
+    let persisted = state.read()?;
+    match zerodeck_updater::prune_previews(root, &persisted, 8) {
+        Ok(pruned) if pruned > 0 && !json => {
+            println!("pruned {pruned} older imported preview(s)");
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("zerodeckctl: warning: could not prune old previews: {error}"),
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "imported preview PR #{} run {} attempt {} ({}); install with --pr {} --run {} --attempt {} --sha {}",
+            record.pr,
+            record.run_id,
+            record.run_attempt,
+            record.digest,
+            record.pr,
+            record.run_id,
+            record.run_attempt,
+            record.tested_sha
+        );
+    }
+    Ok(())
+}
+
+fn run_preview_remove(root: &Path, pr: u64, digest: &str, yes: bool) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to remove an imported preview without --yes".to_owned(),
+        ));
+    }
+    let digest = GenerationId::new(digest)?;
+    let state = state_store(root);
+    let persisted = state.read()?;
+    zerodeck_updater::remove_preview(root, pr, &digest, &persisted)?;
+    println!("removed imported preview PR #{pr} ({digest})");
+    Ok(())
+}
+
+fn run_preview_list(root: &Path, pr: Option<u64>, json: bool) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
+    let records = zerodeck_updater::list_previews(root, pr)?;
+    if json {
+        let values: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(record, directory)| {
+                serde_json::json!({
+                    "pr": record.pr,
+                    "run_id": record.run_id,
+                    "run_attempt": record.run_attempt,
+                    "tested_sha": record.tested_sha,
+                    "digest": record.digest,
+                    "imported_at": record.imported_at,
+                    "bundle": directory,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&values)?);
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!("preview: none imported");
+        return Ok(());
+    }
+    for (record, _) in records {
+        println!(
+            "preview: pr={} run={} attempt={} sha={} digest={}",
+            record.pr, record.run_id, record.run_attempt, record.tested_sha, record.digest
+        );
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "one admin flow; grouping by descriptor would not reduce the parameters"
+    clippy::fn_params_excessive_bools,
+    reason = "one admin flow; each flag is an explicit user confirmation or mode"
 )]
 async fn run_preview_install(
     root: &Path,
@@ -1195,8 +1608,10 @@ async fn run_preview_install(
     archive: &Path,
     check: bool,
     yes: bool,
+    replace: bool,
     start: bool,
 ) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -1209,6 +1624,13 @@ async fn run_preview_install(
     }
     let verified = verify_preview_archive(archive, &preview)?;
     let release = preview_release(&preview)?;
+    let state = state_store(root);
+    if !check && state.read()?.preview.is_some() && !replace {
+        return Err(UpdateError::PreviewRejected(
+            "a preview is already active; pass --replace to switch builds or run `preview leave` first"
+                .to_owned(),
+        ));
+    }
     if check {
         println!(
             "preview: PR #{} ({} scope) {} {}",
@@ -1247,8 +1669,11 @@ async fn run_preview_install(
         if persisted.pending.is_some() {
             return Err(UpdateError::DuplicateTransaction);
         }
-        if persisted.preview.is_some() {
-            return Err(UpdateError::PreviewActive);
+        if persisted.preview.is_some() && !replace {
+            return Err(UpdateError::PreviewRejected(
+                "a preview is already active; pass --replace to switch builds or run `preview leave` first"
+                    .to_owned(),
+            ));
         }
         let requests = ApplyRequestStore::for_state(&state);
         if requests.read_optional()?.is_some() {
@@ -1258,7 +1683,14 @@ async fn run_preview_install(
             return Err(UpdateError::StartRequired);
         }
         let current = store.current_reference()?;
-        let session = preview.session(current.clone(), None, now);
+        let existing = persisted.preview.clone();
+        let anchor = existing
+            .as_ref()
+            .and_then(|session| session.anchor.clone())
+            .or_else(|| current.clone());
+        let anchor_channel = existing.as_ref().and_then(|session| session.anchor_channel);
+        let previous_preview = existing.as_ref().map(|session| session.digest.clone());
+        let session = preview.session(anchor, anchor_channel, previous_preview, now);
         let request = ApplyRequest::preview(release, session, current, start);
         requests.enqueue(&request)?;
         request
@@ -1435,17 +1867,46 @@ fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
 }
 
 fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
     let mut command = std::process::Command::new("journalctl");
     command.args(journal_arguments(follow, lines));
-    if follow {
-        // `exec` keeps the terminal, Ctrl-C and exit status in the user's shell.
-        let source = command.exec();
-        return Err(UpdateError::Io {
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::inherit());
+    let mut child = command.spawn().map_err(|source| UpdateError::Io {
+        path: PathBuf::from("journalctl"),
+        source,
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| UpdateError::ExternalCommand {
+            program: "journalctl".to_owned(),
+            status: "no readable output".to_owned(),
+        })?;
+    let reader = std::io::BufReader::new(stdout);
+    let stdout_handle = std::io::stdout();
+    let mut output = stdout_handle.lock();
+    for line in reader.lines() {
+        let line = line.map_err(|source| UpdateError::Io {
             path: PathBuf::from("journalctl"),
             source,
-        });
+        })?;
+        if let Err(source) = writeln!(output, "{}", redact_log_line(&line)) {
+            if source.kind() == std::io::ErrorKind::BrokenPipe {
+                // `zerodeckctl logs | head` closes the pipe; that is a normal end, not a failure.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            return Err(UpdateError::Io {
+                path: PathBuf::from("stdout"),
+                source,
+            });
+        }
     }
-    let status = command.status().map_err(|source| UpdateError::Io {
+    let status = child.wait().map_err(|source| UpdateError::Io {
         path: PathBuf::from("journalctl"),
         source,
     })?;
@@ -1456,6 +1917,195 @@ fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
         program: "journalctl".to_owned(),
         status: format!("{status}; reading the ZeroDeck journal may require the adm group or sudo"),
     })
+}
+
+/// Removes credentials and the sensitive CDP endpoint from one journal line while keeping the
+/// diagnostic text that makes the entry useful.
+fn redact_log_line(line: &str) -> String {
+    let mut redact_next = false;
+    let mut words = Vec::new();
+    for word in line.split_whitespace() {
+        if redact_next {
+            words.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower == "bearer" || lower.ends_with("bearer") {
+            words.push(word.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "bearer") {
+            words.push(format!("{prefix}=<redacted>"));
+            continue;
+        }
+        if lower.contains("x-decky-auth") {
+            if let Some((prefix, rest)) = word.split_once(':') {
+                if rest.is_empty() {
+                    words.push(format!("{prefix}:"));
+                    redact_next = true;
+                } else {
+                    words.push(format!("{prefix}:<redacted>"));
+                }
+            } else if let Some((prefix, rest)) = word.split_once('=') {
+                words.push(if rest.is_empty() {
+                    format!("{prefix}=")
+                } else {
+                    format!("{prefix}=<redacted>")
+                });
+                if rest.is_empty() {
+                    redact_next = true;
+                }
+            } else {
+                words.push(word.to_owned());
+                redact_next = true;
+            }
+            continue;
+        }
+        if let Some(replaced) = redact_quoted_assignment(word, "auth")
+            .or_else(|| redact_quoted_assignment(word, "token"))
+        {
+            words.push(replaced);
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "auth") {
+            words.push(format!("{prefix}=<redacted>"));
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "token") {
+            words.push(format!("{prefix}=<redacted>"));
+            continue;
+        }
+        if lower.contains("127.0.0.1:8080")
+            || lower.contains("localhost:8080")
+            || lower.contains("[::1]:8080")
+        {
+            words.push("<cdp-endpoint>".to_owned());
+            continue;
+        }
+        words.push(word.to_owned());
+    }
+    words.join(" ")
+}
+
+/// Redacts the value of `"key":"value"` while keeping the surrounding token.
+fn redact_quoted_assignment(word: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = word.to_ascii_lowercase().find(&needle)?;
+    let value = start + needle.len();
+    let end = value + word[value..].find('"')?;
+    Some(format!("{}<redacted>{}", &word[..value], &word[end..]))
+}
+
+/// Returns the text up to `key` (without the `=`) when the token sets that credential.
+fn assignment_prefix<'a>(word: &'a str, key: &str) -> Option<&'a str> {
+    let lower = word.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(index) = lower[start..].find(key) {
+        let absolute = start + index;
+        let boundary = absolute == 0
+            || lower
+                .as_bytes()
+                .get(absolute - 1)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric());
+        let after = absolute + key.len();
+        if boundary && lower.as_bytes().get(after) == Some(&b'=') {
+            return Some(&word[..after]);
+        }
+        start = after;
+    }
+    None
+}
+
+fn run_steam_preflight(
+    home: Option<PathBuf>,
+    enable: bool,
+    disable: bool,
+    json: bool,
+) -> Result<(), UpdateError> {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return Err(UpdateError::SteamIntegration(
+            "run `steam-preflight` as the desktop user, not root; root cannot create or own the user's CEF marker"
+                .to_owned(),
+        ));
+    }
+    let home = home
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or_else(|| {
+            UpdateError::SteamIntegration(
+                "no Steam home was given and HOME is not set; pass --home".to_owned(),
+            )
+        })?;
+    let prerequisite = inspect_steam_prerequisite(&home);
+    let (action, detail) = if enable {
+        match enable_marker(&home)? {
+            zerodeck_updater::MarkerChange::Created(provenance) => (
+                "created",
+                format!(
+                    "{} (recorded in the user's state directory)",
+                    provenance.path.display()
+                ),
+            ),
+            zerodeck_updater::MarkerChange::Unchanged => (
+                "unchanged",
+                "the marker or a reachable debugger is already present".to_owned(),
+            ),
+            zerodeck_updater::MarkerChange::Retained(reason) => ("retained", reason),
+            zerodeck_updater::MarkerChange::Removed => ("removed", String::new()),
+        }
+    } else if disable {
+        match disable_marker(&home)? {
+            zerodeck_updater::MarkerChange::Removed => {
+                ("removed", "ZeroDeck-created marker removed".to_owned())
+            }
+            zerodeck_updater::MarkerChange::Retained(reason) => ("retained", reason),
+            zerodeck_updater::MarkerChange::Unchanged => ("unchanged", String::new()),
+            zerodeck_updater::MarkerChange::Created(_) => ("created", String::new()),
+        }
+    } else {
+        let detail = match prerequisite {
+            zerodeck_updater::SteamPrerequisite::DebuggerReachable => {
+                "the loopback debugger already answers; no marker is needed"
+            }
+            zerodeck_updater::SteamPrerequisite::MarkerPresent => {
+                "the marker exists; fully restart Steam if the debugger is unreachable"
+            }
+            zerodeck_updater::SteamPrerequisite::MarkerInvalid => {
+                "the marker path exists but is not a regular file; inspect it before enabling CEF debugging"
+            }
+            zerodeck_updater::SteamPrerequisite::MarkerAbsent => {
+                "Steam is running and the marker is absent; enabling it requires a Steam restart"
+            }
+            zerodeck_updater::SteamPrerequisite::SteamNotRunning => {
+                "the marker is absent; start Steam once before enabling it"
+            }
+            zerodeck_updater::SteamPrerequisite::Ambiguous => {
+                "more than one Steam root exists; refusing to guess"
+            }
+            zerodeck_updater::SteamPrerequisite::Unknown => "no native Steam root was found",
+        };
+        ("observed", detail.to_owned())
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "action": action,
+                "prerequisite": prerequisite.as_str(),
+                "detail": detail,
+            })
+        );
+    } else {
+        println!("steam debugging: {} · {}", prerequisite.as_str(), detail);
+        if action == "created" {
+            println!(
+                "Quit Steam completely and start it again (or reboot) before reopening the panel."
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_doctor_command(
@@ -1822,6 +2472,41 @@ mod tests {
     use super::apply_waiting_for_lock;
     use super::{EXIT_REQUIRES_START, exit_code};
     use zerodeck_updater::UpdateError;
+
+    #[test]
+    fn log_lines_redact_credentials_and_cdp_endpoints() {
+        let line = "zerodeckd: GET /cef/status?auth=deadbeef X-Decky-Auth: abc123 \
+                    token=supersecret Authorization: Bearer topsecret Authorization:Bearer compactsecret \
+                    bearer=bearersecret {\"auth\":\"jsonsecret\",\"ok\":true} http://127.0.0.1:8080/json";
+        let redacted = super::redact_log_line(line);
+        for secret in [
+            "deadbeef",
+            "abc123",
+            "supersecret",
+            "topsecret",
+            "compactsecret",
+            "bearersecret",
+            "jsonsecret",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+        }
+        assert!(
+            !redacted.contains("127.0.0.1:8080"),
+            "leaked CDP: {redacted}"
+        );
+        assert!(
+            redacted.contains("/cef/status"),
+            "dropped the diagnostic: {redacted}"
+        );
+        assert!(
+            redacted.contains("<redacted>"),
+            "did not mark redaction: {redacted}"
+        );
+        assert!(
+            redacted.contains("<cdp-endpoint>"),
+            "did not mark CDP: {redacted}"
+        );
+    }
 
     #[test]
     fn requires_start_has_a_distinct_exit_code() {

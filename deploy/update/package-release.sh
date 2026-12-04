@@ -113,6 +113,8 @@ if [[ "${mode}" == "manual" || "${mode}" == "all" ]]; then
     docker cp "${container}:/usr/local/bin/zerodeckd" "${stage_manual}/bin/zerodeckd"
     docker cp "${container}:/usr/local/lib/zerodeck/bin/zerodeckctl" \
         "${stage_manual}/bin/zerodeckctl"
+    docker cp "${container}:/usr/local/lib/zerodeck/bin/zerodeck-install" \
+        "${stage_manual}/bin/zerodeck-install"
     docker cp "${container}:/opt/zerodeck/python/." "${stage_manual}/python/"
     docker cp "${container}:/opt/zerodeck/frontend/." "${stage_manual}/frontend/"
     docker rm -f "${container}" >/dev/null
@@ -132,12 +134,19 @@ document = json.load(open(sys.argv[1], encoding="utf-8"))
 print(" ".join(document["keys"]))
 PY
 )"
+    installer_helper_digest="$("${PYTHON:-python3}" - "${stage_manual}/bin/zerodeck-install" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+)"
     sed -e "s|__ZERODECK_TRUSTED_KEYS__|${trusted_keys}|" \
-        -e "s|__ZERODECK_TAG__|${tag}|g" deploy/update/install.sh \
+        -e "s|__ZERODECK_TAG__|${tag}|g" \
+        -e "s|__ZERODECK_INSTALLER_SHA256__|${installer_helper_digest}|g" deploy/update/install.sh \
         >"${stage_manual}/install.sh"
     sed "s|__ZERODECK_TAG__|${tag}|g" deploy/update/ZeroDeck-Install.desktop.in \
         >"${stage_manual}/ZeroDeck-Install.desktop"
     chmod 0755 "${stage_manual}/bin/zerodeckd" "${stage_manual}/bin/zerodeckctl" \
+        "${stage_manual}/bin/zerodeck-install" \
         "${stage_manual}/bootstrap.sh" "${stage_manual}/install.sh"
     chmod 0644 "${stage_manual}"/systemd/* "${stage_manual}"/docs/*.md \
         "${stage_manual}"/docs/guides/*.md "${stage_manual}/LICENSE" \
@@ -262,8 +271,11 @@ if [[ -n "${stage_manual}" ]]; then
     launcher="${outdir}/ZeroDeck-Install.desktop"
     cp "${stage_manual}/install.sh" "${installer}"
     cp "${stage_manual}/ZeroDeck-Install.desktop" "${launcher}"
-    chmod 0755 "${installer}"
+    helper_asset="${outdir}/zerodeck-install-linux-${arch_name}"
+    cp "${stage_manual}/bin/zerodeck-install" "${helper_asset}"
+    chmod 0755 "${installer}" "${helper_asset}"
     chmod 0644 "${launcher}"
+    produced+=("$(basename "${helper_asset}")")
     installer_digest="$("${PYTHON:-python3}" - "${installer}" <<'PY'
 import hashlib, sys
 print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())

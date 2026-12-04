@@ -105,7 +105,9 @@ alone. The full asset and refusal contract is in the
 The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
 Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
 installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
-the absolute fallback.
+the absolute fallback. `--add-path` appends a marked, opt-in block to `~/.profile` instead of
+guessing or rewriting the whole shell configuration; uninstall removes that block and the link, and
+leaves a profile without the marker untouched.
 
 The link is a convenience, not a privilege grant:
 
@@ -130,6 +132,20 @@ you created yourself is left alone, and the absolute path
 
 The panel is a page overlay. It is intentionally usable before the native Steam QAM tab exists.
 Escape or the close button returns focus to Steam.
+
+### Steam CEF debugging
+
+ZeroDeck attaches to Steam's loopback CEF endpoint. On a native Steam client that endpoint requires
+the user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer detects it as the
+desktop user and, only with an explicit `y` or `--enable-steam-debugging`, offers to create it. It
+never enables port forwarding, never exposes CDP outside loopback and never replaces a marker you
+already have. After enabling it, quit Steam completely and start it again (or reboot).
+
+A running daemon does not prove that Steam loaded the panel. `/cef/status` reports the marker
+separately from the Steam PID and the debugger, so `zerodeck doctor` can distinguish "Steam is not
+running", "debugging is not enabled", "the debugger refused or timed out", and "Steam is reachable
+but no GamepadUI target exists". The installer succeeds even when you decline; the overlay simply
+stays unavailable until debugging is enabled and Steam restarts.
 
 ### The panel did not appear
 

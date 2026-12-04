@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use zerodeck_platform::atomic_write_mode;
 
 use crate::preview::{PreviewDescriptor, verify_preview_archive, verify_preview_files};
+use crate::state::UpdateState;
 use crate::{GenerationId, UpdateError};
 
 /// Schema of a stored import record.
@@ -305,6 +306,74 @@ pub fn list_previews(
     Ok(records)
 }
 
+/// Removes one inactive imported preview.
+///
+/// # Errors
+///
+/// Refuses to remove the active preview or either generation it can return to.
+pub fn remove_preview(
+    root: &Path,
+    pr: u64,
+    digest: &GenerationId,
+    state: &UpdateState,
+) -> Result<(), UpdateError> {
+    if is_protected(digest, state) {
+        return Err(rejected(
+            "the selected preview is active or retained as a return anchor".to_owned(),
+        ));
+    }
+    let directory = root
+        .join("previews")
+        .join(pr.to_string())
+        .join(digest.as_str());
+    match fs::remove_dir_all(&directory) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Err(rejected(
+            "no imported preview matches that PR and digest".to_owned(),
+        )),
+        Err(source) => Err(UpdateError::Io {
+            path: directory,
+            source,
+        }),
+    }
+}
+
+/// Keeps at most `keep` inactive imported previews, oldest first.
+///
+/// # Errors
+///
+/// Fails on an I/O error while removing an old record. Active and return-anchor previews are never
+/// removed, so the limit can be exceeded when every record is protected.
+pub fn prune_previews(root: &Path, state: &UpdateState, keep: usize) -> Result<usize, UpdateError> {
+    let mut records = list_previews(root, None)?;
+    records.sort_by_key(|(record, _)| record.imported_at);
+    let mut removed = 0;
+    while records.len() > keep {
+        let (record, directory) = records.remove(0);
+        if is_protected(&record.digest, state) {
+            continue;
+        }
+        match fs::remove_dir_all(&directory) {
+            Ok(()) => removed += 1,
+            Err(source) => {
+                return Err(UpdateError::Io {
+                    path: directory,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn is_protected(digest: &GenerationId, state: &UpdateState) -> bool {
+    state.preview.as_ref().is_some_and(|session| {
+        &session.digest == digest
+            || session.anchor.as_ref() == Some(digest)
+            || session.previous_preview.as_ref() == Some(digest)
+    })
+}
+
 /// Resolves an exact imported record.
 ///
 /// # Errors
@@ -344,8 +413,10 @@ fn rejected(reason: impl Into<String>) -> UpdateError {
 
 #[cfg(test)]
 mod tests {
-    use super::{import_preview_bundle, list_previews, resolve_record, verify_preview_bundle};
-    use crate::{PreviewDescriptor, PreviewScope};
+    use super::{
+        import_preview_bundle, list_previews, remove_preview, resolve_record, verify_preview_bundle,
+    };
+    use crate::{PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::Digest as _;
     use std::fs;
@@ -446,6 +517,40 @@ mod tests {
         )
         .expect("qualification");
         assert!(verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn removes_only_inactive_imported_previews() {
+        let root = Temp::new("remove-root");
+        let source = Temp::new("remove-source");
+        let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
+        let record = import_preview_bundle(&root.0, &bundle_dir, &keys, 1_700_000_000, true)
+            .expect("import");
+
+        let active = UpdateState {
+            preview: Some(PreviewSession {
+                schema: crate::PREVIEW_SESSION_SCHEMA,
+                pr: record.pr,
+                tested_sha: record.tested_sha.clone(),
+                scope: PreviewScope::Managed,
+                version: "0.1.4".to_owned(),
+                build_id: "build".to_owned(),
+                digest: record.digest.clone(),
+                anchor: None,
+                anchor_channel: None,
+                previous_preview: None,
+                entered_at: 1,
+                expires: u64::MAX,
+            }),
+            ..UpdateState::new()
+        };
+        assert!(
+            remove_preview(&root.0, record.pr, &record.digest, &active).is_err(),
+            "an active preview must not be removed"
+        );
+        remove_preview(&root.0, record.pr, &record.digest, &UpdateState::new())
+            .expect("remove inactive");
+        assert_eq!(list_previews(&root.0, None).expect("list").len(), 0);
     }
 
     #[test]

@@ -60,7 +60,8 @@ pub use preview::{
 };
 pub use preview_bundle::{
     PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,
-    list_previews, read_record, resolve_record, verify_preview_bundle,
+    list_previews, prune_previews, read_record, remove_preview, resolve_record,
+    verify_preview_bundle,
 };
 pub use public_status::{
     PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus,

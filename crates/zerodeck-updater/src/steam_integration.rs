@@ -161,6 +161,13 @@ fn steam_running(home: &Path) -> bool {
 ///
 /// Fails closed on an ambiguous root, a symlinked target, a foreign owner or an unsafe parent.
 pub fn enable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
+    enable_marker_with_probe(home, probe_debugger())
+}
+
+fn enable_marker_with_probe(
+    home: &Path,
+    debugger_reachable: bool,
+) -> Result<MarkerChange, UpdateError> {
     let roots = steam_roots(home);
     if roots.len() > 1 {
         return Err(integration_error(
@@ -181,7 +188,7 @@ pub fn enable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
             "the detected Steam root resolves outside the user's home; refusing to write",
         ));
     }
-    if probe_debugger() {
+    if debugger_reachable {
         return Ok(MarkerChange::Unchanged);
     }
     let marker = root.join(CEF_MARKER);
@@ -213,7 +220,7 @@ pub fn enable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
     write_provenance(home, &provenance)?;
     let created = create_empty_marker(&marker);
     if let Err(error) = created {
-        let _ = fs::remove_file(provenance_path(home));
+        remove_provenance_if_matches(home, &provenance);
         return Err(error);
     }
     Ok(MarkerChange::Created(provenance))
@@ -236,6 +243,15 @@ pub fn disable_marker(home: &Path) -> Result<MarkerChange, UpdateError> {
     if provenance.schema != PROVENANCE_SCHEMA || provenance.created_by != "zerodeck" {
         return Ok(MarkerChange::Retained(
             "the marker ownership record is not recognized".to_owned(),
+        ));
+    }
+    let canonical_home = fs::canonicalize(home).map_err(|source| UpdateError::Io {
+        path: home.to_path_buf(),
+        source,
+    })?;
+    if !provenance.path.starts_with(&canonical_home) {
+        return Ok(MarkerChange::Retained(
+            "the marker ownership record points outside the user's home".to_owned(),
         ));
     }
     let expected = steam_roots(home).first().map(|root| root.join(CEF_MARKER));
@@ -319,11 +335,66 @@ fn provenance_path(home: &Path) -> PathBuf {
 }
 
 fn write_provenance(home: &Path, provenance: &MarkerProvenance) -> Result<(), UpdateError> {
-    let directory = home.join(".local/state/zerodeck");
-    fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
-        path: directory.clone(),
-        source,
-    })?;
+    let directory = ensure_user_state_dir(home)?;
+    let document = serde_json::to_vec_pretty(provenance)?;
+    atomic_write_mode(&directory.join(PROVENANCE_FILE), &document, 0o600).map_err(UpdateError::from)
+}
+
+/// Creates the user's private state directory without following a symlink.
+fn ensure_user_state_dir(home: &Path) -> Result<PathBuf, UpdateError> {
+    let local = home.join(".local");
+    let state = local.join("state");
+    for directory in [&local, &state] {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == current_uid() => {}
+            Ok(_) => {
+                return Err(integration_error(format!(
+                    "{} is not a user-owned directory; refusing to write Steam provenance",
+                    directory.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(directory).map_err(|source| UpdateError::Io {
+                    path: directory.clone(),
+                    source,
+                })?;
+            }
+            Err(source) => {
+                return Err(UpdateError::Io {
+                    path: directory.clone(),
+                    source,
+                });
+            }
+        }
+    }
+    let directory = state.join("zerodeck");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == current_uid() => {}
+        Ok(_) => {
+            return Err(integration_error(format!(
+                "{} is not a user-owned directory; refusing to write Steam provenance",
+                directory.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&directory).map_err(|source| UpdateError::Io {
+                path: directory.clone(),
+                source,
+            })?;
+        }
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: directory.clone(),
+                source,
+            });
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -334,8 +405,18 @@ fn write_provenance(home: &Path, provenance: &MarkerProvenance) -> Result<(), Up
             }
         })?;
     }
-    let document = serde_json::to_vec_pretty(provenance)?;
-    atomic_write_mode(&provenance_path(home), &document, 0o600).map_err(UpdateError::from)
+    Ok(directory)
+}
+
+fn remove_provenance_if_matches(home: &Path, expected: &MarkerProvenance) {
+    let path = provenance_path(home);
+    let matches = fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<MarkerProvenance>(&raw).ok())
+        .is_some_and(|found| &found == expected);
+    if matches {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn unix_now() -> Result<u64, UpdateError> {
@@ -356,7 +437,7 @@ fn integration_error(message: impl Into<String>) -> UpdateError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CEF_MARKER, MarkerChange, SteamPrerequisite, disable_marker, enable_marker,
+        CEF_MARKER, MarkerChange, SteamPrerequisite, disable_marker, enable_marker_with_probe,
         inspect_with_debugger,
     };
     use std::fs;
@@ -433,7 +514,8 @@ mod tests {
         fs::create_dir_all(home.0.join(".steam")).expect("steam parent");
         std::os::unix::fs::symlink(&real, home.0.join(".steam/steam")).expect("root link");
 
-        let change = enable_marker(&home.0).expect("enable through a symlinked root");
+        let change =
+            enable_marker_with_probe(&home.0, false).expect("enable through a symlinked root");
         assert!(matches!(change, MarkerChange::Created(_)));
         assert_eq!(
             inspect_with_debugger(&home.0, false),
@@ -455,21 +537,21 @@ mod tests {
             inspect_with_debugger(&home.0, false),
             SteamPrerequisite::Ambiguous
         );
-        assert!(enable_marker(&home.0).is_err());
+        assert!(enable_marker_with_probe(&home.0, false).is_err());
     }
 
     #[test]
     fn enables_and_removes_only_its_own_empty_marker() {
         let home = TempHome::new("enable");
         let root = native_root(&home);
-        let change = enable_marker(&home.0).expect("enable");
+        let change = enable_marker_with_probe(&home.0, false).expect("enable");
         assert!(matches!(change, MarkerChange::Created(_)));
         let marker = root.join(CEF_MARKER);
         assert!(marker.is_file());
         assert_eq!(fs::metadata(&marker).expect("marker metadata").len(), 0);
 
         assert!(matches!(
-            enable_marker(&home.0).expect("idempotent"),
+            enable_marker_with_probe(&home.0, false).expect("idempotent"),
             MarkerChange::Unchanged
         ));
         assert!(matches!(
@@ -483,7 +565,7 @@ mod tests {
     fn refuses_to_remove_a_marker_that_is_no_longer_empty() {
         let home = TempHome::new("changed");
         let root = native_root(&home);
-        enable_marker(&home.0).expect("enable");
+        enable_marker_with_probe(&home.0, false).expect("enable");
         fs::write(root.join(CEF_MARKER), "user content").expect("modify marker");
         assert!(matches!(
             disable_marker(&home.0).expect("disable"),
@@ -499,7 +581,7 @@ mod tests {
         let target = home.0.join("elsewhere");
         fs::write(&target, "").expect("target");
         std::os::unix::fs::symlink(&target, root.join(CEF_MARKER)).expect("symlink");
-        assert!(enable_marker(&home.0).is_err());
+        assert!(enable_marker_with_probe(&home.0, false).is_err());
         assert!(target.exists());
     }
 

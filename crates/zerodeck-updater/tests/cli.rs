@@ -90,6 +90,85 @@ fn status_uses_the_public_snapshot_when_private_state_is_absent() {
 }
 
 #[test]
+fn the_shipped_0700_state_layout_still_allows_public_status() {
+    let root = TempRoot::new("layout");
+    let state_dir = root.0.join("state");
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("state mode");
+    let generation = GenerationId::new("c".repeat(64)).expect("generation");
+    let status = PublicStatus {
+        schema: PUBLIC_STATUS_SCHEMA,
+        controller_version: "0.1.3".to_owned(),
+        active: Some(generation.clone()),
+        last_confirmed: Some(generation.clone()),
+        rollback: None,
+        pending: None,
+        preview: None,
+        quarantined: 0,
+        updated_at: 1,
+    };
+    write_status(&status, &root_public_path(&root.0)).expect("public snapshot");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["--root", root.0.to_str().expect("path"), "status", "--json"])
+        .output()
+        .expect("run status");
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
+    assert_eq!(document["active"], generation.to_string());
+}
+
+#[test]
+fn check_only_while_a_preview_is_active_does_not_load_or_write_channel_state() {
+    let root = TempRoot::new("preview-check");
+    let digest = GenerationId::new("d".repeat(64)).expect("generation");
+    let mut state = UpdateState::new();
+    state.preview = Some(zerodeck_updater::PreviewSession {
+        schema: zerodeck_updater::PREVIEW_SESSION_SCHEMA,
+        pr: 9,
+        tested_sha: "e".repeat(40),
+        scope: zerodeck_updater::PreviewScope::Managed,
+        version: "0.1.4".to_owned(),
+        build_id: "build".to_owned(),
+        digest: digest.clone(),
+        anchor: None,
+        anchor_channel: None,
+        previous_preview: None,
+        entered_at: 1,
+        expires: u64::MAX,
+    });
+    let store = zerodeck_updater::StateStore::new(root.0.join("state/update.json"));
+    store.write(&state).expect("state");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args([
+            "--root",
+            root.0.to_str().expect("path"),
+            "update",
+            "--check-only",
+        ])
+        .output()
+        .expect("run update");
+    assert!(
+        output.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("preview"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !root.0.join("state/catalog-state.json").exists(),
+        "a timer check must not load or persist channel metadata during a preview"
+    );
+}
+
+#[test]
 fn status_reports_unavailable_without_leaking_private_state() {
     let root = TempRoot::new("missing");
     let private = root.0.join("state/update.json");

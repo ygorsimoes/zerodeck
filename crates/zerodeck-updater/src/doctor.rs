@@ -273,16 +273,28 @@ fn check_update_root(root: &Path) -> Check {
 
 fn check_environment(home: &Path) -> Check {
     let environment = zerodeck_platform::detect_steam_environment(home);
-    let status = if environment
+    let steamos = environment
         .os
         .as_ref()
-        .is_some_and(|release| release.id == "steamos")
-    {
+        .is_some_and(|release| release.id == "steamos");
+    let marker_absent = environment.cef_marker == zerodeck_protocol::CefMarkerState::Absent;
+    let status = if steamos && !marker_absent {
         CheckStatus::Ok
     } else {
         CheckStatus::Warn
     };
-    Check::new("environment", status, environment.summary())
+    let mut detail = environment.summary();
+    if marker_absent {
+        detail.push_str(
+            " · next: enable Steam CEF debugging (installer opt-in or Steam developer settings) and restart Steam",
+        );
+    }
+    let check = Check::new("environment", status, detail);
+    if marker_absent {
+        check.with_code("marker_absent")
+    } else {
+        check
+    }
 }
 
 fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Check {
@@ -706,16 +718,6 @@ fn cef_next_action(code: &str) -> Option<&'static str> {
         "no_eligible_context" => {
             Some("Steam is reachable but its GamepadUI context is not; open Gaming Mode and retry")
         }
-        "steam_not_running" => Some("start Steam, then reopen the panel"),
-        "marker_absent" => Some(
-            "CEF remote debugging is not enabled; rerun the installer with Steam debugging enabled or set it in Steam's developer settings",
-        ),
-        "marker_present" => Some(
-            "CEF remote debugging is enabled; fully restart Steam if the debugger is still unreachable",
-        ),
-        "marker_unknown" => Some(
-            "the Steam root could not be identified; confirm which Steam client and user profile are in use",
-        ),
         "context_gone" => Some("wait for the Gaming Mode UI, then open the panel again"),
         "bootstrap_failed" => {
             Some("restart Steam and reopen the panel; repeated failures consume the attempt budget")

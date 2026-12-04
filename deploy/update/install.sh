@@ -179,6 +179,8 @@ done
 
 [[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "testing" ]] || \
     die "--channel must be stable or testing"
+[[ "${REMOVE_STEAM_DEBUGGING}" -eq 0 || "${UNINSTALL}" -eq 1 ]] || \
+    die "--remove-steam-debugging is only valid with --uninstall"
 METADATA_URL="${METADATA_URL%/}"
 TARGETS_URL="${TARGETS_URL%/}"
 [[ "${METADATA_URL}" =~ ^https?:// ]] || die "--metadata-url must be an http(s) URL"
@@ -597,7 +599,12 @@ steam_preflight() {
     info "${output}"
     case "${output}" in
         *"steam debugging: marker_absent"*|*"steam debugging: steam_not_running"*) ;;
-        *) return 0 ;;
+        *)
+            if [[ "${STEAM_DEBUGGING}" == "yes" ]]; then
+                warn "CEF debugging was requested but cannot be enabled safely: ${output}"
+            fi
+            return 0
+            ;;
     esac
     [[ "${STEAM_DEBUGGING}" == "no" ]] && return 0
     if [[ "${STEAM_DEBUGGING}" == "ask" ]]; then
@@ -658,8 +665,12 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
     [[ -n "${RETAIN}" ]] && args+=(--retain "${RETAIN}")
     if [[ "${REMOVE_STEAM_DEBUGGING}" -eq 1 ]] \
         && "${controller}" steam-preflight --help >/dev/null 2>&1; then
-        "${controller}" steam-preflight --home "$(target_home)" --disable-marker || \
-            warn "the CEF marker was retained"
+        if [[ "$(id -u)" -eq 0 ]]; then
+            warn "run --remove-steam-debugging as the desktop user; the CEF marker was retained"
+        else
+            "${controller}" steam-preflight --home "$(target_home)" --disable-marker || \
+                warn "the CEF marker was retained"
+        fi
     fi
     explain_sudo
     if [[ "$(id -u)" -eq 0 ]]; then

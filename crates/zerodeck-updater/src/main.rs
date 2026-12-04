@@ -391,6 +391,18 @@ enum PreviewCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Remove an inactive imported preview bundle.
+    Remove {
+        /// Pull request number.
+        #[arg(long)]
+        pr: u64,
+        /// Tested archive digest.
+        #[arg(long)]
+        digest: String,
+        /// Confirm removal.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Leave an active preview: restore the anchor offline or select a fresh channel release.
     Leave {
         /// Restore the retained pre-preview generation without network access.
@@ -585,6 +597,9 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 json,
             } => run_preview_import(&cli.root, &bundle, &keys, check, yes, json),
             PreviewCommand::List { pr, json } => run_preview_list(&cli.root, pr, json),
+            PreviewCommand::Remove { pr, digest, yes } => {
+                run_preview_remove(&cli.root, pr, &digest, yes)
+            }
             PreviewCommand::Leave {
                 offline,
                 channel,
@@ -697,6 +712,10 @@ async fn run_update(
     })?;
     let store = GenerationStore::new(root)?;
     let state = state_store(root);
+    // Take the exclusive maintenance guard before reading the preview flag. A concurrent
+    // `preview install`/`leave` commits under this lock; reading first could let a timer check load
+    // and persist a channel floor while a preview is active.
+    let guard = acquire_maintenance_exclusive(&store)?;
     let persisted = state.read()?;
     if persisted.preview.is_some() {
         if check_only {
@@ -711,9 +730,6 @@ async fn run_update(
         }
         return Err(UpdateError::PreviewActive);
     }
-    // `Catalog::load` updates the persisted verification floor even for `--check-only`; take the
-    // exclusive guard so two updates cannot interleave their catalog-state writes.
-    let guard = acquire_maintenance_exclusive(&store)?;
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
     store.sweep()?;
@@ -1096,29 +1112,40 @@ fn is_unprivileged_status_error(error: &UpdateError) -> bool {
 }
 
 fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
-    let Some(status) = zerodeck_updater::public_status::read_status(root)? else {
+    let Ok(Some(status)) = zerodeck_updater::public_status::read_status(root) else {
         if json {
             println!(
                 "{}",
                 serde_json::json!({
                     "schema": zerodeck_updater::PUBLIC_STATUS_SCHEMA,
                     "available": false,
-                    "detail": "no public status snapshot; run `sudo zerodeckctl status` once",
+                    "detail": "no readable public status snapshot; run `sudo zerodeckctl status` once",
                 })
             );
         } else {
             println!(
-                "status: unavailable (no public snapshot; run `sudo zerodeckctl status` once)"
+                "status: unavailable (no readable public snapshot; run `sudo zerodeckctl status` once)"
             );
         }
         return Ok(());
     };
+    let current = fs::read_to_string(root.join("current"))
+        .ok()
+        .and_then(|raw| GenerationId::new(raw.trim()).ok());
     if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+        let mut value = serde_json::to_value(&status)?;
+        value["current"] = serde_json::to_value(&current)?;
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     println!(
-        "active: {}",
+        "current: {}",
+        current
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    );
+    println!(
+        "last confirmed: {}",
         status
             .active
             .as_ref()
@@ -1395,6 +1422,17 @@ fn run_preview_stage(
     Ok(())
 }
 
+fn require_root_for_previews() -> Result<(), UpdateError> {
+    if rustix::process::geteuid().as_raw() == 0 {
+        Ok(())
+    } else {
+        Err(UpdateError::PreviewRejected(
+            "preview records live in the root-owned update root; run this command with sudo"
+                .to_owned(),
+        ))
+    }
+}
+
 fn run_preview_import(
     root: &Path,
     bundle: &Path,
@@ -1403,6 +1441,7 @@ fn run_preview_import(
     yes: bool,
     json: bool,
 ) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -1437,6 +1476,12 @@ fn run_preview_import(
         return Ok(());
     }
     let record = zerodeck_updater::import_preview_bundle(root, bundle, keys, now, yes)?;
+    let state = state_store(root);
+    let persisted = state.read()?;
+    let pruned = zerodeck_updater::prune_previews(root, &persisted, 8)?;
+    if pruned > 0 && !json {
+        println!("pruned {pruned} older imported preview(s)");
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&record)?);
     } else {
@@ -1455,7 +1500,23 @@ fn run_preview_import(
     Ok(())
 }
 
+fn run_preview_remove(root: &Path, pr: u64, digest: &str, yes: bool) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
+    if !yes {
+        return Err(UpdateError::PreviewRejected(
+            "refusing to remove an imported preview without --yes".to_owned(),
+        ));
+    }
+    let digest = GenerationId::new(digest)?;
+    let state = state_store(root);
+    let persisted = state.read()?;
+    zerodeck_updater::remove_preview(root, pr, &digest, &persisted)?;
+    println!("removed imported preview PR #{pr} ({digest})");
+    Ok(())
+}
+
 fn run_preview_list(root: &Path, pr: Option<u64>, json: bool) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
     let records = zerodeck_updater::list_previews(root, pr)?;
     if json {
         let values: Vec<serde_json::Value> = records
@@ -1504,6 +1565,7 @@ async fn run_preview_install(
     replace: bool,
     start: bool,
 ) -> Result<(), UpdateError> {
+    require_root_for_previews()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -1788,6 +1850,12 @@ fn run_steam_preflight(
     disable: bool,
     json: bool,
 ) -> Result<(), UpdateError> {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return Err(UpdateError::SteamIntegration(
+            "run `steam-preflight` as the desktop user, not root; root cannot create or own the user's CEF marker"
+                .to_owned(),
+        ));
+    }
     let home = home
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .ok_or_else(|| {
@@ -1795,6 +1863,7 @@ fn run_steam_preflight(
                 "no Steam home was given and HOME is not set; pass --home".to_owned(),
             )
         })?;
+    let prerequisite = inspect_steam_prerequisite(&home);
     let (action, detail) = if enable {
         match enable_marker(&home)? {
             zerodeck_updater::MarkerChange::Created(provenance) => (
@@ -1821,7 +1890,6 @@ fn run_steam_preflight(
             zerodeck_updater::MarkerChange::Created(_) => ("created", String::new()),
         }
     } else {
-        let prerequisite = inspect_steam_prerequisite(&home);
         let detail = match prerequisite {
             zerodeck_updater::SteamPrerequisite::DebuggerReachable => {
                 "the loopback debugger already answers; no marker is needed"
@@ -1848,16 +1916,12 @@ fn run_steam_preflight(
             serde_json::json!({
                 "schema": 1,
                 "action": action,
-                "prerequisite": inspect_steam_prerequisite(&home).as_str(),
+                "prerequisite": prerequisite.as_str(),
                 "detail": detail,
             })
         );
     } else {
-        println!(
-            "steam debugging: {} · {}",
-            inspect_steam_prerequisite(&home).as_str(),
-            detail
-        );
+        println!("steam debugging: {} · {}", prerequisite.as_str(), detail);
         if action == "created" {
             println!(
                 "Quit Steam completely and start it again (or reboot) before reopening the panel."

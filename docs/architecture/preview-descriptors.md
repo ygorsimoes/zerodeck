@@ -92,15 +92,15 @@ under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates an
 the same digest.
 
 ```bash
-zerodeck preview import --bundle ./approved-preview --check
-zerodeck preview import --bundle ./approved-preview --yes
-zerodeck preview list --pr 123
+sudo zerodeckctl preview import --bundle ./approved-preview --check
+sudo zerodeckctl preview import --bundle ./approved-preview --yes
+sudo zerodeckctl preview list --pr 123
 ```
 
 After import, an install resolves the immutable record by identity rather than a mutable path:
 
 ```bash
-zerodeck preview install --pr 123 --run 987654 --attempt 1 --sha <tested-sha> --check
+sudo zerodeckctl preview install --pr 123 --run 987654 --attempt 1 --sha <tested-sha> --check
 ```
 
 ## Entering and leaving a preview

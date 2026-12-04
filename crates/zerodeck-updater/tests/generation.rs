@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use zerodeck_platform::MaintenanceLock;
-use zerodeck_updater::{GenerationId, GenerationStore, UpdateError, UpdateState};
+use zerodeck_updater::{
+    GenerationId, GenerationStore, PreviewScope, PreviewSession, UpdateError, UpdateState,
+};
 
 const WORKER_LOCK_PATH: &str = "ZERODECK_TEST_MAINTENANCE_LOCK";
 const WORKER_READY_PATH: &str = "ZERODECK_TEST_MAINTENANCE_READY";
@@ -213,6 +215,43 @@ fn gc_keeps_quarantined_generations_until_they_are_released() {
     store.gc(&state, &[]).expect("gc");
 
     assert_eq!(entries(&store), vec![quarantined.to_string()]);
+}
+
+#[test]
+fn gc_keeps_the_preview_anchor_and_the_replaced_preview() {
+    let dir = TestDir::new("gc-preview");
+    let store = GenerationStore::new(&dir.0).expect("open store");
+    let anchor = generation_id('a');
+    let previous_preview = generation_id('b');
+    let active = generation_id('c');
+    let unreferenced = generation_id('d');
+    for generation in [&anchor, &previous_preview, &active, &unreferenced] {
+        make_generation(&store, generation);
+    }
+    let mut state = UpdateState::new();
+    state.last_confirmed = Some(active.clone());
+    state.preview = Some(PreviewSession {
+        schema: zerodeck_updater::PREVIEW_SESSION_SCHEMA,
+        pr: 7,
+        tested_sha: "e".repeat(40),
+        scope: PreviewScope::Managed,
+        version: "0.1.4".to_owned(),
+        build_id: "build".to_owned(),
+        digest: active.clone(),
+        anchor: Some(anchor.clone()),
+        anchor_channel: None,
+        previous_preview: Some(previous_preview.clone()),
+        entered_at: 1,
+        expires: u64::MAX,
+    });
+
+    store.gc(&state, &[]).expect("gc");
+
+    let kept = entries(&store);
+    assert!(kept.contains(&anchor.to_string()), "{kept:?}");
+    assert!(kept.contains(&previous_preview.to_string()), "{kept:?}");
+    assert!(kept.contains(&active.to_string()), "{kept:?}");
+    assert!(!kept.contains(&unreferenced.to_string()), "{kept:?}");
 }
 
 #[test]

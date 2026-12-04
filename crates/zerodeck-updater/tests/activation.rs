@@ -2701,6 +2701,10 @@ fn update_treats_a_corrupt_current_as_unknown() {
         .env_remove("ZERODECK_UPDATE_METADATA_URL")
         .env_remove("ZERODECK_UPDATE_TARGETS_URL")
         .env_remove("ZERODECK_UPDATE_TRUSTED_ROOT")
+        .env(
+            "ZERODECK_UPDATE_ENV_FILE",
+            "/nonexistent/zerodeck/update.env",
+        )
         .output()
         .expect("run update");
     assert!(!output.status.success());
@@ -2942,6 +2946,10 @@ fn update_sweeps_staging_left_by_a_killed_run() {
         .arg(root)
         .arg("update")
         .env_remove("ZERODECK_UPDATE_METADATA_URL")
+        .env(
+            "ZERODECK_UPDATE_ENV_FILE",
+            "/nonexistent/zerodeck/update.env",
+        )
         .output()
         .expect("run update");
     assert!(!output.status.success());

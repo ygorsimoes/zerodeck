@@ -125,6 +125,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_mode_survives_a_restrictive_umask() {
+        if std::env::var_os("ZERODECK_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "umask 077; ZERODECK_UMASK_CHILD=1 '{}' --exact fs::tests::explicit_mode_survives_a_restrictive_umask",
+                    exe.display()
+                ))
+                .status()
+                .expect("spawn the umask child");
+            assert!(status.success(), "the umask 077 child failed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("zerodeck-umask-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let target = dir.join("public-status.json");
+        atomic_write_mode(&target, b"{}\n", 0o644).expect("write under umask 077");
+        let mode = fs::metadata(&target).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn explicit_mode_replaces_a_narrower_existing_mode() {
         let dir = std::env::temp_dir().join(format!("zerodeck-fs-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create dir");

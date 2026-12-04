@@ -23,6 +23,7 @@ mod state;
 mod steam_integration;
 mod uninstall;
 mod update_check;
+pub mod user_integration;
 
 use std::io;
 use std::path::PathBuf;
@@ -82,12 +83,17 @@ pub use steam_integration::{
     inspect_steam_prerequisite,
 };
 pub use uninstall::{
-    CommandRunner, MANAGED_UNITS, PathBlock, SystemCommandRunner, UninstallOptions,
-    UninstallOutcome, UninstallPlan, execute_uninstall, lock_for_uninstall, plan_uninstall,
+    CommandRunner, MANAGED_UNITS, SystemCommandRunner, UninstallOptions, UninstallOutcome,
+    UninstallPlan, execute_uninstall, lock_for_uninstall, plan_uninstall,
 };
 pub use update_check::{
     is_recordable_failure, record_failure, record_failure_best_effort, record_selection,
     record_selection_best_effort,
+};
+pub use user_integration::{
+    INTEGRATION_SCHEMA, IntegrationRecord, RecordState, RecordedFile, RecordedLink,
+    UserIntegrationOutcome, UserIntegrationPlan, execute_user_integration, inspect_record,
+    plan_user_integration,
 };
 
 /// Errors returned by durable update state and generation operations.

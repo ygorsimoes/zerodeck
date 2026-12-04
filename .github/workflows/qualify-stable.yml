@@ -35,7 +35,8 @@ jobs:
       group: stable-qualification-${{ inputs.tag }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      # A draft release is not readable with contents: read. Qualification only downloads it.
+      contents: write
       attestations: write
       id-token: write
       actions: write

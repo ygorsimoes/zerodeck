@@ -367,7 +367,8 @@ jobs:
       needs.build.outputs.tag != '' &&
       !contains(needs.build.outputs.version, '-')
     permissions:
-      contents: read
+      # Draft releases are only readable with contents: write; the job never mutates the release.
+      contents: write
       attestations: write
       id-token: write
       actions: write

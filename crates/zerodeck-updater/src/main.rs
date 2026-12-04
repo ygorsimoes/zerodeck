@@ -1125,35 +1125,31 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
                 serde_json::json!({
                     "schema": zerodeck_updater::PUBLIC_STATUS_SCHEMA,
                     "available": false,
-                    "detail": "no readable public status snapshot; run `sudo zerodeckctl status` once",
+                    "detail": "no readable public status snapshot; it is refreshed on the next install, update or check",
                 })
             );
         } else {
             println!(
-                "status: unavailable (no readable public snapshot; run `sudo zerodeckctl status` once)"
+                "status: unavailable (no readable public snapshot; it is refreshed on the next install, update or check)"
             );
         }
         return Ok(());
     };
-    let current = fs::read_to_string(root.join("current"))
-        .ok()
-        .and_then(|raw| GenerationId::new(raw.trim()).ok());
     if json {
-        let mut value = serde_json::to_value(&status)?;
-        value["current"] = serde_json::to_value(&current)?;
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
     println!(
         "current: {}",
-        current
+        status
+            .current
             .as_ref()
             .map_or_else(|| "none".to_owned(), ToString::to_string)
     );
     println!(
         "last confirmed: {}",
         status
-            .active
+            .last_confirmed
             .as_ref()
             .map_or_else(|| "none".to_owned(), ToString::to_string)
     );
@@ -1178,10 +1174,48 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         ),
         None => println!("preview: none"),
     }
+    match &status.update {
+        Some(update) => {
+            println!(
+                "last check: {} {} (checked at {})",
+                update.channel,
+                update_outcome_name(update.outcome),
+                update.checked_at
+            );
+            if let Some(version) = &update.available_version {
+                println!("available: {version}");
+            }
+            if let Some(failure) = &update.failure {
+                println!("check failure: {}", update_failure_name(*failure));
+            }
+        }
+        None => println!("last check: none"),
+    }
     println!("quarantine: {}", status.quarantined);
     println!("controller: {}", status.controller_version);
     println!("source: public snapshot; run `sudo zerodeckctl status` for private detail");
     Ok(())
+}
+
+fn update_outcome_name(outcome: zerodeck_protocol::update::UpdateOutcome) -> &'static str {
+    use zerodeck_protocol::update::UpdateOutcome;
+
+    match outcome {
+        UpdateOutcome::UpToDate => "up-to-date",
+        UpdateOutcome::Available => "available",
+        UpdateOutcome::Failed => "failed",
+    }
+}
+
+fn update_failure_name(failure: zerodeck_protocol::update::UpdateCheckFailure) -> &'static str {
+    use zerodeck_protocol::update::UpdateCheckFailure;
+
+    match failure {
+        UpdateCheckFailure::Unreachable => "unreachable",
+        UpdateCheckFailure::Rejected => "rejected",
+        UpdateCheckFailure::Expired => "expired",
+        UpdateCheckFailure::Invalid => "invalid",
+    }
 }
 
 fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
@@ -1830,17 +1864,38 @@ fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
 }
 
 fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
     let mut command = std::process::Command::new("journalctl");
     command.args(journal_arguments(follow, lines));
-    if follow {
-        // `exec` keeps the terminal, Ctrl-C and exit status in the user's shell.
-        let source = command.exec();
-        return Err(UpdateError::Io {
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::inherit());
+    let mut child = command.spawn().map_err(|source| UpdateError::Io {
+        path: PathBuf::from("journalctl"),
+        source,
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| UpdateError::ExternalCommand {
+            program: "journalctl".to_owned(),
+            status: "no readable output".to_owned(),
+        })?;
+    let reader = std::io::BufReader::new(stdout);
+    let stdout_handle = std::io::stdout();
+    let mut output = stdout_handle.lock();
+    for line in reader.lines() {
+        let line = line.map_err(|source| UpdateError::Io {
             path: PathBuf::from("journalctl"),
             source,
-        });
+        })?;
+        writeln!(output, "{}", redact_log_line(&line)).map_err(|source| UpdateError::Io {
+            path: PathBuf::from("stdout"),
+            source,
+        })?;
     }
-    let status = command.status().map_err(|source| UpdateError::Io {
+    let status = child.wait().map_err(|source| UpdateError::Io {
         path: PathBuf::from("journalctl"),
         source,
     })?;
@@ -1851,6 +1906,86 @@ fn run_logs(follow: bool, lines: u16) -> Result<(), UpdateError> {
         program: "journalctl".to_owned(),
         status: format!("{status}; reading the ZeroDeck journal may require the adm group or sudo"),
     })
+}
+
+/// Removes credentials and the sensitive CDP endpoint from one journal line while keeping the
+/// diagnostic text that makes the entry useful.
+fn redact_log_line(line: &str) -> String {
+    let mut redact_next = false;
+    let mut words = Vec::new();
+    for word in line.split_whitespace() {
+        if redact_next {
+            words.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if lower == "bearer" {
+            words.push(word.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if lower.contains("x-decky-auth") {
+            if let Some((prefix, rest)) = word.split_once(':') {
+                if rest.is_empty() {
+                    words.push(format!("{prefix}:"));
+                    redact_next = true;
+                } else {
+                    words.push(format!("{prefix}:<redacted>"));
+                }
+            } else if let Some((prefix, rest)) = word.split_once('=') {
+                words.push(if rest.is_empty() {
+                    format!("{prefix}=")
+                } else {
+                    format!("{prefix}=<redacted>")
+                });
+                if rest.is_empty() {
+                    redact_next = true;
+                }
+            } else {
+                words.push(word.to_owned());
+                redact_next = true;
+            }
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "auth") {
+            words.push(format!("{prefix}=<redacted>"));
+            continue;
+        }
+        if let Some(prefix) = assignment_prefix(word, "token") {
+            words.push(format!("{prefix}=<redacted>"));
+            continue;
+        }
+        if lower.contains("127.0.0.1:8080")
+            || lower.contains("localhost:8080")
+            || lower.contains("[::1]:8080")
+        {
+            words.push("<cdp-endpoint>".to_owned());
+            continue;
+        }
+        words.push(word.to_owned());
+    }
+    words.join(" ")
+}
+
+/// Returns the text up to and including `key=` when the token sets that credential.
+fn assignment_prefix<'a>(word: &'a str, key: &str) -> Option<&'a str> {
+    let lower = word.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(index) = lower[start..].find(key) {
+        let absolute = start + index;
+        let boundary = absolute == 0
+            || lower
+                .as_bytes()
+                .get(absolute - 1)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric());
+        let after = absolute + key.len();
+        if boundary && lower.as_bytes().get(after) == Some(&b'=') {
+            return Some(&word[..after]);
+        }
+        start = after;
+    }
+    None
 }
 
 fn run_steam_preflight(
@@ -2304,6 +2439,20 @@ mod tests {
     use super::apply_waiting_for_lock;
     use super::{EXIT_REQUIRES_START, exit_code};
     use zerodeck_updater::UpdateError;
+
+    #[test]
+    fn log_lines_redact_credentials_and_cdp_endpoints() {
+        let line = "zerodeckd: GET /cef/status?auth=deadbeef X-Decky-Auth: abc123 \
+                    token=supersecret Authorization: Bearer topsecret http://127.0.0.1:8080/json";
+        let redacted = super::redact_log_line(line);
+        for secret in ["deadbeef", "abc123", "supersecret", "topsecret"] {
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+        }
+        assert!(!redacted.contains("127.0.0.1:8080"), "leaked CDP: {redacted}");
+        assert!(redacted.contains("/cef/status"), "dropped the diagnostic: {redacted}");
+        assert!(redacted.contains("<redacted>"), "did not mark redaction: {redacted}");
+        assert!(redacted.contains("<cdp-endpoint>"), "did not mark CDP: {redacted}");
+    }
 
     #[test]
     fn requires_start_has_a_distinct_exit_code() {

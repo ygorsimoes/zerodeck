@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zerodeck_platform::atomic_write_mode;
+use zerodeck_protocol::update::{UpdateCheckFailure, UpdateOutcome};
 
 use crate::state::{PendingTransaction, TransactionPhase, UpdateState};
 use crate::{GenerationId, PreviewSession, UpdateError};
@@ -55,13 +56,30 @@ pub struct PublicPreview {
 pub struct PublicStatus {
     pub schema: u32,
     pub controller_version: String,
-    pub active: Option<GenerationId>,
+    /// The reference the daemon is running, read from `<root>/current`.
+    pub current: Option<GenerationId>,
+    /// The last durable state confirmation.
     pub last_confirmed: Option<GenerationId>,
     pub rollback: Option<GenerationId>,
     pub pending: Option<PublicPending>,
     pub preview: Option<PublicPreview>,
+    /// Result of the most recent signed update check.
+    #[serde(default)]
+    pub update: Option<PublicUpdate>,
     pub quarantined: usize,
     pub updated_at: u64,
+}
+
+/// Public-safe summary of the last signed update check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicUpdate {
+    pub checked_at: u64,
+    pub channel: String,
+    pub outcome: UpdateOutcome,
+    pub available_version: Option<String>,
+    pub available_digest: Option<String>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<UpdateCheckFailure>,
 }
 
 impl PublicStatus {
@@ -71,11 +89,12 @@ impl PublicStatus {
         Self {
             schema: PUBLIC_STATUS_SCHEMA,
             controller_version: env!("CARGO_PKG_VERSION").to_owned(),
-            active: state.last_confirmed.clone(),
+            current: None,
             last_confirmed: state.last_confirmed.clone(),
             rollback: state.rollback_target.clone(),
             pending: state.pending.as_ref().map(public_pending),
             preview: state.preview.as_ref().map(public_preview),
+            update: None,
             quarantined: state.quarantined.len(),
             updated_at: unix_now(),
         }
@@ -143,10 +162,35 @@ pub fn root_public_path(root: &Path) -> PathBuf {
 /// A sidecar failure must not fail the authoritative state transition, but it is reported so a
 /// packaging/permission regression is visible.
 pub fn write_best_effort(state_path: &Path, state: &UpdateState) {
-    let status = PublicStatus::from_state(state);
+    let mut status = PublicStatus::from_state(state);
+    if let Some(root) = state_path.parent().and_then(Path::parent) {
+        status.current = read_current(root);
+        status.update = read_public_update(root);
+    }
     if let Err(error) = write_status(&status, &public_path(state_path)) {
         eprintln!("zerodeckctl: warning: public status could not be written: {error}");
     }
+}
+
+/// Reads the active reference without exposing any other private state.
+fn read_current(root: &Path) -> Option<GenerationId> {
+    fs::read_to_string(root.join("current"))
+        .ok()
+        .and_then(|raw| GenerationId::new(raw.trim()).ok())
+}
+
+/// Reads the last check's public-safe summary; a missing or stale file is simply absent.
+fn read_public_update(root: &Path) -> Option<PublicUpdate> {
+    let status = crate::update_check::check_store(root).read_optional().ok()??;
+    Some(PublicUpdate {
+        checked_at: status.checked_at,
+        channel: status.channel,
+        outcome: status.outcome,
+        available_version: status.available.as_ref().map(|update| update.version.clone()),
+        available_digest: status.available.as_ref().map(|update| update.digest.clone()),
+        valid_until: status.valid_until,
+        failure: status.failure,
+    })
 }
 
 /// Writes the public snapshot to an explicit path.
@@ -181,7 +225,7 @@ pub fn read_status(root: &Path) -> Result<Option<PublicStatus>, UpdateError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PublicStatus, read_status, root_public_path, write_status};
+    use super::{PublicStatus, read_status, root_public_path, write_best_effort, write_status};
     use crate::state::UpdateState;
 
     struct TempRoot(std::path::PathBuf);
@@ -231,5 +275,33 @@ mod tests {
             );
         }
         assert_eq!(read_status(&root.0).expect("read").expect("some"), status);
+    }
+
+    #[test]
+    fn the_public_snapshot_reports_the_reference_and_the_last_check() {
+        let root = TempRoot::new();
+        let current = crate::GenerationId::new("a".repeat(64)).expect("id");
+        std::fs::write(root.0.join("current"), format!("{current}\n")).expect("current");
+        crate::update_check::record_selection(
+            &root.0,
+            crate::catalog::Channel::Stable,
+            None,
+            std::time::SystemTime::now(),
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3_600),
+        )
+        .expect("record check");
+        let state = UpdateState {
+            last_confirmed: Some(current.clone()),
+            ..UpdateState::new()
+        };
+        write_best_effort(&root.0.join("state").join("update.json"), &state);
+
+        let status = read_status(&root.0).expect("read").expect("status");
+        assert_eq!(status.current, Some(current.clone()));
+        assert_eq!(status.last_confirmed, Some(current));
+        let update = status.update.expect("update summary");
+        assert_eq!(update.channel, "stable");
+        assert_eq!(update.outcome, zerodeck_protocol::update::UpdateOutcome::UpToDate);
+        assert_eq!(update.available_version, None);
     }
 }

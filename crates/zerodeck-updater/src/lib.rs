@@ -64,7 +64,7 @@ pub use preview_bundle::{
     verify_preview_bundle,
 };
 pub use public_status::{
-    PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus,
+    PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus, PublicUpdate,
 };
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};

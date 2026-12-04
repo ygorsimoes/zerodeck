@@ -36,11 +36,12 @@ fn status_falls_back_to_the_public_snapshot_when_private_state_is_unreadable() {
     let status = PublicStatus {
         schema: PUBLIC_STATUS_SCHEMA,
         controller_version: "0.1.3".to_owned(),
-        active: Some(generation.clone()),
+        current: Some(generation.clone()),
         last_confirmed: Some(generation.clone()),
         rollback: None,
         pending: None,
         preview: None,
+        update: None,
         quarantined: 0,
         updated_at: 1,
     };
@@ -59,7 +60,7 @@ fn status_falls_back_to_the_public_snapshot_when_private_state_is_unreadable() {
         String::from_utf8_lossy(&output.stderr)
     );
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
-    assert_eq!(document["active"], generation.to_string());
+    assert_eq!(document["current"], generation.to_string());
     assert_eq!(document["controller_version"], "0.1.3");
 }
 
@@ -70,11 +71,12 @@ fn status_uses_the_public_snapshot_when_private_state_is_absent() {
     let status = PublicStatus {
         schema: PUBLIC_STATUS_SCHEMA,
         controller_version: "0.1.3".to_owned(),
-        active: Some(generation.clone()),
+        current: Some(generation.clone()),
         last_confirmed: Some(generation.clone()),
         rollback: None,
         pending: None,
         preview: None,
+        update: None,
         quarantined: 0,
         updated_at: 1,
     };
@@ -86,7 +88,7 @@ fn status_uses_the_public_snapshot_when_private_state_is_absent() {
         .expect("run status");
     assert!(output.status.success());
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
-    assert_eq!(document["active"], generation.to_string());
+    assert_eq!(document["current"], generation.to_string());
 }
 
 #[test]
@@ -98,11 +100,12 @@ fn the_shipped_0700_state_layout_still_allows_public_status() {
     let status = PublicStatus {
         schema: PUBLIC_STATUS_SCHEMA,
         controller_version: "0.1.3".to_owned(),
-        active: Some(generation.clone()),
+        current: Some(generation.clone()),
         last_confirmed: Some(generation.clone()),
         rollback: None,
         pending: None,
         preview: None,
+        update: None,
         quarantined: 0,
         updated_at: 1,
     };
@@ -118,7 +121,7 @@ fn the_shipped_0700_state_layout_still_allows_public_status() {
         String::from_utf8_lossy(&output.stderr)
     );
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
-    assert_eq!(document["active"], generation.to_string());
+    assert_eq!(document["current"], generation.to_string());
 }
 
 #[test]
@@ -182,4 +185,40 @@ fn status_reports_unavailable_without_leaking_private_state() {
     assert!(output.status.success());
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
     assert_eq!(document["available"], false);
+}
+
+#[test]
+fn logs_redact_tokens_and_cdp_endpoints_from_the_journal() {
+    let root = TempRoot::new("logs");
+    let bin = root.0.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let journalctl = bin.join("journalctl");
+    fs::write(
+        &journalctl,
+        "#!/bin/sh\nprintf '%s\\n' 'zerodeckd: GET /cef/status?auth=deadbeef X-Decky-Auth: abc123 token=supersecret http://127.0.0.1:8080/json'\n",
+    )
+    .expect("journalctl");
+    fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["--root", root.0.to_str().expect("path"), "logs", "--lines", "10"])
+        .env("PATH", path)
+        .output()
+        .expect("run logs");
+    assert!(
+        output.status.success(),
+        "logs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for secret in ["deadbeef", "abc123", "supersecret"] {
+        assert!(!stdout.contains(secret), "leaked {secret}: {stdout}");
+    }
+    assert!(!stdout.contains("127.0.0.1:8080"), "leaked CDP: {stdout}");
+    assert!(stdout.contains("/cef/status"), "dropped the diagnostic: {stdout}");
 }

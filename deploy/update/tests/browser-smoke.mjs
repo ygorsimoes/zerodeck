@@ -172,6 +172,11 @@ try {
     'the ZeroDeck panel',
   );
 
+  await waitFor(
+    `!![...document.querySelectorAll('[data-testid="zerodeck-plugin-list"] button')]
+       .find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))`,
+    'the CI Echo UI plugin row',
+  );
   await evaluate(
     `[...document.querySelectorAll('[data-testid="zerodeck-plugin-list"] button')]
        .find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))?.click()`,

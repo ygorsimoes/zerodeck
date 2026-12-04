@@ -689,6 +689,9 @@ impl CefMachine {
     }
 
     fn record_failure(&mut self, reason: String, code: CefReasonCode, now: Instant) {
+        // Keep the underlying failure in the safe-mode reason: "repeated bootstrap failures" alone
+        // sent the operator to the wrong next step during #57 diagnosis.
+        let safe_mode_reason = format!("repeated bootstrap failures; last: {reason}");
         self.failures.push_back(now);
         while self
             .failures
@@ -707,7 +710,7 @@ impl CefMachine {
         self.reason_code = Some(code);
 
         if self.failures.len() >= self.timing.failures_before_safe_mode.max(1) {
-            self.enter_safe_mode("repeated bootstrap failures");
+            self.enter_safe_mode(safe_mode_reason);
             return;
         }
 
@@ -853,6 +856,12 @@ mod tests {
         let safe = machine.status(now);
         assert_eq!(safe.state, Phase::SafeMode.as_str());
         assert_eq!(safe.reason_code.as_deref(), Some("safe_mode"));
+        assert!(
+            safe.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("last: inject failed")),
+            "the last failure must survive safe mode: {safe:?}"
+        );
         assert!(machine.reset_safe_mode(now + Duration::from_secs(4)));
         assert_eq!(machine.status(now).state, Phase::WaitingForSteam.as_str());
         assert!(!machine.reset_safe_mode(now));

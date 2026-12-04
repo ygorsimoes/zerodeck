@@ -30,7 +30,8 @@ An `incompatible` report moves the machine to a distinct `incompatible` phase:
   Discovery distinguishes a refused endpoint (`debugger_unavailable`) from a timeout
   (`debugger_timeout`) and a reachable endpoint with no eligible `GamepadUI` target
   (`no_eligible_context`). `environment.cef_marker` reports the marker's existence separately from
-  the Steam PID and from the debugger connection.
+  the Steam PID and from the debugger connection, and reports `invalid` when the path exists but is
+  not a regular file rather than treating it as enabled.
   `doctor` prints them under `steam integration`, including the top-level reason and a next action
   derived from the code, so a reachable Steam client with an unreachable debugger is not reported
   as merely `waiting_for_steam`.

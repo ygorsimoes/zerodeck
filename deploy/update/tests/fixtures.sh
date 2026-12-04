@@ -99,7 +99,7 @@ fixture_fake_controller() {
 set -euo pipefail
 # Which CLI surface this fake controller exposes. The installer must discover desktop-action
 # capabilities from the installed binary, not from the launcher or channel version (#49).
-capabilities="${FAKE_CONTROLLER_CAPABILITIES-update upgrade update-apply doctor uninstall uninstall-user-home}"
+capabilities="${FAKE_CONTROLLER_CAPABILITIES-update upgrade update-apply doctor uninstall uninstall-user-home steam-preflight}"
 has() { [[ " ${capabilities} " == *" $1 "* ]]; }
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "Usage: zerodeckctl <COMMAND>"
@@ -136,6 +136,42 @@ if [[ "${1:-}" == "uninstall" && "${2:-}" == "--help" ]]; then
     echo "Usage: zerodeckctl uninstall [OPTIONS]"
     echo "      --yes"
     has uninstall-user-home && echo "      --user-home <DIR>"
+    exit 0
+fi
+if [[ "${1:-}" == "steam-preflight" ]]; then
+    has steam-preflight || exit 2
+    shift
+    json=0
+    enable=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)
+                echo "Usage: zerodeckctl steam-preflight [OPTIONS]"
+                echo "      --json"
+                echo "      --enable-marker"
+                exit 0
+                ;;
+            --json) json=1; shift ;;
+            --enable-marker) enable=1; shift ;;
+            --disable-marker) shift ;;
+            --home) shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ -n "${FAKE_CONTROLLER_LOG:-}" ]] && \
+        printf 'steam-preflight enable=%s json=%s\n' "${enable}" "${json}" >>"${FAKE_CONTROLLER_LOG}"
+    prerequisite="${FAKE_STEAM_PREREQUISITE:-marker_absent}"
+    action="observed"
+    if [[ "${enable}" -eq 1 ]]; then
+        action="created"
+        prerequisite="marker_present"
+    fi
+    if [[ "${json}" -eq 1 ]]; then
+        printf '{"schema":1,"action":"%s","prerequisite":"%s","detail":"fixture"}\n' \
+            "${action}" "${prerequisite}"
+    else
+        echo "steam debugging: ${prerequisite} · fixture"
+    fi
     exit 0
 fi
 root=""

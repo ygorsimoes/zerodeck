@@ -2041,6 +2041,9 @@ fn run_steam_preflight(
             zerodeck_updater::SteamPrerequisite::MarkerPresent => {
                 "the marker exists; fully restart Steam if the debugger is unreachable"
             }
+            zerodeck_updater::SteamPrerequisite::MarkerInvalid => {
+                "the marker path exists but is not a regular file; inspect it before enabling CEF debugging"
+            }
             zerodeck_updater::SteamPrerequisite::MarkerAbsent => {
                 "Steam is running and the marker is absent; enabling it requires a Steam restart"
             }

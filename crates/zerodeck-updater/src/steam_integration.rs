@@ -31,6 +31,8 @@ pub enum SteamPrerequisite {
     DebuggerReachable,
     /// A marker already exists (`ZeroDeck` may or may not have created it).
     MarkerPresent,
+    /// The marker path exists but is not a regular file, so it cannot be trusted or replaced.
+    MarkerInvalid,
     /// Steam is running and its marker is absent.
     MarkerAbsent,
     /// Steam is not running and its marker is absent.
@@ -48,6 +50,7 @@ impl SteamPrerequisite {
         match self {
             Self::DebuggerReachable => "debugger_reachable",
             Self::MarkerPresent => "marker_present",
+            Self::MarkerInvalid => "marker_invalid",
             Self::MarkerAbsent => "marker_absent",
             Self::SteamNotRunning => "steam_not_running",
             Self::Ambiguous => "ambiguous",
@@ -125,8 +128,12 @@ fn inspect_with_debugger(home: &Path, debugger_reachable: bool) -> SteamPrerequi
     if debugger_reachable {
         return SteamPrerequisite::DebuggerReachable;
     }
-    if fs::symlink_metadata(root.join(CEF_MARKER)).is_ok() {
-        return SteamPrerequisite::MarkerPresent;
+    match fs::symlink_metadata(root.join(CEF_MARKER)) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            return SteamPrerequisite::MarkerPresent;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return SteamPrerequisite::MarkerInvalid,
     }
     if steam_running(home) {
         SteamPrerequisite::MarkerAbsent
@@ -483,6 +490,30 @@ mod tests {
         assert_eq!(
             inspect_with_debugger(&home.0, false),
             SteamPrerequisite::MarkerPresent
+        );
+    }
+
+    #[test]
+    fn a_directory_at_the_marker_path_is_not_reported_present() {
+        let home = TempHome::new("marker-dir");
+        let root = native_root(&home);
+        fs::create_dir_all(root.join(CEF_MARKER)).expect("directory marker");
+        assert_eq!(
+            inspect_with_debugger(&home.0, false),
+            SteamPrerequisite::MarkerInvalid
+        );
+    }
+
+    #[test]
+    fn a_symlinked_marker_is_not_reported_present() {
+        let home = TempHome::new("marker-link");
+        let root = native_root(&home);
+        let target = home.0.join("elsewhere");
+        fs::write(&target, "").expect("target");
+        std::os::unix::fs::symlink(&target, root.join(CEF_MARKER)).expect("marker link");
+        assert_eq!(
+            inspect_with_debugger(&home.0, false),
+            SteamPrerequisite::MarkerInvalid
         );
     }
 

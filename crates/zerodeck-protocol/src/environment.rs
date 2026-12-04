@@ -29,10 +29,12 @@ pub struct SteamOsRelease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CefMarkerState {
-    /// The marker exists under a detected Steam root.
+    /// The marker exists under a detected Steam root as a regular file.
     Present,
     /// A Steam root exists and the marker does not.
     Absent,
+    /// The marker path exists but is not a regular file (directory, symlink or unreadable).
+    Invalid,
     /// No Steam root could be identified, so the marker cannot be judged.
     #[default]
     Unknown,
@@ -85,6 +87,7 @@ impl SteamEnvironment {
         let debugger = match self.cef_marker {
             CefMarkerState::Present => "CEF debugging enabled",
             CefMarkerState::Absent => "CEF debugging not enabled",
+            CefMarkerState::Invalid => "CEF marker is not a regular file",
             CefMarkerState::Unknown => "CEF debugging unknown",
         };
         format!("{os}; {client}; {debugger}")

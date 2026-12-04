@@ -130,7 +130,8 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
   It is absent on responses from older daemons, so absence means `unknown`. `environment` is
   `{os, client_channel, client_running, cef_marker}`: `os` holds the `os-release` fields (`id`,
   `version_id`, `build_id`, `variant_id`, `release_type`) when readable, `client_channel` is
-  `stable`, `beta`, a raw value or absent, and `cef_marker` is `present`, `absent` or `unknown`.
+  `stable`, `beta`, a raw value or absent, and `cef_marker` is `present`, `absent`, `invalid` (the
+  path exists but is not a regular file) or `unknown`.
   These fields explain the host; they never decide whether the panel can boot, and a refused
   connection is never used to infer that the marker is absent. `/healthz` and `/readyz` keep their
   existing meaning in every state.

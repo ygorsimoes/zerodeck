@@ -103,8 +103,14 @@ fn read_cef_marker(roots: &[PathBuf]) -> CefMarkerState {
             continue;
         }
         root_exists = true;
-        if fs::symlink_metadata(root.join(CEF_MARKER)).is_ok() {
-            return CefMarkerState::Present;
+        match fs::symlink_metadata(root.join(CEF_MARKER)) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                return CefMarkerState::Present;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return CefMarkerState::Invalid,
         }
     }
     if root_exists {
@@ -294,5 +300,26 @@ mod tests {
         let environment = detect_steam_environment(&home.0);
         assert_eq!(environment.cef_marker, CefMarkerState::Present);
         assert!(!environment.client_running);
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_regular_file_is_invalid() {
+        let home = TempDir::new("marker-invalid");
+        let root = home.0.join(".steam/steam");
+        fs::create_dir_all(root.join(".cef-enable-remote-debugging")).expect("directory marker");
+        assert_eq!(
+            detect_steam_environment(&home.0).cef_marker,
+            CefMarkerState::Invalid
+        );
+
+        fs::remove_dir(root.join(".cef-enable-remote-debugging")).expect("remove directory");
+        let target = home.0.join("elsewhere");
+        fs::write(&target, "").expect("target");
+        std::os::unix::fs::symlink(&target, root.join(".cef-enable-remote-debugging"))
+            .expect("marker link");
+        assert_eq!(
+            detect_steam_environment(&home.0).cef_marker,
+            CefMarkerState::Invalid
+        );
     }
 }

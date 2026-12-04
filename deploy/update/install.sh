@@ -583,7 +583,7 @@ install_user_command() {
 # Runs the verified payload's user-facing preflight. The payload predates the subcommand on old
 # Stable releases: print the read-only result and never provision anything in that case.
 steam_preflight() {
-    local controller="${wrapper}/bin/zerodeckctl" output answer
+    local controller="${wrapper}/bin/zerodeckctl" output answer parsed prerequisite detail
     [[ -x "${controller}" ]] || {
         info "this payload has no user-runnable controller; Steam was not changed"
         return 0
@@ -592,13 +592,32 @@ steam_preflight() {
         info "this payload predates the Steam preflight; enable CEF debugging manually if needed"
         return 0
     fi
-    output="$("${controller}" steam-preflight --home "$(target_home)" 2>&1)" || {
+    # Read the structured contract; a payload that only knows the human line falls back below.
+    output="$("${controller}" steam-preflight --home "$(target_home)" --json 2>&1)" || {
         warn "${output:-the Steam preflight failed}; Steam was not changed"
         return 0
     }
-    info "${output}"
-    case "${output}" in
-        *"steam debugging: marker_absent"*|*"steam debugging: steam_not_running"*) ;;
+    parsed="$(printf '%s' "${output}" | python3 -c 'import json, sys
+try:
+    document = json.load(sys.stdin)
+except (json.JSONDecodeError, UnicodeDecodeError):
+    print("")
+else:
+    print(document.get("prerequisite", ""), "|", document.get("detail", ""))')"
+    if [[ -n "${parsed}" ]]; then
+        prerequisite="${parsed%% | *}"
+        detail="${parsed#* | }"
+        info "steam debugging: ${prerequisite} · ${detail}"
+    else
+        prerequisite=""
+        info "${output}"
+        case "${output}" in
+            *"steam debugging: marker_absent"*) prerequisite=marker_absent ;;
+            *"steam debugging: steam_not_running"*) prerequisite=steam_not_running ;;
+        esac
+    fi
+    case "${prerequisite}" in
+        marker_absent|steam_not_running) ;;
         *)
             if [[ "${STEAM_DEBUGGING}" == "yes" ]]; then
                 warn "CEF debugging was requested but cannot be enabled safely: ${output}"

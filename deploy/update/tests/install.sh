@@ -276,6 +276,34 @@ if compgen -G "${tmp}/install-tmp/zerodeck-install.*" >/dev/null; then
     exit 1
 fi
 
+# ── Steam preflight is driven by its JSON contract, not by human text ───────────────────────────
+steam_base="${tmp}/steam-json-base"
+mkdir -p "${steam_base}" "${tmp}/install-tmp-steam"
+export FAKE_CONTROLLER_LOG="${tmp}/steam-controller.log"
+export FAKE_STEAM_PREREQUISITE=marker_absent
+export ZERODECK_TEST_BASE="${steam_base}"
+export ZERODECK_TEST_SUDO_LOG="${tmp}/sudo-steam.log"
+: >"${FAKE_CONTROLLER_LOG}"
+PATH="${tmp}/bin:${PATH}" TMPDIR="${tmp}/install-tmp-steam" \
+ZERODECK_INSTALL_SKIP_PREFLIGHT=1 \
+ZERODECK_INSTALL_APPLICATIONS_DIR="${steam_base}/applications" \
+ZERODECK_INSTALL_USER_BIN_DIR="${steam_base}/user-bin" \
+ZERODECK_INSTALL_CONTROLLER="${steam_base}/usr/local/lib/zerodeck/bin/zerodeckctl" \
+    "${tmp}/install.sh" --allow-http --metadata-url "http://127.0.0.1:${port}" \
+    --targets-url "http://127.0.0.1:${port}" --yes --enable-steam-debugging \
+    >"${tmp}/steam-json.log" 2>&1
+grep -q "steam-preflight enable=1 json=1" "${FAKE_CONTROLLER_LOG}" || {
+    echo "the installer did not act on the Steam preflight JSON" >&2
+    cat "${tmp}/steam-json.log" "${FAKE_CONTROLLER_LOG}" >&2
+    exit 1
+}
+grep -q "Steam CEF debugging is enabled" "${tmp}/steam-json.log" || {
+    echo "the installer did not confirm the opt-in marker creation" >&2
+    cat "${tmp}/steam-json.log" >&2
+    exit 1
+}
+unset FAKE_CONTROLLER_LOG FAKE_STEAM_PREREQUISITE
+
 # ── An older controller gets only the actions it can actually run (#49) ────────────────────────
 # 0.1.1 stages with `update --check`-style `update` and activates with `upgrade --start`; it has no
 # doctor or uninstall. The new launcher must not write actions that fail with "unrecognized

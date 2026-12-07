@@ -1216,9 +1216,10 @@ async fn ordinary_upgrade_leaves_an_intentionally_stopped_service_stopped() {
     harness.set_running(false);
     let catalog_before = harness.catalog_bytes();
 
-    let outcome = enqueue_upgrade(&harness.store, &harness.state, &harness.service, false)
-        .await
-        .expect("stopped upgrade is reported, not activated");
+    let outcome =
+        retry_busy(|| enqueue_upgrade(&harness.store, &harness.state, &harness.service, false))
+            .await
+            .expect("stopped upgrade is reported, not activated");
     assert_eq!(
         outcome,
         UpgradeOutcome::RequiresStart {
@@ -1242,9 +1243,10 @@ async fn ordinary_upgrade_leaves_an_intentionally_stopped_service_stopped() {
     assert_eq!(harness.catalog_bytes(), catalog_before);
     assert!(harness.store.generation_dir(&candidate).is_dir());
 
-    let outcome = enqueue_upgrade(&harness.store, &harness.state, &harness.service, true)
-        .await
-        .expect("--start enqueues the prepared candidate");
+    let outcome =
+        retry_busy(|| enqueue_upgrade(&harness.store, &harness.state, &harness.service, true))
+            .await
+            .expect("--start enqueues the prepared candidate");
     let UpgradeOutcome::Requested { request } = outcome else {
         panic!("expected a durable request");
     };
@@ -1635,9 +1637,10 @@ async fn upgrade_requires_start_for_a_first_install() {
     harness.set_catalog(candidate_release, now() - 10, now() + 3_600);
     harness.set_running(false);
 
-    let outcome = enqueue_upgrade(&harness.store, &harness.state, &harness.service, false)
-        .await
-        .expect("first install without --start is reported");
+    let outcome =
+        retry_busy(|| enqueue_upgrade(&harness.store, &harness.state, &harness.service, false))
+            .await
+            .expect("first install without --start is reported");
     assert_eq!(
         outcome,
         UpgradeOutcome::RequiresStart {
@@ -1926,20 +1929,23 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
     );
     testing.set_running(true);
 
-    let error = enqueue_upgrade(&testing.store, &testing.state, &testing.service, false)
-        .await
-        .expect_err("Stable must not silently accept a Testing selection");
+    let error =
+        retry_busy(|| enqueue_upgrade(&testing.store, &testing.state, &testing.service, false))
+            .await
+            .expect_err("Stable must not silently accept a Testing selection");
     assert!(
         matches!(error, UpdateError::SelectionChannelMismatch { .. }),
         "{error:?}"
     );
-    enqueue_upgrade_with_channel(
-        &testing.store,
-        &testing.state,
-        &testing.service,
-        false,
-        Channel::Testing,
-    )
+    retry_busy(|| {
+        enqueue_upgrade_with_channel(
+            &testing.store,
+            &testing.state,
+            &testing.service,
+            false,
+            Channel::Testing,
+        )
+    })
     .await
     .expect("explicit Testing opt-in matches the persisted selection");
 
@@ -1962,12 +1968,14 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         Channel::Stable,
     );
     stable_with_testing_release.set_running(true);
-    let error = enqueue_upgrade(
-        &stable_with_testing_release.store,
-        &stable_with_testing_release.state,
-        &stable_with_testing_release.service,
-        false,
-    )
+    let error = retry_busy(|| {
+        enqueue_upgrade(
+            &stable_with_testing_release.store,
+            &stable_with_testing_release.state,
+            &stable_with_testing_release.service,
+            false,
+        )
+    })
     .await
     .expect_err("the signed release channel must match the persisted selection");
     assert!(
@@ -1988,12 +1996,14 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
     });
     downgrade.set_catalog(older, now() - 10, now() + 3_600);
     downgrade.set_running(true);
-    let error = enqueue_upgrade(
-        &downgrade.store,
-        &downgrade.state,
-        &downgrade.service,
-        false,
-    )
+    let error = retry_busy(|| {
+        enqueue_upgrade(
+            &downgrade.store,
+            &downgrade.state,
+            &downgrade.service,
+            false,
+        )
+    })
     .await
     .expect_err("a downgrade must be refused");
     assert!(
@@ -2014,7 +2024,7 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
     });
     reuse.set_catalog(same_version, now() - 10, now() + 3_600);
     reuse.set_running(true);
-    let error = enqueue_upgrade(&reuse.store, &reuse.state, &reuse.service, false)
+    let error = retry_busy(|| enqueue_upgrade(&reuse.store, &reuse.state, &reuse.service, false))
         .await
         .expect_err("a reused version with a different digest must be refused");
     assert!(
@@ -2036,9 +2046,10 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
     });
     too_new.set_catalog(release, now() - 10, now() + 3_600);
     too_new.set_running(true);
-    let error = enqueue_upgrade(&too_new.store, &too_new.state, &too_new.service, false)
-        .await
-        .expect_err("min_updater newer than the running crate must be refused");
+    let error =
+        retry_busy(|| enqueue_upgrade(&too_new.store, &too_new.state, &too_new.service, false))
+            .await
+            .expect_err("min_updater newer than the running crate must be refused");
     assert!(
         matches!(error, UpdateError::UpdaterTooOld { .. }),
         "{error:?}"

@@ -27,7 +27,9 @@ defaults:
 
 jobs:
   release-please:
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.tag == '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -40,6 +42,22 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       upload_url: ${{ steps.release.outputs.upload_url }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check whether an unresolved draft blocks a new release PR
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          bash deploy/update/release-please-guard.sh \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "${SHA}" \
+            --event "${EVENT_NAME}"
+
       - name: Run Release Please
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
@@ -47,6 +65,7 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: ${{ steps.guard.outputs.skip_pr }}
 
       # Release Please's `simple` strategy bumps the manifests but has no Cargo.lock updater, so the
       # generated release branch used to fail `cargo --locked`. Synchronize only the local crate

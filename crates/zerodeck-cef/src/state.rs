@@ -602,6 +602,16 @@ impl CefMachine {
             && attempt.websocket_url == websocket_url
             && matches!(self.phase, Phase::Active | Phase::Bootstrapping)
         {
+            if self.phase == Phase::Active {
+                self.reason = None;
+                self.reason_code = None;
+            } else if matches!(
+                self.reason_code,
+                Some(CefReasonCode::DebuggerUnavailable | CefReasonCode::DebuggerTimeout)
+            ) {
+                self.reason = Some("Waiting for ZeroDeck panel mount".to_owned());
+                self.reason_code = Some(CefReasonCode::WaitingForQamMount);
+            }
             self.next_discovery_at = now + self.timing.poll_interval;
             return;
         }
@@ -1350,5 +1360,31 @@ mod tests {
         assert_eq!(status.state, Phase::Backoff.as_str());
         assert_eq!(status.consecutive_failures, 1);
         assert_eq!(status.client.reason.as_deref(), Some("React missing"));
+    }
+
+    #[test]
+    fn active_tab_recovery_clears_transient_discovery_failure_reason() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("confirm active");
+
+        let t1 = now + Duration::from_secs(1);
+        machine.on_discovery_error("connection refused", t1);
+        let degraded = machine.status(t1);
+        assert_eq!(degraded.state, Phase::Active.as_str());
+        assert_eq!(
+            degraded.reason_code.as_deref(),
+            Some("debugger_unavailable")
+        );
+
+        let t2 = now + Duration::from_secs(2);
+        machine.on_tabs(&[tab(&attempt.context)], t2);
+        let recovered = machine.status(t2);
+        assert_eq!(recovered.state, Phase::Active.as_str());
+        assert_eq!(recovered.reason, None);
+        assert_eq!(recovered.reason_code, None);
     }
 }

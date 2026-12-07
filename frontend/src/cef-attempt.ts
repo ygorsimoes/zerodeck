@@ -34,3 +34,24 @@ export function isSuperseded(
 ): boolean {
   return Boolean(owner.attempt && currentAttempt && owner.attempt !== currentAttempt);
 }
+
+/**
+ * Adopts a newer injection attempt delivered via `zerodeck:cef-attempt` when an active mount
+ * survives a daemon restart or heartbeat-loss re-injection. Rejects empty attempts or events
+ * targeting a different CEF context so an unrelated page target cannot hijack this mount.
+ */
+export function adoptCefAttempt(
+  current: CefInjectionInfo,
+  next: Partial<CefInjectionInfo> | undefined,
+): CefInjectionInfo | null {
+  const attempt = next?.attempt?.trim();
+  if (!attempt) return null;
+  if (current.context && next?.context && next.context !== current.context) {
+    return null;
+  }
+  return {
+    instance: next?.instance ?? current.instance,
+    context: next?.context ?? current.context,
+    attempt,
+  };
+}

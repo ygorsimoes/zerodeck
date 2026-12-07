@@ -28,8 +28,9 @@ handoff.
 - `bash`, `python3`, `qemu-system-x86_64`, `qemu-img`, `ssh`, `scp` on the host.
 - An x86_64 Linux image that boots PID 1 as systemd and starts an SSH server. A generic cloud image
   with a known login key is sufficient; UEFI images may need `--firmware` or `--qemu-arg`.
-- A private key accepted by that image. The login user must be root or have passwordless
-  `sudo -n`.
+- A private key accepted by that image. The login user must be the desktop account (for example
+  `deck`), own its home, and have passwordless `sudo -n`. Root logins work only because the harness
+  delegates user-facing steps with `runuser`; CI never logs in as root.
 - Release archives built by `just dist` (or equivalent): the manual archive and the managed
   generation archive must share the same version and build ID.
 - For a real cross-version update, a managed archive from a genuinely newer release. Without it the
@@ -116,18 +117,24 @@ For a pre-change systemd image that already has an old ZeroDeck controller, unit
 ## Scenarios
 
 `vm.sh --profile pr` (used by the PR `vm` job) runs `bootstrap`, `port-collision`,
-`successful-update`, `corrupt-rollback`, `unhealthy-candidate` and `hard-poweroff-during-apply`:
-install, update, offline rollback, unhealthy rollback and one crash recovery. With
-`--candidate-manual` it also ends with `candidate-clean-install`, which proves the PR's own
-bootstrap and controller through the production stdin handoff. `corrupt-rollback` must stay before
-the last two because it restores the baseline generation they start from. The default `full` profile
-adds `sigkill-apply-helper`, `reboot-during-recovery`, `second-recovery`,
-`candidate-clean-install` (when supplied), `uninstall` and `published-installer` (when a bundle is
-supplied); Stable qualification uses the full set. `candidate-clean-install` clears the disposable
-guest root without calling the old controller's `uninstall`, so a baseline that predates that
-subcommand cannot block qualification. `uninstall` then proves the candidate controller removes the
-installation and preserves `~/homebrew` across a reboot. `published-installer` runs last because it
-leaves the signed Stable release installed.
+`successful-update`, `corrupt-rollback`, `unhealthy-candidate`, `hard-poweroff-during-apply` and
+`uninstall`: install, update, offline rollback, unhealthy rollback, one crash recovery and the
+user-facing uninstall contract. With `--candidate-manual` it also runs `candidate-clean-install`
+before `uninstall`, which proves the PR's own bootstrap and controller through the production stdin
+handoff. `corrupt-rollback` must stay before the last three because it restores the baseline
+generation they start from. The default `full` profile adds `sigkill-apply-helper`,
+`reboot-during-recovery`, `second-recovery`, the uninstall reboot proof and `published-installer`
+(when a bundle is supplied); Stable
+qualification uses the full set. `candidate-clean-install` clears the disposable guest root without
+calling the old controller's `uninstall`, so a baseline that predates that subcommand cannot block
+qualification. `uninstall` then proves the candidate controller removes the installation, the
+recorded user integration and the managed units, and preserves `~/homebrew` across a reboot.
+`published-installer` runs last because it leaves the signed Stable release installed.
+
+The user-facing scenarios run as the image's desktop user, never as root: `install.sh` refuses a
+root caller and `zerodeckctl uninstall` only accepts a home owned by the user that invoked `sudo`.
+`vm-ci.sh` provisions that account from cloud-init. A local run with a different SSH login delegates
+to `deck` with `runuser`; a non-root login needs passwordless `sudo -n` for that step.
 
 Each scenario verifies the active `current` digest, the running `zerodeckd` executable under
 `/home/.zerodeck/generations/<digest>/bin/`, `/readyz` version/build ID, a non-empty systemd
@@ -146,8 +153,8 @@ of `current`, `last_confirmed`, absence of a pending transaction, and `zerodeck.
 | `reboot-during-recovery` | A guest reboot while `zerodeck-recovery.service` is running; the next boot reconciles disk state. |
 | `second-recovery` | Repeated boot/after-apply recovery passes do not change `current` or persisted state. |
 | `candidate-clean-install` | The candidate manual's `bootstrap.sh` runs through `bash /dev/stdin` (the exact installer handoff) from a cleared guest root and installs a clean generation. |
-| `published-installer` | The published `install.sh` runs from a loopback copy of the signed Stable manifest and archives in a clean guest, explains a launcher/Stable version difference, and confirms the running identity. |
-| `uninstall` | Managed units, drop-ins, timer enablement, Desktop entries, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
+| `published-installer` | The published `install.sh` runs as the desktop user from a loopback copy of the signed Stable manifest and archives in a clean guest, creates the recorded user integration, explains a launcher/Stable version difference, and confirms the running identity. |
+| `uninstall` | Run through `sudo` as the desktop user: managed units, drop-ins, timer enablement, the recorded Desktop entry and integration record, config and the update root are removed; a retained generation and `~/homebrew` data survive a reboot and no unit returns. |
 
 The reboot scenario gives `zerodeck-recovery.service` a 20 s `ExecStartPre` delay so the watcher can
 observe it `activating`, and overrides the packaged 60 s `TimeoutStartSec` to 180 s: systemd applies

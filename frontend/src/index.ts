@@ -77,12 +77,16 @@ function start(): void {
     }
   }
 
+  let heartbeatInFlight = false;
   async function heartbeatCef(router: WSRouter): Promise<void> {
-    if (!owner.attempt || stopped) return;
+    if (!owner.attempt || stopped || heartbeatInFlight) return;
+    heartbeatInFlight = true;
     try {
       await router.call('zerodeck/cef/heartbeat', { ...owner, qam_ready: qamReady });
     } catch (err: unknown) {
       console.warn('[ZeroDeck] CEF heartbeat failed', err);
+    } finally {
+      heartbeatInFlight = false;
     }
   }
 

@@ -164,16 +164,30 @@ export interface WSRouterOptions {
   reconnectDelayMs?: number;
   /** Upper bound for the exponential reconnect backoff. */
   maxReconnectDelayMs?: number;
+  /** Symmetric jitter ratio `[0, 1]` applied to reconnect backoff delays. Defaults to `0.2`. */
+  reconnectJitterRatio?: number;
+  /** Random generator `[0, 1)` used to jitter reconnect delays (injectable for tests). */
+  random?: () => number;
   /** Timer used to schedule reconnects (injectable for tests). */
   schedule?: (callback: () => void, delayMs: number) => void;
   createSocket?: (url: string) => WebSocketLike;
   /** Fetches a fresh auth token before each reconnect; the daemon issues a new one on restart. */
   refreshAuthToken?: () => Promise<string | AuthInfo>;
   /**
-   * Rejects a call that has not been answered within this many milliseconds. Unset by default,
-   * because plugin methods may legitimately run for a long time.
+   * Rejects a call that has not been answered within this many milliseconds. Defaults to
+   * `30_000` ms (`0` disables the default timeout).
    */
   callTimeoutMs?: number;
+  /**
+   * Per-route timeout overrides in milliseconds (`0` disables the timeout for that route).
+   * Merged onto {@link DEFAULT_ROUTE_TIMEOUTS_MS}.
+   */
+  routeTimeoutsMs?: Record<string, number>;
+  /**
+   * Maximum number of concurrent pending calls kept in memory while active or offline.
+   * Defaults to `256` (`0` disables the limit).
+   */
+  maxPendingCalls?: number;
   /** Called after a connection opens and pending frames have been flushed. */
   onOpen?: () => void;
   /**
@@ -206,6 +220,18 @@ interface PendingCall<T> {
 }
 
 const WS_OPEN = 1;
+const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_ADMIN_CALL_TIMEOUT_MS = 600_000;
+const DEFAULT_MAX_PENDING_CALLS = 256;
+const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
+
+export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
+  'loader/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
+  'utilities/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
+  'loader/uninstall_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
+  'zerodeck/cef/confirm': 15_000,
+  'zerodeck/cef/heartbeat': 10_000,
+};
 
 export class WSRouter {
   private runningCalls = new Map<number, PendingCall<unknown>>();
@@ -215,13 +241,17 @@ export class WSRouter {
   private readonly baseUrl: string;
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
+  private readonly reconnectJitterRatio: number;
+  private readonly random: () => number;
   private readonly schedule: (callback: () => void, delayMs: number) => void;
   private reconnectAttempts = 0;
   private stopped = false;
   private lastAuth: string | AuthInfo = '';
   private readonly createSocket: (url: string) => WebSocketLike;
   private readonly refreshAuthToken?: () => Promise<string | AuthInfo>;
-  private readonly callTimeoutMs?: number;
+  private readonly callTimeoutMs: number;
+  private readonly routeTimeoutsMs: Record<string, number>;
+  private readonly maxPendingCalls: number;
   private readonly onOpen?: () => void;
   readonly sessionId: string;
 
@@ -230,6 +260,9 @@ export class WSRouter {
     this.baseUrl = options.baseUrl ?? 'ws://127.0.0.1:1337';
     this.reconnectDelayMs = options.reconnectDelayMs ?? 1000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
+    const rawRatio = options.reconnectJitterRatio ?? DEFAULT_RECONNECT_JITTER_RATIO;
+    this.reconnectJitterRatio = Math.min(1, Math.max(0, rawRatio));
+    this.random = options.random ?? Math.random;
     this.schedule =
       options.schedule ??
       ((callback, delayMs) => {
@@ -238,7 +271,12 @@ export class WSRouter {
     this.createSocket =
       options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.refreshAuthToken = options.refreshAuthToken;
-    this.callTimeoutMs = options.callTimeoutMs;
+    this.callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+    this.routeTimeoutsMs = {
+      ...DEFAULT_ROUTE_TIMEOUTS_MS,
+      ...options.routeTimeoutsMs,
+    };
+    this.maxPendingCalls = options.maxPendingCalls ?? DEFAULT_MAX_PENDING_CALLS;
     this.onOpen = options.onOpen;
   }
 
@@ -340,10 +378,13 @@ export class WSRouter {
 
   private scheduleReconnect(): void {
     if (this.stopped) return;
-    const delayMs = Math.min(
+    const baseDelayMs = Math.min(
       this.reconnectDelayMs * 2 ** this.reconnectAttempts,
       this.maxReconnectDelayMs,
     );
+    const factor =
+      this.reconnectJitterRatio > 0 ? 1 + (this.random() * 2 - 1) * this.reconnectJitterRatio : 1;
+    const delayMs = Math.max(0, Math.round(baseDelayMs * factor));
     this.reconnectAttempts += 1;
     this.schedule(() => {
       void this.reconnect(this.lastAuth);
@@ -366,11 +407,23 @@ export class WSRouter {
     await this.connect(info.token, info.capabilities.includes(FULL_SYNC_AT_MOST_ONCE));
   }
 
+  private timeoutForRoute(route: string): number | undefined {
+    const raw = Object.hasOwn(this.routeTimeoutsMs, route)
+      ? this.routeTimeoutsMs[route]
+      : this.callTimeoutMs;
+    return raw > 0 ? raw : undefined;
+  }
+
   call<Args extends unknown[] = [], Return = void>(route: string, ...args: Args): Promise<Return> {
     // A stopped router belongs to a CEF attempt that was replaced. Never queue work for it: a
     // pending call would hang forever instead of letting the caller abort its teardown path.
     if (this.stopped) {
       return Promise.reject(new Error('WebSocket router stopped'));
+    }
+    if (this.maxPendingCalls > 0 && this.runningCalls.size >= this.maxPendingCalls) {
+      return Promise.reject(
+        new Error(`Too many pending WebSocket calls (limit ${this.maxPendingCalls})`),
+      );
     }
     const id = ++this.reqId;
     const message: CallMessage = {
@@ -380,6 +433,7 @@ export class WSRouter {
       id,
     };
 
+    const timeoutMs = this.timeoutForRoute(route);
     return new Promise<Return>((resolve, reject) => {
       const pending: PendingCall<unknown> = {
         resolve: resolve as (value: unknown) => void,
@@ -387,13 +441,13 @@ export class WSRouter {
         message,
         sent: false,
       };
-      if (this.callTimeoutMs !== undefined) {
-        const timeoutMs = this.callTimeoutMs;
+      if (timeoutMs !== undefined) {
         pending.timer = setTimeout(() => {
           if (this.runningCalls.delete(id)) {
             reject(new Error(`Call ${route} (#${id}) timed out after ${timeoutMs}ms`));
           }
         }, timeoutMs);
+        (pending.timer as unknown as { unref?: () => void }).unref?.();
       }
       this.runningCalls.set(id, pending);
       try {

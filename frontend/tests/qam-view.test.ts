@@ -197,7 +197,7 @@ test('the ZeroDeck area works without plugins and reports the last check', () =>
   assert.doesNotMatch(html, /No plugins installed/);
 });
 
-test('diagnostics report SteamOS, the Steam client and an unsupported ESM client', () => {
+test('diagnostics report SteamOS, the Steam client and an ESM client without false error', () => {
   const html = renderToStaticMarkup(
     createElement(QamView, {
       ...baseProps,
@@ -220,6 +220,21 @@ test('diagnostics report SteamOS, the Steam client and an unsupported ESM client
   assert.match(html, /Depuração CEF: desativada/);
   assert.match(html, /Integração Steam: active · esm/);
   assert.match(html, /ES modules nativos/);
+  assert.doesNotMatch(html, /class="zerodeck-qam-error"/);
+  assert.match(html, /button\[aria-selected="true"\]/);
+  assert.doesNotMatch(html, /button\[aria-pressed="true"\]/);
+
+  const errored = renderToStaticMarkup(
+    createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab: 'system',
+      plugins: [],
+      steamStrategy: 'esm',
+      steamBootstrapError: 'React missing from ESM',
+    }),
+  );
+  assert.match(errored, /<p class="zerodeck-qam-error">React missing from ESM<\/p>/);
 });
 
 test('an invalid CEF marker is reported as invalid, not unknown', () => {

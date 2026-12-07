@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
@@ -71,6 +71,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
   const opener = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
 
   useEffect(
     () => props.loader.subscribe(() => setRevision((revision) => revision + 1)),
@@ -109,7 +110,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   useEffect(() => {
     const onToggle = () => togglePanel();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closePanel();
+      if (event.key === 'Escape' && open) closePanel();
     };
     window.addEventListener('zerodeck:qam-toggle', onToggle);
     window.addEventListener('keydown', onKeyDown);
@@ -117,13 +118,16 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       window.removeEventListener('zerodeck:qam-toggle', onToggle);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [togglePanel, closePanel]);
+  }, [open, togglePanel, closePanel]);
 
   useEffect(() => {
     if (open) {
+      wasOpen.current = true;
       document.getElementById('zerodeck-qam-panel')?.focus?.();
       return;
     }
+    if (!wasOpen.current) return;
+    wasOpen.current = false;
     // Restore whatever had focus before opening. When that was the panel's own toggle, React has
     // already unmounted it, so fall back to the freshly mounted toggle.
     const previous = opener.current;
@@ -261,7 +265,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
-  return QamView({
+  return createElement(QamView, {
     open,
     plugins,
     selected,

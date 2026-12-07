@@ -68,12 +68,15 @@ jobs:
           skip-github-pull-request: ${{ steps.guard.outputs.skip_pr }}
 
       # Release Please's `simple` strategy bumps the manifests but has no Cargo.lock updater, so the
-      # generated release branch used to fail `cargo --locked`. Synchronize only the local crate
-      # versions in both lockfiles, on the bot branch only, after the action pushed it. The push
-      # must use a real token: a GITHUB_TOKEN push would not start CI for the updated head.
-      - name: Synchronize Rust lockfiles on the release branch
+      # generated release branch used to fail `cargo --locked`, and `bootstrap-sha` would stay at
+      # an older release if left static. Synchronize local crate versions in both lockfiles plus
+      # `bootstrap-sha` on the bot branch only, after the action pushed it. The push must use a real
+      # token: a GITHUB_TOKEN push would not start CI for the updated head.
+      - name: Synchronize Rust lockfiles and bootstrap SHA on the release branch
+        if: steps.guard.outputs.skip_pr != 'true'
         env:
           BRANCH: release-please--branches--main
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           HAS_SYNC_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
           SYNC_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
         run: |
@@ -83,26 +86,32 @@ jobs:
             echo "no release branch to synchronize"
             exit 0
           fi
-          git clone --quiet --depth 1 --branch "${BRANCH}" "${remote}" release-pr
-          python3 release-pr/deploy/update/tests/release-versions.py sync release-pr
+          work_dir="${RUNNER_TEMP}/release-pr"
+          rm -rf "${work_dir}"
+          trap 'rm -rf "${work_dir}"' EXIT
+          git clone --quiet --depth 1 --branch "${BRANCH}" "${remote}" "${work_dir}"
+          python3 "${work_dir}/deploy/update/tests/release-versions.py" sync "${work_dir}"
           # Never push a branch whose manifests still disagree with its lockfiles: the release PR
           # would fail the required checks again, exactly when the fix is supposed to prevent it.
-          python3 release-pr/deploy/update/tests/release-versions.py check release-pr
-          if git -C release-pr diff --quiet; then
-            echo "release lockfiles already synchronized"
+          python3 "${work_dir}/deploy/update/tests/release-versions.py" check "${work_dir}"
+          bash deploy/update/sync-release-bootstrap.sh \
+            --repo "${GITHUB_REPOSITORY}" \
+            --config "${work_dir}/release-please-config.json"
+          git -C "${work_dir}" add Cargo.lock fuzz/Cargo.lock release-please-config.json
+          if git -C "${work_dir}" diff --cached --quiet; then
+            echo "release branch lockfiles and bootstrap-sha already synchronized"
             exit 0
           fi
           if [[ "${HAS_SYNC_TOKEN}" != "true" ]]; then
-            echo "error: the release branch needs lockfile synchronization but RELEASE_PLEASE_TOKEN is unset" >&2
+            echo "error: the release branch needs metadata synchronization but RELEASE_PLEASE_TOKEN is unset" >&2
             echo "a GITHUB_TOKEN push would not run CI for the updated release commit" >&2
             exit 1
           fi
-          git -C release-pr config user.name "github-actions[bot]"
-          git -C release-pr config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C release-pr add Cargo.lock fuzz/Cargo.lock
-          git -C release-pr commit --quiet -m "chore(release): synchronize Rust lockfiles"
+          git -C "${work_dir}" config user.name "github-actions[bot]"
+          git -C "${work_dir}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "${work_dir}" commit --quiet -m "chore(release): synchronize Rust lockfiles and bootstrap SHA"
           auth="$(printf 'x-access-token:%s' "${SYNC_TOKEN}" | base64 | tr -d '\n')"
-          git -C release-pr -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+          git -C "${work_dir}" -c http.extraheader="AUTHORIZATION: basic ${auth}" \
             push --quiet origin "HEAD:${BRANCH}"
 
   build:
@@ -426,6 +435,7 @@ jobs:
     permissions:
       contents: write
       attestations: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -451,6 +461,13 @@ jobs:
           bash deploy/update/publish-release.sh \
             --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
             --tag "${TAG}" --dist dist --publish
+      - name: Refresh Release Please PR after publication
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Best-effort wakeup so commits merged during qualification open the next release PR
+          # immediately; publication has already succeeded and must not fail if dispatch is throttled.
+          gh workflow run release-please.yml --repo "${GITHUB_REPOSITORY}" --ref main || true
 
   image-aliases:
     name: Tag the published image by digest

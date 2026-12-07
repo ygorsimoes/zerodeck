@@ -1097,6 +1097,20 @@ mod tests {
                 .0
         }
 
+        async fn connect_session(
+            addr: SocketAddr,
+            token: &str,
+            session: &str,
+        ) -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        > {
+            let url = format!("ws://{addr}/ws?auth={token}&session={session}");
+            tokio_tungstenite::connect_async(url)
+                .await
+                .expect("ws connect session")
+                .0
+        }
+
         /// Reads frames until the server closes the connection; panics if it stays open for 2s.
         async fn assert_server_closes<S>(ws: &mut S)
         where
@@ -1845,6 +1859,152 @@ mod tests {
                 started.elapsed() >= Duration::from_millis(200),
                 "the global slot must serialize the two calls"
             );
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn http_call_plugin_method_shares_global_call_slots() {
+            let dir = std::env::temp_dir().join(format!("zd-srv-http-slot-{}", uuid::Uuid::new_v4()));
+            let (_frontend, mgr) = super::seed_static_and_plugin_routes(&dir);
+            let cfg = ServerConfig {
+                ws_max_in_flight_calls_global: 1,
+                rpc_timeout: Duration::from_millis(60),
+                ..ServerConfig::default()
+            };
+            let state = AppState::builder(cfg)
+                .manager(mgr)
+                .build()
+                .expect("build app state");
+            let token = state.csrf_token().to_owned();
+            // Exhaust the sole global call slot; an HTTP /methods/call_plugin_method call must
+            // block on global_call_slots and time out with 504 rather than bypassing the limit.
+            let _held = state
+                .global_call_slots()
+                .try_acquire_owned()
+                .expect("hold sole global slot");
+            let app = super::build_router(state);
+
+            let res = tower::ServiceExt::oneshot(
+                app,
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/methods/call_plugin_method")
+                    .header("Host", "127.0.0.1:1337")
+                    .header("X-Decky-Auth", token)
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({
+                            "plugin_name": "Demo",
+                            "method_name": "ping",
+                            "args": []
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+            assert_eq!(
+                res.status(),
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "HTTP /methods/call_plugin_method must respect global_call_slots"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_waiter_does_not_consume_semaphore_slots() {
+            let config = ServerConfig {
+                ws_max_in_flight_calls: 2,
+                ws_max_in_flight_calls_global: 2,
+                rpc_timeout: Duration::from_secs(10),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let session = "waiter-slot-session";
+            let mut ws1 = connect_session(addr, &token, session).await;
+            let mut ws2 = connect_session(addr, &token, session).await;
+
+            // Start 1 slow call (takes 1 of 2 global/local slots for 350ms).
+            ws1.send(Message::Text(slow_call(1, 350).to_string().into()))
+                .await
+                .expect("send slow call");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Replay the in-flight call twice via FULL_SYNC on ws2: waiters must NOT hold the
+            // remaining semaphore slot, so a fresh ping on ws3 must complete immediately.
+            let sync = json!({
+                "type": 4,
+                "messages": [slow_call(1, 350), slow_call(1, 350)]
+            });
+            ws2.send(Message::Text(sync.to_string().into()))
+                .await
+                .expect("send full_sync");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let ping_start = std::time::Instant::now();
+            let mut ws3 = connect_session(addr, &token, "ping-session").await;
+            ws3.send(Message::Text(
+                json!({ "type": 0, "id": 99, "route": "utilities/ping", "args": [] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send ping");
+            let ping_reply = next_text_frame(&mut ws3).await;
+            assert_eq!(ping_reply["result"], json!("pong"));
+            assert!(
+                ping_start.elapsed() < Duration::from_millis(180),
+                "FULL_SYNC waiters blocked global slots (elapsed {:?})",
+                ping_start.elapsed()
+            );
+
+            let _ = next_text_frame(&mut ws1).await;
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_waiter_receives_call_timeout_error_on_leader_timeout() {
+            let config = ServerConfig {
+                rpc_timeout: Duration::from_millis(150),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let session = "leader-timeout-session";
+            let mut ws1 = connect_session(addr, &token, session).await;
+            let mut ws2 = connect_session(addr, &token, session).await;
+
+            ws1.send(Message::Text(slow_call(1, 500).to_string().into()))
+                .await
+                .expect("send slow call");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            ws2.send(Message::Text(
+                json!({ "type": 4, "messages": [slow_call(1, 500)] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send full_sync waiter");
+
+            let f1 = next_text_frame(&mut ws1).await;
+            let f2 = next_text_frame(&mut ws2).await;
+            assert_eq!(f1["type"], json!(-1));
+            assert_eq!(f1["error"]["name"], json!("CallTimeoutError"));
+            assert_eq!(
+                f2["type"],
+                json!(-1),
+                "waiter must receive CallTimeoutError, not Discard: {f2}"
+            );
+            assert_eq!(f2["error"]["name"], json!("CallTimeoutError"));
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);

@@ -152,6 +152,13 @@ pub enum CoreError {
     /// Debug hot-reload watcher failed.
     #[error("debug watcher error: {0}")]
     Watcher(String),
+
+    /// Another administrative operation is already active for the same plugin target.
+    #[error("administrative operation `{operation_id}` is already running for `{target}`")]
+    OperationConflict {
+        target: String,
+        operation_id: uuid::Uuid,
+    },
 }
 
 impl CoreError {

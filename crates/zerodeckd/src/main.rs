@@ -688,10 +688,15 @@ async fn run_daemon(
     if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
         warn!(error = %error, "failed to notify systemd that the daemon is ready");
     }
-    let serve_result = serve(listener, state, shutdown_signal())
+    let serve_result = serve(listener, state.clone(), shutdown_signal())
         .await
         .context("serve HTTP/WS");
 
+    state.begin_shutdown();
+    let _ = state.wait_for_tasks(Duration::from_secs(5)).await;
+    if !manager.wait_for_operations(Duration::from_secs(10)).await {
+        warn!("daemon shutting down with active plugin administrative operations still running");
+    }
     if let Some(runtime) = cef_runtime.take() {
         runtime.handle.shutdown().await;
         runtime.persistence.abort();

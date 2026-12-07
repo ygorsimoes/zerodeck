@@ -63,6 +63,9 @@ pub(crate) fn core_error_to_ws(id: u64, err: CoreError) -> WsServerMessage {
         CoreError::DuplicatePluginName { .. } => {
             ws_error(id, "DuplicatePluginNameError", err.to_string(), None)
         }
+        CoreError::OperationConflict { .. } => {
+            ws_error(id, "OperationConflictError", err.to_string(), None)
+        }
         CoreError::Host(HostError::InvalidMethodName(method)) => ws_error(
             id,
             "PermissionError",

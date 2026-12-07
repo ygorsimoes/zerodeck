@@ -90,6 +90,11 @@ pub(crate) async fn handle_ws_socket(state: AppState, mut socket: WebSocket, sco
     let (outbox, mut outbound) = mpsc::channel::<WsServerMessage>(64);
     let mut plugin_events = state.subscribe_plugin_events();
     let mut loader_events = state.subscribe_loader_events();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
 
     let mut keepalive = tokio::time::interval(state.config().ws_ping_interval);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -138,6 +143,12 @@ pub(crate) async fn handle_ws_socket(state: AppState, mut socket: WebSocket, sco
                 }
                 awaiting_pong = true;
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            },
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             },
@@ -276,7 +287,9 @@ fn spawn_ws_call(
     let call_id = call.id;
     let route = call.route.clone();
     let send_timeout = state.config().rpc_timeout.min(Duration::from_secs(10));
+    let task_guard = state.track_task();
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let _pending = pending;
         // Acquire execution slots only when this task becomes the cache leader so joined
         // `FULL_SYNC` waiters or cached hits never tie up concurrency permits.

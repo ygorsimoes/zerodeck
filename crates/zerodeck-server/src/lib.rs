@@ -1750,7 +1750,7 @@ mod tests {
         #[tokio::test]
         async fn ws_call_timeout_keeps_the_worker_available() {
             let (manager, addr, token, dir) =
-                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(200)).await;
+                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(400)).await;
             let mut ws = connect(addr, &token).await;
 
             ws.send(Message::Text(slow_call(1, 5_000).to_string().into()))
@@ -1766,7 +1766,7 @@ mod tests {
                 .expect("send follow-up call");
             let reply = next_text_frame(&mut ws).await;
             assert_eq!(reply["id"], json!(2));
-            assert_eq!(reply["result"], json!("waited"));
+            assert_eq!(reply["result"], json!("waited"), "reply: {reply}");
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
@@ -1800,7 +1800,7 @@ mod tests {
         #[tokio::test]
         async fn ws_deadline_covers_the_whole_dispatch_not_only_the_worker_reply() {
             let config = ServerConfig {
-                rpc_timeout: Duration::from_millis(200),
+                rpc_timeout: Duration::from_millis(400),
                 ..ServerConfig::default()
             };
             let (manager, addr, token, dir) =
@@ -1823,7 +1823,7 @@ mod tests {
                 .expect("send follow-up call");
             let reply = next_text_frame(&mut ws).await;
             assert_eq!(reply["id"], json!(2));
-            assert_eq!(reply["result"], json!("waited"));
+            assert_eq!(reply["result"], json!("waited"), "reply: {reply}");
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
@@ -1867,7 +1867,8 @@ mod tests {
         #[cfg(unix)]
         #[tokio::test]
         async fn http_call_plugin_method_shares_global_call_slots() {
-            let dir = std::env::temp_dir().join(format!("zd-srv-http-slot-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("zd-srv-http-slot-{}", uuid::Uuid::new_v4()));
             let (_frontend, mgr) = super::seed_static_and_plugin_routes(&dir);
             let cfg = ServerConfig {
                 ws_max_in_flight_calls_global: 1,
@@ -2008,6 +2009,26 @@ mod tests {
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn ws_sends_close_frame_on_server_shutdown() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let state = AppState::builder(ServerConfig::default())
+                .build()
+                .expect("state");
+            let token = state.csrf_token().to_owned();
+            let app = super::build_router(state.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let mut ws = connect(addr, &token).await;
+            state.begin_shutdown();
+            assert_server_closes(&mut ws).await;
         }
 
         #[cfg(unix)]

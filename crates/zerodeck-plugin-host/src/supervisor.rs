@@ -1306,46 +1306,7 @@ async fn spawn_native_worker(
         }
     };
 
-    let accepted = tokio::time::timeout(ctx.config.startup_timeout, listener.accept()).await;
-    let stream = match accepted {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(source)) => {
-            kill_child_and_wait(&mut child).await;
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(HostError::ProcessIo {
-                plugin: plugin_name,
-                source,
-            });
-        }
-        Err(_) => {
-            kill_child_and_wait(&mut child).await;
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(HostError::StartupTimeout);
-        }
-    };
-    let cred = match stream.peer_cred() {
-        Ok(cred) => cred,
-        Err(source) => {
-            kill_child_and_wait(&mut child).await;
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(HostError::ProcessIo {
-                plugin: plugin_name,
-                source,
-            });
-        }
-    };
-    let expected_uid = if current_process_identity().euid == 0
-        && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
-    {
-        ctx.host_user.uid
-    } else {
-        current_process_identity().uid
-    };
-    if let Err(err) = validate_native_peer_uid(&plugin_name, cred.uid(), expected_uid) {
-        kill_child_and_wait(&mut child).await;
-        let _ = std::fs::remove_file(&socket_path);
-        return Err(err);
-    }
+    let stream = accept_verified_native_socket(&listener, ctx, &mut child, &socket_path).await?;
     tokio::time::sleep(NATIVE_READINESS_WINDOW).await;
     match child.try_wait() {
         Ok(None) => {}
@@ -1373,6 +1334,56 @@ async fn spawn_native_worker(
     info!(plugin = %plugin_name, "native plugin worker connected");
 
     Ok(wire_worker_io(ctx, child, stream, true, Some(socket_path)))
+}
+
+#[cfg(unix)]
+async fn accept_verified_native_socket(
+    listener: &tokio::net::UnixListener,
+    ctx: &SupervisorTaskCtx,
+    child: &mut tokio::process::Child,
+    socket_path: &Path,
+) -> Result<tokio::net::UnixStream, HostError> {
+    let plugin_name = &ctx.spec.manifest.name;
+    let stream = match tokio::time::timeout(ctx.config.startup_timeout, listener.accept()).await {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(source)) => {
+            kill_child_and_wait(child).await;
+            let _ = std::fs::remove_file(socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name.clone(),
+                source,
+            });
+        }
+        Err(_) => {
+            kill_child_and_wait(child).await;
+            let _ = std::fs::remove_file(socket_path);
+            return Err(HostError::StartupTimeout);
+        }
+    };
+    let cred = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(source) => {
+            kill_child_and_wait(child).await;
+            let _ = std::fs::remove_file(socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name.clone(),
+                source,
+            });
+        }
+    };
+    let expected_uid = if current_process_identity().euid == 0
+        && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
+    {
+        ctx.host_user.uid
+    } else {
+        current_process_identity().uid
+    };
+    if let Err(err) = validate_native_peer_uid(plugin_name, cred.uid(), expected_uid) {
+        kill_child_and_wait(child).await;
+        let _ = std::fs::remove_file(socket_path);
+        return Err(err);
+    }
+    Ok(stream)
 }
 
 #[cfg(unix)]

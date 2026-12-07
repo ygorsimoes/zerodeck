@@ -33,6 +33,12 @@ test('adoptCefAttempt accepts a newer attempt for the same context', () => {
     adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-1', attempt: 'att-2' }),
     { instance: 'inst-2', context: 'ctx-1', attempt: 'att-2' },
   );
-  assert.equal(adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-2', attempt: 'att-2' }), null);
-  assert.equal(adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-1', attempt: '' }), null);
+  assert.equal(
+    adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-2', attempt: 'att-2' }),
+    null,
+  );
+  assert.equal(
+    adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-1', attempt: '' }),
+    null,
+  );
 });

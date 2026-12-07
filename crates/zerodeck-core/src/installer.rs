@@ -1434,22 +1434,17 @@ async fn download_to_file(
     let mut file = File::create(path).map_err(io_err)?;
     let mut hasher = Sha256::new();
     let mut written: usize = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        if err.is_timeout() {
-            CoreError::HttpTimeout(format!(
-                "timed out reading response body from `{url}`: {err}"
-            ))
-        } else {
-            CoreError::HttpRequest(format!("failed reading response body from `{url}`: {err}"))
-        }
-    })? {
+    let idle_timeout = client.policy().response_timeout();
+    read_body_with_timeout(&mut response, idle_timeout, url, |chunk| {
         if chunk.len() > max_bytes.saturating_sub(written) {
             return Err(CoreError::DownloadSizeExceeded { max_bytes });
         }
-        file.write_all(&chunk).map_err(io_err)?;
-        hasher.update(&chunk);
+        file.write_all(chunk).map_err(io_err)?;
+        hasher.update(chunk);
         written += chunk.len();
-    }
+        Ok(())
+    })
+    .await?;
     file.sync_all().map_err(io_err)?;
     Ok(hex::encode(hasher.finalize()))
 }
@@ -1489,23 +1484,52 @@ async fn download_bounded_bytes(
         .and_then(|len| usize::try_from(len).ok())
         .map_or(0, |len| len.min(max_bytes).min(1024 * 1024));
     let mut buf = Vec::with_capacity(cap);
+    let idle_timeout = client.policy().response_timeout();
 
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        if err.is_timeout() {
-            CoreError::HttpTimeout(format!(
-                "timed out reading response body from `{url}`: {err}"
-            ))
-        } else {
-            CoreError::HttpRequest(format!("failed reading response body from `{url}`: {err}"))
-        }
-    })? {
+    read_body_with_timeout(&mut response, idle_timeout, url, |chunk| {
         if chunk.len() > max_bytes.saturating_sub(buf.len()) {
             return Err(CoreError::DownloadSizeExceeded { max_bytes });
         }
-        buf.extend_from_slice(&chunk);
-    }
+        buf.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
 
     Ok(buf)
+}
+
+async fn read_body_with_timeout(
+    response: &mut reqwest::Response,
+    idle_timeout: Option<std::time::Duration>,
+    url: &str,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    loop {
+        let next = if let Some(timeout) = idle_timeout {
+            tokio::time::timeout(timeout, response.chunk())
+                .await
+                .map_err(|_| {
+                    CoreError::HttpTimeout(format!(
+                        "timed out reading response body from `{url}` after {timeout:?}"
+                    ))
+                })?
+        } else {
+            response.chunk().await
+        };
+        let chunk = next.map_err(|err| {
+            if err.is_timeout() {
+                CoreError::HttpTimeout(format!(
+                    "timed out reading response body from `{url}`: {err}"
+                ))
+            } else {
+                CoreError::HttpRequest(format!("failed reading response body from `{url}`: {err}"))
+            }
+        })?;
+        let Some(chunk) = chunk else {
+            return Ok(());
+        };
+        on_chunk(&chunk)?;
+    }
 }
 
 fn unwrap_extracted_plugin(

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -82,7 +83,14 @@ pub async fn handle_fetch(
     )
     .await
     {
-        Ok(upstream) => stream_upstream_response(upstream),
+        Ok(upstream) => {
+            let idle_timeout = state
+                .http_client()
+                .policy()
+                .response_timeout()
+                .unwrap_or(state.config().fetch_response_timeout);
+            stream_upstream_response(upstream, idle_timeout)
+        }
         Err(CoreError::HttpPolicy(msg)) => (StatusCode::FORBIDDEN, msg).into_response(),
         Err(CoreError::HttpTimeout(msg)) => (StatusCode::GATEWAY_TIMEOUT, msg).into_response(),
         Err(CoreError::HttpRequest(msg)) => (StatusCode::BAD_GATEWAY, msg).into_response(),
@@ -172,7 +180,7 @@ fn is_blocked_translated_header(lower_name: &str) -> bool {
     HOP_BY_HOP_HEADERS.contains(&lower_name) || BLOCKED_TRANSLATED_HEADERS.contains(&lower_name)
 }
 
-fn stream_upstream_response(upstream: reqwest::Response) -> Response {
+fn stream_upstream_response(upstream: reqwest::Response, idle_timeout: Duration) -> Response {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let conn_tokens = connection_token_set_reqwest(upstream.headers());
@@ -197,8 +205,32 @@ fn stream_upstream_response(upstream: reqwest::Response) -> Response {
     }
 
     builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(Body::from_stream(chunk_timeout_stream(
+            upstream,
+            idle_timeout,
+        )))
         .unwrap_or_else(|err| (StatusCode::BAD_GATEWAY, err.to_string()).into_response())
+}
+
+fn chunk_timeout_stream(
+    upstream: reqwest::Response,
+    idle_timeout: Duration,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    futures_util::stream::unfold(Some(upstream), move |state| async move {
+        let mut resp = state?;
+        match tokio::time::timeout(idle_timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => Some((Ok(chunk), Some(resp))),
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => Some((Err(std::io::Error::other(err)), None)),
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("upstream response body stalled for {idle_timeout:?}"),
+                )),
+                None,
+            )),
+        }
+    })
 }
 
 fn connection_token_set_reqwest(headers: &ReqwestHeaderMap) -> HashSet<String> {

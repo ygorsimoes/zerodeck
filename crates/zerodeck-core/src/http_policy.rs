@@ -1,6 +1,6 @@
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,7 +105,7 @@ impl OutboundHttpPolicy {
         }
     }
 
-    /// Configures optional connect and total response timeouts applied when building HTTP clients.
+    /// Configures optional connect and response-header / per-chunk idle timeouts.
     #[must_use]
     pub fn with_timeouts(
         mut self,
@@ -115,6 +115,12 @@ impl OutboundHttpPolicy {
         self.connect_timeout = connect_timeout;
         self.response_timeout = response_timeout;
         self
+    }
+
+    /// Configured response-header / per-chunk idle timeout, if any.
+    #[must_use]
+    pub fn response_timeout(&self) -> Option<Duration> {
+        self.response_timeout
     }
 
     /// Configures a `User-Agent` header applied when building HTTP clients.
@@ -142,9 +148,6 @@ impl OutboundHttpPolicy {
             }));
         if let Some(connect) = self.connect_timeout {
             builder = builder.connect_timeout(connect);
-        }
-        if let Some(response) = self.response_timeout {
-            builder = builder.timeout(response);
         }
         if let Some(user_agent) = &self.user_agent {
             builder = builder.user_agent(user_agent);
@@ -202,6 +205,13 @@ impl OutboundHttpPolicy {
                 "invalid redirect target `{location}` from `{current}`: {err}"
             ))
         })?;
+        if current.scheme().eq_ignore_ascii_case("https")
+            && resolved.scheme().eq_ignore_ascii_case("http")
+        {
+            return Err(CoreError::HttpPolicy(format!(
+                "blocked HTTPS downgrade redirect from `{current}` to `{resolved}`"
+            )));
+        }
         self.validate_parsed_url(&resolved)?;
         Ok(resolved)
     }
@@ -285,6 +295,15 @@ impl OutboundHttpPolicy {
                 if v6.is_multicast() {
                     return Err(CoreError::HttpPolicy(format!(
                         "blocked multicast address `{v6}`"
+                    )));
+                }
+                // AWS IPv6 EC2 Instance Metadata Service (`fd00:ec2::254`) sits inside ULA `fc00::/7`,
+                // which is otherwise allowed for local LAN plugin backends.
+                const AWS_IPV6_IMDS: Ipv6Addr =
+                    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+                if v6 == AWS_IPV6_IMDS {
+                    return Err(CoreError::HttpPolicy(format!(
+                        "blocked cloud metadata address `{v6}`"
                     )));
                 }
                 Ok(())
@@ -422,7 +441,19 @@ pub async fn send_checked_request(
             req_builder = req_builder.body(req_body);
         }
 
-        let response = req_builder.send().await.map_err(|err| {
+        let send_fut = req_builder.send();
+        let send_res = if let Some(timeout) = policy.response_timeout() {
+            tokio::time::timeout(timeout, send_fut)
+                .await
+                .map_err(|_| {
+                    CoreError::HttpTimeout(format!(
+                        "request to `{current_url}` timed out awaiting response headers after {timeout:?}"
+                    ))
+                })?
+        } else {
+            send_fut.await
+        };
+        let response = send_res.map_err(|err| {
             if let Some(msg) = extract_dns_policy_block(&err) {
                 CoreError::HttpPolicy(msg)
             } else if err.is_timeout() {

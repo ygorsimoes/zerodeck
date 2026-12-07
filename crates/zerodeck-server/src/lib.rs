@@ -810,6 +810,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_proxy_streams_past_response_timeout_when_chunks_stay_active() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind streaming upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                for chunk in ["chunk1-", "chunk2-", "chunk3-", "chunk4"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let timeout = std::time::Duration::from_millis(160);
+        let policy = zerodeck_core::OutboundHttpPolicy::for_loopback_ports_for_testing(vec![port])
+            .with_timeouts(None, Some(timeout));
+        let client = zerodeck_core::CheckedHttpClient::new(policy).expect("checked client");
+        let cfg = ServerConfig {
+            fetch_response_timeout: timeout,
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(cfg)
+            .http_client(client)
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fetch?fetch_url=http://127.0.0.1:{port}/stream"))
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("fetch req"),
+            )
+            .await
+            .expect("fetch resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("steady streaming body must not be killed by header timeout");
+        assert_eq!(&body[..], b"chunk1-chunk2-chunk3-chunk4");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_proxy_aborts_stream_when_upstream_stalls_between_chunks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let _ = sock.write_all(b"4\r\nlate\r\n0\r\n\r\n").await;
+            }
+        });
+
+        let timeout = std::time::Duration::from_millis(120);
+        let policy = zerodeck_core::OutboundHttpPolicy::for_loopback_ports_for_testing(vec![port])
+            .with_timeouts(None, Some(timeout));
+        let client = zerodeck_core::CheckedHttpClient::new(policy).expect("checked client");
+        let cfg = ServerConfig {
+            fetch_response_timeout: timeout,
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(cfg)
+            .http_client(client)
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let started = std::time::Instant::now();
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fetch?fetch_url=http://127.0.0.1:{port}/stall"))
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("fetch req"),
+            )
+            .await
+            .expect("fetch resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = axum::body::to_bytes(resp.into_body(), 1024).await;
+        assert!(
+            body_res.is_err(),
+            "stalled chunk stream must fail instead of returning truncated OK body"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "idle chunk timeout must abort before stalled upstream wakes"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn fetch_proxy_maps_connection_refused_to_502() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();

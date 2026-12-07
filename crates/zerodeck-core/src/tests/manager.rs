@@ -1095,7 +1095,10 @@ async fn plugin_manager_tracks_and_conflicts_concurrent_admin_operations() {
     assert!(!manager.wait_for_operations(Duration::from_millis(20)).await);
     drop(other);
     drop(guard);
-    assert!(manager.active_operations().is_empty());
+    assert_eq!(
+        manager.active_operations(),
+        Vec::<crate::AdminOperationInfo>::new()
+    );
     assert!(manager.wait_for_operations(Duration::from_millis(50)).await);
 
     manager.shutdown_all().await;

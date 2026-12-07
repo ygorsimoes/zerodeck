@@ -266,6 +266,10 @@ impl OutboundHttpPolicy {
         match ip {
             IpAddr::V4(v4) => self.validate_ipv4(v4, port),
             IpAddr::V6(v6) => {
+                // AWS IPv6 EC2 Instance Metadata Service (`fd00:ec2::254`) sits inside ULA `fc00::/7`,
+                // which is otherwise allowed for local LAN plugin backends.
+                const AWS_IPV6_IMDS: Ipv6Addr =
+                    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
                 if let Some(mapped) = v6.to_ipv4_mapped() {
                     return self.validate_ipv4(mapped, port);
                 }
@@ -297,10 +301,6 @@ impl OutboundHttpPolicy {
                         "blocked multicast address `{v6}`"
                     )));
                 }
-                // AWS IPv6 EC2 Instance Metadata Service (`fd00:ec2::254`) sits inside ULA `fc00::/7`,
-                // which is otherwise allowed for local LAN plugin backends.
-                const AWS_IPV6_IMDS: Ipv6Addr =
-                    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
                 if v6 == AWS_IPV6_IMDS {
                     return Err(CoreError::HttpPolicy(format!(
                         "blocked cloud metadata address `{v6}`"

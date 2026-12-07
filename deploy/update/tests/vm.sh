@@ -369,18 +369,22 @@ start_qemu() {
 }
 
 wait_ssh() {
-    local deadline=$((SECONDS + boot_timeout))
+    local started=${SECONDS} deadline
+    deadline=$((started + boot_timeout))
     log "waiting for SSH on 127.0.0.1:${ssh_port} (timeout ${boot_timeout}s)"
     while (( SECONDS < deadline )); do
         if ! qemu_alive; then
             tail -n 60 "${work}/logs/qemu.log" >&2 || true
             die "QEMU exited before SSH became reachable"
         fi
-        if "${ssh_bin}" "${ssh_opts[@]}" "${ssh_user}@127.0.0.1" true </dev/null >/dev/null 2>&1; then
-            log "SSH is reachable"
+        # The QEMU forward may accept TCP before sshd starts. Keep probes short while
+        # leaving the longer timeout for actual guest commands and file transfers.
+        if "${ssh_bin}" -o ConnectTimeout=4 "${ssh_opts[@]}" "${ssh_user}@127.0.0.1" true \
+            </dev/null >/dev/null 2>&1; then
+            log "SSH is reachable after $((SECONDS - started))s"
             return 0
         fi
-        sleep 2
+        sleep 1
     done
     tail -n 80 "${work}/logs/console.log" >&2 || true
     die "timed out waiting for SSH after ${boot_timeout}s"
@@ -2239,6 +2243,7 @@ SCRIPT
         cat "${tmp}/fake-guest-failure.log" >&2
         exit 1
     }
+    grep -Eq 'SSH is reachable after [0-9]+s' "${tmp}/fake-guest-failure.log"
     local managed_scp_line managed_scp_destination managed_scp_path generation
     managed_scp_line="$(grep '\.managed\.tar\.gz' "${VM_SELFTEST_LOG}.scp" | tail -n 1 || true)"
     [[ -n "${managed_scp_line}" ]] || {

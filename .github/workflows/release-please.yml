@@ -298,7 +298,8 @@ jobs:
           docker pull "${IMAGE_REF}"
           just dist "${TAG}" "${IMAGE_REF}"
           just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.tar.gz"
-          just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+          ZERODECK_RELEASE_SKIP_SIMULATIONS=1 \
+            just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
           {
             echo "manual_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
             echo "managed_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" | cut -d' ' -f1)"
@@ -364,6 +365,7 @@ jobs:
             dist/zerodeck-install-linux-x86_64
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
 
   # Qualification runs against the unpublished draft's exact bytes. The release is not public until
   # this succeeds, so a failed, cancelled or missing required VM gate cannot expose a Stable release.

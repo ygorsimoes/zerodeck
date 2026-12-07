@@ -44,7 +44,8 @@ if [[ -n "${ZERODECK_VM_WORK_DIR:-}" ]]; then
     work_dir_args=(--work-dir "${ZERODECK_VM_WORK_DIR}")
 fi
 
-curl --fail --silent --show-error --location --retry 3 --output "${work}/base.qcow2" "${IMAGE_URL}"
+curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 \
+    --retry 3 --retry-max-time 120 --output "${work}/base.qcow2" "${IMAGE_URL}"
 printf '%s  %s\n' "${IMAGE_SHA256}" "${work}/base.qcow2" | sha256sum --check --status || {
     echo "error: the downloaded Arch image does not match its pinned SHA-256" >&2
     exit 1

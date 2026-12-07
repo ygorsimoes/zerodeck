@@ -18,10 +18,16 @@ SteamOS-specific behavior is validated on a real device only if someone chooses 
 itself is exercised without QEMU by `vm.sh --self-test`.
 
 CI splits the inputs: the required `docker` job uploads the exact PR package (smoke-tested, with
-`SHA256SUMS.txt`) and the parallel `vm-baseline` job uploads an older `v0.0.0` fixture. The `vm`
-job checks both manifests, confirms the candidate build identity, installs the baseline, updates to
+`SHA256SUMS.txt`). The parallel `vm-baseline` job packages a `v0.0.0` fixture from the PR's base
+commit so PRs targeting the same revision can reuse Docker layers. The `vm` job checks both
+manifests, confirms the candidate build identity, installs the baseline, and updates to
 the PR artifact, and then runs the candidate's own manual/bootstrap through the production stdin
 handoff.
+
+The VM job summary reports the time to the first SSH connection and to SSH after each reboot,
+alongside the per-scenario timings. On failure the job retains the gate output and the available
+QEMU and guest logs. The image download uses bounded retries and verifies the pinned SHA-256
+before starting QEMU.
 
 ## Requirements
 

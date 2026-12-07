@@ -291,6 +291,17 @@ dist-managed tag image="zerodeck:runtime":
 check-runtime tag image="zerodeck:runtime":
     just _check-runtime "{{ tag }}" "{{ image }}"
 
+# Export only the browser test assets using the runtime build's pinned frontend dependencies.
+[group('runtime')]
+[positional-arguments]
+build-browser-harness out_dir:
+    just _build-browser-harness "$1"
+
+[private]
+[positional-arguments]
+_build-browser-harness out_dir:
+    docker buildx build --target browser-harness --output "type=local,dest=$1" .
+
 # Validate the exact bytes of a release archive, its checksums and the failure/retry boundaries
 [group('runtime')]
 test-release-package archive:

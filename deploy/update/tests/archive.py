@@ -349,7 +349,7 @@ def copy_members(
 def mutate(source: Path, destination: Path, kind: str, mode: str) -> None:
     handle, members = open_archive(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, "w:gz") as output:
+    with handle, tarfile.open(destination, "w:gz", compresslevel=1) as output:
         if kind == "missing-release":
             prefix = next(iter({name.split("/", 1)[0] for name in members}))
             drop = {"release.json"} if mode == "managed" else {f"{prefix}/release.json"}
@@ -422,7 +422,6 @@ def mutate(source: Path, destination: Path, kind: str, mode: str) -> None:
             copy_members(handle, output, members, extra=extra)
         else:
             fail(f"unknown mutation: {kind}")
-    handle.close()
 
 
 def main(argv: list[str]) -> int:

@@ -111,7 +111,7 @@ RUN CARGO_HOME=/usr/local/cargo rustup toolchain install nightly --profile minim
     && rm -rf /tmp/cargo-install
 USER dev
 
-FROM node AS frontend-builder
+FROM node AS frontend-source
 ARG PNPM_VERSION
 WORKDIR /app
 RUN npm install -g "pnpm@${PNPM_VERSION}"
@@ -120,7 +120,15 @@ COPY frontend/package.json frontend/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
 COPY frontend/ frontend/
+
+FROM frontend-source AS frontend-builder
 RUN pnpm --dir frontend build
+
+FROM frontend-source AS browser-harness-builder
+RUN pnpm --dir frontend build:e2e
+
+FROM scratch AS browser-harness
+COPY --from=browser-harness-builder /app/frontend/dist-e2e/harness.js /app/frontend/e2e/e2e.html /
 
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
 ARG TARGETARCH

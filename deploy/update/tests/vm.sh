@@ -66,6 +66,8 @@ scp_opts=()
 results=()
 last_invocation_id=""
 image_source_digest=""
+# The desktop user owns `~` and the plugin home; the user-facing scenarios run as this account.
+desktop_user="deck"
 
 usage() {
     cat >&2 <<EOF
@@ -80,7 +82,9 @@ Required:
   --managed PATH            Managed generation archive for the same release.
 
 Optional:
-  --ssh-user USER           SSH login user (default: root; uses sudo -n otherwise).
+  --ssh-user USER           SSH login user (default: root; uses sudo -n otherwise). User-facing
+                            scenarios run as the desktop user `deck`; a root login delegates with
+                            runuser so the installer and uninstaller see a real desktop account.
   --candidate PATH          Managed archive for a genuinely newer release. If omitted the harness
                             repacks the installed generation with a different digest and the same
                             release identity; that proves apply/rollback but not a version upgrade.
@@ -111,8 +115,9 @@ Optional:
   --drive-cache MODE        QEMU drive cache mode (default: none, for crash tests).
   --boot-timeout SECONDS    Wait for SSH after boot (default: ${boot_timeout}).
   --scenario-timeout SEC    Per-recovery wait (default: ${scenario_timeout}).
-  --profile pr|full         Scenario set: `pr` keeps the merge-gating subset, `full` runs every
-                            recovery scenario (default: ${profile}).
+  --profile pr|recovery|full
+                            `pr` checks the lifecycle in one boot, `recovery` adds unhealthy
+                            rollback and hard power loss, `full` runs every case (default: ${profile}).
   --qemu-arg ARG            Extra QEMU argument, repeated as one argv element.
   --keep-work               Keep the default temporary work directory.
   --self-test               Run fake-qemu/fake-SSH harness tests (no image needed).
@@ -365,18 +370,22 @@ start_qemu() {
 }
 
 wait_ssh() {
-    local deadline=$((SECONDS + boot_timeout))
+    local started=${SECONDS} deadline
+    deadline=$((started + boot_timeout))
     log "waiting for SSH on 127.0.0.1:${ssh_port} (timeout ${boot_timeout}s)"
     while (( SECONDS < deadline )); do
         if ! qemu_alive; then
             tail -n 60 "${work}/logs/qemu.log" >&2 || true
             die "QEMU exited before SSH became reachable"
         fi
-        if "${ssh_bin}" "${ssh_opts[@]}" "${ssh_user}@127.0.0.1" true </dev/null >/dev/null 2>&1; then
-            log "SSH is reachable"
+        # The QEMU forward may accept TCP before sshd starts. Keep probes short while
+        # leaving the longer timeout for actual guest commands and file transfers.
+        if "${ssh_bin}" -o ConnectTimeout=4 "${ssh_opts[@]}" "${ssh_user}@127.0.0.1" true \
+            </dev/null >/dev/null 2>&1; then
+            log "SSH is reachable after $((SECONDS - started))s"
             return 0
         fi
-        sleep 2
+        sleep 1
     done
     tail -n 80 "${work}/logs/console.log" >&2 || true
     die "timed out waiting for SSH after ${boot_timeout}s"
@@ -429,6 +438,27 @@ guest_root_script() {
     else
         guest_script_impl "sudo -n " "$@"
     fi
+}
+
+# CI logs in as the desktop user. Local runs can delegate from root or a sudo-enabled login.
+desktop_prefix() {
+    if [[ "${ssh_user}" == "${desktop_user}" ]]; then
+        return 0
+    fi
+    if [[ "${ssh_user}" != "root" ]]; then
+        printf 'sudo -n '
+    fi
+    printf 'runuser -u %s -- ' "${desktop_user}"
+}
+
+desktop_cmd() {
+    local quoted
+    printf -v quoted '%q ' "$@"
+    "${ssh_bin}" "${ssh_opts[@]}" "${ssh_user}@127.0.0.1" "$(desktop_prefix)${quoted}"
+}
+
+desktop_script() {
+    guest_script_impl "$(desktop_prefix)" "$@"
 }
 
 upload() {
@@ -504,8 +534,10 @@ cleanup() {
 }
 
 guest_preflight() {
-    guest_root_script <<'SCRIPT'
+    guest_root_script <<'SCRIPT' "${desktop_user}" "${ssh_user}"
 set -euo pipefail
+desktop_user="$1"
+ssh_user="$2"
 [[ "$(ps -p 1 -o comm= 2>/dev/null)" == "systemd" ]] || {
     echo "guest: PID 1 is not systemd" >&2
     exit 1
@@ -516,16 +548,27 @@ for tool in python3 systemctl sha256sum; do
         exit 1
     }
 done
+if [[ "${ssh_user}" != "${desktop_user}" ]]; then
+    command -v runuser >/dev/null 2>&1 || {
+        echo "guest: the SSH login needs runuser to delegate to ${desktop_user}" >&2
+        exit 1
+    }
+fi
+if ! id "${desktop_user}" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash "${desktop_user}"
+fi
+uid="$(id -u "${desktop_user}")"
+[[ "$(stat -c %u /home/deck)" == "${uid}" ]] || {
+    echo "guest: /home/deck must be owned by ${desktop_user}" >&2
+    exit 1
+}
 mkdir -p /home/deck/homebrew/services /home/deck/homebrew/plugins
-if ! id deck >/dev/null 2>&1; then
-    if command -v useradd >/dev/null 2>&1; then
-        useradd --create-home --shell /bin/bash deck 2>/dev/null || true
-    fi
-fi
-if id deck >/dev/null 2>&1; then
-    chown -R deck:deck /home/deck/homebrew 2>/dev/null || true
-fi
+chown -R "${uid}:$(id -g "${desktop_user}")" /home/deck/homebrew
 chmod 0755 /home/deck/homebrew
+# Local disposable images may need the same sudo access cloud-init grants the CI user.
+if [[ "${ssh_user}" != "${desktop_user}" ]]; then
+    (umask 0227; printf '%s ALL=(ALL) NOPASSWD:ALL\n' "${desktop_user}" >/etc/sudoers.d/90-zerodeck-vm)
+fi
 printf 'guest: systemd, python3, and /home/deck/homebrew are ready\n'
 SCRIPT
 }
@@ -1443,16 +1486,21 @@ rm -f /etc/systemd/system/zerodeck.service \
 rm -rf /etc/systemd/system/zerodeck.service.d /etc/zerodeck
 systemctl daemon-reload
 if [[ -e /home/.zerodeck ]]; then
-    mv /home/.zerodeck "/home/.zerodeck.removed-$(date +%s)-${RANDOM}"
+    mv /home/.zerodeck "/home/.zerodeck-vm-baseline-$(date +%s)-${RANDOM}"
 fi
 test ! -e /home/.zerodeck
-mkdir -p /home/deck/homebrew/plugins/keep-me
-printf 'keep\n' >/home/deck/homebrew/plugins/keep-me/data
+SCRIPT
+    # Plugin data belongs to the desktop user, like the rest of `~/homebrew`; a root-owned fixture
+    # would make the user-level uninstall and installer runs fail on permissions instead of behavior.
+    desktop_script <<'SCRIPT'
+set -euo pipefail
+mkdir -p "${HOME}/homebrew/plugins/keep-me"
+printf 'keep\n' >"${HOME}/homebrew/plugins/keep-me/data"
 SCRIPT
 }
 
 scenario_published_installer() {
-    log "scenario: published installer installs the signed Stable release"
+    log "scenario: published installer installs the signed Stable release as the desktop user"
     guest_root_script <<'SCRIPT'
 set -euo pipefail
 # The preceding uninstall scenario leaves a clean root. Never remove the installed Stable
@@ -1462,7 +1510,13 @@ test -f /home/deck/homebrew/plugins/keep-me/data
 SCRIPT
     tar -czf "${work}/installer-bundle.tar.gz" -C "${installer_bundle}" .
     upload "${work}/installer-bundle.tar.gz" "${guest_dir}/installer-bundle.tar.gz"
-    guest_root_script <<'SCRIPT' "${guest_dir}" "${installer_stable_tag}" "${installer_tag}"
+    # The installer refuses to run as root: it must write the user-level command, Desktop entries and
+    # integration record as the desktop user, and escalate only for the verified host transaction.
+    local bundle_dir
+    bundle_dir="$(desktop_cmd mktemp -d "${DEFAULT_GUEST_DIR_PREFIX}.installer.XXXXXX" </dev/null)"
+    guest_root_cmd cat "${guest_dir}/installer-bundle.tar.gz" | \
+        desktop_cmd bash -c 'cat >"$1/installer-bundle.tar.gz"' bash "${bundle_dir}"
+    desktop_script <<'SCRIPT' "${bundle_dir}" "${installer_stable_tag}" "${installer_tag}"
 set -euo pipefail
 dir="$1"
 stable_tag="$2"
@@ -1481,7 +1535,7 @@ PY
 )"
 python3 -m http.server "${port}" --bind 127.0.0.1 >server.log 2>&1 &
 server_pid=$!
-trap 'kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true' EXIT
+trap 'kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true; rm -rf -- "${dir}"' EXIT
 bound=0
 for _ in {1..100}; do
     if python3 - "${port}" <<'PY' 2>/dev/null
@@ -1502,9 +1556,12 @@ for tool in curl openssl sha256sum; do
         exit 1
     }
 done
-output="$(ZERODECK_INSTALL_ALLOW_ROOT=1 bash install.sh --allow-http \
+if ! output="$(bash install.sh --allow-http \
     --metadata-url "http://127.0.0.1:${port}/metadata" \
-    --targets-url "http://127.0.0.1:${port}/targets" --yes 2>&1)"
+    --targets-url "http://127.0.0.1:${port}/targets" --yes 2>&1)"; then
+    printf '%s\n' "${output}" >&2
+    exit 1
+fi
 printf '%s\n' "${output}"
 grep -q "is installed" <<<"${output}" || {
     echo "the published installer did not report success" >&2
@@ -1516,6 +1573,10 @@ if [[ "${installer_tag}" != "${stable_tag}" ]]; then
         exit 1
     }
 fi
+# The real installer records what it created under the user's home, and that record is what makes
+# the user-level uninstall possible later.
+test -f "${HOME}/.local/state/zerodeck/install-integration.json"
+test -L "${HOME}/.local/bin/zerodeck"
 SCRIPT
     verify_guest "${installer_managed_digest}" "${installer_version}" "${installer_build}" \
         "published-installer"
@@ -1526,29 +1587,80 @@ SCRIPT
 }
 
 scenario_uninstall() {
-    log "scenario: managed uninstall preserves user data and does not return after reboot"
+    log "scenario: managed uninstall preserves the active generation and user data"
+    local active_digest
+    active_digest="$(guest_root_cmd cat /home/.zerodeck/current)"
+    # Create the user-level artifacts and their integration record exactly as the desktop user does,
+    # then uninstall through `sudo`, so SUDO_UID is that user and the ownership guard is exercised.
+    desktop_script <<'SCRIPT'
+set -euo pipefail
+home="${HOME}"
+mkdir -p "${home}/homebrew/plugins/keep-me" "${home}/.local/share/applications" \
+    "${home}/.local/state/zerodeck"
+printf 'keep\n' >"${home}/homebrew/plugins/keep-me/data"
+entry="${home}/.local/share/applications/zerodeck-update.desktop"
+printf '[Desktop Entry]\nType=Application\nName=Update ZeroDeck\nExec=/home/.zerodeck/bin/zerodeckctl update\nTerminal=true\n' \
+    >"${entry}"
+python3 - "${entry}" "${home}" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+entry, home = sys.argv[1:3]
+digest = hashlib.sha256(open(entry, "rb").read()).hexdigest()
+record = {
+    "schema": 2,
+    "user": os.environ.get("USER", "deck"),
+    "home": os.path.realpath(home),
+    "links": [],
+    "shell_files": [],
+    "desktop_entries": [{"path": entry, "sha256": digest, "created": True}],
+}
+path = os.path.join(home, ".local", "state", "zerodeck", "install-integration.json")
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(record, handle, indent=2)
+    handle.write("\n")
+PY
+SCRIPT
     guest_root_script <<'SCRIPT'
 set -euo pipefail
-mkdir -p /home/deck/homebrew/plugins/keep-me
-printf 'keep\n' >/home/deck/homebrew/plugins/keep-me/data
 systemctl enable --now zerodeck-check.timer
-mkdir -p /etc/systemd/system/zerodeck.service.d /home/deck/.local/share/applications
+mkdir -p /etc/systemd/system/zerodeck.service.d
 printf '[Service]\nEnvironment=ZERODECK_SAFE_MODE=1\n' \
     >/etc/systemd/system/zerodeck.service.d/safe.conf
-touch /home/deck/.local/share/applications/zerodeck-update.desktop
-/home/.zerodeck/bin/zerodeckctl uninstall --yes
+SCRIPT
+    desktop_script <<'SCRIPT'
+set -euo pipefail
+sudo -n /home/.zerodeck/bin/zerodeckctl uninstall --yes
+SCRIPT
+    guest_root_script <<'SCRIPT' "${active_digest}"
+set -euo pipefail
 test ! -e /home/.zerodeck
 test ! -e /etc/systemd/system/zerodeck.service
 test ! -e /etc/systemd/system/zerodeck.service.d
 test ! -e /etc/systemd/system/timers.target.wants/zerodeck-check.timer
 test ! -e /home/deck/.local/share/applications/zerodeck-update.desktop
-test -f /home/deck/homebrew/plugins/keep-me/data
-compgen -G '/home/.zerodeck.removed-*' >/dev/null
+test ! -e /home/deck/.local/state/zerodeck/install-integration.json
+test "$(cat /home/deck/homebrew/plugins/keep-me/data)" = keep
+found=0
+for retained in /home/.zerodeck.removed-*; do
+    if [[ -f "${retained}/current" && "$(cat "${retained}/current")" == "$1" && \
+          -x "${retained}/generations/$1/bin/zerodeckd" ]]; then
+        found=1
+        break
+    fi
+done
+[[ "${found}" == 1 ]] || { echo "uninstall did not retain the active generation $1" >&2; exit 1; }
 if systemctl is-active --quiet zerodeck.service; then
     echo "zerodeck.service is still active after uninstall" >&2
     exit 1
 fi
 SCRIPT
+    if [[ "${profile}" != "full" ]]; then
+        # The short profiles check uninstall in the current boot. The full profile also reboots.
+        return 0
+    fi
     guest_root_cmd systemctl reboot >/dev/null 2>&1 || true
     wait_ssh_down
     wait_ssh
@@ -1576,31 +1688,29 @@ run_scenario() {
     results+=("PASS ${name} (${elapsed}s)")
 }
 
-# `pr` keeps the merge-gating subset: install, update, offline rollback, unhealthy rollback and one
-# crash recovery. The full set (release qualification) adds the remaining recovery and idempotence
-# scenarios.
+# PRs exercise the ordinary lifecycle in one boot. Main adds automatic recovery and Stable
+# qualification runs every scenario against the exact release archives.
 run_profile_scenarios() {
     run_scenario "bootstrap" scenario_bootstrap
     run_scenario "port-collision" scenario_port_collision
     run_scenario "successful-update" scenario_successful_update
     # Restores the baseline generation, which the unhealthy and crash scenarios assume.
     run_scenario "corrupt-rollback" scenario_corrupt_rollback
-    run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
-    run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
+    if [[ "${profile}" != "pr" ]]; then
+        run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
+        run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
+    fi
     if [[ "${profile}" == "full" ]]; then
         run_scenario "sigkill-apply-helper" scenario_sigkill_apply
         run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
         run_scenario "second-recovery" scenario_second_recovery
-        if [[ -n "${candidate_manual}" ]]; then
-            run_scenario "candidate-clean-install" scenario_candidate_clean_install
-        fi
-        run_scenario "uninstall" scenario_uninstall
-        if [[ -n "${installer_bundle}" ]]; then
-            run_scenario "published-installer" scenario_published_installer
-        fi
-    elif [[ -n "${candidate_manual}" ]]; then
-        # PR gate: exercise the candidate's own bootstrap/controller after the rollback scenarios.
+    fi
+    if [[ -n "${candidate_manual}" ]]; then
         run_scenario "candidate-clean-install" scenario_candidate_clean_install
+    fi
+    run_scenario "uninstall" scenario_uninstall
+    if [[ "${profile}" == "full" && -n "${installer_bundle}" ]]; then
+        run_scenario "published-installer" scenario_published_installer
     fi
 }
 
@@ -1784,8 +1894,8 @@ main() {
         *) die "--mode must be auto, clean or convert" ;;
     esac
     case "${profile}" in
-        pr|full) ;;
-        *) die "--profile must be pr or full" ;;
+        pr|recovery|full) ;;
+        *) die "--profile must be pr, recovery or full" ;;
     esac
 
     for tool in "${qemu_bin}" "${qemu_img_bin}" "${ssh_bin}" "${scp_bin}" "${PYTHON}"; do
@@ -1870,6 +1980,32 @@ prepare_ssh() {
 selftest_tmp=""
 
 run_self_test() {
+    (
+        ssh_bin=record_ssh
+        ssh_opts=(-o BatchMode=yes)
+        record_ssh() { printf '%s\n' "$@"; }
+        ssh_user=deck
+        [[ "$(desktop_script <<<true | tail -n 1)" == "bash -s -- " ]] || exit 1
+        ssh_user=root
+        [[ "$(desktop_script <<<true | tail -n 1)" == "runuser -u deck -- bash -s -- " ]] || exit 1
+        ssh_user=arch
+        [[ "$(desktop_script <<<true | tail -n 1)" == "sudo -n runuser -u deck -- bash -s -- " ]] || exit 1
+
+        run_scenario() { printf '%s\n' "$1"; }
+        candidate_manual=candidate.tar.gz
+        installer_bundle=installer-bundle
+        common_scenarios=$'bootstrap\nport-collision\nsuccessful-update\ncorrupt-rollback'
+        recovery_scenarios=$'unhealthy-candidate\nhard-poweroff-during-apply'
+        full_scenarios=$'sigkill-apply-helper\nreboot-during-recovery\nsecond-recovery'
+        install_scenarios=$'candidate-clean-install\nuninstall'
+        profile=pr
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${install_scenarios}" ]] || exit 1
+        profile=recovery
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${recovery_scenarios}"$'\n'"${install_scenarios}" ]] || exit 1
+        profile=full
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${recovery_scenarios}"$'\n'"${full_scenarios}"$'\n'"${install_scenarios}"$'\npublished-installer' ]]
+    ) || die "self-test: desktop delegation or VM scenario profile regressed"
+
     local tmp
     selftest_tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-vm-selftest.XXXXXX")"
     tmp="${selftest_tmp}"
@@ -2109,6 +2245,7 @@ SCRIPT
         cat "${tmp}/fake-guest-failure.log" >&2
         exit 1
     }
+    grep -Eq 'SSH is reachable after [0-9]+s' "${tmp}/fake-guest-failure.log"
     local managed_scp_line managed_scp_destination managed_scp_path generation
     managed_scp_line="$(grep '\.managed\.tar\.gz' "${VM_SELFTEST_LOG}.scp" | tail -n 1 || true)"
     [[ -n "${managed_scp_line}" ]] || {

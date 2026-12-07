@@ -56,6 +56,22 @@ cat >"${tmp}/gh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1/$2" in
+  api/repos/fixture/repo/releases/42)
+    printf '{"tag_name":"v0.1.2","draft":true}\n'
+    ;;
+  api/repos/fixture/repo/releases/42/assets\?per_page=100)
+    case "$4" in
+      *'"zerodeck-v0.1.2-linux-x86_64.tar.gz"'*) printf '100\n' ;;
+      *'"zerodeck-v0.1.2-linux-x86_64.managed.tar.gz"'*) printf '101\n' ;;
+      *'"install.sh"'*) printf '102\n' ;;
+      *'"install.sh.sha256"'*) printf '103\n' ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  api/repos/fixture/repo/releases/assets/100) cat "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86_64.tar.gz" ;;
+  api/repos/fixture/repo/releases/assets/101) cat "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86_64.managed.tar.gz" ;;
+  api/repos/fixture/repo/releases/assets/102) cat "${FIXTURE_PACKAGES}/install.sh" ;;
+  api/repos/fixture/repo/releases/assets/103) cat "${FIXTURE_PACKAGES}/install.sh.sha256" ;;
   api/repos/fixture/repo/releases\?per_page=100)
     cat "${FIXTURE_RELEASES}"
     ;;
@@ -147,6 +163,7 @@ candidate="$3"
 candidate_sha="$4"
 candidate_manual="${5:-}"
 installer_bundle="${6:-}"
+[[ "${ZERODECK_VM_PROFILE}" == full ]]
 [[ "${baseline_tag}" == "${FIXTURE_EXPECTED_BASELINE}" ]]
 [[ "${candidate_sha}" == "${FIXTURE_NEW_SHA}" ]]
 [[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.managed.tar.gz" ]]
@@ -177,11 +194,11 @@ JSON
 }
 
 qualify() {
-    bash "${tmp}/scripts/tests/qualify-stable.sh" fixture/repo "$1" "$2"
+    bash "${tmp}/scripts/tests/qualify-stable.sh" fixture/repo "$@"
 }
 
 releases
-qualify v0.1.2 "${tmp}/ok"
+ZERODECK_VM_PROFILE=pr qualify v0.1.2 "${tmp}/ok"
 python3 - "${tmp}/ok/stable-vm.json" <<'PY'
 import json, os, pathlib, sys
 result = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -194,6 +211,29 @@ PY
 [[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json" ]]
 [[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json.sig" ]]
 [[ -f "${tmp}/ok/installer-bundle/targets/v0.1.0/zerodeck-v0.1.0-linux-x86_64.tar.gz" ]]
+
+# An attestation for the same commit does not identify which build produced the draft downloads.
+source_sha="$(printf 'a%.0s' {1..40})"
+wrong_sha="$(printf '0%.0s' {1..64})"
+manual_sha="$(fixture_sha256 "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86_64.tar.gz")"
+if qualify v0.1.2 "${tmp}/unbound" 42 "${source_sha}" >"${tmp}/unbound.log" 2>&1; then
+    echo "draft without expected digests was accepted" >&2
+    exit 1
+fi
+grep -q 'needs both expected archive digests' "${tmp}/unbound.log"
+qualify v0.1.2 "${tmp}/draft" 42 "${source_sha}" "${manual_sha}" "${FIXTURE_NEW_SHA}"
+test -f "${tmp}/draft/stable-vm.json"
+for archive in manual managed; do
+    digests=("${manual_sha}" "${FIXTURE_NEW_SHA}")
+    if [[ "${archive}" == manual ]]; then digests[0]="${wrong_sha}"; else digests[1]="${wrong_sha}"; fi
+    if qualify v0.1.2 "${tmp}/wrong-${archive}" 42 "${source_sha}" "${digests[@]}" \
+        >"${tmp}/wrong-${archive}.log" 2>&1; then
+        echo "different draft ${archive} archive was accepted" >&2
+        exit 1
+    fi
+    grep -q 'draft archive digest differs from the release build' "${tmp}/wrong-${archive}.log"
+    test ! -e "${tmp}/wrong-${archive}/stable-vm.json"
+done
 
 # A first release uses a lower-version fixture only when no immutable stable release exists.
 cat >"${FIXTURE_RELEASES}" <<'JSON'

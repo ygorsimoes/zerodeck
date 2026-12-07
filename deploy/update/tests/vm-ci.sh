@@ -13,7 +13,9 @@ set -euo pipefail
 
 IMAGE_URL="https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x86_64-cloudimg-20261115.625457.qcow2"
 IMAGE_SHA256="dbd02830f6eb0fe07ef6e5edaddbae8b577ce4296d9e79118904704cce0a1f60"
-GUEST_USER="arch"
+# The gate must log in as a desktop user, not root: `install.sh` refuses to run as root and the
+# uninstaller only accepts a home owned by the user that invoked `sudo` (SUDO_UID).
+GUEST_USER="deck"
 
 if [[ $# -lt 3 || $# -gt 6 ]]; then
     echo "usage: vm-ci.sh <dist-dir> <tag> <candidate-managed-archive> [candidate-sha256] [candidate-manual-archive] [installer-bundle-dir]" >&2
@@ -42,7 +44,8 @@ if [[ -n "${ZERODECK_VM_WORK_DIR:-}" ]]; then
     work_dir_args=(--work-dir "${ZERODECK_VM_WORK_DIR}")
 fi
 
-curl --fail --silent --show-error --location --retry 3 --output "${work}/base.qcow2" "${IMAGE_URL}"
+curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 \
+    --retry 3 --retry-max-time 120 --output "${work}/base.qcow2" "${IMAGE_URL}"
 printf '%s  %s\n' "${IMAGE_SHA256}" "${work}/base.qcow2" | sha256sum --check --status || {
     echo "error: the downloaded Arch image does not match its pinned SHA-256" >&2
     exit 1
@@ -51,8 +54,15 @@ printf '%s  %s\n' "${IMAGE_SHA256}" "${work}/base.qcow2" | sha256sum --check --s
 ssh-keygen -q -t ed25519 -N '' -f "${work}/key"
 cat >"${work}/user-data" <<YAML
 #cloud-config
-ssh_authorized_keys:
-  - $(cat "${work}/key.pub")
+users:
+  - name: ${GUEST_USER}
+    gecos: ZeroDeck desktop user
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - $(cat "${work}/key.pub")
+ssh_pwauth: false
+disable_root: true
 YAML
 printf 'instance-id: zerodeck-vm-ci\nlocal-hostname: zerodeck-vm\n' >"${work}/meta-data"
 cloud-localds "${work}/seed.img" "${work}/user-data" "${work}/meta-data"

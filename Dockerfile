@@ -15,7 +15,7 @@ ARG PNPM_VERSION=12.16.1
 
 FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
 
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS toolchain
 ARG TARGETARCH
@@ -111,7 +111,7 @@ RUN CARGO_HOME=/usr/local/cargo rustup toolchain install nightly --profile minim
     && rm -rf /tmp/cargo-install
 USER dev
 
-FROM node AS frontend-builder
+FROM node AS frontend-source
 ARG PNPM_VERSION
 WORKDIR /app
 RUN npm install -g "pnpm@${PNPM_VERSION}"
@@ -120,7 +120,15 @@ COPY frontend/package.json frontend/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
 COPY frontend/ frontend/
+
+FROM frontend-source AS frontend-builder
 RUN pnpm --dir frontend build
+
+FROM frontend-source AS browser-harness-builder
+RUN pnpm --dir frontend build:e2e
+
+FROM scratch AS browser-harness
+COPY --from=browser-harness-builder /app/frontend/dist-e2e/harness.js /app/frontend/e2e/e2e.html /
 
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
 ARG TARGETARCH

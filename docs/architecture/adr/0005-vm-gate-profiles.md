@@ -8,9 +8,15 @@ including scenarios that Stable qualification already runs against the exact pub
 ## Decision
 
 `vm.sh` takes `--profile pr|full`. The PR job runs install, update, offline rollback, unhealthy
-rollback and one crash recovery. `corrupt-rollback` stays in both profiles because it restores the
-baseline generation the last two scenarios start from. The default `full` profile adds the remaining
-recovery and idempotence scenarios for `just qualify-stable`.
+rollback, one crash recovery and the uninstall contract. `corrupt-rollback` stays in both profiles
+because it restores the baseline generation the last scenarios start from. The default `full`
+profile adds the remaining recovery and idempotence scenarios, the uninstall reboot proof and the
+published-installer flow for `just qualify-stable`.
+
+The uninstall scenario joined the PR profile after a qualification-only run failed seconds from the
+end because the harness invoked the uninstall as root while the product validates that `SUDO_UID`
+owns the home. The scenario is cheap (seconds, no reboot in the PR profile) and now also covers the
+user integration record the published installer writes.
 
 ## Consequences
 
@@ -20,4 +26,4 @@ recovery and idempotence scenarios for `just qualify-stable`.
 
 ## Status
 
-Accepted.
+Superseded by [ADR 0015](0015-ci-vm-recovery-profiles.md).

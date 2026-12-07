@@ -735,6 +735,7 @@ mod tests {
             "/plugins/Demo/assets/%2e%2e/plugin.json",
             "/plugins/Demo/assets/%00bad",
             "/plugins/Demo/assets/escape.svg",
+            "/plugins/Demo/escape.svg",
         ] {
             let (st, _, _) = call_get(&app, "GET", bad).await;
             assert_eq!(st, StatusCode::FORBIDDEN, "{bad}");

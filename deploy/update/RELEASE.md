@@ -126,9 +126,10 @@ Users opt in with `install.sh --channel testing` (or the CLI/panel Testing selec
 same work to Stable by merging the Release Please PR for `0.1.8`; the resulting Stable is a distinct
 build with its own build ID, qualified by the full VM scenario set.
 
-To retry a failed Beta, rerun `beta.yml` with the same version: it reuses the existing draft instead
-of recreating it. To abandon it, delete the draft release and the tag, then cut a `-beta.N+1`. Never
-re-point or reuse a published prerelease tag.
+To retry a failed Beta, rerun `beta.yml` with the same version: it reuses the existing tag, generated
+commit and draft instead of cutting a second one. To abandon it, delete the draft release, the tag
+and the generated `beta/v<tag>` branch, then cut a `-beta.N+1`. Never re-point or reuse a published
+prerelease tag.
 
 ### Manual retry
 

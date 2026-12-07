@@ -163,6 +163,7 @@ candidate="$3"
 candidate_sha="$4"
 candidate_manual="${5:-}"
 installer_bundle="${6:-}"
+[[ "${ZERODECK_VM_PROFILE}" == full ]]
 [[ "${baseline_tag}" == "${FIXTURE_EXPECTED_BASELINE}" ]]
 [[ "${candidate_sha}" == "${FIXTURE_NEW_SHA}" ]]
 [[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.managed.tar.gz" ]]
@@ -197,7 +198,7 @@ qualify() {
 }
 
 releases
-qualify v0.1.2 "${tmp}/ok"
+ZERODECK_VM_PROFILE=pr qualify v0.1.2 "${tmp}/ok"
 python3 - "${tmp}/ok/stable-vm.json" <<'PY'
 import json, os, pathlib, sys
 result = json.loads(pathlib.Path(sys.argv[1]).read_text())

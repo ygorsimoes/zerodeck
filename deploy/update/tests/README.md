@@ -19,7 +19,8 @@ itself is exercised without QEMU by `vm.sh --self-test`.
 
 CI splits the inputs: the required `docker` job uploads the exact PR package (smoke-tested, with
 `SHA256SUMS.txt`). The parallel `vm-baseline` job packages a `v0.0.0` fixture from the PR's base
-commit so PRs targeting the same revision can reuse Docker layers. The `vm` job checks both
+commit and caches the package by source SHA, runner OS and architecture. A cache hit skips the
+baseline build. The `vm` job checks both
 manifests, confirms the candidate build identity, installs the baseline, and updates to
 the PR artifact, and then runs the candidate's own manual/bootstrap through the production stdin
 handoff.
@@ -122,20 +123,20 @@ For a pre-change systemd image that already has an old ZeroDeck controller, unit
 
 ## Scenarios
 
-`vm.sh --profile pr` (used by the PR `vm` job) runs `bootstrap`, `port-collision`,
-`successful-update`, `corrupt-rollback`, `unhealthy-candidate`, `hard-poweroff-during-apply` and
-`uninstall`: install, update, offline rollback, unhealthy rollback, one crash recovery and the
-user-facing uninstall contract. With `--candidate-manual` it also runs `candidate-clean-install`
-before `uninstall`, which proves the PR's own bootstrap and controller through the production stdin
-handoff. `corrupt-rollback` must stay before the last three because it restores the baseline
-generation they start from. The default `full` profile adds `sigkill-apply-helper`,
-`reboot-during-recovery`, `second-recovery`, the uninstall reboot proof and `published-installer`
-(when a bundle is supplied); Stable
-qualification uses the full set. `candidate-clean-install` clears the disposable guest root without
-calling the old controller's `uninstall`, so a baseline that predates that subcommand cannot block
-qualification. `uninstall` then proves the candidate controller removes the installation, the
-recorded user integration and the managed units, and preserves `~/homebrew` across a reboot.
-`published-installer` runs last because it leaves the signed Stable release installed.
+| Profile | Used by | Scenarios |
+|---|---|---|
+| `pr` | Pull requests | One boot for clean baseline install, port collision, update, corrupt/offline rollback, candidate clean install when supplied, and desktop-user uninstall. |
+| `recovery` | Pushes to `main` and manual CI by default | Adds unhealthy-candidate rollback and hard power loss during apply. |
+| `full` | Stable qualification and direct harness runs by default | Adds killing the apply helper, reboot during recovery, a second recovery pass, reboot after uninstall and signed installer installation when its bundle is supplied. |
+
+Use **Run workflow** in GitHub Actions and select a branch and `vm_profile` to run the recovery
+or full profile before merge. Stable qualification always selects `full`.
+
+`corrupt-rollback` restores the baseline before the recovery scenarios. The clean candidate install
+then tests the candidate's own bootstrap and controller through the production stdin handoff. It
+clears the disposable guest root without invoking the baseline controller's uninstall. The uninstall
+proves the candidate removes the managed units and recorded user integration and preserves
+`~/homebrew`. The signed installer runs last because it leaves Stable installed.
 
 The user-facing scenarios run as the image's desktop user, never as root: `install.sh` refuses a
 root caller and `zerodeckctl uninstall` only accepts a home owned by the user that invoked `sudo`.

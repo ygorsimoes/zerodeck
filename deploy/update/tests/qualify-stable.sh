@@ -298,7 +298,7 @@ vm_args=("${baseline_dir}" "${baseline_tag}" "${candidate}" "${digest}" "${candi
 if [[ -n "${installer_bundle}" ]]; then
     vm_args+=("${installer_bundle}")
 fi
-bash "${here}/vm-ci.sh" "${vm_args[@]}"
+ZERODECK_VM_PROFILE=full bash "${here}/vm-ci.sh" "${vm_args[@]}"
 printf '%s  %s\n' "${digest}" "${candidate}" | sha256sum --check --status
 python3 - "${out}/stable-vm.json" "${tag}" "${source_sha}" "${digest}" \
     "${baseline_tag}" "${baseline_kind}" <<'PY'

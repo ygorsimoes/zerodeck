@@ -115,8 +115,9 @@ Optional:
   --drive-cache MODE        QEMU drive cache mode (default: none, for crash tests).
   --boot-timeout SECONDS    Wait for SSH after boot (default: ${boot_timeout}).
   --scenario-timeout SEC    Per-recovery wait (default: ${scenario_timeout}).
-  --profile pr|full         Scenario set: `pr` keeps the merge-gating subset, `full` runs every
-                            recovery scenario (default: ${profile}).
+  --profile pr|recovery|full
+                            `pr` checks the lifecycle in one boot, `recovery` adds unhealthy
+                            rollback and hard power loss, `full` runs every case (default: ${profile}).
   --qemu-arg ARG            Extra QEMU argument, repeated as one argv element.
   --keep-work               Keep the default temporary work directory.
   --self-test               Run fake-qemu/fake-SSH harness tests (no image needed).
@@ -1657,8 +1658,7 @@ if systemctl is-active --quiet zerodeck.service; then
 fi
 SCRIPT
     if [[ "${profile}" != "full" ]]; then
-        # The merge-gating profile checks the uninstall contract; the reboot proof stays in
-        # qualification, where the full profile already pays for a reboot.
+        # The short profiles check uninstall in the current boot. The full profile also reboots.
         return 0
     fi
     guest_root_cmd systemctl reboot >/dev/null 2>&1 || true
@@ -1688,36 +1688,29 @@ run_scenario() {
     results+=("PASS ${name} (${elapsed}s)")
 }
 
-# `pr` keeps the merge-gating subset: install, update, offline rollback, unhealthy rollback, one
-# crash recovery and the uninstall contract. The full set (release qualification) adds the remaining
-# recovery and idempotence scenarios, the reboot proof and the published installer.
+# PRs exercise the ordinary lifecycle in one boot. Main adds automatic recovery and Stable
+# qualification runs every scenario against the exact release archives.
 run_profile_scenarios() {
     run_scenario "bootstrap" scenario_bootstrap
     run_scenario "port-collision" scenario_port_collision
     run_scenario "successful-update" scenario_successful_update
     # Restores the baseline generation, which the unhealthy and crash scenarios assume.
     run_scenario "corrupt-rollback" scenario_corrupt_rollback
-    run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
-    run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
+    if [[ "${profile}" != "pr" ]]; then
+        run_scenario "unhealthy-candidate" scenario_unhealthy_candidate
+        run_scenario "hard-poweroff-during-apply" scenario_hard_poweroff
+    fi
     if [[ "${profile}" == "full" ]]; then
         run_scenario "sigkill-apply-helper" scenario_sigkill_apply
         run_scenario "reboot-during-recovery" scenario_reboot_during_recovery
         run_scenario "second-recovery" scenario_second_recovery
-        if [[ -n "${candidate_manual}" ]]; then
-            run_scenario "candidate-clean-install" scenario_candidate_clean_install
-        fi
-        run_scenario "uninstall" scenario_uninstall
-        if [[ -n "${installer_bundle}" ]]; then
-            run_scenario "published-installer" scenario_published_installer
-        fi
-    else
-        if [[ -n "${candidate_manual}" ]]; then
-            # PR gate: exercise the candidate's own bootstrap/controller after the rollback scenarios.
-            run_scenario "candidate-clean-install" scenario_candidate_clean_install
-        fi
-        # The ownership-sensitive uninstall path is cheap and has already broken a qualification
-        # late; keep it merge-gating instead of waiting for the next release.
-        run_scenario "uninstall" scenario_uninstall
+    fi
+    if [[ -n "${candidate_manual}" ]]; then
+        run_scenario "candidate-clean-install" scenario_candidate_clean_install
+    fi
+    run_scenario "uninstall" scenario_uninstall
+    if [[ "${profile}" == "full" && -n "${installer_bundle}" ]]; then
+        run_scenario "published-installer" scenario_published_installer
     fi
 }
 
@@ -1901,8 +1894,8 @@ main() {
         *) die "--mode must be auto, clean or convert" ;;
     esac
     case "${profile}" in
-        pr|full) ;;
-        *) die "--profile must be pr or full" ;;
+        pr|recovery|full) ;;
+        *) die "--profile must be pr, recovery or full" ;;
     esac
 
     for tool in "${qemu_bin}" "${qemu_img_bin}" "${ssh_bin}" "${scp_bin}" "${PYTHON}"; do
@@ -1999,10 +1992,19 @@ run_self_test() {
         [[ "$(desktop_script <<<true | tail -n 1)" == "sudo -n runuser -u deck -- bash -s -- " ]] || exit 1
 
         run_scenario() { printf '%s\n' "$1"; }
-        profile=pr
         candidate_manual=candidate.tar.gz
-        [[ "$(run_profile_scenarios | tail -n 2)" == $'candidate-clean-install\nuninstall' ]]
-    ) || die "self-test: desktop delegation or PR uninstall scenario regressed"
+        installer_bundle=installer-bundle
+        common_scenarios=$'bootstrap\nport-collision\nsuccessful-update\ncorrupt-rollback'
+        recovery_scenarios=$'unhealthy-candidate\nhard-poweroff-during-apply'
+        full_scenarios=$'sigkill-apply-helper\nreboot-during-recovery\nsecond-recovery'
+        install_scenarios=$'candidate-clean-install\nuninstall'
+        profile=pr
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${install_scenarios}" ]] || exit 1
+        profile=recovery
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${recovery_scenarios}"$'\n'"${install_scenarios}" ]] || exit 1
+        profile=full
+        [[ "$(run_profile_scenarios)" == "${common_scenarios}"$'\n'"${recovery_scenarios}"$'\n'"${full_scenarios}"$'\n'"${install_scenarios}"$'\npublished-installer' ]]
+    ) || die "self-test: desktop delegation or VM scenario profile regressed"
 
     local tmp
     selftest_tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-vm-selftest.XXXXXX")"

@@ -500,10 +500,9 @@ the moved directory is the only destructive step and is intentionally manual.
 
 ## Verification
 
-- **VM crash gate:** CI job `vm` boots the packaged release in a KVM VM (pinned Arch Linux cloud
-  image) and drives update, rollback, hard poweroff, `SIGKILL` of the apply helper, port collision,
-  corrupt rollback, reboot during recovery, a second recovery pass, a clean candidate bootstrap
-  through the production stdin handoff, and a managed uninstall/reboot:
+- **VM profiles:** CI runs a one-boot lifecycle check on PRs and adds unhealthy-candidate rollback
+  and hard power loss on pushes to `main`. The full profile additionally checks `SIGKILL` of the
+  apply helper, reboot during recovery, a second recovery pass and reboot after uninstall:
   `just test-updater-vm-ci dist <tag> <candidate> <candidate-sha256> <candidate-manual>`, where the
   candidate is the exact managed and manual archive built for the commit under test and the installed
   baseline is an older fixture. Stable qualification additionally passes `--installer-bundle` built by

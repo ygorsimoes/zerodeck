@@ -10,6 +10,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      vm_profile:
+        description: VM scenarios to run
+        type: choice
+        default: recovery
+        options:
+          - pr
+          - recovery
+          - full
 
 permissions:
   contents: read
@@ -192,12 +201,21 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - name: Cache the packaged baseline for this exact source revision
+        id: baseline-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vm-baseline
+          key: vm-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.pull_request.base.sha || github.sha }}
+      - if: steps.baseline-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: just@1.59.0
       - name: Set up Docker Buildx
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build the older update fixture
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
         run: just build-vm-candidate 0.0.0 vm-baseline all
       - name: Keep the update fixture for the VM gate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -283,9 +301,8 @@ jobs:
       - name: Updater VM gate (PR artifact as the update target)
         env:
           ZERODECK_VM_WORK_DIR: ${{ runner.temp }}/vm-work
-          # PR subset: install, update, rollback, one crash recovery and uninstall. Release
-          # qualification (`just qualify-stable`) runs the full scenario set.
-          ZERODECK_VM_PROFILE: pr
+          # Keep one boot on PRs. Main and manual runs cover the longer recovery scenarios.
+          ZERODECK_VM_PROFILE: ${{ inputs.vm_profile || (github.event_name == 'pull_request' && 'pr' || 'recovery') }}
         run: |
           set -euo pipefail
           started=$SECONDS
@@ -295,6 +312,7 @@ jobs:
           elapsed=$((SECONDS - started))
           {
             echo "### Updater VM gate"
+            echo "- profile: ${ZERODECK_VM_PROFILE}"
             echo "- candidate: \`$(basename "${ZERODECK_VM_CANDIDATE}")\`"
             echo "- digest: \`${ZERODECK_VM_CANDIDATE_DIGEST}\`"
             echo "- duration: ${elapsed}s"

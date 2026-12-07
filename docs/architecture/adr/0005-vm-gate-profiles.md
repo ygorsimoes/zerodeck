@@ -26,4 +26,4 @@ user integration record the published installer writes.
 
 ## Status
 
-Accepted.
+Superseded by [ADR 0015](0015-ci-vm-recovery-profiles.md).

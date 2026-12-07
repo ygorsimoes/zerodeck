@@ -18,12 +18,13 @@ mkdir -p "${FAKE_GH_STATE}/files"
 : >"${FAKE_CURL_LOG}"
 
 reset_release() {
-    python3 - "${FAKE_GH_STATE}/release.json" <<'PY'
+    python3 - "${FAKE_GH_STATE}/release.json" "${FAKE_RELEASE_TAG:-v1.2.3}" <<'PY'
 import json, sys
 json.dump({
     "id": 42,
-    "tag_name": "v1.2.3",
+    "tag_name": sys.argv[2],
     "draft": True,
+    "prerelease": False,
     "immutable": False,
     "upload_url": "https://uploads.github.com/repos/fixture/repo/releases/42/assets{?name,label}",
     "assets": [],
@@ -67,16 +68,17 @@ if not args or args[0] != "api":
 rest = args[1:]
 method = "GET"
 url = None
-field_flag = ""
-field = ""
+fields = {}
 index = 0
 while index < len(rest):
     item = rest[index]
     if item == "--method":
         method = rest[index + 1]; index += 2
     elif item in ("-f", "--raw-field", "-F", "--field"):
-        field_flag = item
-        field = rest[index + 1]; index += 2
+        value = rest[index + 1]
+        key, _, val = value.partition("=")
+        fields[key] = val
+        index += 2
     elif item in ("-H", "--input"):
         index += 2
     elif item.startswith("-"):
@@ -126,9 +128,11 @@ if "/releases/42/assets" in url and method == "POST":
     fail("asset upload must use the release upload_url on uploads.github.com")
 
 if url == "repos/fixture/repo/releases/42" and method == "PATCH":
-    if field_flag != "-F" or field != "draft=false":
+    if fields.get("draft") != "false":
         fail("publish patch must send a typed boolean with -F draft=false")
     document["draft"] = False
+    if "prerelease" in fields:
+        document["prerelease"] = fields["prerelease"] == "true"
     document["immutable"] = os.environ.get("FAKE_IMMUTABLE_NOT_ENFORCED") != "1"
     save(document)
     print("{}")
@@ -437,5 +441,67 @@ PATH="${path_bin}:${PATH}" bash "${repo_root}/deploy/update/publish-release.sh" 
     cat "${tmp}/path.log" >&2
     exit 1
 }
+
+# A prerelease publishes only as a prerelease: Stable must not be able to opt into that flag, and a
+# `-beta.N` tag must not publish without it and become eligible for `latest`.
+if publish --publish --prerelease >"${tmp}/stable-prerelease.log" 2>&1; then
+    echo "error: a Stable tag was published with --prerelease" >&2
+    exit 1
+fi
+grep -q "Stable release; --prerelease is only for -beta tags" "${tmp}/stable-prerelease.log"
+
+beta_tag="v1.2.3-beta.1"
+beta_dist="${tmp}/beta-dist"
+mkdir -p "${beta_dist}"
+for asset in install.sh install.sh.sha256 ZeroDeck-Install.desktop zerodeck-install-linux-x86_64; do
+    cp "${dist}/${asset}" "${beta_dist}/${asset}"
+done
+printf 'beta manual archive fixture\n' \
+    >"${beta_dist}/zerodeck-${beta_tag}-linux-x86_64.tar.gz"
+printf 'beta managed archive fixture\n' \
+    >"${beta_dist}/zerodeck-${beta_tag}-linux-x86_64.managed.tar.gz"
+python3 - "${beta_dist}" "${beta_tag}" <<'PY'
+import hashlib, sys
+from pathlib import Path
+dist, tag = Path(sys.argv[1]), sys.argv[2]
+names = [
+    f"zerodeck-{tag}-linux-x86_64.tar.gz",
+    f"zerodeck-{tag}-linux-x86_64.managed.tar.gz",
+    "install.sh",
+    "install.sh.sha256",
+    "ZeroDeck-Install.desktop",
+    "zerodeck-install-linux-x86_64",
+]
+(dist / "SHA256SUMS.txt").write_text(
+    "".join(f"{hashlib.sha256((dist / name).read_bytes()).hexdigest()}  {name}\n" for name in names),
+    encoding="utf-8",
+)
+PY
+publish_beta() {
+    bash "${repo_root}/deploy/update/publish-release.sh" \
+        --repo fixture/repo --release-id 42 --tag "${beta_tag}" --dist "${beta_dist}" \
+        --gh "${fake_gh}" --curl "${fake_curl}" "$@"
+}
+FAKE_RELEASE_TAG="${beta_tag}"
+export FAKE_RELEASE_TAG
+reset_release
+if publish_beta --publish >"${tmp}/beta-as-stable.log" 2>&1; then
+    echo "error: a prerelease was published without --prerelease" >&2
+    exit 1
+fi
+grep -q "pass --prerelease" "${tmp}/beta-as-stable.log"
+publish_beta --publish --prerelease >"${tmp}/beta-published.log" 2>&1
+grep -q -- "-F prerelease=true" "${FAKE_GH_LOG}" || {
+    echo "error: prerelease publish did not send -F prerelease=true" >&2
+    cat "${FAKE_GH_LOG}" >&2
+    exit 1
+}
+python3 - "${FAKE_GH_STATE}/release.json" <<'PY'
+import json, sys
+document = json.load(open(sys.argv[1]))
+assert document["draft"] is False, document
+assert document["prerelease"] is True, document
+PY
+unset FAKE_RELEASE_TAG
 
 echo "publish tests passed"

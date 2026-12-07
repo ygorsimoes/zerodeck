@@ -20,5 +20,8 @@ if [[ "${version}" != *-* ]]; then
         series="${version#v}"
         tags+=(--tag "${image}:${series%.*}" --tag "${image}:latest")
     fi
+else
+    # A prerelease only ever moves the opt-in beta alias; Stable tags and `latest` stay untouched.
+    tags+=(--tag "${image}:beta")
 fi
 docker buildx imagetools create --prefer-index=false "${tags[@]}" "${image}@${digest}"

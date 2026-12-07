@@ -1,4 +1,4 @@
-name: Qualify Stable
+name: Qualify a release candidate
 
 on:
   workflow_dispatch:
@@ -7,6 +7,12 @@ on:
         description: Published immutable release to qualify (e.g. v0.1.0)
         required: true
         type: string
+      profile:
+        description: VM scenario set (full for Stable, pr for a prerelease)
+        required: false
+        default: full
+        type: choice
+        options: [full, pr]
   workflow_call:
     inputs:
       tag:
@@ -23,6 +29,16 @@ on:
         required: false
         default: ""
         type: string
+      source_ref:
+        description: Git ref the draft was built from (provenance source)
+        required: false
+        default: refs/heads/main
+        type: string
+      profile:
+        description: VM scenario set (full for Stable, pr for a prerelease)
+        required: false
+        default: full
+        type: string
       manual_sha256:
         description: Expected SHA-256 of the draft manual archive
         required: false
@@ -38,11 +54,15 @@ permissions: {}
 
 jobs:
   qualify:
-    if: github.ref == 'refs/heads/main'
+    # Stable is qualified from main; a prerelease is qualified at the tag the Beta workflow created.
+    # Neither can be triggered from an unreviewed branch.
+    if: >-
+      startsWith(github.ref, 'refs/heads/main') ||
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     concurrency:
-      group: stable-qualification-${{ inputs.tag }}
+      group: release-qualification-${{ inputs.tag }}
       cancel-in-progress: false
     permissions:
       # A draft release is not readable with contents: read. Qualification only downloads it.
@@ -59,7 +79,7 @@ jobs:
           tool: just@1.59.0
       - name: Set up QEMU with KVM
         run: just setup-vm-ci
-      - name: Exercise the published candidate in the VM
+      - name: Exercise the candidate in the VM
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -67,6 +87,8 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           MANUAL_SHA256: ${{ inputs.manual_sha256 }}
           MANAGED_SHA256: ${{ inputs.managed_sha256 }}
+          ZERODECK_VM_PROFILE: ${{ inputs.profile || 'full' }}
+          ZERODECK_QUALIFY_SOURCE_REF: ${{ inputs.source_ref || 'refs/heads/main' }}
         run: >-
           just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}"
           "${RUNNER_TEMP}/stable-qualification" "${RELEASE_ID}" "${SOURCE_SHA}"

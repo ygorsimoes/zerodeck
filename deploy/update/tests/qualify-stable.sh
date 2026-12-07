@@ -26,9 +26,16 @@ if [[ -n "${release_id}" ]]; then
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 gh_bin="$(command -v -- "${GH_BIN:-gh}")"
-tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z.-]+)?$'
+tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 [[ "${tag}" =~ ${tag_pattern} ]] && [[ "${tag}" != v0.0.0 ]] || {
-    echo "qualify-stable: expected a stable version with a possible predecessor" >&2
+    echo "qualify-stable: expected a v<SemVer> tag with a possible predecessor" >&2
+    exit 2
+}
+# The provenance record names the ref the build ran under: `refs/heads/main` for Stable and
+# `refs/tags/<tag>` for a prerelease cut on an explicit tag.
+source_ref="${ZERODECK_QUALIFY_SOURCE_REF:-refs/heads/main}"
+[[ "${source_ref}" =~ ^refs/(heads|tags)/[A-Za-z0-9._/-]+$ ]] || {
+    echo "qualify-stable: invalid source ref: ${source_ref}" >&2
     exit 2
 }
 
@@ -103,7 +110,7 @@ PY
         download_asset "${release_id}" "${asset}" "${dest}/${asset}" || return
         "${gh_bin}" attestation verify "${dest}/${asset}" \
             --repo "${repo}" --signer-workflow "${repo}/.github/workflows/release-please.yml" \
-            --source-digest "${source_sha_arg}" --source-ref refs/heads/main \
+            --source-digest "${source_sha_arg}" --source-ref "${source_ref}" \
             --deny-self-hosted-runners >/dev/null || return
     done
     printf '%s\n' "${source_sha_arg}"
@@ -298,7 +305,7 @@ vm_args=("${baseline_dir}" "${baseline_tag}" "${candidate}" "${digest}" "${candi
 if [[ -n "${installer_bundle}" ]]; then
     vm_args+=("${installer_bundle}")
 fi
-ZERODECK_VM_PROFILE=full bash "${here}/vm-ci.sh" "${vm_args[@]}"
+ZERODECK_VM_PROFILE="${ZERODECK_VM_PROFILE:-full}" bash "${here}/vm-ci.sh" "${vm_args[@]}"
 printf '%s  %s\n' "${digest}" "${candidate}" | sha256sum --check --status
 python3 - "${out}/stable-vm.json" "${tag}" "${source_sha}" "${digest}" \
     "${baseline_tag}" "${baseline_kind}" <<'PY'

@@ -12,17 +12,19 @@ release_id=""
 tag=""
 dist=""
 publish=0
+prerelease=0
 gh_bin="${GH_BIN:-gh}"
 curl_bin="${CURL_BIN:-curl}"
 
 usage() {
     cat >&2 <<'EOF'
 usage: publish-release.sh --repo <owner/repo> --release-id <id> --tag <tag> --dist <dir>
-                          [--publish] [--gh <path>] [--curl <path>]
+                          [--publish] [--prerelease] [--gh <path>] [--curl <path>]
 
-The release must already exist as a draft (created by Release Please). A retry targets the same
-release ID; a published release is only ever verified, never rewritten. Do not use a tag for draft
-lookup.
+The release must already exist as a draft (created by Release Please or the Beta workflow). A retry
+targets the same release ID; a published release is only ever verified, never rewritten. Do not use
+a tag for draft lookup. `--prerelease` publishes a `-beta.N` tag as a GitHub prerelease (never
+`latest`); a Stable tag must publish without it.
 EOF
     exit 2
 }
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
         --tag) tag="${2:-}"; shift 2 ;;
         --dist) dist="${2:-}"; shift 2 ;;
         --publish) publish=1; shift ;;
+        --prerelease) prerelease=1; shift ;;
         --gh) gh_bin="${2:-}"; shift 2 ;;
         --curl) curl_bin="${2:-}"; shift 2 ;;
         --help|-h) usage ;;
@@ -43,6 +46,21 @@ done
 [[ -n "${repo}" && -n "${release_id}" && -n "${tag}" && -n "${dist}" ]] || usage
 [[ "${release_id}" =~ ^[0-9]+$ ]] || { echo "publish: --release-id must be numeric" >&2; exit 1; }
 [[ -d "${dist}" ]] || { echo "publish: dist directory not found: ${dist}" >&2; exit 1; }
+version="${tag#v}"
+is_prerelease=0
+[[ "${version}" == *-* ]] && is_prerelease=1
+# A prerelease must never be published as a normal release: GitHub would then consider it for
+# `latest`, and consumers that follow Stable would silently pick up an unstable build.
+if [[ "${publish}" -eq 1 ]]; then
+    if [[ "${is_prerelease}" -eq 1 && "${prerelease}" -eq 0 ]]; then
+        echo "publish: ${tag} is a prerelease; pass --prerelease to publish it as a prerelease" >&2
+        exit 1
+    fi
+    if [[ "${is_prerelease}" -eq 0 && "${prerelease}" -eq 1 ]]; then
+        echo "publish: ${tag} is a Stable release; --prerelease is only for -beta tags" >&2
+        exit 1
+    fi
+fi
 # `command -v` resolves both a bare name through PATH and an explicit path; `[[ -x name ]]` would
 # only look for a file of that name in the current directory.
 gh_bin="$(command -v -- "${gh_bin}")" || { echo "publish: gh executable not found" >&2; exit 1; }
@@ -136,6 +154,7 @@ print("tag\t" + str(document.get("tag_name", "")))
 print("id\t" + str(document.get("id", "")))
 print("upload_url\t" + str(document.get("upload_url", "")))
 print("immutable\t" + ("1" if document.get("immutable") else "0"))
+print("prerelease\t" + ("1" if document.get("prerelease") else "0"))
 for asset in document.get("assets", []):
     print(f"asset\t{asset.get('name')}\t{asset.get('id')}\t{asset.get('size', '')}")
 PY
@@ -325,11 +344,19 @@ echo "publish: draft ${tag} verified with exactly the expected assets"
 if [[ "${publish}" -eq 1 ]]; then
     assert_draft_before_mutation || exit 1
     assert_immutable_releases_enabled || exit 1
+    publish_fields=(-F draft=false)
+    if [[ "${prerelease}" -eq 1 ]]; then
+        publish_fields+=(-F prerelease=true)
+    fi
     "${gh_bin}" api --method PATCH "repos/${repo}/releases/${release_id}" \
-        -F draft=false >/dev/null
+        "${publish_fields[@]}" >/dev/null
     fetch_release || exit 1
     [[ "$(awk -F'\t' '$1 == "draft" {print $2}' "${tmp}/release.meta")" == "0" ]] || {
         echo "publish: release ${tag} is still a draft after the publish request" >&2
+        exit 1
+    }
+    [[ "$(awk -F'\t' '$1 == "prerelease" {print $2}' "${tmp}/release.meta")" == "${prerelease}" ]] || {
+        echo "publish: release ${tag} has prerelease=$(awk -F'\t' '$1 == "prerelease" {print $2}' "${tmp}/release.meta"), expected ${prerelease}" >&2
         exit 1
     }
     [[ "$(awk -F'\t' '$1 == "immutable" {print $2}' "${tmp}/release.meta")" == "1" ]] || {

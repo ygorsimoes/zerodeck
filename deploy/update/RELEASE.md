@@ -66,23 +66,28 @@ same test release automation runs before upload.
    published release, re-checks draft status before every asset mutation, uploads without a
    clobber, downloads every asset again, checks `SHA256SUMS.txt`, and rejects unexpected assets.
    Never use `releases/tags/<tag>` for a draft.
-7. **Qualify and publish the immutable release.** Stable runs the full VM gate against the draft's
-   exact bytes. Qualification and publication both check the archive digests recorded at build time.
-   After qualification and an explicit `gh attestation verify` for both archives, the
-   workflow publishes that release ID. If the upload or qualification fails, the draft remains
-   unpublished and can be retried by the same release ID. A failed retry never changes a published
-   digest; once published, the script only verifies and refuses mismatches. Workflow concurrency
-   plus GitHub immutable releases are required; a human publishing at the same instant is an
-   unavoidable external race. `publish-release.sh` reads
-   `GET /repos/<owner>/<repo>/immutable-releases` before any mutation and requires
-   `enabled: true`. That endpoint needs admin read: configure `RELEASE_PLEASE_TOKEN` with it (or
-   grant the release token that permission). A fine-grained token without it cannot read the
+7. **Qualify and publish the immutable release.** Every release, Stable or Beta, runs the VM gate
+   against the draft's exact bytes; a cancelled or failed gate leaves the draft unpublished. Stable
+   uses the `full` scenario set (uninstall reboot proof and the published installer); a prerelease
+   uses the merge-gating `pr` set and skips the published-installer scenario. Qualification and
+   publication both check the archive digests recorded at build time. After qualification and an
+   explicit `gh attestation verify` for both archives, the workflow publishes that release ID. A
+   Stable release publishes as a normal release; a `-beta.N` tag publishes with
+   `publish-release.sh --prerelease`, which sets `prerelease=true` so GitHub never treats it as
+   `latest`. If the upload or qualification fails, the draft remains unpublished and can be retried
+   by the same release ID. A failed retry never changes a published digest; once published, the
+   script only verifies and refuses mismatches. Workflow concurrency plus GitHub immutable releases
+   are required; a human publishing at the same instant is an unavoidable external race.
+   `publish-release.sh` reads `GET /repos/<owner>/<repo>/immutable-releases` before any mutation and
+   requires `enabled: true`. That endpoint needs admin read: configure `RELEASE_PLEASE_TOKEN` with
+   it (or grant the release token that permission). A fine-grained token without it cannot read the
    policy, so the upload proceeds with a warning and the publish path re-checks the published
    release's `immutable` field, deleting the release and its tag if it is mutable; a mutable
    release is therefore never left published.
 8. **Tag the published image.** After publication, the workflow tags the digest from step 4 with
    the image version. For GitHub's current latest Stable release it also sets the OCI `latest`
-   and major/minor aliases. Re-run the image tagging job if the registry operation fails after
+   and major/minor aliases. A prerelease moves only the `beta` alias and never `latest` or a
+   Stable major/minor alias. Re-run the image tagging job if the registry operation fails after
    publication.
 9. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
    `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
@@ -90,6 +95,41 @@ same test release automation runs before upload.
    `stable.json` / `testing.json` plus a detached ed25519 signature to the `channels` branch.
    Nothing is promoted by hand: merging the Release Please PR is the only human step. A release
    whose version has a prerelease suffix only reaches Testing.
+
+### Beta (prerelease) candidates
+
+A Beta is cut on demand from a commit on `main`; it is not produced by Release Please and never
+changes the Stable manifest, `CHANGELOG.md` or `bootstrap-sha`.
+
+```bash
+# The base version must be the one currently declared by Cargo.toml on main.
+# The source commit must already be on main.
+gh workflow run beta.yml --ref main -f version=0.1.8-beta.1 -f sha=<commit> -f publish=true
+```
+
+`beta.yml` validates that `v0.1.8-beta.1` is newer than the latest Stable, that the source commit is
+on `main`, and that no published release uses the tag. Because the daemon embeds the crate version,
+the workflow then writes `0.1.8-beta.1` into every release marker on a generated commit
+(`beta/v0.1.8-beta.1`; `hosts/python/pyproject.toml` takes the PEP 440 form `0.1.8b1`), synchronizes
+both Rust lockfiles, tags that commit and creates an unpublished draft. The Release Please workflow
+is then dispatched **at the tag**, so the existing build, attestation, qualification and publication
+path runs with the beta commit as the provenance source. The Stable Release Please manifest and
+`bootstrap-sha` are not modified.
+
+What a successful Beta run changes:
+
+- a GitHub **prerelease** (`prerelease=true`, never `latest`);
+- the `testing` channel (a prerelease can lead Testing but never Stable);
+- the `beta` container alias; `latest` and Stable major/minor aliases are untouched.
+
+Users opt in with `install.sh --channel testing` (or the CLI/panel Testing selection). Promote the
+same work to Stable by merging the Release Please PR for `0.1.8`; the resulting Stable is a distinct
+build with its own build ID, qualified by the full VM scenario set.
+
+To retry a failed Beta, rerun `beta.yml` with the same version: it reuses the existing tag, generated
+commit and draft instead of cutting a second one. To abandon it, delete the draft release, the tag
+and the generated `beta/v<tag>` branch, then cut a `-beta.N+1`. Never re-point or reuse a published
+prerelease tag.
 
 ### Manual retry
 

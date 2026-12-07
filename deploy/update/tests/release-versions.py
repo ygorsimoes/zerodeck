@@ -4,8 +4,13 @@
 Release Please owns versions, but its `simple` strategy does not know that the Rust
 workspace has two lockfiles. This script is the repo-owned synchronization step:
 
-  release-versions.py check [ROOT]   validate manifests, markers and lockfiles (exit 1 on drift)
+  release-versions.py check [ROOT] [--no-manifest]
+                                     validate manifests, markers and lockfiles (exit 1 on drift)
   release-versions.py sync  [ROOT]   rewrite the local crate versions inside both lockfiles
+
+`--no-manifest` skips the `.release-please-manifest.json` comparison. A Beta commit intentionally
+leaves the Stable manifest at its released version while it bumps every other marker, so the beta
+gate must not require the two to agree.
 
 Only `[[package]]` entries whose name belongs to a crate under `crates/` are rewritten, so
 third-party versions and `zerodeck-fuzz` (the fuzz workspace root) never move.
@@ -78,14 +83,28 @@ def local_crate_names(root: Path) -> set[str]:
     return names
 
 
-def check_manifests(root: Path, version: str) -> list[str]:
+PYTHON_LABELS = {"alpha": "a", "beta": "b", "rc": "rc"}
+
+
+def python_version(value: str) -> str:
+    """PEP 440 form of a prerelease (`0.1.8-beta.1` -> `0.1.8b1`); stable versions are unchanged."""
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", value)
+    if not match:
+        return value
+    base, label, number = match.groups()
+    return f"{base}{PYTHON_LABELS[label]}{number}"
+
+
+def check_manifests(root: Path, version: str, *, check_manifest: bool = True) -> list[str]:
     problems: list[str] = []
     cargo = sections(root / "Cargo.toml")
-    expected = json.loads((root / ".release-please-manifest.json").read_text())
-    if expected.get(".") != version:
-        problems.append(
-            f'.release-please-manifest.json says {expected.get(".")!r}, Cargo.toml says {version!r}'
-        )
+    if check_manifest:
+        expected = json.loads((root / ".release-please-manifest.json").read_text())
+        if expected.get(".") != version:
+            problems.append(
+                f'.release-please-manifest.json says {expected.get(".")!r}, '
+                f"Cargo.toml says {version!r}"
+            )
     for name, raw in cargo.get("workspace.dependencies", {}).items():
         if "path" not in raw:
             continue
@@ -96,7 +115,7 @@ def check_manifests(root: Path, version: str) -> list[str]:
                 f"{match.group(1) if match else None!r}, expected {version!r}"
             )
     pyproject = sections(root / "hosts/python/pyproject.toml").get("project", {})
-    if quoted(pyproject.get("version")) != version:
+    if quoted(pyproject.get("version")) != python_version(version):
         problems.append("hosts/python/pyproject.toml version disagrees with Cargo.toml")
     package = json.loads((root / "frontend/package.json").read_text())
     if package.get("version") != version:
@@ -156,11 +175,12 @@ def check_locks(root: Path, version: str, names: set[str]) -> list[str]:
     return problems
 
 
-def run_check(root: Path) -> int:
+def run_check(root: Path, *, check_manifest: bool = True) -> int:
     try:
         version = workspace_version(root)
         names = local_crate_names(root)
-        problems = check_manifests(root, version) + check_locks(root, version, names)
+        problems = check_manifests(root, version, check_manifest=check_manifest)
+        problems += check_locks(root, version, names)
     except Drift as error:
         print(f"release-versions: {error}", file=sys.stderr)
         return 1
@@ -204,11 +224,18 @@ def run_sync(root: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2 or argv[1] not in ("check", "sync"):
+    args = argv[1:]
+    if not args or args[0] not in ("check", "sync"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    root = Path(argv[2] if len(argv) > 2 else ".").resolve()
-    return run_check(root) if argv[1] == "check" else run_sync(root)
+    command = args.pop(0)
+    no_manifest = "--no-manifest" in args
+    args = [argument for argument in args if argument != "--no-manifest"]
+    root = Path(args[0] if args else ".").resolve()
+    if no_manifest and command != "check":
+        print("release-versions: --no-manifest is only valid with check", file=sys.stderr)
+        return 2
+    return run_check(root, check_manifest=not no_manifest) if command == "check" else run_sync(root)
 
 
 if __name__ == "__main__":

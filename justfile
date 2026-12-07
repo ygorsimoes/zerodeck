@@ -528,6 +528,7 @@ _test-privileged:
 _release-scripts:
     bash deploy/update/tests/release-fixture.sh
     bash deploy/update/tests/release-versions.sh
+    bash deploy/update/tests/beta-version.sh
     bash deploy/update/tests/docs-links.sh
     bash deploy/update/tests/install.sh
     bash deploy/update/tests/bootstrap.sh

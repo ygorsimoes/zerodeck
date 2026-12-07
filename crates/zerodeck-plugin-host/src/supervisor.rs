@@ -379,6 +379,9 @@ impl QueuedBytes {
     async fn reserve(&self, bytes: usize, deadline: tokio::time::Instant) -> bool {
         let bytes = bytes.min(self.limit);
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let used = self.used.load(Ordering::Acquire);
             if used.saturating_add(bytes) <= self.limit
                 && self
@@ -388,10 +391,7 @@ impl QueuedBytes {
             {
                 return true;
             }
-            if tokio::time::timeout_at(deadline, self.notify.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return false;
             }
         }
@@ -648,6 +648,7 @@ impl PluginRuntime for ManagedPlugin {
             {
                 let mut pending = lock_unpoisoned(&worker.pending);
                 if pending.closed {
+                    worker.queued_bytes.release(queued_len);
                     return Err(HostError::WorkerStopped);
                 }
                 pending.waiters.insert(call_id.clone(), tx);
@@ -1322,6 +1323,29 @@ async fn spawn_native_worker(
             return Err(HostError::StartupTimeout);
         }
     };
+    let cred = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(source) => {
+            kill_child_and_wait(&mut child).await;
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HostError::ProcessIo {
+                plugin: plugin_name,
+                source,
+            });
+        }
+    };
+    let expected_uid = if current_process_identity().euid == 0
+        && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
+    {
+        ctx.host_user.uid
+    } else {
+        current_process_identity().uid
+    };
+    if let Err(err) = validate_native_peer_uid(&plugin_name, cred.uid(), expected_uid) {
+        kill_child_and_wait(&mut child).await;
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(err);
+    }
     tokio::time::sleep(NATIVE_READINESS_WINDOW).await;
     match child.try_wait() {
         Ok(None) => {}
@@ -1354,9 +1378,21 @@ async fn spawn_native_worker(
 #[cfg(unix)]
 fn ensure_plugin_dirs(ctx: &SupervisorTaskCtx, data_mode: Option<u32>) -> Result<(), HostError> {
     let spec = &ctx.spec;
+    let host_owner = Some((ctx.host_user.uid, ctx.host_user.gid));
+    // Ensure shared parent directories are traversable even if a root plugin initializes first
+    // under a restrictive UMask=0077 daemon.
+    for base_dir in [
+        ctx.paths.settings_dir(),
+        ctx.paths.data_dir(),
+        ctx.paths.logs_dir(),
+    ] {
+        if std::fs::symlink_metadata(&base_dir).is_err() {
+            ensure_owned_dir(&base_dir, host_owner, Some(0o755))?;
+        }
+    }
     let owner = match spec.privilege_target() {
         PrivilegeTarget::Root => None,
-        PrivilegeTarget::HostUser => Some((ctx.host_user.uid, ctx.host_user.gid)),
+        PrivilegeTarget::HostUser => host_owner,
     };
     ensure_owned_dir(&ctx.paths.settings_dir().join(&spec.directory), owner, None)?;
     ensure_owned_dir(
@@ -1416,19 +1452,42 @@ fn remove_stale_socket(path: &Path, plugin: &str) -> Result<(), HostError> {
 }
 
 #[cfg(unix)]
+fn root_native_socket_dir_path(base: &Path, uid: u32, plugin_dir: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in plugin_dir.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    base.join(uid.to_string()).join(format!("p-{hash:016x}"))
+}
+
+#[cfg(unix)]
+fn validate_native_peer_uid(
+    plugin: &str,
+    actual_uid: u32,
+    expected_uid: u32,
+) -> Result<(), HostError> {
+    if actual_uid == expected_uid {
+        return Ok(());
+    }
+    Err(HostError::StartupFailed(format!(
+        "native backend `{plugin}` socket connection from uid {actual_uid}, expected {expected_uid}"
+    )))
+}
+
+#[cfg(unix)]
 fn native_socket_dir(ctx: &SupervisorTaskCtx) -> Result<PathBuf, HostError> {
     if current_process_identity().euid == 0
         && ctx.spec.privilege_target() == PrivilegeTarget::HostUser
     {
         // Root-owned, traversable but not writable by the plugin user. The socket itself is
-        // `0600` and owned by that user, so it can connect but cannot replace the entry. On Linux
-        // use `/run` so the parent is not inside a home directory the plugin user owns; macOS
-        // development falls back to the managed root.
+        // `0600` and owned by that user, so it can connect but cannot replace the entry. Scoping
+        // by plugin hash prevents collisions across native backends while keeping `sun_path` short.
         #[cfg(target_os = "linux")]
         let base = PathBuf::from("/run/zerodeck/ipc");
         #[cfg(not(target_os = "linux"))]
         let base = ctx.paths.privileged_root().join("ipc");
-        let dir = base.join(ctx.host_user.uid.to_string());
+        let dir = root_native_socket_dir_path(&base, ctx.host_user.uid, &ctx.spec.directory);
         ensure_owned_dir(&dir, Some((0, 0)), Some(0o711))?;
         Ok(dir)
     } else {
@@ -1975,5 +2034,105 @@ mod tests {
             budget.reserve(8, now + Duration::from_secs(1)).await,
             "released capacity must wake a waiter"
         );
+    }
+
+    #[tokio::test]
+    async fn call_method_releases_queued_bytes_when_pending_is_closed() {
+        let (state_tx, state_rx) = watch::channel(WorkerStatus::new(PluginState::Running));
+        let queued_bytes = Arc::new(QueuedBytes::new(1024));
+        let pending = Arc::new(Mutex::new(PendingCalls::default()));
+        fail_pending_calls(&pending);
+        let (write_tx, _write_rx) = mpsc::channel(1);
+        let active = Arc::new(Mutex::new(Some(ActiveWorker {
+            write_tx,
+            pending,
+            queued_bytes: Arc::clone(&queued_bytes),
+            pid: std::process::id(),
+        })));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let managed = ManagedPlugin {
+            spec: PluginSpawnSpec {
+                generation: "test".to_owned(),
+                directory: "demo".to_owned(),
+                manifest: zerodeck_protocol::PluginManifest {
+                    name: "Demo".to_owned(),
+                    author: "Alice".to_owned(),
+                    flags: vec![],
+                    api_version: 1,
+                    backend: None,
+                },
+                version: None,
+                host_user: "deck".to_owned(),
+                host_user_home: PathBuf::from("/home/deck"),
+                loader_version: "0.1.0".to_owned(),
+                entrypoint: PathBuf::from("/tmp/main.py"),
+                backend: None,
+            },
+            state_rx,
+            active,
+            cmd_tx,
+            startup_timeout: Duration::from_millis(500),
+            call_timeout: Duration::from_secs(5),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+
+        let err = managed
+            .call_method("echo", serde_json::json!([]), false)
+            .await
+            .expect_err("closed pending map must reject call");
+        assert!(matches!(err, HostError::WorkerStopped));
+        assert_eq!(
+            queued_bytes.used.load(Ordering::Acquire),
+            0,
+            "queued_bytes must be released when pending map is closed"
+        );
+        drop(state_tx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_bytes_does_not_lose_wakeup_when_released_concurrently() {
+        let budget = Arc::new(QueuedBytes::new(8));
+        for _ in 0..200 {
+            assert!(
+                budget
+                    .reserve(8, tokio::time::Instant::now() + Duration::from_millis(100))
+                    .await
+            );
+            let releaser_budget = Arc::clone(&budget);
+            let waiter_budget = Arc::clone(&budget);
+            let releaser = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                releaser_budget.release(8);
+            });
+            let reserved = waiter_budget
+                .reserve(8, tokio::time::Instant::now() + Duration::from_millis(200))
+                .await;
+            releaser.await.expect("releaser joins");
+            assert!(reserved, "concurrent release must wake waiting reserve");
+            budget.release(8);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_native_socket_dir_is_scoped_per_plugin() {
+        let base = Path::new("/run/zerodeck/ipc");
+        let a = root_native_socket_dir_path(base, 1000, "plugin-alpha");
+        let b = root_native_socket_dir_path(base, 1000, "plugin-beta");
+        assert_ne!(a, b, "distinct plugins must not share a socket directory");
+        assert!(a.starts_with(base.join("1000")));
+        assert!(
+            a.join("plugin.sock").to_string_lossy().len() <= 96,
+            "socket path must stay well within sun_path bounds"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_peer_uid_validation_rejects_mismatch() {
+        assert!(validate_native_peer_uid("Demo", 1000, 1000).is_ok());
+        let err = validate_native_peer_uid("Demo", 1001, 1000)
+            .expect_err("mismatched peer uid must be rejected");
+        assert!(matches!(err, HostError::StartupFailed(_)));
     }
 }

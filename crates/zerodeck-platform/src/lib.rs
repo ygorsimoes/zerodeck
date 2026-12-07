@@ -384,6 +384,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn ensure_owned_dir_applies_mode_to_newly_created_intermediate_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("owned-dir-parents");
+        let parent = dir.0.join("ipc");
+        let target = parent.join("1000");
+        crate::ensure_owned_dir(&target, None, Some(0o711)).expect("create 0711 nested dir");
+
+        let parent_mode = fs::metadata(&parent)
+            .expect("stat intermediate parent")
+            .permissions()
+            .mode()
+            & 0o777;
+        let target_mode = fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            parent_mode, 0o711,
+            "newly created intermediate dir must not rely on process umask"
+        );
+        assert_eq!(target_mode, 0o711);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ensure_owned_dir_rejects_symlink_target() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -536,6 +536,7 @@ _release-scripts:
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh
+    bash deploy/update/tests/release-please-guard.sh
     just _test-updater-vm-selftest
 
 [private]

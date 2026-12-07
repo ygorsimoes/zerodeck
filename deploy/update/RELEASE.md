@@ -35,7 +35,12 @@ same test release automation runs before upload.
 ## Publication order
 
 1. **Release Please creates a draft.** `release-please-config.json` sets `"draft": true`. It still
-   owns versions, the tag, and the changelog.
+   owns versions, the tag, and the changelog. Because GitHub drafts do not create a git tag until
+   publication, `deploy/update/release-please-guard.sh` sets `skip-github-pull-request: true`
+   whenever the release commit just bumped `.release-please-manifest.json` or that version already
+   has an unpublished draft on GitHub; otherwise Release Please would not find the tag and would
+   walk commit history past the unreleased draft. `bootstrap-sha` in `release-please-config.json`
+   provides a hard floor (`v0.1.4`) if a draft is ever deleted/superseded without being published.
 2. **The release branch gets synchronized lockfiles.** The same workflow runs
    `deploy/update/tests/release-versions.py sync` against the generated branch and commits only the
    local crate versions in `Cargo.lock` and `fuzz/Cargo.lock`. Release Please's `simple` strategy
@@ -112,6 +117,11 @@ gh workflow run release-please.yml --ref main -f tag=<tag> -f release_id=<id> -f
 ```
 
 Only do this before publication: a published release is immutable and is never re-pointed.
+
+If you choose to abandon and supersede an unpublished draft instead of retrying it, delete that
+draft release on GitHub (and set `bootstrap-sha` in `release-please-config.json` to the last
+published release commit if a newer published release exists), then refresh the Release PR by
+running `Release Please` via `workflow_dispatch` with an empty `tag`.
 
 ### Manual verification of a draft
 

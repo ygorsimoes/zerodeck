@@ -793,12 +793,19 @@ impl PluginManager {
         shutdown_worker_if_present(&self.supervisor, &plugin.manifest.name, true).await?;
 
         let plugins_dir = self.paths.plugins_dir();
-        crate::installer::remove_plugin_install_state(&plugins_dir, &plugin.directory)?;
-        remove_path_if_exists(&plugins_dir.join(&plugin.directory))?;
-        if purge_data {
-            remove_path_if_exists(&self.paths.settings_dir().join(&plugin.directory))?;
-            remove_path_if_exists(&self.paths.data_dir().join(&plugin.directory))?;
-        }
+        let settings_dir = self.paths.settings_dir().to_path_buf();
+        let data_dir = self.paths.data_dir().to_path_buf();
+        let plugin_dir = plugin.directory.clone();
+        crate::blocking::run_blocking(move || {
+            crate::installer::remove_plugin_install_state(&plugins_dir, &plugin_dir)?;
+            remove_path_if_exists(&plugins_dir.join(&plugin_dir))?;
+            if purge_data {
+                remove_path_if_exists(&settings_dir.join(&plugin_dir))?;
+                remove_path_if_exists(&data_dir.join(&plugin_dir))?;
+            }
+            Ok(())
+        })
+        .await?;
 
         self.remove_plugin_entry(&plugin.directory);
         self.clear_failure_reason(&plugin.manifest.name);

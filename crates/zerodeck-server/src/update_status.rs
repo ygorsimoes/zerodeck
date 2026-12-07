@@ -1,6 +1,6 @@
 //! Reads the controller's last signed update check for the panel.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zerodeck_protocol::update::{UPDATE_STATUS_SCHEMA, UpdateStatus};
 
@@ -13,6 +13,13 @@ pub enum UpdateCheckRead {
     Unreadable,
     /// The last check the controller recorded.
     Present(UpdateStatus),
+}
+
+fn parse_update_check(bytes: &[u8]) -> UpdateCheckRead {
+    match serde_json::from_slice::<UpdateStatus>(bytes) {
+        Ok(status) if status.schema == UPDATE_STATUS_SCHEMA => UpdateCheckRead::Present(status),
+        _ => UpdateCheckRead::Unreadable,
+    }
 }
 
 /// Reads `path` without creating, locking or touching anything.
@@ -28,10 +35,22 @@ pub fn read_update_check(path: Option<&Path>) -> UpdateCheckRead {
         }
         Err(_) => return UpdateCheckRead::Unreadable,
     };
-    match serde_json::from_slice::<UpdateStatus>(&bytes) {
-        Ok(status) if status.schema == UPDATE_STATUS_SCHEMA => UpdateCheckRead::Present(status),
-        _ => UpdateCheckRead::Unreadable,
-    }
+    parse_update_check(&bytes)
+}
+
+/// Async variant of [`read_update_check`] that avoids blocking the Tokio worker thread.
+pub async fn read_update_check_async(path: Option<PathBuf>) -> UpdateCheckRead {
+    let Some(path) = path else {
+        return UpdateCheckRead::Missing;
+    };
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return UpdateCheckRead::Missing;
+        }
+        Err(_) => return UpdateCheckRead::Unreadable,
+    };
+    parse_update_check(&bytes)
 }
 
 #[cfg(test)]
@@ -108,6 +127,20 @@ mod tests {
         assert_eq!(
             read_update_check(Some(&future)),
             UpdateCheckRead::Unreadable
+        );
+    }
+
+    #[tokio::test]
+    async fn async_read_update_check_matches_sync_behavior() {
+        let path = temp_file("async-valid");
+        std::fs::write(&path, serde_json::to_vec(&status()).expect("serialize")).expect("write");
+        assert_eq!(
+            super::read_update_check_async(Some(path)).await,
+            UpdateCheckRead::Present(status())
+        );
+        assert_eq!(
+            super::read_update_check_async(None).await,
+            UpdateCheckRead::Missing
         );
     }
 }

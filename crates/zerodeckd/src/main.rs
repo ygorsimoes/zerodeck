@@ -486,6 +486,8 @@ fn spawn_cef_persistence(
     marker: PathBuf,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_payload: Option<String> = None;
+        let mut cleared_marker = false;
         loop {
             let current = status.borrow().clone();
             if current.state == "safe_mode" {
@@ -495,13 +497,37 @@ fn spawn_cef_persistence(
                     "last_failure": current.last_failure,
                 })
                 .to_string();
-                if let Err(err) = zerodeck_platform::atomic_write(&marker, payload.as_bytes()) {
-                    warn!(error = %err, path = %marker.display(), "failed to persist CEF safe mode");
+                if last_payload.as_deref() != Some(payload.as_str()) {
+                    let marker_path = marker.clone();
+                    let bytes = payload.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        zerodeck_platform::atomic_write(&marker_path, bytes.as_bytes())
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            last_payload = Some(payload);
+                            cleared_marker = false;
+                        }
+                        Ok(Err(err)) => {
+                            warn!(error = %err, path = %marker.display(), "failed to persist CEF safe mode");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, path = %marker.display(), "CEF safe mode persistence task failed");
+                        }
+                    }
                 }
-            } else if let Err(err) = std::fs::remove_file(&marker)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(error = %err, path = %marker.display(), "failed to clear CEF safe-mode marker");
+            } else if !cleared_marker {
+                last_payload = None;
+                match tokio::fs::remove_file(&marker).await {
+                    Ok(()) => cleared_marker = true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cleared_marker = true;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, path = %marker.display(), "failed to clear CEF safe-mode marker");
+                    }
+                }
             }
             if status.changed().await.is_err() {
                 break;
@@ -944,6 +970,64 @@ mod tests {
         })
         .await
         .expect("marker cleared");
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cef_safe_mode_persistence_skips_redundant_writes() {
+        let dir = std::env::temp_dir().join(format!("zd-cef-dedup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let marker = dir.join("cef-safe-mode.json");
+        let status = |state: &str, reason: Option<&str>, failures: usize| CefStatus {
+            state: state.to_owned(),
+            reason: reason.map(str::to_owned),
+            reason_code: None,
+            attempt: None,
+            context: None,
+            qam_ready: false,
+            consecutive_failures: failures,
+            retry_in_ms: None,
+            client: zerodeck_cef::CefClientStatus::default(),
+            last_failure: None,
+        };
+        let (tx, rx) = watch::channel(status("safe_mode", Some("first"), 1));
+        let task = spawn_cef_persistence(rx, marker.clone());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial marker written");
+
+        // Replace marker contents; an update whose persisted fields didn't change must not rewrite.
+        std::fs::write(&marker, b"sentinel").expect("write sentinel");
+        tx.send(status("safe_mode", Some("first"), 2))
+            .expect("send unchanged safe-mode payload");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("read sentinel"),
+            "sentinel"
+        );
+
+        // Changing the persisted reason must rewrite the marker.
+        tx.send(status("safe_mode", Some("second"), 3))
+            .expect("send updated safe-mode payload");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&marker)
+                    && raw.contains("second")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("marker updated on payload change");
 
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);

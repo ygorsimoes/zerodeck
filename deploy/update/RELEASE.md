@@ -41,13 +41,16 @@ same test release automation runs before upload.
    has an unpublished draft on GitHub; otherwise Release Please would not find the tag and would
    walk commit history past the unreleased draft. `bootstrap-sha` in `release-please-config.json`
    provides a hard floor (`v0.1.4`) if a draft is ever deleted/superseded without being published.
-2. **The release branch gets synchronized lockfiles.** The same workflow runs
-   `deploy/update/tests/release-versions.py sync` against the generated branch and commits only the
-   local crate versions in `Cargo.lock` and `fuzz/Cargo.lock`. Release Please's `simple` strategy
-   does not update Rust lockfiles, so without this step the generated branch fails `cargo --locked`.
-   `just check-release-versions` fails on drift; `just sync-release-locks` reproduces the fix
-   locally. The push uses `RELEASE_PLEASE_TOKEN` because a `GITHUB_TOKEN` push would not start CI
-   for the updated release commit.
+2. **The release branch gets synchronized lockfiles and `bootstrap-sha`.** The same workflow runs
+   `deploy/update/tests/release-versions.py sync` and `deploy/update/sync-release-bootstrap.sh`
+   against the generated branch, updating only the local crate versions in `Cargo.lock` and
+   `fuzz/Cargo.lock` plus `"bootstrap-sha"` in `release-please-config.json` to the newest published
+   Stable release commit. Release Please's `simple` strategy does not update Rust lockfiles, so
+   without lockfile sync the generated branch fails `cargo --locked`; keeping `bootstrap-sha`
+   current ensures an abandoned draft never falls back further than the latest published release.
+   `just check-release-versions` fails on drift; `just sync-release-locks` reproduces the lockfile
+   fix locally. The push uses `RELEASE_PLEASE_TOKEN` because a `GITHUB_TOKEN` push would not start
+   CI for the updated release commit.
 3. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
    Release Please's `sha` output (or `GITHUB_SHA` on a push), checks out that commit, and verifies
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
@@ -119,9 +122,10 @@ gh workflow run release-please.yml --ref main -f tag=<tag> -f release_id=<id> -f
 Only do this before publication: a published release is immutable and is never re-pointed.
 
 If you choose to abandon and supersede an unpublished draft instead of retrying it, delete that
-draft release on GitHub (and set `bootstrap-sha` in `release-please-config.json` to the last
-published release commit if a newer published release exists), then refresh the Release PR by
-running `Release Please` via `workflow_dispatch` with an empty `tag`.
+draft release on GitHub, then refresh the Release PR by running `Release Please` via
+`workflow_dispatch` with an empty `tag` (`bootstrap-sha` already points to the newest published
+Stable release). `publish` also dispatches `release-please.yml` automatically after a successful
+publication so commits landed while qualification was running open the next Release PR right away.
 
 ### Manual verification of a draft
 

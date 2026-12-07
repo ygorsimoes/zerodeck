@@ -107,10 +107,14 @@ changes the Stable manifest, `CHANGELOG.md` or `bootstrap-sha`.
 gh workflow run beta.yml --ref main -f version=0.1.8-beta.1 -f sha=<commit> -f publish=true
 ```
 
-`beta.yml` validates that `v0.1.8-beta.1` is newer than the latest Stable, that `Cargo.toml` at the
-commit declares `0.1.8`, and that no published release uses the tag. It then creates the tag and an
-unpublished draft, and dispatches the Release Please workflow at that tag, so the existing build,
-attestation, qualification and publication path runs with the beta commit as the provenance source.
+`beta.yml` validates that `v0.1.8-beta.1` is newer than the latest Stable, that the source commit is
+on `main`, and that no published release uses the tag. Because the daemon embeds the crate version,
+the workflow then writes `0.1.8-beta.1` into every release marker on a generated commit
+(`beta/v0.1.8-beta.1`; `hosts/python/pyproject.toml` takes the PEP 440 form `0.1.8b1`), synchronizes
+both Rust lockfiles, tags that commit and creates an unpublished draft. The Release Please workflow
+is then dispatched **at the tag**, so the existing build, attestation, qualification and publication
+path runs with the beta commit as the provenance source. The Stable Release Please manifest and
+`bootstrap-sha` are not modified.
 
 What a successful Beta run changes:
 

@@ -76,7 +76,10 @@ Still open: the GitHub App token and the Rust-strategy rehearsal.
 Shipped in the beta workflow; verified locally by `just check-release` and `just lint-infra`.
 
 - [x] `beta.yml`: `workflow_dispatch` with version (`X.Y.Z-beta.N`) and an optional source commit on
-      `main`; it refuses any other base version, a published tag, or an unreviewed branch.
+      `main`; it refuses an older base than the latest Stable, a published tag, or an unreviewed branch.
+- [x] The Beta commit writes the prerelease version into every release marker (Cargo workspace and
+      dependencies, both lockfiles, frontend, PEP 440 Python, Dockerfile) and tags it, so the daemon,
+      the archive identity and the tag agree; the Stable manifest is untouched.
 - [x] `beta.yml` creates the tag and a draft, then dispatches the existing release workflow at that
       tag, so build/attestation/qualification/publication are the same code with an honest
       provenance source.

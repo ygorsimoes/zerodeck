@@ -26,9 +26,16 @@ if [[ -n "${release_id}" ]]; then
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 gh_bin="$(command -v -- "${GH_BIN:-gh}")"
-tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z.-]+)?$'
+tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 [[ "${tag}" =~ ${tag_pattern} ]] && [[ "${tag}" != v0.0.0 ]] || {
-    echo "qualify-stable: expected a stable version with a possible predecessor" >&2
+    echo "qualify-stable: expected a v<SemVer> tag with a possible predecessor" >&2
+    exit 2
+}
+# The provenance record names the ref the build ran under: `refs/heads/main` for Stable and
+# `refs/tags/<tag>` for a prerelease cut on an explicit tag.
+source_ref="${ZERODECK_QUALIFY_SOURCE_REF:-refs/heads/main}"
+[[ "${source_ref}" =~ ^refs/(heads|tags)/[A-Za-z0-9._/-]+$ ]] || {
+    echo "qualify-stable: invalid source ref: ${source_ref}" >&2
     exit 2
 }
 

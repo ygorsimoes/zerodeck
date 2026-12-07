@@ -398,7 +398,7 @@ async fn selection_applies_policy_to_the_signed_release() {
             .is_some()
     );
 
-    // A newer updater requirement hides the release.
+    // A newer updater requirement hides the release from automatic selection but stays diagnosable.
     let mut source = MemorySource::default();
     let mut needs_new = document("stable", "0.4.0", 1, 'd');
     needs_new["min_updater"] = json!("9.0.0");
@@ -408,6 +408,13 @@ async fn selection_applies_policy_to_the_signed_release() {
         .await
         .expect("load");
     assert!(catalog.preview_candidate(&policy()).unwrap().is_none());
+    assert_eq!(
+        catalog.updater_requirement(&policy()),
+        Some((
+            Version::parse("0.4.0").unwrap(),
+            Version::parse("9.0.0").unwrap()
+        ))
+    );
 
     // Installed version: older/equal are skipped, same version with another digest conflicts.
     let mut source = MemorySource::default();

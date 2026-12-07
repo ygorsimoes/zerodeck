@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { isSuperseded, readInjection } from '../src/cef-attempt.ts';
+import { adoptCefAttempt, isSuperseded, readInjection } from '../src/cef-attempt.ts';
 
 test('the injection tuple comes from the module URL, not newer page globals', () => {
   const owner = readInjection(
@@ -25,4 +25,20 @@ test('only an older attempt is superseded', () => {
   // A direct load (no attempt) and a page that has not recorded one yet are never stale.
   assert.equal(isSuperseded({ attempt: '' }, '8'), false);
   assert.equal(isSuperseded({ attempt: '7' }, undefined), false);
+});
+
+test('adoptCefAttempt accepts a newer attempt for the same context', () => {
+  const current = { instance: 'inst-1', context: 'ctx-1', attempt: 'att-1' };
+  assert.deepEqual(
+    adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-1', attempt: 'att-2' }),
+    { instance: 'inst-2', context: 'ctx-1', attempt: 'att-2' },
+  );
+  assert.equal(
+    adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-2', attempt: 'att-2' }),
+    null,
+  );
+  assert.equal(
+    adoptCefAttempt(current, { instance: 'inst-2', context: 'ctx-1', attempt: '' }),
+    null,
+  );
 });

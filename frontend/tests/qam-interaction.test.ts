@@ -174,3 +174,71 @@ test('a throwing plugin panel is contained by the error boundary', async () => {
     console.error = originalError;
   }
 });
+
+test('QamApp does not steal focus on initial closed mount and ignores Escape when closed', async () => {
+  const dom = new JSDOM(
+    '<!doctype html><html><body><button id="steam-item">Steam</button><div id="root"></div></body></html>',
+    { url: 'http://127.0.0.1/' },
+  );
+  const scope = globalThis as Record<string, unknown>;
+  for (const [name, value] of [
+    ['window', dom.window],
+    ['document', dom.window.document],
+    ['navigator', dom.window.navigator],
+    ['HTMLElement', dom.window.HTMLElement],
+    ['HTMLButtonElement', dom.window.HTMLButtonElement],
+    ['CustomEvent', dom.window.CustomEvent],
+    ['KeyboardEvent', dom.window.KeyboardEvent],
+    ['IS_REACT_ACT_ENVIRONMENT', true],
+  ] as const) {
+    Object.defineProperty(scope, name, { configurable: true, writable: true, value });
+  }
+
+  const steamBtn = dom.window.document.getElementById('steam-item') as HTMLButtonElement;
+  steamBtn.focus();
+  assert.equal(dom.window.document.activeElement, steamBtn);
+
+  const { createRoot } = await import('react-dom/client');
+  const { QamApp } = await import('../src/qam/app.ts');
+  const fakeLoader = {
+    subscribe: () => () => {},
+    plugins: () => [],
+    loadErrors: () => [],
+    pluginSummaries: () => [],
+    markInventoryStale: () => {},
+  };
+  const fakeRouter = {
+    call: async () => [],
+    addEventListener: () => () => {},
+    removeEventListener: () => {},
+  };
+
+  const root = createRoot(dom.window.document.getElementById('root') as HTMLElement);
+  await act(async () => {
+    root.render(
+      createElement(QamApp, {
+        router: fakeRouter as never,
+        loader: fakeLoader as never,
+        origin: 'http://127.0.0.1:1337',
+        getToken: () => 'tok',
+      }),
+    );
+  });
+
+  assert.equal(
+    dom.window.document.activeElement,
+    steamBtn,
+    'initial closed mount must not steal focus onto the ZeroDeck toggle',
+  );
+
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape' }));
+  });
+  assert.equal(
+    dom.window.document.activeElement,
+    steamBtn,
+    'pressing Escape while closed must not steal focus',
+  );
+
+  await act(async () => root.unmount());
+});

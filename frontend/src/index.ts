@@ -1,4 +1,5 @@
 import {
+  adoptCefAttempt,
   isSuperseded as attemptIsSuperseded,
   type CefInjectionInfo,
   readInjection,
@@ -34,14 +35,16 @@ declare global {
 const origin = daemonOrigin(import.meta.url);
 
 // The CEF attempt this bundle was served for. `bootstrap.js` puts the tuple in this module's own
-// URL, so an attempt that executes late cannot adopt the mutable globals of a newer attempt.
-const owner: CefInjectionInfo = readInjection(import.meta.url, window.__zerodeckCef);
+// URL, so an attempt that executes late cannot adopt the mutable globals of a newer attempt. An
+// active mount updates this tuple only via explicit `zerodeck:cef-attempt` re-injections.
+let owner: CefInjectionInfo = readInjection(import.meta.url, window.__zerodeckCef);
 
 function isSuperseded(): boolean {
   return attemptIsSuperseded(owner, window.__zerodeckCef?.attempt);
 }
 
 function start(): void {
+  document.getElementById('zerodeck-fallback')?.remove();
   let stopped = false;
   let qamReady = false;
 
@@ -94,7 +97,20 @@ function start(): void {
       requestInventoryRefresh();
     },
   });
-  const onCefAttempt = () => {
+  const onCefAttempt = (event: Event) => {
+    if (stopped) return;
+    const detail = (event as CustomEvent<Partial<CefInjectionInfo> | undefined>).detail;
+    const adopted = adoptCefAttempt(owner, detail ?? window.__zerodeckCef);
+    if (adopted) {
+      owner = adopted;
+      const state = window.__zerodeckBootstrap;
+      if (state && qamReady) {
+        state.status = 'active';
+        state.attempt = owner.attempt;
+        state.instance = owner.instance;
+        state.context = owner.context;
+      }
+    }
     void confirmCef(router);
   };
   window.addEventListener('zerodeck:cef-attempt', onCefAttempt);

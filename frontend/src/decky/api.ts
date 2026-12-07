@@ -442,7 +442,13 @@ export function createLegacyPluginApi(
       return router.call('loader/call_legacy_plugin_method', pluginName, method, args);
     },
     callServerMethod(method, args = {}) {
-      return router.call('utilities/_call_legacy_utility', method, args);
+      const bare = method.startsWith('utilities/') ? method.slice('utilities/'.length) : method;
+      if (!bare || bare.startsWith('_')) {
+        return Promise.reject(
+          new Error(`PermissionError: cannot call private or empty utility \`${method}\``),
+        );
+      }
+      return router.call(`utilities/${bare}`, args);
     },
     openFilePicker(startPath, includeFiles, filter, extensions, showHidden) {
       return openFilePickerWith(

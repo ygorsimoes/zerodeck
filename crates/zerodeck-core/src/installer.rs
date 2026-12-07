@@ -1547,7 +1547,7 @@ fn unwrap_extracted_plugin(
     for entry_res in fs::read_dir(raw_dir).map_err(io_err(raw_dir))? {
         let entry = entry_res.map_err(io_err(raw_dir))?;
         let name = entry.file_name();
-        if name == "__MACOSX" {
+        if name == "__MACOSX" || name == ".DS_Store" {
             continue;
         }
         top_level.push(entry);

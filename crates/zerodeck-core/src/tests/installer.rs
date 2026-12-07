@@ -114,6 +114,7 @@ async fn installer_unwraps_top_level_wrapper_and_verifies_expected_version() {
         ("demo-v1.2.3/package.json", br#"{"version":"1.2.3"}"#),
         ("demo-v1.2.3/main.py", b"class Plugin: pass\n"),
         ("__MACOSX/demo-v1.2.3/._plugin.json", b"appledouble"),
+        (".DS_Store", b"finder-metadata"),
     ]);
     let zip_sha = hex::encode(Sha256::digest(&zip_bytes));
 

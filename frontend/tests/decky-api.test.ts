@@ -97,6 +97,13 @@ test('legacy API dispatches legacy plugin methods', async () => {
       args: ['Old', 'ping', { value: 1 }],
     },
   ]);
+
+  await api.callServerMethod('ping');
+  await api.callServerMethod('filepicker', { path: '/home/deck' });
+  assert.deepEqual(router.calls.slice(1), [
+    { route: 'utilities/ping', args: [{}] },
+    { route: 'utilities/filepicker', args: [{ path: '/home/deck' }] },
+  ]);
 });
 
 test('installDeckyApi connects each plugin and disposeDeckyApi removes its listener', async () => {

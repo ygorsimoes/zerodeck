@@ -125,8 +125,24 @@ pub(crate) async fn handle_plugin_relative_file(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
     for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
-        if let Ok(opened) = manager.open_plugin_file(&plugin_name, scope, &rel_path) {
-            return stream_file_response(opened, &method, false, if_modified_since(&headers));
+        match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
+            Ok(opened) => {
+                return stream_file_response(opened, &method, false, if_modified_since(&headers));
+            }
+            Err(err) if err.is_path_escape() => return core_file_error_response(&err),
+            Err(CoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+            }
+            Err(CoreError::Platform(plat))
+                if StdError::source(&plat)
+                    .and_then(|s| s.downcast_ref::<std::io::Error>())
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+            }
+            Err(_) => {}
         }
     }
     (StatusCode::NOT_FOUND, "Not Found").into_response()

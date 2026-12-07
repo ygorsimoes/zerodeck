@@ -91,6 +91,8 @@ export interface QamViewProps {
   steamEnvironment?: QamSteamEnvironment | null;
   /** Module system the injected bootstrap found: `globals`, `webpack`, `esm` or `unknown`. */
   steamStrategy?: string;
+  /** Non-empty when the bootstrap hit a Steam runtime error despite mounting diagnostics. */
+  steamBootstrapError?: string;
   /** Surface the panel mounted into: Steam's Quick Access Menu or the page overlay. */
   surface?: QamSurface;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
@@ -283,7 +285,7 @@ const QAM_CSS = `
 .zerodeck-qam-header{display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs button{flex:1;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:6px 8px;cursor:pointer}
-.zerodeck-qam-tabs button[aria-pressed="true"]{background:#1a9fff;color:#fff}
+.zerodeck-qam-tabs button[aria-selected="true"]{background:#1a9fff;color:#fff}
 .zerodeck-qam-plugin-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 .zerodeck-qam-plugin-list button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:8px;cursor:pointer;text-align:left}
 .zerodeck-qam-plugin-list button:hover{background:#35566f}
@@ -546,13 +548,15 @@ function renderSystem(props: QamViewProps): ReactNode {
           ? `${props.cefState} · ${props.steamStrategy}`
           : props.cefState,
       ),
-      props.steamStrategy === 'esm'
-        ? createElement(
-            'p',
-            { className: 'zerodeck-qam-error' },
-            'Este cliente Steam usa ES modules nativos e o ZeroDeck não conseguiu resolver React a partir deles. Reinicie a Steam ou consulte o diagnóstico no modo Desktop.',
-          )
-        : null,
+      props.steamBootstrapError
+        ? createElement('p', { className: 'zerodeck-qam-error' }, props.steamBootstrapError)
+        : props.steamStrategy === 'esm'
+          ? createElement(
+              'p',
+              { className: 'zerodeck-qam-hint' },
+              'Este cliente Steam usa ES modules nativos; suporte em validação experimental.',
+            )
+          : null,
       fact(
         'Modo seguro',
         installed ? (installed.safe_mode ? 'ativado' : 'desativado') : 'desconhecido',

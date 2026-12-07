@@ -520,11 +520,24 @@ impl Catalog {
         Ok(())
     }
 
-    fn select(&self, policy: &SelectionPolicy) -> Result<Option<AuthorizedRelease>, UpdateError> {
+    /// Returns `(release_version, required_updater_version)` when the channel holds a newer
+    /// eligible release that is skipped solely because [`SelectionPolicy::updater_version`] is too old.
+    #[must_use]
+    pub fn updater_requirement(&self, policy: &SelectionPolicy) -> Option<(Version, Version)> {
+        let Ok(Some(release)) = self.eligible_except_updater(policy) else {
+            return None;
+        };
+        (release.min_updater > policy.updater_version)
+            .then(|| (release.version.clone(), release.min_updater.clone()))
+    }
+
+    fn eligible_except_updater(
+        &self,
+        policy: &SelectionPolicy,
+    ) -> Result<Option<&AuthorizedRelease>, UpdateError> {
         let release = self.release.as_ref().ok_or(UpdateError::CatalogNotLoaded)?;
         if release.channel != policy.channel
             || (!release.version.pre.is_empty() && !policy.allow_prerelease)
-            || release.min_updater > policy.updater_version
             || policy.quarantined.contains(&release.digest)
         {
             return Ok(None);
@@ -543,6 +556,16 @@ impl Catalog {
                 }
                 return Ok(None);
             }
+        }
+        Ok(Some(release))
+    }
+
+    fn select(&self, policy: &SelectionPolicy) -> Result<Option<AuthorizedRelease>, UpdateError> {
+        let Some(release) = self.eligible_except_updater(policy)? else {
+            return Ok(None);
+        };
+        if release.min_updater > policy.updater_version {
+            return Ok(None);
         }
         Ok(Some(release.clone()))
     }

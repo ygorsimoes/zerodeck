@@ -787,19 +787,13 @@ async fn run_update(
         zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
         match candidate {
             Some(release) => print_release("available", &release),
-            None => println!(
-                "zerodeckctl: no newer {} release is available",
-                channel_name(channel)
-            ),
+            None => print_no_update_message(&catalog, &policy, channel),
         }
         return Ok(None);
     }
 
     let Some(release) = catalog.candidate(&policy)? else {
-        println!(
-            "zerodeckctl: no newer {} release is available",
-            channel_name(channel)
-        );
+        print_no_update_message(&catalog, &policy, channel);
         return Ok(None);
     };
 
@@ -1094,7 +1088,6 @@ fn run_uninstall(
             "uninstall must run as root (use sudo)".to_owned(),
         ));
     }
-    cleanup_user_integration_as_sudo_user(user_home)?;
     // Serialize with update, rollback and activation. A root that does not exist has nothing to lock.
     let _guard = lock_for_uninstall(root)?;
     let Some(plan) = plan_uninstall(options)? else {
@@ -1135,6 +1128,7 @@ fn run_uninstall(
         }
     }
 
+    cleanup_user_integration_as_sudo_user(user_home)?;
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
         "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
@@ -2045,12 +2039,16 @@ async fn run_preview_leave(
     start_apply_and_report(&state, &request.generation).await
 }
 
-/// Fixed journal arguments: the unit is a constant, so no user input reaches the command line and
-/// the output stays bounded. Following passes through untouched; the caller forwards Ctrl-C.
+/// Fixed journal arguments: the units are constants, so no user input reaches the command line
+/// and the output stays bounded. Following passes through untouched; the caller forwards Ctrl-C.
 fn journal_arguments(follow: bool, lines: u16) -> Vec<String> {
     let mut args = vec![
         "--unit".to_owned(),
         "zerodeck.service".to_owned(),
+        "--unit".to_owned(),
+        "zerodeck-apply.service".to_owned(),
+        "--unit".to_owned(),
+        "zerodeck-recovery.service".to_owned(),
         "--no-pager".to_owned(),
         "--lines".to_owned(),
         lines.to_string(),
@@ -2620,6 +2618,23 @@ fn print_release(label: &str, release: &AuthorizedRelease) {
     );
 }
 
+fn print_no_update_message(catalog: &Catalog, policy: &SelectionPolicy, channel: Channel) {
+    if let Some((version, required)) = catalog.updater_requirement(policy) {
+        println!(
+            "zerodeckctl: {} release {} requires zerodeckctl >= {} (current {}); re-run the installer to update zerodeckctl",
+            channel_name(channel),
+            version,
+            required,
+            policy.updater_version
+        );
+    } else {
+        println!(
+            "zerodeckctl: no newer {} release is available",
+            channel_name(channel)
+        );
+    }
+}
+
 fn summary_line(state: &zerodeck_updater::UpdateState) -> String {
     format!(
         "result: {} error: {}\n",
@@ -2820,7 +2835,17 @@ mod tests {
     fn journal_arguments_are_fixed_and_bounded() {
         assert_eq!(
             super::journal_arguments(false, 50),
-            vec!["--unit", "zerodeck.service", "--no-pager", "--lines", "50"]
+            vec![
+                "--unit",
+                "zerodeck.service",
+                "--unit",
+                "zerodeck-apply.service",
+                "--unit",
+                "zerodeck-recovery.service",
+                "--no-pager",
+                "--lines",
+                "50"
+            ]
         );
         assert!(super::journal_arguments(true, 5).ends_with(&["--follow".to_owned()]));
     }

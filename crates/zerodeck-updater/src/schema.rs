@@ -16,6 +16,9 @@ pub trait Schema: Serialize + DeserializeOwned {
     /// The only schema version this build reads or writes.
     const SCHEMA: u32;
 
+    /// Default file mode when constructed via [`SchemaFile::new`].
+    const MODE: u32 = 0o644;
+
     /// The schema version recorded in this document.
     fn schema(&self) -> u32;
 
@@ -60,10 +63,10 @@ impl<T: Schema> SchemaFile<T> {
         }
     }
 
-    /// Creates a world-readable (`0644`) store for `path`.
+    /// Creates a store for `path` using [`Schema::MODE`].
     #[must_use]
     pub fn new(path: impl AsRef<Path>) -> Self {
-        Self::with_mode(path, 0o644)
+        Self::with_mode(path, T::MODE)
     }
 
     /// The backing file path.

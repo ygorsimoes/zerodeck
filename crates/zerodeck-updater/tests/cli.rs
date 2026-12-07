@@ -231,3 +231,54 @@ fn logs_redact_tokens_and_cdp_endpoints_from_the_journal() {
         "dropped the diagnostic: {stdout}"
     );
 }
+
+#[test]
+fn logs_queries_daemon_apply_and_recovery_units() {
+    let root = TempRoot::new("logs-units");
+    let bin = root.0.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let args_log = root.0.join("journalctl-args.txt");
+    let journalctl = bin.join("journalctl");
+    fs::write(
+        &journalctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n",
+            args_log.display()
+        ),
+    )
+    .expect("journalctl");
+    fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args([
+            "--root",
+            root.0.to_str().expect("path"),
+            "logs",
+            "--lines",
+            "5",
+        ])
+        .env("PATH", path)
+        .output()
+        .expect("run logs");
+    assert!(
+        output.status.success(),
+        "logs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = fs::read_to_string(&args_log).expect("read journalctl args");
+    for unit in [
+        "zerodeck.service",
+        "zerodeck-apply.service",
+        "zerodeck-recovery.service",
+    ] {
+        assert!(
+            recorded.contains(&format!("--unit {unit}")),
+            "missing unit `{unit}` in `{recorded}`"
+        );
+    }
+}

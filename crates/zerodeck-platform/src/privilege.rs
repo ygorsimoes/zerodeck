@@ -283,17 +283,21 @@ pub fn ensure_owned_dir(
 
     let is_root = current_process_identity().euid == 0;
     for dir_to_create in missing.iter().rev() {
-        match fs::create_dir(dir_to_create) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        let created = match fs::create_dir(dir_to_create) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(err) => return Err(io_err(dir_to_create, err)),
-        }
+        };
         let fd = open(
             dir_to_create,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
             Mode::empty(),
         )
         .map_err(|err| errno_err(dir_to_create, err))?;
+        if created && let Some(perms) = mode {
+            fchmod(&fd, Mode::from_raw_mode(raw_mode(perms)))
+                .map_err(|err| errno_err(dir_to_create, err))?;
+        }
         if is_root && let Some((uid, gid)) = owner {
             fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
                 .map_err(|err| errno_err(dir_to_create, err))?;

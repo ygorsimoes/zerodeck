@@ -189,6 +189,7 @@ pub enum TransactionPhase {
 
 impl Schema for UpdateState {
     const SCHEMA: u32 = UPDATE_STATE_SCHEMA;
+    const MODE: u32 = 0o600;
 
     fn schema(&self) -> u32 {
         self.schema
@@ -267,6 +268,7 @@ impl Default for CatalogState {
 
 impl Schema for CatalogState {
     const SCHEMA: u32 = CATALOG_STATE_SCHEMA;
+    const MODE: u32 = 0o600;
 
     fn schema(&self) -> u32 {
         self.schema
@@ -530,5 +532,35 @@ mod tests {
             .write(&state)
             .expect_err("unknown schema must not persist");
         assert!(matches!(err, UpdateError::UnsupportedSchema(2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_and_catalog_stores_write_private_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("private-mode");
+        let state_path = dir.0.join("update.json");
+        let catalog_path = dir.0.join("catalog.json");
+
+        StateStore::new(&state_path)
+            .write(&UpdateState::new())
+            .expect("write update state");
+        super::CatalogStateStore::new(&catalog_path)
+            .write(&super::CatalogState::new())
+            .expect("write catalog state");
+
+        let state_mode = fs::metadata(&state_path)
+            .expect("stat update.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        let catalog_mode = fs::metadata(&catalog_path)
+            .expect("stat catalog.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(state_mode, 0o600, "update.json must be 0600");
+        assert_eq!(catalog_mode, 0o600, "catalog.json must be 0600");
     }
 }

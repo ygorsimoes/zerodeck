@@ -47,7 +47,7 @@ same test release automation runs before upload.
    Release Please's `sha` output (or `GITHUB_SHA` on a push), checks out that commit, and verifies
    `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
    `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
-4. **Push the image, package by digest.** The runtime image is pushed once and every later step
+4. **Push and package by digest.** The runtime image is pushed once without a tag and every later step
    uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both archives,
    generates `install.sh`, `install.sh.sha256` and `ZeroDeck-Install.desktop`, and writes
    `SHA256SUMS.txt` covering every published asset.
@@ -58,8 +58,10 @@ same test release automation runs before upload.
    published release, re-checks draft status before every asset mutation, uploads without a
    clobber, downloads every asset again, checks `SHA256SUMS.txt`, and rejects unexpected assets.
    Never use `releases/tags/<tag>` for a draft.
-7. **Publish the immutable release.** Only after step 6 and an explicit `gh attestation verify` for
-   both archives does the workflow publish that release ID. If the upload fails, the draft remains
+7. **Qualify and publish the immutable release.** Stable runs the full VM gate against the draft's
+   exact bytes. Qualification and publication both check the archive digests recorded at build time.
+   After qualification and an explicit `gh attestation verify` for both archives, the
+   workflow publishes that release ID. If the upload or qualification fails, the draft remains
    unpublished and can be retried by the same release ID. A failed retry never changes a published
    digest; once published, the script only verifies and refuses mismatches. Workflow concurrency
    plus GitHub immutable releases are required; a human publishing at the same instant is an
@@ -70,7 +72,11 @@ same test release automation runs before upload.
    policy, so the upload proceeds with a warning and the publish path re-checks the published
    release's `immutable` field, deleting the release and its tag if it is mutable; a mutable
    release is therefore never left published.
-8. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
+8. **Tag the published image.** After publication, the workflow tags the digest from step 4 with
+   the image version. For GitHub's current latest Stable release it also sets the OCI `latest`
+   and major/minor aliases. Re-run the image tagging job if the registry operation fails after
+   publication.
+9. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
    `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
    channel, re-verifies the archive digest, `release.json` and GitHub build provenance, and writes
    `stable.json` / `testing.json` plus a detached ed25519 signature to the `channels` branch.

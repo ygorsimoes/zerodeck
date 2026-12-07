@@ -182,14 +182,16 @@ build-vm-candidate version out_dir mode="managed":
     bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}" "{{ mode }}"
 
 # Verify the exact Stable candidate in a Linux VM and write its attestation predicate. Pass a draft
-# release ID plus its source SHA to qualify the same bytes before publication.
+# release ID, source SHA and both archive digests to qualify the same bytes before publication.
 [group('checks')]
-qualify-stable $repo $tag $out_dir release_id="" source_sha="":
-    just _qualify-stable "$repo" "$tag" "$out_dir" "{{ release_id }}" "{{ source_sha }}"
+[positional-arguments]
+qualify-stable repo tag out_dir release_id="" source_sha="" manual_sha256="" managed_sha256="":
+    just _qualify-stable "$@"
 
 [private]
-_qualify-stable $repo $tag $out_dir release_id source_sha:
-    bash deploy/update/tests/qualify-stable.sh "$repo" "$tag" "$out_dir" "{{ release_id }}" "{{ source_sha }}"
+[positional-arguments]
+_qualify-stable repo tag out_dir release_id="" source_sha="" manual_sha256="" managed_sha256="":
+    bash deploy/update/tests/qualify-stable.sh "$@"
 
 # Exercise the VM harness itself with fake qemu/ssh (no image or hardware required)
 [group('checks')]
@@ -200,7 +202,9 @@ test-updater-vm-selftest:
 [group('checks')]
 lint-infra: _toolchain-sync
     docker compose config --quiet
-    docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
+    # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
+    docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
+        -ignore 'unexpected key "queue" for "concurrency" section'
     docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1 --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" hadolint/hadolint:v2.15.1 \
         hadolint --config /hadolint.yaml - < Dockerfile
@@ -297,6 +301,17 @@ test-release-package archive:
 [group('runtime')]
 update-channels repository channels_dir key:
     bash deploy/update/update-channels.sh "{{ repository }}" "{{ channels_dir }}" "{{ key }}"
+
+# Tag the image after the release workflow publishes it.
+[group('runtime')]
+[positional-arguments]
+promote-image-aliases repository tag digest image_version:
+    just _promote-image-aliases "$@"
+
+[private]
+[positional-arguments]
+_promote-image-aliases repository tag digest image_version:
+    bash deploy/update/promote-image-aliases.sh "$@"
 
 # Unpack a managed archive and require the packaged daemon to accept its embedded identity and
 # importable Python worker host
@@ -506,6 +521,7 @@ _release-scripts:
     bash deploy/update/tests/install.sh
     bash deploy/update/tests/bootstrap.sh
     bash deploy/update/tests/publish.sh
+    bash deploy/update/tests/promote-image-aliases.sh
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh

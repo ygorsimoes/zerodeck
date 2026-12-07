@@ -23,6 +23,16 @@ on:
         required: false
         default: ""
         type: string
+      manual_sha256:
+        description: Expected SHA-256 of the draft manual archive
+        required: false
+        default: ""
+        type: string
+      managed_sha256:
+        description: Expected SHA-256 of the draft managed archive
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -55,7 +65,12 @@ jobs:
           TAG: ${{ inputs.tag }}
           RELEASE_ID: ${{ inputs.release_id }}
           SOURCE_SHA: ${{ inputs.source_sha }}
-        run: just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}" "${RUNNER_TEMP}/stable-qualification" "${RELEASE_ID}" "${SOURCE_SHA}"
+          MANUAL_SHA256: ${{ inputs.manual_sha256 }}
+          MANAGED_SHA256: ${{ inputs.managed_sha256 }}
+        run: >-
+          just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}"
+          "${RUNNER_TEMP}/stable-qualification" "${RELEASE_ID}" "${SOURCE_SHA}"
+          "${MANUAL_SHA256}" "${MANAGED_SHA256}"
       - name: Attest the VM result on the candidate archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Qualify the exact, already published managed archive before it can enter Stable.
+# Qualify the exact release archives before the managed archive can enter Stable.
 set -euo pipefail
 
-[[ $# -ge 3 && $# -le 5 ]] || {
-    echo "usage: qualify-stable.sh <repo> <tag> <output-dir> [release-id] [source-sha]" >&2
+[[ $# -ge 3 && $# -le 7 ]] || {
+    echo "usage: qualify-stable.sh <repo> <tag> <output-dir> [release-id source-sha manual-sha256 managed-sha256]" >&2
     exit 2
 }
 repo="$1"
@@ -11,10 +11,16 @@ tag="$2"
 out="$3"
 release_id="${4:-}"
 source_sha_arg="${5:-}"
+manual_sha_arg="${6:-}"
+managed_sha_arg="${7:-}"
 if [[ -n "${release_id}" ]]; then
     [[ "${release_id}" =~ ^[0-9]+$ ]] || { echo "qualify-stable: invalid release id" >&2; exit 2; }
     [[ "${source_sha_arg}" =~ ^[0-9a-f]{40}$ ]] || {
         echo "qualify-stable: a draft qualification needs the exact source SHA" >&2
+        exit 2
+    }
+    [[ "${manual_sha_arg}" =~ ^[0-9a-f]{64}$ && "${managed_sha_arg}" =~ ^[0-9a-f]{64}$ ]] || {
+        echo "qualify-stable: a draft qualification needs both expected archive digests" >&2
         exit 2
     }
 fi
@@ -215,6 +221,12 @@ fi
 candidate="${candidate_dir}/zerodeck-${tag}-linux-x86_64.managed.tar.gz"
 candidate_manual="${candidate_dir}/zerodeck-${tag}-linux-x86_64.tar.gz"
 digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"
+if [[ -n "${release_id}" ]] && ! printf '%s  %s\n' \
+    "${manual_sha_arg}" "${candidate_manual}" "${managed_sha_arg}" "${candidate}" \
+    | sha256sum --check --strict; then
+    echo "qualify-stable: draft archive digest differs from the release build" >&2
+    exit 1
+fi
 
 # Pick the baseline from immutable release history. Stable is only a baseline when its exact
 # archive carries a qualification attestation; the mutable channels branch is never consulted.

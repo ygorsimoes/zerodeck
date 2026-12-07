@@ -111,6 +111,10 @@ jobs:
       version: ${{ steps.identity.outputs.version }}
       release_id: ${{ steps.identity.outputs.release_id }}
       source_sha: ${{ steps.identity.outputs.sha }}
+      image_digest: ${{ steps.build.outputs.digest }}
+      image_version: ${{ steps.meta.outputs.version }}
+      manual_sha256: ${{ steps.package.outputs.manual_sha256 }}
+      managed_sha256: ${{ steps.package.outputs.managed_sha256 }}
     steps:
       - name: Resolve the unpublished draft ID and exact commit
         id: identity
@@ -240,25 +244,23 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ steps.identity.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.identity.outputs.tag }}
-            type=raw,value=latest,enable=${{ !contains(steps.identity.outputs.version, '-') }}
 
-      - name: Build and push runtime container image
+      - name: Push the candidate image by digest
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           target: runtime
-          push: true
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
           build-args: |
             VERSION=${{ steps.identity.outputs.version }}
             ZERODECK_BUILD_ID=${{ steps.identity.outputs.build_id }}
             ZERODECK_REQUIRE_BUILD_ID=1
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
@@ -284,6 +286,7 @@ jobs:
           tool: just@1.59.0
 
       - name: Package and validate both release assets by OCI digest
+        id: package
         env:
           TAG: ${{ steps.identity.outputs.tag }}
           VERSION: ${{ steps.identity.outputs.version }}
@@ -296,6 +299,10 @@ jobs:
           just dist "${TAG}" "${IMAGE_REF}"
           just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.tar.gz"
           just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+          {
+            echo "manual_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
+            echo "managed_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" | cut -d' ' -f1)"
+          } >>"${GITHUB_OUTPUT}"
 
       - name: Verify the packaged daemon embedded identity
         env:
@@ -377,6 +384,8 @@ jobs:
       tag: ${{ needs.build.outputs.tag }}
       release_id: ${{ needs.build.outputs.release_id }}
       source_sha: ${{ needs.build.outputs.source_sha }}
+      manual_sha256: ${{ needs.build.outputs.manual_sha256 }}
+      managed_sha256: ${{ needs.build.outputs.managed_sha256 }}
 
   publish:
     name: Publish the immutable qualified release
@@ -410,11 +419,50 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build.outputs.tag }}
           RELEASE_ID: ${{ needs.build.outputs.release_id }}
+          MANUAL_SHA256: ${{ needs.build.outputs.manual_sha256 }}
+          MANAGED_SHA256: ${{ needs.build.outputs.managed_sha256 }}
         run: |
           set -euo pipefail
+          printf '%s  %s\n' \
+            "${MANUAL_SHA256}" "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
+            "${MANAGED_SHA256}" "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
+            | sha256sum --check --strict
           bash deploy/update/publish-release.sh \
             --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
             --tag "${TAG}" --dist dist --publish
+
+  image-aliases:
+    name: Tag the published image by digest
+    needs: [build, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: stable-image-aliases
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: just@1.59.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the published version and update the current Stable aliases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          IMAGE_VERSION: ${{ needs.build.outputs.image_version }}
+        run: just promote-image-aliases "${GITHUB_REPOSITORY}" "${TAG}" "${IMAGE_DIGEST}" "${IMAGE_VERSION}"
 
   promote:
     name: Re-sign the channels after publication

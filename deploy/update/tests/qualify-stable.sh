@@ -110,7 +110,7 @@ PY
         download_asset "${release_id}" "${asset}" "${dest}/${asset}" || return
         "${gh_bin}" attestation verify "${dest}/${asset}" \
             --repo "${repo}" --signer-workflow "${repo}/.github/workflows/release-please.yml" \
-            --source-digest "${source_sha_arg}" --source-ref refs/heads/main \
+            --source-digest "${source_sha_arg}" --source-ref "${source_ref}" \
             --deny-self-hosted-runners >/dev/null || return
     done
     printf '%s\n' "${source_sha_arg}"
@@ -305,7 +305,7 @@ vm_args=("${baseline_dir}" "${baseline_tag}" "${candidate}" "${digest}" "${candi
 if [[ -n "${installer_bundle}" ]]; then
     vm_args+=("${installer_bundle}")
 fi
-ZERODECK_VM_PROFILE=full bash "${here}/vm-ci.sh" "${vm_args[@]}"
+ZERODECK_VM_PROFILE="${ZERODECK_VM_PROFILE:-full}" bash "${here}/vm-ci.sh" "${vm_args[@]}"
 printf '%s  %s\n' "${digest}" "${candidate}" | sha256sum --check --status
 python3 - "${out}/stable-vm.json" "${tag}" "${source_sha}" "${digest}" \
     "${baseline_tag}" "${baseline_kind}" <<'PY'

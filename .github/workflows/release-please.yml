@@ -396,13 +396,11 @@ jobs:
           compression-level: 0
 
   # Qualification runs against the unpublished draft's exact bytes. The release is not public until
-  # this succeeds, so a failed, cancelled or missing required VM gate cannot expose a Stable release.
+  # this succeeds, so a failed, cancelled or missing VM gate cannot expose a Stable or Beta release.
   qualify:
     name: Qualify the draft candidate
     needs: build
-    if: >-
-      needs.build.outputs.tag != '' &&
-      !contains(needs.build.outputs.version, '-')
+    if: needs.build.outputs.tag != ''
     permissions:
       # Draft releases are only readable with contents: write; the job never mutates the release.
       contents: write
@@ -414,18 +412,21 @@ jobs:
       tag: ${{ needs.build.outputs.tag }}
       release_id: ${{ needs.build.outputs.release_id }}
       source_sha: ${{ needs.build.outputs.source_sha }}
+      source_ref: ${{ github.ref }}
+      # A prerelease is cut on an explicit tag and gets the merge-gating scenario set; Stable keeps
+      # the full uninstall/reboot and published-installer proof.
+      profile: ${{ contains(needs.build.outputs.version, '-') && 'pr' || 'full' }}
       manual_sha256: ${{ needs.build.outputs.manual_sha256 }}
       managed_sha256: ${{ needs.build.outputs.managed_sha256 }}
 
   publish:
     name: Publish the immutable qualified release
     needs: [build, qualify]
-    # Prereleases skip qualification by design; a Stable release cannot reach this job without it.
+    # Every release, including a prerelease, needs the VM gate on its exact draft bytes.
     if: >-
       always() &&
       needs.build.result == 'success' &&
-      (needs.qualify.result == 'success' ||
-       (contains(needs.build.outputs.version, '-') && needs.qualify.result == 'skipped')) &&
+      needs.qualify.result == 'success' &&
       (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -452,15 +453,20 @@ jobs:
           RELEASE_ID: ${{ needs.build.outputs.release_id }}
           MANUAL_SHA256: ${{ needs.build.outputs.manual_sha256 }}
           MANAGED_SHA256: ${{ needs.build.outputs.managed_sha256 }}
+          PRERELEASE: ${{ contains(needs.build.outputs.version, '-') }}
         run: |
           set -euo pipefail
           printf '%s  %s\n' \
             "${MANUAL_SHA256}" "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
             "${MANAGED_SHA256}" "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
             | sha256sum --check --strict
+          args=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
           bash deploy/update/publish-release.sh \
             --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
-            --tag "${TAG}" --dist dist --publish
+            --tag "${TAG}" --dist dist "${args[@]}" --publish
       - name: Refresh Release Please PR after publication
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

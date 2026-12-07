@@ -37,7 +37,7 @@ export fixture_latest=v0.1.8
 promote v0.1.7
 promote v0.1.8
 diff -u - "${alias_log}" <<EOF
-${command_prefix} --tag ${image}:0.1.9-beta.1 ${image}@${digest}
+${command_prefix} --tag ${image}:0.1.9-beta.1 --tag ${image}:beta ${image}@${digest}
 ${command_prefix} --tag ${image}:0.1.7 ${image}@${digest}
 ${command_prefix} --tag ${image}:0.1.8 --tag ${image}:0.1 --tag ${image}:latest ${image}@${digest}
 EOF

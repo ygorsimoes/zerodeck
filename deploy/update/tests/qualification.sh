@@ -57,19 +57,20 @@ cat >"${tmp}/gh" <<'SCRIPT'
 set -euo pipefail
 case "$1/$2" in
   api/repos/fixture/repo/releases/42)
-    printf '{"tag_name":"v0.1.2","draft":true}\n'
+    printf '{"tag_name":"%s","draft":true}\n' "${FIXTURE_DRAFT_TAG:-v0.1.2}"
     ;;
   api/repos/fixture/repo/releases/42/assets\?per_page=100)
+    draft_tag="${FIXTURE_DRAFT_TAG:-v0.1.2}"
     case "$4" in
-      *'"zerodeck-v0.1.2-linux-x86_64.tar.gz"'*) printf '100\n' ;;
-      *'"zerodeck-v0.1.2-linux-x86_64.managed.tar.gz"'*) printf '101\n' ;;
+      *"\"zerodeck-${draft_tag}-linux-x86_64.tar.gz\""*) printf '100\n' ;;
+      *"\"zerodeck-${draft_tag}-linux-x86_64.managed.tar.gz\""*) printf '101\n' ;;
       *'"install.sh"'*) printf '102\n' ;;
       *'"install.sh.sha256"'*) printf '103\n' ;;
       *) exit 1 ;;
     esac
     ;;
-  api/repos/fixture/repo/releases/assets/100) cat "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86_64.tar.gz" ;;
-  api/repos/fixture/repo/releases/assets/101) cat "${FIXTURE_PACKAGES}/zerodeck-v0.1.2-linux-x86_64.managed.tar.gz" ;;
+  api/repos/fixture/repo/releases/assets/100) cat "${FIXTURE_PACKAGES}/zerodeck-${FIXTURE_DRAFT_TAG:-v0.1.2}-linux-x86_64.tar.gz" ;;
+  api/repos/fixture/repo/releases/assets/101) cat "${FIXTURE_PACKAGES}/zerodeck-${FIXTURE_DRAFT_TAG:-v0.1.2}-linux-x86_64.managed.tar.gz" ;;
   api/repos/fixture/repo/releases/assets/102) cat "${FIXTURE_PACKAGES}/install.sh" ;;
   api/repos/fixture/repo/releases/assets/103) cat "${FIXTURE_PACKAGES}/install.sh.sha256" ;;
   api/repos/fixture/repo/releases\?per_page=100)
@@ -127,7 +128,7 @@ PY
         workflow="${!j}"
       fi
     done
-    [[ "${archive}" =~ /zerodeck-(v[0-9.]+)-linux-x86_64 ]] || exit 1
+    [[ "${archive}" =~ /zerodeck-(v[0-9A-Za-z.+-]+)-linux-x86_64 ]] || exit 1
     tag="${BASH_REMATCH[1]}"
     if [[ "${workflow}" == *"/qualify-stable.yml" ]]; then
       [[ " ${FIXTURE_QUALIFIED_BASELINE:-} " == *" ${tag} "* ]]
@@ -163,12 +164,12 @@ candidate="$3"
 candidate_sha="$4"
 candidate_manual="${5:-}"
 installer_bundle="${6:-}"
-[[ "${ZERODECK_VM_PROFILE}" == full ]]
+[[ "${ZERODECK_VM_PROFILE}" == "${FIXTURE_EXPECTED_PROFILE:-full}" ]]
 [[ "${baseline_tag}" == "${FIXTURE_EXPECTED_BASELINE}" ]]
-[[ "${candidate_sha}" == "${FIXTURE_NEW_SHA}" ]]
+[[ "${candidate_sha}" == "${FIXTURE_EXPECTED_SHA:-${FIXTURE_NEW_SHA}}" ]]
 [[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.managed.tar.gz" ]]
 [[ -f "${baseline_dir}/zerodeck-${baseline_tag}-linux-x86_64.tar.gz" ]]
-printf '%s  %s\n' "${FIXTURE_NEW_SHA}" "${candidate}" | sha256sum --check --status
+printf '%s  %s\n' "${FIXTURE_EXPECTED_SHA:-${FIXTURE_NEW_SHA}}" "${candidate}" | sha256sum --check --status
 if [[ -n "${candidate_manual}" ]]; then
     [[ -f "${candidate_manual}" ]]
 fi
@@ -198,7 +199,9 @@ qualify() {
 }
 
 releases
+export FIXTURE_EXPECTED_PROFILE=pr
 ZERODECK_VM_PROFILE=pr qualify v0.1.2 "${tmp}/ok"
+unset FIXTURE_EXPECTED_PROFILE
 python3 - "${tmp}/ok/stable-vm.json" <<'PY'
 import json, os, pathlib, sys
 result = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -211,6 +214,29 @@ PY
 [[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json" ]]
 [[ -f "${tmp}/ok/installer-bundle/metadata/stable-install.json.sig" ]]
 [[ -f "${tmp}/ok/installer-bundle/targets/v0.1.0/zerodeck-v0.1.0-linux-x86_64.tar.gz" ]]
+
+# A prerelease is qualified at its tag ref with the merge-gating VM profile.
+beta_version="0.1.3-beta.1"
+fixture_release_assets "${FIXTURE_PACKAGES}" "${beta_version}" fixture-beta 1 >/dev/null
+beta_manual="$(fixture_sha256 "${FIXTURE_PACKAGES}/zerodeck-v${beta_version}-linux-x86_64.tar.gz")"
+beta_managed="$(fixture_sha256 "${FIXTURE_PACKAGES}/zerodeck-v${beta_version}-linux-x86_64.managed.tar.gz")"
+beta_sha="$(printf 'b%.0s' {1..40})"
+export FIXTURE_DRAFT_TAG="v${beta_version}"
+export FIXTURE_EXPECTED_PROFILE=pr
+export FIXTURE_EXPECTED_SHA="${beta_managed}"
+ZERODECK_QUALIFY_SOURCE_REF="refs/tags/v${beta_version}" \
+    ZERODECK_VM_PROFILE=pr \
+    qualify "v${beta_version}" "${tmp}/beta" 42 "${beta_sha}" "${beta_manual}" "${beta_managed}"
+unset FIXTURE_EXPECTED_PROFILE FIXTURE_EXPECTED_SHA FIXTURE_DRAFT_TAG
+python3 - "${tmp}/beta/stable-vm.json" <<'PY'
+import json
+import sys
+
+result = json.load(open(sys.argv[1], encoding="utf-8"))
+assert result["tag"] == "v0.1.3-beta.1", result
+assert result["sourceCommit"] == "b" * 40, result
+assert result["baselineTag"] == "v0.1.0" and result["baselineKind"] == "release", result
+PY
 
 # An attestation for the same commit does not identify which build produced the draft downloads.
 source_sha="$(printf 'a%.0s' {1..40})"

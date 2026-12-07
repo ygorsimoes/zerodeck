@@ -31,15 +31,20 @@ build exists; record `v0.1.5`/`v0.1.6` as superseded and carry their notes into 
 
 ## Stage 2 — publication ordering
 
-- [ ] Build job tags the image with the version only; no `latest`, no `major.minor`.
-- [ ] Pass `image_digest` and archive digests to the publish job as job outputs.
-- [ ] Publish job verifies the archive image reference against the recorded digest, then publishes
-      the GitHub release, then retags `latest` and `<major>.<minor>` with `docker buildx imagetools
-      create` by digest.
-- [ ] Beta path retags only `beta`; it must never touch `latest` or Stable minors.
+Shipped in #68 for Stable; the Beta alias and prerelease publication shipped with the Stage 5 change.
+
+- [x] Build job pushes by digest only; no mutable tag is written before qualification.
+- [x] Pass `image_digest`, `image_version` and archive digests to the publish job as job outputs.
+- [x] Publish job verifies the archive digests, publishes the GitHub release, then retags `latest`
+      and `<major>.<minor>` by digest with `docker buildx imagetools create`.
+- [x] Beta path retags only the version tag and `beta`; it never touches `latest` or Stable minors.
 - [ ] Test: cancel qualification after build; assert no public alias moved.
 
 ## Stage 3 — path optimization
+
+Partial: #68 added the `pr`/`recovery`/`full` split (ADR 0015) and caches the `v0.0.0` baseline.
+The remaining items are open; measure again before choosing an optimization.
+
 
 - [ ] Emit per-stage timings (download, boot, SSH, each scenario) into the job summary.
 - [ ] Upload console/journal/`systemd-analyze` on failure, not only on scenario failure.
@@ -53,6 +58,11 @@ build exists; record `v0.1.5`/`v0.1.6` as superseded and carry their notes into 
 
 ## Stage 4 — Release Please operation
 
+Partial: #69 added the unpublished-draft guard, #70 keeps `bootstrap-sha` current and refreshes the
+release PR after publication, and lockfile synchronization already validates the final branch head.
+Still open: the GitHub App token and the Rust-strategy rehearsal.
+
+
 - [ ] GitHub App token for the release PR (CI on the bot PR without manual approval); keep
       `contents`/`pull-requests` scoped per job.
 - [ ] Validate version markers on the final PR head, including `Cargo.lock` and `fuzz/Cargo.lock`.
@@ -63,14 +73,22 @@ build exists; record `v0.1.5`/`v0.1.6` as superseded and carry their notes into 
 
 ## Stage 5 — prerelease flow
 
-- [ ] `workflow_dispatch` inputs: version (`X.Y.Z-beta.N`), source commit, channel.
-- [ ] Reuse the Stable build/qualify jobs; publish as GitHub prerelease with `make_latest=false`.
-- [ ] Update only `testing` (and `beta` alias); assert `stable.json`, `latest` and Stable minors are
-      unchanged after the run.
-- [ ] Document opt-in: `install.sh --channel testing`; panel/CLI selection already supports Testing.
+Shipped in the beta workflow; verified locally by `just check-release` and `just lint-infra`.
+
+- [x] `beta.yml`: `workflow_dispatch` with version (`X.Y.Z-beta.N`) and an optional source commit on
+      `main`; it refuses any other base version, a published tag, or an unreviewed branch.
+- [x] `beta.yml` creates the tag and a draft, then dispatches the existing release workflow at that
+      tag, so build/attestation/qualification/publication are the same code with an honest
+      provenance source.
+- [x] Qualification runs for prereleases with the `pr` profile and `source_ref=refs/tags/<tag>`;
+      publication requires that gate and uses `publish-release.sh --prerelease`.
+- [x] Only `testing` and the `beta` OCI alias move; `promote-image-aliases.sh` never sets `latest`
+      or Stable minors for a prerelease, and `qualify-stable.sh` accepts a tag ref.
+- [x] Documented in `deploy/update/RELEASE.md`; opt-in remains `install.sh --channel testing`.
+- [ ] One end-to-end beta run on GitHub Actions to confirm the dispatch-at-tag wiring.
 
 ## Stage 6 — operations
 
+- [x] `deploy/update/RELEASE.md`: retry, supersede, verify a candidate, what each channel means, and
+      the Beta cut/retry/abandon procedure.
 - [ ] Per-stage timing summary in the job summary plus failure evidence artifacts.
-- [ ] `deploy/update/RELEASE.md`: how to retry, supersede, and verify a candidate; what each channel
-      means; how long drafts may stay open.

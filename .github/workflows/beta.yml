@@ -1,18 +1,21 @@
 name: Beta
 
-# Cuts an explicit prerelease from a reviewed commit on main. A Beta is a distinct build: the
-# daemon embeds `CARGO_PKG_VERSION`, so the prerelease version is written into every release marker
-# on a generated commit, tagged, and only then handed to the Release Please workflow at that tag.
-# The build, attestation, VM qualification, publication and channel steps are the Stable ones, with
-# the beta commit as the provenance source. Release Please, the Stable manifest and `bootstrap-sha`
-# are never touched.
+# Cuts an explicit prerelease from a reviewed commit on main. The version is derived, not typed:
+# the base is the version the open Release Please PR will ship and N continues the existing
+# `v<base>-beta.N` tags. A retry of the same source commit reuses the tag, generated commit and
+# draft instead of burning a number. The daemon embeds `CARGO_PKG_VERSION`, so the prerelease
+# version is written into every release marker on a generated commit, tagged, and only then handed
+# to the Release Please workflow at that tag. The build, attestation, VM qualification, publication
+# and channel steps are the Stable ones, with the beta commit as the provenance source. Release
+# Please, the Stable manifest and `bootstrap-sha` are never touched.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Prerelease version without the v prefix (e.g. 0.1.8-beta.1)
-        required: true
+        description: Prerelease version without the v prefix; empty derives the next one
+        required: false
+        default: ""
         type: string
       sha:
         description: Reviewed commit on main to build (default is the current main head)
@@ -28,7 +31,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: beta-${{ inputs.version }}
+  # Every cut serializes: a second run must not race the branch, tag or draft of the first.
+  group: beta
   cancel-in-progress: false
 
 defaults:
@@ -44,162 +48,47 @@ jobs:
     permissions:
       contents: write
       actions: write
+    outputs:
+      tag: ${{ steps.cut.outputs.tag }}
+      version: ${{ steps.cut.outputs.version }}
+      beta_sha: ${{ steps.cut.outputs.beta_sha }}
+      release_id: ${{ steps.cut.outputs.release_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate the version, source commit and existing draft
-        id: candidate
+      - name: Cut the beta prerelease
+        id: cut
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SHA: ${{ inputs.sha }}
-        run: |
-          set -euo pipefail
-          die() { echo "beta: $*" >&2; exit 1; }
-          version="${INPUT_VERSION}"
-          [[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.[1-9][0-9]*$ ]] || \
-            die "expected a version like 0.1.8-beta.1, got '${version}'"
-          tag="v${version}"
-          base="${version%%-*}"
-
-          git fetch --quiet --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          sha="${INPUT_SHA:-$(git rev-parse refs/remotes/origin/main)}"
-          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || die "sha must be a full 40-character commit"
-          git cat-file -e "${sha}^{commit}" 2>/dev/null || die "commit ${sha} is not reachable"
-          git merge-base --is-ancestor "${sha}" refs/remotes/origin/main || \
-            die "commit ${sha} is not on main; never cut a beta from an unreviewed branch"
-
-          latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
-          python3 - "${base}" "${latest}" <<'PY' || die "the beta base must be newer than the latest Stable release"
-          import sys
-
-          def core(value):
-              parts = value.lstrip("v").split("-", 1)[0].split(".")
-              return tuple(int(part) for part in parts)
-
-          raise SystemExit(0 if core(sys.argv[1]) > core(sys.argv[2]) else 1)
-          PY
-
-          # A retry reuses the tag and its generated commit instead of cutting a second one.
-          beta_sha="$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)"
-          if [[ -n "${beta_sha}" ]]; then
-            git fetch --quiet --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}" || \
-              die "tag ${tag} exists but cannot be fetched"
-            beta_sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
-            declared="$(git show "${beta_sha}:Cargo.toml" | sed -n 's/^version = "\(.*\)".*/\1/p' | head -n 1)"
-            [[ "${declared}" == "${version}" ]] || \
-              die "tag ${tag} carries version '${declared}', not '${version}'"
-            echo "beta: reusing tag ${tag} at ${beta_sha}"
-          fi
-
-          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
-          release_state="$(python3 - "${tag}" "${release_json}" <<'PY'
-          import json
-          import sys
-
-          tag, raw = sys.argv[1:3]
-          for release in json.loads(raw):
-              if release.get("tag_name") == tag:
-                  print("published" if not release.get("draft") else release["id"])
-                  break
-          PY
-          )"
-          case "${release_state}" in
-              published) die "release ${tag} is already published; a published release is immutable" ;;
-              "") ;;
-              *[!0-9]*) die "unexpected release state for ${tag}: ${release_state}" ;;
-          esac
-
-          {
-              echo "tag=${tag}"
-              echo "version=${version}"
-              echo "sha=${sha}"
-              echo "beta_sha=${beta_sha}"
-              echo "release_id=${release_state}"
-          } >>"${GITHUB_OUTPUT}"
-
-      - name: Write the prerelease version and pin it in a tag
-        id: prepare
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.candidate.outputs.tag }}
-          VERSION: ${{ steps.candidate.outputs.version }}
-          SHA: ${{ steps.candidate.outputs.sha }}
-          BETA_SHA: ${{ steps.candidate.outputs.beta_sha }}
-        run: |
-          set -euo pipefail
-          beta_sha="${BETA_SHA}"
-          if [[ -z "${beta_sha}" ]]; then
-            branch="beta/${TAG}"
-            git switch --quiet --create "${branch}" "${SHA}"
-            bash deploy/update/bump-release-version.sh . "${VERSION}"
-            # Only the release markers may move; anything else means the bump script or the tree
-            # changed in a way a reviewer did not see.
-            allowed=$'Cargo.toml\nCargo.lock\nfuzz/Cargo.lock\nDockerfile\nfrontend/package.json\nhosts/python/pyproject.toml'
-            changed="$(git status --porcelain | awk '{print $2}' | sort)"
-            [[ "${changed}" == "$(sort <<<"${allowed}")" ]] || {
-              echo "beta: the version bump changed unexpected files:" >&2
-              echo "${changed}" >&2
-              exit 1
-            }
-            git -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit --quiet -m "chore(release): cut ${TAG}" -m "Generated by beta.yml: prerelease version markers only."
-            beta_sha="$(git rev-parse HEAD)"
-            auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
-            # One atomic push publishes the generated branch and the tag together: a retry never
-            # sees a tag without its commit, and the branch is the durable review surface.
-            git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-              push --quiet --atomic "https://github.com/${GITHUB_REPOSITORY}.git" \
-              "HEAD:refs/heads/${branch}" "HEAD:refs/tags/${TAG}"
-          fi
-          echo "beta_sha=${beta_sha}" >>"${GITHUB_OUTPUT}"
-
-      - name: Create the unpublished draft
-        id: draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.candidate.outputs.tag }}
-          VERSION: ${{ steps.candidate.outputs.version }}
-          RELEASE_ID: ${{ steps.candidate.outputs.release_id }}
-          BETA_SHA: ${{ steps.prepare.outputs.beta_sha }}
-        run: |
-          set -euo pipefail
-          release_id="${RELEASE_ID}"
-          if [[ -z "${release_id}" ]]; then
-            body="$(printf '%s\n\n' \
-              "Beta build of ${VERSION} from \`${BETA_SHA}\`." \
-              "Opt in on a device with \`install.sh --channel testing\`; this release never enters Stable or \`latest\` on its own." \
-              "Validation: GitHub build provenance, the packaged-archive tests and the merge-gating VM scenario set." \
-              "A failed run leaves this draft unpublished and can be retried from the same tag.")"
-            release_id="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
-              -f tag_name="${TAG}" -f target_commitish="${BETA_SHA}" -f name="${TAG}" \
-              -f body="${body}" -F draft=true -F prerelease=true --jq .id)"
-          fi
-          [[ "${release_id}" =~ ^[0-9]+$ ]] || {
-            echo "beta: draft release id is not numeric: ${release_id}" >&2
-            exit 1
-          }
-          echo "release_id=${release_id}" >>"${GITHUB_OUTPUT}"
-
-      - name: Dispatch the release pipeline at the beta tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.candidate.outputs.tag }}
-          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
-          BETA_SHA: ${{ steps.prepare.outputs.beta_sha }}
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          gh workflow run release-please.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}" \
-            -f "tag=${TAG}" -f "release_id=${RELEASE_ID}" -F "publish=${PUBLISH}"
+          args=(--repo "${GITHUB_REPOSITORY}" --root . --publish "${PUBLISH}" \
+            --output "${GITHUB_OUTPUT}")
+          [[ -z "${INPUT_VERSION}" ]] || args+=(--version "${INPUT_VERSION}")
+          [[ -z "${INPUT_SHA}" ]] || args+=(--sha "${INPUT_SHA}")
+          bash deploy/update/cut-beta.sh "${args[@]}"
+
+      - name: Summarize the beta candidate
+        env:
+          TAG: ${{ steps.cut.outputs.tag }}
+          VERSION: ${{ steps.cut.outputs.version }}
+          BETA_SHA: ${{ steps.cut.outputs.beta_sha }}
+          RELEASE_ID: ${{ steps.cut.outputs.release_id }}
+          RESUMED: ${{ steps.cut.outputs.resumed }}
+        run: |
+          set -euo pipefail
           {
             echo "### Beta candidate"
             echo "- tag: \`${TAG}\`"
+            echo "- version: \`${VERSION}\`"
             echo "- commit: \`${BETA_SHA}\`"
             echo "- draft release id: \`${RELEASE_ID}\`"
+            echo "- resumed an unfinished beta: \`${RESUMED}\`"
             echo "- workflow: \`release-please.yml\` at \`refs/tags/${TAG}\`"
           } >>"${GITHUB_STEP_SUMMARY}"

@@ -587,6 +587,12 @@ def compute_plan(
                 f"{release_tag(latest_channel_release)}; run publish to reconcile"
             )
 
+    if (
+        tag in tags
+        and not (active and active.get("resumable") and active.get("tag") == tag)
+    ):
+        blocker = f"tag {tag} is already reserved; omit --version or choose the next number"
+
     return {
         "schema": 1,
         "channel": channel,

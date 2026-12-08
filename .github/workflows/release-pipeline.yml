@@ -419,11 +419,11 @@ jobs:
           # The dispatch response can arrive before the new run is queryable, and a first
           # `gh run watch` may then fail with a transient 404. Poll the run by ID first.
           for attempt in $(seq 1 570); do
-            payload="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" 2>/dev/null || true)"
-            if [[ -n "${payload}" ]]; then
+            run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" 2>/dev/null || true)"
+            if [[ -n "${run_json}" ]]; then
               read -r status conclusion < <(python3 -c \
                 'import json,sys; d=json.load(sys.stdin); print(d.get("status",""), d.get("conclusion",""))' \
-                <<<"${payload}")
+                <<<"${run_json}")
               if [[ "${status}" == "completed" ]]; then
                 [[ "${conclusion}" == "success" ]] || {
                   echo "channels run ${run_id} concluded ${conclusion}" >&2

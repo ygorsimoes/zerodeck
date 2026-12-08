@@ -312,6 +312,8 @@ assert state["dispatches"][-1]["inputs"]["channel"] == "stable", state["dispatch
 PY
 
 # --- resume: same source/tag reuses the draft --------------------------------
+# The dispatcher checkout fetches tags; reproduce that so v0.1.8 is visible locally.
+git -C "${work}" fetch --quiet --tags origin
 resumed="$("${release_py[@]}" cut --channel stable --operation prepare --sha "${source}" --offline)"
 python3 - "${resumed}" "${state}" <<'PY'
 import json
@@ -351,6 +353,16 @@ assert published["tag"] == "v0.1.8", published
 assert state["dispatches"][-1]["inputs"]["operation"] == "publish", state["dispatches"]
 PY
 
+# --- publish honors an explicit version for the candidate -------------------
+versioned="$("${release_py[@]}" cut --channel stable --operation publish --version 0.1.8 --offline)"
+python3 - "${versioned}" <<'PY'
+import json
+import sys
+
+published = json.loads(sys.argv[1])
+assert published["tag"] == "v0.1.8", published
+PY
+
 # --- publish reconciles an already published release ------------------------
 python3 - "${state}" <<'PY'
 import json
@@ -375,6 +387,44 @@ assert reconciled["tag"] == "v0.1.8", reconciled
 assert state["dispatches"][-1]["inputs"]["operation"] == "publish", state["dispatches"]
 PY
 
+# --- beta cut uses testing.json for the channel guard -----------------------
+python3 - "${state}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+state = json.load(open(path, encoding="utf-8"))
+state["channels"]["testing.json"] = {"tag": "v0.1.8"}
+json.dump(state, open(path, "w", encoding="utf-8"))
+PY
+beta_cut="$("${release_py[@]}" cut --channel beta --operation prepare --sha "${source2}" --offline)"
+python3 - "${beta_cut}" "${state}" <<'PY'
+import json
+import sys
+
+cut = json.loads(sys.argv[1])
+state = json.load(open(sys.argv[2], encoding="utf-8"))
+assert cut["tag"] == "v0.1.9-beta.1", cut
+assert state["dispatches"][-1]["inputs"]["channel"] == "beta", state["dispatches"]
+assert state["dispatches"][-1]["inputs"]["operation"] == "prepare", state["dispatches"]
+assert any(r["tag_name"] == "v0.1.9-beta.1" and r["draft"] for r in state["releases"]), state
+PY
+markers_wanted=$'Cargo.lock\nCargo.toml\nDockerfile\nfrontend/package.json\nfuzz/Cargo.lock\nhosts/python/pyproject.toml'
+beta_sha="$(git -C "${origin}" rev-parse 'refs/tags/v0.1.9-beta.1^{commit}')"
+beta_changed="$(git -C "${origin}" diff --name-only "${beta_sha}^" "${beta_sha}" | LC_ALL=C sort)"
+assert_eq "${beta_changed}" "${markers_wanted}"
+python3 - "${state}" <<'PY'
+import json
+import sys
+
+state = json.load(open(sys.argv[1], encoding="utf-8"))
+body = next(r["body"] for r in state["releases"] if r["tag_name"] == "v0.1.9-beta.1")
+assert "## ✨ Features" in body, body
+assert "Pre-release" in body, body
+assert "zerodeck-assets" in body, body
+assert "CHANGELOG.md" not in body, body
+PY
+
 # --- publish fails closed when more than one draft is active -----------------
 python3 - "${state}" <<'PY'
 import json
@@ -382,7 +432,7 @@ import sys
 
 path = sys.argv[1]
 state = json.load(open(path, encoding="utf-8"))
-for tag in ("v0.1.9-beta.1", "v0.1.9-beta.2"):
+for tag in ("v0.1.10-beta.1", "v0.1.10-beta.2"):
     state["releases"].append({
         "id": 90 + len(state["releases"]),
         "tag_name": tag,
@@ -396,5 +446,59 @@ if "${release_py[@]}" cut --channel beta --operation publish --offline >"${tmp}/
     fail "publish accepted multiple active drafts"
 fi
 grep -q "more than one active draft candidate" "${tmp}/multi.log"
+
+# The dispatcher checkout fetches tags; reproduce that for the new beta tag.
+git -C "${work}" fetch --quiet --tags origin
+
+# --- beta channel guard reads testing.json, not beta.json -------------------
+channels_state="${tmp}/channels-state.json"
+cat >"${channels_state}" <<'JSON'
+{
+  "next_id": 100,
+  "releases": [
+    {"id": 80, "tag_name": "v0.1.8", "draft": false, "prerelease": false, "immutable": true, "assets": []},
+    {"id": 81, "tag_name": "v0.1.9-beta.1", "draft": false, "prerelease": true, "immutable": true, "assets": []}
+  ],
+  "channels": {
+    "stable.json": {"tag": "v0.1.4"},
+    "testing.json": {"tag": "v0.1.4"}
+  },
+  "dispatches": []
+}
+JSON
+FAKE_GH_STATE="${channels_state}"
+export FAKE_GH_STATE
+blocked_stable="$("${release_py[@]}" plan --channel stable --sha "${source2}" || true)"
+blocked_beta="$("${release_py[@]}" plan --channel beta --sha "${source2}" || true)"
+python3 - "${blocked_stable}" "${blocked_beta}" <<'PY'
+import json
+import sys
+
+stable = json.loads(sys.argv[1])
+beta = json.loads(sys.argv[2])
+assert "stable channel still selects v0.1.4" in stable["blocked_reason"], stable
+assert "beta channel still selects v0.1.4" in beta["blocked_reason"], beta
+PY
+
+# --- verify maps beta to testing.json and stable to stable.json -------------
+verify_state="${tmp}/verify-state.json"
+cat >"${verify_state}" <<'JSON'
+{
+  "next_id": 100,
+  "releases": [
+    {"id": 80, "tag_name": "v0.1.8", "draft": false, "prerelease": false, "immutable": true, "assets": []},
+    {"id": 81, "tag_name": "v0.1.9-beta.1", "draft": false, "prerelease": true, "immutable": true, "assets": []}
+  ],
+  "channels": {
+    "stable.json": {"tag": "v0.1.8"},
+    "testing.json": {"tag": "v0.1.9-beta.1"}
+  },
+  "dispatches": []
+}
+JSON
+FAKE_GH_STATE="${verify_state}"
+export FAKE_GH_STATE
+"${release_py[@]}" verify --channel stable --operation publish --tag v0.1.8 --release-id 80 >/dev/null
+"${release_py[@]}" verify --channel beta --operation publish --tag v0.1.9-beta.1 --release-id 81 >/dev/null
 
 echo "release train test passed"

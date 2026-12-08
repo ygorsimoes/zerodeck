@@ -282,12 +282,9 @@ if [[ -n "${stable_candidates}" ]]; then
             continue
         fi
         previous_archive="${baseline_dir}/zerodeck-${previous}-linux-x86_64.managed.tar.gz"
-        if "${gh_bin}" attestation verify "${previous_archive}" \
-            --repo "${repo}" \
-            --signer-workflow "${repo}/.github/workflows/qualify-stable.yml" \
-            --source-ref refs/heads/main \
-            --predicate-type "https://github.com/${repo}/attestations/stable-vm/v1" \
-            --deny-self-hosted-runners >/dev/null 2>&1; then
+        if bash "${provenance}" verify-vm --repo "${repo}" --file "${previous_archive}" \
+            --tag "${previous}" --source-ref "$(provenance_ref "${previous}")" \
+            --profile full --gh "${gh_bin}" >/dev/null 2>&1; then
             baseline_tag="${previous}"
             break
         fi

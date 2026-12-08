@@ -491,3 +491,27 @@ jobs:
               exit 1
             }
           fi
+      - name: Require a complete qualified prepared candidate
+        if: inputs.operation == 'prepare'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          CHANNEL: ${{ inputs.channel }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 deploy/update/release.py \
+            --repo "${GITHUB_REPOSITORY}" --root . \
+            candidate --verify --channel "${CHANNEL}" --operation prepare \
+            --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \
+            --work-dir "${RUNNER_TEMP}/verify-candidate" \
+            --output "${RUNNER_TEMP}/verify-candidate.json"
+          python3 - "${RUNNER_TEMP}/verify-candidate.json" <<'PY'
+          import json
+          import sys
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          if payload.get("state") != "draft" or payload.get("needs_build") != 0 or payload.get("needs_qualify") != 0:
+              raise SystemExit(f"prepare did not leave a complete qualified draft: {payload}")
+          PY

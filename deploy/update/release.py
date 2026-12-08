@@ -218,20 +218,6 @@ def latest_release(
     return best[1] if best else None
 
 
-def latest_beta(items: list[dict]) -> dict | None:
-    best: tuple[tuple[int, int, int, int], dict] | None = None
-    for item in items:
-        if item.get("draft"):
-            continue
-        parsed = parse_tag(release_tag(item))
-        if not parsed or parsed[0] != "beta":
-            continue
-        key = (*parsed[1], parsed[2] or 0)
-        if best is None or key > best[0]:
-            best = (key, item)
-    return best[1] if best else None
-
-
 def load_migration(root: Path) -> dict:
     path = root / "deploy/update/release-migration.json"
     try:
@@ -302,7 +288,8 @@ def validate_migration(root: Path, document: dict, declared: str, source: str) -
 
 
 def channel_tag(gh: str, repo: str, channel: str) -> str | None:
-    payload = gh_optional_json(gh, repo, f"contents/{channel}.json?ref=channels")
+    document = "testing" if channel == "beta" else "stable"
+    payload = gh_optional_json(gh, repo, f"contents/{document}.json?ref=channels")
     if not isinstance(payload, dict):
         return None
     content = payload.get("content")
@@ -438,7 +425,6 @@ def compute_plan(
 
     published = releases(gh, repo)
     published_stable = latest_release(published, stable=True)
-    published_beta = latest_beta(published)
     drafts = [item for item in published if item.get("draft")]
     published_stable_version = (
         version_text(release_version(published_stable)) if published_stable else None
@@ -490,10 +476,7 @@ def compute_plan(
     floor_parts = parse_stable(floor) or (0, 0, 0)
     if next_stable_parts is None or next_stable_parts < floor_parts:
         next_stable = version_text(floor_parts)
-    if parse_stable(next_stable) == parse_stable(stable_floor):
-        raise ReleaseError(
-            f"no releasable commits since {stable_floor}; refusing to cut an empty release"
-        )
+    no_new_stable_commits = parse_stable(next_stable) == parse_stable(stable_floor)
 
     previous_stable_tag = release_tag(published_stable) if published_stable else None
     previous_stable_source = (
@@ -593,6 +576,15 @@ def compute_plan(
     ):
         blocker = f"tag {tag} is already reserved; omit --version or choose the next number"
 
+    if (
+        no_new_stable_commits
+        and not blocker
+        and not (active and active.get("resumable") and active.get("tag") == tag)
+    ):
+        raise ReleaseError(
+            f"no releasable commits since {stable_floor}; refusing to cut an empty release"
+        )
+
     return {
         "schema": 1,
         "channel": channel,
@@ -665,7 +657,6 @@ def compose_body(
     tag: str,
     source: str,
     previous_tag: str | None,
-    notes_base_tag: str | None,
     changes: str,
     highlights: str,
 ) -> str:
@@ -825,6 +816,24 @@ def verify_manifest_provenance(
         raise ReleaseError(f"candidate.json build provenance is not verified: {detail}")
 
 
+def download_manifest(
+    gh: str, repo: str, release: dict, work: Path
+) -> tuple[Path, dict]:
+    asset = asset_named(release, "candidate.json")
+    if asset is None:
+        raise ReleaseError(f"{release_tag(release)} has no candidate.json")
+    work.mkdir(parents=True, exist_ok=True)
+    path = work / "candidate-published.json"
+    download_asset(gh, repo, int(asset["id"]), path)
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"candidate.json is not valid JSON: {error}") from error
+    if not isinstance(manifest, dict):
+        raise ReleaseError("candidate.json is not an object")
+    return path, manifest
+
+
 def cmd_candidate_verify(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     release = None
@@ -848,13 +857,22 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
             raise ReleaseError(f"{tag} is published but not immutable")
         if args.operation != "publish":
             raise ReleaseError(f"{tag} is already published; only reconcile can run")
-        _manifest_value(args, release, "imageDigest")
-        published_manifest = Path(args.work_dir) / "candidate-published.json"
-        if not published_manifest.is_file():
-            raise ReleaseError(f"{tag} has no attested candidate.json")
+        manifest_path, manifest = download_manifest(args.gh, args.repo, release, Path(args.work_dir))
         verify_manifest_provenance(
-            root, args.gh, args.repo, published_manifest, tag, args.source_sha
+            root, args.gh, args.repo, manifest_path, tag, args.source_sha
         )
+        expected_profile = "full" if args.channel == "stable" else "pr"
+        if (
+            manifest.get("schema") != 1
+            or manifest.get("tag") != tag
+            or manifest.get("channel") != args.channel
+            or int(manifest.get("releaseId", -1)) != int(release.get("id", -1))
+            or manifest.get("qualificationProfile") != expected_profile
+        ):
+            raise ReleaseError("published candidate.json does not match the release")
+        assets = manifest.get("assets") or {}
+        manual = assets.get(f"zerodeck-{tag}-linux-x86_64.tar.gz") or {}
+        managed = assets.get(f"zerodeck-{tag}-linux-x86_64.managed.tar.gz") or {}
         return _write_candidate(
             args,
             {
@@ -862,10 +880,10 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
                 "needs_build": 0,
                 "needs_qualify": 0,
                 "version": tag.removeprefix("v"),
-                "image_digest": _manifest_value(args, release, "imageDigest") or "",
-                "manual_sha256": _manifest_value(args, release, "manual") or "",
-                "managed_sha256": _manifest_value(args, release, "managed") or "",
-                "profile": "full" if args.channel == "stable" else "pr",
+                "image_digest": manifest.get("imageDigest", ""),
+                "manual_sha256": manual.get("sha256", ""),
+                "managed_sha256": managed.get("sha256", ""),
+                "profile": expected_profile,
             },
         )
     if release.get("target_commitish") not in ("", None, args.source_sha):
@@ -988,25 +1006,6 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
             "profile": expected_profile,
         },
     )
-
-
-def _manifest_value(args: argparse.Namespace, release: dict, key: str) -> str | None:
-    asset = asset_named(release, "candidate.json")
-    if asset is None:
-        return None
-    path = Path(args.work_dir) / "candidate-published.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        download_asset(args.gh, args.repo, int(asset["id"]), path)
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (ReleaseError, json.JSONDecodeError):
-        return None
-    if key in ("manual", "managed"):
-        name = f"zerodeck-{release_tag(release)}-linux-x86_64{'' if key == 'manual' else '.managed'}.tar.gz"
-        value = (manifest.get("assets") or {}).get(name) or {}
-        return value.get("sha256")
-    value = manifest.get(key)
-    return value if isinstance(value, str) else None
 
 
 def _write_candidate(args: argparse.Namespace, payload: dict) -> int:
@@ -1166,7 +1165,6 @@ def cmd_body(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    root = Path(args.root).resolve()
     release = None
     if args.release_id:
         release = gh_optional_json(args.gh, args.repo, f"releases/{args.release_id}")
@@ -1222,13 +1220,18 @@ def find_published(gh: str, repo: str, *, tag: str | None, channel: str) -> dict
 def cmd_cut(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if args.operation == "publish":
+        requested_tag = args.tag
+        if not requested_tag and args.version:
+            requested_tag = f"v{args.version.removeprefix('v')}"
         try:
-            candidate = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
+            candidate = find_draft(
+                args.gh, args.repo, tag=requested_tag, channel=args.channel
+            )
         except ReleaseError as error:
             if "no active draft candidate" not in str(error):
                 raise
             candidate = find_published(
-                args.gh, args.repo, tag=args.tag, channel=args.channel
+                args.gh, args.repo, tag=requested_tag, channel=args.channel
             )
         tag = release_tag(candidate)
         info = dispatch(
@@ -1341,7 +1344,6 @@ def cmd_cut(args: argparse.Namespace) -> int:
             tag=tag,
             source=source,
             previous_tag=plan["notes_base_tag"],
-            notes_base_tag=plan["notes_base_tag"],
             changes=changes,
             highlights=highlights,
         )
@@ -1411,8 +1413,6 @@ def cmd_cut(args: argparse.Namespace) -> int:
                 f"refs/tags/{tag}",
             ]
         run(push)
-        body_file = tmp / "release-body.md"
-        body_file.write_text(body, encoding="utf-8")
         release_payload = {
             "tag_name": tag,
             "target_commitish": commit,

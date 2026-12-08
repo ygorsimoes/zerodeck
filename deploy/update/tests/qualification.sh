@@ -132,7 +132,13 @@ PY
     [[ "${archive}" =~ /zerodeck-(v[0-9A-Za-z.+-]+)-linux-x86_64 ]] || exit 1
     tag="${BASH_REMATCH[1]}"
     if [[ "${workflow}" == *"/qualify-stable.yml" ]]; then
-      [[ " ${FIXTURE_QUALIFIED_BASELINE:-} " == *" ${tag} "* ]]
+      [[ " ${FIXTURE_QUALIFIED_BASELINE:-} " == *" ${tag} "* ]] || exit 1
+      if [[ "$*" == *"--format json"* ]]; then
+        profile="${ZERODECK_VM_PROFILE:-full}"
+        [[ " ${FIXTURE_QUALIFIED_BASELINE:-} " == *" ${tag} "* ]] && profile=full
+        printf '[{"verificationResult":{"statement":{"predicate":{"tag":"%s","qualificationProfile":"%s"}}}}]\n' \
+          "${tag}" "${profile}"
+      fi
     else
       [[ "${FIXTURE_REJECT_PROVENANCE:-0}" == 0 ]]
     fi

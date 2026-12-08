@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -1379,22 +1380,9 @@ def cmd_cut(args: argparse.Namespace) -> int:
             ]
         )
         commit = git(clone, "rev-parse", "HEAD").strip()
-        run(
-            [
-                "git",
-                "-C",
-                str(clone),
-                "-c",
-                "user.name=github-actions[bot]",
-                "-c",
-                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                "tag",
-                "-a",
-                tag,
-                "-m",
-                f"ZeroDeck {version}",
-            ]
-        )
+        # A lightweight tag is the release identity. GitHub's draft-release API does not attach an
+        # annotated tag object to a new draft; it creates an `untagged-*` placeholder instead.
+        run(["git", "-C", str(clone), "tag", tag])
         remote = git(root, "remote", "get-url", "origin").strip()
         push = ["git", "-C", str(clone), "push", "--quiet", "--atomic", remote, f"refs/tags/{tag}"]
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -1413,6 +1401,18 @@ def cmd_cut(args: argparse.Namespace) -> int:
                 f"refs/tags/{tag}",
             ]
         run(push)
+        # Wait for the API to observe the pushed tag before creating the draft. A draft created
+        # while the tag is invisible becomes an `untagged-*` placeholder that cannot be published
+        # by this train.
+        for _ in range(15):
+            if isinstance(gh_optional_json(args.gh, args.repo, f"git/ref/tags/{tag}"), dict):
+                break
+            time.sleep(1)
+        else:
+            raise ReleaseError(
+                f"tag {tag} was pushed but is not visible through the GitHub API"
+            )
+
         release_payload = {
             "tag_name": tag,
             "target_commitish": commit,
@@ -1438,6 +1438,31 @@ def cmd_cut(args: argparse.Namespace) -> int:
         release_id = created.get("id")
         if not isinstance(release_id, int):
             raise ReleaseError("draft creation returned no numeric release id")
+        if created.get("tag_name") != tag:
+            subprocess.run(
+                [
+                    args.gh,
+                    "api",
+                    "--method",
+                    "DELETE",
+                    f"repos/{args.repo}/releases/{release_id}",
+                ],
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    args.gh,
+                    "api",
+                    "--method",
+                    "DELETE",
+                    f"repos/{args.repo}/git/refs/tags/{tag}",
+                ],
+                capture_output=True,
+            )
+            raise ReleaseError(
+                f"GitHub attached {created.get('tag_name')!r} to the draft instead of {tag!r}; "
+                "the draft and tag were removed, retry the cut"
+            )
         info = dispatch(
             args.gh,
             args.repo,

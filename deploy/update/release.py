@@ -289,8 +289,8 @@ def validate_migration(root: Path, document: dict, declared: str, source: str) -
 
 
 def channel_tag(gh: str, repo: str, channel: str) -> str | None:
-    document = "testing" if channel == "beta" else "stable"
-    payload = gh_optional_json(gh, repo, f"contents/{document}.json?ref=channels")
+    name = "testing" if channel == "beta" else "stable"
+    payload = gh_optional_json(gh, repo, f"contents/{name}.json?ref=channels")
     if not isinstance(payload, dict):
         return None
     content = payload.get("content")
@@ -300,6 +300,21 @@ def channel_tag(gh: str, repo: str, channel: str) -> str | None:
         document = json.loads(base64.b64decode(content))
     except (ValueError, json.JSONDecodeError):
         return None
+    if not isinstance(document, dict):
+        return None
+    # A signed channel document has no `tag` field: `target` is `<tag>/<asset>` and `version` is
+    # the same tag without the `v` prefix. Prefer the exact download target, then the version, and
+    # keep the legacy `tag` field as a fallback for older documents.
+    target = document.get("target")
+    if isinstance(target, str):
+        candidate = target.split("/", 1)[0]
+        if parse_tag(candidate):
+            return candidate
+    version = document.get("version")
+    if isinstance(version, str):
+        candidate = f"v{version.removeprefix('v')}"
+        if parse_tag(candidate):
+            return candidate
     tag = document.get("tag")
     return tag if isinstance(tag, str) else None
 

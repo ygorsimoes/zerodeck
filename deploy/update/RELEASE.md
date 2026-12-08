@@ -78,9 +78,9 @@ pipeline run is the definitive success reference; it does not share a runner wit
 | `changelog_base_ref` | ref whose `CHANGELOG.md` is the history base, including reserved versions |
 
 The bump therefore uses the stale-but-reserved development line, while the release notes use the
-last bytes users actually received. In the current migration state, v0.1.4 is the last published
-Stable, `main` declares 0.1.7, and v0.1.5–v0.1.7 were never released: the next Stable is 0.1.8 and
-its notes include everything since v0.1.4. The one-time baseline is recorded in
+last bytes users actually received. At migration time, v0.1.4 was the last published
+Stable, `main` declared 0.1.7, and v0.1.5–v0.1.7 were never released: the first Stable of the new
+train was 0.1.8, with notes since v0.1.4. The one-time baseline is recorded in
 `deploy/update/release-migration.json` (`0.1.7` at the validated release commit); it is not a
 remote tag and is ignored once the release floor advances.
 
@@ -148,6 +148,16 @@ starting a new version.
    `prepare` requires a complete attested qualified draft and no publication; `publish` requires
    publication and reconciliation. A green run with a missing postcondition is a failure.
 
+## Release notes
+
+`git-cliff` renders the changes section for both the GitHub Release body and the `CHANGELOG.md`
+entry. A trailing `(#N)` from a squash merge is stripped before the linked PR is added, so each
+change references its PR once. Changes scoped `release` or `ci` are grouped under
+`🛠️ Release Tooling`; the release page collapses that group in a `<details>` block, while the
+changelog keeps it expanded. The changelog omits author attribution; the release page includes it.
+Bot accounts are not listed as contributors. Stable releases link both the changelog at the tag
+and the compare view; prereleases link the compare view.
+
 ## Provenance policy
 
 New archives must be attested by `.github/workflows/release-pipeline.yml` and built from
@@ -167,9 +177,9 @@ policy step. Everything else uses `GITHUB_TOKEN`.
 ## Beta (prerelease) candidates
 
 A Beta is cut on demand from a reviewed commit on `main`. Its base is the next Stable derived by
-the planner; `N` continues the reserved `v<base>-beta.N` tags. The first Beta of the new train in
-the current migration state is `0.1.8-beta.2` because `v0.1.8-beta.1` is intentionally kept as an
-abandoned reservation (its draft is removed; it never had a published Release).
+the planner; `N` continues the reserved `v<base>-beta.N` tags. At migration time, `v0.1.8-beta.1`
+and `v0.1.8-beta.2` were kept as abandoned reservations (their drafts were removed; neither had a
+published Release), so the first published Beta was `v0.1.8-beta.3`.
 
 A successful Beta run publishes a GitHub prerelease (`prerelease=true`, never `latest`), signs the
 `testing` channel, and moves only the `beta` OCI alias. It never changes `main`, the Stable channel,

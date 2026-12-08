@@ -4,7 +4,7 @@ body = """
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | upper_first }}
 {% for commit in commits %}
-* {{ commit.message | upper_first }}{% if commit.scope %} (`{{ commit.scope }}`){% endif %}{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/pull/{{ commit.github.pr_number }})){% endif %}{% if commit.github.pr_author %} — @{{ commit.github.pr_author }}{% endif %}
+* {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}{% if commit.remote is defined and commit.remote.pr_number %} ([#{{ commit.remote.pr_number }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/pull/{{ commit.remote.pr_number }})){% endif %}
 {% endfor %}
 
 {% endfor %}
@@ -19,11 +19,17 @@ filter_commits = true
 protect_breaking_commits = true
 split_commits = false
 sort_commits = "oldest"
+# A squash-merged subject already ends in "(#N)". Strip that suffix before the template appends
+# the linked PR reference, otherwise the same PR is rendered twice.
+commit_preprocessors = [
+    { pattern = '(?m)^([^\n]*?) \(#\d+\)$', replace = '$1' },
+]
 # Both real release tags and the local baseline reference created by release.py.
 tag_pattern = "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
 commit_parsers = [
     { message = "^feat\\(security", group = "🔐 Security" },
     { message = "^fix\\(security", group = "🔐 Security" },
+    { message = "^(feat|fix|docs|perf)\\((release|ci)\\)", group = "🛠️ Release Tooling" },
     { message = "^feat", group = "✨ Features" },
     { message = "^fix", group = "🐛 Bug Fixes" },
     { message = "^perf", group = "⚡ Performance Improvements" },

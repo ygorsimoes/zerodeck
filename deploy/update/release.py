@@ -887,10 +887,13 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
                 "profile": expected_profile,
             },
         )
-    if release.get("target_commitish") not in ("", None, args.source_sha):
-        raise ReleaseError(
-            f"draft {tag} targets {release.get('target_commitish')}, expected {args.source_sha}"
-        )
+    target = release.get("target_commitish")
+    if (
+        isinstance(target, str)
+        and re.fullmatch(r"[0-9a-f]{40}", target)
+        and target != args.source_sha
+    ):
+        raise ReleaseError(f"draft {tag} targets {target}, expected {args.source_sha}")
 
     work = Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -1415,7 +1418,6 @@ def cmd_cut(args: argparse.Namespace) -> int:
 
         release_payload = {
             "tag_name": tag,
-            "target_commitish": commit,
             "name": tag,
             "body": body,
             "draft": True,

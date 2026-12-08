@@ -121,9 +121,10 @@ starting a new version.
 
 1. **Cut.** `release.yml` plans the version, writes the release commit (version markers and, for
    Stable, the changelog), creates a lightweight tag, pushes it with a temporary
-   `release/<tag>` branch (GitHub only keeps a draft tag-bound when `target_commitish` is a
-   branch), creates the draft with the composed release notes, and dispatches the pipeline at the
-   tag. Nothing is pushed to `main`; the temporary branch is deleted by the publish job.
+   `release/<tag>` branch, creates the draft targeting the release commit with the composed
+   release notes, and dispatches the pipeline at the tag. The branch keeps that commit reachable;
+   GitHub turns a draft tag into an `untagged-*` placeholder when the commit is only tag-reachable.
+   Nothing is pushed to `main`; the temporary branch is deleted by the publish job.
 2. **Validate.** `release-pipeline.yml` checks the tag, draft/published state, exact source SHA,
    channel, `candidate.json` and the VM evidence. It decides build/qualify/reuse/reconcile.
 3. **Build.** Only when needed. The runtime image is pushed once by digest; both archives are

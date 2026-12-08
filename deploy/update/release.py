@@ -1433,7 +1433,7 @@ def cmd_cut(args: argparse.Namespace) -> int:
 
         release_payload = {
             "tag_name": tag,
-            "target_commitish": branch,
+            "target_commitish": commit,
             "name": tag,
             "body": body,
             "draft": True,

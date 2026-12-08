@@ -81,10 +81,20 @@ jobs:
 
           expected, path = sys.argv[1:3]
           document = json.load(open(path, encoding="utf-8"))
-          if document.get("tag") != expected:
-              raise SystemExit(
-                  f"channels: Stable selected {document.get('tag')}, expected {expected}"
-              )
+          # Signed channel documents have no `tag` field: `target` is `<tag>/<asset>` and
+          # `version` is the same tag without the `v` prefix.
+          target = document.get("target")
+          version = document.get("version")
+          if isinstance(target, str):
+              selected = target.split("/", 1)[0]
+          elif isinstance(version, str):
+              selected = f"v{version.removeprefix('v')}"
+          elif isinstance(document.get("tag"), str):
+              selected = document["tag"]
+          else:
+              selected = None
+          if selected != expected:
+              raise SystemExit(f"channels: Stable selected {selected}, expected {expected}")
           PY
 
       - name: Publish the channels branch

@@ -379,7 +379,9 @@ jobs:
   channels:
     name: Re-sign the channels from main
     needs: [prepare, publish]
-    if: needs.publish.result == 'success'
+    # A publish-only run skips build and qualify. Without always(), GitHub propagates those skips
+    # and never promotes the channels even though publish itself succeeded.
+    if: always() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -419,7 +421,8 @@ jobs:
   aliases:
     name: Tag the published image by digest
     needs: [prepare, build, publish]
-    if: needs.publish.result == 'success'
+    # See channels: the skipped build/qualify jobs must not suppress the post-publish aliases.
+    if: always() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

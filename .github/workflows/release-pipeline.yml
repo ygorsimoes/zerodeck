@@ -1,0 +1,517 @@
+name: Release pipeline
+
+# Runs at the exact release tag. `prepare` validates the draft and decides whether the candidate
+# can be reused; `build` runs only when no valid candidate exists; `qualify` runs only when the
+# candidate has no verified VM evidence; `publish` never builds. The final job enforces the
+# requested operation's real postconditions, so an execution cannot be green with skipped jobs.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (the workflow must be dispatched at this tag)
+        required: true
+        type: string
+      release_id:
+        description: Draft or published release id
+        required: true
+        type: string
+      channel:
+        description: Release channel
+        required: true
+        type: choice
+        options: [stable, beta]
+      operation:
+        description: Release operation
+        required: true
+        type: choice
+        options: [release, prepare, publish]
+
+permissions: {}
+
+concurrency:
+  group: zerodeck-release-train
+  cancel-in-progress: false
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Validate candidate
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      attestations: read
+    outputs:
+      tag: ${{ steps.candidate.outputs.tag }}
+      release_id: ${{ steps.candidate.outputs.release_id }}
+      state: ${{ steps.candidate.outputs.state }}
+      needs_build: ${{ steps.candidate.outputs.needs_build }}
+      needs_qualify: ${{ steps.candidate.outputs.needs_qualify }}
+      version: ${{ steps.candidate.outputs.version }}
+      image_digest: ${{ steps.candidate.outputs.image_digest }}
+      manual_sha256: ${{ steps.candidate.outputs.manual_sha256 }}
+      managed_sha256: ${{ steps.candidate.outputs.managed_sha256 }}
+      profile: ${{ steps.candidate.outputs.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect the draft or published candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CHANNEL: ${{ inputs.channel }}
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          }
+          [[ "$(git rev-parse HEAD)" == "${SOURCE_SHA}" ]] || {
+            echo "the pipeline did not check out the tag commit" >&2
+            exit 1
+          }
+          work="${RUNNER_TEMP}/candidate"
+          rm -rf "${work}"
+          python3 deploy/update/release.py \
+            --repo "${GITHUB_REPOSITORY}" --root . \
+            candidate --verify --channel "${CHANNEL}" --operation "${OPERATION}" \
+            --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \
+            --work-dir "${work}" --output "${RUNNER_TEMP}/candidate.json"
+          python3 - "${RUNNER_TEMP}/candidate.json" "${GITHUB_OUTPUT}" <<'PY'
+          import json
+          import sys
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          with open(sys.argv[2], "a", encoding="utf-8") as output:
+              for key in (
+                  "tag",
+                  "state",
+                  "needs_build",
+                  "needs_qualify",
+                  "version",
+                  "image_digest",
+                  "manual_sha256",
+                  "managed_sha256",
+                  "profile",
+              ):
+                  value = payload.get(key)
+                  value = "" if value is None else value
+                  output.write(f"{key}={value}\n")
+          PY
+          printf 'release_id=%s\n' "${RELEASE_ID}" >>"${GITHUB_OUTPUT}"
+      - name: Summarize the candidate decision
+        if: always()
+        env:
+          RESULT: ${{ toJSON(steps.candidate.outputs) }}
+        run: |
+          {
+            echo "### Candidate"
+            echo
+            echo '```json'
+            printf '%s\n' "${RESULT}"
+            echo '```'
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+  build:
+    name: Build and attest when needed
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.needs_build == '1' &&
+      needs.prepare.outputs.state == 'draft' &&
+      inputs.operation != 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      actions: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+      manual_sha256: ${{ steps.package.outputs.manual_sha256 }}
+      managed_sha256: ${{ steps.package.outputs.managed_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the checked-out commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "${EXPECTED_SHA}" ]] || {
+            echo "checked out the wrong commit" >&2
+            exit 1
+          }
+      - name: Require an unpublished draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          state="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.draft')"
+          [[ "${state}" == "true" ]] || {
+            echo "release ${RELEASE_ID} is not an unpublished draft" >&2
+            exit 1
+          }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ inputs.tag }}
+      - name: Push the candidate image by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: runtime
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            ZERODECK_BUILD_ID=${{ inputs.tag }}-${{ github.sha }}
+            ZERODECK_REQUIRE_BUILD_ID=1
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=zerodeck-runtime
+          cache-to: type=gha,mode=max,scope=zerodeck-runtime,ignore-error=true
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Record the immutable image reference
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repository="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REF=ghcr.io/${repository}@${DIGEST}" >>"${GITHUB_ENV}"
+          echo "IMAGE_DIGEST=${DIGEST}" >>"${GITHUB_ENV}"
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: just@1.59.0
+      - name: Package and validate both release assets by OCI digest
+        id: package
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ZERODECK_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
+          ZERODECK_EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          ZERODECK_EXPECTED_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker pull "${IMAGE_REF}"
+          just dist "${TAG}" "${IMAGE_REF}"
+          just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.tar.gz"
+          ZERODECK_RELEASE_SKIP_SIMULATIONS=1 \
+            just test-release-package "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+          {
+            echo "manual_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
+            echo "managed_sha256=$(sha256sum "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" | cut -d' ' -f1)"
+          } >>"${GITHUB_OUTPUT}"
+      - name: Verify the packaged daemon embedded identity
+        env:
+          TAG: ${{ inputs.tag }}
+        run: just verify-managed-image "${IMAGE_REF}" "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+      - name: Generate the candidate manifest and the final release body
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          SOURCE_SHA: ${{ github.sha }}
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+        run: |
+          set -euo pipefail
+          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" assets \
+            --dist dist --tag "${TAG}" --output dist/assets.json
+          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" manifest \
+            --tag "${TAG}" --version "${VERSION}" --channel "${CHANNEL}" \
+            --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" --release-sha "${SOURCE_SHA}" \
+            --build-id "${TAG}-${SOURCE_SHA}" --image-digest "${IMAGE_DIGEST}" \
+            --profile "${PROFILE}" --dist dist --output dist/candidate.json
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq .body >"${RUNNER_TEMP}/draft-body.md"
+          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" body \
+            --input "${RUNNER_TEMP}/draft-body.md" --assets dist/assets.json \
+            --output dist/release-body.md
+      - name: Attest the archives, installer and candidate manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
+            dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
+            dist/install.sh
+            dist/ZeroDeck-Install.desktop
+            dist/candidate.json
+      - name: Upload, download and verify the draft assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          bash deploy/update/publish-release.sh \
+            --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
+            --tag "${TAG}" --dist dist --body dist/release-body.md
+      - name: Verify build provenance before publication
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for artifact in \
+            "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
+            "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
+            "dist/install.sh" \
+            "dist/ZeroDeck-Install.desktop" \
+            "dist/candidate.json"; do
+            bash deploy/update/provenance.sh verify-build \
+              --repo "${GITHUB_REPOSITORY}" --file "${artifact}" --tag "${TAG}" \
+              --source-sha "${SOURCE_SHA}" --source-ref "${SOURCE_REF}"
+          done
+
+  qualify:
+    name: Qualify the exact draft bytes
+    needs: [prepare, build]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.state == 'draft' &&
+      needs.prepare.outputs.needs_qualify == '1' &&
+      inputs.operation != 'publish' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: write
+    uses: ./.github/workflows/qualify-stable.yml
+    with:
+      tag: ${{ inputs.tag }}
+      release_id: ${{ needs.prepare.outputs.release_id }}
+      source_sha: ${{ github.sha }}
+      source_ref: refs/tags/${{ inputs.tag }}
+      profile: ${{ needs.prepare.outputs.profile }}
+      manual_sha256: ${{ needs.build.outputs.manual_sha256 || needs.prepare.outputs.manual_sha256 }}
+      managed_sha256: ${{ needs.build.outputs.managed_sha256 || needs.prepare.outputs.managed_sha256 }}
+
+  publish:
+    name: Publish the qualified candidate
+    needs: [prepare, build, qualify]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      inputs.operation != 'prepare' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.qualify.result == 'success' || needs.qualify.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      attestations: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Confirm the immutable-release policy with the narrow admin token
+        env:
+          GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
+        run: |
+          set -euo pipefail
+          enabled="$(gh api "repos/${GITHUB_REPOSITORY}/immutable-releases" --jq .enabled)"
+          [[ "${enabled}" == "true" ]] || {
+            echo "immutable releases are not enabled for ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          }
+          echo "IMMUTABLE_RELEASES_CONFIRMED=1" >>"${GITHUB_ENV}"
+      - name: Publish or reconcile the exact draft bytes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          CHANNEL: ${{ inputs.channel }}
+          STATE: ${{ needs.prepare.outputs.state }}
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dist"
+          args=(--repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" --tag "${TAG}"
+            --dist "${RUNNER_TEMP}/dist" --from-draft --profile "${PROFILE}" --source-sha "${SOURCE_SHA}")
+          if [[ "${STATE}" == "draft" ]]; then
+            args+=(--publish)
+          fi
+          if [[ "${CHANNEL}" == "beta" ]]; then
+            args+=(--prerelease)
+          fi
+          bash deploy/update/publish-release.sh "${args[@]}"
+
+  channels:
+    name: Re-sign the channels from main
+    needs: [prepare, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Dispatch and wait for the environment-bound channels workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED: ${{ inputs.channel == 'stable' && inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          payload="$(mktemp "${TMPDIR:-/tmp}/zerodeck-channels.XXXXXX")"
+          trap 'rm -f "${payload}"' EXIT
+          python3 - "${EXPECTED}" >"${payload}" <<'PY'
+          import json
+          import sys
+
+          print(json.dumps({
+              "ref": "main",
+              "inputs": {"expected_stable_tag": sys.argv[1]},
+              "return_run_details": True,
+          }))
+          PY
+          response="$(gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/channels.yml/dispatches" \
+            --input "${payload}")"
+          run_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("workflow_run_id", ""))' \
+            <<<"${response}" 2>/dev/null || true)"
+          [[ -n "${run_id}" ]] || {
+            echo "channels dispatch returned no workflow_run_id" >&2
+            echo "re-run the release pipeline; the channel state is checked by verify-final-state" >&2
+            exit 1
+          }
+          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
+
+  aliases:
+    name: Tag the published image by digest
+    needs: [prepare, build, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: just@1.59.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote the published aliases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          DIGEST: ${{ needs.build.outputs.image_digest || needs.prepare.outputs.image_digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: just promote-image-aliases "${GITHUB_REPOSITORY}" "${TAG}" "${DIGEST}" "${VERSION}"
+
+  verify:
+    name: Verify final state
+    needs: [prepare, build, qualify, publish, channels, aliases]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Enforce the requested operation's postconditions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPERATION: ${{ inputs.operation }}
+          CHANNEL: ${{ inputs.channel }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          CHANNELS_RESULT: ${{ needs.channels.result }}
+          ALIASES_RESULT: ${{ needs.aliases.result }}
+        run: |
+          set -euo pipefail
+          [[ -n "${RELEASE_ID}" ]] || {
+            echo "prepare did not produce a release id" >&2
+            exit 1
+          }
+          python3 deploy/update/release.py \
+            --repo "${GITHUB_REPOSITORY}" --root . \
+            verify --channel "${CHANNEL}" --operation "${OPERATION}" --tag "${TAG}" \
+            --release-id "${RELEASE_ID}"
+          if [[ "${OPERATION}" != "prepare" ]]; then
+            [[ "${CHANNELS_RESULT}" == "success" ]] || {
+              echo "channels did not reconcile" >&2
+              exit 1
+            }
+            [[ "${ALIASES_RESULT}" == "success" ]] || {
+              echo "image aliases did not reconcile" >&2
+              exit 1
+            }
+          fi
+      - name: Require a complete qualified prepared candidate
+        if: inputs.operation == 'prepare'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          CHANNEL: ${{ inputs.channel }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 deploy/update/release.py \
+            --repo "${GITHUB_REPOSITORY}" --root . \
+            candidate --verify --channel "${CHANNEL}" --operation prepare \
+            --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \
+            --work-dir "${RUNNER_TEMP}/verify-candidate" \
+            --output "${RUNNER_TEMP}/verify-candidate.json"
+          python3 - "${RUNNER_TEMP}/verify-candidate.json" <<'PY'
+          import json
+          import sys
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          if payload.get("state") != "draft" or payload.get("needs_build") != 0 or payload.get("needs_qualify") != 0:
+              raise SystemExit(f"prepare did not leave a complete qualified draft: {payload}")
+          PY

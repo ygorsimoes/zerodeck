@@ -234,7 +234,51 @@ for name in sys.argv[2:]:
 (dist / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
 PY
 }
+
+write_candidate() {
+    local directory="$1" tag="$2" channel="$3"
+    python3 - "${directory}" "${tag}" "${channel}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+dist, tag, channel = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+names = [
+    f"zerodeck-{tag}-linux-x86_64.tar.gz",
+    f"zerodeck-{tag}-linux-x86_64.managed.tar.gz",
+    "install.sh",
+    "install.sh.sha256",
+    "ZeroDeck-Install.desktop",
+    "zerodeck-install-linux-x86_64",
+    "SHA256SUMS.txt",
+]
+assets = {}
+for name in names:
+    path = dist / name
+    assets[name] = {
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "size": path.stat().st_size,
+    }
+manifest = {
+    "schema": 1,
+    "tag": tag,
+    "version": tag.removeprefix("v"),
+    "channel": channel,
+    "releaseId": 42,
+    "sourceSha": "a" * 40,
+    "releaseSha": "a" * 40,
+    "buildId": f"{tag}-{'a' * 40}",
+    "imageDigest": "sha256:" + "b" * 64,
+    "qualificationProfile": "full" if channel == "stable" else "pr",
+    "assets": assets,
+}
+(dist / "candidate.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY
+}
 write_sums
+write_candidate "${dist}" v1.2.3 stable
+export IMMUTABLE_RELEASES_CONFIRMED=1
 
 publish() {
     bash "${repo_root}/deploy/update/publish-release.sh" \
@@ -258,6 +302,7 @@ fi
 grep -q "install.sh.sha256 does not match install.sh" "${tmp}/bad-installer-checksum.log"
 cp "${tmp}/install.sh.sha256.backup" "${dist}/install.sh.sha256"
 write_sums
+write_candidate "${dist}" v1.2.3 stable
 
 # Missing managed asset: refuse before any release mutation.
 mkdir -p "${tmp}/missing"
@@ -335,6 +380,7 @@ PY
 published_manual="$(python3 -c 'import json,sys; print(next(a["id"] for a in json.load(open(sys.argv[1]))["assets"] if a["name"] == "zerodeck-v1.2.3-linux-x86_64.tar.gz"))' "${FAKE_GH_STATE}/release.json")"
 printf 'rebuilt with different bytes\n' >"${dist}/${manual}"
 write_sums
+write_candidate "${dist}" v1.2.3 stable
 if publish --publish >"${tmp}/immutable.log" 2>&1; then
     echo "error: published release accepted rebuilt bytes" >&2; exit 1
 fi
@@ -352,52 +398,41 @@ digest = hashlib.sha256((state / "files" / str(asset_id)).read_bytes()).hexdiges
 assert digest == hashlib.sha256(b"manual archive fixture\n").hexdigest(), digest
 PY
 
-# Immutable releases must be enabled; refuse before upload when the repository API says no.
+# Publishing requires the isolated policy step's confirmation. Without it, no bytes can move from
+# draft to public, even when the repository does enforce immutability.
 reset_release
 write_sums
-FAKE_IMMUTABLE_DISABLED=1
-export FAKE_IMMUTABLE_DISABLED
-if publish >"${tmp}/mutable.log" 2>&1; then
-    echo "error: publish proceeded with immutable releases disabled" >&2
+write_candidate "${dist}" v1.2.3 stable
+unset IMMUTABLE_RELEASES_CONFIRMED
+if publish --publish >"${tmp}/unconfirmed.log" 2>&1; then
+    echo "error: publish proceeded without the immutable policy confirmation" >&2
     exit 1
 fi
-grep -q "immutable releases" "${tmp}/mutable.log" || {
-    echo "error: immutable-release refusal did not explain itself" >&2
-    cat "${tmp}/mutable.log" >&2
+grep -q "not confirmed" "${tmp}/unconfirmed.log" || {
+    echo "error: the unconfirmed policy did not explain itself" >&2
+    cat "${tmp}/unconfirmed.log" >&2
     exit 1
 }
-unset FAKE_IMMUTABLE_DISABLED
-
-# A release token without admin read cannot confirm the policy. The upload proceeds with a warning
-# and the publish path verifies the release itself.
-reset_release
-write_sums
-FAKE_IMMUTABLE_UNREADABLE=1
-export FAKE_IMMUTABLE_UNREADABLE
-publish >"${tmp}/unreadable.log" 2>&1
-grep -q "cannot read the immutable-release policy" "${tmp}/unreadable.log" || {
-    echo "error: an unreadable policy was not reported" >&2
-    cat "${tmp}/unreadable.log" >&2
-    exit 1
-}
-publish --publish >"${tmp}/unreadable-publish.log" 2>&1
-[[ "$(draft_state)" == "False" ]] || {
-    echo "error: an unreadable policy blocked a release that published as immutable" >&2
-    exit 1
-}
+export IMMUTABLE_RELEASES_CONFIRMED=1
 
 # If the release is nevertheless mutable, it must be deleted and refused: no mutable bytes stay
-# published just because the policy could not be read.
+# published just because the policy step succeeded.
 reset_release
 write_sums
+write_candidate "${dist}" v1.2.3 stable
 FAKE_IMMUTABLE_NOT_ENFORCED=1
 export FAKE_IMMUTABLE_NOT_ENFORCED
 if publish --publish >"${tmp}/mutable-published.log" 2>&1; then
     echo "error: a mutable published release was accepted" >&2
     exit 1
 fi
-grep -q "deleting release 42 and tag v1.2.3" "${tmp}/mutable-published.log" || {
+grep -q "deleting release 42" "${tmp}/mutable-published.log" || {
     echo "error: the mutable release was not deleted" >&2
+    cat "${tmp}/mutable-published.log" >&2
+    exit 1
+}
+grep -q "keeping tag v1.2.3" "${tmp}/mutable-published.log" || {
+    echo "error: the mutable release did not keep its version reservation" >&2
     cat "${tmp}/mutable-published.log" >&2
     exit 1
 }
@@ -405,16 +440,16 @@ grep -q "deleting release 42 and tag v1.2.3" "${tmp}/mutable-published.log" || {
     echo "error: the mutable release deletion was not requested" >&2
     exit 1
 }
-[[ "$(cat "${FAKE_GH_STATE}/deleted-tag" 2>/dev/null)" == "v1.2.3" ]] || {
-    echo "error: the mutable release tag deletion was not requested" >&2
+[[ ! -f "${FAKE_GH_STATE}/deleted-tag" ]] || {
+    echo "error: the mutable release deleted its tag instead of keeping the reservation" >&2
     exit 1
 }
 unset FAKE_IMMUTABLE_NOT_ENFORCED
-unset FAKE_IMMUTABLE_UNREADABLE
 
 # A concurrent human publish invalidates the draft before the next mutation; fail loudly.
 reset_release
 write_sums
+write_candidate "${dist}" v1.2.3 stable
 FAKE_GH_CONCURRENT_PUBLISH=1
 export FAKE_GH_CONCURRENT_PUBLISH
 if publish --publish >"${tmp}/concurrent.log" 2>&1; then
@@ -431,6 +466,7 @@ unset FAKE_GH_CONCURRENT_PUBLISH
 # Without --gh/--curl the tools are resolved through PATH (the way the workflows call the script).
 reset_release
 write_sums
+write_candidate "${dist}" v1.2.3 stable
 path_bin="${tmp}/path-bin"
 mkdir -p "${path_bin}"
 cp "${fake_gh}" "${path_bin}/gh"
@@ -477,6 +513,7 @@ names = [
     encoding="utf-8",
 )
 PY
+write_candidate "${beta_dist}" "${beta_tag}" beta
 publish_beta() {
     bash "${repo_root}/deploy/update/publish-release.sh" \
         --repo fixture/repo --release-id 42 --tag "${beta_tag}" --dist "${beta_dist}" \

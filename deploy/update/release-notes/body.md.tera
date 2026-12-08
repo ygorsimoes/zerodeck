@@ -1,0 +1,14 @@
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/pull/{{ commit.github.pr_number }})){% endif %}{% if commit.github.pr_author %} — @{{ commit.github.pr_author }}{% endif %}
+{% endfor %}
+
+{% endfor %}
+{% if github is defined and github.contributors | length > 0 %}
+### 👥 Contributors
+{% for contributor in github.contributors %}
+- @{{ contributor.username }}{% if contributor.is_first_time %} (first contribution){% endif %}
+{% endfor %}
+
+{% endif %}

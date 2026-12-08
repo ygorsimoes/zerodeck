@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Keep every release version marker in step and rewrite local Cargo.lock entries.
 
-Release Please owns versions, but its `simple` strategy does not know that the Rust
-workspace has two lockfiles. This script is the repo-owned synchronization step:
+The release train owns versions. This script is the repo-owned synchronization step:
 
   release-versions.py check [ROOT] [--no-manifest]
                                      validate manifests, markers and lockfiles (exit 1 on drift)
   release-versions.py sync  [ROOT]   rewrite the local crate versions inside both lockfiles
 
-`--no-manifest` skips the `.release-please-manifest.json` comparison. A Beta commit intentionally
-leaves the Stable manifest at its released version while it bumps every other marker, so the beta
-gate must not require the two to agree.
+`--no-manifest` is accepted for compatibility with older scripts; a manifest is no longer part
+of the release source of truth.
 
 Only `[[package]]` entries whose name belongs to a crate under `crates/` are rewritten, so
 third-party versions and `zerodeck-fuzz` (the fuzz workspace root) never move.
@@ -98,13 +96,6 @@ def python_version(value: str) -> str:
 def check_manifests(root: Path, version: str, *, check_manifest: bool = True) -> list[str]:
     problems: list[str] = []
     cargo = sections(root / "Cargo.toml")
-    if check_manifest:
-        expected = json.loads((root / ".release-please-manifest.json").read_text())
-        if expected.get(".") != version:
-            problems.append(
-                f'.release-please-manifest.json says {expected.get(".")!r}, '
-                f"Cargo.toml says {version!r}"
-            )
     for name, raw in cargo.get("workspace.dependencies", {}).items():
         if "path" not in raw:
             continue

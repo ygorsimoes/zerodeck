@@ -65,7 +65,10 @@ case "$1/$2" in
     [[ "${archive}" =~ /zerodeck-(v[0-9][0-9A-Za-z.+-]*)-linux-x86_64 ]] || exit 1
     tag="${BASH_REMATCH[1]}"
     if [[ "${workflow}" == *"/qualify-stable.yml" ]]; then
-      [[ " ${FIXTURE_QUALIFIED:-} " == *" ${tag} "* ]]
+      [[ " ${FIXTURE_QUALIFIED:-} " == *" ${tag} "* ]] || exit 1
+      if [[ "$*" == *"--format json"* ]]; then
+        printf '[{"verificationResult":{"statement":{"predicate":{"tag":"%s","qualificationProfile":"full"}}}}]\n' "${tag}"
+      fi
     fi
     ;;
   *)
@@ -183,7 +186,7 @@ FIXTURE_QUALIFIED="v0.9.0 v0.10.0" run_channels "${tmp}/two-digit"
 [[ "$(document_field "${tmp}/two-digit/testing.json" target)" == \
    "v0.10.0/zerodeck-v0.10.0-linux-x86_64.managed.tar.gz" ]]
 
-# API order can also disagree with SemVer: v0.1.1 was published after v0.3.0.
+# The release API order can disagree with SemVer: v0.1.1 was published after v0.3.0.
 write_releases <<'JSON'
 [
   {"tag_name": "v0.1.1", "draft": false, "prerelease": false, "immutable": true},
@@ -192,7 +195,7 @@ write_releases <<'JSON'
 JSON
 FIXTURE_QUALIFIED="v0.1.1" run_channels "${tmp}/api-order"
 [[ "$(document_field "${tmp}/api-order/testing.json" target)" == \
-   "v0.1.1/zerodeck-v0.1.1-linux-x86_64.managed.tar.gz" ]]
+   "v0.3.0/zerodeck-v0.3.0-linux-x86_64.managed.tar.gz" ]]
 # Stable still follows SemVer when every candidate is qualified.
 FIXTURE_QUALIFIED="v0.1.1 v0.3.0" run_channels "${tmp}/stable-semver"
 [[ "$(document_field "${tmp}/stable-semver/stable.json" target)" == \

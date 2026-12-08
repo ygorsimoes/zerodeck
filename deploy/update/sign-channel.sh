@@ -17,13 +17,23 @@ archive="" tag="" channel="" repository="" source_sha="" sequence="" key="" out=
 manual=""
 min_updater="0.1.0"
 expires_days="90"
-signer_workflow=""
 gh_bin="${GH_BIN:-gh}"
 openssl_bin="${OPENSSL:-openssl}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+provenance="${here}/provenance.sh"
+legacy_tags="v0.1.1 v0.1.2 v0.1.3 v0.1.4"
+
+provenance_ref() {
+    local needle="$1" candidate
+    for candidate in ${legacy_tags}; do
+        [[ "${candidate}" == "${needle}" ]] && { echo "refs/heads/main"; return; }
+    done
+    echo "refs/tags/${needle}"
+}
 
 usage() {
     sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2
-    echo "options: --min-updater <semver> --expires-days <n> --signer-workflow <owner/repo/.github/workflows/f.yml>" >&2
+    echo "options: --min-updater <semver> --expires-days <n>" >&2
     exit 2
 }
 die() {
@@ -45,7 +55,6 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2" ;;
         --min-updater) min_updater="$2" ;;
         --expires-days) expires_days="$2" ;;
-        --signer-workflow) signer_workflow="$2" ;;
         *) usage ;;
     esac
     shift 2
@@ -64,7 +73,6 @@ version="${tag#v}"
 if [[ "${channel}" == stable && "${version}" == *-* ]]; then
     die "a prerelease cannot be signed into the stable channel"
 fi
-signer_workflow="${signer_workflow:-${repository}/.github/workflows/release-please.yml}"
 gh_bin="$(command -v -- "${gh_bin}")" || die "gh executable not found"
 openssl_bin="$(command -v -- "${openssl_bin}")" || die "openssl executable not found"
 
@@ -94,11 +102,9 @@ PY
 )"
 
 # Provenance: exact repository, signer workflow, source commit and artifact digest.
-"${gh_bin}" attestation verify "${archive}" \
-    --repo "${repository}" \
-    --signer-workflow "${signer_workflow}" \
-    --source-digest "${source_sha}" \
-    --deny-self-hosted-runners >/dev/null
+bash "${provenance}" verify-build --repo "${repository}" --file "${archive}" \
+    --tag "${tag}" --source-sha "${source_sha}" \
+    --source-ref "$(provenance_ref "${tag}")" --gh "${gh_bin}"
 
 manual_sha=""
 manual_size=""
@@ -127,20 +133,15 @@ PY
 )"
     [[ "${manual_build_id}" == "${build_id}" ]] || \
         die "manual and managed archives were not built from the same inputs"
-    "${gh_bin}" attestation verify "${manual}" \
-        --repo "${repository}" \
-        --signer-workflow "${signer_workflow}" \
-        --source-digest "${source_sha}" \
-        --deny-self-hosted-runners >/dev/null
+    bash "${provenance}" verify-build --repo "${repository}" --file "${manual}" \
+        --tag "${tag}" --source-sha "${source_sha}" \
+        --source-ref "$(provenance_ref "${tag}")" --gh "${gh_bin}"
 fi
 
 if [[ "${channel}" == stable ]]; then
-    if ! "${gh_bin}" attestation verify "${archive}" \
-        --repo "${repository}" \
-        --signer-workflow "${repository}/.github/workflows/qualify-stable.yml" \
-        --source-ref refs/heads/main \
-        --predicate-type "https://github.com/${repository}/attestations/stable-vm/v1" \
-        --deny-self-hosted-runners >/dev/null; then
+    if ! bash "${provenance}" verify-vm --repo "${repository}" --file "${archive}" \
+        --tag "${tag}" --source-ref "$(provenance_ref "${tag}")" \
+        --profile full --gh "${gh_bin}"; then
         echo "sign-channel: no verified Stable VM result for ${tag} (${sha256})" >&2
         exit 33
     fi

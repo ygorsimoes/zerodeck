@@ -54,8 +54,8 @@ permissions: {}
 
 jobs:
   qualify:
-    # Stable is qualified from main; a prerelease is qualified at the tag the Beta workflow created.
-    # Neither can be triggered from an unreviewed branch.
+    # A candidate is qualified at its exact release tag; legacy releases may still be qualified
+    # from main. Nothing can be triggered from an unreviewed branch.
     if: >-
       startsWith(github.ref, 'refs/heads/main') ||
       startsWith(github.ref, 'refs/tags/v')
@@ -88,7 +88,7 @@ jobs:
           MANUAL_SHA256: ${{ inputs.manual_sha256 }}
           MANAGED_SHA256: ${{ inputs.managed_sha256 }}
           ZERODECK_VM_PROFILE: ${{ inputs.profile || 'full' }}
-          ZERODECK_QUALIFY_SOURCE_REF: ${{ inputs.source_ref || 'refs/heads/main' }}
+          ZERODECK_QUALIFY_SOURCE_REF: ${{ inputs.source_ref || github.ref }}
         run: >-
           just qualify-stable "${GITHUB_REPOSITORY}" "${TAG}"
           "${RUNNER_TEMP}/stable-qualification" "${RELEASE_ID}" "${SOURCE_SHA}"

@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
-# Set one prerelease version across every release marker and synchronize both Rust lockfiles.
+# Set one release version across every release marker and synchronize both Rust lockfiles.
 #
-#   bump-release-version.sh <root> <X.Y.Z-beta.N>
+#   bump-release-version.sh <root> <X.Y.Z | X.Y.Z-beta.N>
 #
-# Release Please owns Stable versions. A Beta is a separate build (the daemon embeds
-# `CARGO_PKG_VERSION` and the archives must match their tag), so the beta commit carries the
-# prerelease version in `Cargo.toml`, the workspace dependencies, `frontend/package.json`,
-# `hosts/python/pyproject.toml` (PEP 440 form) and the `Dockerfile`, and `Cargo.lock` /
-# `fuzz/Cargo.lock` are re-synchronized afterwards.
+# The release train owns versions. A release commit is built only from its tag, and the
+# daemon embeds `CARGO_PKG_VERSION`, so the version is written into `Cargo.toml`, the
+# workspace dependencies, `frontend/package.json`, `hosts/python/pyproject.toml` (PEP 440
+# form) and the `Dockerfile`; `Cargo.lock` / `fuzz/Cargo.lock` are re-synchronized after.
 set -euo pipefail
 
 [[ $# -eq 2 ]] || {
-    echo "usage: bump-release-version.sh <root> <X.Y.Z-(alpha|beta|rc).N>" >&2
+    echo "usage: bump-release-version.sh <root> <X.Y.Z | X.Y.Z-(alpha|beta|rc).N>" >&2
     exit 2
 }
 root="$1"
 version="$2"
-[[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[1-9][0-9]*$ ]] || {
-    echo "bump-release-version: expected a prerelease like 0.1.8-beta.1, got '${version}'" >&2
+[[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]] || {
+    echo "bump-release-version: expected a SemVer like 0.1.8 or 0.1.8-beta.1, got '${version}'" >&2
     exit 2
 }
 [[ -f "${root}/Cargo.toml" && -f "${root}/Dockerfile" ]] || {
@@ -37,10 +36,10 @@ version = sys.argv[2]
 
 
 def python_version(value: str) -> str:
-    """PEP 440 form of the prerelease label (packaging has no dependency here)."""
+    """PEP 440 form of the prerelease label; stable versions are unchanged."""
     match = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", value)
     if not match:
-        raise SystemExit(f"bump-release-version: cannot normalize {value!r}")
+        return value
     base, label, number = match.groups()
     labels = {"alpha": "a", "beta": "b", "rc": "rc"}
     return f"{base}{labels[label]}{number}"
@@ -88,6 +87,5 @@ package.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 PY
 
 python3 "${here}/tests/release-versions.py" sync "${root}"
-# The Stable manifest is deliberately untouched: a Beta must never advance Release Please.
-python3 "${here}/tests/release-versions.py" check --no-manifest "${root}"
+python3 "${here}/tests/release-versions.py" check "${root}"
 echo "bump-release-version: ${root} now declares ${version}"

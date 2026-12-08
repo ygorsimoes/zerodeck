@@ -416,7 +416,28 @@ jobs:
             echo "re-run the release pipeline; the channel state is checked by verify-final-state" >&2
             exit 1
           }
-          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
+          # The dispatch response can arrive before the new run is queryable, and a first
+          # `gh run watch` may then fail with a transient 404. Poll the run by ID first.
+          for attempt in $(seq 1 570); do
+            payload="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" 2>/dev/null || true)"
+            if [[ -n "${payload}" ]]; then
+              read -r status conclusion < <(python3 -c \
+                'import json,sys; d=json.load(sys.stdin); print(d.get("status",""), d.get("conclusion",""))' \
+                <<<"${payload}")
+              if [[ "${status}" == "completed" ]]; then
+                [[ "${conclusion}" == "success" ]] || {
+                  echo "channels run ${run_id} concluded ${conclusion}" >&2
+                  exit 1
+                }
+                break
+              fi
+            fi
+            if [[ "${attempt}" -eq 570 ]]; then
+              echo "channels run ${run_id} did not complete" >&2
+              exit 1
+            fi
+            sleep 2
+          done
 
   aliases:
     name: Tag the published image by digest

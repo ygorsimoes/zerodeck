@@ -240,7 +240,10 @@ cat >"${state}" <<EOF
   "releases": [
     {"id": 1, "tag_name": "v0.1.4", "draft": false, "prerelease": false, "immutable": true, "assets": []}
   ],
-  "channels": {"stable.json": {"tag": "v0.1.4"}, "testing.json": {"tag": "v0.1.4"}},
+  "channels": {
+    "stable.json": {"version": "0.1.4", "target": "v0.1.4/zerodeck-v0.1.4-linux-x86_64.managed.tar.gz"},
+    "testing.json": {"version": "0.1.4", "target": "v0.1.4/zerodeck-v0.1.4-linux-x86_64.managed.tar.gz"}
+  },
   "dispatches": []
 }
 EOF
@@ -398,7 +401,10 @@ import sys
 
 path = sys.argv[1]
 state = json.load(open(path, encoding="utf-8"))
-state["channels"]["testing.json"] = {"tag": "v0.1.8"}
+state["channels"]["testing.json"] = {
+    "version": "0.1.8",
+    "target": "v0.1.8/zerodeck-v0.1.8-linux-x86_64.managed.tar.gz",
+}
 json.dump(state, open(path, "w", encoding="utf-8"))
 PY
 beta_cut="$("${release_py[@]}" cut --channel beta --operation prepare --sha "${source2}" --offline)"
@@ -465,8 +471,8 @@ cat >"${channels_state}" <<'JSON'
     {"id": 81, "tag_name": "v0.1.9-beta.1", "draft": false, "prerelease": true, "immutable": true, "assets": []}
   ],
   "channels": {
-    "stable.json": {"tag": "v0.1.4"},
-    "testing.json": {"tag": "v0.1.4"}
+    "stable.json": {"version": "0.1.4", "target": "v0.1.4/zerodeck-v0.1.4-linux-x86_64.managed.tar.gz"},
+    "testing.json": {"version": "0.1.4", "target": "v0.1.4/zerodeck-v0.1.4-linux-x86_64.managed.tar.gz"}
   },
   "dispatches": []
 }
@@ -495,8 +501,8 @@ cat >"${verify_state}" <<'JSON'
     {"id": 81, "tag_name": "v0.1.9-beta.1", "draft": false, "prerelease": true, "immutable": true, "assets": []}
   ],
   "channels": {
-    "stable.json": {"tag": "v0.1.8"},
-    "testing.json": {"tag": "v0.1.9-beta.1"}
+    "stable.json": {"version": "0.1.8", "target": "v0.1.8/zerodeck-v0.1.8-linux-x86_64.managed.tar.gz"},
+    "testing.json": {"version": "0.1.9-beta.1", "target": "v0.1.9-beta.1/zerodeck-v0.1.9-beta.1-linux-x86_64.managed.tar.gz"}
   },
   "dispatches": []
 }

@@ -358,6 +358,18 @@ body = release.compose_body(
 assert "github-actions[bot]" not in body, body
 assert "@ygorsimoes" in body, body
 assert body.count("## 👥 Contributors") == 1, body
+
+bot_only = release.compose_body(
+    channel="stable",
+    repo="fixture/repo",
+    version="0.1.8",
+    tag="v0.1.8",
+    source="a" * 40,
+    previous_tag="v0.1.4",
+    changes="## 👥 Contributors\n\n- @github-actions[bot]\n",
+    highlights="",
+)
+assert "## 👥 Contributors" not in bot_only, bot_only
 PY
 
 # --- resume: same source/tag reuses the draft --------------------------------

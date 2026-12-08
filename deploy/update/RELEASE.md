@@ -155,8 +155,9 @@ entry. A trailing `(#N)` from a squash merge is stripped before the linked PR is
 change references its PR once. Changes scoped `release` or `ci` are grouped under
 `🛠️ Release Tooling`; the release page collapses that group in a `<details>` block, while the
 changelog keeps it expanded. The changelog omits author attribution; the release page includes it.
-Bot accounts are not listed as contributors. Stable releases link both the changelog at the tag
-and the compare view; prereleases link the compare view.
+Bot accounts are not listed as contributors; if no human contributor remains, the section is
+omitted. Stable releases link both the changelog at the tag and the compare view; prereleases link
+the compare view.
 
 ## Provenance policy
 

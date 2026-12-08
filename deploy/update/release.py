@@ -188,20 +188,33 @@ def release_version(release: dict) -> tuple[int, int, int] | None:
     return parsed[1] if parsed else None
 
 
+def release_key(release: dict) -> tuple:
+    parsed = parse_tag(release_tag(release))
+    if not parsed:
+        return ()
+    kind, parts, number = parsed
+    if kind == "stable":
+        return (*parts, 1, ())
+    identifiers = []
+    for part in str(number).split("."):
+        identifiers.append((0, int(part)) if part.isdigit() else (1, part))
+    return (*parts, 0, tuple(identifiers))
+
+
 def latest_release(
     items: list[dict], *, stable: bool
 ) -> dict | None:
-    best: tuple[tuple[int, int, int], dict] | None = None
+    best: tuple[tuple, dict] | None = None
     for item in items:
         if item.get("draft"):
             continue
         if stable and item.get("prerelease"):
             continue
-        version = release_version(item)
-        if version is None:
+        key = release_key(item)
+        if not key:
             continue
-        if best is None or version > best[0]:
-            best = (version, item)
+        if best is None or key > best[0]:
+            best = (key, item)
     return best[1] if best else None
 
 
@@ -1158,7 +1171,7 @@ def find_published(gh: str, repo: str, *, tag: str | None, channel: str) -> dict
         raise ReleaseError("no published release candidate was found")
     if tag:
         return items[0]
-    return max(items, key=lambda item: release_version(item) or (0, 0, 0))
+    return max(items, key=release_key)
 
 
 def cmd_cut(args: argparse.Namespace) -> int:

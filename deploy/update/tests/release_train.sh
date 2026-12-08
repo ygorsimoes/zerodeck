@@ -346,4 +346,28 @@ assert published["tag"] == "v0.1.8", published
 assert state["dispatches"][-1]["inputs"]["operation"] == "publish", state["dispatches"]
 PY
 
+# --- publish reconciles an already published release ------------------------
+python3 - "${state}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+state = json.load(open(path, encoding="utf-8"))
+for release in state["releases"]:
+    if release["tag_name"] == "v0.1.8":
+        release["draft"] = False
+        release["immutable"] = True
+json.dump(state, open(path, "w", encoding="utf-8"))
+PY
+reconciled="$("${release_py[@]}" cut --channel stable --operation publish --offline)"
+python3 - "${reconciled}" "${state}" <<'PY'
+import json
+import sys
+
+reconciled = json.loads(sys.argv[1])
+state = json.load(open(sys.argv[2], encoding="utf-8"))
+assert reconciled["tag"] == "v0.1.8", reconciled
+assert state["dispatches"][-1]["inputs"]["operation"] == "publish", state["dispatches"]
+PY
+
 echo "release train test passed"

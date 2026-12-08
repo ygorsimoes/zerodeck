@@ -608,6 +608,9 @@ def cliff_output(
         cmd.append("--offline")
     else:
         cmd.extend(["--github-repo", repo])
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            cmd.extend(["--github-token", token])
     return run(cmd).strip()
 
 
@@ -1129,20 +1132,41 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def find_published(gh: str, repo: str, *, tag: str | None, channel: str) -> dict:
+    items = [item for item in releases(gh, repo) if not item.get("draft")]
+    if tag:
+        items = [item for item in items if release_tag(item) == tag]
+    items = [
+        item for item in items if bool(item.get("prerelease")) == (channel == "beta")
+    ]
+    if not items:
+        raise ReleaseError("no published release candidate was found")
+    if tag:
+        return items[0]
+    return max(items, key=lambda item: release_version(item) or (0, 0, 0))
+
+
 def cmd_cut(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if args.operation == "publish":
-        draft = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
-        tag = release_tag(draft)
+        try:
+            candidate = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
+        except ReleaseError:
+            candidate = find_published(
+                args.gh, args.repo, tag=args.tag, channel=args.channel
+            )
+        tag = release_tag(candidate)
         info = dispatch(
             args.gh,
             args.repo,
             tag=tag,
-            release_id=int(draft["id"]),
+            release_id=int(candidate["id"]),
             channel=args.channel,
             operation="publish",
         )
-        sys.stdout.write(json.dumps({"tag": tag, "release_id": draft["id"], **info}) + "\n")
+        sys.stdout.write(
+            json.dumps({"tag": tag, "release_id": candidate["id"], **info}) + "\n"
+        )
         return 0
 
     source = args.sha or git(root, "rev-parse", "origin/main").strip()

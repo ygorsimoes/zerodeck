@@ -1422,14 +1422,15 @@ def cmd_cut(args: argparse.Namespace) -> int:
         # Wait for the API to observe the pushed tag before creating the draft. A draft created
         # while the tag is invisible becomes an `untagged-*` placeholder that cannot be published
         # by this train.
-        for _ in range(15):
-            if isinstance(gh_optional_json(args.gh, args.repo, f"git/ref/tags/{tag}"), dict):
-                break
-            time.sleep(1)
-        else:
-            raise ReleaseError(
-                f"tag {tag} was pushed but is not visible through the GitHub API"
-            )
+        for ref in (f"heads/{branch}", f"tags/{tag}"):
+            for _ in range(15):
+                if isinstance(gh_optional_json(args.gh, args.repo, f"git/ref/{ref}"), dict):
+                    break
+                time.sleep(1)
+            else:
+                raise ReleaseError(
+                    f"{ref} was pushed but is not visible through the GitHub API"
+                )
 
         release_payload = {
             "tag_name": tag,

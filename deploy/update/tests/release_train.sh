@@ -178,9 +178,9 @@ if rest[:2] == ["--method", "POST"]:
     method = "POST"
     rest = rest[2:]
 url = rest[0]
-if method == "GET" and url.startswith("repos/fixture/repo/git/ref/tags/"):
-    ref = url.rsplit("/", 1)[-1]
-    print(json.dumps({"ref": f"refs/tags/{ref}", "object": {"sha": "a" * 40}}))
+if method == "GET" and url.startswith("repos/fixture/repo/git/ref/"):
+    ref = url.split("git/ref/", 1)[1]
+    print(json.dumps({"ref": f"refs/{ref}", "object": {"sha": "a" * 40}}))
     raise SystemExit(0)
 if method == "GET" and url == "repos/fixture/repo/releases?per_page=100":
     print(json.dumps(state["releases"]))

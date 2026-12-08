@@ -2,8 +2,9 @@
 """Plan, cut and verify ZeroDeck releases without a release pull request.
 
 The release source of truth is the git tag plus the GitHub Release. release commits are
-buildable commits reachable only from their tag: nothing is pushed to `main`. A version can
-be reserved (a tag without a published release) and must never be reused.
+buildable commits reachable from their tag and a temporary `release/<tag>` branch, which exists
+only while the draft is unpublished; nothing is pushed to `main`. A version can be reserved (a
+tag without a published release) and must never be reused.
 
 Subcommands:
   plan       derive the version floor, bump, notes/changelog ranges and candidate state
@@ -1387,7 +1388,20 @@ def cmd_cut(args: argparse.Namespace) -> int:
         # annotated tag object to a new draft; it creates an `untagged-*` placeholder instead.
         run(["git", "-C", str(clone), "tag", tag])
         remote = git(root, "remote", "get-url", "origin").strip()
-        push = ["git", "-C", str(clone), "push", "--quiet", "--atomic", remote, f"refs/tags/{tag}"]
+        branch = f"release/{tag}"
+        # GitHub only keeps a draft associated with its tag when target_commitish is a branch.
+        # The branch is temporary: the publish job deletes it after the release is immutable.
+        push = [
+            "git",
+            "-C",
+            str(clone),
+            "push",
+            "--quiet",
+            "--atomic",
+            remote,
+            f"{commit}:refs/heads/{branch}",
+            f"refs/tags/{tag}",
+        ]
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         if token and remote.startswith("https://github.com/"):
             auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -1401,6 +1415,7 @@ def cmd_cut(args: argparse.Namespace) -> int:
                 "--quiet",
                 "--atomic",
                 remote,
+                f"{commit}:refs/heads/{branch}",
                 f"refs/tags/{tag}",
             ]
         run(push)
@@ -1418,6 +1433,7 @@ def cmd_cut(args: argparse.Namespace) -> int:
 
         release_payload = {
             "tag_name": tag,
+            "target_commitish": branch,
             "name": tag,
             "body": body,
             "draft": True,
@@ -1458,6 +1474,16 @@ def cmd_cut(args: argparse.Namespace) -> int:
                     "--method",
                     "DELETE",
                     f"repos/{args.repo}/git/refs/tags/{tag}",
+                ],
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    args.gh,
+                    "api",
+                    "--method",
+                    "DELETE",
+                    f"repos/{args.repo}/git/refs/heads/{branch}",
                 ],
                 capture_output=True,
             )

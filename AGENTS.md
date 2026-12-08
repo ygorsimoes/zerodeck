@@ -50,7 +50,7 @@ Never weaken or bypass these invariants:
 ## 5. Commits, Releases & PR Workflow
 
 - Use **Conventional Commits** (`feat`, `fix`, `perf`, `refactor`, `docs`, `style`, `test`, `build`, `ci`, `chore`, `revert`) — enforced on PR titles by `.github/workflows/pr-lint.yml`.
-- Releases are cut by the **Release workflow** (`.github/workflows/release.yml` → `release-pipeline.yml`). The git tag and the GitHub Release are the only source of truth; there is no release pull request and nothing is pushed to `main`.
+- Releases are cut by the **Release workflow** (`.github/workflows/release.yml` → `release-pipeline.yml`). The git tag and the GitHub Release are the only source of truth; a temporary `release/<tag>` branch keeps the draft tag-bound until publication and is then deleted. There is no release pull request and nothing is pushed to `main`.
   - Versioning, changelog and release notes are owned by `deploy/update/release.py` and `cliff.toml`. Do **not** manually bump versions in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
   - Preserve `# x-release-please-version`, `# x-release-please-start-version`, and `# x-release-please-end` markers in `Cargo.toml` and `Dockerfile`.
   - A release candidate is a GitHub draft; `candidate.json` is the attested identity. Never rebuild a candidate whose digest or attestation disagrees.

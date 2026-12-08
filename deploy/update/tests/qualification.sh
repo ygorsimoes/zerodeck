@@ -196,7 +196,8 @@ JSON
 }
 
 qualify() {
-    bash "${tmp}/scripts/tests/qualify-stable.sh" fixture/repo "$@"
+    ZERODECK_QUALIFY_SOURCE_REF="${ZERODECK_QUALIFY_SOURCE_REF:-refs/tags/$1}" \
+        bash "${tmp}/scripts/tests/qualify-stable.sh" fixture/repo "$@"
 }
 
 releases

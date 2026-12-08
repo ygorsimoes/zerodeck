@@ -796,6 +796,35 @@ def download_asset(gh: str, repo: str, asset_id: int, destination: Path) -> None
     destination.write_bytes(data.stdout)
 
 
+def verify_manifest_provenance(
+    root: Path, gh: str, repo: str, path: Path, tag: str, source_sha: str
+) -> None:
+    proc = subprocess.run(
+        [
+            "bash",
+            str(root / "deploy/update/provenance.sh"),
+            "verify-build",
+            "--repo",
+            repo,
+            "--file",
+            str(path),
+            "--tag",
+            tag,
+            "--source-sha",
+            source_sha,
+            "--source-ref",
+            f"refs/tags/{tag}",
+            "--gh",
+            gh,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise ReleaseError(f"candidate.json build provenance is not verified: {detail}")
+
+
 def cmd_candidate_verify(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     release = None
@@ -819,6 +848,13 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
             raise ReleaseError(f"{tag} is published but not immutable")
         if args.operation != "publish":
             raise ReleaseError(f"{tag} is already published; only reconcile can run")
+        _manifest_value(args, release, "imageDigest")
+        published_manifest = Path(args.work_dir) / "candidate-published.json"
+        if not published_manifest.is_file():
+            raise ReleaseError(f"{tag} has no attested candidate.json")
+        verify_manifest_provenance(
+            root, args.gh, args.repo, published_manifest, tag, args.source_sha
+        )
         return _write_candidate(
             args,
             {
@@ -863,6 +899,9 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
     manifest_path = work / "candidate.json"
     download_asset(args.gh, args.repo, int(candidate_asset["id"]), manifest_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    verify_manifest_provenance(
+        root, args.gh, args.repo, manifest_path, tag, args.source_sha
+    )
     assets = manifest.get("assets")
     if not isinstance(assets, dict):
         raise ReleaseError("candidate.json has no asset table")
@@ -1185,7 +1224,9 @@ def cmd_cut(args: argparse.Namespace) -> int:
     if args.operation == "publish":
         try:
             candidate = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
-        except ReleaseError:
+        except ReleaseError as error:
+            if "no active draft candidate" not in str(error):
+                raise
             candidate = find_published(
                 args.gh, args.repo, tag=args.tag, channel=args.channel
             )

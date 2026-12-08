@@ -409,11 +409,11 @@ jobs:
             --input "${payload}")"
           run_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("workflow_run_id", ""))' \
             <<<"${response}" 2>/dev/null || true)"
-          if [[ -z "${run_id}" ]]; then
-            run_id="$(gh run list --workflow channels.yml --event workflow_dispatch --limit 1 \
-              --json databaseId --jq '.[0].databaseId')"
-          fi
-          [[ -n "${run_id}" ]] || { echo "channels dispatch returned no run id" >&2; exit 1; }
+          [[ -n "${run_id}" ]] || {
+            echo "channels dispatch returned no workflow_run_id" >&2
+            echo "re-run the release pipeline; the channel state is checked by verify-final-state" >&2
+            exit 1
+          }
           gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
 
   aliases:

@@ -179,7 +179,9 @@ the full VM gate.
   hand-edit assets.
 - To abandon an **unpublished** candidate, delete the draft release and any auxiliary branch, but
   keep the tag. The tag reserves the version/number; the next cut skips it. A published release is
-  immutable and must never be deleted or re-pointed.
+  immutable and must never be deleted or re-pointed. The only exception is a release GitHub still
+  reports as mutable after the publish request (policy misconfiguration): the script removes the
+  release so mutable bytes are not public, but keeps its tag as the reservation.
 - A digest or attestation disagreement is not an operational retry: investigate it, then abandon
   the draft as above.
 - If the cut dispatch fails after the tag/draft exist, re-dispatch the pipeline at the tag with the
@@ -247,19 +249,21 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
 - `deploy/update/sign-channel.sh` refuses to sign unless both the managed and manual archive digests,
   `release.json` identities and GitHub build provenance (exact repository, signer workflow, source
   commit) verify; it requires `--manual` so the install manifest is never left stale;
-- Stable also requires a VM attestation for that same managed archive digest from
-  `Qualify Stable` on `main`. Qualification always updates from the newest published Stable
-  release that already has VM evidence; a lower-version fixture is allowed only when no previous
-  immutable stable release exists. The channels job selects the newest qualified Stable release
-  directly from immutable release history. It never reads the mutable `channels` branch to choose
-  a target, so rewriting that branch cannot redirect signing or downgrade Stable. A published
-  candidate can enter Testing while Stable waits for a passing result. The release workflow
-  dispatches qualification after publication; a passing qualification asks the channels workflow
-  to sign immediately. If it fails, rerun `Qualify Stable` for the same tag. If no release has a
+- Stable also requires a VM attestation for that same managed archive digest from a
+  `Qualify Stable` run at `refs/tags/<tag>` with profile `full`. A manual rerun must be dispatched
+  at the tag (`gh workflow run qualify-stable.yml --ref <tag> -f tag=<tag> -f profile=full`); a
+  `main` run is accepted only for the legacy allowlist. Qualification always updates from the
+  newest published Stable release that already has VM evidence; a lower-version fixture is
+  allowed only when no previous immutable stable release exists. The channels job selects the
+  newest qualified Stable release directly from immutable release history. It never reads the
+  mutable `channels` branch to choose a target, so rewriting that branch cannot redirect signing
+  or downgrade Stable. A published candidate can enter Testing while Stable waits for a passing
+  result. The release pipeline qualifies the draft before publication and waits for the channel
+  dispatch; if it fails, rerun `Qualify Stable` for the same tag at the tag. If no release has a
   qualified result, the channels run leaves Stable unchanged, so qualify the intended release
-  before its 90-day document expires. The qualification
-  workflow enforces the baseline from immutable release history, and `sign-channel.sh` trusts only
-  attestations from that workflow on `main`. The qualification VM also installs the candidate's
+  before its 90-day document expires. The qualification workflow enforces the baseline from
+  immutable release history, and `sign-channel.sh` trusts only attestations from that workflow at
+  the tag (legacy tags at `main`). The qualification VM also installs the candidate's
   packaged `bootstrap.sh` through the production stdin handoff, and, when a signed Stable manifest
   exists, runs the candidate's published `install.sh` against that manifest and the Stable archives in
   a clean VM before uninstalling it. A launcher that fails after `sudo`, or a Stable target that does
@@ -287,9 +291,9 @@ A release is implementation-complete when CI passes and the packaged artifacts a
   non-empty, parseable `frontend/index.js`, `frontend/bootstrap.js` and `frontend/fallback.js`.
 - The Linux/KVM updater gate passes the exact published managed archive digest.
 
-Testing needs no additional evidence: an immutable release with verified provenance and archive
-identity may enter Testing once it is published. Stable additionally requires the `Qualify Stable`
-VM attestation for the **same** managed archive digest, selected from immutable release history.
+Testing is gated by the merge-gating `pr` VM profile before publication. Stable additionally
+requires the `full` profile, including the uninstall/reboot and published-installer scenarios, for
+the **same** managed archive digest and the exact tag ref.
 `sign-channel.sh` verifies provenance and, for Stable, that VM attestation; nothing is promoted by
 hand.
 
@@ -570,13 +574,13 @@ the moved directory is the only destructive step and is intentionally manual.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
-- **Release ordering:** the release workflow builds and uploads to an unpublished draft, then calls
-  `Qualify Stable` with the draft release ID and exact source SHA. The candidate stays private until
-  the VM scenarios pass; a failed, cancelled or missing required gate leaves it as a draft. Only
-  then does a separate publication job download the same `dist/` artifact, re-verify it and publish
-  the immutable release. A reusable `Channels` job signs and promotes afterwards, and the release
-  run fails unless the signed `stable.json` selects the expected tag. Prereleases skip qualification
-  and promote through the same channels job.
+- **Release ordering:** the cut creates a tag-only release commit, a draft and an attested
+  `candidate.json`. The pipeline validates the draft, builds only when no valid candidate exists,
+  qualifies the exact draft bytes (`pr` for Beta, `full` for Stable), publishes those bytes
+  (`--from-draft`, never a rebuild), dispatches the `Channels` workflow from `main`, promotes the
+  OCI aliases and then runs `verify-final-state`. A failed, cancelled or missing required gate
+  leaves the candidate as a draft. The pipeline is the success reference; a run is not green
+  unless the requested operation's postconditions are true.
 - **Release install descriptor:** `update-channels.sh` writes and signs
   `releases/<tag>/install-release.json` on the channels branch. It binds the tag, version, build ID,
   source SHA, expiry and exact manual/managed/installer/launcher/helper digests. `ZeroDeck-Install.desktop`

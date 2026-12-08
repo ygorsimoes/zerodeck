@@ -12,6 +12,9 @@ gh="${tmp}/gh"
 mkdir -p "${root}/deploy/update" "${tmp}/files"
 cat >"${root}/deploy/update/provenance.sh" <<'SH'
 #!/usr/bin/env bash
+if [[ "$*" == *verify-build* ]]; then
+    exit 0
+fi
 exit "${FAKE_VM_RESULT:-0}"
 SH
 chmod 0755 "${root}/deploy/update/provenance.sh"

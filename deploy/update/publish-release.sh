@@ -250,11 +250,10 @@ assert_immutable_releases_confirmed() {
 
 # Removes a release that was published without the immutability guarantee. Only used for a release
 # this invocation just published: a pre-existing mutable release is refused, not deleted.
+# Remove the release (and its assets) so mutable bytes are not public, but keep the tag as the
+# version reservation. The next cut therefore skips this version instead of reusing it.
 discard_mutable_release() {
     "${gh_bin}" api --method DELETE "repos/${repo}/releases/${release_id}" >/dev/null 2>&1 || true
-    local encoded_tag
-    encoded_tag="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${tag}")"
-    "${gh_bin}" api --method DELETE "repos/${repo}/git/refs/tags/${encoded_tag}" >/dev/null 2>&1 || true
 }
 
 asset_id() {
@@ -358,7 +357,7 @@ validate_dist
 
 if [[ -n "${profile}" ]]; then
     source_ref="refs/tags/${tag}"
-    for artifact in "${manual}" "${managed}"; do
+    for artifact in "${manifest}" "${manual}" "${managed}"; do
         bash "${here}/provenance.sh" verify-build --repo "${repo}" \
             --file "${dist}/${artifact}" --tag "${tag}" --source-sha "${source_sha}" \
             --source-ref "${source_ref}" --gh "${gh_bin}" || exit 1
@@ -430,7 +429,7 @@ if [[ "${publish}" -eq 1 ]]; then
     }
     [[ "$(awk -F'\t' '$1 == "immutable" {print $2}' "${tmp}/release.meta")" == "1" ]] || {
         echo "publish: published release is not immutable; repository immutable releases are not enforced" >&2
-        echo "publish: deleting release ${release_id} and tag ${tag} so mutable bytes are not left published" >&2
+        echo "publish: deleting release ${release_id} so mutable bytes are not left published; keeping tag ${tag} as a reservation" >&2
         discard_mutable_release
         exit 1
     }

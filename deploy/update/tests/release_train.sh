@@ -14,6 +14,11 @@ fail() {
     exit 1
 }
 
+# The dispatcher is YAML, but its argument vector is the contract: without the `cut`
+# subcommand release.py exits at argparse before planning anything.
+grep -q -- "cut --operation" "${repo_root}/.github/workflows/release.yml" ||
+    fail "release.yml must invoke release.py cut"
+
 assert_eq() {
     [[ "$1" == "$2" ]] || fail "expected '$2', got '$1'"
 }
@@ -369,5 +374,27 @@ state = json.load(open(sys.argv[2], encoding="utf-8"))
 assert reconciled["tag"] == "v0.1.8", reconciled
 assert state["dispatches"][-1]["inputs"]["operation"] == "publish", state["dispatches"]
 PY
+
+# --- publish fails closed when more than one draft is active -----------------
+python3 - "${state}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+state = json.load(open(path, encoding="utf-8"))
+for tag in ("v0.1.9-beta.1", "v0.1.9-beta.2"):
+    state["releases"].append({
+        "id": 90 + len(state["releases"]),
+        "tag_name": tag,
+        "target_commitish": "a" * 40,
+        "draft": True,
+        "prerelease": True,
+    })
+json.dump(state, open(path, "w", encoding="utf-8"))
+PY
+if "${release_py[@]}" cut --channel beta --operation publish --offline >"${tmp}/multi.log" 2>&1; then
+    fail "publish accepted multiple active drafts"
+fi
+grep -q "more than one active draft candidate" "${tmp}/multi.log"
 
 echo "release train test passed"

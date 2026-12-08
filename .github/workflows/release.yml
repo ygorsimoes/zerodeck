@@ -43,7 +43,6 @@ defaults:
 
 jobs:
   cut:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -52,6 +51,11 @@ jobs:
     outputs:
       result: ${{ steps.cut.outputs.result }}
     steps:
+      - name: Require the reviewed main branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Release must be dispatched from refs/heads/main, not ${GITHUB_REF}" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -70,7 +74,7 @@ jobs:
           DISPATCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          args=(--repo "${GITHUB_REPOSITORY}" --root . --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
+          args=(--repo "${GITHUB_REPOSITORY}" --root . cut --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
           if [[ "${INPUT_OPERATION}" != "publish" ]]; then
             sha="${INPUT_SHA:-${DISPATCH_SHA}}"
             args+=(--sha "${sha}")

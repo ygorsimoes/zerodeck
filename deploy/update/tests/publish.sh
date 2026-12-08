@@ -426,8 +426,13 @@ if publish --publish >"${tmp}/mutable-published.log" 2>&1; then
     echo "error: a mutable published release was accepted" >&2
     exit 1
 fi
-grep -q "deleting release 42 and tag v1.2.3" "${tmp}/mutable-published.log" || {
+grep -q "deleting release 42" "${tmp}/mutable-published.log" || {
     echo "error: the mutable release was not deleted" >&2
+    cat "${tmp}/mutable-published.log" >&2
+    exit 1
+}
+grep -q "keeping tag v1.2.3" "${tmp}/mutable-published.log" || {
+    echo "error: the mutable release did not keep its version reservation" >&2
     cat "${tmp}/mutable-published.log" >&2
     exit 1
 }
@@ -435,8 +440,8 @@ grep -q "deleting release 42 and tag v1.2.3" "${tmp}/mutable-published.log" || {
     echo "error: the mutable release deletion was not requested" >&2
     exit 1
 }
-[[ "$(cat "${FAKE_GH_STATE}/deleted-tag" 2>/dev/null)" == "v1.2.3" ]] || {
-    echo "error: the mutable release tag deletion was not requested" >&2
+[[ ! -f "${FAKE_GH_STATE}/deleted-tag" ]] || {
+    echo "error: the mutable release deleted its tag instead of keeping the reservation" >&2
     exit 1
 }
 unset FAKE_IMMUTABLE_NOT_ENFORCED

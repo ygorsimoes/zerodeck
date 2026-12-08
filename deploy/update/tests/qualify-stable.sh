@@ -47,6 +47,10 @@ source_ref="${ZERODECK_QUALIFY_SOURCE_REF:-refs/heads/main}"
     echo "qualify-stable: invalid source ref: ${source_ref}" >&2
     exit 2
 }
+if [[ "${source_ref}" == refs/heads/main && " ${legacy_tags} " != *" ${tag} "* ]]; then
+    echo "qualify-stable: new releases must be qualified at refs/tags/${tag}; dispatch the workflow at the tag" >&2
+    exit 2
+fi
 
 # Downloads one release asset by name. A draft is only addressable by release ID, never by tag.
 download_asset() {

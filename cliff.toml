@@ -1,0 +1,45 @@
+[changelog]
+header = ""
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+{% for commit in commits %}
+* {{ commit.message | upper_first }}{% if commit.scope %} (`{{ commit.scope }}`){% endif %}{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/pull/{{ commit.github.pr_number }})){% endif %}{% if commit.github.pr_author %} — @{{ commit.github.pr_author }}{% endif %}
+{% endfor %}
+
+{% endfor %}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+filter_commits = true
+protect_breaking_commits = true
+split_commits = false
+sort_commits = "oldest"
+# Both real release tags and the local baseline reference created by release.py.
+tag_pattern = "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+commit_parsers = [
+    { message = "^feat\\(security", group = "🔐 Security" },
+    { message = "^fix\\(security", group = "🔐 Security" },
+    { message = "^feat", group = "✨ Features" },
+    { message = "^fix", group = "🐛 Bug Fixes" },
+    { message = "^perf", group = "⚡ Performance Improvements" },
+    { message = "^docs", group = "📚 Documentation" },
+    { message = "^revert", group = "⏪ Reverts" },
+    { message = "^refactor", group = "♻️ Code Refactoring", skip = true },
+    { message = "^style", group = "🎨 Styles", skip = true },
+    { message = "^chore", group = "🔧 Miscellaneous Chores", skip = true },
+    { message = "^test", group = "🧪 Tests", skip = true },
+    { message = "^build", group = "📦 Build System", skip = true },
+    { message = "^ci", group = "⚙️ Continuous Integration", skip = true },
+]
+
+[bump]
+# Pre-1.0 policy: feat -> patch, breaking -> minor. Post-1.0 falls back to
+# standard SemVer because the flags below only relax the zero-major case.
+features_always_bump_minor = false
+breaking_always_bump_major = false
+no_increment_regex = "^(chore|ci|docs|style|test|build|refactor)"

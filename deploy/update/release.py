@@ -1,0 +1,1177 @@
+#!/usr/bin/env python3
+"""Plan, cut and verify ZeroDeck releases without a release pull request.
+
+The release source of truth is the git tag plus the GitHub Release. release commits are
+buildable commits reachable only from their tag: nothing is pushed to `main`. A version can
+be reserved (a tag without a published release) and must never be reused.
+
+Subcommands:
+  plan       derive the version floor, bump, notes/changelog ranges and candidate state
+  cut        create the release commit/tag/draft and dispatch the pipeline
+  candidate  select the single active draft candidate
+  body       render/refresh the release body with the attached asset digests
+  assets     read dist/SHA256SUMS.txt into a JSON asset table
+  verify     check the requested operation's postconditions
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+BETA_TAG_RE = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.([1-9][0-9]*)$"
+)
+RELEASE_HEADING_RE = re.compile(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\]")
+CARGO_VERSION_RE = re.compile(r'^version = "([^"]+)" # x-release-please-version$', re.MULTILINE)
+LEGACY_TAGS = {"v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"}
+MARKERS = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "fuzz/Cargo.lock",
+    "Dockerfile",
+    "frontend/package.json",
+    "hosts/python/pyproject.toml",
+]
+
+
+class ReleaseError(RuntimeError):
+    """A release invariant was violated."""
+
+
+def die(message: str) -> int:
+    print(f"release: {message}", file=sys.stderr)
+    return 1
+
+
+def run(cmd: list[str], cwd: Path | None = None, input_text: str | None = None) -> str:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        input=input_text,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise ReleaseError(f"{' '.join(cmd)} failed: {detail}")
+    return proc.stdout
+
+
+def git(root: Path, *args: str) -> str:
+    return run(["git", "-C", str(root), *args])
+
+
+def git_show(root: Path, ref: str, path: str) -> str:
+    return git(root, "show", f"{ref}:{path}")
+
+
+def rev_parse(root: Path, ref: str) -> str:
+    return git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+
+def tag_exists(root: Path, tag: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def git_tags(root: Path) -> list[str]:
+    return [line.strip() for line in git(root, "tag", "--list").splitlines() if line.strip()]
+
+
+def parse_stable(value: str) -> tuple[int, int, int] | None:
+    match = SEMVER_RE.fullmatch(value)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def parse_tag(tag: str) -> tuple[str, tuple[int, int, int], int | None] | None:
+    stable = STABLE_TAG_RE.fullmatch(tag)
+    if stable:
+        return ("stable", tuple(int(part) for part in stable.groups()), None)  # type: ignore
+    beta = BETA_TAG_RE.fullmatch(tag)
+    if beta:
+        major, minor, patch, number = beta.groups()
+        return ("beta", (int(major), int(minor), int(patch)), int(number))
+    return None
+
+
+def version_text(parts: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in parts)
+
+
+def cargo_version(root: Path, ref: str) -> str:
+    try:
+        text = git_show(root, ref, "Cargo.toml")
+    except ReleaseError as error:
+        raise ReleaseError(f"cannot read Cargo.toml at {ref}: {error}") from error
+    match = CARGO_VERSION_RE.search(text)
+    if not match:
+        raise ReleaseError(f"{ref}:Cargo.toml has no x-release-please-version marker")
+    return match.group(1)
+
+
+def changelog_top(root: Path, ref: str) -> str | None:
+    try:
+        text = git_show(root, ref, "CHANGELOG.md")
+    except ReleaseError:
+        return None
+    for line in text.splitlines():
+        match = RELEASE_HEADING_RE.match(line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def gh_json(gh: str, repo: str, endpoint: str) -> object:
+    return json.loads(run([gh, "api", f"repos/{repo}/{endpoint}"]))
+
+
+def gh_optional_json(gh: str, repo: str, endpoint: str) -> object | None:
+    proc = subprocess.run(
+        [gh, "api", f"repos/{repo}/{endpoint}"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def releases(gh: str, repo: str) -> list[dict]:
+    payload = gh_json(gh, repo, "releases?per_page=100")
+    if not isinstance(payload, list):
+        raise ReleaseError("unexpected releases response")
+    return payload
+
+
+def release_tag(release: dict) -> str:
+    return str(release.get("tag_name") or "")
+
+
+def release_version(release: dict) -> tuple[int, int, int] | None:
+    parsed = parse_tag(release_tag(release))
+    return parsed[1] if parsed else None
+
+
+def latest_release(
+    items: list[dict], *, stable: bool
+) -> dict | None:
+    best: tuple[tuple[int, int, int], dict] | None = None
+    for item in items:
+        if item.get("draft"):
+            continue
+        if stable and item.get("prerelease"):
+            continue
+        version = release_version(item)
+        if version is None:
+            continue
+        if best is None or version > best[0]:
+            best = (version, item)
+    return best[1] if best else None
+
+
+def latest_beta(items: list[dict]) -> dict | None:
+    best: tuple[tuple[int, int, int, int], dict] | None = None
+    for item in items:
+        if item.get("draft"):
+            continue
+        parsed = parse_tag(release_tag(item))
+        if not parsed or parsed[0] != "beta":
+            continue
+        key = (*parsed[1], parsed[2] or 0)
+        if best is None or key > best[0]:
+            best = (key, item)
+    return best[1] if best else None
+
+
+def load_migration(root: Path) -> dict:
+    path = root / "deploy/update/release-migration.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise ReleaseError(
+            f"missing {path}; the migration baseline is required while main declares a version "
+            "that no tag has reserved"
+        ) from error
+    version = document.get("version")
+    sha = document.get("sha")
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+        raise ReleaseError(f"{path} has an invalid version")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ReleaseError(f"{path} has an invalid sha")
+    return document
+
+
+def is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def reachable_baseline(root: Path, ref: str, source: str) -> str:
+    """Return a commit that is an ancestor of source and represents the floor.
+
+    A release commit created by this train lives only on its tag. Its parent is the
+    main commit it was cut from, so the baseline for the next bump is that parent;
+    an older release commit that is on main is itself a valid baseline.
+    """
+    commit = rev_parse(root, ref)
+    if is_ancestor(root, commit, source):
+        return commit
+    parent = git(root, "rev-parse", f"{commit}^").strip()
+    if not is_ancestor(root, parent, source):
+        raise ReleaseError(f"baseline {ref} is not reachable from main")
+    return parent
+
+
+def validate_migration(root: Path, document: dict, declared: str, source: str) -> None:
+    sha = document["sha"]
+    if document["version"] != declared:
+        raise ReleaseError(
+            f"migration baseline declares {document['version']}, but main declares {declared}"
+        )
+    try:
+        rev_parse(root, sha)
+    except ReleaseError as error:
+        raise ReleaseError(f"migration baseline commit is missing: {sha}") from error
+    proc = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, source],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise ReleaseError(f"migration baseline {sha} is not an ancestor of {source}")
+    if cargo_version(root, sha) != declared:
+        raise ReleaseError(f"migration baseline {sha} does not declare {declared}")
+    top = changelog_top(root, sha)
+    if top != declared:
+        raise ReleaseError(
+            f"migration baseline {sha} has CHANGELOG top {top!r}, expected {declared!r}"
+        )
+
+
+def channel_tag(gh: str, repo: str, channel: str) -> str | None:
+    payload = gh_optional_json(gh, repo, f"contents/{channel}.json?ref=channels")
+    if not isinstance(payload, dict):
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    try:
+        document = json.loads(base64.b64decode(content))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    tag = document.get("tag")
+    return tag if isinstance(tag, str) else None
+
+
+def semver_from_cliff(value: str) -> str:
+    value = value.strip()
+    if value.startswith("zerodeck-baseline/"):
+        value = value.split("/", 1)[1]
+    value = value.removeprefix("v")
+    if not SEMVER_RE.fullmatch(value):
+        raise ReleaseError(f"git-cliff returned an unusable version: {value!r}")
+    return value
+
+
+def bumped_version(
+    root: Path,
+    source: str,
+    base_sha: str,
+    base_version: str,
+    *,
+    cliff: str,
+) -> str:
+    tmp = Path(tempfile.mkdtemp(prefix="zerodeck-bump-"))
+    try:
+        clone = tmp / "clone"
+        run(
+            [
+                "git",
+                "clone",
+                "--quiet",
+                "--no-tags",
+                "--no-hardlinks",
+                str(root),
+                str(clone),
+            ]
+        )
+        run(["git", "-C", str(clone), "checkout", "--quiet", source])
+        run(
+            [
+                "git",
+                "-C",
+                str(clone),
+                "tag",
+                "-a",
+                f"zerodeck-baseline/v{base_version}",
+                base_sha,
+                "-m",
+                "local release baseline",
+            ]
+        )
+        pattern = r"^(?:zerodeck-baseline/)?v[0-9]+\.[0-9]+\.[0-9]+$"
+        out = run(
+            [
+                cliff,
+                "--config",
+                str(root / "cliff.toml"),
+                "--workdir",
+                str(clone),
+                "--bumped-version",
+                "--tag-pattern",
+                pattern,
+            ]
+        )
+        return semver_from_cliff(out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def draft_source(gh: str, repo: str, draft: dict, root: Path) -> str | None:
+    tag = release_tag(draft)
+    refs = [tag] if tag else []
+    target = draft.get("target_commitish")
+    if isinstance(target, str) and re.fullmatch(r"[0-9a-f]{40}", target):
+        refs.append(target)
+    for ref in refs:
+        payload = gh_optional_json(gh, repo, f"commits/{ref}")
+        if not isinstance(payload, dict):
+            continue
+        commit = payload.get("sha")
+        parents = payload.get("parents") or []
+        if isinstance(commit, str) and parents:
+            return parents[0].get("sha")
+    if tag:
+        try:
+            return rev_parse(root, f"{tag}^")
+        except ReleaseError:
+            return None
+    return None
+
+
+def compute_plan(
+    root: Path,
+    repo: str,
+    channel: str,
+    source: str,
+    *,
+    gh: str,
+    cliff: str,
+    explicit_version: str | None = None,
+) -> dict:
+    if channel not in ("beta", "stable"):
+        raise ReleaseError("--channel must be beta or stable")
+    if not re.fullmatch(r"[0-9a-f]{40}", source):
+        raise ReleaseError("--sha must be a full 40-character commit")
+    proc = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", source, "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise ReleaseError("the release source must be on main")
+
+    declared = cargo_version(root, source)
+    tags = git_tags(root)
+    stable_tags: dict[str, tuple[int, int, int]] = {}
+    beta_tags: dict[str, dict[int, str]] = {}
+    for tag in tags:
+        parsed = parse_tag(tag)
+        if not parsed:
+            continue
+        kind, parts, number = parsed
+        version = version_text(parts)
+        if kind == "stable":
+            stable_tags[version] = parts
+        else:
+            beta_tags.setdefault(version, {})[number or 0] = tag
+
+    published = releases(gh, repo)
+    published_stable = latest_release(published, stable=True)
+    published_beta = latest_beta(published)
+    drafts = [item for item in published if item.get("draft")]
+    published_stable_version = (
+        version_text(release_version(published_stable)) if published_stable else None
+    )
+    beta_base_versions = {
+        version_text(release_version(item))
+        for item in published
+        if not item.get("draft") and item.get("prerelease") and release_version(item)
+    }
+    beta_base_versions.update(beta_tags)
+
+    stable_floor_candidates = [declared, *stable_tags]
+    if published_stable_version:
+        stable_floor_candidates.append(published_stable_version)
+    stable_floor = max(
+        stable_floor_candidates, key=lambda value: parse_stable(value) or (0, 0, 0)
+    )
+
+    beta_base = (
+        max(beta_base_versions, key=lambda value: parse_stable(value) or (0, 0, 0))
+        if beta_base_versions
+        else None
+    )
+    floor = stable_floor
+    if beta_base and (parse_stable(beta_base) or (0, 0, 0)) > (
+        parse_stable(floor) or (0, 0, 0)
+    ):
+        floor = beta_base
+
+    if stable_floor in stable_tags:
+        changelog_base_ref = rev_parse(root, f"v{stable_floor}")
+        version_base_sha = reachable_baseline(root, f"v{stable_floor}", source)
+    elif stable_floor == declared:
+        migration = load_migration(root)
+        validate_migration(root, migration, declared, source)
+        version_base_sha = migration["sha"]
+        changelog_base_ref = migration["sha"]
+    else:
+        raise ReleaseError(f"no commit establishes the stable floor {stable_floor}")
+
+    next_stable = bumped_version(
+        root,
+        source,
+        version_base_sha,
+        stable_floor,
+        cliff=cliff,
+    )
+    next_stable_parts = parse_stable(next_stable)
+    floor_parts = parse_stable(floor) or (0, 0, 0)
+    if next_stable_parts is None or next_stable_parts < floor_parts:
+        next_stable = version_text(floor_parts)
+    if parse_stable(next_stable) == parse_stable(stable_floor):
+        raise ReleaseError(
+            f"no releasable commits since {stable_floor}; refusing to cut an empty release"
+        )
+
+    previous_stable_tag = release_tag(published_stable) if published_stable else None
+    previous_stable_source = (
+        rev_parse(root, previous_stable_tag) if previous_stable_tag else None
+    )
+    notes_release = (
+        published_stable if channel == "stable" else latest_release(published, stable=False)
+    )
+    if notes_release and release_tag(notes_release):
+        notes_base_sha = rev_parse(root, release_tag(notes_release))
+        notes_base_tag = release_tag(notes_release)
+    else:
+        notes_base_sha = git(root, "rev-list", "--max-parents=0", source).splitlines()[0].strip()
+        notes_base_tag = None
+
+    if channel == "stable":
+        version = explicit_version or next_stable
+        if not SEMVER_RE.fullmatch(version):
+            raise ReleaseError("an explicit stable version must be X.Y.Z")
+        if version != next_stable:
+            raise ReleaseError(
+                f"explicit version {version} disagrees with the derived version {next_stable}"
+            )
+        tag = f"v{version}"
+    else:
+        base_parts = parse_stable(next_stable)
+        if base_parts is None:
+            raise ReleaseError(f"invalid beta base {next_stable}")
+        reserved = beta_tags.get(next_stable, {})
+        next_number = max(reserved, default=0) + 1
+        version = explicit_version or f"{next_stable}-beta.{next_number}"
+        match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)-beta\.([1-9][0-9]*)", version)
+        if not match or match.group(1) != next_stable:
+            raise ReleaseError(
+                f"an explicit beta version must be {next_stable}-beta.N, got {version}"
+            )
+        number = int(match.group(2))
+        if number < next_number and f"v{version}" not in {
+            tag for tag in tags if parse_tag(tag)
+        }:
+            raise ReleaseError(f"beta number {number} is already reserved")
+        tag = f"v{version}"
+
+    active = None
+    blocker = None
+    published_tags = {release_tag(item) for item in published if not item.get("draft")}
+    if tag in published_tags:
+        blocker = f"tag {tag} is already published and immutable"
+    if len(drafts) > 1:
+        blocker = (
+            "more than one active draft candidate: "
+            + ", ".join(release_tag(item) for item in drafts)
+            + "; publish or abandon them before a new cut"
+        )
+    else:
+        for draft in drafts:
+            draft_tag = release_tag(draft)
+            draft_source_sha = draft_source(gh, repo, draft, root)
+            resumable = bool(
+                draft_source_sha == source
+                and draft.get("prerelease") == (channel == "beta")
+            )
+            active = {
+                "id": draft.get("id"),
+                "tag": draft_tag,
+                "source": draft_source_sha,
+                "resumable": resumable,
+            }
+            if resumable:
+                version = draft_tag.removeprefix("v")
+                tag = draft_tag
+            else:
+                blocker = (
+                    f"draft {draft_tag} is already active; publish it or abandon it "
+                    "before a new cut"
+                )
+            break
+
+    if not blocker:
+        latest_channel_release = (
+            published_stable if channel == "stable" else latest_release(published, stable=False)
+        )
+        selected = channel_tag(gh, repo, channel)
+        if (
+            latest_channel_release
+            and selected
+            and release_tag(latest_channel_release) != selected
+        ):
+            blocker = (
+                f"the {channel} channel still selects {selected}, not "
+                f"{release_tag(latest_channel_release)}; run publish to reconcile"
+            )
+
+    return {
+        "schema": 1,
+        "channel": channel,
+        "source_sha": source,
+        "version_floor": floor,
+        "stable_floor": stable_floor,
+        "version_base_sha": version_base_sha,
+        "version": version,
+        "tag": tag,
+        "next_stable": next_stable,
+        "previous_stable_tag": previous_stable_tag,
+        "previous_stable_source_sha": previous_stable_source,
+        "notes_base_sha": notes_base_sha,
+        "notes_base_tag": notes_base_tag,
+        "changelog_base_ref": changelog_base_ref,
+        "reserved_beta": max(beta_tags.get(next_stable, {}), default=0),
+        "active_draft": active,
+        "blocked_reason": blocker,
+    }
+
+
+def cliff_output(
+    root: Path,
+    clone: Path,
+    source: str,
+    base: str,
+    tag: str,
+    *,
+    cliff: str,
+    body_file: Path | None = None,
+    offline: bool,
+    repo: str,
+) -> str:
+    cmd = [
+        cliff,
+        "--config",
+        str(root / "cliff.toml"),
+        "--workdir",
+        str(clone),
+        f"{base}..{source}",
+        "--tag",
+        tag,
+    ]
+    if body_file:
+        cmd.extend(["--body-file", str(body_file), "--strip", "all"])
+    if offline:
+        cmd.append("--offline")
+    else:
+        cmd.extend(["--github-repo", repo])
+    return run(cmd).strip()
+
+
+def read_highlights(root: Path, source: str, version: str) -> str:
+    for path in (f"docs/releases/{version}.md", f"docs/releases/{version.split('-', 1)[0]}.md"):
+        try:
+            return git_show(root, source, path).strip()
+        except ReleaseError:
+            continue
+    return ""
+
+
+def compose_body(
+    *,
+    channel: str,
+    repo: str,
+    version: str,
+    tag: str,
+    source: str,
+    previous_tag: str | None,
+    notes_base_tag: str | None,
+    changes: str,
+    highlights: str,
+) -> str:
+    owner_repo = repo
+    compare = (
+        f"https://github.com/{owner_repo}/compare/"
+        f"{previous_tag or source}...{tag}"
+    )
+    if channel == "stable":
+        header = (
+            f"# ZeroDeck {tag}\n\n"
+            f"`Stable` · {datetime.date.today().isoformat()} · [Full changelog]({compare}) · "
+            f"[Compare]({compare})\n"
+        )
+        update = (
+            "## ⬆️ Update\n\n"
+            "```bash\nsudo zerodeckctl update --apply\n```\n\n"
+            "Stable follows the signed `stable` channel; rollback stays offline.\n"
+        )
+        warning = ""
+    else:
+        header = (
+            f"# 🧪 ZeroDeck {tag}\n\n"
+            f"`Pre-release` · Testing · base {version.split('-', 1)[0]} · "
+            f"previous {previous_tag or 'none'}\n"
+        )
+        warning = (
+            "> ⚠️ This is a Beta. It is not a Stable release, never moves the Stable channel, "
+            "and is not recommended for daily use.\n\n"
+        )
+        update = (
+            "## 🧪 Opt in\n\n"
+            "```bash\ninstall.sh --channel testing\n"
+            "sudo zerodeckctl upgrade --channel testing\n```\n"
+        )
+    parts = [header, warning]
+    if highlights:
+        parts.extend(["## ✨ Highlights\n", highlights, ""])
+    if changes:
+        parts.extend([changes, ""])
+    parts.extend(
+        [
+            "## 📦 Assets\n",
+            "<!-- zerodeck-assets -->",
+            "",
+            update,
+            "## ✅ Verification\n",
+            "- Immutable GitHub Release with build provenance attestations.",
+            "- Packaged-archive tests and the VM gate on the exact draft bytes.",
+            f"- Qualification profile: `{'full' if channel == 'stable' else 'pr'}`.",
+            "",
+            "## 👥 Contributors\n",
+            "See the commit authors and pull requests above.",
+            "",
+        ]
+    )
+    return "\n".join(parts).replace("\n\n\n", "\n\n").rstrip() + "\n"
+
+
+def changelog_entry(
+    *,
+    repo: str,
+    version: str,
+    previous_ref: str,
+    sections: str,
+) -> str:
+    compare = f"https://github.com/{repo}/compare/{previous_ref}...v{version}"
+    return (
+        f"## [{version}]({compare}) ({datetime.date.today().isoformat()})\n\n"
+        f"{sections}\n"
+    )
+
+
+def prepend_changelog(base: str, entry: str) -> str:
+    lines = base.splitlines()
+    if lines and lines[0].startswith("# Changelog"):
+        header = lines[0] + "\n\n"
+        rest = "\n".join(lines[1:]).lstrip("\n")
+    else:
+        header = "# Changelog\n\n"
+        rest = base.lstrip("\n")
+    return header + entry.rstrip() + "\n\n" + rest
+
+
+def find_draft(gh: str, repo: str, *, tag: str | None, channel: str | None) -> dict:
+    drafts = [item for item in releases(gh, repo) if item.get("draft")]
+    if tag:
+        drafts = [item for item in drafts if release_tag(item) == tag]
+    if channel:
+        drafts = [
+            item
+            for item in drafts
+            if bool(item.get("prerelease")) == (channel == "beta")
+        ]
+    if not drafts:
+        raise ReleaseError("no active draft candidate was found")
+    if len(drafts) > 1:
+        names = ", ".join(release_tag(item) for item in drafts)
+        raise ReleaseError(f"more than one active draft candidate: {names}")
+    return drafts[0]
+
+
+def dispatch(
+    gh: str,
+    repo: str,
+    *,
+    tag: str,
+    release_id: int,
+    channel: str,
+    operation: str,
+) -> dict:
+    payload = {
+        "ref": tag,
+        "inputs": {
+            "tag": tag,
+            "release_id": str(release_id),
+            "channel": channel,
+            "operation": operation,
+        },
+        "return_run_details": True,
+    }
+    proc = subprocess.run(
+        [
+            gh,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/actions/workflows/release-pipeline.yml/dispatches",
+            "--input",
+            "-",
+        ],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise ReleaseError(f"workflow dispatch failed: {(proc.stderr or proc.stdout).strip()}")
+    if proc.stdout.strip():
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    source = args.sha or git(root, "rev-parse", "origin/main").strip()
+    plan = compute_plan(
+        root,
+        args.repo,
+        args.channel,
+        source,
+        gh=args.gh,
+        cliff=args.cliff,
+        explicit_version=args.version,
+    )
+    output = json.dumps(plan, indent=2) + "\n"
+    if args.output:
+        Path(args.output).write_text(output, encoding="utf-8")
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+def cmd_candidate(args: argparse.Namespace) -> int:
+    draft = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
+    tag = release_tag(draft)
+    root = Path(args.root).resolve()
+    try:
+        source = rev_parse(root, f"{tag}^")
+    except ReleaseError:
+        source = None
+    payload = {
+        "id": draft.get("id"),
+        "tag": tag,
+        "version": tag.removeprefix("v"),
+        "channel": "beta" if draft.get("prerelease") else "stable",
+        "source_sha": source,
+        "draft": True,
+    }
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
+def cmd_assets(args: argparse.Namespace) -> int:
+    dist = Path(args.dist)
+    names = [
+        "zerodeck-{tag}-linux-x86_64.tar.gz",
+        "zerodeck-{tag}-linux-x86_64.managed.tar.gz",
+        "install.sh",
+        "install.sh.sha256",
+        "ZeroDeck-Install.desktop",
+        "zerodeck-install-linux-x86_64",
+        "SHA256SUMS.txt",
+    ]
+    result = {}
+    for pattern in names:
+        name = pattern.format(tag=args.tag)
+        path = dist / name
+        if not path.is_file():
+            if name == "SHA256SUMS.txt":
+                continue
+            raise ReleaseError(f"missing release asset: {path}")
+        import hashlib
+
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        result[name] = {"sha256": digest, "size": path.stat().st_size}
+    Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_body(args: argparse.Namespace) -> int:
+    body = Path(args.input).read_text(encoding="utf-8")
+    assets = json.loads(Path(args.assets).read_text(encoding="utf-8")) if args.assets else {}
+    rows = ["| Asset | Size | SHA-256 |", "|---|---|---|"]
+    for name in sorted(assets):
+        item = assets[name]
+        rows.append(f"| `{name}` | {item['size']} | `{item['sha256']}` |")
+    table = "\n".join(rows) if assets else "_Assets are attached by CI._"
+    body = body.replace("<!-- zerodeck-assets -->", table)
+    Path(args.output).write_text(body.rstrip() + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    release = None
+    if args.release_id:
+        release = gh_optional_json(args.gh, args.repo, f"releases/{args.release_id}")
+    if not isinstance(release, dict):
+        release = gh_optional_json(args.gh, args.repo, f"releases/tags/{args.tag}")
+    if not isinstance(release, dict):
+        for item in releases(args.gh, args.repo):
+            if release_tag(item) == args.tag:
+                release = item
+                break
+    if not isinstance(release, dict):
+        raise ReleaseError(f"release {args.tag} not found")
+    published = not release.get("draft")
+    immutable = bool(release.get("immutable"))
+    if args.operation in ("release", "publish") and (not published or not immutable):
+        raise ReleaseError(
+            f"release {args.tag} is not published and immutable "
+            f"(draft={release.get('draft')}, immutable={release.get('immutable')})"
+        )
+    if args.operation == "prepare":
+        if published:
+            raise ReleaseError(f"prepare left {args.tag} published")
+        names = {asset.get("name") for asset in release.get("assets", [])}
+        if "candidate.json" not in names:
+            raise ReleaseError(f"prepare left {args.tag} without candidate.json")
+    if args.operation in ("release", "publish"):
+        selected = channel_tag(args.gh, args.repo, args.channel)
+        if selected != args.tag:
+            raise ReleaseError(
+                f"the {args.channel} channel selects {selected}, expected {args.tag}"
+            )
+    print(
+        f"release: {args.tag} satisfies {args.operation} postconditions "
+        f"(draft={release.get('draft')}, immutable={release.get('immutable')})"
+    )
+    return 0
+
+
+def cmd_cut(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if args.operation == "publish":
+        draft = find_draft(args.gh, args.repo, tag=args.tag, channel=args.channel)
+        tag = release_tag(draft)
+        info = dispatch(
+            args.gh,
+            args.repo,
+            tag=tag,
+            release_id=int(draft["id"]),
+            channel=args.channel,
+            operation="publish",
+        )
+        sys.stdout.write(json.dumps({"tag": tag, "release_id": draft["id"], **info}) + "\n")
+        return 0
+
+    source = args.sha or git(root, "rev-parse", "origin/main").strip()
+    plan = compute_plan(
+        root,
+        args.repo,
+        args.channel,
+        source,
+        gh=args.gh,
+        cliff=args.cliff,
+        explicit_version=args.version,
+    )
+    if plan.get("blocked_reason"):
+        raise ReleaseError(str(plan["blocked_reason"]))
+    tag = plan["tag"]
+    version = plan["version"]
+    if plan.get("active_draft") and plan["active_draft"].get("resumable"):
+        draft = plan["active_draft"]
+        info = dispatch(
+            args.gh,
+            args.repo,
+            tag=tag,
+            release_id=int(draft["id"]),
+            channel=args.channel,
+            operation=args.operation,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "tag": tag,
+                    "version": version,
+                    "release_id": draft["id"],
+                    "resumed": True,
+                    **info,
+                }
+            )
+            + "\n"
+        )
+        return 0
+
+    tmp = Path(tempfile.mkdtemp(prefix="zerodeck-cut-"))
+    try:
+        clone = tmp / "clone"
+        run(["git", "clone", "--quiet", str(root), str(clone)])
+        run(["git", "-C", str(clone), "checkout", "--quiet", source])
+        run(
+            [
+                "bash",
+                str(root / "deploy/update/bump-release-version.sh"),
+                str(clone),
+                version,
+            ]
+        )
+        if args.channel == "stable":
+            base_changelog = git_show(root, plan["changelog_base_ref"], "CHANGELOG.md")
+            top = changelog_top(root, plan["changelog_base_ref"])
+            previous_ref = (
+                f"v{top}"
+                if top and tag_exists(root, f"v{top}")
+                else plan["changelog_base_ref"]
+            )
+            sections = cliff_output(
+                root,
+                clone,
+                source,
+                plan["version_base_sha"],
+                tag,
+                cliff=args.cliff,
+                offline=args.offline,
+                repo=args.repo,
+            )
+            entry = changelog_entry(
+                repo=args.repo,
+                version=version,
+                previous_ref=previous_ref,
+                sections=sections,
+            )
+            (clone / "CHANGELOG.md").write_text(
+                prepend_changelog(base_changelog, entry), encoding="utf-8"
+            )
+        changes = cliff_output(
+            root,
+            clone,
+            source,
+            plan["notes_base_sha"],
+            tag,
+            cliff=args.cliff,
+            body_file=root / "deploy/update/release-notes/body.md.tera",
+            offline=args.offline,
+            repo=args.repo,
+        )
+        highlights = read_highlights(root, source, version)
+        body = compose_body(
+            channel=args.channel,
+            repo=args.repo,
+            version=version,
+            tag=tag,
+            source=source,
+            previous_tag=plan["notes_base_tag"],
+            notes_base_tag=plan["notes_base_tag"],
+            changes=changes,
+            highlights=highlights,
+        )
+        allowed = set(MARKERS)
+        if args.channel == "stable":
+            allowed.add("CHANGELOG.md")
+        changed = {
+            line.strip()
+            for line in git(clone, "diff", "--name-only").splitlines()
+            if line.strip()
+        }
+        if changed != allowed:
+            raise ReleaseError(
+                "the release commit changed unexpected files: "
+                + ", ".join(sorted(changed))
+            )
+        run(["git", "-C", str(clone), "add", *sorted(allowed)])
+        run(
+            [
+                "git",
+                "-C",
+                str(clone),
+                "-c",
+                "user.name=github-actions[bot]",
+                "-c",
+                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "commit",
+                "--quiet",
+                "-m",
+                f"chore(release): cut {tag}",
+                "-m",
+                "Generated by release.py: version markers, lockfiles and changelog only.",
+            ]
+        )
+        commit = git(clone, "rev-parse", "HEAD").strip()
+        run(["git", "-C", str(clone), "tag", "-a", tag, "-m", f"ZeroDeck {version}"])
+        remote = git(root, "remote", "get-url", "origin").strip()
+        push = ["git", "-C", str(clone), "push", "--quiet", "--atomic", remote, f"refs/tags/{tag}"]
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token and remote.startswith("https://github.com/"):
+            auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            push = [
+                "git",
+                "-C",
+                str(clone),
+                "-c",
+                f"http.extraheader=AUTHORIZATION: basic {auth}",
+                "push",
+                "--quiet",
+                "--atomic",
+                remote,
+                f"refs/tags/{tag}",
+            ]
+        run(push)
+        body_file = tmp / "release-body.md"
+        body_file.write_text(body, encoding="utf-8")
+        release_payload = {
+            "tag_name": tag,
+            "target_commitish": commit,
+            "name": tag,
+            "body": body,
+            "draft": True,
+            "prerelease": args.channel == "beta",
+        }
+        created = json.loads(
+            run(
+                [
+                    args.gh,
+                    "api",
+                    "--method",
+                    "POST",
+                    f"repos/{args.repo}/releases",
+                    "--input",
+                    "-",
+                ],
+                input_text=json.dumps(release_payload),
+            )
+        )
+        release_id = created.get("id")
+        if not isinstance(release_id, int):
+            raise ReleaseError("draft creation returned no numeric release id")
+        info = dispatch(
+            args.gh,
+            args.repo,
+            tag=tag,
+            release_id=release_id,
+            channel=args.channel,
+            operation=args.operation,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "tag": tag,
+                    "version": version,
+                    "release_id": release_id,
+                    "source_sha": source,
+                    "resumed": False,
+                    **info,
+                }
+            )
+            + "\n"
+        )
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--gh", default=os.environ.get("GH_BIN", "gh"))
+    parser.add_argument("--cliff", default=os.environ.get("GIT_CLIFF_BIN", "git-cliff"))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    plan = sub.add_parser("plan")
+    plan.add_argument("--channel", required=True, choices=["beta", "stable"])
+    plan.add_argument("--sha")
+    plan.add_argument("--version")
+    plan.add_argument("--output")
+    plan.set_defaults(func=cmd_plan)
+
+    candidate = sub.add_parser("candidate")
+    candidate.add_argument("--channel", choices=["beta", "stable"])
+    candidate.add_argument("--tag")
+    candidate.set_defaults(func=cmd_candidate)
+
+    cut = sub.add_parser("cut")
+    cut.add_argument("--channel", required=True, choices=["beta", "stable"])
+    cut.add_argument("--operation", required=True, choices=["release", "prepare", "publish"])
+    cut.add_argument("--sha")
+    cut.add_argument("--version")
+    cut.add_argument("--tag")
+    cut.add_argument("--offline", action="store_true")
+    cut.set_defaults(func=cmd_cut)
+
+    assets = sub.add_parser("assets")
+    assets.add_argument("--dist", required=True)
+    assets.add_argument("--tag", required=True)
+    assets.add_argument("--output", required=True)
+    assets.set_defaults(func=cmd_assets)
+
+    body = sub.add_parser("body")
+    body.add_argument("--input", required=True)
+    body.add_argument("--assets")
+    body.add_argument("--output", required=True)
+    body.set_defaults(func=cmd_body)
+
+    verify = sub.add_parser("verify")
+    verify.add_argument("--channel", required=True, choices=["beta", "stable"])
+    verify.add_argument("--operation", required=True, choices=["release", "prepare", "publish"])
+    verify.add_argument("--tag", required=True)
+    verify.add_argument("--release-id")
+    verify.set_defaults(func=cmd_verify)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ReleaseError as error:
+        return die(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

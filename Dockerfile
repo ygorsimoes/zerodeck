@@ -28,6 +28,9 @@ ARG CARGO_LLVM_COV_SHA256_ARM64=dab1bfd1f25f7fcd3d6fc6abf9d71b40217a7a103e1da88c
 ARG JUST_VERSION=1.59.0
 ARG JUST_SHA256_AMD64=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
 ARG JUST_SHA256_ARM64=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d
+ARG GIT_CLIFF_VERSION=2.14.2
+ARG GIT_CLIFF_SHA256_AMD64=24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4
+ARG GIT_CLIFF_SHA256_ARM64=69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69
 ARG PNPM_VERSION
 ARG PYRIGHT_VERSION=1.1.414
 ARG RUFF_VERSION=0.17.6
@@ -59,11 +62,11 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_DOWNLOADS=never \
     uv tool install "ruff==${RUFF_VERSION}"
 
-# Prebuilt cargo-deny, cargo-llvm-cov and just, verified against SHA-256 digests pinned in this
-# file (fail closed).
+# Prebuilt cargo-deny, cargo-llvm-cov, just and git-cliff, verified against SHA-256 digests
+# pinned in this file (fail closed).
 RUN case "${TARGETARCH:-amd64}" in \
-        amd64) triple="x86_64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_AMD64}"; just_sha="${JUST_SHA256_AMD64}"; cov_sha="${CARGO_LLVM_COV_SHA256_AMD64}" ;; \
-        arm64) triple="aarch64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_ARM64}"; just_sha="${JUST_SHA256_ARM64}"; cov_sha="${CARGO_LLVM_COV_SHA256_ARM64}" ;; \
+        amd64) triple="x86_64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_AMD64}"; just_sha="${JUST_SHA256_AMD64}"; cov_sha="${CARGO_LLVM_COV_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}" ;; \
+        arm64) triple="aarch64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_ARM64}"; just_sha="${JUST_SHA256_ARM64}"; cov_sha="${CARGO_LLVM_COV_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
@@ -80,8 +83,14 @@ RUN case "${TARGETARCH:-amd64}" in \
         "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-${triple}.tar.gz" \
     && echo "${cov_sha}  ${tmp}/llvm-cov.tar.gz" | sha256sum -c - \
     && tar -xzf "${tmp}/llvm-cov.tar.gz" -C /usr/local/bin cargo-llvm-cov \
+    && curl -fsSL -o "${tmp}/git-cliff.tar.gz" \
+        "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-${triple/unknown-linux-musl/unknown-linux-gnu}.tar.gz" \
+    && echo "${cliff_sha}  ${tmp}/git-cliff.tar.gz" | sha256sum -c - \
+    && tar -xzf "${tmp}/git-cliff.tar.gz" -C /usr/local/bin --strip-components=1 \
+        "git-cliff-${GIT_CLIFF_VERSION}/git-cliff" \
     && rm -rf "${tmp}" \
-    && cargo deny --version && cargo llvm-cov --version && just --version && ruff --version && pyright --version && pnpm --version
+    && cargo deny --version && cargo llvm-cov --version && just --version && git-cliff --version \
+    && ruff --version && pyright --version && pnpm --version
 
 # Day-to-day development image: `just <recipe>` runs here (see compose.yaml `dev`). The user takes
 # the host UID/GID so files written into the bind-mounted checkout keep the right owner.

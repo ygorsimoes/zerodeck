@@ -1,0 +1,5 @@
+{
+  "version": "0.1.7",
+  "sha": "9e5c9477436109c601a613c5243d1587229091e5",
+  "reason": "0.1.5-0.1.7 were reserved by Release Please but never published; 0.1.7 is the version floor and this commit is the changelog baseline."
+}

@@ -1,19 +1,19 @@
 {
   "schema": 1,
   "channel": "testing",
-  "sequence": 1796740786,
-  "expires": 1804516813,
-  "version": "0.1.4",
-  "build_id": "v0.1.4-915e1b8b8c8d01b18b946b567048d7257d83b3c0",
-  "tag": "v0.1.4",
+  "sequence": 1796765238,
+  "expires": 1804541274,
+  "version": "0.1.8-beta.3",
+  "build_id": "v0.1.8-beta.3-f1114e12f378e3ba0d287145354ad5450ab9263c",
+  "tag": "v0.1.8-beta.3",
   "manual": {
-    "name": "zerodeck-v0.1.4-linux-x86_64.tar.gz",
-    "digest": "b1c3df792dbfd043d14f03b01dbda11c724e669046baaace95a0766592df6f89",
-    "size": 9104655
+    "name": "zerodeck-v0.1.8-beta.3-linux-x86_64.tar.gz",
+    "digest": "11cabdcc6acce96365f310975a45d3d4bf9829e0c78f6c43ad554ccf4ff131d3",
+    "size": 9228696
   },
   "managed": {
-    "name": "zerodeck-v0.1.4-linux-x86_64.managed.tar.gz",
-    "digest": "caafbfbba8428131b26852dbf1fcfb48946251f00cb7f0b75d116d710e428279",
-    "size": 4772857
+    "name": "zerodeck-v0.1.8-beta.3-linux-x86_64.managed.tar.gz",
+    "digest": "3ee267139455e0927abc4cd94860bf0965b7ec89730cb16e345b2eecaf1621c0",
+    "size": 4862864
   }
 }

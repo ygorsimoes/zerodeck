@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "tag": "v0.1.8-beta.3",
+  "version": "0.1.8-beta.3",
+  "build_id": "v0.1.8-beta.3-f1114e12f378e3ba0d287145354ad5450ab9263c",
+  "source_sha": "f1114e12f378e3ba0d287145354ad5450ab9263c",
+  "expires": 1812317276,
+  "sequence": 1796765276,
+  "manual": {
+    "name": "zerodeck-v0.1.8-beta.3-linux-x86_64.tar.gz",
+    "digest": "11cabdcc6acce96365f310975a45d3d4bf9829e0c78f6c43ad554ccf4ff131d3",
+    "size": 9228696
+  },
+  "managed": {
+    "name": "zerodeck-v0.1.8-beta.3-linux-x86_64.managed.tar.gz",
+    "digest": "3ee267139455e0927abc4cd94860bf0965b7ec89730cb16e345b2eecaf1621c0",
+    "size": 4862864
+  },
+  "installer": {
+    "name": "install.sh",
+    "digest": "bcf5d7d4223523d36c76e64fc2d1569582c7f74c4556972c5671e25517b79930",
+    "size": 54964
+  },
+  "launcher": {
+    "name": "ZeroDeck-Install.desktop",
+    "digest": "825cb1beb78be7720fcceb85c5c64305655f5f5ca9bb5aa971b3a0b4bf576605",
+    "size": 1078
+  },
+  "helper": {
+    "name": "zerodeck-install-linux-x86_64",
+    "digest": "485238cdd147b6ef48c34ba0983f8d298396c4bc387e7b199cf1f4ea49b18b49",
+    "size": 1226640
+  }
+}

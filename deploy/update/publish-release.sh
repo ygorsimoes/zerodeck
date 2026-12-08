@@ -13,18 +13,23 @@ tag=""
 dist=""
 publish=0
 prerelease=0
+from_draft=0
+body=""
+profile=""
+source_sha=""
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 gh_bin="${GH_BIN:-gh}"
 curl_bin="${CURL_BIN:-curl}"
 
 usage() {
     cat >&2 <<'EOF'
 usage: publish-release.sh --repo <owner/repo> --release-id <id> --tag <tag> --dist <dir>
-                          [--publish] [--prerelease] [--gh <path>] [--curl <path>]
-
-The release must already exist as a draft (created by Release Please or the Beta workflow). A retry
-targets the same release ID; a published release is only ever verified, never rewritten. Do not use
-a tag for draft lookup. `--prerelease` publishes a `-beta.N` tag as a GitHub prerelease (never
-`latest`); a Stable tag must publish without it.
+                          [--publish] [--prerelease] [--from-draft] [--body <file>]
+                          [--profile pr|full --source-sha <sha>]
+                          [--gh <path>] [--curl <path>]
+...
+Publishing requires IMMUTABLE_RELEASES_CONFIRMED=1 from the isolated policy step.
+`--profile` verifies build provenance and the VM qualification of the exact bytes before publish.
 EOF
     exit 2
 }
@@ -37,6 +42,10 @@ while [[ $# -gt 0 ]]; do
         --dist) dist="${2:-}"; shift 2 ;;
         --publish) publish=1; shift ;;
         --prerelease) prerelease=1; shift ;;
+        --from-draft) from_draft=1; shift ;;
+        --body) body="${2:-}"; shift 2 ;;
+        --profile) profile="${2:-}"; shift 2 ;;
+        --source-sha) source_sha="${2:-}"; shift 2 ;;
         --gh) gh_bin="${2:-}"; shift 2 ;;
         --curl) curl_bin="${2:-}"; shift 2 ;;
         --help|-h) usage ;;
@@ -46,6 +55,15 @@ done
 [[ -n "${repo}" && -n "${release_id}" && -n "${tag}" && -n "${dist}" ]] || usage
 [[ "${release_id}" =~ ^[0-9]+$ ]] || { echo "publish: --release-id must be numeric" >&2; exit 1; }
 [[ -d "${dist}" ]] || { echo "publish: dist directory not found: ${dist}" >&2; exit 1; }
+[[ -z "${body}" || -f "${body}" ]] || { echo "publish: body file not found: ${body}" >&2; exit 1; }
+[[ -z "${profile}" || "${profile}" == pr || "${profile}" == full ]] || {
+    echo "publish: --profile must be pr or full" >&2
+    exit 2
+}
+[[ -z "${profile}" || "${source_sha}" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "publish: --profile needs --source-sha" >&2
+    exit 2
+}
 version="${tag#v}"
 is_prerelease=0
 [[ "${version}" == *-* ]] && is_prerelease=1
@@ -69,11 +87,11 @@ curl_bin="$(command -v -- "${curl_bin}")" || { echo "publish: curl executable no
 manual="zerodeck-${tag}-linux-x86_64.tar.gz"
 managed="zerodeck-${tag}-linux-x86_64.managed.tar.gz"
 checksums="SHA256SUMS.txt"
-assets=("${manual}" "${managed}" "${checksums}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" "zerodeck-install-linux-x86_64")
+manifest="candidate.json"
+assets=("${manual}" "${managed}" "${checksums}" "${manifest}" "install.sh" "install.sh.sha256" "ZeroDeck-Install.desktop" "zerodeck-install-linux-x86_64")
 checksum_assets=()
 for asset in "${assets[@]}"; do
-    [[ "${asset}" == "${checksums}" ]] || checksum_assets+=("${asset}")
-    [[ -f "${dist}/${asset}" ]] || { echo "publish: missing release asset: ${dist}/${asset}" >&2; exit 1; }
+    [[ "${asset}" == "${checksums}" || "${asset}" == "${manifest}" ]] || checksum_assets+=("${asset}")
 done
 
 sha256_file() {
@@ -89,7 +107,13 @@ PY
     fi
 }
 
-python3 - "${dist}/${checksums}" "${checksum_assets[@]}" <<'PY'
+validate_dist() {
+    local asset
+    for asset in "${assets[@]}"; do
+        [[ -f "${dist}/${asset}" ]] || { echo "publish: missing release asset: ${dist}/${asset}" >&2; return 1; }
+    done
+
+    python3 - "${dist}/${checksums}" "${checksum_assets[@]}" <<'PY'
 import hashlib
 import re
 import sys
@@ -119,9 +143,9 @@ for name in expected:
         raise SystemExit(f"publish: local checksum mismatch for {name}")
 PY
 
-# The desktop launcher verifies the downloaded installer against this detached checksum before it
-# runs it. A manifest entry for the checksum file alone is not enough; validate the pair.
-python3 - "${dist}" <<'PY'
+    # The desktop launcher verifies the downloaded installer against this detached checksum before it
+    # runs it. A manifest entry for the checksum file alone is not enough; validate the pair.
+    python3 - "${dist}" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
@@ -137,6 +161,36 @@ digest = hashlib.sha256((dist / "install.sh").read_bytes()).hexdigest()
 if parts[0] != digest:
     raise SystemExit("publish: install.sh.sha256 does not match install.sh")
 PY
+
+    # candidate.json binds the tag, release id and every uploaded asset. It is attested and is
+    # deliberately not part of SHA256SUMS.txt (which the manifest itself hashes).
+    python3 - "${dist}" "${tag}" "${release_id}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+dist, tag, release_id = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+manifest = json.loads((dist / "candidate.json").read_text(encoding="utf-8"))
+if manifest.get("schema") != 1:
+    raise SystemExit("publish: candidate.json is not schema 1")
+if manifest.get("tag") != tag or int(manifest.get("releaseId", -1)) != release_id:
+    raise SystemExit("publish: candidate.json names a different release")
+assets = manifest.get("assets")
+if not isinstance(assets, dict) or "SHA256SUMS.txt" not in assets:
+    raise SystemExit("publish: candidate.json has no asset table")
+for name, expected in assets.items():
+    path = dist / name
+    if not path.is_file():
+        raise SystemExit(f"publish: candidate asset missing: {name}")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != expected.get("sha256") or path.stat().st_size != expected.get("size"):
+        raise SystemExit(f"publish: candidate asset mismatch: {name}")
+checksums = (dist / "SHA256SUMS.txt").read_bytes()
+if hashlib.sha256(checksums).hexdigest() != assets["SHA256SUMS.txt"].get("sha256"):
+    raise SystemExit("publish: candidate.json hashes a different SHA256SUMS.txt")
+PY
+}
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-publish.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
@@ -183,39 +237,15 @@ assert_draft_before_mutation() {
     fi
 }
 
-# Returns 0 when immutable releases are enabled, 1 when they are explicitly disabled, and 2 when
-# this token cannot read the repository policy (the endpoint requires admin read).
-immutable_releases_state() {
-    local policy
-    policy="$("${gh_bin}" api "repos/${repo}/immutable-releases" 2>/dev/null)" || return 2
-    python3 -c '
-import json, sys
-document = json.load(sys.stdin)
-raise SystemExit(0 if document.get("enabled") is True else 1)
-' <<<"${policy}" && return 0
-    return 1
-}
-
-# Refuses before any upload when the policy says immutable releases are off. When the token cannot
-# read the policy (for example a fine-grained release token without Administration: read), the
-# publish path verifies the published release itself and deletes it if it is mutable, so the
-# outcome is still fail-closed; only the check moves to after publication.
-assert_immutable_releases_enabled() {
-    local state=0
-    # `|| state=$?` keeps `set -e` from aborting before the status is classified.
-    immutable_releases_state || state=$?
-    case "${state}" in
-        0) return 0 ;;
-        1)
-            echo "publish: immutable releases are not enabled for ${repo}; refusing to publish" >&2
-            return 1
-            ;;
-        *)
-            echo "publish: warning: this token cannot read the immutable-release policy for ${repo}" >&2
-            echo "publish: grant the release token admin read, or rely on the post-publish check" >&2
-            return 0
-            ;;
-    esac
+# Publishing is gated by a separate, isolated `GET /repos/{owner}/{repo}/immutable-releases`
+# step that runs with the narrow Administration: read token. The script only accepts the
+# resulting confirmation; it never sees that token and never proceeds on a warning.
+assert_immutable_releases_confirmed() {
+    if [[ "${IMMUTABLE_RELEASES_CONFIRMED:-0}" != "1" ]]; then
+        echo "publish: immutable releases were not confirmed by the isolated policy step" >&2
+        echo "publish: set IMMUTABLE_RELEASES_CONFIRMED=1 only after the policy read succeeds" >&2
+        return 1
+    fi
 }
 
 # Removes a release that was published without the immutability guarantee. Only used for a release
@@ -300,7 +330,44 @@ delete_asset() {
 }
 
 assert_expected_release
-assert_immutable_releases_enabled
+if [[ -n "${body}" ]]; then
+    assert_draft_before_mutation || exit 1
+    body_payload="$(mktemp "${TMPDIR:-/tmp}/zerodeck-body.XXXXXX")"
+    trap 'rm -rf "${tmp}" "${body_payload}"' EXIT
+    python3 - "${body}" "${body_payload}" <<'PY'
+import json
+import sys
+with open(sys.argv[2], "w", encoding="utf-8") as output:
+    json.dump({"body": open(sys.argv[1], encoding="utf-8").read()}, output)
+PY
+    "${gh_bin}" api --method PATCH "repos/${repo}/releases/${release_id}" \
+        --input "${body_payload}" >/dev/null
+    assert_expected_release || exit 1
+fi
+
+if [[ "${from_draft}" -eq 1 ]]; then
+    for asset in "${assets[@]}"; do
+        download_asset "${asset}" "${dist}" || {
+            echo "publish: draft ${tag} has no ${asset}" >&2
+            exit 1
+        }
+    done
+fi
+
+validate_dist
+
+if [[ -n "${profile}" ]]; then
+    source_ref="refs/tags/${tag}"
+    for artifact in "${manual}" "${managed}"; do
+        bash "${here}/provenance.sh" verify-build --repo "${repo}" \
+            --file "${dist}/${artifact}" --tag "${tag}" --source-sha "${source_sha}" \
+            --source-ref "${source_ref}" --gh "${gh_bin}" || exit 1
+    done
+    bash "${here}/provenance.sh" verify-vm --repo "${repo}" \
+        --file "${dist}/${managed}" --tag "${tag}" --source-ref "${source_ref}" \
+        --profile "${profile}" --gh "${gh_bin}" || exit 1
+fi
+
 if [[ "$(awk -F'\t' '$1 == "draft" {print $2}' "${tmp}/release.meta")" == "0" ]]; then
     # A published release is only safe to accept when GitHub reports it immutable. Re-check the
     # field on the already-published verification path too, not just immediately after publishing.
@@ -317,23 +384,25 @@ if [[ "$(awk -F'\t' '$1 == "draft" {print $2}' "${tmp}/release.meta")" == "0" ]]
     exit 1
 fi
 
-for asset in "${assets[@]}"; do
-    expected="$(sha256_file "${dist}/${asset}")"
-    assert_draft_before_mutation || exit 1
-    id="$(asset_id "${asset}")"
-    if [[ -n "${id}" ]]; then
-        if verify_remote "${asset}" "${expected}"; then
-            echo "publish: ${asset} already uploaded with matching bytes"
-            continue
+if [[ "${from_draft}" -eq 0 ]]; then
+    for asset in "${assets[@]}"; do
+        expected="$(sha256_file "${dist}/${asset}")"
+        assert_draft_before_mutation || exit 1
+        id="$(asset_id "${asset}")"
+        if [[ -n "${id}" ]]; then
+            if verify_remote "${asset}" "${expected}"; then
+                echo "publish: ${asset} already uploaded with matching bytes"
+                continue
+            fi
+            assert_draft_before_mutation || exit 1
+            echo "publish: replacing mismatched draft asset ${asset}"
+            delete_asset "${id}"
         fi
         assert_draft_before_mutation || exit 1
-        echo "publish: replacing mismatched draft asset ${asset}"
-        delete_asset "${id}"
-    fi
-    assert_draft_before_mutation || exit 1
-    echo "publish: uploading ${asset} to draft ${tag}"
-    upload_asset "${asset}" "${dist}/${asset}"
-done
+        echo "publish: uploading ${asset} to draft ${tag}"
+        upload_asset "${asset}" "${dist}/${asset}"
+    done
+fi
 
 # Re-read the release, verify every byte, and refuse any unexpected asset before publication.
 assert_draft_before_mutation || exit 1
@@ -343,7 +412,7 @@ echo "publish: draft ${tag} verified with exactly the expected assets"
 
 if [[ "${publish}" -eq 1 ]]; then
     assert_draft_before_mutation || exit 1
-    assert_immutable_releases_enabled || exit 1
+    assert_immutable_releases_confirmed || exit 1
     publish_fields=(-F draft=false)
     if [[ "${prerelease}" -eq 1 ]]; then
         publish_fields+=(-F prerelease=true)

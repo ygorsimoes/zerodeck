@@ -25,7 +25,16 @@ if [[ -n "${release_id}" ]]; then
     }
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+provenance="${here}/../provenance.sh"
 gh_bin="$(command -v -- "${GH_BIN:-gh}")"
+legacy_tags="v0.1.1 v0.1.2 v0.1.3 v0.1.4"
+provenance_ref() {
+    local needle="$1" candidate
+    for candidate in ${legacy_tags}; do
+        [[ "${candidate}" == "${needle}" ]] && { echo "refs/heads/main"; return; }
+    done
+    echo "refs/tags/${needle}"
+}
 tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 [[ "${tag}" =~ ${tag_pattern} ]] && [[ "${tag}" != v0.0.0 ]] || {
     echo "qualify-stable: expected a v<SemVer> tag with a possible predecessor" >&2
@@ -80,10 +89,9 @@ PY
         asset="zerodeck-${version_tag}-linux-x86_64${pattern}.tar.gz"
         "${gh_bin}" release download "${version_tag}" --repo "${repo}" \
             --pattern "${asset}" --dir "${dest}" >&2 || return
-        "${gh_bin}" attestation verify "${dest}/${asset}" \
-            --repo "${repo}" --signer-workflow "${repo}/.github/workflows/release-please.yml" \
-            --source-digest "${source_sha}" --source-ref refs/heads/main \
-            --deny-self-hosted-runners >/dev/null || return
+        bash "${provenance}" verify-build --repo "${repo}" --file "${dest}/${asset}" \
+            --tag "${version_tag}" --source-sha "${source_sha}" \
+            --source-ref "$(provenance_ref "${version_tag}")" --gh "${gh_bin}" || return
     done
     printf '%s\n' "${source_sha}"
 }
@@ -108,10 +116,9 @@ PY
     for pattern in "$@"; do
         asset="zerodeck-${tag}-linux-x86_64${pattern}.tar.gz"
         download_asset "${release_id}" "${asset}" "${dest}/${asset}" || return
-        "${gh_bin}" attestation verify "${dest}/${asset}" \
-            --repo "${repo}" --signer-workflow "${repo}/.github/workflows/release-please.yml" \
-            --source-digest "${source_sha_arg}" --source-ref "${source_ref}" \
-            --deny-self-hosted-runners >/dev/null || return
+        bash "${provenance}" verify-build --repo "${repo}" --file "${dest}/${asset}" \
+            --tag "${tag}" --source-sha "${source_sha_arg}" \
+            --source-ref "${source_ref}" --gh "${gh_bin}" || return
     done
     printf '%s\n' "${source_sha_arg}"
 }
@@ -308,11 +315,11 @@ fi
 ZERODECK_VM_PROFILE="${ZERODECK_VM_PROFILE:-full}" bash "${here}/vm-ci.sh" "${vm_args[@]}"
 printf '%s  %s\n' "${digest}" "${candidate}" | sha256sum --check --status
 python3 - "${out}/stable-vm.json" "${tag}" "${source_sha}" "${digest}" \
-    "${baseline_tag}" "${baseline_kind}" <<'PY'
+    "${baseline_tag}" "${baseline_kind}" "${ZERODECK_VM_PROFILE:-full}" <<'PY'
 import json
 import sys
 
-path, tag, source, sha256, baseline, kind = sys.argv[1:]
+path, tag, source, sha256, baseline, kind, profile = sys.argv[1:]
 with open(path, "w", encoding="utf-8") as output:
     json.dump({
         "tag": tag,
@@ -321,5 +328,6 @@ with open(path, "w", encoding="utf-8") as output:
         "baselineTag": baseline,
         "baselineKind": kind,
         "result": "passed",
+        "qualificationProfile": profile,
     }, output)
 PY

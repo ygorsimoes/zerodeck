@@ -14,6 +14,7 @@ export FIXTURE_PACKAGES="${tmp}/packages"
 export FIXTURE_RELEASES="${tmp}/releases.json"
 mkdir -p "${FIXTURE_PACKAGES}" "${tmp}/scripts/tests"
 cp "${here}/qualify-stable.sh" "${tmp}/scripts/tests/"
+cp "${here}/../provenance.sh" "${tmp}/scripts/"
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.1.0 fixture-old 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.1.1 fixture-middle 1 >/dev/null
 fixture_release_assets "${FIXTURE_PACKAGES}" 0.1.2 fixture-new 1 >/dev/null

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Prove that an automated release bump keeps both Rust lockfiles in step.
 #
-# A Release Please bump edits manifests but not Cargo.lock (its `simple` strategy has no
-# Cargo.lock updater), which made the generated release PR fail `cargo --locked`. The fixture
-# simulates that bump, shows the drift check failing, runs the repo-owned sync and shows it
-# passing while every third-party entry stays byte-identical.
+# A release bump edits version markers but not Cargo.lock, so the generated release commit used
+# to fail `cargo --locked`. The fixture simulates that bump, shows the drift check failing, runs
+# the repo-owned sync and shows it passing while every third-party entry stays byte-identical.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,8 +38,7 @@ PY
 }
 
 mkdir -p "${tmp}/work"
-cp "${repo_root}/Cargo.toml" "${repo_root}/Cargo.lock" "${repo_root}/Dockerfile" \
-    "${repo_root}/.release-please-manifest.json" "${tmp}/work/"
+cp "${repo_root}/Cargo.toml" "${repo_root}/Cargo.lock" "${repo_root}/Dockerfile" "${tmp}/work/"
 cp -a "${repo_root}/crates" "${tmp}/work/crates"
 mkdir -p "${tmp}/work/fuzz" "${tmp}/work/hosts/python" "${tmp}/work/frontend"
 cp "${repo_root}/fuzz/Cargo.toml" "${repo_root}/fuzz/Cargo.lock" "${tmp}/work/fuzz/"
@@ -48,10 +46,9 @@ cp "${repo_root}/hosts/python/pyproject.toml" "${tmp}/work/hosts/python/"
 cp "${repo_root}/frontend/package.json" "${tmp}/work/frontend/"
 cp "${repo_root}/Cargo.lock" "${tmp}/pristine.lock"
 
-# Simulate the files Release Please edits for this checkout's next patch bump. Lockfiles are
+# Simulate the files a release cut edits for this checkout's next patch bump. Lockfiles are
 # deliberately left stale, exactly like the generated release PR that exposed the bug.
 "${python}" - "${tmp}/work" "${old_version}" "${new_version}" <<'PY'
-import json
 import re
 import sys
 from pathlib import Path
@@ -66,10 +63,6 @@ start = text.index("# x-release-please-start-version")
 end = text.index("# x-release-please-end")
 block = text[start:end].replace(f'"{old}"', f'"{new}"')
 manifest.write_text(text[:start] + block + text[end:])
-
-manifest_json = json.loads((root / ".release-please-manifest.json").read_text())
-manifest_json["."] = new
-(root / ".release-please-manifest.json").write_text(json.dumps(manifest_json, indent=2) + "\n")
 
 pyproject = root / "hosts/python/pyproject.toml"
 text = pyproject.read_text()

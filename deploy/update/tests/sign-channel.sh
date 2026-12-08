@@ -36,6 +36,9 @@ printf '%s\n' "$*" >>"${FAKE_GH_LOG}"
 if [[ "${FAKE_GH_VM_ATTEST_FAIL:-0}" == 1 && "$*" == *"/qualify-stable.yml"* ]]; then
     exit 1
 fi
+if [[ "$*" == *"--format json"* ]]; then
+    printf '[{"verificationResult":{"statement":{"predicate":{"tag":"v0.1.0","qualificationProfile":"full"}}}}]\n'
+fi
 exit 0
 SCRIPT
 chmod 0755 "${fake_gh}"
@@ -89,7 +92,7 @@ python3 -c "import sys; open(sys.argv[2],'wb').write(bytes.fromhex(open(sys.argv
     "${document}.sig" "${tmp}/sig.bin"
 openssl pkeyutl -verify -rawin -pubin -inkey "${tmp}/pub.pem" -in "${document}" -sigfile "${tmp}/sig.bin" >/dev/null
 grep -q "attestation verify .*--repo fixture/repo .*--source-digest ${source_sha}" "${FAKE_GH_LOG}"
-grep -q -- "--signer-workflow fixture/repo/.github/workflows/release-please.yml" "${FAKE_GH_LOG}"
+grep -q -- "--signer-workflow fixture/repo/.github/workflows/release-pipeline.yml" "${FAKE_GH_LOG}"
 
 # The install manifest binds both archives to the same signed identity and verifies with the key.
 sign_manual() {
@@ -150,7 +153,7 @@ expect_exit unqualified 33 unqualified "${tmp}/unqualified"
 [[ ! -e "${tmp}/unqualified/stable.json" ]]
 FAKE_GH_VM_ATTEST_FAIL=1 sign_ok testing "${tmp}/unqualified" >/dev/null
 [[ -s "${tmp}/unqualified/testing.json.sig" ]]
-grep -Fq -- "attestation verify ${managed} --repo fixture/repo --signer-workflow fixture/repo/.github/workflows/qualify-stable.yml --source-ref refs/heads/main --predicate-type https://github.com/fixture/repo/attestations/stable-vm/v1" "${FAKE_GH_LOG}"
+grep -Fq -- "attestation verify ${managed} --repo fixture/repo --signer-workflow fixture/repo/.github/workflows/qualify-stable.yml --source-ref refs/tags/v0.1.0 --predicate-type https://github.com/fixture/repo/attestations/stable-vm/v1" "${FAKE_GH_LOG}"
 
 # A prerelease never enters Stable; a tampered or mismatched archive never enters any channel.
 prerelease_tag="v0.1.0-rc.1"

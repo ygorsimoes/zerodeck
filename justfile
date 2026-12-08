@@ -529,8 +529,8 @@ _release-scripts:
     bash deploy/update/tests/release-fixture.sh
     bash deploy/update/tests/release-versions.sh
     bash deploy/update/tests/git_cliff_baseline.sh
+    bash deploy/update/tests/release_train.sh
     bash deploy/update/tests/beta-version.sh
-    bash deploy/update/tests/cut-beta.sh
     bash deploy/update/tests/docs-links.sh
     bash deploy/update/tests/install.sh
     bash deploy/update/tests/bootstrap.sh
@@ -539,8 +539,6 @@ _release-scripts:
     bash deploy/update/tests/sign-channel.sh
     bash deploy/update/tests/update-channels.sh
     bash deploy/update/tests/qualification.sh
-    bash deploy/update/tests/release-please-guard.sh
-    bash deploy/update/tests/sync-release-bootstrap.sh
     just _test-updater-vm-selftest
 
 [private]

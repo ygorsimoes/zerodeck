@@ -26,7 +26,7 @@ releases_file="${work}/releases.json"
 "${gh_bin}" api "repos/${repository}/releases?per_page=100" >"${releases_file}"
 
 # Published immutable release tags. Stable excludes prereleases and sorts by SemVer; Testing keeps
-# the API's newest-first order, which includes prereleases.
+# every published release and sorts by full SemVer (a stable release outranks its prereleases).
 release_tags() {
     local channel="$1"
     python3 - "${channel}" "${releases_file}" <<'PY'
@@ -35,22 +35,36 @@ import re
 import sys
 
 channel, path = sys.argv[1:3]
-version_pattern = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$")
+stable_pattern = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$")
+any_pattern = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def sort_key(match):
+    core = tuple(int(part) for part in match.groups()[:3])
+    pre = match.group(4) if match.re.groups >= 4 else None
+    if pre is None:
+        return (*core, 1, ())
+    identifiers = []
+    for part in pre.split("."):
+        identifiers.append((0, int(part)) if part.isdigit() else (1, part))
+    return (*core, 0, tuple(identifiers))
+
+
 entries = []
 for release in json.load(open(path, encoding="utf-8")):
     if release.get("draft") or release.get("immutable") is not True:
         continue
     tag = release.get("tag_name", "")
     prerelease = bool(release.get("prerelease")) or "-" in tag
+    match = any_pattern.fullmatch(tag)
+    if not match:
+        continue
     if channel == "stable":
-        match = version_pattern.fullmatch(tag)
-        if not match or prerelease:
+        if prerelease or not stable_pattern.fullmatch(tag):
             continue
-        entries.append((tuple(map(int, match.groups())), tag))
+        entries.append(((tuple(int(part) for part in match.groups()[:3])), tag))
     else:
-        entries.append(((0, 0, 0), tag))
-# Sort by the version key only. The tag must not participate: it would order Testing
-# lexicographically ("v0.9.0" after "v0.10.0") instead of keeping the API's publication order.
+        entries.append((sort_key(match), tag))
 for _, tag in sorted(entries, key=lambda entry: entry[0], reverse=True):
     print(tag)
 PY

@@ -327,11 +327,8 @@ def bumped_version(
                 "-C",
                 str(clone),
                 "tag",
-                "-a",
                 f"zerodeck-baseline/v{base_version}",
                 base_sha,
-                "-m",
-                "local release baseline",
             ]
         )
         pattern = r"^(?:zerodeck-baseline/)?v[0-9]+\.[0-9]+\.[0-9]+$"
@@ -734,6 +731,213 @@ def find_draft(gh: str, repo: str, *, tag: str | None, channel: str | None) -> d
     return drafts[0]
 
 
+def release_assets(release: dict) -> list[dict]:
+    assets = release.get("assets") or []
+    return [asset for asset in assets if isinstance(asset, dict)]
+
+
+def asset_named(release: dict, name: str) -> dict | None:
+    for asset in release_assets(release):
+        if asset.get("name") == name:
+            return asset
+    return None
+
+
+def download_asset(gh: str, repo: str, asset_id: int, destination: Path) -> None:
+    data = subprocess.run(
+        [
+            gh,
+            "api",
+            f"repos/{repo}/releases/assets/{asset_id}",
+            "-H",
+            "Accept: application/octet-stream",
+        ],
+        capture_output=True,
+    )
+    if data.returncode != 0:
+        raise ReleaseError(f"cannot download release asset {asset_id}")
+    destination.write_bytes(data.stdout)
+
+
+def cmd_candidate_verify(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    release = None
+    if args.release_id:
+        release = gh_optional_json(args.gh, args.repo, f"releases/{args.release_id}")
+    if not isinstance(release, dict):
+        for item in releases(args.gh, args.repo):
+            if release_tag(item) == args.tag:
+                release = item
+                break
+    if not isinstance(release, dict):
+        raise ReleaseError(f"release {args.tag} not found")
+    tag = release_tag(release)
+    if args.tag and tag != args.tag:
+        raise ReleaseError(f"release id names {tag}, expected {args.tag}")
+    args.tag = tag
+    if bool(release.get("prerelease")) != (args.channel == "beta"):
+        raise ReleaseError(f"{tag} does not belong to the {args.channel} channel")
+    if not release.get("draft"):
+        if release.get("immutable") is not True:
+            raise ReleaseError(f"{tag} is published but not immutable")
+        if args.operation != "publish":
+            raise ReleaseError(f"{tag} is already published; only reconcile can run")
+        return _write_candidate(
+            args,
+            {
+                "state": "published",
+                "needs_build": 0,
+                "needs_qualify": 0,
+                "version": tag.removeprefix("v"),
+                "image_digest": _manifest_value(args, release, "imageDigest") or "",
+                "manual_sha256": _manifest_value(args, release, "manual") or "",
+                "managed_sha256": _manifest_value(args, release, "managed") or "",
+                "profile": "full" if args.channel == "stable" else "pr",
+            },
+        )
+    if release.get("target_commitish") not in ("", None, args.source_sha):
+        raise ReleaseError(
+            f"draft {tag} targets {release.get('target_commitish')}, expected {args.source_sha}"
+        )
+
+    work = Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    candidate_asset = asset_named(release, "candidate.json")
+    if candidate_asset is None:
+        if args.operation == "publish":
+            raise ReleaseError(f"draft {tag} has no candidate.json; run prepare first")
+        if release_assets(release):
+            raise ReleaseError(
+                f"draft {tag} has assets but no candidate.json; abandon it instead of rebuilding"
+            )
+        return _write_candidate(
+            args,
+            {
+                "state": "draft",
+                "needs_build": 1,
+                "needs_qualify": 1,
+                "version": tag.removeprefix("v"),
+                "image_digest": "",
+                "manual_sha256": "",
+                "managed_sha256": "",
+                "profile": "full" if args.channel == "stable" else "pr",
+            },
+        )
+    manifest_path = work / "candidate.json"
+    download_asset(args.gh, args.repo, int(candidate_asset["id"]), manifest_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assets = manifest.get("assets")
+    if not isinstance(assets, dict):
+        raise ReleaseError("candidate.json has no asset table")
+    required = {
+        f"zerodeck-{tag}-linux-x86_64.tar.gz",
+        f"zerodeck-{tag}-linux-x86_64.managed.tar.gz",
+        "SHA256SUMS.txt",
+        "install.sh",
+        "install.sh.sha256",
+        "ZeroDeck-Install.desktop",
+        "zerodeck-install-linux-x86_64",
+    }
+    for name in required:
+        declared = assets.get(name)
+        actual = asset_named(release, name)
+        if not isinstance(declared, dict) or actual is None:
+            raise ReleaseError(f"candidate.json or draft is missing {name}")
+        if actual.get("size") not in (None, declared.get("size")):
+            raise ReleaseError(f"draft asset size differs from candidate.json: {name}")
+    expected_profile = "full" if args.channel == "stable" else "pr"
+    if manifest.get("schema") != 1:
+        raise ReleaseError("candidate.json is not schema 1")
+    for key, expected in (
+        ("tag", tag),
+        ("version", tag.removeprefix("v")),
+        ("channel", args.channel),
+        ("sourceSha", args.source_sha),
+        ("releaseSha", args.source_sha),
+        ("qualificationProfile", expected_profile),
+    ):
+        if manifest.get(key) != expected:
+            raise ReleaseError(
+                f"candidate.json {key} is {manifest.get(key)!r}, expected {expected!r}"
+            )
+    if int(manifest.get("releaseId", -1)) != int(args.release_id):
+        raise ReleaseError("candidate.json names a different release id")
+
+    managed = assets[f"zerodeck-{tag}-linux-x86_64.managed.tar.gz"]
+    managed_asset = asset_named(release, f"zerodeck-{tag}-linux-x86_64.managed.tar.gz")
+    managed_path = work / managed_asset["name"]
+    download_asset(args.gh, args.repo, int(managed_asset["id"]), managed_path)
+    source_ref = f"refs/tags/{tag}"
+    verified = subprocess.run(
+        [
+            "bash",
+            str(root / "deploy/update/provenance.sh"),
+            "verify-vm",
+            "--repo",
+            args.repo,
+            "--file",
+            str(managed_path),
+            "--tag",
+            tag,
+            "--source-ref",
+            source_ref,
+            "--profile",
+            expected_profile,
+            "--gh",
+            args.gh,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    needs_qualify = 0 if verified.returncode == 0 else 1
+    if needs_qualify and args.operation == "publish":
+        raise ReleaseError(
+            f"{tag} has no verified {expected_profile} VM evidence; run prepare first"
+        )
+    manual = assets[f"zerodeck-{tag}-linux-x86_64.tar.gz"]
+    return _write_candidate(
+        args,
+        {
+            "state": "draft",
+            "needs_build": 0,
+            "needs_qualify": needs_qualify,
+            "version": tag.removeprefix("v"),
+            "image_digest": manifest.get("imageDigest", ""),
+            "manual_sha256": manual.get("sha256", ""),
+            "managed_sha256": managed.get("sha256", ""),
+            "profile": expected_profile,
+        },
+    )
+
+
+def _manifest_value(args: argparse.Namespace, release: dict, key: str) -> str | None:
+    asset = asset_named(release, "candidate.json")
+    if asset is None:
+        return None
+    path = Path(args.work_dir) / "candidate-published.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        download_asset(args.gh, args.repo, int(asset["id"]), path)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (ReleaseError, json.JSONDecodeError):
+        return None
+    if key in ("manual", "managed"):
+        name = f"zerodeck-{release_tag(release)}-linux-x86_64{'' if key == 'manual' else '.managed'}.tar.gz"
+        value = (manifest.get("assets") or {}).get(name) or {}
+        return value.get("sha256")
+    value = manifest.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _write_candidate(args: argparse.Namespace, payload: dict) -> int:
+    payload = {"tag": args.tag, **payload}
+    if args.output:
+        Path(args.output).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    else:
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
 def dispatch(
     gh: str,
     repo: str,
@@ -817,8 +1021,7 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_assets(args: argparse.Namespace) -> int:
-    dist = Path(args.dist)
+def asset_table(dist: Path, tag: str) -> dict[str, dict[str, object]]:
     names = [
         "zerodeck-{tag}-linux-x86_64.tar.gz",
         "zerodeck-{tag}-linux-x86_64.managed.tar.gz",
@@ -828,9 +1031,9 @@ def cmd_assets(args: argparse.Namespace) -> int:
         "zerodeck-install-linux-x86_64",
         "SHA256SUMS.txt",
     ]
-    result = {}
+    result: dict[str, dict[str, object]] = {}
     for pattern in names:
-        name = pattern.format(tag=args.tag)
+        name = pattern.format(tag=tag)
         path = dist / name
         if not path.is_file():
             if name == "SHA256SUMS.txt":
@@ -840,7 +1043,32 @@ def cmd_assets(args: argparse.Namespace) -> int:
 
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         result[name] = {"sha256": digest, "size": path.stat().st_size}
+    return result
+
+
+def cmd_assets(args: argparse.Namespace) -> int:
+    result = asset_table(Path(args.dist), args.tag)
     Path(args.output).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_manifest(args: argparse.Namespace) -> int:
+    dist = Path(args.dist)
+    assets = asset_table(dist, args.tag)
+    manifest = {
+        "schema": 1,
+        "tag": args.tag,
+        "version": args.version,
+        "channel": args.channel,
+        "releaseId": int(args.release_id),
+        "sourceSha": args.source_sha,
+        "releaseSha": args.release_sha,
+        "buildId": args.build_id,
+        "imageDigest": args.image_digest,
+        "qualificationProfile": args.profile,
+        "assets": assets,
+    }
+    Path(args.output).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return 0
 
 
@@ -1046,7 +1274,22 @@ def cmd_cut(args: argparse.Namespace) -> int:
             ]
         )
         commit = git(clone, "rev-parse", "HEAD").strip()
-        run(["git", "-C", str(clone), "tag", "-a", tag, "-m", f"ZeroDeck {version}"])
+        run(
+            [
+                "git",
+                "-C",
+                str(clone),
+                "-c",
+                "user.name=github-actions[bot]",
+                "-c",
+                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "tag",
+                "-a",
+                tag,
+                "-m",
+                f"ZeroDeck {version}",
+            ]
+        )
         remote = git(root, "remote", "get-url", "origin").strip()
         push = ["git", "-C", str(clone), "push", "--quiet", "--atomic", remote, f"refs/tags/{tag}"]
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -1136,6 +1379,12 @@ def main(argv: list[str]) -> int:
     candidate = sub.add_parser("candidate")
     candidate.add_argument("--channel", choices=["beta", "stable"])
     candidate.add_argument("--tag")
+    candidate.add_argument("--release-id")
+    candidate.add_argument("--operation", choices=["release", "prepare", "publish"])
+    candidate.add_argument("--source-sha")
+    candidate.add_argument("--work-dir", default="/tmp/zerodeck-candidate")
+    candidate.add_argument("--output")
+    candidate.add_argument("--verify", action="store_true")
     candidate.set_defaults(func=cmd_candidate)
 
     cut = sub.add_parser("cut")
@@ -1153,6 +1402,20 @@ def main(argv: list[str]) -> int:
     assets.add_argument("--output", required=True)
     assets.set_defaults(func=cmd_assets)
 
+    manifest = sub.add_parser("manifest")
+    manifest.add_argument("--tag", required=True)
+    manifest.add_argument("--version", required=True)
+    manifest.add_argument("--channel", required=True, choices=["beta", "stable"])
+    manifest.add_argument("--release-id", required=True)
+    manifest.add_argument("--source-sha", required=True)
+    manifest.add_argument("--release-sha", required=True)
+    manifest.add_argument("--build-id", required=True)
+    manifest.add_argument("--image-digest", required=True)
+    manifest.add_argument("--profile", required=True, choices=["pr", "full"])
+    manifest.add_argument("--dist", required=True)
+    manifest.add_argument("--output", required=True)
+    manifest.set_defaults(func=cmd_manifest)
+
     body = sub.add_parser("body")
     body.add_argument("--input", required=True)
     body.add_argument("--assets")
@@ -1168,6 +1431,8 @@ def main(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "candidate" and args.verify:
+            return cmd_candidate_verify(args)
         return args.func(args)
     except ReleaseError as error:
         return die(str(error))

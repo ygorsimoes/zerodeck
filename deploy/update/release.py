@@ -2,9 +2,8 @@
 """Plan, cut and verify ZeroDeck releases without a release pull request.
 
 The release source of truth is the git tag plus the GitHub Release. release commits are
-buildable commits reachable from their tag and a temporary `<channel>/<tag>` branch, which exists
-only while the draft is unpublished; nothing is pushed to `main`. A version can be reserved (a
-tag without a published release) and must never be reused.
+buildable commits reachable only from their tag; nothing is pushed to a branch or to `main`. A
+version can be reserved (a tag without a published release) and must never be reused.
 
 Subcommands:
   plan       derive the version floor, bump, notes/changelog ranges and candidate state
@@ -1388,10 +1387,10 @@ def cmd_cut(args: argparse.Namespace) -> int:
         # annotated tag object to a new draft; it creates an `untagged-*` placeholder instead.
         run(["git", "-C", str(clone), "tag", tag])
         remote = git(root, "remote", "get-url", "origin").strip()
-        channel_branch = "beta" if args.channel == "beta" else "stable"
-        branch = f"{channel_branch}/{tag}"
-        # GitHub only keeps a draft associated with its tag when target_commitish is a branch.
-        # The branch is temporary: the publish job deletes it after the release is immutable.
+        # The tag is the only remote identity of a release commit. GitHub's draft API keeps the
+        # requested tag_name as long as every later draft PATCH resends it (see
+        # publish-release.sh): a body-only PATCH replaces it with an `untagged-*` placeholder whose
+        # publication would create an immutable release under the wrong tag.
         push = [
             "git",
             "-C",
@@ -1400,7 +1399,6 @@ def cmd_cut(args: argparse.Namespace) -> int:
             "--quiet",
             "--atomic",
             remote,
-            f"{commit}:refs/heads/{branch}",
             f"refs/tags/{tag}",
         ]
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -1416,22 +1414,16 @@ def cmd_cut(args: argparse.Namespace) -> int:
                 "--quiet",
                 "--atomic",
                 remote,
-                f"{commit}:refs/heads/{branch}",
                 f"refs/tags/{tag}",
             ]
         run(push)
-        # Wait for the API to observe the pushed tag before creating the draft. A draft created
-        # while the tag is invisible becomes an `untagged-*` placeholder that cannot be published
-        # by this train.
-        for ref in (f"heads/{branch}", f"tags/{tag}"):
-            for _ in range(15):
-                if isinstance(gh_optional_json(args.gh, args.repo, f"git/ref/{ref}"), dict):
-                    break
-                time.sleep(1)
-            else:
-                raise ReleaseError(
-                    f"{ref} was pushed but is not visible through the GitHub API"
-                )
+        # Wait for the API to observe the pushed tag before creating the draft.
+        for _ in range(15):
+            if isinstance(gh_optional_json(args.gh, args.repo, f"git/ref/tags/{tag}"), dict):
+                break
+            time.sleep(1)
+        else:
+            raise ReleaseError(f"tag {tag} was pushed but is not visible through the GitHub API")
 
         release_payload = {
             "tag_name": tag,
@@ -1476,16 +1468,6 @@ def cmd_cut(args: argparse.Namespace) -> int:
                     "--method",
                     "DELETE",
                     f"repos/{args.repo}/git/refs/tags/{tag}",
-                ],
-                capture_output=True,
-            )
-            subprocess.run(
-                [
-                    args.gh,
-                    "api",
-                    "--method",
-                    "DELETE",
-                    f"repos/{args.repo}/git/refs/heads/{branch}",
                 ],
                 capture_output=True,
             )

@@ -69,6 +69,7 @@ rest = args[1:]
 method = "GET"
 url = None
 fields = {}
+input_payload = None
 index = 0
 while index < len(rest):
     item = rest[index]
@@ -79,7 +80,12 @@ while index < len(rest):
         key, _, val = value.partition("=")
         fields[key] = val
         index += 2
-    elif item in ("-H", "--input"):
+    elif item == "-H":
+        index += 2
+    elif item == "--input":
+        source = rest[index + 1]
+        text = sys.stdin.read() if source == "-" else pathlib.Path(source).read_text(encoding="utf-8")
+        input_payload = json.loads(text)
         index += 2
     elif item.startswith("-"):
         fail(f"unsupported flag {item}")
@@ -128,6 +134,17 @@ if "/releases/42/assets" in url and method == "POST":
     fail("asset upload must use the release upload_url on uploads.github.com")
 
 if url == "repos/fixture/repo/releases/42" and method == "PATCH":
+    payload = input_payload or {}
+    if "body" in payload:
+        # GitHub replaces a draft's tag with an untagged-* placeholder on any PATCH that does not
+        # resend tag_name. Publishing that draft would create an immutable release under the wrong
+        # tag, so model the detach and let the caller's post-PATCH check catch it.
+        document["body"] = payload["body"]
+        document["tag_name"] = payload.get("tag_name", "untagged-fixture")
+        save(document)
+        json.dump(payload, open(state / "body-patch.json", "w", encoding="utf-8"))
+        print("{}")
+        raise SystemExit(0)
     if fields.get("draft") != "false":
         fail("publish patch must send a typed boolean with -F draft=false")
     document["draft"] = False
@@ -329,7 +346,35 @@ grep -q "missing release asset" "${tmp}/missing.log" || {
 }
 [[ "$(draft_state)" == "True" ]] || { echo "error: missing asset published the draft" >&2; exit 1; }
 
+# A draft body PATCH must resend tag_name. GitHub replaces a draft's tag with an untagged-*
+# placeholder when a PATCH omits it; publishing that draft then creates an immutable release under
+# the wrong tag. The fake detaches the tag the same way, so this fails if the script regresses.
+reset_release
+write_sums
+write_candidate "${dist}" v1.2.3 stable
+printf 'release body fixture\nwith a second line\n' >"${tmp}/release-body.md"
+if ! publish --body "${tmp}/release-body.md" >"${tmp}/body-patch.log" 2>&1; then
+    echo "error: a draft body PATCH lost the tag association" >&2
+    cat "${tmp}/body-patch.log" >&2
+    exit 1
+fi
+python3 - "${FAKE_GH_STATE}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+document = json.load(open(state / "release.json", encoding="utf-8"))
+patch = json.load(open(state / "body-patch.json", encoding="utf-8"))
+assert document["tag_name"] == "v1.2.3", document
+assert document["body"] == "release body fixture\nwith a second line\n", document["body"]
+assert patch["tag_name"] == "v1.2.3", patch
+PY
+
 # The upload host and exact bytes are the release upload_url and local asset.
+reset_release
+write_sums
+write_candidate "${dist}" v1.2.3 stable
 FAKE_CURL_FAIL_ONCE=1
 export FAKE_CURL_FAIL_ONCE
 if publish >"${tmp}/first-upload.log" 2>&1; then

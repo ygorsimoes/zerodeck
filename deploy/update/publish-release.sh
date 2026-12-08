@@ -333,11 +333,14 @@ if [[ -n "${body}" ]]; then
     assert_draft_before_mutation || exit 1
     body_payload="$(mktemp "${TMPDIR:-/tmp}/zerodeck-body.XXXXXX")"
     trap 'rm -rf "${tmp}" "${body_payload}"' EXIT
-    python3 - "${body}" "${body_payload}" <<'PY'
+    python3 - "${body}" "${body_payload}" "${tag}" <<'PY'
 import json
 import sys
+# Any PATCH to a draft without tag_name makes GitHub replace it with the untagged-* placeholder.
+# Publishing that draft would then create an immutable release under the wrong tag, so always
+# resend the tag identity when updating the body.
 with open(sys.argv[2], "w", encoding="utf-8") as output:
-    json.dump({"body": open(sys.argv[1], encoding="utf-8").read()}, output)
+    json.dump({"body": open(sys.argv[1], encoding="utf-8").read(), "tag_name": sys.argv[3]}, output)
 PY
     "${gh_bin}" api --method PATCH "repos/${repo}/releases/${release_id}" \
         --input "${body_payload}" >/dev/null

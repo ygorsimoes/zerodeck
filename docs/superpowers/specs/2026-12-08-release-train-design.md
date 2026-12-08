@@ -41,11 +41,13 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
    The Beta base still needs the PR branch, the repository must enable auto-merge, and the PR
    remains the failure domain. Rejected.
 2. **Dispatch-only release train with `git-cliff` (chosen).** The cut is a generated commit
-   reachable from its tag and a temporary `<channel>/<tag>` branch; the draft targets the release
-   commit, and the branch keeps that commit reachable because GitHub turns a tag-only draft into
-   an `untagged-*` placeholder. The pipeline validates the draft, builds/qualifies only when
-   necessary, publishes immutable bytes and deletes the branch. It is the only option that removes the PR and keeps a
-   single version/changelog engine.
+   reachable only from its tag; the draft targets the release commit. GitHub reports a draft's
+   public URL as `untagged-*` until publication, but its `tag_name` remains the requested tag as
+   long as every draft PATCH resends it: a body-only PATCH replaces it with the placeholder, and
+   publishing that draft creates an immutable release under the wrong tag. `publish-release.sh`
+   resends the tag with the body update. The pipeline validates the draft, builds/qualifies only
+   when necessary and publishes immutable bytes. It is the only option that removes the PR and
+   keeps a single version/changelog engine.
 3. **Hybrid: Release Please for Stable, git-cliff for Beta.** Two version/changelog engines and
    two provenance policies. Rejected.
 
@@ -69,6 +71,16 @@ is fabricated.
 reference is never pushed. `candidate.json` binds the tag, version, channel, release id, source and
 release SHAs, build ID, OCI digest, required profile and asset table. It is attested and is not part
 of `SHA256SUMS.txt` (the manifest hashes the checksum file; including it would be circular).
+
+### GitHub draft API constraints
+
+- A draft's public URL is `untagged-*` until publication. That is expected and is not an error.
+- The API `tag_name` stays the requested tag only when every draft PATCH resends `tag_name`.
+  Patching only the body replaces it with the placeholder, and publishing then creates an
+  immutable release under `untagged-*`. `publish-release.sh` therefore sends `tag_name` with the
+  body and re-asserts it before any asset mutation.
+- The cut waits for the tag ref to be visible through the API before creating the draft, and
+  refuses a draft whose `tag_name` is not the requested tag.
 
 ## Candidate lifecycle
 

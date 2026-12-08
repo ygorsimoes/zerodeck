@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Upload and verify release assets by immutable release ID, then optionally publish the draft.
 #
-# GitHub's `releases/tags/<tag>` endpoint only resolves published releases; Release Please drafts
-# have no git tag. Every lookup here therefore uses the release ID. Uploads go through the asset API
-# without `--clobber`, with a draft-status re-check immediately before each mutation. The caller must
-# provide a repository/workflow concurrency group and immutable releases must be enabled.
+# GitHub's `releases/tags/<tag>` endpoint can resolve drafts only with a real tag, but the release
+# train targets drafts by release ID. Uploads go through the asset API without `--clobber`, with a
+# draft-status re-check immediately before each mutation. The caller must provide a
+# repository/workflow concurrency group and immutable releases must be enabled.
 set -euo pipefail
 
 repo=""

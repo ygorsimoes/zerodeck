@@ -159,8 +159,8 @@ which is one reason Docker is the recommended path. Recipes that are Docker by n
 
 ## Pull requests and commits
 
-This repository uses squash merging and [Conventional Commits](https://www.conventionalcommits.org)
-to drive automated releases through [Release Please](https://github.com/googleapis/release-please).
+This repository uses squash merging and [Conventional Commits](https://www.conventionalcommits.org).
+A maintainer cuts a release on demand from the **Release** workflow; there is no release PR.
 
 ### PR titles
 
@@ -187,11 +187,17 @@ Every PR title follows `<type>(<optional scope>): <short imperative summary>` an
 
 ## Releases
 
-Do not edit version numbers in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`,
-`Dockerfile` or `.release-please-manifest.json` by hand. Release Please owns the version, the tag and
-the changelog.
+Do not edit version numbers in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`
+or `Dockerfile` by hand. The release train owns the version, the tag and the changelog.
 
-When a release PR merges, the release workflow builds from the exact commit, publishes immutable
-archives and a signed container image, and the channels workflow signs `stable` and `testing` after
-the required qualification. The complete contract, including retries, signing and recovery, is in
+A maintainer runs **Actions → Release** with an operation and a channel:
+
+- `prepare` builds and qualifies a draft candidate without publishing it;
+- `release` builds, qualifies and publishes;
+- `publish` publishes an already prepared candidate without rebuilding.
+
+The cut creates a tag-only release commit (nothing is pushed to `main`), a GitHub draft and an
+attested `candidate.json`; the pipeline reuses valid candidates, records the VM profile, publishes
+only immutable qualified bytes and promotes `stable`/`testing` monotonically. The complete contract,
+including retries, provenance and recovery, is in
 [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md).

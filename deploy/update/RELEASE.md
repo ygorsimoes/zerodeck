@@ -1,13 +1,14 @@
 # ZeroDeck loader release, publication and channel runbook
 
-This runbook is the operational contract for maintainers. It covers the release assets, immutable
-GitHub publication, the automatically signed update channels, administrative bootstrap and
-conversion. Users should read the
-[Steam Deck guide](https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md) instead; it is the
-canonical page for install, update, diagnostics and uninstall on a device.
+This runbook is the operational contract for maintainers. It covers the release train, the
+immutable GitHub publication, the automatically signed update channels, administrative bootstrap
+and conversion. Users should read the
+[Steam Deck guide](https://github.com/ygorsimoes/zerodeck/blob/main/docs/guides/steamdeck.md)
+instead; it is the canonical page for install, update, diagnostics and uninstall on a device.
 
-Version numbers belong to Release Please; never edit `Cargo.toml`, `.release-please-manifest.json`,
-`hosts/python/pyproject.toml`, `frontend/package.json`, or the `Dockerfile` release markers by hand.
+The release source of truth is the **git tag plus the GitHub Release**. There is no release pull
+request and nothing is pushed to `main`. Varying `main` is a development branch: do not hand-bump
+version markers, and do not expect its `CHANGELOG.md` to track the latest released tag.
 
 ## Assets and identities
 
@@ -20,6 +21,7 @@ Every release publishes the two archives, the verified installer and its checksu
 | `install.sh` | the release installer with the pinned channel public key(s) embedded | download-and-verify entry point used by `ZeroDeck-Install.desktop` |
 | `install.sh.sha256` | `install.sh` digest | the launcher verifies the downloaded script before running it |
 | `ZeroDeck-Install.desktop` | a Plasma desktop launcher for `install.sh` | the double-click path for Steam Deck Desktop Mode |
+| `candidate.json` | the attested candidate manifest | ties the tag, version, source, build, image digest, profile and every asset together |
 
 `release.json` is schema `1` and contains the workspace SemVer version and the non-empty
 `ZERODECK_BUILD_ID`, which release automation sets to `<tag>-<commit-sha>`. The daemon refuses to
@@ -27,175 +29,169 @@ serve a generation whose manifest build ID or version differs from its compiled 
 managed archive's SHA-256 is the generation identity; the signed channel document names that digest
 and the archive's length and release path (`<tag>/<asset name>`).
 
+`candidate.json` is schema `1` and contains the tag, version, channel, release id, source/release
+SHA, build ID, OCI image digest, the **required** qualification profile and an asset table with
+size and SHA-256. It is attested with build provenance and is deliberately **not** part of
+`SHA256SUMS.txt` (the manifest hashes `SHA256SUMS.txt`, so including the manifest in that file
+would be circular). The VM attestation proves the profile that actually ran.
+
 `just test-release-package <archive>` validates the exact archive bytes: safe tar members, no
 symlinks, required files, no wrapper in the managed archive, release identity, executable modes,
 checksum coverage, and the negative/missing-component and publication-retry scenarios. It is the
 same test release automation runs before upload.
 
-## Publication order
+## The three operations
 
-1. **Release Please creates a draft.** `release-please-config.json` sets `"draft": true`. It still
-   owns versions, the tag, and the changelog. Because GitHub drafts do not create a git tag until
-   publication, `deploy/update/release-please-guard.sh` sets `skip-github-pull-request: true`
-   whenever the release commit just bumped `.release-please-manifest.json` or that version already
-   has an unpublished draft on GitHub; otherwise Release Please would not find the tag and would
-   walk commit history past the unreleased draft. `bootstrap-sha` in `release-please-config.json`
-   provides a hard floor (`v0.1.4`) if a draft is ever deleted/superseded without being published.
-2. **The release branch gets synchronized lockfiles and `bootstrap-sha`.** The same workflow runs
-   `deploy/update/tests/release-versions.py sync` and `deploy/update/sync-release-bootstrap.sh`
-   against the generated branch, updating only the local crate versions in `Cargo.lock` and
-   `fuzz/Cargo.lock` plus `"bootstrap-sha"` in `release-please-config.json` to the newest published
-   Stable release commit. Release Please's `simple` strategy does not update Rust lockfiles, so
-   without lockfile sync the generated branch fails `cargo --locked`; keeping `bootstrap-sha`
-   current ensures an abandoned draft never falls back further than the latest published release.
-   `just check-release-versions` fails on drift; `just sync-release-locks` reproduces the lockfile
-   fix locally. The push uses `RELEASE_PLEASE_TOKEN` because a `GITHUB_TOKEN` push would not start
-   CI for the updated release commit.
-3. **Build from the exact commit.** Draft releases have no git tag. The release workflow builds from
-   Release Please's `sha` output (or `GITHUB_SHA` on a push), checks out that commit, and verifies
-   `HEAD` matches it. It sets `ZERODECK_BUILD_ID=<tag>-<sha>`; the Dockerfile receives
-   `ZERODECK_REQUIRE_BUILD_ID=1`, so a release build without an explicit identity fails.
-4. **Push and package by digest.** The runtime image is pushed once without a tag and every later step
-   uses `ghcr.io/<repo>@sha256:<digest>`, never a mutable tag. `just dist` extracts both archives,
-   generates `install.sh`, `install.sh.sha256` and `ZeroDeck-Install.desktop`, and writes
-   `SHA256SUMS.txt` covering every published asset.
-5. **Validate before upload.** Both archives pass `just test-release-package`; the archives and the
-   installer assets are attested with GitHub build provenance.
-6. **Upload and download-verify the draft by release ID.** `deploy/update/publish-release.sh` takes
-   the numeric release ID (from Release Please's `upload_url` or the releases list), refuses a
-   published release, re-checks draft status before every asset mutation, uploads without a
-   clobber, downloads every asset again, checks `SHA256SUMS.txt`, and rejects unexpected assets.
-   Never use `releases/tags/<tag>` for a draft.
-7. **Qualify and publish the immutable release.** Every release, Stable or Beta, runs the VM gate
-   against the draft's exact bytes; a cancelled or failed gate leaves the draft unpublished. Stable
-   uses the `full` scenario set (uninstall reboot proof and the published installer); a prerelease
-   uses the merge-gating `pr` set and skips the published-installer scenario. Qualification and
-   publication both check the archive digests recorded at build time. After qualification and an
-   explicit `gh attestation verify` for both archives, the workflow publishes that release ID. A
-   Stable release publishes as a normal release; a `-beta.N` tag publishes with
-   `publish-release.sh --prerelease`, which sets `prerelease=true` so GitHub never treats it as
-   `latest`. If the upload or qualification fails, the draft remains unpublished and can be retried
-   by the same release ID. A failed retry never changes a published digest; once published, the
-   script only verifies and refuses mismatches. Workflow concurrency plus GitHub immutable releases
-   are required; a human publishing at the same instant is an unavoidable external race.
-   `publish-release.sh` reads `GET /repos/<owner>/<repo>/immutable-releases` before any mutation and
-   requires `enabled: true`. That endpoint needs admin read: configure `RELEASE_PLEASE_TOKEN` with
-   it (or grant the release token that permission). A fine-grained token without it cannot read the
-   policy, so the upload proceeds with a warning and the publish path re-checks the published
-   release's `immutable` field, deleting the release and its tag if it is mutable; a mutable
-   release is therefore never left published.
-8. **Tag the published image.** After publication, the workflow tags the digest from step 4 with
-   the image version. For GitHub's current latest Stable release it also sets the OCI `latest`
-   and major/minor aliases. A prerelease moves only the `beta` alias and never `latest` or a
-   Stable major/minor alias. Re-run the image tagging job if the registry operation fails after
-   publication.
-9. **Channels follow automatically.** Right after publishing (and once a day as a safety net), the
-   `Channels` workflow runs `just update-channels`: it finds the newest published, immutable release per
-   channel, re-verifies the archive digest, `release.json` and GitHub build provenance, and writes
-   `stable.json` / `testing.json` plus a detached ed25519 signature to the `channels` branch.
-   Nothing is promoted by hand: merging the Release Please PR is the only human step. A release
-   whose version has a prerelease suffix only reaches Testing.
+`Actions → Release` has one operation and one channel:
 
-### Beta (prerelease) candidates
+| Operation | What it does |
+|---|---|
+| `prepare` | cuts or resumes a candidate, builds when needed, attests, qualifies and leaves the draft unpublished |
+| `release` | same as prepare, then publishes the qualified bytes |
+| `publish` | publishes an already prepared candidate without rebuilding; a published release is only reconciled |
 
-A Beta is cut on demand from a commit on `main`; it is not produced by Release Please and never
-changes the Stable manifest, `CHANGELOG.md` or `bootstrap-sha`. No version is typed:
+The channel is `stable` or `beta`. The only normal input is the operation and channel:
 
 ```bash
-gh workflow run beta.yml --ref main
+gh workflow run release.yml --ref main -f operation=release -f channel=stable
+gh workflow run release.yml --ref main -f operation=prepare -f channel=beta
+gh workflow run release.yml --ref main -f operation=publish -f channel=stable
 ```
 
-The base is the next Stable version from the open Release Please PR: `beta.yml` reads
-`Cargo.toml` on `release-please--branches--main`, the file Release Please itself commits. `N` is the
-highest existing `v<base>-beta.N` tag plus one. Auto mode refuses to guess when no release PR is
-open, because there would be no Stable for the beta to lead. `-f version=0.1.8-beta.2` forces a
-specific prerelease (its base must still match the open release PR), and `-f sha=<commit>` pins the
-source commit instead of the current `main` head; the commit must already be on `main`.
+`version` and `sha` exist only for unusual cases. A version must match the version the planner
+derives; a SHA must be on `main`. Neither is needed for a normal cut.
 
-Because the daemon embeds the crate version, `cut-beta.sh` writes `0.1.8-beta.1` into every release
-marker on a generated commit (`beta/v0.1.8-beta.1`; `hosts/python/pyproject.toml` takes the PEP 440
-form `0.1.8b1`), synchronizes both Rust lockfiles, tags that commit and creates an unpublished
-draft. Exactly the six markers may change (`Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`,
-`Dockerfile`, `frontend/package.json`, `hosts/python/pyproject.toml`); any other modified or
-untracked path aborts before the atomic branch+tag push. The Release Please workflow is then
-dispatched **at the tag**, so the existing build, attestation, qualification and publication path
-runs with the beta commit as the provenance source. The Stable Release Please manifest and
-`bootstrap-sha` are not modified.
+The cut workflow creates the release commit, tag and draft, dispatches
+`release-pipeline.yml` at the exact tag, records the run URL in the job summary and ends. The
+pipeline run is the definitive success reference; it does not share a runner with the cut.
 
-What a successful Beta run changes:
+## Versioning and baselines
 
-- a GitHub **prerelease** (`prerelease=true`, never `latest`);
-- the `testing` channel (a prerelease can lead Testing but never Stable);
-- the `beta` container alias; `latest` and Stable major/minor aliases are untouched.
+`deploy/update/release.py plan` separates these concepts:
 
-Users opt in with `install.sh --channel testing` (or the CLI/panel Testing selection). Promote the
-same work to Stable by merging the Release Please PR for `0.1.8`; the resulting Stable is a distinct
-build with its own build ID, qualified by the full VM scenario set.
+| Field | Meaning |
+|---|---|
+| `version_floor` | highest reserved or published version, including beta bases |
+| `version_base_sha` | commit whose history determines the bump |
+| `previous_stable_tag` / `previous_stable_source_sha` | last Stable actually distributed |
+| `notes_base_sha` | last release distributed on the target channel (stable or testing) |
+| `changelog_base_ref` | ref whose `CHANGELOG.md` is the history base, including reserved versions |
 
-Retrying is the same command. When the source commit did not change, the existing tag, generated
-commit and draft are reused; a newer commit cuts the next `-beta.N`. A beta that is already
-published at that commit is reported and left untouched, never rebuilt. A failed run leaves the
-draft unpublished. To abandon a beta, delete the draft release, the tag and the generated
-`beta/v<tag>` branch, then cut the next number. Never re-point or reuse a published prerelease tag.
+The bump therefore uses the stale-but-reserved development line, while the release notes use the
+last bytes users actually received. In the current migration state, v0.1.4 is the last published
+Stable, `main` declares 0.1.7, and v0.1.5–v0.1.7 were never released: the next Stable is 0.1.8 and
+its notes include everything since v0.1.4. The one-time baseline is recorded in
+`deploy/update/release-migration.json` (`0.1.7` at the validated release commit); it is not a
+remote tag and is ignored once the release floor advances.
 
-### Manual retry
+Version policy is the one the project already used: before 1.0 a feature bumps patch and a breaking
+change bumps minor; after 1.0 standard SemVer applies. `fix`, `perf` and `revert` bump patch;
+`docs`, `chore`, `style`, `test`, `build`, `ci` and `refactor` do not manufacture a release.
+`git-cliff` proves the bump from a temporary local baseline reference inside an isolated clone;
+that reference is never pushed.
 
-Re-run the release workflow for the same draft tag:
+Beta numbering counts every tag for the base, including an abandoned reservation. A published tag
+is never re-pointed or reused. Keeping an abandoned tag as a reservation is intentional: the next
+candidate skips that number.
 
-```bash
-gh workflow run release-please.yml -f tag=v0.1.0 \
-  -f release_id=<the numeric draft release ID> -f publish=true
-```
+## Candidate lifecycle
 
-Release Please drafts do not create a git tag until publication. A manual retry should provide the
-numeric draft release ID; if it is omitted, the workflow finds the draft by `tag_name` in the
-releases list (never `releases/tags`). The workflow builds exactly `GITHUB_SHA` and uses
-`github.sha`/`github.ref` as the provenance identity, so dispatch the retry from the exact release
-commit on `main`; it refuses if the Release Please/tag target differs. It cannot rebuild an
-arbitrary input commit. The workflow refuses if the release is already published. To verify a draft
-without publishing, pass `-f publish=false`. Retrying rebuilds the assets, but
-`publish-release.sh` only replaces assets while the release is still a draft; a published release
-is never rewritten.
+There is exactly **one active draft candidate globally**. A new cut is blocked while a draft for
+another source or channel exists; the plan reports the draft tag and tells you to publish or
+abandon it. A published release whose channel promotion is still pending also blocks a new cut
+until `publish` reconciles the channels.
 
-If release *tooling* had to be fixed after the draft was created, the retry runs from the fix
-commit. Re-point the unpublished draft first, then dispatch from that commit, so the tag and the
-provenance identity agree:
+The pipeline validates the candidate before touching it:
 
-```bash
-gh api --method PATCH "repos/<owner>/<repo>/releases/<id>" -f target_commitish=<fix-commit-sha>
-gh workflow run release-please.yml --ref main -f tag=<tag> -f release_id=<id> -f publish=true
-```
+| Candidate state | Action |
+|---|---|
+| no build yet (no manifest, no assets) | build |
+| partial upload without a manifest | fail closed; abandon the draft |
+| valid manifest and assets | reuse |
+| valid manifest but no VM evidence | qualify |
+| valid VM evidence | reuse |
+| digest or provenance mismatch | fail; never rebuild silently |
+| published release | reconcile channels/aliases only |
 
-Only do this before publication: a published release is immutable and is never re-pointed.
+A candidate is never rebuilt on an integrity error. The failure is the signal that something is
+wrong; delete the unpublished draft and keep its tag as a reservation, or investigate before
+starting a new version.
 
-If you choose to abandon and supersede an unpublished draft instead of retrying it, delete that
-draft release on GitHub, then refresh the Release PR by running `Release Please` via
-`workflow_dispatch` with an empty `tag` (`bootstrap-sha` already points to the newest published
-Stable release). `publish` also dispatches `release-please.yml` automatically after a successful
-publication so commits landed while qualification was running open the next Release PR right away.
+## Pipeline order
 
-### Manual verification of a draft
+1. **Cut.** `release.yml` plans the version, writes the release commit (version markers and, for
+   Stable, the changelog), creates an annotated tag, creates the draft with the composed release
+   notes, and dispatches the pipeline at the tag. No branch and no `main` push.
+2. **Validate.** `release-pipeline.yml` checks the tag, draft/published state, exact source SHA,
+   channel, `candidate.json` and the VM evidence. It decides build/qualify/reuse/reconcile.
+3. **Build.** Only when needed. The runtime image is pushed once by digest; both archives are
+   packaged and validated; `candidate.json` and the final body (with the asset table) are generated;
+   the asset set is uploaded, downloaded and verified by release ID. Buildx/cargo-chef caches are
+   shared with the other channel.
+4. **Qualify.** Beta runs the merge-gating `pr` VM profile; Stable runs the full uninstall/reboot
+   and published-installer profile. Qualification is bound to the exact managed archive digest.
+5. **Publish.** The policy step reads `GET /repos/{owner}/{repo}/immutable-releases` with
+   `PAT_ADM_READ` (Administration: read only) and sets `IMMUTABLE_RELEASES_CONFIRMED=1`. The script
+   then downloads the draft bytes, verifies build provenance, the required VM profile, the manifest,
+   checksums and the installer pair, and only then publishes. It never builds.
+6. **Promote.** Channels and OCI aliases run after publication. Testing follows the highest SemVer
+   published release (prerelease included); Stable follows the newest qualified immutable Stable.
+   The beta alias never moves backwards. A re-run after a promotion failure reconciles without a
+   rebuild.
+7. **Verify final state.** A lightweight job runs even when earlier jobs were skipped. `release`
+   requires a published immutable qualified release with reconciled channels and aliases;
+   `prepare` requires a complete attested qualified draft and no publication; `publish` requires
+   publication and reconciliation. A green run with a missing postcondition is a failure.
 
-Find the draft's numeric ID from the releases list, then download by ID; drafts have no tag:
+## Provenance policy
 
-```bash
-release_id="$(gh api 'repos/OWNER/zerodeck/releases?per_page=100' \
-  --jq '.[] | select(.tag_name == "v0.1.0" and .draft) | .id')"
-gh api "repos/OWNER/zerodeck/releases/${release_id}" --jq '{id,tag_name,draft,assets}'
-gh api "repos/OWNER/zerodeck/releases/${release_id}" \
-  --jq '.assets[] | "\(.id)\t\(.name)"' |
-while IFS=$'\t' read -r asset_id asset_name; do
-  gh api "repos/OWNER/zerodeck/releases/assets/${asset_id}" \
-    -H 'Accept: application/octet-stream' >"verify/${asset_name}"
-done
-just test-release-package verify/<downloaded-archive>
-gh attestation verify verify/zerodeck-v0.1.0-linux-x86_64.managed.tar.gz \
-  --repo OWNER/zerodeck \
-  --signer-workflow OWNER/zerodeck/.github/workflows/release-please.yml \
-  --source-digest <release-commit-sha> --source-ref refs/heads/main
-```
+New archives must be attested by `.github/workflows/release-pipeline.yml` and built from
+`refs/tags/<tag>`. New VM evidence must be attested by
+`.github/workflows/qualify-stable.yml`, from the same tag ref, with predicate type
+`https://github.com/<owner>/<repo>/attestations/stable-vm/v1` and the channel's profile (`full` for
+Stable, `pr` for Beta). `deploy/update/provenance.sh` centralizes those checks.
 
-Do not publish until every command above succeeds and the source commit is the intended one.
+The only legacy exception is the explicit list `v0.1.1`, `v0.1.2`, `v0.1.3` and `v0.1.4`: those
+attestations were produced by the old `release-please.yml` on `refs/heads/main` and have no
+`qualificationProfile`. The exception is a named allowlist, not a fallback for a new tag.
+
+Publishing fails closed when the immutable policy cannot be confirmed. `PAT_ADM_READ` is a
+repository-scoped fine-grained token with only `Administration: read`; it is exposed only to the
+policy step. Everything else uses `GITHUB_TOKEN`.
+
+## Beta (prerelease) candidates
+
+A Beta is cut on demand from a reviewed commit on `main`. Its base is the next Stable derived by
+the planner; `N` continues the reserved `v<base>-beta.N` tags. The first Beta of the new train in
+the current migration state is `0.1.8-beta.2` because `v0.1.8-beta.1` is intentionally kept as an
+abandoned reservation (its draft is removed; it never had a published Release).
+
+A successful Beta run publishes a GitHub prerelease (`prerelease=true`, never `latest`), signs the
+`testing` channel, and moves only the `beta` OCI alias. It never changes `main`, the Stable channel,
+the Stable aliases, or the Stable changelog. Stable is a distinct build with its own build ID and
+the full VM gate.
+
+## Retry, recovery and abandonment
+
+- Re-run failed jobs from the pipeline; the prepared candidate is reused when valid.
+- Re-running `publish` for a published release reconciles channels and aliases without rebuilding.
+- A failed build or qualification leaves the draft unpublished. Retry the same operation; do not
+  hand-edit assets.
+- To abandon an **unpublished** candidate, delete the draft release and any auxiliary branch, but
+  keep the tag. The tag reserves the version/number; the next cut skips it. A published release is
+  immutable and must never be deleted or re-pointed.
+- A digest or attestation disagreement is not an operational retry: investigate it, then abandon
+  the draft as above.
+- If the cut dispatch fails after the tag/draft exist, re-dispatch the pipeline at the tag with the
+  release ID shown in the summary.
+
+## Migration note (2026-12-08)
+
+The old Release Please PR #63 and the unpublished `v0.1.8-beta.1` draft are retired by the
+migration. The draft and the Release Please branch are deleted; the tag remains as the reservation.
+No `v0.1.5`, `v0.1.6` or `v0.1.7` release is fabricated; the first Stable of the train is `0.1.8`
+with notes since `v0.1.4`. The migration does not run automatically: the maintainer must explicitly
+authorize the remote cleanup after reviewing the captured evidence.
 
 ## Development previews
 

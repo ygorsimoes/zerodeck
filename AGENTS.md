@@ -50,9 +50,11 @@ Never weaken or bypass these invariants:
 ## 5. Commits, Releases & PR Workflow
 
 - Use **Conventional Commits** (`feat`, `fix`, `perf`, `refactor`, `docs`, `style`, `test`, `build`, `ci`, `chore`, `revert`) — enforced on PR titles by `.github/workflows/pr-lint.yml`.
-- Versioning is automated by **Release Please** (`.release-please-manifest.json`, `release-please-config.json`, `.github/workflows/release-please.yml`).
-  - Do **not** manually bump versions in `Cargo.toml`, `.release-please-manifest.json`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
+- Releases are cut by the **Release workflow** (`.github/workflows/release.yml` → `release-pipeline.yml`). The git tag and the GitHub Release are the only source of truth; there is no release pull request and nothing is pushed to `main`.
+  - Versioning, changelog and release notes are owned by `deploy/update/release.py` and `cliff.toml`. Do **not** manually bump versions in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
   - Preserve `# x-release-please-version`, `# x-release-please-start-version`, and `# x-release-please-end` markers in `Cargo.toml` and `Dockerfile`.
+  - A release candidate is a GitHub draft; `candidate.json` is the attested identity. Never rebuild a candidate whose digest or attestation disagrees.
+  - `PAT_ADM_READ` is a repository-scoped fine-grained token with `Administration: read` only. It is used solely for `GET /repos/{owner}/{repo}/immutable-releases`; every other operation uses `GITHUB_TOKEN`. The signing key stays in the `release-signing` environment.
 
 ## 6. Docker-First Workflow
 

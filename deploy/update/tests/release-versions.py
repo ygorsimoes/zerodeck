@@ -7,8 +7,8 @@ The release train owns versions. This script is the repo-owned synchronization s
                                      validate manifests, markers and lockfiles (exit 1 on drift)
   release-versions.py sync  [ROOT]   rewrite the local crate versions inside both lockfiles
 
-`--no-manifest` is accepted for compatibility with older scripts; the Release Please
-manifest is no longer part of the release source of truth.
+`--no-manifest` is accepted for compatibility with older scripts; a manifest is no longer part
+of the release source of truth.
 
 Only `[[package]]` entries whose name belongs to a crate under `crates/` are rewritten, so
 third-party versions and `zerodeck-fuzz` (the fuzz workspace root) never move.

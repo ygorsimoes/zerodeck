@@ -106,7 +106,9 @@ jobs:
                   "managed_sha256",
                   "profile",
               ):
-                  output.write(f"{key}={payload.get(key, '')}\n")
+                  value = payload.get(key)
+                  value = "" if value is None else value
+                  output.write(f"{key}={value}\n")
           PY
           printf 'release_id=%s\n' "${RELEASE_ID}" >>"${GITHUB_OUTPUT}"
       - name: Summarize the candidate decision
@@ -114,7 +116,13 @@ jobs:
         env:
           RESULT: ${{ toJSON(steps.candidate.outputs) }}
         run: |
-          printf '### Candidate\n\n```json\n%s\n```\n' "${RESULT}" >>"${GITHUB_STEP_SUMMARY}"
+          {
+            echo "### Candidate"
+            echo
+            echo '```json'
+            printf '%s\n' "${RESULT}"
+            echo '```'
+          } >>"${GITHUB_STEP_SUMMARY}"
 
   build:
     name: Build and attest when needed

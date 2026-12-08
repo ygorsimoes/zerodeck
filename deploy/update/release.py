@@ -867,6 +867,10 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
     managed_asset = asset_named(release, f"zerodeck-{tag}-linux-x86_64.managed.tar.gz")
     managed_path = work / managed_asset["name"]
     download_asset(args.gh, args.repo, int(managed_asset["id"]), managed_path)
+    import hashlib
+
+    if hashlib.sha256(managed_path.read_bytes()).hexdigest() != managed.get("sha256"):
+        raise ReleaseError("the draft managed archive does not match candidate.json")
     source_ref = f"refs/tags/{tag}"
     verified = subprocess.run(
         [

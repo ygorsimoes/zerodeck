@@ -99,21 +99,27 @@ same test release automation runs before upload.
 ### Beta (prerelease) candidates
 
 A Beta is cut on demand from a commit on `main`; it is not produced by Release Please and never
-changes the Stable manifest, `CHANGELOG.md` or `bootstrap-sha`.
+changes the Stable manifest, `CHANGELOG.md` or `bootstrap-sha`. No version is typed:
 
 ```bash
-# The base version must be the one currently declared by Cargo.toml on main.
-# The source commit must already be on main.
-gh workflow run beta.yml --ref main -f version=0.1.8-beta.1 -f sha=<commit> -f publish=true
+gh workflow run beta.yml --ref main
 ```
 
-`beta.yml` validates that `v0.1.8-beta.1` is newer than the latest Stable, that the source commit is
-on `main`, and that no published release uses the tag. Because the daemon embeds the crate version,
-the workflow then writes `0.1.8-beta.1` into every release marker on a generated commit
-(`beta/v0.1.8-beta.1`; `hosts/python/pyproject.toml` takes the PEP 440 form `0.1.8b1`), synchronizes
-both Rust lockfiles, tags that commit and creates an unpublished draft. The Release Please workflow
-is then dispatched **at the tag**, so the existing build, attestation, qualification and publication
-path runs with the beta commit as the provenance source. The Stable Release Please manifest and
+The base is the next Stable version from the open Release Please PR: `beta.yml` reads
+`Cargo.toml` on `release-please--branches--main`, the file Release Please itself commits. `N` is the
+highest existing `v<base>-beta.N` tag plus one. Auto mode refuses to guess when no release PR is
+open, because there would be no Stable for the beta to lead. `-f version=0.1.8-beta.2` forces a
+specific prerelease (its base must still match the open release PR), and `-f sha=<commit>` pins the
+source commit instead of the current `main` head; the commit must already be on `main`.
+
+Because the daemon embeds the crate version, `cut-beta.sh` writes `0.1.8-beta.1` into every release
+marker on a generated commit (`beta/v0.1.8-beta.1`; `hosts/python/pyproject.toml` takes the PEP 440
+form `0.1.8b1`), synchronizes both Rust lockfiles, tags that commit and creates an unpublished
+draft. Exactly the six markers may change (`Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`,
+`Dockerfile`, `frontend/package.json`, `hosts/python/pyproject.toml`); any other modified or
+untracked path aborts before the atomic branch+tag push. The Release Please workflow is then
+dispatched **at the tag**, so the existing build, attestation, qualification and publication path
+runs with the beta commit as the provenance source. The Stable Release Please manifest and
 `bootstrap-sha` are not modified.
 
 What a successful Beta run changes:
@@ -126,10 +132,11 @@ Users opt in with `install.sh --channel testing` (or the CLI/panel Testing selec
 same work to Stable by merging the Release Please PR for `0.1.8`; the resulting Stable is a distinct
 build with its own build ID, qualified by the full VM scenario set.
 
-To retry a failed Beta, rerun `beta.yml` with the same version: it reuses the existing tag, generated
-commit and draft instead of cutting a second one. To abandon it, delete the draft release, the tag
-and the generated `beta/v<tag>` branch, then cut a `-beta.N+1`. Never re-point or reuse a published
-prerelease tag.
+Retrying is the same command. When the source commit did not change, the existing tag, generated
+commit and draft are reused; a newer commit cuts the next `-beta.N`. A beta that is already
+published at that commit is reported and left untouched, never rebuilt. A failed run leaves the
+draft unpublished. To abandon a beta, delete the draft release, the tag and the generated
+`beta/v<tag>` branch, then cut the next number. Never re-point or reuse a published prerelease tag.
 
 ### Manual retry
 

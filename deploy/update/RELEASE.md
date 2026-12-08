@@ -120,25 +120,26 @@ starting a new version.
 ## Pipeline order
 
 1. **Cut.** `release.yml` plans the version, writes the release commit (version markers and, for
-   Stable, the changelog), creates a lightweight tag, pushes it with a temporary
-   `<channel>/<tag>` branch, creates the draft targeting the release commit with the composed
-   release notes, and dispatches the pipeline at the tag. The branch keeps that commit reachable;
-   GitHub turns a draft tag into an `untagged-*` placeholder when the commit is only tag-reachable.
-   Nothing is pushed to `main`; the temporary branch is deleted by the publish job.
+   Stable, the changelog), creates a lightweight tag, waits until the tag is visible through the
+   API, creates the draft targeting the release commit with the composed release notes, and
+   dispatches the pipeline at the tag. The tag is the only remote ref: nothing is pushed to `main`
+   or to a branch.
 2. **Validate.** `release-pipeline.yml` checks the tag, draft/published state, exact source SHA,
    channel, `candidate.json` and the VM evidence. It decides build/qualify/reuse/reconcile.
 3. **Build.** Only when needed. The runtime image is pushed once by digest; both archives are
    packaged and validated; `candidate.json` and the final body (with the asset table) are generated;
    the asset set is uploaded, downloaded and verified by release ID. Buildx/cargo-chef caches are
-   shared with the other channel.
+   shared with the other channel. Updating the draft body must resend `tag_name`: GitHub replaces a
+   draft's tag with an `untagged-*` placeholder on any PATCH that omits it, and publishing that
+   draft would create an immutable release under the wrong tag. `publish-release.sh` resends the
+   tag and asserts it again after the body update.
 4. **Qualify.** Beta runs the merge-gating `pr` VM profile; Stable runs the full uninstall/reboot
    and published-installer profile. Qualification is bound to the exact managed archive digest.
 5. **Publish.** The policy step reads `GET /repos/{owner}/{repo}/immutable-releases` with
    `PAT_ADM_READ` (Administration: read only) and sets `IMMUTABLE_RELEASES_CONFIRMED=1`. The script
    then downloads the draft bytes, verifies build provenance, the required VM profile, the manifest,
    checksums and the installer pair, and only then publishes. It never builds.
-6. **Promote.** The temporary `<channel>/<tag>` branch is deleted after publication; channels and
-   OCI aliases run after publication. Testing follows the highest SemVer
+6. **Promote.** Channels and OCI aliases run after publication. Testing follows the highest SemVer
    published release (prerelease included); Stable follows the newest qualified immutable Stable.
    The beta alias never moves backwards. A re-run after a promotion failure reconciles without a
    rebuild.
@@ -578,7 +579,7 @@ the moved directory is the only destructive step and is intentionally manual.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
-- **Release ordering:** the cut creates a release commit reachable from its tag and temporary branch, a draft and an attested
+- **Release ordering:** the cut creates a release commit reachable only from its tag, a draft and an attested
   `candidate.json`. The pipeline validates the draft, builds only when no valid candidate exists,
   qualifies the exact draft bytes (`pr` for Beta, `full` for Stable), publishes those bytes
   (`--from-draft`, never a rebuild), dispatches the `Channels` workflow from `main`, promotes the

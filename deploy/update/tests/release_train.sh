@@ -295,7 +295,7 @@ PY
 git -C "${origin}" rev-parse --verify 'refs/tags/v0.1.8^{commit}' >/dev/null || fail "release tag missing"
 git -C "${origin}" tag --list 'zerodeck-baseline*' | grep -q . && fail "local baseline leaked to origin"
 tag_sha="$(git -C "${origin}" rev-parse 'refs/tags/v0.1.8^{commit}')"
-assert_eq "$(git -C "${origin}" rev-parse 'refs/heads/stable/v0.1.8')" "${tag_sha}"
+assert_eq "$(git -C "${origin}" for-each-ref --format='%(refname)' refs/heads)" "refs/heads/main"
 assert_eq "$(git -C "${origin}" rev-parse "${tag_sha}^")" "${source}"
 changed="$(git -C "${origin}" diff --name-only "${tag_sha}^" "${tag_sha}" | LC_ALL=C sort)"
 expected=$'CHANGELOG.md\nCargo.lock\nCargo.toml\nDockerfile\nfrontend/package.json\nfuzz/Cargo.lock\nhosts/python/pyproject.toml'
@@ -415,7 +415,7 @@ assert any(r["tag_name"] == "v0.1.9-beta.1" and r["draft"] for r in state["relea
 PY
 markers_wanted=$'Cargo.lock\nCargo.toml\nDockerfile\nfrontend/package.json\nfuzz/Cargo.lock\nhosts/python/pyproject.toml'
 beta_sha="$(git -C "${origin}" rev-parse 'refs/tags/v0.1.9-beta.1^{commit}')"
-assert_eq "$(git -C "${origin}" rev-parse 'refs/heads/beta/v0.1.9-beta.1')" "${beta_sha}"
+assert_eq "$(git -C "${origin}" for-each-ref --format='%(refname)' refs/heads)" "refs/heads/main"
 beta_changed="$(git -C "${origin}" diff --name-only "${beta_sha}^" "${beta_sha}" | LC_ALL=C sort)"
 assert_eq "${beta_changed}" "${markers_wanted}"
 python3 - "${state}" <<'PY'

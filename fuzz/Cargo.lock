@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hex",
  "inotify",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-platform"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rustix",
  "thiserror",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-plugin-host"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rustix",
  "serde_json",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "zerodeck-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",

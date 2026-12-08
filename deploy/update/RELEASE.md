@@ -120,8 +120,10 @@ starting a new version.
 ## Pipeline order
 
 1. **Cut.** `release.yml` plans the version, writes the release commit (version markers and, for
-   Stable, the changelog), creates an annotated tag, creates the draft with the composed release
-   notes, and dispatches the pipeline at the tag. No branch and no `main` push.
+   Stable, the changelog), creates a lightweight tag, pushes it with a temporary
+   `release/<tag>` branch (GitHub only keeps a draft tag-bound when `target_commitish` is a
+   branch), creates the draft with the composed release notes, and dispatches the pipeline at the
+   tag. Nothing is pushed to `main`; the temporary branch is deleted by the publish job.
 2. **Validate.** `release-pipeline.yml` checks the tag, draft/published state, exact source SHA,
    channel, `candidate.json` and the VM evidence. It decides build/qualify/reuse/reconcile.
 3. **Build.** Only when needed. The runtime image is pushed once by digest; both archives are
@@ -134,7 +136,8 @@ starting a new version.
    `PAT_ADM_READ` (Administration: read only) and sets `IMMUTABLE_RELEASES_CONFIRMED=1`. The script
    then downloads the draft bytes, verifies build provenance, the required VM profile, the manifest,
    checksums and the installer pair, and only then publishes. It never builds.
-6. **Promote.** Channels and OCI aliases run after publication. Testing follows the highest SemVer
+6. **Promote.** The temporary `release/<tag>` branch is deleted after publication; channels and
+   OCI aliases run after publication. Testing follows the highest SemVer
    published release (prerelease included); Stable follows the newest qualified immutable Stable.
    The beta alias never moves backwards. A re-run after a promotion failure reconciles without a
    rebuild.
@@ -574,7 +577,7 @@ the moved directory is the only destructive step and is intentionally manual.
   The update scenarios write the catalog authorization directly instead of fetching a channel; the
   channel verifier is covered by the Rust catalog tests and the signing script by
   `deploy/update/tests/sign-channel.sh`. See the source tree's `deploy/update/tests/README.md`.
-- **Release ordering:** the cut creates a tag-only release commit, a draft and an attested
+- **Release ordering:** the cut creates a release commit reachable from its tag and temporary branch, a draft and an attested
   `candidate.json`. The pipeline validates the draft, builds only when no valid candidate exists,
   qualifies the exact draft bytes (`pr` for Beta, `full` for Stable), publishes those bytes
   (`--from-draft`, never a rebuild), dispatches the `Channels` workflow from `main`, promotes the

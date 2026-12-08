@@ -375,6 +375,15 @@ jobs:
             args+=(--prerelease)
           fi
           bash deploy/update/publish-release.sh "${args[@]}"
+      - name: Delete the temporary release branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The branch only anchors the draft to its tag; the immutable release is tag-addressed.
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/release/${TAG}" \
+            >/dev/null 2>&1 || true
 
   channels:
     name: Re-sign the channels from main

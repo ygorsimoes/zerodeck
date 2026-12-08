@@ -307,6 +307,7 @@ test('WSRouter backs off exponentially between failed reconnects and resets afte
   const router = new WSRouter({
     reconnectDelayMs: 100,
     maxReconnectDelayMs: 1000,
+    reconnectJitterRatio: 0,
     schedule: (callback, delayMs) => {
       delays.push(delayMs);
       pending.push(callback);
@@ -346,6 +347,7 @@ test('WSRouter.start keeps retrying until the daemon hands out a token', async (
   let tokenRequests = 0;
   const router = new WSRouter({
     reconnectDelayMs: 100,
+    reconnectJitterRatio: 0,
     refreshAuthToken: async () => {
       tokenRequests += 1;
       if (tokenRequests < 3) throw new Error('connection refused');
@@ -646,4 +648,150 @@ test('a stopped router rejects new calls instead of queueing them', async () => 
 
   await assert.rejects(router.call('loader/get_plugins'), /stopped/);
   assert.equal(sockets[0].sent.length, 1, 'a stopped router must not write the call');
+});
+
+test('WSRouter applies jitter to reconnect delays and honors reconnectJitterRatio: 0', async () => {
+  const mkRouter = (random: () => number, reconnectJitterRatio?: number) => {
+    const sockets: MockWebSocket[] = [];
+    const delays: number[] = [];
+    const router = new WSRouter({
+      reconnectDelayMs: 100,
+      maxReconnectDelayMs: 1000,
+      reconnectJitterRatio,
+      random,
+      schedule: (_cb, delayMs) => delays.push(delayMs),
+      createSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    return { router, sockets, delays };
+  };
+
+  const low = mkRouter(() => 0);
+  const lowConn = low.router.connect('tok-low');
+  low.sockets[0].emit('open', {});
+  await lowConn;
+  low.sockets[0].emit('close', {});
+  assert.ok(low.delays[0] < 100, `expected jittered low delay < 100, got ${low.delays[0]}`);
+  assert.ok(low.delays[0] >= 50, `expected bounded low delay >= 50, got ${low.delays[0]}`);
+  low.router.stop();
+
+  const high = mkRouter(() => 1);
+  const highConn = high.router.connect('tok-high');
+  high.sockets[0].emit('open', {});
+  await highConn;
+  high.sockets[0].emit('close', {});
+  assert.ok(high.delays[0] > 100, `expected jittered high delay > 100, got ${high.delays[0]}`);
+  assert.ok(high.delays[0] <= 150, `expected bounded high delay <= 150, got ${high.delays[0]}`);
+  high.router.stop();
+
+  const exact = mkRouter(() => 0, 0);
+  const exactConn = exact.router.connect('tok-exact');
+  exact.sockets[0].emit('open', {});
+  await exactConn;
+  exact.sockets[0].emit('close', {});
+  assert.equal(exact.delays[0], 100);
+  exact.router.stop();
+});
+
+test('WSRouter rejects calls beyond maxPendingCalls and recovers when slots free', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    maxPendingCalls: 2,
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const conn = router.connect('tok-cap-pending');
+  sockets[0].emit('open', {});
+  await conn;
+
+  const p1 = router.call<[], string>('slow/one');
+  const p2 = router.call<[], string>('slow/two');
+  await assert.rejects(router.call('slow/three'), /Too many pending WebSocket calls/);
+  assert.equal(sockets[0].sent.length, 3); // FULL_SYNC + 2 CALLs
+
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'ok-1' }),
+  });
+  assert.equal(await p1, 'ok-1');
+
+  const p3 = router.call<[], string>('slow/accepted-again');
+  assert.equal(sockets[0].sent.length, 5); // + ReceivedResponse(1) + CALL(3)
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 2, result: 'ok-2' }),
+  });
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 3, result: 'ok-3' }),
+  });
+  assert.equal(await p2, 'ok-2');
+  assert.equal(await p3, 'ok-3');
+  router.stop();
+});
+
+test('WSRouter applies default deadlines and per-route overrides for admin operations', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    callTimeoutMs: 15,
+    routeTimeoutsMs: { 'loader/install_plugin': 120 },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const conn = router.connect('tok-route-deadlines');
+  sockets[0].emit('open', {});
+  await conn;
+
+  const fastTimeout = router.call('plugin/slow');
+  const adminCall = router.call<[], string>('loader/install_plugin');
+
+  await assert.rejects(fastTimeout, /timed out after 15ms/);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  sockets[0].emit('message', {
+    data: JSON.stringify({ type: MessageType.Reply, id: 2, result: 'installed' }),
+  });
+  assert.equal(await adminCall, 'installed');
+  router.stop();
+});
+
+test('WSRouter sets a finite default timeout even when callTimeoutMs is omitted', async () => {
+  const sockets: MockWebSocket[] = [];
+  let scheduledTimeoutMs: number | undefined;
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number) => {
+    scheduledTimeoutMs = delay;
+    return origSetTimeout(fn, delay);
+  }) as typeof setTimeout;
+  try {
+    const conn = router.connect('tok-default-timeout');
+    sockets[0].emit('open', {});
+    await conn;
+    const p = router.call('loader/get_plugins');
+    assert.ok(
+      typeof scheduledTimeoutMs === 'number' && scheduledTimeoutMs > 0,
+      `expected positive default call timeout, got ${scheduledTimeoutMs}`,
+    );
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'ok' }),
+    });
+    assert.equal(await p, 'ok');
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    router.stop();
+  }
 });

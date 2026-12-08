@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use uuid::Uuid;
 use zerodeck_cef::{CefConfig, CefSupervisor};
 use zerodeck_core::{
@@ -125,6 +126,47 @@ pub(crate) enum PluginBackend {
     Live(Arc<PluginManager>),
 }
 
+#[derive(Debug, Default)]
+struct ActiveTasks {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+impl ActiveTasks {
+    fn track(self: &Arc<Self>) -> ActiveTaskGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveTaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle.notified();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.count.load(Ordering::Acquire) == 0;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ActiveTaskGuard {
+    tracker: Arc<ActiveTasks>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.idle.notify_waiters();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AppStateInner {
     csrf_token: String,
@@ -134,6 +176,8 @@ struct AppStateInner {
     ws_sync_cache: Arc<WsSyncCache>,
     global_call_slots: Arc<Semaphore>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
+    shutdown_tx: watch::Sender<bool>,
+    active_tasks: Arc<ActiveTasks>,
 }
 
 /// Builds an [`AppState`]. See [`AppState::builder`].
@@ -213,6 +257,8 @@ impl AppState {
         ));
         let global_call_slots =
             Arc::new(Semaphore::new(config.ws_max_in_flight_calls_global.max(1)));
+        let (shutdown_tx, _) = watch::channel(false);
+        let active_tasks = Arc::new(ActiveTasks::default());
         Self {
             inner: Arc::new(AppStateInner {
                 csrf_token: Uuid::new_v4().to_string(),
@@ -222,6 +268,8 @@ impl AppState {
                 ws_sync_cache,
                 global_call_slots,
                 cef_supervisor,
+                shutdown_tx,
+                active_tasks,
             }),
         }
     }
@@ -258,6 +306,26 @@ impl AppState {
     /// Steam CEF supervisor when the daemon started one.
     pub(crate) fn cef_supervisor(&self) -> Option<&Arc<CefSupervisor>> {
         self.inner.cef_supervisor.as_ref()
+    }
+
+    /// Signal open WebSocket sessions and server background tasks to shut down gracefully.
+    pub fn begin_shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    /// Subscribe to server shutdown signals.
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.inner.shutdown_tx.subscribe()
+    }
+
+    /// Track an active WebSocket RPC task for graceful shutdown draining.
+    pub(crate) fn track_task(&self) -> ActiveTaskGuard {
+        self.inner.active_tasks.track()
+    }
+
+    /// Wait up to `timeout` for all tracked in-flight server RPC tasks to finish.
+    pub async fn wait_for_tasks(&self, timeout: Duration) -> bool {
+        self.inner.active_tasks.wait_idle(timeout).await
     }
 
     pub(crate) fn subscribe_plugin_events(&self) -> Option<broadcast::Receiver<PluginEvent>> {

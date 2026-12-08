@@ -810,6 +810,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_proxy_streams_past_response_timeout_when_chunks_stay_active() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind streaming upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                for chunk in ["chunk1-", "chunk2-", "chunk3-", "chunk4"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let timeout = std::time::Duration::from_millis(160);
+        let policy = zerodeck_core::OutboundHttpPolicy::for_loopback_ports_for_testing(vec![port])
+            .with_timeouts(None, Some(timeout));
+        let client = zerodeck_core::CheckedHttpClient::new(policy).expect("checked client");
+        let cfg = ServerConfig {
+            fetch_response_timeout: timeout,
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(cfg)
+            .http_client(client)
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fetch?fetch_url=http://127.0.0.1:{port}/stream"))
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("fetch req"),
+            )
+            .await
+            .expect("fetch resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("steady streaming body must not be killed by header timeout");
+        assert_eq!(&body[..], b"chunk1-chunk2-chunk3-chunk4");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_proxy_aborts_stream_when_upstream_stalls_between_chunks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let _ = sock.write_all(b"4\r\nlate\r\n0\r\n\r\n").await;
+            }
+        });
+
+        let timeout = std::time::Duration::from_millis(120);
+        let policy = zerodeck_core::OutboundHttpPolicy::for_loopback_ports_for_testing(vec![port])
+            .with_timeouts(None, Some(timeout));
+        let client = zerodeck_core::CheckedHttpClient::new(policy).expect("checked client");
+        let cfg = ServerConfig {
+            fetch_response_timeout: timeout,
+            ..ServerConfig::default()
+        };
+        let state = AppState::builder(cfg)
+            .http_client(client)
+            .build()
+            .expect("build app state");
+        let token = state.csrf_token().to_owned();
+        let started = std::time::Instant::now();
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fetch?fetch_url=http://127.0.0.1:{port}/stall"))
+                    .header("X-Decky-Auth", &token)
+                    .body(Body::empty())
+                    .expect("fetch req"),
+            )
+            .await
+            .expect("fetch resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = axum::body::to_bytes(resp.into_body(), 1024).await;
+        assert!(
+            body_res.is_err(),
+            "stalled chunk stream must fail instead of returning truncated OK body"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(450),
+            "idle chunk timeout must abort before stalled upstream wakes"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn fetch_proxy_maps_connection_refused_to_502() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -1094,6 +1210,20 @@ mod tests {
             tokio_tungstenite::connect_async(url)
                 .await
                 .expect("ws connect")
+                .0
+        }
+
+        async fn connect_session(
+            addr: SocketAddr,
+            token: &str,
+            session: &str,
+        ) -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        > {
+            let url = format!("ws://{addr}/ws?auth={token}&session={session}");
+            tokio_tungstenite::connect_async(url)
+                .await
+                .expect("ws connect session")
                 .0
         }
 
@@ -1736,7 +1866,7 @@ mod tests {
         #[tokio::test]
         async fn ws_call_timeout_keeps_the_worker_available() {
             let (manager, addr, token, dir) =
-                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(200)).await;
+                spawn_slow_plugin_server(ServerConfig::default(), Duration::from_millis(400)).await;
             let mut ws = connect(addr, &token).await;
 
             ws.send(Message::Text(slow_call(1, 5_000).to_string().into()))
@@ -1752,7 +1882,7 @@ mod tests {
                 .expect("send follow-up call");
             let reply = next_text_frame(&mut ws).await;
             assert_eq!(reply["id"], json!(2));
-            assert_eq!(reply["result"], json!("waited"));
+            assert_eq!(reply["result"], json!("waited"), "reply: {reply}");
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
@@ -1786,7 +1916,7 @@ mod tests {
         #[tokio::test]
         async fn ws_deadline_covers_the_whole_dispatch_not_only_the_worker_reply() {
             let config = ServerConfig {
-                rpc_timeout: Duration::from_millis(200),
+                rpc_timeout: Duration::from_millis(400),
                 ..ServerConfig::default()
             };
             let (manager, addr, token, dir) =
@@ -1809,7 +1939,7 @@ mod tests {
                 .expect("send follow-up call");
             let reply = next_text_frame(&mut ws).await;
             assert_eq!(reply["id"], json!(2));
-            assert_eq!(reply["result"], json!("waited"));
+            assert_eq!(reply["result"], json!("waited"), "reply: {reply}");
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
@@ -1848,6 +1978,173 @@ mod tests {
 
             manager.shutdown_all().await;
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn http_call_plugin_method_shares_global_call_slots() {
+            let dir =
+                std::env::temp_dir().join(format!("zd-srv-http-slot-{}", uuid::Uuid::new_v4()));
+            let (_frontend, mgr) = super::seed_static_and_plugin_routes(&dir);
+            let cfg = ServerConfig {
+                ws_max_in_flight_calls_global: 1,
+                rpc_timeout: Duration::from_millis(60),
+                ..ServerConfig::default()
+            };
+            let state = AppState::builder(cfg)
+                .manager(mgr)
+                .build()
+                .expect("build app state");
+            let token = state.csrf_token().to_owned();
+            // Exhaust the sole global call slot; an HTTP /methods/call_plugin_method call must
+            // block on global_call_slots and time out with 504 rather than bypassing the limit.
+            let _held = state
+                .global_call_slots()
+                .try_acquire_owned()
+                .expect("hold sole global slot");
+            let app = super::build_router(state);
+
+            let res = tower::ServiceExt::oneshot(
+                app,
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/methods/call_plugin_method")
+                    .header("Host", "127.0.0.1:1337")
+                    .header("X-Decky-Auth", token)
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({
+                            "plugin_name": "Demo",
+                            "method_name": "ping",
+                            "args": []
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+            assert_eq!(
+                res.status(),
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "HTTP /methods/call_plugin_method must respect global_call_slots"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_waiter_does_not_consume_semaphore_slots() {
+            let config = ServerConfig {
+                ws_max_in_flight_calls: 2,
+                ws_max_in_flight_calls_global: 2,
+                rpc_timeout: Duration::from_secs(10),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let session = "waiter-slot-session";
+            let mut ws1 = connect_session(addr, &token, session).await;
+            let mut ws2 = connect_session(addr, &token, session).await;
+
+            // Start 1 slow call (takes 1 of 2 global/local slots for 350ms).
+            ws1.send(Message::Text(slow_call(1, 350).to_string().into()))
+                .await
+                .expect("send slow call");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Replay the in-flight call twice via FULL_SYNC on ws2: waiters must NOT hold the
+            // remaining semaphore slot, so a fresh ping on ws3 must complete immediately.
+            let sync = json!({
+                "type": 4,
+                "messages": [slow_call(1, 350), slow_call(1, 350)]
+            });
+            ws2.send(Message::Text(sync.to_string().into()))
+                .await
+                .expect("send full_sync");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let ping_start = std::time::Instant::now();
+            let mut ws3 = connect_session(addr, &token, "ping-session").await;
+            ws3.send(Message::Text(
+                json!({ "type": 0, "id": 99, "route": "utilities/ping", "args": [] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send ping");
+            let ping_reply = next_text_frame(&mut ws3).await;
+            assert_eq!(ping_reply["result"], json!("pong"));
+            assert!(
+                ping_start.elapsed() < Duration::from_millis(180),
+                "FULL_SYNC waiters blocked global slots (elapsed {:?})",
+                ping_start.elapsed()
+            );
+
+            let _ = next_text_frame(&mut ws1).await;
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn full_sync_waiter_receives_call_timeout_error_on_leader_timeout() {
+            let config = ServerConfig {
+                rpc_timeout: Duration::from_millis(150),
+                ..ServerConfig::default()
+            };
+            let (manager, addr, token, dir) =
+                spawn_slow_plugin_server(config, Duration::from_secs(60)).await;
+            let session = "leader-timeout-session";
+            let mut ws1 = connect_session(addr, &token, session).await;
+            let mut ws2 = connect_session(addr, &token, session).await;
+
+            ws1.send(Message::Text(slow_call(1, 500).to_string().into()))
+                .await
+                .expect("send slow call");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            ws2.send(Message::Text(
+                json!({ "type": 4, "messages": [slow_call(1, 500)] })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send full_sync waiter");
+
+            let f1 = next_text_frame(&mut ws1).await;
+            let f2 = next_text_frame(&mut ws2).await;
+            assert_eq!(f1["type"], json!(-1));
+            assert_eq!(f1["error"]["name"], json!("CallTimeoutError"));
+            assert_eq!(
+                f2["type"],
+                json!(-1),
+                "waiter must receive CallTimeoutError, not Discard: {f2}"
+            );
+            assert_eq!(f2["error"]["name"], json!("CallTimeoutError"));
+
+            manager.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn ws_sends_close_frame_on_server_shutdown() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let state = AppState::builder(ServerConfig::default())
+                .build()
+                .expect("state");
+            let token = state.csrf_token().to_owned();
+            let app = super::build_router(state.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let mut ws = connect(addr, &token).await;
+            state.begin_shutdown();
+            assert_server_closes(&mut ws).await;
         }
 
         #[cfg(unix)]

@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tracing::warn;
+use uuid::Uuid;
 use zerodeck_platform::{PlatformError, PlatformPaths, PrivilegeTarget, SafePath, lock_unpoisoned};
 use zerodeck_plugin_host::{
     HostError, PluginEvent, PluginSpawnSpec, PluginState, PluginSupervisor, SupervisorConfig,
@@ -59,6 +61,64 @@ pub enum LoaderEvent {
     FrontendReloaded { plugin: String, directory: String },
 }
 
+/// Kind of tracked administrative plugin operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminOperationKind {
+    Install,
+    Uninstall,
+    Reload,
+}
+
+/// Snapshot of an in-flight administrative operation tracked by [`PluginManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOperationInfo {
+    pub id: Uuid,
+    pub kind: AdminOperationKind,
+    pub target: String,
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct OperationRegistry {
+    active: Mutex<HashMap<String, AdminOperationInfo>>,
+    idle: Notify,
+}
+
+/// RAII guard holding an active administrative operation slot for a plugin target.
+#[derive(Debug)]
+#[must_use = "dropping the operation guard releases the target lock"]
+pub struct OperationGuard {
+    registry: Arc<OperationRegistry>,
+    target: String,
+    id: Uuid,
+}
+
+impl OperationGuard {
+    /// Returns the unique identifier assigned to this operation.
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        let empty = {
+            let mut guard = lock_unpoisoned(&self.registry.active);
+            if guard
+                .get(&self.target)
+                .is_some_and(|info| info.id == self.id)
+            {
+                guard.remove(&self.target);
+            }
+            guard.is_empty()
+        };
+        if empty {
+            self.registry.idle.notify_waiters();
+        }
+    }
+}
+
 /// Coordinates discovered plugins, `loader.json` settings, plugin installation, and worker
 /// supervision.
 #[derive(Debug)]
@@ -77,6 +137,8 @@ pub struct PluginManager {
     python_host_missing: Mutex<Option<String>>,
     /// Spawn preflight refusals by `manifest.name`, cleared when a later preflight passes.
     failure_reasons: Mutex<HashMap<String, String>>,
+    /// In-flight administrative mutations keyed by plugin target.
+    operations: Arc<OperationRegistry>,
     /// Recovery mode: discovered plugins are listed but never executed.
     safe_mode: bool,
 }
@@ -205,8 +267,66 @@ impl PluginManager {
             loader_events_tx,
             python_host_missing: Mutex::new(None),
             failure_reasons: Mutex::new(HashMap::new()),
+            operations: Arc::new(OperationRegistry::default()),
             safe_mode,
         })
+    }
+
+    /// Registers an in-flight administrative operation for `target`, failing with
+    /// [`CoreError::OperationConflict`] if another operation is already running for it.
+    pub fn begin_operation(
+        &self,
+        kind: AdminOperationKind,
+        target: impl Into<String>,
+    ) -> Result<OperationGuard, CoreError> {
+        let target = target.into();
+        let id = Uuid::new_v4();
+        let mut active = lock_unpoisoned(&self.operations.active);
+        if let Some(existing) = active.get(&target) {
+            return Err(CoreError::OperationConflict {
+                target,
+                operation_id: existing.id,
+            });
+        }
+        active.insert(
+            target.clone(),
+            AdminOperationInfo {
+                id,
+                kind,
+                target: target.clone(),
+                started_at: Instant::now(),
+            },
+        );
+        Ok(OperationGuard {
+            registry: Arc::clone(&self.operations),
+            target,
+            id,
+        })
+    }
+
+    /// Lists currently active administrative operations.
+    #[must_use]
+    pub fn active_operations(&self) -> Vec<AdminOperationInfo> {
+        lock_unpoisoned(&self.operations.active)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Waits up to `timeout` for all active administrative operations to finish.
+    pub async fn wait_for_operations(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.operations.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock_unpoisoned(&self.operations.active).is_empty() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return lock_unpoisoned(&self.operations.active).is_empty();
+            }
+        }
     }
 
     /// Returns the resolved [`PlatformPaths`] hierarchy used by this manager.
@@ -310,6 +430,7 @@ impl PluginManager {
 
     /// Restarts an enabled, active plugin worker cleanly after refreshing its on-disk manifests.
     pub async fn reload_plugin(&self, plugin_name: &str) -> Result<(), CoreError> {
+        let _op = self.begin_operation(AdminOperationKind::Reload, plugin_name)?;
         let _lifecycle = self.lifecycle_lock.lock().await;
         if self.safe_mode {
             return Err(CoreError::SafeMode);
@@ -428,6 +549,13 @@ impl PluginManager {
         if self.safe_mode {
             return Err(CoreError::SafeMode);
         }
+        let early_op = req
+            .expected_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| self.begin_operation(AdminOperationKind::Install, name))
+            .transpose()?;
         let allow_unverified = self.allow_unverified_installs();
         let staged = prepare_staged_plugin(
             &self.paths,
@@ -437,6 +565,12 @@ impl PluginManager {
             allow_unverified,
         )
         .await?;
+        let _late_op = match &early_op {
+            Some(_) => None,
+            None => {
+                Some(self.begin_operation(AdminOperationKind::Install, &staged.manifest().name)?)
+            }
+        };
 
         let _lifecycle = self.lifecycle_lock.lock().await;
         let existing = self.find_plugin(&staged.manifest().name);
@@ -643,6 +777,7 @@ impl PluginManager {
         plugin_name: &str,
         purge_data: bool,
     ) -> Result<(), CoreError> {
+        let _op = self.begin_operation(AdminOperationKind::Uninstall, plugin_name)?;
         let _lifecycle = self.lifecycle_lock.lock().await;
         let plugin = self
             .find_plugin(plugin_name)
@@ -657,13 +792,20 @@ impl PluginManager {
 
         shutdown_worker_if_present(&self.supervisor, &plugin.manifest.name, true).await?;
 
-        let plugins_dir = self.paths.plugins_dir();
-        crate::installer::remove_plugin_install_state(&plugins_dir, &plugin.directory)?;
-        remove_path_if_exists(&plugins_dir.join(&plugin.directory))?;
-        if purge_data {
-            remove_path_if_exists(&self.paths.settings_dir().join(&plugin.directory))?;
-            remove_path_if_exists(&self.paths.data_dir().join(&plugin.directory))?;
-        }
+        let plugins_root = self.paths.plugins_dir();
+        let settings_root = self.paths.settings_dir().clone();
+        let data_root = self.paths.data_dir().clone();
+        let dir_name = plugin.directory.clone();
+        crate::blocking::run_blocking(move || {
+            crate::installer::remove_plugin_install_state(&plugins_root, &dir_name)?;
+            remove_path_if_exists(&plugins_root.join(&dir_name))?;
+            if purge_data {
+                remove_path_if_exists(&settings_root.join(&dir_name))?;
+                remove_path_if_exists(&data_root.join(&dir_name))?;
+            }
+            Ok(())
+        })
+        .await?;
 
         self.remove_plugin_entry(&plugin.directory);
         self.clear_failure_reason(&plugin.manifest.name);

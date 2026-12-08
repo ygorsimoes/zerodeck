@@ -158,12 +158,18 @@ async fn handle_readyz(State(state): State<AppState>) -> Json<Value> {
 async fn handle_cef_status(State(state): State<AppState>) -> Response {
     match state.cef_supervisor() {
         Some(supervisor) => {
-            let environment = zerodeck_platform::detect_steam_environment(
-                zerodeck_platform::PlatformPaths::from_env().user_home(),
-            );
-            let mut status = serde_json::to_value(supervisor.status())
+            let supervisor_status = supervisor.status();
+            let environment = tokio::task::spawn_blocking(|| {
+                zerodeck_platform::detect_steam_environment(
+                    zerodeck_platform::PlatformPaths::from_env().user_home(),
+                )
+            })
+            .await
+            .ok();
+            let mut status = serde_json::to_value(supervisor_status)
                 .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-            if let Ok(environment) = serde_json::to_value(environment)
+            if let Some(environment) = environment
+                && let Ok(environment) = serde_json::to_value(environment)
                 && let Some(object) = status.as_object_mut()
             {
                 object.insert("environment".to_owned(), environment);

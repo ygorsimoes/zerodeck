@@ -2,6 +2,7 @@
 
 use std::error::Error as StdError;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -26,7 +27,7 @@ pub(crate) async fn handle_frontend_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(root, &raw_path, &method, &headers, false)
+    serve_static_under(root, &raw_path, &method, &headers, false).await
 }
 
 pub(crate) async fn handle_static_file(
@@ -38,7 +39,7 @@ pub(crate) async fn handle_static_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(&root.join("static"), &raw_path, &method, &headers, false)
+    serve_static_under(&root.join("static"), &raw_path, &method, &headers, false).await
 }
 
 pub(crate) async fn handle_locales_file(
@@ -50,7 +51,7 @@ pub(crate) async fn handle_locales_file(
     let Some(root) = state.config().frontend_dir.as_deref() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    serve_static_under(&root.join("locales"), &raw_path, &method, &headers, false)
+    serve_static_under(&root.join("locales"), &raw_path, &method, &headers, false).await
 }
 
 pub(crate) async fn handle_plugin_frontend_bundle(
@@ -68,6 +69,7 @@ pub(crate) async fn handle_plugin_frontend_bundle(
         &headers,
         true,
     )
+    .await
 }
 
 pub(crate) async fn handle_plugin_dist_file(
@@ -85,6 +87,7 @@ pub(crate) async fn handle_plugin_dist_file(
         &headers,
         false,
     )
+    .await
 }
 
 pub(crate) async fn handle_plugin_assets_file(
@@ -102,6 +105,7 @@ pub(crate) async fn handle_plugin_assets_file(
         &headers,
         false,
     )
+    .await
 }
 
 /// Decky-compatible asset URLs: plugin bundles reference `/plugins/<name>/<file>` (for example the
@@ -124,28 +128,28 @@ pub(crate) async fn handle_plugin_relative_file(
     let PluginBackend::Live(manager) = state.backend() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
-        match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
-            Ok(opened) => {
-                return stream_file_response(opened, &method, false, if_modified_since(&headers));
+    let manager = Arc::clone(manager);
+    let open_res = tokio::task::spawn_blocking(move || {
+        for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
+            match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(err) if err.is_path_escape() || is_permission_denied(&err) => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
-            Err(err) if err.is_path_escape() => return core_file_error_response(&err),
-            Err(CoreError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-            }
-            Err(CoreError::Platform(plat))
-                if StdError::source(&plat)
-                    .and_then(|s| s.downcast_ref::<std::io::Error>())
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
-            {
-                return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-            }
-            Err(_) => {}
         }
+        Ok(None)
+    })
+    .await;
+    match open_res {
+        Ok(Ok(Some(opened))) => {
+            stream_file_response(opened, &method, false, if_modified_since(&headers))
+        }
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        Ok(Err(err)) => core_file_error_response(&err),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
-    (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
 pub(crate) async fn handle_plugin_data_file(
@@ -163,9 +167,10 @@ pub(crate) async fn handle_plugin_data_file(
         &headers,
         false,
     )
+    .await
 }
 
-fn serve_static_under(
+async fn serve_static_under(
     root: &Path,
     raw_rel: &str,
     method: &Method,
@@ -176,13 +181,21 @@ fn serve_static_under(
         Ok(p) => p,
         Err(err) => return err.into_response(),
     };
-    match SafePath::new(root).and_then(|jail| jail.open(&rel_path)) {
-        Ok(opened) => stream_file_response(opened, method, no_store, if_modified_since(headers)),
-        Err(err) => core_file_error_response(&CoreError::Platform(err)),
+    let root = root.to_path_buf();
+    let open_res = tokio::task::spawn_blocking(move || {
+        SafePath::new(&root).and_then(|jail| jail.open(&rel_path))
+    })
+    .await;
+    match open_res {
+        Ok(Ok(opened)) => {
+            stream_file_response(opened, method, no_store, if_modified_since(headers))
+        }
+        Ok(Err(err)) => core_file_error_response(&CoreError::Platform(err)),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }
 
-fn serve_plugin_scope_file(
+async fn serve_plugin_scope_file(
     state: &AppState,
     raw_name: &str,
     scope: PluginFileScope,
@@ -202,9 +215,17 @@ fn serve_plugin_scope_file(
     let PluginBackend::Live(manager) = state.backend() else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
-    match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
-        Ok(opened) => stream_file_response(opened, method, no_store, if_modified_since(headers)),
-        Err(err) => core_file_error_response(&err),
+    let manager = Arc::clone(manager);
+    let open_res = tokio::task::spawn_blocking(move || {
+        manager.open_plugin_file(&plugin_name, scope, &rel_path)
+    })
+    .await;
+    match open_res {
+        Ok(Ok(opened)) => {
+            stream_file_response(opened, method, no_store, if_modified_since(headers))
+        }
+        Ok(Err(err)) => core_file_error_response(&err),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }
 
@@ -243,6 +264,16 @@ fn decode_safe_rel_path(raw: &str) -> Result<String, (StatusCode, &'static str)>
         }
     }
     Ok(decoded)
+}
+
+fn is_permission_denied(err: &CoreError) -> bool {
+    match err {
+        CoreError::Io { source, .. } => source.kind() == std::io::ErrorKind::PermissionDenied,
+        CoreError::Platform(plat) => StdError::source(plat)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied),
+        _ => false,
+    }
 }
 
 fn core_file_error_response(err: &CoreError) -> Response {

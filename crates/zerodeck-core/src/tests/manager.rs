@@ -1062,3 +1062,44 @@ async fn reinstall_of_the_same_version_reports_a_new_revision() {
 
     manager.shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_manager_tracks_and_conflicts_concurrent_admin_operations() {
+    use std::time::Duration;
+
+    let dir = TestDir::new("mgr-op-id");
+    let paths = manager_test_paths(&dir.0);
+    let manager = test_manager_open(&paths);
+
+    let guard = manager
+        .begin_operation(crate::AdminOperationKind::Install, "Demo")
+        .expect("acquire initial operation_id");
+    let active = manager.active_operations();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, guard.id());
+    assert_eq!(active[0].target, "Demo");
+
+    let conflict = manager
+        .begin_operation(crate::AdminOperationKind::Uninstall, "Demo")
+        .expect_err("conflicting operation on same target must fail");
+    assert!(matches!(
+        conflict,
+        CoreError::OperationConflict { operation_id, .. } if operation_id == guard.id()
+    ));
+
+    // Distinct targets can stage concurrently, and wait_for_operations times out while active.
+    let other = manager
+        .begin_operation(crate::AdminOperationKind::Reload, "Other")
+        .expect("distinct target succeeds");
+    assert!(!manager.wait_for_operations(Duration::from_millis(20)).await);
+    drop(other);
+    drop(guard);
+    assert_eq!(
+        manager.active_operations(),
+        Vec::<crate::AdminOperationInfo>::new()
+    );
+    assert!(manager.wait_for_operations(Duration::from_millis(50)).await);
+
+    manager.shutdown_all().await;
+}

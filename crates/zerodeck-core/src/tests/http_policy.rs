@@ -329,3 +329,31 @@ async fn checked_http_client_preserves_timeouts_and_user_agent() {
 
     server.abort();
 }
+
+#[test]
+fn http_policy_blocks_aws_ipv6_imds_and_https_downgrade_redirects() {
+    let policy = crate::http_policy::OutboundHttpPolicy::production();
+
+    let imds: std::net::IpAddr = "fd00:ec2::254".parse().expect("valid ipv6");
+    let err_imds = policy
+        .validate_ip(imds)
+        .expect_err("AWS IPv6 IMDS address must be blocked");
+    assert!(matches!(err_imds, CoreError::HttpPolicy(_)));
+
+    // Generic RFC 4193 IPv6 ULA LAN hosts remain allowed for LAN Steam Deck plugins.
+    let lan_ula: std::net::IpAddr = "fd00::1".parse().expect("valid ipv6");
+    assert!(policy.validate_ip(lan_ula).is_ok());
+
+    let https_origin = url::Url::parse("https://example.com/plugin.zip").expect("valid url");
+    let err_downgrade = policy
+        .validate_redirect_target(&https_origin, "http://example.com/plugin.zip")
+        .expect_err("HTTPS -> HTTP redirect downgrade must be blocked");
+    assert!(matches!(err_downgrade, CoreError::HttpPolicy(_)));
+
+    // HTTPS -> HTTPS remains valid.
+    assert!(
+        policy
+            .validate_redirect_target(&https_origin, "https://cdn.example.com/plugin.zip")
+            .is_ok()
+    );
+}

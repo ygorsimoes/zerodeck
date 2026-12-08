@@ -36,8 +36,8 @@ pub use installer::{
     sanitize_directory_name, stage_local_archive,
 };
 pub use manager::{
-    LoaderEvent, PluginFileScope, PluginManager, PluginManagerBuilder, PluginSummary,
-    resolve_static_file,
+    AdminOperationInfo, AdminOperationKind, LoaderEvent, OperationGuard, PluginFileScope,
+    PluginManager, PluginManagerBuilder, PluginSummary, resolve_static_file,
 };
 pub use settings::SettingsManager;
 pub use watcher::{DebugWatcherHandle, start_debug_watcher};

@@ -61,7 +61,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "loader/get_settings" => dispatch_get_settings(&state, &call),
         "loader/set_setting" => dispatch_set_setting(&state, &call).await,
         "zerodeck/health" => dispatch_health(&state, &call),
-        "zerodeck/update_status" => dispatch_update_status(&state, &call),
+        "zerodeck/update_status" => dispatch_update_status(&state, &call).await,
         "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
         "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(
@@ -309,9 +309,13 @@ fn dispatch_health(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
 /// The route is read-only: it never fetches a channel, stages or activates anything, and it never
 /// returns a path. A missing snapshot is `never`; a malformed or unknown schema is `unreadable`, so
 /// the panel cannot mistake it for "up to date".
-fn dispatch_update_status(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
+async fn dispatch_update_status(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
     let config = state.config();
-    let update = match crate::read_update_check(config.update_status_path.as_deref()) {
+    let update = match crate::update_status::read_update_check_async(
+        config.update_status_path.clone(),
+    )
+    .await
+    {
         crate::UpdateCheckRead::Missing => json!({ "outcome": "never" }),
         crate::UpdateCheckRead::Unreadable => json!({ "outcome": "unreadable" }),
         crate::UpdateCheckRead::Present(status) => {

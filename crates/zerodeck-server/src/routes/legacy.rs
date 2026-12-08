@@ -109,9 +109,18 @@ async fn handle_http_call_plugin_method(state: &AppState, body: &[u8]) -> Respon
         .args
         .unwrap_or_else(|| if legacy { json!({}) } else { json!([]) });
 
-    let call = manager.call_plugin_method(&req.plugin_name, &req.method_name, args, legacy);
-    let Ok(call) = tokio::time::timeout(state.config().rpc_timeout, call).await else {
-        return gateway_timeout(&req.method_name, state.config().rpc_timeout);
+    let global_slots = state.global_call_slots();
+    let timeout = state.config().rpc_timeout;
+    let call = async {
+        let Ok(_global) = global_slots.acquire_owned().await else {
+            return Err(CoreError::Host(HostError::WorkerStopped));
+        };
+        manager
+            .call_plugin_method(&req.plugin_name, &req.method_name, args, legacy)
+            .await
+    };
+    let Ok(call) = tokio::time::timeout(timeout, call).await else {
+        return gateway_timeout(&req.method_name, timeout);
     };
     plugin_call_response(call)
 }

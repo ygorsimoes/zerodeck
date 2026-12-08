@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.8](https://github.com/ygorsimoes/zerodeck/compare/v0.1.7...v0.1.8) (2026-12-08)
+
+
+### ✨ Features
+
+* **release:** add on-demand beta prereleases ([#72](https://github.com/ygorsimoes/zerodeck/issues/72)) ([45c2866](https://github.com/ygorsimoes/zerodeck/commit/45c2866e7a2590885e18782c92d307f74914520f))
+* **release:** auto-sync bootstrap SHA and refresh PR after publish ([#70](https://github.com/ygorsimoes/zerodeck/issues/70)) ([1571224](https://github.com/ygorsimoes/zerodeck/commit/15712245f8a452bc8b91440da537aabde771ac05))
+
+
+### 🐛 Bug Fixes
+
+* **ci:** allow draft qualification to read the release ([#60](https://github.com/ygorsimoes/zerodeck/issues/60)) ([a5d4bf9](https://github.com/ygorsimoes/zerodeck/commit/a5d4bf9274554eabefcad6c85d3a9c439f95dc55))
+* **core,server,frontend:** harden concurrency, RPC deadlines, /fetch SSRF/streaming, and async I/O ([#73](https://github.com/ygorsimoes/zerodeck/issues/73)) ([13f7057](https://github.com/ygorsimoes/zerodeck/commit/13f7057a2da3d51f357f97c4128d9272293e3f2d))
+* harden first install, Steam panel fallback, and release gating ([#58](https://github.com/ygorsimoes/zerodeck/issues/58)) ([fa9231f](https://github.com/ygorsimoes/zerodeck/commit/fa9231f722ac7f0945db95e17f93fece643df64f))
+* **release:** automate beta version derivation and harden the cut ([#74](https://github.com/ygorsimoes/zerodeck/issues/74)) ([b813671](https://github.com/ygorsimoes/zerodeck/commit/b813671f0ebaed234ad924c88ff4b254b6d08023))
+* **release:** download draft assets through the asset endpoint ([#62](https://github.com/ygorsimoes/zerodeck/issues/62)) ([e3f57d6](https://github.com/ygorsimoes/zerodeck/commit/e3f57d62c3af97c4a19a6e1fbd1ea8c1a9fb0651))
+* **release:** guard Release Please PRs against unpublished drafts ([#69](https://github.com/ygorsimoes/zerodeck/issues/69)) ([fd310c0](https://github.com/ygorsimoes/zerodeck/commit/fd310c0c4f7be9f8b5204229a8f234a358395bb6))
+* **release:** harden qualification and refresh dependencies ([#68](https://github.com/ygorsimoes/zerodeck/issues/68)) ([332c601](https://github.com/ygorsimoes/zerodeck/commit/332c6016d64464dc3bf3f25df32c41f47089fe31))
+* resolve P0 stability, permission, CEF, and QAM bugs ([#71](https://github.com/ygorsimoes/zerodeck/issues/71)) ([e3e526c](https://github.com/ygorsimoes/zerodeck/commit/e3e526cc2133658d149ec8309e3578ed8c4063db))
+
 ## [0.1.7](https://github.com/ygorsimoes/zerodeck/compare/v0.1.6...v0.1.7) (2026-12-04)
 
 

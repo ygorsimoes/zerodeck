@@ -653,7 +653,10 @@ def cliff_output(
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         if token:
             cmd.extend(["--github-token", token])
-    return run(cmd).strip()
+    rendered = run(cmd).strip()
+    # git-cliff's loop templates leave a blank line between consecutive bullets. Keep the
+    # spacing around headings and sections, but make each list compact.
+    return re.sub(r"(?m)^([*-] [^\n]*)\n\n(?=[*-] )", r"\1\n", rendered)
 
 
 def read_highlights(root: Path, source: str, version: str) -> str:
@@ -684,7 +687,8 @@ def compose_body(
     if channel == "stable":
         header = (
             f"# ZeroDeck {tag}\n\n"
-            f"`Stable` · {datetime.date.today().isoformat()} · [Full changelog]({compare}) · "
+            f"`Stable` · {datetime.date.today().isoformat()} · "
+            f"[Changelog](https://github.com/{owner_repo}/blob/{tag}/CHANGELOG.md) · "
             f"[Compare]({compare})\n"
         )
         update = (
@@ -697,7 +701,7 @@ def compose_body(
         header = (
             f"# 🧪 ZeroDeck {tag}\n\n"
             f"`Pre-release` · Testing · base {version.split('-', 1)[0]} · "
-            f"previous {previous_tag or 'none'}\n"
+            f"previous {previous_tag or 'none'} · [Compare]({compare})\n"
         )
         warning = (
             "> ⚠️ This is a Beta. It is not a Stable release, never moves the Stable channel, "
@@ -712,24 +716,25 @@ def compose_body(
     if highlights:
         parts.extend(["## ✨ Highlights\n", highlights, ""])
     if changes:
+        # The release commit and automation commits are authored by bots; they are not people.
+        changes = re.sub(
+            r"(?m)^- @[^\n]*\[bot\](?: \(first contribution\))?\n?", "", changes
+        )
         parts.extend([changes, ""])
     parts.extend(
         [
+            update,
             "## 📦 Assets\n",
             "<!-- zerodeck-assets -->",
             "",
-            update,
             "## ✅ Verification\n",
             "- Immutable GitHub Release with build provenance attestations.",
             "- Packaged-archive tests and the VM gate on the exact draft bytes.",
             f"- Qualification profile: `{'full' if channel == 'stable' else 'pr'}`.",
             "",
-            "## 👥 Contributors\n",
-            "See the commit authors and pull requests above.",
-            "",
         ]
     )
-    return "\n".join(parts).replace("\n\n\n", "\n\n").rstrip() + "\n"
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(parts)).rstrip() + "\n"
 
 
 def changelog_entry(

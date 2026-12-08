@@ -144,9 +144,9 @@ git -C "${work}" add -A
 git -C "${work}" commit --quiet -m "chore(release): record migration baseline"
 
 echo new >>"${work}/Cargo.toml"
-git -C "${work}" commit --quiet -am "feat(release): new release train"
+git -C "${work}" commit --quiet -am "feat(release): new release train (#70)" -m "Release-train fixture body."
 echo new >>"${work}/Cargo.toml"
-git -C "${work}" commit --quiet -am "fix(release): harden the train"
+git -C "${work}" commit --quiet -am "fix(release): harden the train (#71)"
 source="$(git -C "${work}" rev-parse HEAD)"
 git -C "${work}" tag -a v0.1.8-beta.1 -m "reserved beta"
 git -C "${work}" push --quiet origin main --tags
@@ -303,6 +303,17 @@ assert_eq "$(git -C "${origin}" rev-parse "${tag_sha}^")" "${source}"
 changed="$(git -C "${origin}" diff --name-only "${tag_sha}^" "${tag_sha}" | LC_ALL=C sort)"
 expected=$'CHANGELOG.md\nCargo.lock\nCargo.toml\nDockerfile\nfrontend/package.json\nfuzz/Cargo.lock\nhosts/python/pyproject.toml'
 assert_eq "${changed}" "${expected}"
+changelog="$(git -C "${origin}" show v0.1.8:CHANGELOG.md)"
+if ! grep -q "New release train" <<<"${changelog}"; then
+    echo "${changelog}" >&2
+    fail "release tooling missing from the changelog"
+fi
+if grep -q "(#70)" <<<"${changelog}" || grep -q "(#71)" <<<"${changelog}"; then
+    fail "the changelog duplicates a PR reference"
+fi
+if grep -q -- "— @" <<<"${changelog}"; then
+    fail "the changelog should not attribute authors"
+fi
 python3 - "${state}" <<'PY'
 import json
 import sys
@@ -311,11 +322,42 @@ state = json.load(open(sys.argv[1], encoding="utf-8"))
 drafts = [release for release in state["releases"] if release["draft"]]
 assert len(drafts) == 1, drafts
 assert drafts[0]["tag_name"] == "v0.1.8", drafts
-assert "## ✨ Features" in drafts[0]["body"], drafts[0]["body"]
-assert "Hidden feature" in drafts[0]["body"], drafts[0]["body"]
-assert "zerodeck-assets" in drafts[0]["body"], drafts[0]["body"]
+body = drafts[0]["body"]
+assert "## ✨ Features" in body, body
+assert "Hidden feature" in body, body
+assert "zerodeck-assets" in body, body
+assert "<details>" in body, body
+assert "<summary>🛠️ Release Tooling</summary>" in body, body
+assert "New release train" in body, body
+assert "(#70)" not in body, body
+assert "(#71)" not in body, body
+assert "## 👥 Contributors" not in body, body
+assert "[Changelog](https://github.com/fixture/repo/blob/v0.1.8/CHANGELOG.md)" in body, body
+assert "[Compare](https://github.com/fixture/repo/compare/v0.1.4...v0.1.8)" in body, body
 assert state["dispatches"][-1]["inputs"]["operation"] == "prepare", state["dispatches"]
 assert state["dispatches"][-1]["inputs"]["channel"] == "stable", state["dispatches"]
+PY
+
+# Bot accounts (release automation) are not people and must not be listed as contributors.
+python3 - "${repo_root}" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1] + "/deploy/update")
+import release
+
+body = release.compose_body(
+    channel="stable",
+    repo="fixture/repo",
+    version="0.1.8",
+    tag="v0.1.8",
+    source="a" * 40,
+    previous_tag="v0.1.4",
+    changes="## 👥 Contributors\n\n- @github-actions[bot]\n- @ygorsimoes\n",
+    highlights="",
+)
+assert "github-actions[bot]" not in body, body
+assert "@ygorsimoes" in body, body
+assert body.count("## 👥 Contributors") == 1, body
 PY
 
 # --- resume: same source/tag reuses the draft --------------------------------
@@ -336,6 +378,8 @@ PY
 # --- a second candidate is blocked globally ---------------------------------
 echo test >>"${work}/Cargo.toml"
 git -C "${work}" commit --quiet -am "feat: another change"
+echo tooling >>"${work}/Cargo.toml"
+git -C "${work}" commit --quiet -am "fix(release): beta tooling (#72)"
 git -C "${work}" push --quiet origin main
 source2="$(git -C "${work}" rev-parse HEAD)"
 blocked="$("${release_py[@]}" plan --channel beta --sha "${source2}" || true)"
@@ -434,6 +478,10 @@ assert "## ✨ Features" in body, body
 assert "Pre-release" in body, body
 assert "zerodeck-assets" in body, body
 assert "CHANGELOG.md" not in body, body
+assert "🛠️ Release Tooling" in body, body
+assert "Beta tooling" in body, body
+assert "(#72)" not in body, body
+assert "[Compare](https://github.com/fixture/repo/compare/" in body, body
 PY
 
 # --- publish fails closed when more than one draft is active -----------------

@@ -21,15 +21,6 @@ gh_bin="${GH_BIN:-gh}"
 openssl_bin="${OPENSSL:-openssl}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 provenance="${here}/provenance.sh"
-legacy_tags="v0.1.1 v0.1.2 v0.1.3 v0.1.4"
-
-provenance_ref() {
-    local needle="$1" candidate
-    for candidate in ${legacy_tags}; do
-        [[ "${candidate}" == "${needle}" ]] && { echo "refs/heads/main"; return; }
-    done
-    echo "refs/tags/${needle}"
-}
 
 usage() {
     sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -104,7 +95,7 @@ PY
 # Provenance: exact repository, signer workflow, source commit and artifact digest.
 bash "${provenance}" verify-build --repo "${repository}" --file "${archive}" \
     --tag "${tag}" --source-sha "${source_sha}" \
-    --source-ref "$(provenance_ref "${tag}")" --gh "${gh_bin}"
+    --source-ref "refs/tags/${tag}" --gh "${gh_bin}"
 
 manual_sha=""
 manual_size=""
@@ -135,12 +126,12 @@ PY
         die "manual and managed archives were not built from the same inputs"
     bash "${provenance}" verify-build --repo "${repository}" --file "${manual}" \
         --tag "${tag}" --source-sha "${source_sha}" \
-        --source-ref "$(provenance_ref "${tag}")" --gh "${gh_bin}"
+        --source-ref "refs/tags/${tag}" --gh "${gh_bin}"
 fi
 
 if [[ "${channel}" == stable ]]; then
     if ! bash "${provenance}" verify-vm --repo "${repository}" --file "${archive}" \
-        --tag "${tag}" --source-ref "$(provenance_ref "${tag}")" \
+        --tag "${tag}" --source-ref "refs/tags/${tag}" \
         --profile full --gh "${gh_bin}"; then
         echo "sign-channel: no verified Stable VM result for ${tag} (${sha256})" >&2
         exit 33

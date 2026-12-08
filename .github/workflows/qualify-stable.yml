@@ -30,9 +30,9 @@ on:
         default: ""
         type: string
       source_ref:
-        description: Git ref the draft was built from (provenance source)
+        description: Git ref the draft was built from (must be refs/tags/<tag>)
         required: false
-        default: refs/heads/main
+        default: ""
         type: string
       profile:
         description: VM scenario set (full for Stable, pr for a prerelease)
@@ -54,11 +54,8 @@ permissions: {}
 
 jobs:
   qualify:
-    # A candidate is qualified at its exact release tag; legacy releases may still be qualified
-    # from main. Nothing can be triggered from an unreviewed branch.
-    if: >-
-      startsWith(github.ref, 'refs/heads/main') ||
-      startsWith(github.ref, 'refs/tags/v')
+    # Qualification runs at the exact release tag; nothing can be triggered from a branch.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     concurrency:

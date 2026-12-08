@@ -26,7 +26,7 @@
 - Pin tools by version ARG and, for downloads, SHA-256; actions by commit SHA; per-job `permissions`; `persist-credentials: false`.
 - Arch image pin: `https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x86_64-cloudimg-20261115.625457.qcow2`, SHA-256 `dbd02830f6eb0fe07ef6e5edaddbae8b577ce4296d9e79118904704cce0a1f60`, 569933312 bytes.
 - VM exit codes: `0` pass, `1` fail, `77` skip; CI treats `77` as failure.
-- Conventional Commits; never bump versions by hand; keep release-please markers.
+- Conventional Commits; never bump versions by hand; keep the version markers.
 - Focused Rust commands run as `docker compose run --rm -T dev cargo test --locked -p <crate> --test <file> <filter>`; finish every task with `just check` (and `just ci` when the task touches `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or `.github/**`).
 
 ## Review Focus
@@ -275,13 +275,13 @@
 ### Task 14: Workflows call recipes only
 
 **Files:**
-- Modify: `.github/workflows/{ci,release-please,promote-tuf}.yml`, `justfile`, `.github/CODEOWNERS`
+- Modify: `.github/workflows/{ci,release,promote-tuf}.yml`, `justfile`, `.github/CODEOWNERS`
 - Test: `just lint-infra` (actionlint, zizmor)
 
 **Interfaces:**
 - Produces recipes (public → private): `release-identity` (prints `tag`, `version`, `build_id` for `$GITHUB_OUTPUT`), `release-verify tag` (verify assets + attestations once), `release-publish tag release_id` (calls `publish-release.sh --publish`), `promote-request tag channel [--dry-run]`, `lint-units` (the former unit-file grep test: `zerodeck.service` has no `Wants=`/`Requires=` on the recovery unit; added to `lint-infra`).
 - `ci.yml`: workflow `permissions: {}`, each job `permissions: contents: read`; `${{ }}` values only in `env:`; `check-release` runs in the `docker` job; old `updater-vm` job removed here (re-added in Task 18).
-- `release-please.yml`: no workflow-level `concurrency`; publish job `environment: release`, `RELEASE_PLEASE_TOKEN` required (no fallback); build+push by digest only (`outputs: type=image,push-by-digest=true`), one provenance mechanism (`attest-build-provenance`), `cache-from: type=gha,scope=runtime`, no `cache-to`; tags `X.Y.Z`, `X.Y`, `latest` created with `docker buildx imagetools create` after `release-publish`; commit check fails closed on a non-SHA `target_commitish`; `release_id` taken from `upload_url` only.
+- The release workflow: no workflow-level `concurrency`; publish job `environment: release`, a dedicated release token required (no fallback); build+push by digest only (`outputs: type=image,push-by-digest=true`), one provenance mechanism (`attest-build-provenance`), `cache-from: type=gha,scope=runtime`, no `cache-to`; tags `X.Y.Z`, `X.Y`, `latest` created with `docker buildx imagetools create` after `release-publish`; commit check fails closed on a non-SHA `target_commitish`; `release_id` taken from `upload_url` only.
 - `promote-tuf.yml`: job `if: github.ref == 'refs/heads/main'`; steps call `just verify-stable-evidence`, `just test-release-package`, `just promote-request`; build-id self-comparison removed.
 - `CODEOWNERS`: `/deploy/ @ygorsimoes`, `/deploy/update/evidence/ @ygorsimoes`, `/.github/workflows/ @ygorsimoes` (owners added later by the maintainer).
 

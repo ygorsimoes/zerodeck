@@ -56,14 +56,14 @@ def replace_once(path: Path, pattern: str, replacement: str) -> None:
 cargo = root / "Cargo.toml"
 replace_once(
     cargo,
-    r'^(version = )"[^"]+"( # x-release-please-version)$',
+    r'^(version = )"[^"]+"( # x-zerodeck-version)$',
     rf'\1"{version}"\2',
 )
-# Both the `# x-release-please-start-version` block and every local workspace dependency must move
+# Both the `# x-zerodeck-start-version` block and every local workspace dependency must move
 # together or `cargo --locked` and `release-versions.py check` disagree.
 text = cargo.read_text(encoding="utf-8")
-start = text.index("# x-release-please-start-version")
-end = text.index("# x-release-please-end", start)
+start = text.index("# x-zerodeck-start-version")
+end = text.index("# x-zerodeck-end", start)
 block = re.sub(r'(zerodeck-[\w-]+ = \{ version = )"[^"]+"', rf'\1"{version}"', text[start:end])
 cargo.write_text(text[:start] + block + text[end:], encoding="utf-8")
 

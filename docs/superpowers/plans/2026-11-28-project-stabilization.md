@@ -27,7 +27,7 @@ Docker Buildx, GitHub Actions, Linux/systemd and KVM.
 - Keep required job IDs and names `rust`, `deny`, `python`, `frontend`, `docker`.
   Use public `just` recipes, Actions pinned by SHA, least-privilege permissions and
   `persist-credentials: false`. Treat caches as disposable and PR artifacts as test-only.
-- Release Please owns versions. Never publish or promote a release as part of the PR verification.
+- The release workflow owns versions. Never publish or promote a release as part of the PR verification.
   Stable's automated VM attestation still binds to the exact published managed digest.
 - A physical Steam Deck is never a prerequisite. CI evidence is sufficient unless the reviewer
   requests specific additional evidence for that PR. No test result is inferred from a skipped run.
@@ -79,16 +79,16 @@ and the update plans/specs in `docs/superpowers/` dated 2026-11-26 and 2026-11-2
 
 ### Task 2 — Make version bumps reproducible
 
-**Files:** `release-please-config.json`, `.github/workflows/release-please.yml` if needed,
+**Files:** the release automation configuration and workflow if needed,
 `deploy/update/tests/release-versions.py` (new), `justfile`, `deploy/update/RELEASE.md`.
 
 **Interfaces:** `just check-release-versions` validates root/fuzz manifests and lockfiles and
-the version markers owned by Release Please; aggregate it from `just check-release`.
+the version markers owned by the release workflow; aggregate it from `just check-release`.
 
 - [ ] Add a fixture check for a `0.1.0` → `0.1.1` release bump. Assert the root and fuzz
   locks track local path crates; `zerodeck-fuzz` itself remains `0.0.0`; registry entries and
   checksums are unchanged; manifest, Dockerfile, Python and frontend versions agree.
-  Run with the pinned Release Please version (17.6.0 at the audit) in a scratch checkout.
+  Run with the pinned release automation version used at the audit in a scratch checkout.
 - [ ] Reproduce the stale-lock failure with the generated versions and `cargo metadata --locked`
   for both the workspace and `fuzz/Cargo.toml`. Record which files the pinned updater changes.
 - [ ] Keep the single release strategy and add targeted `extra-files` updates for both locks.
@@ -352,8 +352,8 @@ the worker workload measurement (Task 10) and the readiness-test split (Task 11)
 
 Deviations recorded during implementation:
 
-- Task 2: the pinned Release Please `GenericToml` updater cannot select `[[package]]` entries
-  (verified against 17.6.0), so lock synchronization is a repo-owned step on the release branch,
+- Task 2: the pinned release automation updater cannot select `[[package]]` entries
+  (verified at implementation time), so lock synchronization is a repo-owned step on the release branch,
   now verified with `release-versions.py check` before it pushes. The fixture derives its version
   pair from the checkout so it also runs on a branch a release already bumped.
 - Task 3: the smoke is `runtime-smoke.mjs` run by the pinned Node image in the daemon's network

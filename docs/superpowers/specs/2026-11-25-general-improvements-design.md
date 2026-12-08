@@ -46,7 +46,7 @@ check` passed cleanly before any change.
 - New Rust dependencies must pass `deny.toml`; new tools are pinned in the `Dockerfile` (version
   `ARG` + SHA-256 for downloaded binaries); new Actions are pinned by commit SHA.
 - CI jobs call `just` recipes; required job ids `rust`, `deny`, `python`, `frontend`, `docker` stay.
-- Conventional Commits; Release Please owns versions.
+- Conventional Commits; the release workflow owns versions.
 - After each PR: `just check`; PRs touching `Dockerfile`, `compose.yaml`, `justfile`, or
   `.github/**` run `just ci`.
 
@@ -61,7 +61,7 @@ check` passed cleanly before any change.
    lots of rebasing between dependent items.
 
 The owner handed the "how" to the builder; approach 2 was picked because it fits the existing
-Release Please / Conventional Commits flow and lets security fixes ship before the refactors.
+release workflow / Conventional Commits flow and lets security fixes ship before the refactors.
 
 ## Design
 

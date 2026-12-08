@@ -28,7 +28,7 @@ import re, sys
 root, version = sys.argv[1:3]
 path = f"{root}/Cargo.toml"
 text = open(path).read()
-text, count = re.subn(r'^version = "[^"]+"( # x-release-please-version)', f'version = "{version}"\\1', text, count=1, flags=re.M)
+text, count = re.subn(r'^version = "[^"]+"( # x-zerodeck-version)', f'version = "{version}"\\1', text, count=1, flags=re.M)
 if count != 1:
     raise SystemExit("candidate: cannot find the workspace version line")
 text = re.sub(

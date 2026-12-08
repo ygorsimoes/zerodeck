@@ -78,4 +78,4 @@
 - [ ] **Step 3: Verify links.** Every relative link target exists (`ls` each path); anchors into `CONTRIBUTING.md` match its headings; `<picture>` has both sources and the dark fallback. Render on GitHub preview (push to the PR branch only with user OK) or the local browser pane.
 - [ ] **Step 4: Verify tutorials.** Run the from-source commands and `curl http://127.0.0.1:1337/healthz` → Expected `{"status":"ok"}`. Run `docker compose config --quiet` → no output.
 - [ ] **Step 5: Run `just check`** → Expected: all green (required by AGENTS.md).
-- [ ] **Step 6: Ask the user to commit** (`docs(readme): …`) on `feat/release-please-and-oss-docs`.
+- [ ] **Step 6: Ask the user to commit** (`docs(readme): …`) on `feat/release-and-oss-docs`.

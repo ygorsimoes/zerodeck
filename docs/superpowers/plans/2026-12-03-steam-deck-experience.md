@@ -26,7 +26,7 @@ adaptation, simple lifecycle). No separate spec file exists.
 - `just check` after the final edit; `just ci` when `Dockerfile`, `compose.yaml`, `justfile`,
   `.devcontainer/` or `.github/**` change.
 - Keep the required CI job ids `rust`, `deny`, `python`, `frontend`, `docker` unchanged.
-- Preserve `# x-release-please-version` markers; never bump versions by hand.
+- Preserve `# x-zerodeck-version` markers; never bump versions by hand.
 - Pin new tools and Actions; no new third-party Rust or Python dependencies.
 - Never weaken `SafePath`, atomic writes, archive checks, privilege drop, CORS or auth.
 - Every path the installer executes after `sudo` is a root-owned verified copy.
@@ -156,7 +156,7 @@ the verified manual archive, and runs it with `--start`; `--check`, `--channel t
 
 ## Task 6: Release, documentation and verification polish
 
-**Files:** `.github/workflows/release-please.yml`, `.github/workflows/channels.yml`,
+**Files:** `.github/workflows/release.yml`, `.github/workflows/channels.yml`,
 `deploy/update/package-release.sh`, `README.md`, `docs/guides/steamdeck.md`, `CHANGELOG.md`.
 
 - [ ] Publish `install.sh` and `ZeroDeck-Install.desktop` as immutable release assets; keep the

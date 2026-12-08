@@ -41,7 +41,7 @@ updates the other.
 
 ## Loader distribution and local activation
 
-Versioning remains with Release Please. Use draft → package and smoke test by exact commit
+Versioning remains with the release workflow. Use draft → package and smoke test by exact commit
 and OCI digest → attest and upload → publish immutable release → authorize the digest in
 TUF. A failed draft/promotion can be retried by exact version and digest. Use separate
 signing authority for TUF root/targets, and CI/KMS automation for expiring online metadata.

@@ -27,30 +27,17 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 provenance="${here}/../provenance.sh"
 gh_bin="$(command -v -- "${GH_BIN:-gh}")"
-legacy_tags="v0.1.1 v0.1.2 v0.1.3 v0.1.4"
-provenance_ref() {
-    local needle="$1" candidate
-    for candidate in ${legacy_tags}; do
-        [[ "${candidate}" == "${needle}" ]] && { echo "refs/heads/main"; return; }
-    done
-    echo "refs/tags/${needle}"
-}
 tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 [[ "${tag}" =~ ${tag_pattern} ]] && [[ "${tag}" != v0.0.0 ]] || {
     echo "qualify-stable: expected a v<SemVer> tag with a possible predecessor" >&2
     exit 2
 }
-# The provenance record names the ref the build ran under: `refs/heads/main` for Stable and
-# `refs/tags/<tag>` for a prerelease cut on an explicit tag.
-source_ref="${ZERODECK_QUALIFY_SOURCE_REF:-refs/heads/main}"
-[[ "${source_ref}" =~ ^refs/(heads|tags)/[A-Za-z0-9._/-]+$ ]] || {
-    echo "qualify-stable: invalid source ref: ${source_ref}" >&2
+# Qualification always runs at the release tag; provenance is bound to that exact ref.
+source_ref="${ZERODECK_QUALIFY_SOURCE_REF:-refs/tags/${tag}}"
+[[ "${source_ref}" == "refs/tags/${tag}" ]] || {
+    echo "qualify-stable: qualification must run at refs/tags/${tag}" >&2
     exit 2
 }
-if [[ "${source_ref}" == refs/heads/main && " ${legacy_tags} " != *" ${tag} "* ]]; then
-    echo "qualify-stable: new releases must be qualified at refs/tags/${tag}; dispatch the workflow at the tag" >&2
-    exit 2
-fi
 
 # Downloads one release asset by name. A draft is only addressable by release ID, never by tag.
 download_asset() {
@@ -95,7 +82,7 @@ PY
             --pattern "${asset}" --dir "${dest}" >&2 || return
         bash "${provenance}" verify-build --repo "${repo}" --file "${dest}/${asset}" \
             --tag "${version_tag}" --source-sha "${source_sha}" \
-            --source-ref "$(provenance_ref "${version_tag}")" --gh "${gh_bin}" || return
+            --source-ref "refs/tags/${version_tag}" --gh "${gh_bin}" || return
     done
     printf '%s\n' "${source_sha}"
 }
@@ -283,7 +270,7 @@ if [[ -n "${stable_candidates}" ]]; then
         fi
         previous_archive="${baseline_dir}/zerodeck-${previous}-linux-x86_64.managed.tar.gz"
         if bash "${provenance}" verify-vm --repo "${repo}" --file "${previous_archive}" \
-            --tag "${previous}" --source-ref "$(provenance_ref "${previous}")" \
+            --tag "${previous}" --source-ref "refs/tags/${previous}" \
             --profile full --gh "${gh_bin}" >/dev/null 2>&1; then
             baseline_tag="${previous}"
             break

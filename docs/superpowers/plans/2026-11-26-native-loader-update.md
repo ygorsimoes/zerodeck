@@ -40,7 +40,7 @@
 | `crates/zerodeck-updater/src/{main,lib,state,generation,catalog,stage,service}.rs` | CLI, persisted update state, generation store, TUF selection, archive preparation, systemd activation. |
 | `crates/zerodeckd/src/{main,install}.rs` and `crates/zerodeck-server/src/routes/mod.rs` | Managed layout resolution and private-to-local readiness contract; keep standalone startup working. |
 | `deploy/systemd/{zerodeck,zerodeck-apply,zerodeck-recovery,zerodeck-check}.service`, `deploy/systemd/zerodeck-check.timer` | Daemon, apply/recover helpers and opt-in metadata checks. |
-| `.github/workflows/release-please.yml`, `release-please-config.json`, `Dockerfile`, `justfile`, `deploy/update/` | Package layout, verified bootstrap, publish/promotion workflow and operations runbook. |
+| `.github/workflows/release.yml`, the release automation configuration, `Dockerfile`, `justfile`, `deploy/update/` | Package layout, verified bootstrap, publish/promotion workflow and operations runbook. |
 | `crates/zerodeck-updater/tests/`, `deploy/update/tests/`, `README.md` | Repeatable fault tests, VM/Deck release evidence and user commands. |
 
 Focused Rust invocations below run in the Docker dev environment via
@@ -180,7 +180,7 @@ Declare the native service tool as binary `zerodeckctl` in the updater crate man
 
 ### Task 5: Build, publish, and bootstrap the trust chain
 
-**Files:** `.github/workflows/release-please.yml`, `release-please-config.json`,
+**Files:** `.github/workflows/release.yml`, the release automation configuration,
 `Dockerfile`, `justfile`, `deploy/update/{bootstrap,tests/release.sh,RELEASE.md}`.
 
 **Interfaces:** `just dist <tag> <image>` still produces the `.tar.gz` and checksums;
@@ -201,7 +201,7 @@ The verified administrative bootstrap exposes `--convert-existing-zerodeck` and
 - [ ] Run `just dist ci-updater` against the locally built runtime and run
   `bash deploy/update/tests/release.sh <archive>` with the printed path; the managed
   layout assertions fail before the packaging change.
-- [ ] Keep version selection with Release Please. Prepare drafts, build from the exact
+- [ ] Keep version selection with the release workflow. Prepare drafts, build from the exact
   commit, package by OCI digest (not a mutable tag), verify assets/provenance, then
   publish. Make upload retries target the same draft without overwriting a released
   digest. Configure a separate TUF-on-CI promotion for already published bytes with no

@@ -77,7 +77,7 @@
 * **plugins:** support verified administrator-controlled adoption ([582f23a](https://github.com/ygorsimoes/zerodeck/commit/582f23ae403956705473d9cc2fdfedf1733001c9))
 * **qam:** add plugin panel with loader and CEF status ([9c3f4dc](https://github.com/ygorsimoes/zerodeck/commit/9c3f4dc989c0a71660a7f8396354d7f862a332b6))
 * **qam:** add plugin panel with loader and CEF status ([40fda16](https://github.com/ygorsimoes/zerodeck/commit/40fda16a8f553287502d101f89134dd6c4c983bf))
-* **release:** configure Release Please, GHCR/tarball publishing, PR lint, and OSS docs ([#7](https://github.com/ygorsimoes/zerodeck/issues/7)) ([18d4c01](https://github.com/ygorsimoes/zerodeck/commit/18d4c016244022c7fbfa2eb96a83f0d8fb5bcc63))
+* **release:** configure release automation, GHCR/tarball publishing, PR lint, and OSS docs ([#7](https://github.com/ygorsimoes/zerodeck/issues/7)) ([18d4c01](https://github.com/ygorsimoes/zerodeck/commit/18d4c016244022c7fbfa2eb96a83f0d8fb5bcc63))
 * **server,core:** implement Phase 3 full server, FilePicker, and plugin installer ([69e6cd1](https://github.com/ygorsimoes/zerodeck/commit/69e6cd1ac43578eaff85d85ec99d76e31a201c90))
 * stabilize release, CI, and Steam integration ([bab59f1](https://github.com/ygorsimoes/zerodeck/commit/bab59f1c7e9cd361f76e9297c98ee79f7672b0eb))
 * **updater:** add native update, recovery and CI-signed release channels ([#23](https://github.com/ygorsimoes/zerodeck/issues/23)) ([6737c80](https://github.com/ygorsimoes/zerodeck/commit/6737c808bdb47c253088161549d10ba0031f8cab))

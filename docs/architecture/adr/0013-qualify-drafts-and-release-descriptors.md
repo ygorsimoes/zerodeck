@@ -13,7 +13,7 @@ soon as Stable advanced to another tag.
 - The release workflow builds once, uploads and verifies assets on the unpublished draft, attests
   the exact bytes, and keeps `dist/` as a workflow artifact. It does not publish.
 - A reusable `Qualify Stable` workflow accepts a draft **release ID** and the exact source SHA. It
-  downloads draft assets by asset ID (never by tag), verifies the release-please provenance
+  downloads draft assets by asset ID (never by tag), verifies the historical release provenance
   attestation, runs the same VM scenarios, and attests the VM predicate on the candidate digest.
   The historical baseline still comes only from published immutable releases with VM evidence.
 - Only after qualification succeeds does the publication job download the same `dist/` artifact,

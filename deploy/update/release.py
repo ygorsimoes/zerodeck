@@ -35,8 +35,7 @@ BETA_TAG_RE = re.compile(
     r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.([1-9][0-9]*)$"
 )
 RELEASE_HEADING_RE = re.compile(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\]")
-CARGO_VERSION_RE = re.compile(r'^version = "([^"]+)" # x-release-please-version$', re.MULTILINE)
-LEGACY_TAGS = {"v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"}
+CARGO_VERSION_RE = re.compile(r'^version = "([^"]+)" # x-zerodeck-version$', re.MULTILINE)
 MARKERS = [
     "Cargo.toml",
     "Cargo.lock",
@@ -139,7 +138,7 @@ def cargo_version(root: Path, ref: str) -> str:
         raise ReleaseError(f"cannot read Cargo.toml at {ref}: {error}") from error
     match = CARGO_VERSION_RE.search(text)
     if not match:
-        raise ReleaseError(f"{ref}:Cargo.toml has no x-release-please-version marker")
+        raise ReleaseError(f"{ref}:Cargo.toml has no x-zerodeck-version marker")
     return match.group(1)
 
 

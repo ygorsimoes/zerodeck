@@ -289,8 +289,8 @@ Simplification (behavior-preserving):
   checks run via `just check-release` inside an existing job; `updater-vm` runs the real gate with
   KVM and caches the Arch image. Required job ids `rust`, `deny`, `python`, `frontend`, `docker`
   are unchanged.
-- `release-please.yml`: drop workflow-level concurrency (keep the job group); publish job uses
-  `environment: release` and requires `RELEASE_PLEASE_TOKEN` (no `GITHUB_TOKEN` fallback); image
+- The release workflow: drop workflow-level concurrency (keep the job group); publish job uses
+  `environment: release` and requires a dedicated release token (no `GITHUB_TOKEN` fallback); image
   pushed by digest and tagged (`X.Y.Z`, `X.Y`, `latest`) only after the release is published; one
   provenance mechanism; cache `scope=runtime` read-only; one verification pass after upload; the
   commit check fails closed; `gh` and `curl` resolved through `PATH`; the token never on argv.
@@ -319,7 +319,7 @@ Simplification (behavior-preserving):
 - Create the TUF-on-CI repository, generate root/targets keys, add the `repository_dispatch`
   receiver workflow there.
 - Create GitHub environments `release` and `production` (deployment branch policy `main`, required
-  reviewers), the `RELEASE_PLEASE_TOKEN` secret with admin read for immutable releases, and enable
+  reviewers), the dedicated release token secret with admin read for immutable releases, and enable
   immutable releases.
 - Run the real SteamOS VM path and the Deck checklist.
 

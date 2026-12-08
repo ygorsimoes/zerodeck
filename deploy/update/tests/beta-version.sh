@@ -35,7 +35,7 @@ grep -q "expected a SemVer" "${tmp}/reject.log"
 
 assert_version() {
     local work="$1" version="$2" python_version="$3"
-    grep -q "^version = \"${version}\" # x-release-please-version$" "${work}/Cargo.toml" || {
+    grep -q "^version = \"${version}\" # x-zerodeck-version$" "${work}/Cargo.toml" || {
         echo "release version: workspace version was not bumped to ${version}" >&2
         exit 1
     }

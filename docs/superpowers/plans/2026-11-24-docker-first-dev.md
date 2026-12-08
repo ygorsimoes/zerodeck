@@ -15,7 +15,7 @@
 - Required CI check names stay exactly: `rust`, `deny`, `python`, `frontend`, `docker`.
 - Tool pins: cargo-deny 0.22.1, just 1.59.0, uv 0.13.10, ruff 0.17.6, pyright 1.1.414, cargo-fuzz 0.13.2, actionlint 1.7.12, hadolint v2.15.1, pnpm 12.16.1, Node 26, Rust 1.100.0.
 - Downloaded binaries are SHA-256 verified; actions pinned by commit SHA.
-- Release Please markers in `Dockerfile` stay intact; no version bumps.
+- Version markers in `Dockerfile` stay intact; no version bumps.
 - `docker compose config --quiet` and `just check` must pass.
 
 ## Review Focus
@@ -58,7 +58,7 @@
 
 ### Task 4: CI
 
-**Files:** Modify `.github/workflows/ci.yml`, `.github/workflows/release-please.yml`; Create `.github/actions/dev-image/action.yml`
+**Files:** Modify `.github/workflows/ci.yml`, `.github/workflows/release.yml`; Create `.github/actions/dev-image/action.yml`
 
 - [ ] Composite action builds `dev` image with GHA cache and the runner UID.
 - [ ] Jobs `rust`, `deny`, `python` (+ `python-tests` matrix via `just py-test-on`), `frontend`, `docker` (runtime build + `just smoke`), `infra`, `fuzz` all call `just`.

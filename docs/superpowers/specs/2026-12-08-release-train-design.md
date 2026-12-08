@@ -6,10 +6,10 @@ Date: 2026-12-08
 
 ## Intent
 
-Release Please owns a release PR that stays open and requires CI, review and a merge. In this
-repository that PR became the release bottleneck: it failed CI, it stranded versions whose drafts
-were abandoned, and the Beta cut depended on the PR branch. The release source of truth must be a
-tag and a GitHub Release, cut and published from one action, with no release PR and no push to
+The previous PR-based release workflow kept a release PR open and required CI, review and a merge.
+In this repository that PR became the release bottleneck: it failed CI, it stranded versions whose
+drafts were abandoned, and the Beta cut depended on the PR branch. The release source of truth must
+be a tag and a GitHub Release, cut and published from one action, with no release PR and no push to
 `main`.
 
 ## Goals
@@ -21,8 +21,7 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
 - A draft release is the candidate; `candidate.json` is its attested identity; no rebuild on a
   retry or on a digest/provenance disagreement.
 - One active candidate globally; channels and aliases promote monotonically.
-- New provenance requires the exact tag ref and the executed VM profile; legacy tags are an
-  explicit, closed allowlist.
+- New provenance requires the exact tag ref and the executed VM profile.
 - The final pipeline job verifies the requested operation's real postconditions.
 
 ## Non-goals
@@ -36,10 +35,10 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
 
 ## Approaches considered
 
-1. **Keep Release Please and auto-merge an on-demand release PR.** It preserves the existing
-   changelog/version logic, but Release Please only creates a release from a merged release PR.
-   The Beta base still needs the PR branch, the repository must enable auto-merge, and the PR
-   remains the failure domain. Rejected.
+1. **Keep the previous PR-based release workflow and auto-merge an on-demand release PR.** It
+   preserves the existing changelog/version logic, but the workflow only creates a release from a
+   merged release PR. The Beta base still needs the PR branch, the repository must enable
+   auto-merge, and the PR remains the failure domain. Rejected.
 2. **Dispatch-only release train with `git-cliff` (chosen).** The cut is a generated commit
    reachable only from its tag; the draft targets the release commit. GitHub reports a draft's
    public URL as `untagged-*` until publication, but its `tag_name` remains the requested tag as
@@ -48,8 +47,8 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
    resends the tag with the body update. The pipeline validates the draft, builds/qualifies only
    when necessary and publishes immutable bytes. It is the only option that removes the PR and
    keeps a single version/changelog engine.
-3. **Hybrid: Release Please for Stable, git-cliff for Beta.** Two version/changelog engines and
-   two provenance policies. Rejected.
+3. **Hybrid: the previous PR workflow for Stable, git-cliff for Beta.** Two version/changelog
+   engines and two provenance policies. Rejected.
 
 ## Baseline decision
 
@@ -61,9 +60,9 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
 - `notes_base_sha`: last release distributed on the target channel.
 - `changelog_base_ref`: the history base, including reserved versions.
 
-The bump uses the reserved development line; the notes use the last bytes users received. The
-migration state is `previous stable = 0.1.4`, `declared = 0.1.7`; the next Stable is `0.1.8` and
-its notes include the unreleased 0.1.5–0.1.7 work. The one-time migration baseline lives in
+The bump uses the reserved development line; the notes use the last bytes users received. At
+migration time the previous stable was 0.1.4 and `main` declared 0.1.7; the first Stable of the
+train was 0.1.8, with notes since 0.1.4. The one-time migration baseline lives in
 `deploy/update/release-migration.json` (version 0.1.7 at the release commit). No remote baseline tag
 is fabricated.
 
@@ -101,8 +100,7 @@ validation distinguishes:
 New build attestations must come from `.github/workflows/release-pipeline.yml` at
 `refs/tags/<tag>`. New VM evidence must come from `qualify-stable.yml` at the same tag, with the
 `stable-vm/v1` predicate and `qualificationProfile` matching the channel. `provenance.sh` owns the
-policy. The only legacy exception is the closed list `v0.1.1`–`v0.1.4`, whose attestations came from
-`release-please.yml` on `main` and lack a profile.
+policy and accepts only the exact tag ref.
 
 Publishing requires the isolated `GET /repos/{owner}/{repo}/immutable-releases` confirmation using
 `PAT_ADM_READ` (`Administration: read` only); all other operations use `GITHUB_TOKEN`. Testing
@@ -111,40 +109,11 @@ aliases are idempotent so a post-publication failure reconciles without a rebuil
 
 ## Migration
 
-The `v0.1.8-beta.1` draft is abandoned but its tag is kept as a reservation, so the first Beta of
-the train is `0.1.8-beta.2`; the first Stable is `0.1.8`. The Release Please PR and branch are
-retired; no 0.1.5–0.1.7 release is fabricated. The remote cleanup is gated on explicit maintainer
-authorization and evidence capture.
-
-### Captured evidence (2026-12-08)
-
-- Release Please PR #63, `chore(main): release 0.1.8`, state `OPEN`, head
-  `release-please--branches--main` at `7627411657080f8bc0389114e6681065442fb688`,
-  `mergeStateStatus=BLOCKED`; it was never merged.
-- Unpublished draft `v0.1.8-beta.1`, release id `473994545`, `draft=true`,
-  `prerelease=true`, `immutable=false`, `published_at=null`, target
-  `3b3e8d9a1887079a27eb6ab1bc6c090a6e191d28`; its auxiliary branch
-  `beta/v0.1.8-beta.1` exists at the same commit.
-- Remote tags: `v0.1.1`, `v0.1.2`, `v0.1.3`, `v0.1.4`, `v0.1.8-beta.1`. There are no
-  `v0.1.5`, `v0.1.6` or `v0.1.7` tags, matching the unpublished draft history.
-- The cleanup keeps the `v0.1.8-beta.1` tag, closes PR #63, deletes the Release Please branch,
-  deletes the draft release and deletes the auxiliary beta branch. It does not delete the tag.
-
-The gated commands, to be run only after the maintainer's explicit go:
-
-```bash
-gh pr close 63 --comment "Superseded by the tag-only release train."
-git push origin --delete release-please--branches--main
-gh api --method DELETE repos/ygorsimoes/zerodeck/releases/473994545
-git push origin --delete beta/v0.1.8-beta.1
-# v0.1.8-beta.1 intentionally stays as the version reservation.
-```
-
-
+The migration is complete. `v0.1.8-beta.1` and `v0.1.8-beta.2` are kept as abandoned tag
+reservations; the first published Beta was `v0.1.8-beta.3`, and the first Stable was `v0.1.8`.
+No `v0.1.5`–`v0.1.7` release was fabricated.
 
 ## What this does not decide
 
-- The exact moment the legacy channels are re-signed is observable only after the first real release.
 - `main`'s version/changelog are not synchronized; a future manual metadata sync would be a separate
   decision, not part of the release path.
-- The first live attestation/profile verification is exercised by the first real Beta and Stable.

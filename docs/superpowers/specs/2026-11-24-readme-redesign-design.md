@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-24
 **Status:** Awaiting approval
-**Branch / PR:** `feat/release-please-and-oss-docs` (ygorsimoes/zerodeck#7)
+**Branch / PR:** `feat/release-and-oss-docs` (ygorsimoes/zerodeck#7)
 
 ## Intent & why
 

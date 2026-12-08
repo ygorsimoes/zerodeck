@@ -45,13 +45,13 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.4" # x-release-please-version
+version = "0.1.4" # x-zerodeck-version
 edition = "2024"
 
 [workspace.dependencies]
-# x-release-please-start-version
+# x-zerodeck-start-version
 zerodeck-test = { version = "0.1.4", path = "crates/zerodeck-test" }
-# x-release-please-end
+# x-zerodeck-end
 EOF
 cat >"${work}/crates/zerodeck-test/Cargo.toml" <<'EOF'
 [package]
@@ -122,7 +122,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 cargo = root / "Cargo.toml"
 cargo.write_text(
-    cargo.read_text().replace('"0.1.4" # x-release-please-version', '"0.1.7" # x-release-please-version', 1)
+    cargo.read_text().replace('"0.1.4" # x-zerodeck-version', '"0.1.7" # x-zerodeck-version', 1)
     .replace('version = "0.1.4", path', 'version = "0.1.7", path', 1)
 )
 for name in ("Cargo.lock", "fuzz/Cargo.lock", "Dockerfile", "frontend/package.json", "hosts/python/pyproject.toml"):

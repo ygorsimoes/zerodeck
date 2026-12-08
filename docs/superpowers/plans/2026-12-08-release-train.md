@@ -70,9 +70,9 @@
 
 ## Task 5: Migration, removal and validation
 
-**Files:** remove Release Please files/workflows/scripts/tests; update `justfile`, `AGENTS.md`, `CONTRIBUTING.md`, `RELEASE.md`, `docs/README.md`, compatibility matrix, tests README.
+**Files:** remove the previous release automation files/workflows/scripts/tests; update `justfile`, `AGENTS.md`, `CONTRIBUTING.md`, `RELEASE.md`, `docs/README.md`, compatibility matrix, tests README.
 
-- [ ] Capture evidence for PR #63 and the `v0.1.8-beta.1` draft; keep the tag as a reservation; remove draft/branches only with explicit authorization.
-- [ ] Remove RP config/manifest/guard/bootstrap/beta workflow and recipes.
-- [ ] Validate legacy `v0.1.1`–`v0.1.4` provenance and channel selection.
+- [ ] Capture evidence for the previous release PR and the `v0.1.8-beta.1` draft; keep the tag as a reservation; remove draft/branches only with explicit authorization.
+- [ ] Remove the previous release config/manifest/guard/bootstrap/beta workflow and recipes.
+- [ ] Validate the train's provenance and channel selection.
 - [ ] `just ci`; dry-run prepare/publish beta and stable; verify final state.

@@ -57,10 +57,10 @@ root, old, new = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 
 manifest = root / "Cargo.toml"
 text = manifest.read_text()
-text = text.replace(f'version = "{old}" # x-release-please-version',
-                    f'version = "{new}" # x-release-please-version', 1)
-start = text.index("# x-release-please-start-version")
-end = text.index("# x-release-please-end")
+text = text.replace(f'version = "{old}" # x-zerodeck-version',
+                    f'version = "{new}" # x-zerodeck-version', 1)
+start = text.index("# x-zerodeck-start-version")
+end = text.index("# x-zerodeck-end")
 block = text[start:end].replace(f'"{old}"', f'"{new}"')
 manifest.write_text(text[:start] + block + text[end:])
 

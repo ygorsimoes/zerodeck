@@ -52,7 +52,7 @@ Never weaken or bypass these invariants:
 - Use **Conventional Commits** (`feat`, `fix`, `perf`, `refactor`, `docs`, `style`, `test`, `build`, `ci`, `chore`, `revert`) — enforced on PR titles by `.github/workflows/pr-lint.yml`.
 - Releases are cut by the **Release workflow** (`.github/workflows/release.yml` → `release-pipeline.yml`). The git tag and the GitHub Release are the only source of truth; there is no release pull request and nothing is pushed to `main` or to a branch. Any PATCH to a draft release must resend `tag_name`: GitHub otherwise replaces it with an `untagged-*` placeholder, and publishing that draft creates an immutable release under the wrong tag.
   - Versioning, changelog and release notes are owned by `deploy/update/release.py` and `cliff.toml`. Do **not** manually bump versions in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
-  - Preserve `# x-release-please-version`, `# x-release-please-start-version`, and `# x-release-please-end` markers in `Cargo.toml` and `Dockerfile`.
+  - Preserve `# x-zerodeck-version`, `# x-zerodeck-start-version`, and `# x-zerodeck-end` markers in `Cargo.toml` and `Dockerfile`.
   - A release candidate is a GitHub draft; `candidate.json` is the attested identity. Never rebuild a candidate whose digest or attestation disagrees.
   - `PAT_ADM_READ` is a repository-scoped fine-grained token with `Administration: read` only. It is used solely for `GET /repos/{owner}/{repo}/immutable-releases`; every other operation uses `GITHUB_TOKEN`. The signing key stays in the `release-signing` environment.
 

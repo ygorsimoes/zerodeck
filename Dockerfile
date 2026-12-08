@@ -200,9 +200,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release --bin zerodeckd --bin zerodeckctl --bin zerodeck-install
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
-# x-release-please-start-version
+# x-zerodeck-start-version
 ARG VERSION=0.1.7
-# x-release-please-end
+# x-zerodeck-end
 LABEL org.opencontainers.image.title="ZeroDeck" \
       org.opencontainers.image.description="Performance-first, security-hardened Steam Deck plugin loader daemon" \
       org.opencontainers.image.version="${VERSION}" \

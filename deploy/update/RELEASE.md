@@ -166,9 +166,8 @@ New archives must be attested by `.github/workflows/release-pipeline.yml` and bu
 `https://github.com/<owner>/<repo>/attestations/stable-vm/v1` and the channel's profile (`full` for
 Stable, `pr` for Beta). `deploy/update/provenance.sh` centralizes those checks.
 
-The only legacy exception is the explicit list `v0.1.1`, `v0.1.2`, `v0.1.3` and `v0.1.4`: those
-attestations were produced by the old `release-please.yml` on `refs/heads/main` and have no
-`qualificationProfile`. The exception is a named allowlist, not a fallback for a new tag.
+Provenance verification accepts only `refs/tags/<tag>`. Releases published before the train are
+historical and are not re-verified by this tool.
 
 Publishing fails closed when the immutable policy cannot be confirmed. `PAT_ADM_READ` is a
 repository-scoped fine-grained token with only `Administration: read`; it is exposed only to the
@@ -204,11 +203,9 @@ the full VM gate.
 
 ## Migration note (2026-12-08)
 
-The old Release Please PR #63 and the unpublished `v0.1.8-beta.1` draft are retired by the
-migration. The draft and the Release Please branch are deleted; the tag remains as the reservation.
-No `v0.1.5`, `v0.1.6` or `v0.1.7` release is fabricated; the first Stable of the train is `0.1.8`
-with notes since `v0.1.4`. The migration does not run automatically: the maintainer must explicitly
-authorize the remote cleanup after reviewing the captured evidence.
+The previous release PR and the unpublished `v0.1.8-beta.1` draft were retired. No `v0.1.5`,
+`v0.1.6` or `v0.1.7` release was fabricated; the first Stable of the train was `0.1.8` with notes
+since `v0.1.4`.
 
 ## Development previews
 
@@ -267,7 +264,7 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
 - Stable also requires a VM attestation for that same managed archive digest from a
   `Qualify Stable` run at `refs/tags/<tag>` with profile `full`. A manual rerun must be dispatched
   at the tag (`gh workflow run qualify-stable.yml --ref <tag> -f tag=<tag> -f profile=full`); a
-  `main` run is accepted only for the legacy allowlist. Qualification always updates from the
+  branch run is rejected. Qualification always updates from the
   newest published Stable release that already has VM evidence; a lower-version fixture is
   allowed only when no previous immutable stable release exists. The channels job selects the
   newest qualified Stable release directly from immutable release history. It never reads the
@@ -278,7 +275,7 @@ Signing is automatic and lives only in `.github/workflows/channels.yml`:
   qualified result, the channels run leaves Stable unchanged, so qualify the intended release
   before its 90-day document expires. The qualification workflow enforces the baseline from
   immutable release history, and `sign-channel.sh` trusts only attestations from that workflow at
-  the tag (legacy tags at `main`). The qualification VM also installs the candidate's
+  the tag. The qualification VM also installs the candidate's
   packaged `bootstrap.sh` through the production stdin handoff, and, when a signed Stable manifest
   exists, runs the candidate's published `install.sh` against that manifest and the Stable archives in
   a clean VM before uninstalling it. A launcher that fails after `sudo`, or a Stable target that does

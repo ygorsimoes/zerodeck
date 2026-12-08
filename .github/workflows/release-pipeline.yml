@@ -377,15 +377,44 @@ jobs:
           bash deploy/update/publish-release.sh "${args[@]}"
 
   channels:
-    name: Re-sign the channels
+    name: Re-sign the channels from main
     needs: [prepare, publish]
     if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
-      attestations: read
-    uses: ./.github/workflows/channels.yml
-    with:
-      expected_stable_tag: ${{ inputs.channel == 'stable' && inputs.tag || '' }}
+      actions: write
+    steps:
+      - name: Dispatch and wait for the environment-bound channels workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED: ${{ inputs.channel == 'stable' && inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          payload="$(mktemp "${TMPDIR:-/tmp}/zerodeck-channels.XXXXXX")"
+          trap 'rm -f "${payload}"' EXIT
+          python3 - "${EXPECTED}" >"${payload}" <<'PY'
+          import json
+          import sys
+
+          print(json.dumps({
+              "ref": "main",
+              "inputs": {"expected_stable_tag": sys.argv[1]},
+              "return_run_details": True,
+          }))
+          PY
+          response="$(gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/channels.yml/dispatches" \
+            --input "${payload}")"
+          run_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("workflow_run_id", ""))' \
+            <<<"${response}" 2>/dev/null || true)"
+          if [[ -z "${run_id}" ]]; then
+            run_id="$(gh run list --workflow channels.yml --event workflow_dispatch --limit 1 \
+              --json databaseId --jq '.[0].databaseId')"
+          fi
+          [[ -n "${run_id}" ]] || { echo "channels dispatch returned no run id" >&2; exit 1; }
+          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
 
   aliases:
     name: Tag the published image by digest

@@ -11,6 +11,12 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      expected_stable_tag:
+        description: Fail unless the signed Stable document selects this exact tag
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       expected_stable_tag:
@@ -64,7 +70,7 @@ jobs:
           trap 'rm -f "${key}"' EXIT
           just update-channels "${GITHUB_REPOSITORY}" channels "${key}"
       - name: Verify the intended Stable promotion before publishing
-        if: github.event_name == 'workflow_call' && inputs.expected_stable_tag != ''
+        if: inputs.expected_stable_tag != ''
         env:
           EXPECTED: ${{ inputs.expected_stable_tag }}
         run: |
@@ -95,7 +101,7 @@ jobs:
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:channels
 
       - name: Verify the published signed channels
-        if: github.event_name == 'workflow_call' && inputs.expected_stable_tag != ''
+        if: inputs.expected_stable_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED: ${{ inputs.expected_stable_tag }}

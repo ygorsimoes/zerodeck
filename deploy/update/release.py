@@ -65,7 +65,22 @@ def run(cmd: list[str], cwd: Path | None = None, input_text: str | None = None) 
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
-        raise ReleaseError(f"{' '.join(cmd)} failed: {detail}")
+        display: list[str] = []
+        redact_next = False
+        for argument in cmd:
+            if redact_next:
+                display.append("<redacted>")
+                redact_next = False
+                continue
+            if argument in ("--github-token",):
+                display.append(argument)
+                redact_next = True
+                continue
+            if "AUTHORIZATION" in argument.upper() or "BEARER " in argument.upper():
+                display.append("<redacted>")
+                continue
+            display.append(argument)
+        raise ReleaseError(f"{' '.join(display)} failed: {detail}")
     return proc.stdout
 
 

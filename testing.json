@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "channel": "testing",
-  "sequence": 1796767864,
-  "expires": 1804543894,
+  "sequence": 1796767951,
+  "expires": 1804543986,
   "version": "0.1.8-beta.5",
   "digest": "099b94742c356744eb97ccd06c980d23785f9a8542a10fce4f022498b330c77d",
   "size": 4862840,

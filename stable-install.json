@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "channel": "stable",
-  "sequence": 1796770184,
-  "expires": 1804546200,
+  "sequence": 1796770752,
+  "expires": 1804546765,
   "version": "0.1.8",
   "build_id": "v0.1.8-f9b35391c9f9e8ed49eec5f6d44b7af426f91af8",
   "tag": "v0.1.8",

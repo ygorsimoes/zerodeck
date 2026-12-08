@@ -379,10 +379,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
           # The branch only anchors the draft to its tag; the immutable release is tag-addressed.
-          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/release/${TAG}" \
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${CHANNEL}/${TAG}" \
             >/dev/null 2>&1 || true
 
   channels:

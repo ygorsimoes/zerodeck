@@ -2,7 +2,7 @@
 """Plan, cut and verify ZeroDeck releases without a release pull request.
 
 The release source of truth is the git tag plus the GitHub Release. release commits are
-buildable commits reachable from their tag and a temporary `release/<tag>` branch, which exists
+buildable commits reachable from their tag and a temporary `<channel>/<tag>` branch, which exists
 only while the draft is unpublished; nothing is pushed to `main`. A version can be reserved (a
 tag without a published release) and must never be reused.
 
@@ -1388,7 +1388,8 @@ def cmd_cut(args: argparse.Namespace) -> int:
         # annotated tag object to a new draft; it creates an `untagged-*` placeholder instead.
         run(["git", "-C", str(clone), "tag", tag])
         remote = git(root, "remote", "get-url", "origin").strip()
-        branch = f"release/{tag}"
+        channel_branch = "beta" if args.channel == "beta" else "stable"
+        branch = f"{channel_branch}/{tag}"
         # GitHub only keeps a draft associated with its tag when target_commitish is a branch.
         # The branch is temporary: the publish job deletes it after the release is immutable.
         push = [

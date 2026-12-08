@@ -41,7 +41,7 @@ tag and a GitHub Release, cut and published from one action, with no release PR 
    The Beta base still needs the PR branch, the repository must enable auto-merge, and the PR
    remains the failure domain. Rejected.
 2. **Dispatch-only release train with `git-cliff` (chosen).** The cut is a generated commit
-   reachable from its tag and a temporary `release/<tag>` branch; the draft targets the release
+   reachable from its tag and a temporary `<channel>/<tag>` branch; the draft targets the release
    commit, and the branch keeps that commit reachable because GitHub turns a tag-only draft into
    an `untagged-*` placeholder. The pipeline validates the draft, builds/qualifies only when
    necessary, publishes immutable bytes and deletes the branch. It is the only option that removes the PR and keeps a

@@ -212,7 +212,7 @@ if method == "POST" and url == "repos/fixture/repo/releases":
     release = {
         "id": state["next_id"],
         "tag_name": payload["tag_name"],
-        "target_commitish": payload["target_commitish"],
+        "target_commitish": payload.get("target_commitish", "main"),
         "name": payload["name"],
         "body": payload["body"],
         "draft": payload["draft"],

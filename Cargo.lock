@@ -2591,6 +2591,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerodeck-release"
+version = "0.1.7"
+dependencies = [
+ "clap",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "zerodeck-server"
 version = "0.1.7"
 dependencies = [

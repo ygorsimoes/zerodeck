@@ -44,7 +44,7 @@ preview never authorizes or mutates a Stable/Testing channel.
 ```
 
 `scope` is `managed` (daemon, frontend and Python host only) or `full` (manual and managed archives,
-controller and units). A managed preview cannot validate a change to the controller, bootstrap or
+controller and units). A managed preview cannot validate a change to the controller, host transaction or
 systemd units; those require `full` scope and a trusted controller upgrade/rollback path.
 
 The detached signature is the hex-encoded ed25519 signature over the exact descriptor bytes, next to
@@ -145,7 +145,7 @@ the original pre-preview anchor and records the replaced preview as `previous_pr
 of GC. While a preview is active, channel `update`/`upgrade` refuse and `update --check-only` reports
 without fetching metadata or moving a sequence floor.
 
-The channel-leave path is implemented but not yet exercised by a VM scenario; the offline path and
+The channel-leave path is implemented and exercised by the packaged lifecycle; the offline path and
 session lifecycle are covered by the activation tests.
 
 A failed preview trial is rolled back by the existing activation quarantine/recovery path; the

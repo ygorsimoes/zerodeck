@@ -63,13 +63,9 @@ struct Cli {
 enum Command {
     /// Verify the trusted catalog and stage the newest eligible release.
     Update {
-        /// Signed loader channel.
-        #[arg(
-            long,
-            default_value = "stable",
-            value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"])
-        )]
-        channel: String,
+        /// Signed loader channel; defaults to the persisted selection.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
+        channel: Option<String>,
         /// Report the selected release without downloading or staging it.
         #[arg(long)]
         check_only: bool,
@@ -82,14 +78,18 @@ enum Command {
         /// Explicitly start a stopped managed service (required for a first install).
         #[arg(long)]
         start: bool,
-        /// Channel the operator selected for the staged candidate. Testing requires this explicit
-        /// opt-in; the default refuses a Testing authorization.
-        #[arg(
-            long,
-            default_value = "stable",
-            value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"])
-        )]
-        channel: String,
+        /// Channel the operator selected for the staged candidate; defaults to the persisted
+        /// selection (Stable when unknown).
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
+        channel: Option<String>,
+    },
+    /// Select Stable, Beta, an exact version, or return to the rollback generation.
+    Switch {
+        /// `stable`, `beta`, `back`, `v<X.Y.Z>`, or `pr <N>`.
+        target: String,
+        /// Start a stopped managed service as part of the switch.
+        #[arg(long)]
+        start: bool,
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status {
@@ -469,7 +469,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             check_only,
             apply,
         } => {
-            let result = run_update(&cli.root, &channel, check_only, apply)
+            let result = run_update(&cli.root, channel.as_deref(), check_only, apply)
                 .await
                 .map(|_| ());
             // The panel reads the last check; keep the command result authoritative and only record
@@ -477,14 +477,17 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             // maintenance lock leaves the previous snapshot untouched.
             if check_only
                 && let Err(error) = &result
-                && let Some(channel) = Channel::parse(&channel)
+                && let Some(channel) = Channel::parse(channel.as_deref().unwrap_or("stable"))
             {
                 record_failure_best_effort(&cli.root, channel, error);
                 zerodeck_updater::public_status::refresh_from_root(&cli.root);
             }
             result
         }
-        Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
+        Command::Upgrade { start, channel } => {
+            run_upgrade(&cli.root, start, channel.as_deref()).await
+        }
+        Command::Switch { target, start } => run_switch(&cli.root, &target, start).await,
         Command::Status { json } => run_status(&cli.root, json),
         Command::SteamPreflight {
             home,
@@ -719,12 +722,10 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
 
 async fn run_update(
     root: &Path,
-    channel: &str,
+    channel: Option<&str>,
     check_only: bool,
     apply: bool,
 ) -> Result<Option<GenerationId>, UpdateError> {
-    let channel =
-        Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
     fs::create_dir_all(root).map_err(|source| UpdateError::Io {
         path: root.to_path_buf(),
         source,
@@ -736,6 +737,19 @@ async fn run_update(
     // and persist a channel floor while a preview is active.
     let guard = acquire_maintenance_exclusive(&store)?;
     let persisted = state.read()?;
+    if channel.is_none()
+        && let Some(confirmed) = &persisted.confirmed
+        && let zerodeck_updater::Selection::Pinned(identity) = &confirmed.selection
+    {
+        if check_only {
+            println!(
+                "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
+                identity.version, identity.build_id
+            );
+        }
+        return Ok(None);
+    }
+    let channel = resolve_channel(channel, &persisted)?;
     if persisted.preview.is_some() {
         if check_only {
             // A timer check may report the last verified channel candidate, but it must not fetch
@@ -870,10 +884,26 @@ fn ensure_request_matches(
     }
 }
 
-async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), UpdateError> {
-    let channel =
-        Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
+fn resolve_channel(
+    requested: Option<&str>,
+    state: &zerodeck_updater::UpdateState,
+) -> Result<Channel, UpdateError> {
+    if let Some(value) = requested {
+        return Channel::parse(value).ok_or_else(|| UpdateError::InvalidChannel(value.to_owned()));
+    }
+    Ok(state
+        .confirmed
+        .as_ref()
+        .and_then(|confirmed| match confirmed.selection {
+            zerodeck_updater::Selection::Follow(channel) => Some(channel),
+            _ => None,
+        })
+        .unwrap_or(Channel::Stable))
+}
+
+async fn run_upgrade(root: &Path, start: bool, channel: Option<&str>) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
+    let channel = resolve_channel(channel, &state.read()?)?;
     let outcome = if channel == Channel::Stable {
         enqueue_upgrade(&store, &state, &service, start).await?
     } else {
@@ -890,6 +920,68 @@ async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), Upda
         UpgradeOutcome::Requested { request } => {
             start_apply_and_report(&state, &request.generation).await
         }
+    }
+}
+
+async fn run_switch(root: &Path, target: &str, start: bool) -> Result<(), UpdateError> {
+    match target {
+        "back" => return run_rollback(root).await,
+        "stable" | "beta" => {
+            let channel = Channel::parse(target)
+                .ok_or_else(|| UpdateError::InvalidChannel(target.to_owned()))?;
+            let (store, state, _service) = open_runtime(root)?;
+            let current = store
+                .current_reference()?
+                .ok_or(UpdateError::NoActiveGeneration)?;
+            let mut persisted = state.read()?;
+            let data_schema = persisted
+                .confirmed
+                .as_ref()
+                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                    confirmed.data_schema
+                });
+            persisted.set_confirmed(
+                current,
+                zerodeck_updater::Selection::Follow(channel),
+                data_schema,
+            );
+            state.write(&persisted)?;
+            run_update(root, Some(channel.as_str()), false, false).await?;
+            return run_upgrade(root, start, Some(channel.as_str())).await;
+        }
+        _ if target.starts_with('v') => {
+            let (store, state, _service) = open_runtime(root)?;
+            let current = store
+                .current_reference()?
+                .ok_or(UpdateError::NoActiveGeneration)?;
+            let layout = store.verify_generation(&current)?;
+            let identity = layout.identity();
+            if format!("v{}", identity.version) != target {
+                return Err(UpdateError::BootstrapRefused(format!(
+                    "the installed release is v{}, not {target}; pinning an unavailable version is                      not supported by the signed channel",
+                    identity.version
+                )));
+            }
+            let mut persisted = state.read()?;
+            let data_schema = persisted
+                .confirmed
+                .as_ref()
+                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                    confirmed.data_schema
+                });
+            persisted.set_confirmed(
+                current,
+                zerodeck_updater::Selection::Pinned(identity),
+                data_schema,
+            );
+            state.write(&persisted)?;
+            println!("zerodeckctl: pinned to {target}; upgrades will not move it");
+            Ok(())
+        }
+        _ if target.starts_with("pr ") => Err(UpdateError::PreviewRejected(
+            "use `preview install --pr <N>` after the signed preview index is published".to_owned(),
+        )),
+        _ => Err(UpdateError::InvalidChannel(target.to_owned())),
     }
 }
 
@@ -1262,8 +1354,8 @@ fn status_document(
     let pending = persisted.pending.as_ref().map(|pending| {
         serde_json::json!({
             "phase": phase_name(pending.phase),
-            "candidate": pending.candidate,
-            "previous": pending.previous,
+            "candidate": pending.runtime_candidate(),
+            "previous": pending.runtime_previous(),
             "was_running": pending.was_running,
         })
     });
@@ -1355,7 +1447,12 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
     match &status.pending {
         Some(pending) => println!(
             "pending: {} candidate={} was_running={}",
-            pending.phase, pending.candidate, pending.was_running
+            pending.phase,
+            pending
+                .candidate
+                .as_ref()
+                .map_or_else(|| "host".to_owned(), ToString::to_string),
+            pending.was_running
         ),
         None => println!("pending: none"),
     }
@@ -1469,10 +1566,11 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         Some(pending) => println!(
             "pending: {} candidate={} previous={} was_running={}",
             phase_name(pending.phase),
-            pending.candidate,
             pending
-                .previous
-                .as_ref()
+                .runtime_candidate()
+                .map_or_else(|| "host".to_owned(), ToString::to_string),
+            pending
+                .runtime_previous()
                 .map_or_else(|| "none".to_owned(), ToString::to_string),
             pending.was_running
         ),
@@ -1496,7 +1594,7 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
             session
                 .anchor
                 .as_ref()
-                .map_or_else(|| "none".to_owned(), ToString::to_string)
+                .map_or_else(|| "none".to_owned(), |anchor| anchor.generation.to_string())
         ),
         None => println!("preview: none"),
     }
@@ -1789,6 +1887,7 @@ fn run_preview_list(root: &Path, pr: Option<u64>, json: bool) -> Result<(), Upda
     clippy::fn_params_excessive_bools,
     reason = "one admin flow; each flag is an explicit user confirmation or mode"
 )]
+#[allow(clippy::too_many_lines)]
 async fn run_preview_install(
     root: &Path,
     descriptor: &Path,
@@ -1876,10 +1975,26 @@ async fn run_preview_install(
         let anchor = existing
             .as_ref()
             .and_then(|session| session.anchor.clone())
-            .or_else(|| current.clone());
-        let anchor_channel = existing.as_ref().and_then(|session| session.anchor_channel);
+            .or_else(|| {
+                let current = current.clone()?;
+                let selection = persisted
+                    .confirmed
+                    .as_ref()
+                    .map_or(zerodeck_updater::Selection::Unknown, |confirmed| {
+                        confirmed.selection.clone()
+                    });
+                let data_schema = persisted
+                    .confirmed
+                    .as_ref()
+                    .map_or(1, |confirmed| confirmed.data_schema);
+                Some(zerodeck_updater::ConfirmedGeneration {
+                    generation: current,
+                    selection,
+                    data_schema,
+                })
+            });
         let previous_preview = existing.as_ref().map(|session| session.digest.clone());
-        let session = preview.session(anchor, anchor_channel, previous_preview, now);
+        let session = preview.session(anchor, None, previous_preview, now);
         let request = ApplyRequest::preview(release, session, current, start);
         requests.enqueue(&request)?;
         request
@@ -2013,12 +2128,15 @@ async fn run_preview_leave(
         let anchor = session.anchor.clone().ok_or_else(|| {
             UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
         })?;
-        store.verify_generation(&anchor)?;
+        store.verify_generation(&anchor.generation)?;
         let current = store.current_reference()?;
-        if current.as_ref() == Some(&anchor) {
+        if current.as_ref() == Some(&anchor.generation) {
             persisted.preview = None;
             state.write(&persisted)?;
-            println!("already at the pre-preview generation {anchor}");
+            println!(
+                "already at the pre-preview generation {}",
+                anchor.generation
+            );
             return Ok(());
         }
         if persisted.pending.is_some() {
@@ -2029,9 +2147,9 @@ async fn run_preview_leave(
             return Err(UpdateError::RequestPending);
         }
         // The rollback path requires the anchor to be the retained rollback target.
-        persisted.rollback_target = Some(anchor.clone());
+        persisted.rollback_target = Some(anchor.generation.clone());
         state.write(&persisted)?;
-        let request = ApplyRequest::rollback(anchor, current);
+        let request = ApplyRequest::rollback(anchor.generation, current);
         requests.enqueue(&request)?;
         request
     };
@@ -2439,7 +2557,7 @@ async fn start_apply_and_report(
     let persisted = state.read()?;
     let request_pending = requests.read_optional()?.is_some();
     if persisted.pending.is_none() && !request_pending {
-        if persisted.last_confirmed.as_ref() == Some(expected) {
+        if persisted.is_confirmed(expected) {
             println!("zerodeckctl: activated {expected}");
             return Ok(());
         }
@@ -2646,6 +2764,7 @@ fn summary_line(state: &zerodeck_updater::UpdateState) -> String {
 fn channel_name(channel: Channel) -> &'static str {
     match channel {
         Channel::Stable => "stable",
+        Channel::Beta => "beta",
         Channel::Testing => "testing",
     }
 }
@@ -2653,6 +2772,8 @@ fn channel_name(channel: Channel) -> &'static str {
 fn phase_name(phase: zerodeck_updater::TransactionPhase) -> &'static str {
     match phase {
         zerodeck_updater::TransactionPhase::Prepared => "prepared",
+        zerodeck_updater::TransactionPhase::Journaled => "journaled",
+        zerodeck_updater::TransactionPhase::Committing => "committing",
         zerodeck_updater::TransactionPhase::Stopped => "stopped",
         zerodeck_updater::TransactionPhase::Switched => "switched",
         zerodeck_updater::TransactionPhase::Verifying => "verifying",

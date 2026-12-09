@@ -10,7 +10,9 @@ mod bootstrap;
 mod catalog;
 pub mod doctor;
 mod generation;
+mod host;
 mod install_manifest;
+mod journal;
 mod plugin_adoption;
 mod preview;
 mod preview_bundle;
@@ -48,11 +50,13 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
+pub use host::{HostInstallOptions, HostInstallOutcome, install_host};
 pub use install_manifest::{
     INSTALL_MANIFEST_SCHEMA, InstallAsset, InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES,
     MAX_INSTALL_MANIFEST_BYTES, plan_install, verify_install_manifest,
     verify_install_manifest_files,
 };
+pub use journal::{BackupEntry, COMMIT_MARKER_FILE, JOURNAL_FILE, JournalPhase, RecoveryJournal};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
     PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
@@ -75,8 +79,10 @@ pub use service::{
 };
 pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, stage_release_with};
 pub use state::{
-    CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
-    StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+    CATALOG_STATE_SCHEMA, CURRENT_DATA_SCHEMA, CatalogState, CatalogStateStore,
+    ConfirmedGeneration, HostIdentity, PendingOperation, PendingTransaction, Selection,
+    SelectionRecord, StateStore, TRUST_STATE_SCHEMA, TransactionPhase, TrustState, TrustStateStore,
+    UPDATE_STATE_SCHEMA, UpdateState,
 };
 pub use steam_integration::{
     CEF_MARKER, MarkerChange, MarkerProvenance, SteamPrerequisite, disable_marker, enable_marker,
@@ -550,6 +556,13 @@ impl From<zerodeck_core::CoreError> for UpdateError {
     fn from(error: zerodeck_core::CoreError) -> Self {
         Self::Core(Box::new(error))
     }
+}
+
+/// SHA-256 helper used for the pinned trusted-root identity.
+#[must_use]
+pub(crate) fn util_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 pub use plugin_adoption::{

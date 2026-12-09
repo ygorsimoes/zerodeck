@@ -30,7 +30,7 @@ The full conversion remains a separate release, gated on a privileged-helper des
 - The update-status snapshot needs a contract the unprivileged daemon can read without exposing the
   signing root or mutable privileged state.
 - The migration needs a durable journal covering the unit, its drop-ins, enablement, active state and
-  the uid/gid/mode of every rewritten path, with recovery in both directions and VM coverage that
+  the uid/gid/mode of every rewritten path, with recovery in both directions and Docker lifecycle coverage that
   interrupts the conversion and the revert.
 
 It is not a configuration toggle: it changes process identity and the update trust boundary, so it
@@ -41,7 +41,7 @@ must be designed against the threat model before adoption.
 - No installation silently loses privileged generation resolution.
 - A root plugin on a non-root daemon now reports an explicit, actionable failure instead of partial
   behaviour.
-- Rootless operation and its migration stay tracked as a separate, VM-gated release.
+- Rootless operation and its migration stay tracked as a separate, lifecycle-gated release.
 - The threat model's "privileged helper split" item remains the blocker for that release.
 
 ## Status

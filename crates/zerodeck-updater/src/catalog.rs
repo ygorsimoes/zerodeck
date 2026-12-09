@@ -16,11 +16,15 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::state::{CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, SelectionRecord};
+use crate::state::{
+    CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, SelectionRecord, TRUST_STATE_SCHEMA,
+    TrustState, TrustStateStore,
+};
 use crate::{GenerationId, UpdateError};
 
 const STATE_DIR: &str = "state";
 const CATALOG_STATE_FILE: &str = "catalog.json";
+const TRUST_STATE_FILE: &str = "trust.json";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest channel document or signature accepted from the network.
@@ -35,7 +39,9 @@ pub enum Channel {
     /// Stable releases.
     #[default]
     Stable,
-    /// Testing releases, selected only by an explicit Testing policy.
+    /// Beta releases (the continuous prerelease channel).
+    Beta,
+    /// Historical Testing compatibility channel.
     Testing,
 }
 
@@ -45,6 +51,7 @@ impl Channel {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
             "testing" => Some(Self::Testing),
             _ => None,
         }
@@ -55,6 +62,7 @@ impl Channel {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stable => "stable",
+            Self::Beta => "beta",
             Self::Testing => "testing",
         }
     }
@@ -299,8 +307,10 @@ impl Catalog {
         })?;
         let state_store =
             CatalogStateStore::new(update_root.join(STATE_DIR).join(CATALOG_STATE_FILE));
+        let trust_store = TrustStateStore::new(update_root.join(STATE_DIR).join(TRUST_STATE_FILE));
 
         let previous = state_store.read()?;
+        let mut trust = trust_store.read()?;
         let now = now_seconds()?;
         if let Some(floor) = previous.last_verified_at
             && now < floor
@@ -336,7 +346,7 @@ impl Catalog {
                 expires: document.expires,
             });
         }
-        let floor = previous
+        let floor = trust
             .channel_sequences
             .get(channel.as_str())
             .copied()
@@ -354,15 +364,23 @@ impl Catalog {
             .authorization
             .filter(|authorization| authorization.same_identity(&release));
         let selection = previous.selection.filter(|_| authorization.is_some());
-        let mut channel_sequences = previous.channel_sequences;
-        channel_sequences.insert(channel.as_str().to_owned(), document.sequence);
         state_store.write(&CatalogState {
             schema: CATALOG_STATE_SCHEMA,
             last_verified_at: Some(now),
             expires_at: Some(document.expires),
             authorization,
             selection,
-            channel_sequences,
+        })?;
+        trust
+            .channel_sequences
+            .entry(channel.as_str().to_owned())
+            .and_modify(|sequence| *sequence = (*sequence).max(document.sequence))
+            .or_insert(document.sequence);
+        trust.trusted_time = Some(now);
+        trust.trusted_root = Some(crate::util_sha256(trusted_keys));
+        trust_store.write(&TrustState {
+            schema: TRUST_STATE_SCHEMA,
+            ..trust
         })?;
 
         Ok(Self {
@@ -704,6 +722,7 @@ mod tests {
     #[test]
     fn channel_parses_only_the_signed_loader_channels() {
         assert_eq!(Channel::parse("stable"), Some(Channel::Stable));
+        assert_eq!(Channel::parse("beta"), Some(Channel::Beta));
         assert_eq!(Channel::parse("testing"), Some(Channel::Testing));
         assert_eq!(Channel::parse("Stable"), None);
         assert_eq!(Channel::parse("nightly"), None);

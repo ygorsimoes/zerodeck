@@ -6,13 +6,17 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use semver::Version;
 use zerodeck_updater::{
-    Channel, InstallManifest, InstallPlan, UpdateError, plan_install, verify_install_manifest_files,
+    Channel, HostInstallOptions, InstallManifest, InstallPlan, UpdateError, install_host,
+    plan_install, verify_install_manifest_files,
 };
 
 #[derive(Debug, Parser)]
@@ -61,6 +65,80 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Download, verify and install a signed release as the invoking user.
+    Install {
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        #[arg(
+            long,
+            default_value = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+        )]
+        metadata_url: String,
+        #[arg(
+            long,
+            default_value = "https://github.com/ygorsimoes/zerodeck/releases/download"
+        )]
+        targets_url: String,
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        force_reinstall: bool,
+        #[arg(long, default_value = "/home/.zerodeck")]
+        root: PathBuf,
+        #[arg(long, default_value = "/home/.zerodeck")]
+        controller_root: PathBuf,
+        #[arg(long, default_value = "/etc/systemd/system")]
+        systemd_dir: PathBuf,
+        #[arg(long, default_value = "/etc/zerodeck")]
+        config_dir: PathBuf,
+        #[arg(long, default_value = "/etc/atomic-update.conf.d")]
+        keep_list_dir: PathBuf,
+        #[arg(long, default_value = "/home/deck/homebrew")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:1337")]
+        ready_url: String,
+        #[arg(long, default_value = "systemctl")]
+        systemctl: PathBuf,
+        #[arg(long, hide = true)]
+        no_sudo: bool,
+    },
+    /// Install the host transaction (controller, units, recovery binary and one generation).
+    Host {
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        generation: PathBuf,
+        #[arg(long)]
+        generation_sha256: String,
+        #[arg(long, default_value = "/home/.zerodeck")]
+        root: PathBuf,
+        #[arg(long, default_value = "/home/.zerodeck")]
+        controller_root: PathBuf,
+        #[arg(long, default_value = "/etc/systemd/system")]
+        systemd_dir: PathBuf,
+        #[arg(long, default_value = "/etc/zerodeck")]
+        config_dir: PathBuf,
+        #[arg(long, default_value = "/etc/atomic-update.conf.d")]
+        keep_list_dir: PathBuf,
+        #[arg(long, default_value = "/home/deck/homebrew")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:1337")]
+        ready_url: String,
+        #[arg(long, default_value = "systemctl")]
+        systemctl: PathBuf,
+        #[arg(long)]
+        start: bool,
+        #[arg(long)]
+        convert_existing_zerodeck: bool,
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn main() {
@@ -70,6 +148,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<(), UpdateError> {
     match cli.command {
         Command::Verify {
@@ -112,7 +191,436 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             )?;
             print_plan(&plan, json)
         }
+        Command::Install {
+            channel,
+            metadata_url,
+            targets_url,
+            keys,
+            check,
+            yes,
+            force_reinstall,
+            root,
+            controller_root,
+            systemd_dir,
+            config_dir,
+            keep_list_dir,
+            data_dir,
+            ready_url,
+            systemctl,
+            no_sudo,
+        } => install(&InstallOptions {
+            channel,
+            metadata_url,
+            targets_url,
+            keys,
+            check,
+            yes,
+            force_reinstall,
+            root,
+            controller_root,
+            systemd_dir,
+            config_dir,
+            keep_list_dir,
+            data_dir,
+            ready_url,
+            systemctl,
+            no_sudo,
+        }),
+        Command::Host {
+            package,
+            sha256,
+            generation,
+            generation_sha256,
+            root,
+            controller_root,
+            systemd_dir,
+            config_dir,
+            keep_list_dir,
+            data_dir,
+            ready_url,
+            systemctl,
+            start,
+            convert_existing_zerodeck,
+            check,
+        } => {
+            let outcome = install_host(&HostInstallOptions {
+                package,
+                package_sha256: sha256,
+                generation,
+                generation_sha256,
+                root,
+                controller_root,
+                systemd_dir,
+                config_dir,
+                keep_list_dir,
+                data_dir,
+                ready_url,
+                systemctl,
+                start,
+                convert: convert_existing_zerodeck,
+                check,
+            })?;
+            println!(
+                "installed host transaction for {} (changed={})",
+                outcome.generation, outcome.changed
+            );
+            Ok(())
+        }
     }
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct InstallOptions {
+    channel: String,
+    metadata_url: String,
+    targets_url: String,
+    keys: PathBuf,
+    check: bool,
+    yes: bool,
+    force_reinstall: bool,
+    root: PathBuf,
+    controller_root: PathBuf,
+    systemd_dir: PathBuf,
+    config_dir: PathBuf,
+    keep_list_dir: PathBuf,
+    data_dir: PathBuf,
+    ready_url: String,
+    systemctl: PathBuf,
+    no_sudo: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn install(options: &InstallOptions) -> Result<(), UpdateError> {
+    let channel = parse_channel(&options.channel)?;
+    let metadata = options.metadata_url.trim_end_matches('/');
+    if !metadata.starts_with("https://") && !metadata.starts_with("http://") {
+        return Err(UpdateError::InstallRejected(
+            "metadata URL must be http(s)".to_owned(),
+        ));
+    }
+    let work = std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
+        path: work.clone(),
+        source,
+    })?;
+    let result = install_inner(options, channel, metadata, &work);
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn install_inner(
+    options: &InstallOptions,
+    channel: Channel,
+    metadata: &str,
+    work: &Path,
+) -> Result<(), UpdateError> {
+    let manifest_name = format!("{}-install.json", channel.as_str());
+    let manifest_path = work.join(&manifest_name);
+    let signature_path = work.join(format!("{manifest_name}.sig"));
+    download(
+        &format!("{metadata}/{manifest_name}"),
+        &manifest_path,
+        1024 * 1024,
+    )?;
+    download(
+        &format!("{metadata}/{manifest_name}.sig"),
+        &signature_path,
+        1024 * 64,
+    )?;
+    let sequence_floor = read_sequence_floor(&options.config_dir.join("trust.json"), channel);
+    let manifest = verify_install_manifest_files(
+        &manifest_path,
+        &signature_path,
+        &options.keys,
+        channel,
+        now(),
+        sequence_floor,
+    )?;
+    let installed = installed_version(&options.root, &options.controller_root);
+    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
+    let plan = plan_install(&manifest, installed.as_ref(), free, sequence_floor, now())?;
+    if options.check {
+        print_install_plan(&plan);
+        return Ok(());
+    }
+    if !options.yes {
+        return Err(UpdateError::InstallRejected(
+            "rerun with --yes after reviewing the plan".to_owned(),
+        ));
+    }
+    if installed.as_ref() == Some(&plan.version) && !options.force_reinstall {
+        println!("zerodeck-install: {} is already installed", plan.version);
+        return Ok(());
+    }
+    let manual_path = work.join(&plan.manual.name);
+    let managed_path = work.join(&plan.managed.name);
+    download_asset(
+        &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
+        &plan.manual.name,
+        &manual_path,
+        &plan.manual.digest,
+        plan.manual.size,
+    )?;
+    download_asset(
+        &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
+        &plan.managed.name,
+        &managed_path,
+        &plan.managed.digest,
+        plan.managed.size,
+    )?;
+    let manual_digest = sha256_file(&manual_path)?;
+    let managed_digest = sha256_file(&managed_path)?;
+    let wrapper = extract_manual(&manual_path, work)?;
+    let helper = wrapper.join("bin/zerodeck-install");
+    if !helper.is_file() {
+        return Err(UpdateError::InstallRejected(
+            "the verified manual archive has no bin/zerodeck-install".to_owned(),
+        ));
+    }
+    let mut command = if options.no_sudo || zerodeck_platform::current_process_identity().euid == 0
+    {
+        ProcessCommand::new(&helper)
+    } else {
+        let mut command = ProcessCommand::new("sudo");
+        command.arg(&helper);
+        command
+    };
+    command
+        .arg("host")
+        .arg("--package")
+        .arg(&manual_path)
+        .arg("--sha256")
+        .arg(&manual_digest)
+        .arg("--generation")
+        .arg(&managed_path)
+        .arg("--generation-sha256")
+        .arg(&managed_digest)
+        .arg("--root")
+        .arg(&options.root)
+        .arg("--controller-root")
+        .arg(&options.controller_root)
+        .arg("--systemd-dir")
+        .arg(&options.systemd_dir)
+        .arg("--config-dir")
+        .arg(&options.config_dir)
+        .arg("--keep-list-dir")
+        .arg(&options.keep_list_dir)
+        .arg("--data-dir")
+        .arg(&options.data_dir)
+        .arg("--ready-url")
+        .arg(&options.ready_url)
+        .arg("--systemctl")
+        .arg(&options.systemctl)
+        .arg("--start");
+    if options.force_reinstall {
+        command.arg("--convert-existing-zerodeck");
+    }
+    let output = command
+        .output()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: helper.display().to_string(),
+            status: source.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(UpdateError::InstallRejected(format!(
+            "host transaction failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    println!(
+        "zerodeck-install: installed {} {} (manual {}, managed {})",
+        plan.channel.as_str(),
+        plan.version,
+        &manual_digest[..12],
+        &managed_digest[..12]
+    );
+    Ok(())
+}
+
+fn print_install_plan(plan: &InstallPlan) {
+    println!(
+        "plan: {} {} -> {} ({} bytes download, {} bytes free required)",
+        plan.channel.as_str(),
+        plan.version,
+        plan.tag,
+        plan.download_bytes,
+        plan.required_disk_bytes
+    );
+    println!("manual:  {} ({})", plan.manual.name, plan.manual.digest);
+    println!("managed: {} ({})", plan.managed.name, plan.managed.digest);
+}
+
+fn download(url: &str, destination: &Path, limit: u64) -> Result<(), UpdateError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|source| UpdateError::Download {
+            url: url.to_owned(),
+            source: Box::new(source),
+        })?;
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|source| UpdateError::Download {
+            url: url.to_owned(),
+            source: Box::new(source),
+        })?;
+    if !response.status().is_success() {
+        return Err(UpdateError::DownloadStatus {
+            url: url.to_owned(),
+            status: response.status().as_u16(),
+        });
+    }
+    let mut file = fs::File::create(destination).map_err(|source| UpdateError::Io {
+        path: destination.to_path_buf(),
+        source,
+    })?;
+    let mut total = 0_u64;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|source| UpdateError::Io {
+                path: destination.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > limit {
+            return Err(UpdateError::DownloadTooLarge { limit });
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|source| UpdateError::Io {
+                path: destination.to_path_buf(),
+                source,
+            })?;
+    }
+    Ok(())
+}
+
+fn download_asset(
+    base: &str,
+    name: &str,
+    destination: &Path,
+    expected_digest: &str,
+    expected_size: u64,
+) -> Result<(), UpdateError> {
+    let url = format!("{base}/{name}");
+    download(&url, destination, expected_size)?;
+    let size = fs::metadata(destination)
+        .map_err(|source| UpdateError::Io {
+            path: destination.to_path_buf(),
+            source,
+        })?
+        .len();
+    if size != expected_size {
+        return Err(UpdateError::SizeMismatch {
+            url,
+            expected: expected_size,
+            actual: size,
+        });
+    }
+    let actual = sha256_file(destination)?;
+    if actual != expected_digest {
+        return Err(UpdateError::DigestMismatch {
+            expected: zerodeck_updater::GenerationId::new(expected_digest.to_owned())?,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn extract_manual(archive: &Path, work: &Path) -> Result<PathBuf, UpdateError> {
+    let extract = work.join("manual");
+    fs::create_dir_all(&extract).map_err(|source| UpdateError::Io {
+        path: extract.clone(),
+        source,
+    })?;
+    let file = fs::File::open(archive).map_err(|source| UpdateError::Io {
+        path: archive.to_path_buf(),
+        source,
+    })?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    archive
+        .unpack(&extract)
+        .map_err(|source| UpdateError::InvalidArchive {
+            path: archive_path(archive),
+            reason: source.to_string(),
+        })?;
+    let wrappers: Vec<_> = fs::read_dir(&extract)
+        .map_err(|source| UpdateError::Io {
+            path: extract.clone(),
+            source,
+        })?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .collect();
+    if wrappers.len() != 1 {
+        return Err(UpdateError::InstallRejected(
+            "the manual archive must contain exactly one wrapper directory".to_owned(),
+        ));
+    }
+    Ok(wrappers[0].path())
+}
+
+fn archive_path<R: std::io::Read>(_archive: tar::Archive<R>) -> PathBuf {
+    // The archive's source path is not exposed by tar; callers already carry it in the message
+    // context. This placeholder exists only for the error variant's path field.
+    PathBuf::from("<release archive>")
+}
+
+fn read_sequence_floor(path: &Path, channel: Channel) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("channel_sequences")
+        .and_then(|sequences| sequences.get(channel.as_str()))
+        .and_then(serde_json::Value::as_u64)
+}
+
+fn installed_version(root: &Path, controller_root: &Path) -> Option<semver::Version> {
+    let state = zerodeck_updater::StateStore::new(root.join("state/update.json"));
+    let persisted = state.read().ok()?;
+    if let Some(confirmed) = persisted.confirmed.as_ref()
+        && let Ok(store) = zerodeck_updater::GenerationStore::open_existing(root)
+        && let Ok(layout) = store.verify_generation(&confirmed.generation)
+    {
+        return Some(layout.release().version().clone());
+    }
+    let _ = controller_root;
+    None
+}
+
+fn free_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let stat = rustix::fs::statvfs(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::from(source),
+    })?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+fn sha256_file(path: &Path) -> Result<String, UpdateError> {
+    use sha2::Digest as _;
+    let mut file = fs::File::open(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn verify(

@@ -85,7 +85,10 @@ fn bootstrap_installs_the_first_generation_idempotently() {
         Some(generation.clone())
     );
     let state = state_store(&dir.0).read().expect("read state");
-    assert_eq!(state.last_confirmed, Some(generation.clone()));
+    assert_eq!(
+        state.confirmed_generation().cloned(),
+        Some(generation.clone())
+    );
     assert_eq!(state.rollback_target, None);
     assert!(state.pending.is_none());
     assert!(
@@ -111,18 +114,15 @@ fn bootstrap_refuses_a_pending_activation_before_touching_state() {
     let store = GenerationStore::new(&dir.0).expect("open store");
     store.switch_to(&previous).expect("activate previous");
     let mut state = UpdateState::new();
-    state.last_confirmed = Some(previous.clone());
-    state.pending = Some(PendingTransaction {
-        id: Uuid::new_v4(),
-        previous: Some(previous.clone()),
-        candidate: candidate.clone(),
-        phase: TransactionPhase::Prepared,
-        was_running: false,
-        start_attempted: false,
-        rollback_target: None,
-        preview: None,
-        preview_exit: false,
-    });
+    state.confirmed = Some(zerodeck_updater::ConfirmedGeneration::unknown(
+        previous.clone(),
+    ));
+    state.pending = Some(PendingTransaction::runtime(
+        Uuid::new_v4(),
+        Some(previous.clone()),
+        candidate.clone(),
+        TransactionPhase::Prepared,
+    ));
     state_store(&dir.0).write(&state).expect("seed pending");
     let before = fs::read(state_store(&dir.0).path()).expect("read state bytes");
 
@@ -164,7 +164,7 @@ fn bootstrap_replacement_requires_conversion_and_retains_the_previous_generation
         Some(candidate.clone())
     );
     let state = state_store(&dir.0).read().expect("read state");
-    assert_eq!(state.last_confirmed, Some(candidate));
+    assert_eq!(state.confirmed_generation().cloned(), Some(candidate));
     assert_eq!(state.rollback_target, Some(previous.clone()));
     assert!(store.generation_dir(&previous).is_dir());
     assert!(state.pending.is_none());
@@ -230,7 +230,7 @@ fn bootstrap_refuses_conversion_when_the_previous_generation_is_corrupt() {
         Some(previous.clone())
     );
     let state = state_store(&dir.0).read().expect("read state");
-    assert_eq!(state.last_confirmed, Some(previous));
+    assert_eq!(state.confirmed_generation().cloned(), Some(previous));
     assert!(state.pending.is_none());
     assert!(
         !state
@@ -257,7 +257,7 @@ fn bootstrap_prepare_defers_confirmation_until_after_readiness() {
     );
     let state = state_store(&dir.0).read().expect("read state");
     assert!(
-        state.last_confirmed.is_none(),
+        state.confirmed_generation().cloned().is_none(),
         "prepare must not confirm early"
     );
     assert_eq!(
@@ -269,7 +269,7 @@ fn bootstrap_prepare_defers_confirmation_until_after_readiness() {
     assert!(confirmed.changed);
     assert!(confirmed.confirmed);
     let state = state_store(&dir.0).read().expect("read state");
-    assert_eq!(state.last_confirmed, Some(generation));
+    assert_eq!(state.confirmed_generation().cloned(), Some(generation));
     assert!(state.pending.is_none());
 }
 
@@ -283,7 +283,7 @@ fn assert_bootstrap_retains_previous(last_confirmed_fill: Option<char>) {
     let state = state_store(&dir.0);
     state
         .write(&UpdateState {
-            last_confirmed,
+            confirmed: last_confirmed.map(zerodeck_updater::ConfirmedGeneration::unknown),
             ..UpdateState::new()
         })
         .expect("seed state");
@@ -305,7 +305,10 @@ fn assert_bootstrap_retains_previous(last_confirmed_fill: Option<char>) {
     let confirmed = zerodeck_updater::confirm_bootstrap(&dir.0).expect("confirm conversion");
     assert_eq!(confirmed.rollback_target, Some(previous.clone()));
     let confirmed_state = state.read().expect("read confirmed state");
-    assert_eq!(confirmed_state.last_confirmed, Some(candidate));
+    assert_eq!(
+        confirmed_state.confirmed_generation().cloned(),
+        Some(candidate)
+    );
     assert_eq!(confirmed_state.rollback_target, Some(previous.clone()));
     assert!(
         store.generation_dir(&previous).is_dir(),
@@ -333,7 +336,7 @@ fn bootstrap_confirm_refuses_an_arbitrary_unconfirmed_current() {
         state_store(&dir.0)
             .read()
             .expect("read state")
-            .last_confirmed
+            .confirmed_generation()
             .is_none()
     );
 }

@@ -357,16 +357,46 @@ pub async fn apply_pending_with(
     }
 
     faults.checkpoint(ActivationCheckpoint::BeforeIntent)?;
+    let selection = match request.kind {
+        ApplyKind::Upgrade => request
+            .release
+            .as_ref()
+            .map_or(crate::Selection::Unknown, |release| {
+                crate::Selection::Follow(release.channel)
+            }),
+        ApplyKind::Preview => {
+            request
+                .release
+                .as_ref()
+                .map_or(crate::Selection::Unknown, |release| {
+                    crate::Selection::Pinned(crate::ReleaseIdentity::new(
+                        release.version.clone(),
+                        release.build_id.clone(),
+                    ))
+                })
+        }
+        ApplyKind::Rollback => persisted
+            .rollback_selection
+            .clone()
+            .unwrap_or(crate::Selection::Unknown),
+    };
     let transaction = PendingTransaction {
-        id: request.id,
-        previous: prepared.previous_id,
-        candidate: request.generation.clone(),
-        phase: TransactionPhase::Prepared,
         was_running: prepared.was_running,
-        start_attempted: false,
-        rollback_target: None,
         preview: request.preview.clone(),
         preview_exit: request.preview_exit,
+        selection,
+        data_schema: persisted
+            .confirmed
+            .as_ref()
+            .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+                confirmed.data_schema
+            }),
+        ..PendingTransaction::runtime(
+            request.id,
+            prepared.previous_id,
+            request.generation.clone(),
+            TransactionPhase::Prepared,
+        )
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -560,15 +590,17 @@ fn offline_rollback(
 ) -> Result<(), UpdateError> {
     faults.checkpoint(ActivationCheckpoint::BeforeIntent)?;
     let transaction = PendingTransaction {
-        id: request.id,
-        previous,
-        candidate: request.generation.clone(),
-        phase: TransactionPhase::Prepared,
-        was_running: false,
-        start_attempted: false,
-        rollback_target: None,
-        preview: None,
-        preview_exit: false,
+        selection: persisted
+            .rollback_selection
+            .clone()
+            .unwrap_or(crate::Selection::Unknown),
+        data_schema: persisted.rollback_data_schema,
+        ..PendingTransaction::runtime(
+            request.id,
+            previous,
+            request.generation.clone(),
+            TransactionPhase::Prepared,
+        )
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -628,7 +660,7 @@ async fn run_trial(
         write_phase(state, transaction.id, TransactionPhase::Stopped)?;
         faults.checkpoint(ActivationCheckpoint::AfterStop)?;
         faults.checkpoint(ActivationCheckpoint::BeforeSwitch)?;
-        store.switch_to(&transaction.candidate)?;
+        store.switch_to(transaction.candidate())?;
         write_phase(state, transaction.id, TransactionPhase::Switched)?;
         faults.checkpoint(ActivationCheckpoint::AfterSwitch)?;
 
@@ -657,9 +689,9 @@ fn finish_success(
     transaction: &PendingTransaction,
 ) -> Result<(), UpdateError> {
     let current = store.current_reference()?;
-    if current.as_ref() != Some(&transaction.candidate) {
+    if current.as_ref() != Some(transaction.candidate()) {
         return Err(UpdateError::StaleRequest {
-            expected: Some(transaction.candidate.clone()),
+            expected: Some(transaction.candidate().clone()),
             found: current,
         });
     }
@@ -669,7 +701,7 @@ fn finish_success(
     // crash cannot leave a stale request that a no-pending recovery must not delete.
     remove_owned_request(requests, transaction.id)?;
     confirmed.confirm();
-    confirmed.last_result = Some(format!("confirmed {}", transaction.candidate));
+    confirmed.last_result = Some(format!("confirmed {}", transaction.candidate()));
     confirmed.last_error = None;
     state.write(&confirmed)?;
     // Housekeeping runs under the exclusive guard the caller already holds. `gc` itself keeps
@@ -740,7 +772,7 @@ async fn reconcile_failure(
                     state,
                     Some(service),
                     requests,
-                    &transaction.candidate,
+                    transaction.candidate(),
                     &format!("previous generation `{previous_id}` is unhealthy: {previous_error}"),
                     start_attempted,
                 )
@@ -751,11 +783,11 @@ async fn reconcile_failure(
 
         let mut recovered = state.read()?;
         if start_attempted {
-            recovered.quarantine(transaction.candidate.clone());
+            recovered.quarantine(transaction.candidate().clone());
         }
         recovered.last_result = Some(format!(
             "reverted {} -> {previous_id}",
-            transaction.candidate
+            transaction.candidate()
         ));
         recovered.last_error = Some(error.to_string());
         state.write(&recovered)?;
@@ -770,7 +802,7 @@ async fn reconcile_failure(
         state,
         Some(service),
         requests,
-        &transaction.candidate,
+        transaction.candidate(),
         &error.to_string(),
         start_attempted,
     )
@@ -879,6 +911,13 @@ async fn recover_inner(
         RecoveryMode::BeforeBootStart => lock_for_recovery(store, BOOT_LOCK_WAIT).await?,
         RecoveryMode::AfterApply => lock_for_recovery(store, LOCK_WAIT).await?,
     };
+    if let Some(journal) = crate::RecoveryJournal::read(store.root())? {
+        if journal.is_committed(store.root()) {
+            journal.finish(store.root())?;
+        } else {
+            journal.restore(store.root())?;
+        }
+    }
     let requests = ApplyRequestStore::for_state(state);
     let mut persisted = state.read()?;
     let Some(pending) = persisted.pending.clone() else {
@@ -891,11 +930,11 @@ async fn recover_inner(
     // means the confirmation cannot be trusted, so it reconciles like any unconfirmed trial
     // instead of returning an error that would keep the daemon from ever starting.
     if pending.phase == TransactionPhase::Confirmed
-        && store.current_reference()?.as_ref() == Some(&pending.candidate)
+        && store.current_reference()?.as_ref() == Some(pending.candidate())
     {
         remove_owned_request(&requests, pending.id)?;
         persisted.confirm();
-        persisted.last_result = Some(format!("confirmed {}", pending.candidate));
+        persisted.last_result = Some(format!("confirmed {}", pending.candidate()));
         persisted.last_error = None;
         state.write(&persisted)?;
         gc_keeping_staged(store, &persisted)?;
@@ -903,8 +942,8 @@ async fn recover_inner(
     }
 
     let previous = pending
-        .previous
-        .clone()
+        .previous()
+        .cloned()
         .filter(|generation| !persisted.quarantined.contains(generation))
         .and_then(|generation| store.verify_generation(&generation).ok());
     persisted
@@ -924,10 +963,10 @@ async fn recover_inner(
                 "recovered {previous_id} before boot (service not started)"
             ));
             if pending.start_attempted {
-                persisted.quarantine(pending.candidate.clone());
+                persisted.quarantine(pending.candidate().clone());
                 persisted.last_error = Some(format!(
                     "interrupted activation; candidate {} was started and is quarantined",
-                    pending.candidate
+                    pending.candidate()
                 ));
             } else {
                 persisted.last_error = None;
@@ -945,7 +984,7 @@ async fn recover_inner(
                 state,
                 None,
                 &requests,
-                &pending.candidate,
+                pending.candidate(),
                 "no healthy previous generation is available; managed service left stopped",
                 pending.start_attempted,
             )
@@ -977,7 +1016,7 @@ async fn recover_inner(
                         state,
                         Some(service),
                         &requests,
-                        &pending.candidate,
+                        pending.candidate(),
                         &format!(
                             "previous generation `{previous_id}` is unhealthy: {previous_error}"
                         ),
@@ -990,10 +1029,10 @@ async fn recover_inner(
 
             persisted.last_result = Some(format!("recovered {previous_id}"));
             if pending.start_attempted {
-                persisted.quarantine(pending.candidate.clone());
+                persisted.quarantine(pending.candidate().clone());
                 persisted.last_error = Some(format!(
                     "interrupted activation; candidate {} was started and is quarantined",
-                    pending.candidate
+                    pending.candidate()
                 ));
             } else {
                 persisted.last_error = None;
@@ -1015,7 +1054,7 @@ async fn recover_inner(
                 state,
                 Some(service),
                 &requests,
-                &pending.candidate,
+                pending.candidate(),
                 "no healthy previous generation is available; managed service left stopped",
                 pending.start_attempted,
             )

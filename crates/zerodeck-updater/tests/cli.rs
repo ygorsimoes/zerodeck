@@ -30,7 +30,9 @@ fn status_falls_back_to_the_public_snapshot_when_private_state_is_unreadable() {
     let root = TempRoot::new("public");
     let generation = GenerationId::new("a".repeat(64)).expect("generation");
     let state = UpdateState {
-        last_confirmed: Some(generation.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            generation.clone(),
+        )),
         ..UpdateState::new()
     };
     let status = PublicStatus {
@@ -138,7 +140,7 @@ fn check_only_while_a_preview_is_active_does_not_load_or_write_channel_state() {
         build_id: "build".to_owned(),
         digest: digest.clone(),
         anchor: None,
-        anchor_channel: None,
+        anchor_host: None,
         previous_preview: None,
         entered_at: 1,
         expires: u64::MAX,

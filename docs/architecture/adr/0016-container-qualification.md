@@ -2,8 +2,7 @@
 
 ## Context
 
-The previous gate booted a generic Linux/systemd VM under QEMU, installed the package with
-`bootstrap.sh`, and produced `stable-vm/v1` attestations. It required KVM, a pinned cloud image,
+The previous gate booted a generic Linux/systemd VM under QEMU, installed the package with the retired `bootstrap.sh`, and produced `stable-vm/v1` attestations. It required KVM, a pinned cloud image,
 SSH credentials, and root-only recovery scenarios. That infrastructure duplicated the controller
 lifecycle in a second environment, made pull-request feedback depend on runner privileges, and
 kept a VM code path alive long after the controller and recovery logic moved to Rust.

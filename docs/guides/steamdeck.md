@@ -36,20 +36,20 @@ device path.
    **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
 
 The installer verifies the signed install manifest and both archives before it changes anything. It
-downloads as your user and only calls `sudo` for the packaged bootstrap. A failed install leaves the
+downloads as your user and only calls `sudo` for the host transaction. A failed install leaves the
 previous generation in place, keeps a backup under `/home/.zerodeck/backup/`, and closes the terminal
 only after you acknowledge the error.
 
 ### Stable can lag the newest release
 
 A launcher downloaded from one release can install an older Stable release, because Stable only moves
-after the newer release passes the qualification VM. That is intentional: a newer launcher is not a
+after the newer release passes the Docker lifecycle qualification. That is intentional: a newer launcher is not a
 newer payload. The installer prints lines like:
 
 ```text
 install.sh: installer v0.1.2
 install.sh: channel stable -> ZeroDeck 0.1.1 (v0.1.1)
-install.sh: note: Stable can lag a published release until its VM qualification passes
+install.sh: note: Stable can lag a published release until its Docker lifecycle qualification passes
 ```
 
 Stable remains the default. To opt into Testing at install time, download `install.sh` and
@@ -74,7 +74,7 @@ keeps a backup under `/home/.zerodeck/backup/`.
 
 The installer targets the stock layout: the update root at `/home/.zerodeck`, plugins and data at
 `~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
-layout; use the packaged `bootstrap.sh` and `zerodeckctl` directly, as described in the
+layout; use the packaged `bin/zerodeck-install` and `zerodeckctl` directly, as described in the
 [release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
 
 ### Install from Konsole
@@ -88,7 +88,7 @@ cd ~/Downloads
 sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf zerodeck-v<version>-linux-x86_64.tar.gz
 cd zerodeck-v<version>-linux-x86_64
-sudo ./bootstrap.sh \
+sudo ./bin/zerodeck-install host \
   --package ../zerodeck-v<version>-linux-x86_64.tar.gz \
   --sha256 <manual-sha256-from-SHA256SUMS> \
   --generation ../zerodeck-v<version>-linux-x86_64.managed.tar.gz \
@@ -116,7 +116,7 @@ The installer records the link, each PATH block and each Desktop entry in
 it re-runs `zerodeckctl uninstall --user-integration` with your user credentials, which removes only
 artifacts it recorded as created and that still match. An edited block, a manually created link or a
 profile without the marker is preserved, and the command reports what it left behind. Reinstalling the same verified build repairs only missing user-level
-items and does not download archives, create a bootstrap backup or restart the daemon; pass
+items and does not download archives, create a host-transaction backup or restart the daemon; pass
 `--force-reinstall` to run the host transaction again.
 
 The link is a convenience, not a privilege grant:
@@ -208,14 +208,17 @@ The default channel is **Stable**. Testing is opt-in and should be selected expl
 
 ```bash
 # Check only: verifies the signed channel and records the result for the panel.
-sudo /home/.zerodeck/bin/zerodeckctl update --check-only
+zerodeck update --check
 
 # Download, verify and activate. With no newer release this is a no-op.
-sudo /home/.zerodeck/bin/zerodeckctl update --apply
+zerodeck update
+zerodeck upgrade
 
 # Explicit Testing opt-in.
-sudo /home/.zerodeck/bin/zerodeckctl update --check-only --channel testing
-sudo /home/.zerodeck/bin/zerodeckctl update --apply --channel testing
+zerodeck switch beta
+# legacy installations may still use:
+sudo /home/.zerodeck/bin/zerodeckctl update --channel testing
+sudo /home/.zerodeck/bin/zerodeckctl upgrade --channel testing --start
 
 # Offline return to the retained confirmed generation.
 sudo /home/.zerodeck/bin/zerodeckctl rollback
@@ -225,8 +228,8 @@ Controller `0.1.1` has no `--apply`; it stages and activates in two steps. The D
 ZeroDeck** action uses this form automatically when it detects that controller:
 
 ```bash
-sudo /home/.zerodeck/bin/zerodeckctl update
-sudo /home/.zerodeck/bin/zerodeckctl upgrade --start
+zerodeck update
+zerodeck upgrade
 ```
 
 Updates are verified against the signed channel before extraction and activated by a separate

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::catalog::{parse_trusted_keys, signature_matches};
-use crate::{Channel, GenerationId, UpdateError};
+use crate::{GenerationId, UpdateError};
 
 /// Schema of a preview descriptor document.
 pub const PREVIEW_DESCRIPTOR_SCHEMA: u32 = 1;
@@ -103,11 +103,12 @@ pub struct PreviewSession {
     pub build_id: String,
     /// Installed preview generation.
     pub digest: GenerationId,
-    /// Generation that was confirmed before entering the preview. Kept out of GC.
-    pub anchor: Option<GenerationId>,
-    /// Channel the anchor belonged to, when known.
+    /// Confirmed generation and selection before entering the preview. Kept out of GC.
     #[serde(default)]
-    pub anchor_channel: Option<Channel>,
+    pub anchor: Option<crate::ConfirmedGeneration>,
+    /// Host identity installed alongside the anchor, for full previews.
+    #[serde(default)]
+    pub anchor_host: Option<crate::HostIdentity>,
     /// Preview replaced by this one, when switching preview builds without leaving the session.
     #[serde(default)]
     pub previous_preview: Option<GenerationId>,
@@ -122,8 +123,8 @@ impl PreviewDescriptor {
     #[must_use]
     pub fn session(
         &self,
-        anchor: Option<GenerationId>,
-        anchor_channel: Option<Channel>,
+        anchor: Option<crate::ConfirmedGeneration>,
+        anchor_host: Option<crate::HostIdentity>,
         previous_preview: Option<GenerationId>,
         entered_at: u64,
     ) -> PreviewSession {
@@ -136,7 +137,7 @@ impl PreviewDescriptor {
             build_id: self.build_id.clone(),
             digest: GenerationId::new(&self.digest).expect("validated descriptor digest"),
             anchor,
-            anchor_channel,
+            anchor_host,
             previous_preview,
             entered_at,
             expires: self.expires,

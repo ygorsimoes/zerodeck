@@ -24,6 +24,15 @@ pub trait Schema: Serialize + DeserializeOwned {
 
     /// Runs after a successful atomic write, for documents that also publish a redacted sidecar.
     fn after_write(&self, _path: &Path) {}
+
+    /// Migrates an older document. Returning `None` means the schema is unsupported.
+    #[must_use]
+    fn migrate(_bytes: &[u8], _from: u32) -> Option<Result<Self, UpdateError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// Atomic JSON persistence for one [`Schema`] document.
@@ -91,11 +100,28 @@ impl<T: Schema> SchemaFile<T> {
                 });
             }
         };
-        let document: T = serde_json::from_slice(&bytes)?;
-        if document.schema() != T::SCHEMA {
-            return Err(UpdateError::UnsupportedSchema(document.schema()));
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let from = raw
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        if from != T::SCHEMA {
+            let Some(migrated) = T::migrate(&bytes, from) else {
+                return Err(UpdateError::UnsupportedSchema(from));
+            };
+            let migrated = migrated?;
+            let backup = self.path.with_extension(format!("v{from}.bak"));
+            if !backup.exists() {
+                fs::copy(&self.path, &backup).map_err(|source| UpdateError::Io {
+                    path: backup,
+                    source,
+                })?;
+            }
+            self.write(&migrated)?;
+            return Ok(Some(migrated));
         }
-        Ok(Some(document))
+        Ok(Some(serde_json::from_value(raw)?))
     }
 
     /// Reads the document, or `T::default()` when the file is absent.

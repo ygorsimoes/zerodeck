@@ -1,0 +1,260 @@
+//! Independent recovery entry point.
+//!
+//! This binary deliberately does not link the controller, the updater library, or the
+//! `UpdateState` parser. It understands only the durable recovery journal and the commit marker,
+//! so a controller regression cannot make recovery unreadable. It never restores the monotonic
+//! trust state because that file is never listed in a journal.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+use serde::Deserialize;
+
+const JOURNAL_FILE: &str = "recovery-journal.json";
+const MARKER_FILE: &str = "last-committed";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "zerodeck-recover",
+    about = "Restore an interrupted ZeroDeck transaction"
+)]
+struct Cli {
+    /// Root-owned update root (`/home/.zerodeck`).
+    #[arg(long, default_value = "/home/.zerodeck")]
+    root: PathBuf,
+    /// Print the plan without restoring files.
+    #[arg(long)]
+    check: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Journal {
+    schema: u32,
+    transaction_id: String,
+    #[serde(default)]
+    backups: Vec<Backup>,
+}
+
+#[allow(clippy::struct_field_names)]
+#[derive(Debug, Deserialize)]
+struct Backup {
+    path: PathBuf,
+    backup: PathBuf,
+    #[serde(default = "default_mode")]
+    mode: u32,
+    #[serde(default = "default_existed")]
+    existed: bool,
+}
+
+fn default_existed() -> bool {
+    true
+}
+
+fn default_mode() -> u32 {
+    0o600
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("filesystem error at `{path}`: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("invalid recovery journal: {0}")]
+    Invalid(String),
+}
+
+fn main() {
+    if let Err(error) = run(&Cli::parse()) {
+        eprintln!("zerodeck-recover: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: &Cli) -> Result<(), Error> {
+    let journal_path = cli.root.join("state").join(JOURNAL_FILE);
+    let bytes = match fs::read(&journal_path) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            println!("zerodeck-recover: no interrupted transaction");
+            return Ok(());
+        }
+        Err(source) => {
+            return Err(Error::Io {
+                path: journal_path,
+                source,
+            });
+        }
+    };
+    let journal: Journal = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Invalid(format!("malformed JSON: {error}")))?;
+    if journal.schema != 1 {
+        return Err(Error::Invalid(format!(
+            "unsupported journal schema {}",
+            journal.schema
+        )));
+    }
+    if journal.transaction_id.trim().is_empty() {
+        return Err(Error::Invalid("journal has no transaction id".to_owned()));
+    }
+    let marker = fs::read_to_string(cli.root.join("state").join(MARKER_FILE))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if marker == journal.transaction_id {
+        if !cli.check {
+            remove_journal(&cli.root)?;
+        }
+        println!(
+            "zerodeck-recover: transaction {} is committed; nothing to restore",
+            journal.transaction_id
+        );
+        return Ok(());
+    }
+    for entry in &journal.backups {
+        if !entry.backup.starts_with(&cli.root) {
+            return Err(Error::Invalid(
+                "journal backup is outside the update root".to_owned(),
+            ));
+        }
+        if cli.check {
+            println!("would restore {}", entry.path.display());
+            continue;
+        }
+        if !entry.existed {
+            match fs::remove_file(&entry.path) {
+                Ok(()) => {}
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::Io {
+                        path: entry.path.clone(),
+                        source,
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(parent) = entry.path.parent() {
+            fs::create_dir_all(parent).map_err(|source| Error::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::copy(&entry.backup, &entry.path).map_err(|source| Error::Io {
+            path: entry.path.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&entry.path, fs::Permissions::from_mode(entry.mode)).map_err(
+                |source| Error::Io {
+                    path: entry.path.clone(),
+                    source,
+                },
+            )?;
+        }
+    }
+    if !cli.check {
+        remove_journal(&cli.root)?;
+        println!(
+            "zerodeck-recover: restored {} file(s) from transaction {}",
+            journal.backups.len(),
+            journal.transaction_id
+        );
+    }
+    Ok(())
+}
+
+fn remove_journal(root: &Path) -> Result<(), Error> {
+    let path = root.join("state").join(JOURNAL_FILE);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::Io { path, source }),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, JOURNAL_FILE, MARKER_FILE, run};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("zerodeck-recover-{label}-{}", std::process::id()));
+            fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed(root: &Temp) -> (PathBuf, PathBuf) {
+        let state_dir = root.0.join("state");
+        fs::create_dir_all(&state_dir).expect("state");
+        let target = state_dir.join("update.json");
+        let backup = state_dir.join("backup");
+        fs::write(&target, b"new").expect("target");
+        fs::write(&backup, b"old").expect("backup");
+        let journal = serde_json::json!({
+            "schema": 1,
+            "transaction_id": "00000000-0000-0000-0000-000000000001",
+            "phase": "mutating",
+            "created_at": 1,
+            "backups": [{
+                "path": target,
+                "backup": backup,
+                "mode": 384
+            }]
+        });
+        fs::write(
+            state_dir.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .expect("journal");
+        (target, backup)
+    }
+
+    #[test]
+    fn restores_an_uncommitted_transaction() {
+        let root = Temp::new("restore");
+        let (target, _) = seed(&root);
+        run(&Cli {
+            root: root.0.clone(),
+            check: false,
+        })
+        .expect("recover");
+        assert_eq!(fs::read(&target).expect("read"), b"old");
+        assert!(!root.0.join("state").join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn keeps_a_committed_transaction() {
+        let root = Temp::new("committed");
+        let (target, _) = seed(&root);
+        fs::write(
+            root.0.join("state").join(MARKER_FILE),
+            b"00000000-0000-0000-0000-000000000001\n",
+        )
+        .expect("marker");
+        run(&Cli {
+            root: root.0.clone(),
+            check: false,
+        })
+        .expect("recover");
+        assert_eq!(fs::read(&target).expect("read"), b"new");
+        assert!(!root.0.join("state").join(JOURNAL_FILE).exists());
+    }
+}

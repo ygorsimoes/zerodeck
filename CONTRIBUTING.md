@@ -103,8 +103,8 @@ in its terminal runs directly.
 | `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
-| `vm-baseline` | `just build-vm-candidate 0.0.0 vm-baseline all` | |
-| `vm` | `just test-updater-vm-ci <dist> <tag> <candidate> <digest> <candidate-manual>` on KVM | |
+| `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
+| `qualify` | `just test-qualification` on exact release archives (release pipeline) | |
 | `privileged` | `just test-privileged` | |
 | `coverage` | `just coverage` (artifact only; never uploaded to a third party) | |
 | `fuzz` | `just fuzz-all 30` | |

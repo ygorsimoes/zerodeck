@@ -441,7 +441,10 @@ pub fn prune_previews(root: &Path, state: &UpdateState, keep: usize) -> Result<u
 fn is_protected(digest: &GenerationId, state: &UpdateState) -> bool {
     state.preview.as_ref().is_some_and(|session| {
         &session.digest == digest
-            || session.anchor.as_ref() == Some(digest)
+            || session
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| &anchor.generation == digest)
             || session.previous_preview.as_ref() == Some(digest)
     })
 }
@@ -702,7 +705,7 @@ mod tests {
                 build_id: "build".to_owned(),
                 digest: record.digest.clone(),
                 anchor: None,
-                anchor_channel: None,
+                anchor_host: None,
                 previous_preview: None,
                 entered_at: 1,
                 expires: u64::MAX,

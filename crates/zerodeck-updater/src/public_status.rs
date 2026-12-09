@@ -33,7 +33,7 @@ pub struct PublicRelease {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicPending {
     pub phase: String,
-    pub candidate: GenerationId,
+    pub candidate: Option<GenerationId>,
     pub previous: Option<GenerationId>,
     pub was_running: bool,
 }
@@ -91,7 +91,7 @@ impl PublicStatus {
             schema: PUBLIC_STATUS_SCHEMA,
             controller_version: env!("CARGO_PKG_VERSION").to_owned(),
             current: None,
-            last_confirmed: state.last_confirmed.clone(),
+            last_confirmed: state.confirmed_generation().cloned(),
             rollback: state.rollback_target.clone(),
             pending: state.pending.as_ref().map(public_pending),
             preview: state.preview.as_ref().map(public_preview),
@@ -105,8 +105,8 @@ impl PublicStatus {
 fn public_pending(pending: &PendingTransaction) -> PublicPending {
     PublicPending {
         phase: phase_name(pending.phase).to_owned(),
-        candidate: pending.candidate.clone(),
-        previous: pending.previous.clone(),
+        candidate: pending.runtime_candidate().cloned(),
+        previous: pending.runtime_previous().cloned(),
         was_running: pending.was_running,
     }
 }
@@ -117,7 +117,10 @@ fn public_preview(session: &PreviewSession) -> PublicPreview {
         version: session.version.clone(),
         build_id: session.build_id.clone(),
         digest: session.digest.clone(),
-        anchor: session.anchor.clone(),
+        anchor: session
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.generation.clone()),
         previous_preview: session.previous_preview.clone(),
         expires: session.expires,
     }
@@ -126,9 +129,11 @@ fn public_preview(session: &PreviewSession) -> PublicPreview {
 fn phase_name(phase: TransactionPhase) -> &'static str {
     match phase {
         TransactionPhase::Prepared => "prepared",
+        TransactionPhase::Journaled => "journaled",
         TransactionPhase::Stopped => "stopped",
         TransactionPhase::Switched => "switched",
         TransactionPhase::Verifying => "verifying",
+        TransactionPhase::Committing => "committing",
         TransactionPhase::Confirmed => "confirmed",
         TransactionPhase::Reverting => "reverting",
     }
@@ -313,7 +318,7 @@ mod tests {
         )
         .expect("record check");
         let state = UpdateState {
-            last_confirmed: Some(current.clone()),
+            confirmed: Some(crate::ConfirmedGeneration::unknown(current.clone())),
             ..UpdateState::new()
         };
         write_best_effort(&root.0.join("state").join("update.json"), &state);

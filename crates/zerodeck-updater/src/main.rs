@@ -903,7 +903,15 @@ fn resolve_channel(
 
 async fn run_upgrade(root: &Path, start: bool, channel: Option<&str>) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
-    let channel = resolve_channel(channel, &state.read()?)?;
+    let persisted = state.read()?;
+    if channel.is_none()
+        && persisted.confirmed.as_ref().is_some_and(|confirmed| {
+            matches!(confirmed.selection, zerodeck_updater::Selection::Pinned(_))
+        })
+    {
+        return Err(UpdateError::PinnedSelection);
+    }
+    let channel = resolve_channel(channel, &persisted)?;
     let outcome = if channel == Channel::Stable {
         enqueue_upgrade(&store, &state, &service, start).await?
     } else {

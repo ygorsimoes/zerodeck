@@ -446,6 +446,12 @@ pub enum UpdateError {
     #[error("unsupported update channel `{0}`")]
     InvalidChannel(String),
 
+    /// The installation is pinned to an exact release and refuses a channel upgrade.
+    #[error(
+        "this installation is pinned; pass an explicit --channel to leave the pinned selection"
+    )]
+    PinnedSelection,
+
     /// A `systemctl` query or transition for the activation service failed.
     #[error("systemctl operation `{operation}` for `{unit}` failed: {reason}")]
     Systemctl {

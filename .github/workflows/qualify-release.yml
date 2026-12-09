@@ -153,7 +153,8 @@ jobs:
             "zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
             "install.sh" \
             "ZeroDeck-Install.desktop" \
-            "zerodeck-install-linux-x86_64"; do
+            "zerodeck-install-linux-x86_64" \
+            "candidate.json"; do
             asset_id="$(jq -r --arg name "${name}" '.assets[] | select(.name == $name) | .id' \
               "${RUNNER_TEMP}/release.json")"
             [[ "${asset_id}" =~ ^[0-9]+$ ]] || {
@@ -183,25 +184,64 @@ jobs:
             echo "invalid source SHA: ${source_sha}" >&2
             exit 1
           }
-          echo "QUALIFICATION_SOURCE_SHA=${source_sha}" >>"${GITHUB_ENV}"
-      - name: Exercise the exact archives in the Docker lifecycle suite
+          release_id="$(jq -r .id "${RUNNER_TEMP}/release.json")"
+          [[ "${release_id}" =~ ^[0-9]+$ ]] || {
+            echo "release id is not numeric" >&2
+            exit 1
+          }
+          manual_expected="$(jq -r --arg name "zerodeck-${TAG}-linux-x86_64.tar.gz" '.assets[$name].sha256 // empty' dist/candidate.json)"
+          managed_expected="$(jq -r --arg name "zerodeck-${TAG}-linux-x86_64.managed.tar.gz" '.assets[$name].sha256 // empty' dist/candidate.json)"
+          [[ "${manual_expected}" =~ ^[0-9a-f]{64}$ && "${managed_expected}" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "candidate.json does not declare both archive digests" >&2
+            exit 1
+          }
+          if [[ -n "${RELEASE_ID}" ]]; then
+            [[ "${manual_expected}" == "${MANUAL_SHA256}" && "${managed_expected}" == "${MANAGED_SHA256}" ]] || {
+              echo "candidate.json digests differ from the build outputs" >&2
+              exit 1
+            }
+          fi
+          {
+            echo "QUALIFICATION_SOURCE_SHA=${source_sha}"
+            echo "QUALIFICATION_RELEASE_ID=${release_id}"
+            echo "QUALIFICATION_MANUAL_SHA256=${manual_expected}"
+            echo "QUALIFICATION_MANAGED_SHA256=${managed_expected}"
+            echo "QUALIFICATION_HARNESS_SHA=${GITHUB_SHA}"
+          } >>"${GITHUB_ENV}"
+      - name: Verify the candidate manifest provenance
         env:
-          ZERODECK_LIFECYCLE_MANUAL: dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
-          ZERODECK_LIFECYCLE_MANAGED: dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          just test-lifecycle
+          cargo run --quiet --locked -p zerodeck-release -- \
+            --repo "${GITHUB_REPOSITORY}" provenance verify-build \
+            --file dist/candidate.json --tag "${TAG}" \
+            --source-sha "${QUALIFICATION_SOURCE_SHA}" \
+            --source-ref "${QUALIFICATION_REF}"
+      - name: Exercise the exact archives in the Docker lifecycle suite
+        env:
+          TAG: ${{ inputs.tag }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          export ZERODECK_LIFECYCLE_MANUAL="dist/zerodeck-${TAG}-linux-x86_64.tar.gz"
+          export ZERODECK_LIFECYCLE_MANAGED="dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+          export ZERODECK_LIFECYCLE_MANUAL_SHA256="${QUALIFICATION_MANUAL_SHA256}"
+          export ZERODECK_LIFECYCLE_MANAGED_SHA256="${QUALIFICATION_MANAGED_SHA256}"
+          export ZERODECK_LIFECYCLE_PROFILE="${PROFILE}"
+          export ZERODECK_LIFECYCLE_TAG="${TAG}"
           just test-qualification
       - name: Write the release-qualification/v2 predicate
         env:
           TAG: ${{ inputs.tag }}
           PROFILE: ${{ inputs.profile }}
-          RELEASE_ID: ${{ inputs.release_id }}
         run: |
           set -euo pipefail
           just qualify-release dist "${TAG}" "${PROFILE}" \
-            "${QUALIFICATION_SOURCE_SHA}" "${QUALIFICATION_REF}" "${RELEASE_ID}" \
-            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "docker-lifecycle"
+            "${QUALIFICATION_SOURCE_SHA}" "${QUALIFICATION_REF}" "${QUALIFICATION_RELEASE_ID}" \
+            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${QUALIFICATION_HARNESS_SHA}" \
+            "${QUALIFICATION_MANUAL_SHA256}" "${QUALIFICATION_MANAGED_SHA256}" \
+            dist/lifecycle-result.json
           jq -e --arg tag "${TAG}" --arg source "${QUALIFICATION_SOURCE_SHA}" \
             --arg profile "${PROFILE}" \
             '.schema == 2 and .tag == $tag and .sourceSha == $source and .profile == $profile' \

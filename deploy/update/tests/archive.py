@@ -271,7 +271,7 @@ def validate_manual(
     require_dir(members, f"{wrapper}/bin")
     require_file(members, f"{wrapper}/bin/zerodeckd", 0o755)
     require_file(members, f"{wrapper}/bin/zerodeckctl", 0o755)
-    require_file(members, f"{wrapper}/bootstrap.sh", 0o755)
+    require_file(members, f"{wrapper}/install.sh", 0o755)
     require_file(members, f"{wrapper}/trusted-root.json")
     require_file(members, f"{wrapper}/LICENSE")
     require_file(members, f"{wrapper}/README.md")

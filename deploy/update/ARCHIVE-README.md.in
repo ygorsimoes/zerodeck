@@ -8,8 +8,9 @@ install and recover the loader without network access.
 |---|---|
 | `bin/zerodeckd` | The loader daemon. Started by the managed unit; do not run it by hand on a managed install. |
 | `bin/zerodeckctl` | The controller: install, update, upgrade, rollback, doctor, backup, restore and uninstall. |
-| `bootstrap.sh` | The verified administrative installer used by the release installer and by manual recovery. |
-| `install.sh` | The release installer; verifies the signed manifest and both archives before invoking the bootstrap. |
+| `bin/zerodeck-install` | The Rust installer and native host transaction; used by `install.sh` and for manual recovery. |
+| `bin/zerodeck-recover` | Independent journal recovery binary for an interrupted host transaction. |
+| `install.sh` | The minimal release entry point; verifies the pinned Rust installer and delegates to it. |
 | `ZeroDeck-Install.desktop` | Opens `install.sh` from the Desktop application menu. |
 | `trusted-root.json` | The pinned channel public keys. Root-owned; never replace it with a downloaded copy outside a bootstrap. |
 | `systemd/` | The packaged units and timer. |
@@ -24,29 +25,33 @@ The preferred path is the installer published with the release. For a manual ins
 archive digests against the release page and run the packaged helper as root:
 
 ```bash
-sudo ./bootstrap.sh \
-  --package zerodeck-v<version>-linux-x86_64.tar.gz \
+sudo ./bin/zerodeck-install host \
+  --package ./zerodeck-v<version>-linux-x86_64.tar.gz \
   --sha256 <manual-sha256> \
-  --generation zerodeck-v<version>-linux-x86_64.managed.tar.gz \
+  --generation ./zerodeck-v<version>-linux-x86_64.managed.tar.gz \
   --generation-sha256 <managed-sha256> \
   --start
 ```
 
-`bootstrap.sh` copies the inputs into a root-only work directory, verifies those copies, validates
-both archive layouts and the shared build identity, refuses a running Decky or an unreviewed existing
-ZeroDeck install, installs a generation under `/home/.zerodeck/generations/<sha256>`, and confirms the
-authenticated `/readyz` identity before reporting success. It never creates a sudo password, never
+`zerodeck-install host` copies the inputs into a root-only work directory, verifies those copies,
+validates both archive layouts and the shared build identity, refuses a running Decky or an
+unreviewed existing ZeroDeck install, writes the recovery journal before the first mutation, installs
+a generation under `/home/.zerodeck/generations/<sha256>`, and confirms the authenticated `/readyz`
+identity before reporting success. An interrupted transaction is restored by
+`bin/zerodeck-recover --root /home/.zerodeck`. It never creates a sudo password, never
 disables the SteamOS read-only root and never edits Steam's remote-debugging settings.
 
 ## Use
 
 ```bash
-sudo /home/.zerodeck/bin/zerodeckctl status
-sudo /home/.zerodeck/bin/zerodeckctl doctor
-sudo /home/.zerodeck/bin/zerodeckctl update --check-only
-sudo /home/.zerodeck/bin/zerodeckctl update --apply
-sudo /home/.zerodeck/bin/zerodeckctl rollback
-sudo /home/.zerodeck/bin/zerodeckctl uninstall
+zerodeck status
+zerodeck update --check
+zerodeck update
+zerodeck upgrade
+zerodeck switch stable|beta|back
+zerodeck doctor
+zerodeck rollback
+zerodeck uninstall
 ```
 
 See [the Steam Deck guide](docs/guides/steamdeck.md) for first use, panel troubleshooting, safe mode

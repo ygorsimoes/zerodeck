@@ -24,7 +24,7 @@ sort_commits = "oldest"
 commit_preprocessors = [
     { pattern = '(?m)^([^\n]*?) \(#\d+\)$', replace = '$1' },
 ]
-# Both real release tags and the local baseline reference created by release.py.
+# Both real release tags and the local baseline reference created by zerodeck-release.
 tag_pattern = "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
 commit_parsers = [
     { message = "^feat\\(security", group = "🔐 Security" },

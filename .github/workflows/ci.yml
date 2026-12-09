@@ -214,13 +214,10 @@ jobs:
           set -euo pipefail
           (cd dist && sha256sum --check --strict SHA256SUMS.txt)
       - name: Run the packaged lifecycle
-        env:
-          ZERODECK_LIFECYCLE_MANUAL: dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz
-          ZERODECK_LIFECYCLE_MANAGED: dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz
         run: |
           set -euo pipefail
           just test-lifecycle
-          just test-qualification
+          just test-recovery
 
   # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
   # `privileged-test` container (not a required check).

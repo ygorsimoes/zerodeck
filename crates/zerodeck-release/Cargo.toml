@@ -15,13 +15,21 @@ name = "zerodeck-release"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22.1"
 clap.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
 hex.workspace = true
+regex = "1.12.2"
+reqwest = { workspace = true, features = ["blocking"] }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true

@@ -74,13 +74,14 @@ jobs:
           DISPATCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          args=(--repo "${GITHUB_REPOSITORY}" --root . cut --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
+          args=(cut --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
           if [[ "${INPUT_OPERATION}" != "publish" ]]; then
             sha="${INPUT_SHA:-${DISPATCH_SHA}}"
             args+=(--sha "${sha}")
           fi
           [[ -z "${INPUT_VERSION}" ]] || args+=(--version "${INPUT_VERSION}")
-          python3 deploy/update/release.py "${args[@]}" | tee "${RUNNER_TEMP}/release.json"
+          cargo run --quiet --locked -p zerodeck-release -- --repo "${GITHUB_REPOSITORY}" --root . \
+            "${args[@]}" | tee "${RUNNER_TEMP}/release.json"
           python3 - "${RUNNER_TEMP}/release.json" "${GITHUB_OUTPUT}" <<'PY'
           import json
           import sys

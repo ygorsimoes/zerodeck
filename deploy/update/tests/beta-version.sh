@@ -20,7 +20,8 @@ new_work() {
 }
 
 bump() {
-    bash "${repo_root}/deploy/update/bump-release-version.sh" "$@"
+    cargo run --quiet --manifest-path "${repo_root}/Cargo.toml" --locked -p zerodeck-release -- \
+        --root "$1" bump-version --version "$2"
 }
 
 for bad in 1.2 1.2.3-alpha 1.2.3-beta.0 v1.2.3-beta.1 1.2.3.4; do
@@ -72,7 +73,7 @@ if bad:
     raise SystemExit(f"{sys.argv[1]} kept {bad}")
 PY
     done
-    python3 "${here}/release-versions.py" check "${work}" >/dev/null
+    cargo run --quiet --manifest-path "${repo_root}/Cargo.toml" --locked -p zerodeck-release -- --root "${work}" versions check >/dev/null
 }
 
 stable_work="${tmp}/stable"

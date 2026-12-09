@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prove the local baseline strategy used by release.py against the exact git-cliff.
+# Prove the local baseline strategy used by zerodeck-release against the exact git-cliff.
 #
 # The release cut needs a version bump from a baseline that is not an ancestor of
 # main (release commits live only on tags). git-cliff is given a temporary local
@@ -28,7 +28,7 @@ fail() {
 }
 
 # new_fixture <name>: a bare origin plus a work tree whose main has a baseline
-# tag and one commit. The tag is local-only, exactly like release.py's baseline.
+# tag and one commit. The tag is local-only, exactly like zerodeck-release's baseline.
 new_fixture() {
     local name="$1"
     fixture="${tmp}/${name}"

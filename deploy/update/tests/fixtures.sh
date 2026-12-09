@@ -411,13 +411,13 @@ fixture_release_assets() {
     printf 'export default {};\n' >"${manual}/frontend/index.js"
     cp "${FIXTURE_REPO_ROOT}/deploy/systemd/"*.service \
         "${FIXTURE_REPO_ROOT}/deploy/systemd/"*.timer "${manual}/systemd/"
-    cp "${FIXTURE_REPO_ROOT}/deploy/update/bootstrap.sh" "${manual}/bootstrap.sh"
     fixture_trusted_root "${manual}/trusted-root.json"
     cp "${FIXTURE_REPO_ROOT}/deploy/update/RELEASE.md" "${manual}/docs/RELEASE.md"
     cp "${FIXTURE_REPO_ROOT}/LICENSE" "${FIXTURE_REPO_ROOT}/README.md" "${manual}/"
     printf '{"schema":1,"build_id":"%s","version":"%s"}\n' "${build_id}" "${version}" \
         >"${manual}/release.json"
-    chmod 0755 "${manual}/bin/zerodeckd" "${manual}/bin/zerodeckctl" "${manual}/bootstrap.sh"
+    cp "${FIXTURE_REPO_ROOT}/deploy/update/install.sh" "${manual}/install.sh"
+    chmod 0755 "${manual}/bin/zerodeckd" "${manual}/bin/zerodeckctl" "${manual}/install.sh"
     chmod 0644 "${manual}/release.json" "${manual}"/systemd/* "${manual}"/docs/* \
         "${manual}/LICENSE" "${manual}/README.md"
 

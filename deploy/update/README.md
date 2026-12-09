@@ -1,36 +1,35 @@
 # Release tooling
 
-This directory builds, verifies, signs and publishes a ZeroDeck release. It is maintainer
-documentation; the user guide is [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md).
+This directory contains templates and pinned inputs for the Rust release train in
+`crates/zerodeck-release`. The user guide is
+[`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md); the maintainer runbook is
+[`RELEASE.md`](RELEASE.md).
 
 | Path | Purpose |
 |---|---|
-| `bootstrap.sh` | Verified administrative installer used by the release installer and for manual recovery. |
 | `trusted-root.json` | Pinned ed25519 channel public keys. Root-owned after installation. |
-| `package-release.sh` | Builds the manual and managed archives from one runtime image. |
-| `publish-release.sh` | Uploads to a draft release, re-downloads and verifies, then publishes. |
-| `sign-channel.sh` | Verifies a published archive and writes the signed channel documents. |
-| `update-channels.sh` | Selects and signs Stable/Testing from immutable release history. |
-| `install.sh` | Release installer template; packaging injects the pinned channel keys and the launcher tag, then emits the release asset. |
+| `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`. |
+| `release-migration.json` | Version/changelog baseline used while `main` declares a version no tag has reserved. |
+| `install.sh` | Minimal release installer template; packaging injects the pinned keys, helper digest and launcher tag. |
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
-| `ARCHIVE-README.md.in` | The README template placed at the root of every manual archive. |
-| `RELEASE.md` | The full release, signing and recovery runbook. |
-| `tests/` | Shell and VM tests for the release tooling and updater. |
+| `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
+| `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
+| `tests/` | Fixture and archive tests for the Rust release tooling. |
 
 ## Quick commands
 
 ```bash
-just dist v0.0.0-local                 # build both archives and SHA256SUMS into dist/
+just dist v0.0.0-local                 # build both archives, installer assets and SHA256SUMS
 just test-release-package dist/<archive>
-just check-release                     # release tooling without a VM
-just test-updater-vm-selftest
-just test-updater-vm <image> <key> <user> <manual> <managed>
+just check-release                     # Rust release tests, version markers and documentation links
+just test-lifecycle                    # packaged fixture with the real daemon and controller
+just test-recovery                     # recovery journal and independent binary
+just test-qualification                # exact archives; linux/x86_64 only
 ```
 
-The manual archive ships `ARCHIVE-README.md` as its `README.md`, the Steam Deck guide, the
-documentation map, this directory's runbook and the performance method. `archive.py` and
-`docs-links.sh` verify that the packaged documentation is complete and that relative links resolve
-inside the extracted archive.
+`just dist`, channel signing, publishing, candidate verification, version bumps and qualification
+predicates all run through `cargo run -p zerodeck-release -- …`. There are no Python or Bash release
+scripts left to maintain.
 
 ## Documentation ownership
 

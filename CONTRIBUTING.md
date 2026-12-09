@@ -7,8 +7,7 @@ gate a merge, the commit conventions and the clean-room rules.
 
 1. **Clean-room MIT only.** ZeroDeck is licensed under the [MIT License](LICENSE). Do not copy,
    adapt or paste GPL-licensed code or text from `decky-loader` or other copyleft sources. Work from
-   the public contracts in [`docs/architecture/`](docs/architecture) and the design records in
-   [`docs/superpowers/specs/`](docs/superpowers/specs).
+   the public contracts in [`docs/architecture/`](docs/architecture).
 2. **Security by default.** Never weaken `SafePath`, atomic writes, Zip-Slip validation, SHA-256
    enforcement, privilege dropping or CORS/CSRF protections. The
    [threat model](docs/architecture/threat-model.md) explains what each boundary protects.
@@ -154,8 +153,8 @@ which is one reason Docker is the recommended path. Recipes that are Docker by n
 - `deploy/update/tests/docs-links.sh` checks relative links, local anchors and required pages,
   including the documentation inside a packaged manual archive. Run it after moving or renaming a
   document.
-- Design records in [`docs/superpowers/`](docs/superpowers) are historical. Do not rewrite an
-  accepted plan; add a new one or an ADR.
+- Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
+  Do not rewrite an accepted ADR; add a new one.
 
 ## Pull requests and commits
 

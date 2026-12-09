@@ -5,7 +5,7 @@ This file defines mandatory rules, architectural invariants, and verification wo
 ## 1. Project Identity & Hard Legal Boundary
 
 - **ZeroDeck** is a clean-room, **MIT-licensed** Rust replacement for `decky-loader`.
-- **NEVER copy GPL-licensed code** (or any copyleft code) from `decky-loader` or external GPL projects. Implement against public wire/IPC contracts documented in `docs/architecture/wire-protocol.md` and `docs/superpowers/specs/`.
+- **NEVER copy GPL-licensed code** (or any copyleft code) from `decky-loader` or external GPL projects. Implement against public wire/IPC contracts documented in `docs/architecture/wire-protocol.md`.
 - All Rust dependencies must satisfy `deny.toml` (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`; no wildcards; no unknown registries/git sources).
 
 ## 2. Repository Architecture & Crate Boundaries

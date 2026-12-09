@@ -40,10 +40,9 @@ other documents link here instead of repeating commands.
 
 ## Design history
 
-[`superpowers/specs/`](superpowers/specs/) and [`superpowers/plans/`](superpowers/plans/) record how
-the loader was designed and built. They are historical documents: the pages above are the current
-contract. When a design changes, update the relevant reference page and add an ADR rather than
-rewriting an accepted plan.
+Accepted architecture decisions live under [`architecture/adr/`](architecture/adr/). When a design
+changes, update the relevant reference page and add an ADR rather than rewriting an accepted
+decision.
 
 ## Keeping documentation current
 

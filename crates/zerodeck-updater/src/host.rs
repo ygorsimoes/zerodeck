@@ -222,19 +222,21 @@ fn install_files(
         path: options.data_dir.clone(),
         source,
     })?;
-    let bin_link = options.controller_root.join("../bin/zerodeckctl");
+    let bin_link = options.root.join("bin/zerodeckctl");
     if let Some(parent) = bin_link.parent() {
         fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
     }
-    let _ = fs::remove_file(&bin_link);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&controller, &bin_link).map_err(|source| UpdateError::Io {
-        path: bin_link,
-        source,
-    })?;
+    if bin_link != controller {
+        let _ = fs::remove_file(&bin_link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&controller, &bin_link).map_err(|source| UpdateError::Io {
+            path: bin_link,
+            source,
+        })?;
+    }
 
     systemctl(options, &["daemon-reload"])?;
     systemctl(

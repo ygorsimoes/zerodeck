@@ -311,6 +311,26 @@ impl Catalog {
 
         let previous = state_store.read()?;
         let mut trust = trust_store.read()?;
+        // Preserve the replay floor from a pre-v2 catalog document on first upgrade.
+        if trust.channel_sequences.is_empty()
+            && let Ok(bytes) = fs::read(state_store.path())
+            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(sequences) = document
+                .get("channel_sequences")
+                .and_then(serde_json::Value::as_object)
+        {
+            for (channel, sequence) in sequences {
+                if let Some(sequence) = sequence.as_u64() {
+                    trust.channel_sequences.insert(channel.clone(), sequence);
+                }
+            }
+            if !trust.channel_sequences.is_empty() {
+                trust_store.write(&TrustState {
+                    schema: TRUST_STATE_SCHEMA,
+                    ..trust.clone()
+                })?;
+            }
+        }
         let now = now_seconds()?;
         if let Some(floor) = previous.last_verified_at
             && now < floor

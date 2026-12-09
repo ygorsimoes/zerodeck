@@ -207,7 +207,7 @@ jobs:
             echo "QUALIFICATION_RELEASE_ID=${release_id}"
             echo "QUALIFICATION_MANUAL_SHA256=${manual_expected}"
             echo "QUALIFICATION_MANAGED_SHA256=${managed_expected}"
-            echo "QUALIFICATION_HARNESS_SHA=${GITHUB_SHA}"
+            echo "QUALIFICATION_HARNESS_SHA=$(git rev-parse HEAD)"
           } >>"${GITHUB_ENV}"
       - name: Verify the candidate manifest provenance
         env:

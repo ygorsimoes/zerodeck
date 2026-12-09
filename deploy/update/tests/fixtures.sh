@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared fixtures for the release/publish/signing/bootstrap shell tests.
+# Shared fixtures for the release archive and version tests.
 set -euo pipefail
 # macOS bsdtar otherwise stores AppleDouble `._*` files beside copied fixtures.
 export COPYFILE_DISABLE=1

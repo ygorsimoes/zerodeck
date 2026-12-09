@@ -103,6 +103,8 @@ enum Command {
         ready_url: String,
         #[arg(long, default_value = "systemctl")]
         systemctl: PathBuf,
+        #[arg(long)]
+        allow_http: bool,
         #[arg(long, hide = true)]
         no_sudo: bool,
     },
@@ -207,6 +209,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             data_dir,
             ready_url,
             systemctl,
+            allow_http,
             no_sudo,
         } => install(&InstallOptions {
             channel,
@@ -224,6 +227,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             data_dir,
             ready_url,
             systemctl,
+            allow_http,
             no_sudo,
         }),
         Command::Host {
@@ -286,6 +290,7 @@ struct InstallOptions {
     data_dir: PathBuf,
     ready_url: String,
     systemctl: PathBuf,
+    allow_http: bool,
     no_sudo: bool,
 }
 
@@ -296,6 +301,11 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
     if !metadata.starts_with("https://") && !metadata.starts_with("http://") {
         return Err(UpdateError::InstallRejected(
             "metadata URL must be http(s)".to_owned(),
+        ));
+    }
+    if !options.allow_http && !metadata.starts_with("https://") {
+        return Err(UpdateError::InstallRejected(
+            "HTTPS is required unless --allow-http is passed for a local test".to_owned(),
         ));
     }
     let work = std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
@@ -383,10 +393,13 @@ fn install_inner(
         ProcessCommand::new(&helper)
     } else {
         let mut command = ProcessCommand::new("sudo");
+        command.arg("--preserve-env=ZERODECK_UPDATE_METADATA_URL,ZERODECK_UPDATE_TARGETS_URL");
         command.arg(&helper);
         command
     };
     command
+        .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
+        .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
         .arg("host")
         .arg("--package")
         .arg(&manual_path)

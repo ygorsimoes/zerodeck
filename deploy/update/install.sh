@@ -109,4 +109,5 @@ args=(install --channel "${CHANNEL}" --metadata-url "${METADATA_URL}" \
 [[ "${CHECK_ONLY}" -eq 1 ]] && args+=(--check)
 [[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
 [[ "${FORCE_REINSTALL}" -eq 1 ]] && args+=(--force-reinstall)
+[[ "${ALLOW_HTTP}" -eq 1 ]] && args+=(--allow-http)
 exec "${helper}" "${args[@]}"

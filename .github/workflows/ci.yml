@@ -11,13 +11,12 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      vm_profile:
-        description: VM scenarios to run
+      lifecycle_profile:
+        description: Lifecycle scenarios to run
         type: choice
-        default: recovery
+        default: full
         options:
           - pr
-          - recovery
           - full
 
 permissions:
@@ -106,7 +105,7 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: ruff, pyright (strict), unittest
         run: just check-python
-      - name: Release scripts (publish, channel signing, bootstrap, VM harness)
+      - name: Release scripts (publish, channel signing, installer, qualification)
         run: just check-release
 
   frontend:
@@ -176,7 +175,7 @@ jobs:
               echo "- \`$(basename "${archive}")\`: $(sha256sum "${archive}" | cut -d' ' -f1)"
             done
           } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Keep the PR release archives for the VM gate
+      - name: Keep the PR release archives for lifecycle qualification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-package
@@ -191,146 +190,37 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Test updates from the target branch's code. PRs sharing the base SHA also share its build layers.
-  vm-baseline:
-    name: vm-baseline
+  # Packaged lifecycle in the pinned dev image: real archives, real controller, fake systemctl and
+  # readiness seams. This replaces the retired QEMU/KVM gate without privileged hardware.
+  lifecycle:
+    name: lifecycle
+    needs: [docker]
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-      - name: Cache the packaged baseline for this exact source revision
-        id: baseline-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: vm-baseline
-          key: vm-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.pull_request.base.sha || github.sha }}
-      - if: steps.baseline-cache.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: just@1.59.0
-      - name: Set up Docker Buildx
-        if: steps.baseline-cache.outputs.cache-hit != 'true'
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build the older update fixture
-        if: steps.baseline-cache.outputs.cache-hit != 'true'
-        run: just build-vm-candidate 0.0.0 vm-baseline all
-      - name: Keep the update fixture for the VM gate
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vm-baseline
-          path: |
-            vm-baseline/*.tar.gz
-            vm-baseline/SHA256SUMS.txt
-            vm-baseline/install.sh
-            vm-baseline/install.sh.sha256
-            vm-baseline/ZeroDeck-Install.desktop
-            vm-baseline/zerodeck-install-linux-x86_64
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  # Boots the packaged release in a KVM VM (pinned Arch cloud image) and drives update, rollback and
-  # crash recovery through the production controller and systemd units (not a required check).
-  vm:
-    name: vm
-    needs: [docker, vm-baseline]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       ZERODECK_BUILD_ID: ci-${{ github.run_number }}-${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: just@1.59.0
-      - name: Download the PR package
+      - uses: ./.github/actions/dev-image
+      - name: Download the packaged release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-package
-          path: package
-      - name: Download the older baseline
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: vm-baseline
-          path: baseline
-      - name: Install QEMU and enable KVM
-        run: just setup-vm-ci
-      - name: Verify the artifacts before booting
+          path: dist
+      - name: Verify the packaged archives
         run: |
           set -euo pipefail
-          (cd package && sha256sum --check --strict SHA256SUMS.txt)
-          (cd baseline && sha256sum --check --strict SHA256SUMS.txt)
-          # The uploaded artifact name is derived from this run; accept exactly that file, so a
-          # stale or renamed archive in the artifact cannot silently become the update target.
-          candidate="package/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
-          manual="package/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz"
-          [[ -f "${candidate}" ]] || {
-            echo "error: expected PR managed archive not found: ${candidate}" >&2
-            exit 1
-          }
-          [[ -f "${manual}" ]] || {
-            echo "error: expected PR manual archive not found: ${manual}" >&2
-            exit 1
-          }
-          mapfile -t archives < <(find package -maxdepth 1 -name '*.managed.tar.gz' -print)
-          if [[ "${#archives[@]}" -ne 1 || "${archives[0]}" != "${candidate}" ]]; then
-            echo "error: the PR artifact holds unexpected managed archives: ${archives[*]}" >&2
-            exit 1
-          fi
-          grep -q "  $(basename "${candidate}")$" package/SHA256SUMS.txt || {
-            echo "error: SHA256SUMS.txt does not cover $(basename "${candidate}")" >&2
-            exit 1
-          }
-          build="$(python3 deploy/update/tests/archive.py identity "${candidate}" managed | sed -n '2p')"
-          if [[ "${build}" != "${ZERODECK_BUILD_ID}" ]]; then
-            echo "error: PR candidate build '${build}' is not '${ZERODECK_BUILD_ID}'" >&2
-            exit 1
-          fi
-          digest="$(sha256sum "${candidate}" | cut -d' ' -f1)"
-          echo "update gate: baseline v0.0.0 -> PR ${build} (${digest})"
-          {
-            echo "ZERODECK_VM_CANDIDATE=${candidate}"
-            echo "ZERODECK_VM_CANDIDATE_DIGEST=${digest}"
-            echo "ZERODECK_VM_CANDIDATE_MANUAL=${manual}"
-          } >>"${GITHUB_ENV}"
-      - name: Updater VM gate (PR artifact as the update target)
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+      - name: Run the packaged lifecycle
         env:
-          ZERODECK_VM_WORK_DIR: ${{ runner.temp }}/vm-work
-          # Keep one boot on PRs. Main and manual runs cover the longer recovery scenarios.
-          ZERODECK_VM_PROFILE: ${{ inputs.vm_profile || (github.event_name == 'pull_request' && 'pr' || 'recovery') }}
+          ZERODECK_LIFECYCLE_MANUAL: dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz
+          ZERODECK_LIFECYCLE_MANAGED: dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz
         run: |
           set -euo pipefail
-          started=$SECONDS
-          just test-updater-vm-ci baseline v0.0.0 \
-            "${ZERODECK_VM_CANDIDATE}" "${ZERODECK_VM_CANDIDATE_DIGEST}" \
-            "${ZERODECK_VM_CANDIDATE_MANUAL}" 2>&1 | tee vm-gate.log
-          elapsed=$((SECONDS - started))
-          {
-            echo "### Updater VM gate"
-            echo "- profile: ${ZERODECK_VM_PROFILE}"
-            echo "- candidate: \`$(basename "${ZERODECK_VM_CANDIDATE}")\`"
-            echo "- digest: \`${ZERODECK_VM_CANDIDATE_DIGEST}\`"
-            echo "- duration: ${elapsed}s"
-            echo '```'
-            grep -F 'SSH is reachable after' vm-gate.log || true
-            sed -n '/VM gate summary/,$p' vm-gate.log
-            echo '```'
-          } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Keep the VM logs on failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vm-logs
-          path: |
-            ${{ runner.temp }}/vm-work/logs/*.log
-            vm-gate.log
-          if-no-files-found: ignore
-          retention-days: 3
+          just test-lifecycle
+          just test-qualification
 
   # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
   # `privileged-test` container (not a required check).

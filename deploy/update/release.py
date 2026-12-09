@@ -733,7 +733,7 @@ def compose_body(
             "",
             "## ✅ Verification\n",
             "- Immutable GitHub Release with build provenance attestations.",
-            "- Packaged-archive tests and the VM gate on the exact draft bytes.",
+            "- Packaged-archive lifecycle tests on the exact draft bytes.",
             f"- Qualification profile: `{'full' if channel == 'stable' else 'pr'}`.",
             "",
         ]
@@ -839,6 +839,32 @@ def verify_manifest_provenance(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise ReleaseError(f"candidate.json build provenance is not verified: {detail}")
+
+
+def qualification_allowlisted(
+    root: Path, tag: str, source_sha: str, manual_sha256: str, managed_sha256: str, profile: str
+) -> bool:
+    """Whether an explicit historical allowlist entry authorizes this exact release."""
+    try:
+        document = json.loads(
+            (root / "deploy/update/qualification-allowlist.json").read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(document, dict) or document.get("schema") != 1:
+        return False
+    for entry in document.get("releases") or []:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("tag") == tag
+            and entry.get("sourceSha") == source_sha
+            and entry.get("manualSha256") == manual_sha256
+            and entry.get("managedSha256") == managed_sha256
+            and entry.get("profile") == profile
+        ):
+            return True
+    return False
 
 
 def download_manifest(
@@ -998,7 +1024,7 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
         [
             "bash",
             str(root / "deploy/update/provenance.sh"),
-            "verify-vm",
+            "verify-qualification",
             "--repo",
             args.repo,
             "--file",
@@ -1016,11 +1042,20 @@ def cmd_candidate_verify(args: argparse.Namespace) -> int:
         text=True,
     )
     needs_qualify = 0 if verified.returncode == 0 else 1
+    manual = assets[f"zerodeck-{tag}-linux-x86_64.tar.gz"]
+    if needs_qualify and qualification_allowlisted(
+        root,
+        tag,
+        args.source_sha,
+        manual.get("sha256", ""),
+        managed.get("sha256", ""),
+        expected_profile,
+    ):
+        needs_qualify = 0
     if needs_qualify and args.operation == "publish":
         raise ReleaseError(
-            f"{tag} has no verified {expected_profile} VM evidence; run prepare first"
+            f"{tag} has no verified release-qualification/v2 evidence; run prepare first"
         )
-    manual = assets[f"zerodeck-{tag}-linux-x86_64.tar.gz"]
     return _write_candidate(
         args,
         {

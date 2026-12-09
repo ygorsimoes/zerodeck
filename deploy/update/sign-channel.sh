@@ -7,7 +7,7 @@
 #     --key signing-key.pem --out channels/
 #
 # The archive digest, `release.json` identity and GitHub build provenance are checked first.
-# Stable also requires a VM qualification attestation for the same archive (exit 33 if unavailable).
+# Stable also requires a release-qualification/v2 attestation for the same archive (exit 33 if unavailable).
 # Only then is `<out>/<channel>.json` written and signed (ed25519, detached hex).
 # The private key is only ever read from `--key`; release automation supplies it from a protected
 # environment secret.
@@ -130,7 +130,7 @@ PY
 fi
 
 if [[ "${channel}" == stable ]]; then
-    if ! bash "${provenance}" verify-vm --repo "${repository}" --file "${archive}" \
+    if ! bash "${provenance}" verify-qualification --repo "${repository}" --file "${archive}" \
         --tag "${tag}" --source-ref "refs/tags/${tag}" \
         --profile full --gh "${gh_bin}"; then
         echo "sign-channel: no verified Stable VM result for ${tag} (${sha256})" >&2

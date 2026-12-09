@@ -1,8 +1,9 @@
 name: Channels
 
 # Publishes the signed `stable` and `testing` channel documents that `zerodeckctl update` follows.
-# Fully automatic: the Qualify Stable workflow dispatches this after the VM scenarios pass, and a
-# daily run both catches anything missed and re-signs a channel before its document expires. Signing happens only here, in the
+# Fully automatic: the Qualify Release workflow dispatches this after the Docker lifecycle scenarios
+# pass, and a daily run both catches anything missed and re-signs a channel before its document
+# expires. Signing happens only here, in the
 # `release-signing` environment (restricted to protected branches); the private key never leaves it.
 # The documents live on the unprotected `channels` branch, so a push there cannot forge a channel
 # without the key.

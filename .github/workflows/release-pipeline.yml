@@ -2,8 +2,9 @@ name: Release pipeline
 
 # Runs at the exact release tag. `prepare` validates the draft and decides whether the candidate
 # can be reused; `build` runs only when no valid candidate exists; `qualify` runs only when the
-# candidate has no verified VM evidence; `publish` never builds. The final job enforces the
-# requested operation's real postconditions, so an execution cannot be green with skipped jobs.
+# candidate has no verified release-qualification/v2 evidence; `publish` never builds. The final job
+# enforces the requested operation's real postconditions, so an execution cannot be green with
+# skipped jobs.
 on:
   workflow_dispatch:
     inputs:
@@ -313,7 +314,7 @@ jobs:
       attestations: write
       id-token: write
       actions: write
-    uses: ./.github/workflows/qualify-stable.yml
+    uses: ./.github/workflows/qualify-release.yml
     with:
       tag: ${{ inputs.tag }}
       release_id: ${{ needs.prepare.outputs.release_id }}

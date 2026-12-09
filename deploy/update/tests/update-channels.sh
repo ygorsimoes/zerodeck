@@ -64,10 +64,10 @@ case "$1/$2" in
     done
     [[ "${archive}" =~ /zerodeck-(v[0-9][0-9A-Za-z.+-]*)-linux-x86_64 ]] || exit 1
     tag="${BASH_REMATCH[1]}"
-    if [[ "${workflow}" == *"/qualify-stable.yml" ]]; then
+    if [[ "${workflow}" == *"/qualify-release.yml" ]]; then
       [[ " ${FIXTURE_QUALIFIED:-} " == *" ${tag} "* ]] || exit 1
       if [[ "$*" == *"--format json"* ]]; then
-        printf '[{"verificationResult":{"statement":{"predicate":{"tag":"%s","qualificationProfile":"full"}}}}]\n' "${tag}"
+        printf '[{"verificationResult":{"statement":{"predicate":{"tag":"%s","profile":"full"}}}}]\n' "${tag}"
       fi
     fi
     ;;

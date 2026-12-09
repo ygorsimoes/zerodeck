@@ -15,7 +15,7 @@ cat >"${root}/deploy/update/provenance.sh" <<'SH'
 if [[ "$*" == *verify-build* ]]; then
     exit 0
 fi
-exit "${FAKE_VM_RESULT:-0}"
+exit "${FAKE_QUALIFICATION_RESULT:-0}"
 SH
 chmod 0755 "${root}/deploy/update/provenance.sh"
 
@@ -157,10 +157,10 @@ assert_field "${tmp}/valid.json" needs_build 0
 assert_field "${tmp}/valid.json" needs_qualify 0
 assert_field "${tmp}/valid.json" managed_sha256 "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${tmp}/files/zerodeck-v0.1.8-linux-x86_64.managed.tar.gz")"
 
-# 3. Missing VM evidence makes prepare qualify, but Publish refuses.
-FAKE_VM_RESULT=1 candidate "${tmp}/unqualified.json" --operation prepare
+# 3. Missing qualification evidence makes prepare qualify, but Publish refuses.
+FAKE_QUALIFICATION_RESULT=1 candidate "${tmp}/unqualified.json" --operation prepare
 assert_field "${tmp}/unqualified.json" needs_qualify 1
-if FAKE_VM_RESULT=1 candidate "${tmp}/publish-unqualified.json" --operation publish >"${tmp}/publish.log" 2>&1; then
+if FAKE_QUALIFICATION_RESULT=1 candidate "${tmp}/publish-unqualified.json" --operation publish >"${tmp}/publish.log" 2>&1; then
     echo "error: publish accepted an unqualified candidate" >&2
     exit 1
 fi

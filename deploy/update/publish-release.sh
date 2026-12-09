@@ -365,7 +365,7 @@ if [[ -n "${profile}" ]]; then
             --file "${dist}/${artifact}" --tag "${tag}" --source-sha "${source_sha}" \
             --source-ref "${source_ref}" --gh "${gh_bin}" || exit 1
     done
-    bash "${here}/provenance.sh" verify-vm --repo "${repo}" \
+    bash "${here}/provenance.sh" verify-qualification --repo "${repo}" \
         --file "${dist}/${managed}" --tag "${tag}" --source-ref "${source_ref}" \
         --profile "${profile}" --gh "${gh_bin}" || exit 1
 fi

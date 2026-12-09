@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Central provenance policy for release archives and VM qualification evidence.
+# Central provenance policy for release archives and release-qualification/v2 evidence.
 #
-# Releases must be signed by the dispatch pipeline and built from the exact tag ref.
+# Releases must be signed by the dispatch pipeline and built from the exact tag ref. Qualification
+# evidence is produced by `.github/workflows/qualify-release.yml` from protected `main`; the
+# candidate's own test code never runs in the qualifying job.
 set -euo pipefail
 
 new_build_signer="release-pipeline.yml"
-vm_signer="qualify-stable.yml"
+qualification_signer="qualify-release.yml"
 
 usage() {
     cat >&2 <<'EOF'
 usage:
   provenance.sh verify-build --repo <owner/repo> --file <archive> --tag <tag> \
       --source-sha <sha> --source-ref <ref> [--gh <path>]
-  provenance.sh verify-vm --repo <owner/repo> --file <archive> --tag <tag> \
+  provenance.sh verify-qualification --repo <owner/repo> --file <archive> --tag <tag> \
       --source-ref <ref> --profile pr|full [--gh <path>]
 EOF
     exit 2
@@ -42,24 +44,24 @@ verify_build() {
     die "no accepted build provenance for ${tag}"
 }
 
-verify_vm() {
+verify_qualification() {
     local repo="$1" file="$2" tag="$3" source_ref="$4" profile="$5" gh_bin="$6"
     [[ -f "${file}" ]] || die "archive not found: ${file}"
     [[ "${profile}" == pr || "${profile}" == full ]] || die "profile must be pr or full"
     [[ "${source_ref}" == "refs/tags/${tag}" ]] ||
-        die "VM evidence must be from refs/tags/${tag}"
+        die "qualification evidence must be from refs/tags/${tag}"
 
     local json digest
     json="$(mktemp "${TMPDIR:-/tmp}/zerodeck-provenance.XXXXXX")"
     trap 'rm -f "${json}"' RETURN
     if ! "${gh_bin}" attestation verify "${file}" \
         --repo "${repo}" \
-        --signer-workflow "${repo}/.github/workflows/${vm_signer}" \
+        --signer-workflow "${repo}/.github/workflows/${qualification_signer}" \
         --source-ref "${source_ref}" \
-        --predicate-type "https://github.com/${repo}/attestations/stable-vm/v1" \
+        --predicate-type "https://github.com/${repo}/attestations/release-qualification/v2" \
         --format json \
         --deny-self-hosted-runners >"${json}"; then
-        die "no VM attestation for ${tag}"
+        die "no release-qualification/v2 attestation for ${tag}"
     fi
     digest="$(python3 - "${file}" <<'PY'
 import hashlib
@@ -96,16 +98,16 @@ except json.JSONDecodeError as error:
     raise SystemExit(f"provenance: invalid attestation JSON: {error}")
 
 actual_tag = find(payload, "tag")
-actual_profile = find(payload, "qualificationProfile")
-actual_digest = find(payload, "archiveSha256")
+actual_profile = find(payload, "profile")
+actual_digest = find(payload, "managedSha256") or find(payload, "archiveSha256")
 if actual_tag not in (None, tag):
-    raise SystemExit(f"provenance: VM attestation names {actual_tag}, expected {tag}")
+    raise SystemExit(f"provenance: qualification attestation names {actual_tag}, expected {tag}")
 if actual_digest not in (None, digest):
-    raise SystemExit("provenance: VM attestation is for a different archive digest")
+    raise SystemExit("provenance: qualification attestation is for a different managed digest")
 if actual_profile is None:
-    raise SystemExit("provenance: VM evidence has no qualificationProfile")
+    raise SystemExit("provenance: qualification evidence has no profile")
 if actual_profile != profile:
-    raise SystemExit(f"provenance: VM profile is {actual_profile}, expected {profile}")
+    raise SystemExit(f"provenance: qualification profile is {actual_profile}, expected {profile}")
 PY
 }
 
@@ -134,9 +136,9 @@ case "${command}" in
         [[ -n "${source_sha}" && -n "${source_ref}" ]] || usage
         verify_build "${repo}" "${file}" "${tag}" "${source_sha}" "${source_ref}" "${gh_bin}"
         ;;
-    verify-vm)
+    verify-qualification)
         [[ -n "${source_ref}" && -n "${profile}" ]] || usage
-        verify_vm "${repo}" "${file}" "${tag}" "${source_ref}" "${profile}" "${gh_bin}"
+        verify_qualification "${repo}" "${file}" "${tag}" "${source_ref}" "${profile}" "${gh_bin}"
         ;;
     *) usage ;;
 esac

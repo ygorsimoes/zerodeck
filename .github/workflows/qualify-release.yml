@@ -1,0 +1,228 @@
+name: Qualify a release candidate
+
+# Generates `release-qualification/v2` evidence from the Docker lifecycle suite. The harness is
+# always checked out from protected `main`; candidate archives are downloaded from the draft or
+# published release by ID and never executed. The resulting in-toto predicate binds the tag, source
+# SHA/ref, release id, run/attempt, platform, profile, scenario list and every shipped asset digest.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published immutable release or draft tag (e.g. v0.1.0)
+        required: true
+        type: string
+      release_id:
+        description: Draft release id (empty for a published release)
+        required: false
+        default: ""
+        type: string
+      source_sha:
+        description: Exact source commit (empty for a published release)
+        required: false
+        default: ""
+        type: string
+      source_ref:
+        description: Source ref (must be refs/tags/<tag>; empty for a published release)
+        required: false
+        default: ""
+        type: string
+      profile:
+        description: Lifecycle profile (full for Stable, pr for a prerelease)
+        required: false
+        default: full
+        type: choice
+        options: [full, pr]
+      manual_sha256:
+        description: Expected SHA-256 of the manual archive (draft only)
+        required: false
+        default: ""
+        type: string
+      managed_sha256:
+        description: Expected SHA-256 of the managed archive (draft only)
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      release_id:
+        required: false
+        default: ""
+        type: string
+      source_sha:
+        required: false
+        default: ""
+        type: string
+      source_ref:
+        required: false
+        default: ""
+        type: string
+      profile:
+        required: false
+        default: full
+        type: string
+      manual_sha256:
+        required: false
+        default: ""
+        type: string
+      managed_sha256:
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-qualification-${{ inputs.tag }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  qualify:
+    # Called at the release tag by the pipeline, or dispatched from protected `main` for an already
+    # published release. The harness itself is always checked out from `main`.
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the protected qualification harness
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --abbrev-ref HEAD)" == "main" ]] || {
+            echo "qualification harness must run from main" >&2
+            exit 1
+          }
+      - uses: ./.github/actions/dev-image
+      - name: Resolve the exact candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          MANUAL_SHA256: ${{ inputs.manual_sha256 }}
+          MANAGED_SHA256: ${{ inputs.managed_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          }
+          mkdir -p dist
+          if [[ -n "${RELEASE_ID}" ]]; then
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" >"${RUNNER_TEMP}/release.json"
+            jq -e --arg tag "${TAG}" '.tag_name == $tag and .draft == true' \
+              "${RUNNER_TEMP}/release.json" >/dev/null || {
+              echo "release ${RELEASE_ID} is not the expected unpublished draft of ${TAG}" >&2
+              exit 1
+            }
+            echo "QUALIFICATION_REF=refs/tags/${TAG}" >>"${GITHUB_ENV}"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >"${RUNNER_TEMP}/release.json"
+            jq -e --arg tag "${TAG}" '.tag_name == $tag and .draft == false and .immutable == true' \
+              "${RUNNER_TEMP}/release.json" >/dev/null || {
+              echo "${TAG} is not a published immutable release" >&2
+              exit 1
+            }
+            [[ -z "${SOURCE_SHA}" ]] || {
+              actual="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)"
+              [[ "${actual}" == "${SOURCE_SHA}" ]] || {
+                echo "tag ${TAG} resolves to ${actual}, expected ${SOURCE_SHA}" >&2
+                exit 1
+              }
+            }
+            echo "QUALIFICATION_REF=refs/tags/${TAG}" >>"${GITHUB_ENV}"
+          fi
+          for name in \
+            "zerodeck-${TAG}-linux-x86_64.tar.gz" \
+            "zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
+            "install.sh" \
+            "ZeroDeck-Install.desktop" \
+            "zerodeck-install-linux-x86_64"; do
+            asset_id="$(jq -r --arg name "${name}" '.assets[] | select(.name == $name) | .id' \
+              "${RUNNER_TEMP}/release.json")"
+            [[ "${asset_id}" =~ ^[0-9]+$ ]] || {
+              echo "release ${TAG} has no asset ${name}" >&2
+              exit 1
+            }
+            gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" \
+              -H "Accept: application/octet-stream" >"dist/${name}"
+          done
+          if [[ -n "${RELEASE_ID}" ]]; then
+            manual="dist/zerodeck-${TAG}-linux-x86_64.tar.gz"
+            managed="dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
+            [[ "$(sha256sum "${manual}" | cut -d' ' -f1)" == "${MANUAL_SHA256}" ]] || {
+              echo "manual archive digest differs from the build output" >&2
+              exit 1
+            }
+            [[ "$(sha256sum "${managed}" | cut -d' ' -f1)" == "${MANAGED_SHA256}" ]] || {
+              echo "managed archive digest differs from the build output" >&2
+              exit 1
+            }
+          fi
+          source_sha="${SOURCE_SHA}"
+          if [[ -z "${source_sha}" ]]; then
+            source_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)"
+          fi
+          [[ "${source_sha}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "invalid source SHA: ${source_sha}" >&2
+            exit 1
+          }
+          echo "QUALIFICATION_SOURCE_SHA=${source_sha}" >>"${GITHUB_ENV}"
+      - name: Exercise the exact archives in the Docker lifecycle suite
+        env:
+          ZERODECK_LIFECYCLE_MANUAL: dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
+          ZERODECK_LIFECYCLE_MANAGED: dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
+        run: |
+          set -euo pipefail
+          just test-lifecycle
+          just test-qualification
+      - name: Write the release-qualification/v2 predicate
+        env:
+          TAG: ${{ inputs.tag }}
+          PROFILE: ${{ inputs.profile }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          just qualify-release dist "${TAG}" "${PROFILE}" \
+            "${QUALIFICATION_SOURCE_SHA}" "${QUALIFICATION_REF}" "${RELEASE_ID}" \
+            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "docker-lifecycle"
+          jq -e --arg tag "${TAG}" --arg source "${QUALIFICATION_SOURCE_SHA}" \
+            --arg profile "${PROFILE}" \
+            '.schema == 2 and .tag == $tag and .sourceSha == $source and .profile == $profile' \
+            dist/release-qualification.json >/dev/null
+      - name: Attest the qualification evidence
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
+            dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
+          predicate-type: https://github.com/${{ github.repository }}/attestations/release-qualification/v2
+          predicate-path: dist/release-qualification.json
+      - name: Keep the qualification predicate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-qualification-${{ inputs.tag }}
+          path: dist/release-qualification.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Ask the channels workflow to sign a manually qualified release
+        if: inputs.release_id == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run channels.yml --repo "${GITHUB_REPOSITORY}" --ref main

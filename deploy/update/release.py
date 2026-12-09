@@ -719,6 +719,11 @@ def compose_body(
         changes = re.sub(
             r"(?m)^- @[^\n]*\[bot\](?: \(first contribution\))?\n?", "", changes
         )
+        # Do not leave an empty contributors heading when every account was a bot.
+        if "## 👥 Contributors" in changes:
+            before, _, contributors = changes.partition("## 👥 Contributors")
+            if not re.search(r"(?m)^- @", contributors):
+                changes = before.rstrip()
         parts.extend([changes, ""])
     parts.extend(
         [

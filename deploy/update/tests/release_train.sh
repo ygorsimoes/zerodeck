@@ -23,6 +23,11 @@ assert_eq() {
     [[ "$1" == "$2" ]] || fail "expected '$2', got '$1'"
 }
 
+# The release body lists contributors once, not after every change.
+if grep -q 'pr_author' "${repo_root}/deploy/update/release-notes/body.md.tera"; then
+    fail "release body template must not attribute each commit to its PR author"
+fi
+
 # --- fixture -----------------------------------------------------------------
 origin="${tmp}/origin.git"
 work="${tmp}/work"
@@ -316,6 +321,7 @@ if grep -q -- "— @" <<<"${changelog}"; then
 fi
 python3 - "${state}" <<'PY'
 import json
+import re
 import sys
 
 state = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -326,6 +332,7 @@ body = drafts[0]["body"]
 assert "## ✨ Features" in body, body
 assert "Hidden feature" in body, body
 assert "zerodeck-assets" in body, body
+assert not re.search(r"(?m)^- [^\n]+\n\n- ", body), body
 assert "<details>" in body, body
 assert "<summary>🛠️ Release Tooling</summary>" in body, body
 assert "New release train" in body, body

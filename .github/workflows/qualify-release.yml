@@ -154,6 +154,7 @@ jobs:
             "install.sh" \
             "ZeroDeck-Install.desktop" \
             "zerodeck-install-linux-x86_64" \
+            "zerodeck-recover-linux-x86_64" \
             "candidate.json"; do
             asset_id="$(jq -r --arg name "${name}" '.assets[] | select(.name == $name) | .id' \
               "${RUNNER_TEMP}/release.json")"

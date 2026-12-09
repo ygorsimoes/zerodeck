@@ -205,6 +205,11 @@ fn package_manual(
         0o755,
     );
     copy_file(
+        Path::new(env!("CARGO_BIN_EXE_zerodeck")),
+        &root.join("bin/zerodeck"),
+        0o755,
+    );
+    copy_file(
         &repo_file("deploy/update/trusted-root.json"),
         &root.join("trusted-root.json"),
         0o644,

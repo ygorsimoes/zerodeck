@@ -45,6 +45,7 @@ pub fn release_assets(tag: &str, arch: &str) -> Vec<String> {
         INSTALL_CHECKSUM.to_owned(),
         LAUNCHER.to_owned(),
         installer(arch),
+        recover(arch),
         SUMS.to_owned(),
         CANDIDATE.to_owned(),
     ]

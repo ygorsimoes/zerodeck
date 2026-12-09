@@ -197,7 +197,7 @@ COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
-    cargo build --locked --release --bin zerodeckd --bin zerodeckctl --bin zerodeck-install --bin zerodeck-recover
+    cargo build --locked --release --bin zerodeckd --bin zerodeckctl --bin zerodeck-install --bin zerodeck-recover --bin zerodeck
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 # x-zerodeck-start-version
@@ -221,6 +221,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=rust-builder /app/target/release/zerodeckd /usr/local/bin/zerodeckd
 COPY --from=rust-builder /app/target/release/zerodeckctl /usr/local/lib/zerodeck/bin/zerodeckctl
+COPY --from=rust-builder /app/target/release/zerodeck /usr/local/bin/zerodeck
 COPY --from=rust-builder /app/target/release/zerodeck-install /usr/local/lib/zerodeck/bin/zerodeck-install
 COPY --from=rust-builder /app/target/release/zerodeck-recover /usr/local/lib/zerodeck/bin/zerodeck-recover
 COPY hosts/python/zerodeck_py_host /opt/zerodeck/python/zerodeck_py_host

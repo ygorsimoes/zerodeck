@@ -218,6 +218,7 @@ fn stage_manual_tree(
                 "/usr/local/lib/zerodeck/bin/zerodeck-recover",
                 "bin/zerodeck-recover",
             ),
+            ("/usr/local/bin/zerodeck", "bin/zerodeck"),
         ] {
             docker_cp(&container, source, &stage.join(destination))?;
         }
@@ -292,6 +293,7 @@ fn stage_manual_tree(
         "bin/zerodeckctl",
         "bin/zerodeck-install",
         "bin/zerodeck-recover",
+        "bin/zerodeck",
         "install.sh",
     ] {
         set_mode(&stage.join(file), 0o755)?;

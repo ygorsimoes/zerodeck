@@ -56,9 +56,9 @@ What the installer does:
   success, failure or interrupt.
 - Installs `zerodeckd` as a managed systemd service and confirms the authenticated `/readyz`
   identity before reporting success.
-- Publishes `~/.local/bin/zerodeck` and offers to put it on the Bash or Zsh `PATH` with marked,
-  reversible blocks; pass `--add-path` in noninteractive runs. Reinstalling the same healthy build
-  repairs only those user-level items, without downloading archives or restarting the daemon.
+- Installs the public `zerodeck` command at `/home/.zerodeck/bin/zerodeck`. The installer is
+  noninteractive by design; link it into your own `PATH` if you want the short command from a shell.
+  Reinstalling the same healthy build is explicit (`--force-reinstall`) and runs the host transaction.
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 

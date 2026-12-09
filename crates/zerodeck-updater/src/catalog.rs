@@ -288,6 +288,7 @@ impl Catalog {
 
     /// Loads `channel` from `source`; tests use an in-memory source.
     #[doc(hidden)]
+    #[allow(clippy::too_many_lines)]
     pub async fn load_with_source<S: ChannelSource>(
         update_root: impl AsRef<Path>,
         channels_base_url: Url,

@@ -27,6 +27,9 @@ __pycache__/
 .superpowers/
 .worktrees/
 
+# Local design archive; directives and ADRs live in docs/architecture
+docs/superpowers/
+
 # CI caches (see .github/workflows/ci.yml) and release packaging
 .ci-cache/
 dist/

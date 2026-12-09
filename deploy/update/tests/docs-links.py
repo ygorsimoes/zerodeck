@@ -76,7 +76,11 @@ def check(root: Path, required: list[str]) -> int:
             print(f"missing required documentation: {name}", file=sys.stderr)
             failures += 1
     for source in sorted(root.rglob("*.md")):
-        if any(part in {".git", "node_modules", "target", ".superpowers"} for part in source.parts):
+        relative = source.relative_to(root)
+        if any(part in {".git", "node_modules", "target", ".superpowers"} for part in relative.parts):
+            continue
+        # The design archive is local-only and intentionally gitignored.
+        if relative.parts[:2] == ("docs", "superpowers"):
             continue
         try:
             text = source.read_text(encoding="utf-8")

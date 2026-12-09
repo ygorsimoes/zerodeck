@@ -16,6 +16,7 @@ use std::process::Command;
 use std::thread;
 
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest as _, Sha256};
 
@@ -263,7 +264,7 @@ exit 0
     path
 }
 
-fn ready_server() -> u16 {
+fn ready_server(version: String, build_id: String) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     thread::spawn(move || {
@@ -278,8 +279,8 @@ fn ready_server() -> u16 {
                 "/readyz" => (
                     "200 OK",
                     serde_json::json!({
-                        "version": VERSION,
-                        "build_id": BUILD_ID,
+                        "version": version,
+                        "build_id": build_id,
                         "python_host_ready": true,
                         "invocation_id": "test-invocation",
                     })
@@ -298,6 +299,30 @@ fn ready_server() -> u16 {
     port
 }
 
+fn sha256_file(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read archive");
+    sha256(&bytes)
+}
+
+fn extract_archive(archive: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("extract dir");
+    let file = fs::File::open(archive).expect("open archive");
+    let decoder = GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    archive.unpack(destination).expect("unpack archive");
+}
+
+fn release_identity(managed: &Path, destination: &Path) -> (String, String) {
+    extract_archive(managed, destination);
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination.join("release.json")).expect("release.json"))
+            .expect("release json");
+    (
+        document["version"].as_str().expect("version").to_owned(),
+        document["build_id"].as_str().expect("build_id").to_owned(),
+    )
+}
+
 #[test]
 #[ignore = "packaged lifecycle test; run with just test-lifecycle"]
 fn bootstrap_installs_and_confirms_a_verified_generation() {
@@ -306,7 +331,7 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
     let (manual, manual_digest) = make_manual(&temp, controller);
     let (managed, managed_digest) = make_managed(&temp);
     let systemctl = fake_systemctl(&temp);
-    let port = ready_server();
+    let port = ready_server(VERSION.to_owned(), BUILD_ID.to_owned());
     let base = temp.0.join("install");
     let root = base.join("var/lib/zerodeck");
     let controller_root = base.join("usr/local/lib/zerodeck");
@@ -364,4 +389,106 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
     assert!(systemd_dir.join("zerodeck.service").is_file());
     assert!(config_dir.join("trusted-root.json").is_file());
     assert!(config_dir.join("update.env").is_file());
+}
+
+#[test]
+#[ignore = "requires packaged release archives; run with just test-qualification"]
+fn packaged_release_installs_and_confirms() {
+    if std::env::consts::ARCH != "x86_64" {
+        eprintln!("skipping packaged release qualification: artifacts target linux-x86_64");
+        return;
+    }
+    let manual = PathBuf::from(
+        std::env::var("ZERODECK_LIFECYCLE_MANUAL")
+            .expect("set ZERODECK_LIFECYCLE_MANUAL to the manual release archive"),
+    );
+    let managed = PathBuf::from(
+        std::env::var("ZERODECK_LIFECYCLE_MANAGED")
+            .expect("set ZERODECK_LIFECYCLE_MANAGED to the managed release archive"),
+    );
+    assert!(
+        manual.is_file(),
+        "manual archive is missing: {}",
+        manual.display()
+    );
+    assert!(
+        managed.is_file(),
+        "managed archive is missing: {}",
+        managed.display()
+    );
+
+    let temp = Temp::new("packaged");
+    let (version, build_id) = release_identity(&managed, &temp.0.join("release"));
+    let manual_root = temp.0.join("manual-extract");
+    extract_archive(&manual, &manual_root);
+    let wrapper = fs::read_dir(&manual_root)
+        .expect("manual root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("manual wrapper");
+    let bootstrap = wrapper.join("bootstrap.sh");
+    assert!(
+        bootstrap.is_file(),
+        "bootstrap missing: {}",
+        bootstrap.display()
+    );
+
+    let systemctl = fake_systemctl(&temp);
+    let port = ready_server(version, build_id);
+    let base = temp.0.join("install");
+    let root = base.join("var/lib/zerodeck");
+    let controller_root = base.join("usr/local/lib/zerodeck");
+    let systemd_dir = base.join("etc/systemd/system");
+    let config_dir = base.join("etc/zerodeck");
+    let keep_list_dir = base.join("etc/atomic-update.conf.d");
+    let data_dir = base.join("home/deck/homebrew");
+    let manual_digest = sha256_file(&manual);
+    let managed_digest = sha256_file(&managed);
+
+    let output = Command::new("bash")
+        .arg(&bootstrap)
+        .arg("--package")
+        .arg(&manual)
+        .arg("--sha256")
+        .arg(&manual_digest)
+        .arg("--generation")
+        .arg(&managed)
+        .arg("--generation-sha256")
+        .arg(&managed_digest)
+        .arg("--root")
+        .arg(&root)
+        .arg("--controller-root")
+        .arg(&controller_root)
+        .arg("--systemd-dir")
+        .arg(&systemd_dir)
+        .arg("--config-dir")
+        .arg(&config_dir)
+        .arg("--keep-list-dir")
+        .arg(&keep_list_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--ready-url")
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg("--systemctl")
+        .arg(&systemctl)
+        .arg("--start")
+        .env("FAKE_SYSTEMCTL_STATE", temp.0.join("systemctl-state"))
+        .env("FAKE_SYSTEMCTL_LOG", temp.0.join("systemctl.log"))
+        .output()
+        .expect("run bootstrap");
+
+    assert!(
+        output.status.success(),
+        "packaged bootstrap failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let current = fs::read_to_string(root.join("current")).expect("current");
+    assert_eq!(current.trim(), managed_digest);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("state/update.json")).expect("state"))
+            .expect("state json");
+    assert_eq!(state["last_confirmed"], managed_digest);
+    assert!(state["pending"].is_null());
 }

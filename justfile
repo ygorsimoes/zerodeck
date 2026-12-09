@@ -42,7 +42,7 @@ check:
 # Everything CI runs except fuzzing and coverage: check + Python matrix + infra lint + smoke +
 # root-only tests
 [group('dev')]
-ci: check py-matrix lint-infra smoke test-privileged
+ci: check py-matrix lint-infra test-lifecycle smoke test-privileged
 
 # Format Rust and frontend code
 [group('dev')]
@@ -63,6 +63,11 @@ test:
 [group('checks')]
 test-lifecycle:
     {{ dev }} just _test-lifecycle
+
+# Qualify exact packaged archives (set ZERODECK_LIFECYCLE_MANUAL/MANAGED to /workspace paths)
+[group('checks')]
+test-qualification:
+    {{ dev }} just _test-qualification
 
 # Run zerodeckd from source on 127.0.0.1:1337, using ./.dev-homebrew as its home
 [group('dev')]
@@ -521,7 +526,11 @@ _cargo-test:
 
 [private]
 _test-lifecycle:
-    cargo test -p zerodeck-updater --test lifecycle --locked -- --ignored --nocapture
+    cargo test -p zerodeck-updater --test lifecycle --locked -- --ignored bootstrap_installs --nocapture
+
+[private]
+_test-qualification:
+    cargo test -p zerodeck-updater --test lifecycle --locked -- --ignored packaged_release --nocapture
 
 [private]
 _test-privileged:

@@ -43,6 +43,9 @@ x-dev: &dev
     - CI
     - CARGO_INCREMENTAL
     - RUST_BACKTRACE=${RUST_BACKTRACE:-1}
+    # Packaged qualification tests: set both to container-visible archive paths.
+    - ZERODECK_LIFECYCLE_MANUAL
+    - ZERODECK_LIFECYCLE_MANAGED
 
 services:
   zerodeckd:

@@ -121,12 +121,14 @@ committed, and never touches `state/trust.json`.
 
 ## Previews
 
-Previews are published manually, never automatically from a PR. The publisher uses a separate
-preview key and root, creates one immutable release per build, and writes a signed index with a
-monotonic sequence, expiry and explicit revocations. Managed previews replace only the daemon,
-frontend and Python host; Full previews replace the controller, units and host transaction and are
-not a sandbox. `zerodeck switch pr <N>` uses the index; `zerodeck switch back` restores the official
-Stable anchor.
+The signed-index model lives in `crates/zerodeck-release` (`PreviewIndex`, `sign-preview-index` and
+`verify-preview-index`): monotonic sequence, expiry and explicit revocations. The client-side
+descriptor/session path already enforces managed versus full scope. The automated `just preview N`
+publisher that creates the immutable release and uploads the descriptor/index is **not complete** in
+this branch; see `IMPLEMENTATION-NOTES.md`. Until it lands, do not announce preview publication as
+available. Managed previews replace only the daemon, frontend and Python host; Full previews replace
+the controller, units and host transaction and are not a sandbox. `zerodeck switch back` restores
+the official Stable anchor.
 
 A branch can be installed on a physical Deck before merge through the dev key/root and the Full
 preview/host transaction. Official protections stay enabled; there is no unsigned root script.

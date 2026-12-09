@@ -59,6 +59,11 @@ lint:
 test:
     {{ dev }} just _cargo-test _py-test _fe-test
 
+# Packaged lifecycle: real bootstrap/controller install in a disposable redirected root
+[group('checks')]
+test-lifecycle:
+    {{ dev }} just _test-lifecycle
+
 # Run zerodeckd from source on 127.0.0.1:1337, using ./.dev-homebrew as its home
 [group('dev')]
 dev:
@@ -513,6 +518,10 @@ _doc:
 [private]
 _cargo-test:
     cargo test --workspace --locked
+
+[private]
+_test-lifecycle:
+    cargo test -p zerodeck-updater --test lifecycle --locked -- --ignored --nocapture
 
 [private]
 _test-privileged:

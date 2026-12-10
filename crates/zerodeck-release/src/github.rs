@@ -95,6 +95,12 @@ impl Gh {
         &self.repo
     }
 
+    /// The `gh` executable used by this client.
+    #[must_use]
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
     /// Runs arbitrary `gh` arguments and returns stdout.
     pub fn raw(&self, args: &[String]) -> Result<String, Error> {
         run(&self.binary, args, None)

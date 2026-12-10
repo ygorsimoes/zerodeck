@@ -64,6 +64,7 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -85,7 +86,7 @@ jobs:
           }
           work="${RUNNER_TEMP}/candidate"
           rm -rf "${work}"
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             candidate --verify --channel "${CHANNEL}" --operation "${OPERATION}" \
             --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \
@@ -149,6 +150,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Verify the checked-out commit
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -251,15 +253,15 @@ jobs:
           PROFILE: ${{ needs.prepare.outputs.profile }}
         run: |
           set -euo pipefail
-          cargo run --quiet --locked -p zerodeck-release -- --repo "${GITHUB_REPOSITORY}" assets \
+          just release --repo "${GITHUB_REPOSITORY}" assets \
             --dist dist --tag "${TAG}" --output dist/assets.json
-          cargo run --quiet --locked -p zerodeck-release -- --repo "${GITHUB_REPOSITORY}" manifest \
+          just release --repo "${GITHUB_REPOSITORY}" manifest \
             --tag "${TAG}" --version "${VERSION}" --channel "${CHANNEL}" \
             --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" --release-sha "${SOURCE_SHA}" \
             --build-id "${TAG}-${SOURCE_SHA}" --image-digest "${IMAGE_DIGEST}" \
             --profile "${PROFILE}" --dist dist --output dist/candidate.json
           gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq .body >"${RUNNER_TEMP}/draft-body.md"
-          cargo run --quiet --locked -p zerodeck-release -- --repo "${GITHUB_REPOSITORY}" body \
+          just release --repo "${GITHUB_REPOSITORY}" body \
             --input "${RUNNER_TEMP}/draft-body.md" --assets dist/assets.json \
             --output dist/release-body.md
       - name: Attest the archives, installer and candidate manifest
@@ -279,7 +281,7 @@ jobs:
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
         run: |
           set -euo pipefail
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" publish \
             --release-id "${RELEASE_ID}" --tag "${TAG}" --dist dist --body dist/release-body.md
       - name: Verify build provenance before publication
@@ -297,7 +299,7 @@ jobs:
             "dist/zerodeck-recover-linux-x86_64" \
             "dist/ZeroDeck-Install.desktop" \
             "dist/candidate.json"; do
-            cargo run --quiet --locked -p zerodeck-release -- \
+            just release \
               --repo "${GITHUB_REPOSITORY}" provenance verify-build \
               --file "${artifact}" --tag "${TAG}" \
               --source-sha "${SOURCE_SHA}" --source-ref "${SOURCE_REF}"
@@ -348,6 +350,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Confirm the immutable-release policy with the narrow admin token
         env:
           GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
@@ -380,7 +383,7 @@ jobs:
           if [[ "${CHANNEL}" == "beta" ]]; then
             args+=(--prerelease)
           fi
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" publish "${args[@]}"
 
   channels:
@@ -493,6 +496,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -508,7 +512,7 @@ jobs:
             echo "prepare did not produce a release id" >&2
             exit 1
           }
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             verify --channel "${CHANNEL}" --operation "${OPERATION}" --tag "${TAG}" \
             --release-id "${RELEASE_ID}"
@@ -532,7 +536,7 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             candidate --verify --channel "${CHANNEL}" --operation prepare \
             --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \

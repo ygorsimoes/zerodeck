@@ -267,3 +267,99 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
         index_changed: changed,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::publish;
+    use crate::github::Gh;
+    use crate::preview::DescriptorInput;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zerodeck-preview-publish-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(path: &std::path::Path) {
+        use base64::Engine as _;
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let der = signing.to_pkcs8_der().expect("der");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        std::fs::write(path, pem).expect("key");
+    }
+
+    #[test]
+    fn publish_refuses_a_descriptor_signature_from_another_key() {
+        let temp = Temp::new("tampered");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let managed = temp.0.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let input = temp.0.join("input.json");
+        let descriptor = DescriptorInput {
+            pr: 7,
+            head_sha: "a".repeat(40),
+            tested_sha: "b".repeat(40),
+            base_sha: "c".repeat(40),
+            run_id: 42,
+            run_attempt: 1,
+            artifact_id: 9,
+            scope: zerodeck_protocol::PreviewScope::Managed,
+            version: "0.1.7".to_owned(),
+            build_id: "build".to_owned(),
+            managed: crate::preview::asset(&managed).expect("asset"),
+            manual: None,
+            installer: None,
+            recover: None,
+            units: None,
+            qualification: None,
+            expires: 4_000_000_000,
+        };
+        std::fs::write(&input, serde_json::to_vec(&descriptor).expect("json")).expect("input");
+        let outcome = super::prepare(&super::PreviewPrepareOptions {
+            input,
+            key: key_path.clone(),
+            output: temp.0.join("descriptor.json"),
+        })
+        .expect("prepare");
+        std::fs::write(&outcome.signature, b"00").expect("tamper signature");
+        let error = publish(
+            &Gh::new("definitely-not-gh", "ygorsimoes/zerodeck"),
+            &super::PreviewPublishOptions {
+                tag: outcome.tag,
+                release_id: Some(1),
+                descriptor: outcome.descriptor,
+                signature: outcome.signature,
+                assets: vec![managed],
+                index: None,
+                key: key_path,
+                output_index: temp.0.join("previews.json"),
+                sequence: 1,
+                expires: 4_000_000_000,
+            },
+        )
+        .expect_err("tampered descriptor signature");
+        assert!(error.to_string().contains("descriptor"));
+    }
+}

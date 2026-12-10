@@ -297,6 +297,9 @@ enum Command {
         installer: Option<PathBuf>,
         #[arg(long)]
         recover: Option<PathBuf>,
+        /// Qualification evidence bound into an importable bundle.
+        #[arg(long)]
+        qualification: Option<PathBuf>,
         #[arg(long, default_value_t = 14)]
         expires_days: u64,
         #[arg(long)]
@@ -785,6 +788,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             manual,
             installer,
             recover,
+            qualification,
             expires_days,
             key,
             output,
@@ -821,6 +825,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .map(zerodeck_release::preview_asset)
                     .transpose()?,
                 recover: recover
+                    .as_deref()
+                    .map(zerodeck_release::preview_asset)
+                    .transpose()?,
+                qualification: qualification
                     .as_deref()
                     .map(zerodeck_release::preview_asset)
                     .transpose()?,

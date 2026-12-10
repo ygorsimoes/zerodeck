@@ -196,7 +196,7 @@ A maintainer runs **Actions → Release** with an operation and a channel:
 - `publish` publishes an already prepared candidate without rebuilding.
 
 The cut creates a tag-only release commit (nothing is pushed to `main`), a GitHub draft and an
-attested `candidate.json`; the pipeline reuses valid candidates, records the VM profile, publishes
+attested `candidate.json`; the pipeline reuses valid candidates, records the release profile, publishes
 only immutable qualified bytes and promotes `stable`/`testing` monotonically. The complete contract,
 including retries, provenance and recovery, is in
 [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md).

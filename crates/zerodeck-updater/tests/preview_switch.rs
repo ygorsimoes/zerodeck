@@ -117,6 +117,43 @@ fn switch_back_restores_the_managed_anchor_and_selection_offline() {
 }
 
 #[test]
+fn switch_stable_is_idempotent_without_network_when_already_selected() {
+    let temp = Temp::new("switch-idempotent");
+    let current = generation(&temp.0, 'd', "0.1.6");
+    fs::write(temp.0.join("current"), current.as_str()).expect("current");
+    let mut state = UpdateState::new();
+    state.set_confirmed(
+        current.clone(),
+        Selection::Follow(zerodeck_updater::Channel::Stable),
+        1,
+    );
+    write_state(&temp.0, &state);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["--root", temp.0.to_str().expect("root"), "switch", "stable"])
+        .env(
+            "ZERODECK_UPDATE_METADATA_URL",
+            "http://127.0.0.1:9/channels",
+        )
+        .env("ZERODECK_UPDATE_TARGETS_URL", "http://127.0.0.1:9/releases")
+        .output()
+        .expect("switch");
+    assert!(
+        output.status.success(),
+        "idempotent switch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = StateStore::new(temp.0.join("state/update.json"))
+        .read()
+        .expect("state");
+    assert_eq!(state.confirmed_generation(), Some(&current));
+    assert_eq!(
+        state.confirmed.as_ref().expect("confirmed").selection,
+        Selection::Follow(zerodeck_updater::Channel::Stable)
+    );
+}
+
+#[test]
 fn switch_stable_keeps_the_selection_when_the_catalog_fails() {
     let temp = Temp::new("selection-rollback");
     let current = generation(&temp.0, 'c', "0.1.6");

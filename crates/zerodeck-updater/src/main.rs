@@ -1072,13 +1072,24 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
             let channel = Channel::parse(target)
                 .ok_or_else(|| UpdateError::InvalidChannel(target.to_owned()))?;
             let (store, state, _service) = open_runtime(root)?;
-            let current = store
+            store
                 .current_reference()?
                 .ok_or(UpdateError::NoActiveGeneration)?;
             let previous = state.read()?;
+            let already_selected = previous.preview.is_none()
+                && previous.confirmed.as_ref().is_some_and(|confirmed| {
+                    confirmed.selection == zerodeck_updater::Selection::Follow(channel)
+                });
+            if already_selected {
+                println!(
+                    "zerodeckctl: already following {}; nothing to change",
+                    channel_name(channel)
+                );
+                return Ok(());
+            }
             // Persist the freshly verified catalog authorization; a read-only check would leave
             // `run_upgrade` without anything to authorize.
-            run_update(
+            let staged = run_update(
                 root,
                 Some(channel.as_str()),
                 false,
@@ -1089,24 +1100,44 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
                 false,
             )
             .await?;
-            let mut updated = state.read()?;
-            let data_schema = updated
-                .confirmed
-                .as_ref()
-                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
-                    confirmed.data_schema
-                });
-            updated.set_confirmed(
-                current,
-                zerodeck_updater::Selection::Follow(channel),
-                data_schema,
-            );
-            state.write(&updated)?;
-            let result = run_upgrade(root, start, Some(channel.as_str())).await;
-            if result.is_err() {
-                state.write(&previous)?;
+            if staged.is_none() {
+                return if already_selected {
+                    println!(
+                        "zerodeckctl: already following {}; no newer release",
+                        channel_name(channel)
+                    );
+                    Ok(())
+                } else {
+                    Err(UpdateError::NoStagedRelease)
+                };
             }
-            result
+            let result = run_upgrade(root, start, Some(channel.as_str())).await;
+            match result {
+                Ok(()) | Err(UpdateError::AlreadyActive(_)) => {
+                    // Commit the selection only after activation (or an idempotent already-active
+                    // result), under the same exclusive lock every other state transition uses.
+                    let (store, state, _service) = open_runtime(root)?;
+                    let _guard = acquire_maintenance_exclusive(&store)?;
+                    let mut updated = state.read()?;
+                    let current = store
+                        .current_reference()?
+                        .ok_or(UpdateError::NoActiveGeneration)?;
+                    let data_schema = updated
+                        .confirmed
+                        .as_ref()
+                        .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                            confirmed.data_schema
+                        });
+                    updated.set_confirmed(
+                        current,
+                        zerodeck_updater::Selection::Follow(channel),
+                        data_schema,
+                    );
+                    state.write(&updated)?;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         }
         _ if target.starts_with('v') => run_switch_exact(root, target).await,
         _ if target.starts_with("pr ") => {
@@ -1323,6 +1354,15 @@ async fn run_switch_preview(
     })?;
     let trust_store = TrustStateStore::new(root.join("state/trust.json"));
     let mut trust = trust_store.read()?;
+    let preview_root = digest_bytes(&keys_document);
+    if let Some(accepted) = &trust.preview_root
+        && accepted != &preview_root
+    {
+        return Err(UpdateError::PreviewRejected(
+            "the pinned preview keyring changed; rotate it explicitly before switching previews"
+                .to_owned(),
+        ));
+    }
     let index = verify_preview_index(
         &document,
         &signature,
@@ -1345,6 +1385,7 @@ async fn run_switch_preview(
         }
     }
     trust.preview_sequence = trust.preview_sequence.max(index.sequence);
+    trust.preview_root = Some(preview_root);
     trust.trusted_time = Some(trust.trusted_time.map_or(now, |floor| floor.max(now)));
     trust_store.write(&trust)?;
     let entry = select_preview(&index, pr, now).cloned().ok_or_else(|| {
@@ -2151,6 +2192,14 @@ fn run_user_integration(user_home: &Path, yes: bool) -> Result<(), UpdateError> 
 /// `SUDO_GID` and `SUDO_USER`; the child runs the same binary as that user, so every path check and
 /// removal happens without root authority.
 fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
+    // Older installers wrote `/usr/local/bin/zerodeck`. Remove it only while it still points at
+    // the managed controller, never a user-created file.
+    let legacy = Path::new("/usr/local/bin/zerodeck");
+    if fs::symlink_metadata(legacy).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && fs::read_link(legacy).is_ok_and(|target| target == root.join("bin/zerodeck"))
+    {
+        let _ = fs::remove_file(legacy);
+    }
     let link = user_home.join(".local/bin/zerodeck");
     let Ok(metadata) = fs::symlink_metadata(&link) else {
         return Ok(());
@@ -3807,6 +3856,11 @@ fn open_runtime(root: &Path) -> Result<(GenerationStore, StateStore, SystemdServ
     enforce_min_controller(&persisted)?;
     let service = managed_service()?;
     Ok((store, state, service))
+}
+
+fn digest_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path) -> Result<String, UpdateError> {

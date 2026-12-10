@@ -417,7 +417,7 @@ fn install_channel(
         &signature_path,
         1024 * 64,
     )?;
-    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel);
+    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel)?;
     let manifest = verify_install_manifest_files(
         &manifest_path,
         &signature_path,
@@ -555,7 +555,7 @@ fn install_exact(
         &signature_path,
         64 * 1024,
     )?;
-    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel);
+    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel)?;
     let descriptor = verify_exact_descriptor_files(
         &descriptor_path,
         &signature_path,
@@ -854,13 +854,22 @@ fn archive_path<R: std::io::Read>(_archive: tar::Archive<R>) -> PathBuf {
     PathBuf::from("<release archive>")
 }
 
-fn read_sequence_floor(path: &Path, channel: Channel) -> Option<u64> {
-    let bytes = fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value
+fn read_sequence_floor(path: &Path, channel: Channel) -> Result<Option<u64>, UpdateError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(value
         .get("channel_sequences")
         .and_then(|sequences| sequences.get(channel.as_str()))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(serde_json::Value::as_u64))
 }
 
 fn installed_version(root: &Path, controller_root: &Path) -> Option<semver::Version> {
@@ -962,4 +971,19 @@ fn print_plan(plan: &InstallPlan, json: bool) -> Result<(), UpdateError> {
         plan.required_disk_bytes
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_sequence_floor;
+    use zerodeck_updater::Channel;
+
+    #[test]
+    fn malformed_sequence_state_is_not_treated_as_absent() {
+        let path =
+            std::env::temp_dir().join(format!("zerodeck-install-floor-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"not json").expect("state");
+        assert!(read_sequence_floor(&path, Channel::Stable).is_err());
+        let _ = std::fs::remove_file(path);
+    }
 }

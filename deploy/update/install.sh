@@ -144,4 +144,9 @@ if [[ "${CHECK_ONLY}" -eq 0 && "${ASSUME_YES}" -eq 0 ]]; then
     fi
 fi
 
+if [[ -e /home/.zerodeck/state/trust.json && "$(id -u)" -ne 0 ]]; then
+    # The sequence floor is root-owned 0600 state. Reading it before sudo would silently disable
+    # replay protection, so an existing installation runs the verifier with authorization.
+    exec sudo -- "${helper}" "${args[@]}"
+fi
 exec "${helper}" "${args[@]}"

@@ -110,10 +110,15 @@ jobs:
             exit 1
           }
           run="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
-          jq -e --arg repo "${REPO}" \
-            '.head_repository.full_name == $repo and .event == "pull_request" and .status == "completed" and .conclusion == "success"' \
+          jq -e --arg repo "${REPO}" --arg branch "${PR_HEAD_REF}" --argjson pr "${PR}" \
+            '.head_repository.full_name == $repo
+             and .event == "pull_request"
+             and .status == "completed"
+             and .conclusion == "success"
+             and .head_branch == $branch
+             and (.pull_requests | any(.number == $pr))' \
             <<<"${run}" >/dev/null || {
-            echo "run ${run_id} is not a successful same-repository PR run" >&2
+            echo "run ${run_id} is not a successful same-repository PR run for PR #${PR}" >&2
             exit 1
           }
           jobs="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")"
@@ -146,9 +151,14 @@ jobs:
           }
           artifacts="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100")"
           jq -e --argjson id "${artifact_id}" \
-            '.artifacts[] | select(.id == $id and .name == "ci-package" and .expired == false and (.expires_at | length > 0))' \
-            <<<"${artifacts}" >/dev/null || {
-            echo "artifact ${artifact_id} is not an unexpired, expiring ci-package artifact of run ${run_id}" >&2
+            '.artifacts[] | select(
+              .id == $id
+              and .name == "ci-package"
+              and .expired == false
+              and (.expires_at | length > 0)
+              and (((.expires_at | fromdateiso8601) - (.created_at | fromdateiso8601)) >= (14 * 86400 - 3600))
+            )' <<<"${artifacts}" >/dev/null || {
+            echo "artifact ${artifact_id} is not a 14-day ci-package artifact of run ${run_id}" >&2
             exit 1
           }
           {
@@ -161,7 +171,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p preview-assets
-          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" -n ci-package -D preview-assets
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" >artifact.zip
+          unzip -q artifact.zip -d preview-assets
+          rm -f artifact.zip
           (cd preview-assets && sha256sum --check --strict SHA256SUMS.txt)
           managed="$(find preview-assets -maxdepth 1 -name '*.managed.tar.gz' -print -quit)"
           manual="$(find preview-assets -maxdepth 1 -name '*.tar.gz' ! -name '*.managed.tar.gz' -print -quit)"

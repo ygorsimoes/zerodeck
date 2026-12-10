@@ -495,6 +495,7 @@ mod tests {
             digest: "d".repeat(64),
             size: 1024,
             assets: None,
+            qualification: None,
             expires: now + 3600,
         }
     }

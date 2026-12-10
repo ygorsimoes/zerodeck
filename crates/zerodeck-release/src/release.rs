@@ -728,7 +728,7 @@ fn dispatch_publish(
         "--input".to_owned(),
         "-".to_owned(),
     ];
-    let text = crate::util::run_with_input("gh", &args, None, &body)?;
+    let text = crate::util::run_with_input(gh.binary(), &args, None, &body)?;
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
@@ -1777,8 +1777,8 @@ fn replace_regex(text: &str, pattern: &str, replacement: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateOptions, compact_lists, compute_plan, parse_stable, python_version,
-        verify_candidate, verify_postconditions,
+        CandidateOptions, CutOptions, compact_lists, compute_plan, cut, parse_stable,
+        python_version, verify_candidate, verify_postconditions,
     };
     use crate::Error;
     use crate::github::Gh;
@@ -1814,6 +1814,7 @@ case "$endpoint" in
   *"contents/beta.json?ref=channels") printf '%s' '{channel}' ;;
   *"contents/testing.json?ref=channels") printf '%s' '{channel}' ;;
   *"releases/1") printf '%s' '{release}' ;;
+  *"releases/tags/"*) printf '%s' '{release}' ;;
   *) exit 1 ;;
 esac
 "#
@@ -1882,6 +1883,69 @@ esac
             verify_candidate(&gh, &options).expect_err("channel"),
             Error::Release(_)
         ));
+    }
+
+    #[test]
+    fn candidate_reports_a_draft_without_assets_as_needing_a_build() {
+        let temp = Temp::new("candidate-draft");
+        let gh = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3","draft":true,"target_commitish":"","assets":[]}"#,
+            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+        );
+        let outcome = verify_candidate(
+            &gh,
+            &CandidateOptions {
+                root: temp.0.clone(),
+                tag: "v1.2.3".to_owned(),
+                release_id: Some(1),
+                source_sha: "a".repeat(40),
+                channel: "stable".to_owned(),
+                operation: "prepare".to_owned(),
+                work_dir: temp.0.join("work"),
+            },
+        )
+        .expect("draft candidate");
+        assert_eq!(outcome.state, "draft");
+        assert_eq!(outcome.needs_build, 1);
+        assert_eq!(outcome.needs_qualify, 1);
+    }
+
+    #[test]
+    fn cut_dispatches_publish_for_the_single_draft() {
+        let temp = Temp::new("cut-publish");
+        let script = temp.0.join("gh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"releases?per_page=100"*) printf '%s' '[{"id":7,"tag_name":"v1.2.3","draft":true,"prerelease":false}]' ;;
+  *"workflows/release-pipeline.yml/dispatches"*) cat >/dev/null; printf '%s' '{"id":99}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let gh = Gh::new(script.display().to_string(), "ygorsimoes/zerodeck");
+        let outcome = cut(
+            &gh,
+            &CutOptions {
+                root: temp.0.clone(),
+                channel: "stable".to_owned(),
+                operation: "publish".to_owned(),
+                sha: None,
+                version: None,
+                tag: None,
+                offline: true,
+                cliff: "git-cliff".to_owned(),
+            },
+        )
+        .expect("publish dispatch");
+        assert_eq!(outcome.tag, "v1.2.3");
+        assert_eq!(outcome.release_id, 7);
+        assert_eq!(outcome.dispatch["id"], 99);
     }
 
     #[test]

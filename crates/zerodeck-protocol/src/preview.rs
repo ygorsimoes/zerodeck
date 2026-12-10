@@ -88,6 +88,9 @@ pub struct PreviewDescriptor {
     /// Full asset set for schema 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<PreviewAssets>,
+    /// Qualification evidence bound into the descriptor, for importable bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<PreviewAsset>,
     /// Unix expiry.
     pub expires: u64,
 }

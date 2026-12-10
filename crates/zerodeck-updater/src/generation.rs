@@ -79,6 +79,7 @@ impl<'de> Deserialize<'de> for GenerationId {
 pub struct GenerationRelease {
     build_id: String,
     version: Version,
+    data_schema: u32,
 }
 
 impl GenerationRelease {
@@ -92,6 +93,12 @@ impl GenerationRelease {
     #[must_use]
     pub fn build_id(&self) -> &str {
         &self.build_id
+    }
+
+    /// Data schema understood by this generation.
+    #[must_use]
+    pub fn data_schema(&self) -> u32 {
+        self.data_schema
     }
 }
 
@@ -306,6 +313,7 @@ impl GenerationStore {
             release: GenerationRelease {
                 build_id: manifest.build_id.clone(),
                 version,
+                data_schema: manifest.data_schema,
             },
         })
     }

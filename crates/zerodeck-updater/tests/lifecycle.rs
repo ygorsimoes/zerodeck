@@ -631,6 +631,9 @@ fn clone_managed(
         &release_json(version, build_id),
         0o644,
     );
+    // Keep the real packaged identity and prove the upgrade by distinct bytes, not a forged
+    // release.json that the packaged daemon cannot report.
+    write_file(&root.join("upgrade-fixture"), label.as_bytes(), 0o644);
     let bytes = archive(&root, "");
     let path = temp
         .0
@@ -676,6 +679,7 @@ fn clone_manual(
         &release_json(version, build_id),
         0o644,
     );
+    write_file(&wrapper.join("upgrade-fixture"), label.as_bytes(), 0o644);
     let bytes = archive(&root, "");
     let path = temp
         .0
@@ -931,6 +935,7 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
             .join("install/etc/systemd/system/zerodeck-recovery.service"),
         temp.0.join("install/etc/zerodeck/trusted-root.json"),
         temp.0.join("install/etc/zerodeck/update.env"),
+        temp.0.join("install/home/deck/homebrew"),
         root.join("generations").join(&managed_digest),
     ] {
         assert!(!path.exists(), "failed transaction left {}", path.display());
@@ -1153,6 +1158,15 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
     let temp = Temp::new("mismatch");
     let generation = temp.0.join("packaged-generation");
     extract_archive(&managed, &generation);
+    let manual_root = temp.0.join("manual-extract");
+    extract_archive(&manual, &manual_root);
+    let wrapper = fs::read_dir(&manual_root)
+        .expect("manual root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("manual wrapper");
+    let installer = wrapper.join("bin/zerodeck-install");
     // Both archives agree on a forged identity, so the transaction reaches the daemon. The
     // packaged binary reports its real build id, which cannot match the forged descriptor.
     let (wrong_manual, wrong_manual_digest) =
@@ -1167,7 +1181,7 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
         &temp.0.join("install/home/deck/homebrew"),
     );
     let output = run_host(
-        Path::new(env!("CARGO_BIN_EXE_zerodeck-install")),
+        &installer,
         &wrong_manual,
         &wrong_manual_digest,
         &wrong_managed,
@@ -1238,10 +1252,8 @@ fn packaged_release_upgrades_and_rolls_back() {
     baseline.assert_identity(&version, &build_id);
     drop(baseline);
 
-    let (manual_b, manual_digest_b) =
-        clone_manual(&temp, &manual, "b", "0.0.1-test", "test-build-2");
-    let (managed_b, managed_digest_b) =
-        clone_managed(&temp, &generation, "b", "0.0.1-test", "test-build-2");
+    let (manual_b, manual_digest_b) = clone_manual(&temp, &manual, "b", &version, &build_id);
+    let (managed_b, managed_digest_b) = clone_managed(&temp, &generation, "b", &version, &build_id);
     let generation_b = temp.0.join("running-candidate");
     extract_archive(&managed_b, &generation_b);
     let candidate = Daemon::start(
@@ -1263,7 +1275,7 @@ fn packaged_release_upgrades_and_rolls_back() {
         true,
     );
     assert_bootstrap_ok(&upgrade);
-    candidate.assert_identity("0.0.1-test", "test-build-2");
+    candidate.assert_identity(&version, &build_id);
     drop(candidate);
 
     let root = install_root(&temp);

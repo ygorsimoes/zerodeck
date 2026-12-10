@@ -163,6 +163,11 @@ check-release-versions:
 sync-release-locks:
     {{ dev }} just _sync-release-locks
 
+# Run the release tool in the pinned dev image.
+[group('runtime')]
+release *args:
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- {{ args }}
+
 # Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
 preview pr *flags:
@@ -530,7 +535,7 @@ _test-lifecycle:
     ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
     ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1 ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
         cargo test -p zerodeck-updater --test lifecycle --locked -- \
-        --ignored bootstrap_installs --nocapture
+        --ignored --skip packaged_ --nocapture
 
 [private]
 _test-qualification:

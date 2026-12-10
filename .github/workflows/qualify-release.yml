@@ -100,6 +100,7 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Require the protected qualification harness
         run: |
           set -euo pipefail
@@ -107,7 +108,6 @@ jobs:
             echo "qualification harness must run from main" >&2
             exit 1
           }
-      - uses: ./.github/actions/dev-image
       - name: Resolve the exact candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -214,7 +214,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          cargo run --quiet --locked -p zerodeck-release -- \
+          just release \
             --repo "${GITHUB_REPOSITORY}" provenance verify-build \
             --file dist/candidate.json --tag "${TAG}" \
             --source-sha "${QUALIFICATION_SOURCE_SHA}" \

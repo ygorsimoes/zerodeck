@@ -37,9 +37,9 @@ device path.
    upgrades, channel changes and diagnostics.
 
 The installer verifies the signed install manifest and both archives before it changes anything. It
-downloads as your user and only calls `sudo` for the host transaction. A failed install leaves the
-previous generation in place, keeps a backup under `/home/.zerodeck/backup/`, and closes the terminal
-only after you acknowledge the error.
+downloads as your user and only calls `sudo` for the host transaction. A failed install keeps the
+previous generation selectable and restores every journaled controller/unit/config path before it
+returns the error.
 
 ### Stable can lag the newest release
 
@@ -67,11 +67,12 @@ The installer refuses to continue when:
 
 - the manifest signature is invalid, expired or belongs to another channel;
 - an archive is missing, modified or from a different build;
-- Decky Loader is active, or another process owns port `1337`;
 - the system is not x86_64 systemd Linux, or the release has no managed generation for it.
 
-Nothing is written until those checks pass. A failed start restores the previous installation and
-keeps a backup under `/home/.zerodeck/backup/`.
+The installer does not stop or inspect Decky Loader. The daemon refuses to bind when another
+process already owns port `1337`; stop the other loader before starting ZeroDeck. Nothing is written
+until the signature, archive and host-identity checks pass. A failed start restores the previous
+installation from the recovery journal.
 
 The installer targets the stock layout: the update root at `/home/.zerodeck`, plugins and data at
 `~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
@@ -148,10 +149,11 @@ Escape or the close button returns focus to Steam.
 ### Steam CEF debugging
 
 ZeroDeck attaches to Steam's loopback CEF endpoint. On a native Steam client that endpoint requires
-the user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer detects it as the
-desktop user and, only with an explicit `y` or `--enable-steam-debugging`, offers to create it. It
-never enables port forwarding, never exposes CDP outside loopback and never replaces a marker you
-already have. After enabling it, quit Steam completely and start it again (or reboot).
+the user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer never edits
+Steam's settings. Run `zerodeckctl steam-preflight` as the desktop user to inspect the marker; it
+creates or removes only a marker this tool recorded, after an explicit decision. It never enables
+port forwarding, never exposes CDP outside loopback and never replaces a marker you already have.
+After enabling it, quit Steam completely and start it again (or reboot).
 
 A running daemon does not prove that Steam loaded the panel. `/cef/status` reports the marker
 separately from the Steam PID and the debugger, so `zerodeck doctor` can distinguish "Steam is not

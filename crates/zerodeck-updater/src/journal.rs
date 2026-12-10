@@ -189,6 +189,10 @@ impl RecoveryJournal {
                         path: backup.clone(),
                         source,
                     })?;
+                    file.sync_all().map_err(|source| UpdateError::Io {
+                        path: backup.clone(),
+                        source,
+                    })?;
                     0o600
                 }
                 Err(source) => {
@@ -299,6 +303,9 @@ impl RecoveryJournal {
                 })?;
                 sync_file(&entry.path)?;
             }
+            if let Some(parent) = entry.path.parent() {
+                sync_directory(parent)?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -350,11 +357,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
             copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target).map_err(|source| UpdateError::Io {
-                path: target,
+                path: target.clone(),
                 source,
             })?;
+            sync_file(&target)?;
         }
     }
+    sync_directory(to)?;
     Ok(())
 }
 

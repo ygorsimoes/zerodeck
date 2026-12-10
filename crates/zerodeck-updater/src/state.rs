@@ -708,6 +708,9 @@ pub struct TrustState {
     /// Digest of the pinned trusted root that was last accepted.
     #[serde(default)]
     pub trusted_root: Option<String>,
+    /// Digest of the pinned preview keyring that was last accepted.
+    #[serde(default)]
+    pub preview_root: Option<String>,
 }
 
 impl TrustState {
@@ -721,6 +724,7 @@ impl TrustState {
             preview_revocations: Vec::new(),
             trusted_time: None,
             trusted_root: None,
+            preview_root: None,
         }
     }
 }
@@ -1300,6 +1304,7 @@ mod tests {
         assert_eq!(store.read().expect("default"), TrustState::new());
         let state = TrustState {
             preview_sequence: 4,
+            preview_root: Some("a".repeat(64)),
             trusted_time: Some(10),
             ..TrustState::new()
         };

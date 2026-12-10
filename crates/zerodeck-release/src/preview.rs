@@ -52,6 +52,9 @@ pub struct DescriptorInput {
     /// Deterministic units digest, required for full.
     #[serde(default)]
     pub units: Option<String>,
+    /// Qualification evidence bound into an importable bundle.
+    #[serde(default)]
+    pub qualification: Option<PreviewAsset>,
     /// Unix expiry.
     pub expires: u64,
 }
@@ -169,6 +172,7 @@ impl DescriptorInput {
             digest: self.managed.digest.clone(),
             size: self.managed.size,
             assets,
+            qualification: self.qualification.clone(),
             expires: self.expires,
         })
     }
@@ -495,6 +499,7 @@ mod tests {
             installer: Some(asset(&installer).expect("asset")),
             recover: Some(asset(&recover).expect("asset")),
             units: Some(units_digest(&manual).expect("units")),
+            qualification: None,
             expires: 4_000_000_000,
         };
         let input_path = temp.0.join("input.json");
@@ -612,6 +617,7 @@ mod tests {
             installer: None,
             recover: None,
             units: None,
+            qualification: None,
             expires: 4_000_000_000,
         };
         std::fs::write(&input, serde_json::to_vec(&descriptor).expect("json")).expect("input");

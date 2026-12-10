@@ -48,8 +48,8 @@ What the installer does:
 - Shows the launcher tag, channel and target version before it downloads the archives. Stable can lag
   the newest published release until that release passes the Docker lifecycle qualification; the
   installer says so and never falls back to Testing or Beta silently.
-- Detects an existing Decky Loader, a ZeroDeck install, a port conflict and unsupported systems
-  before changing anything.
+- Detects an existing ZeroDeck install and unsupported systems before changing anything. It does
+  not stop or inspect Decky Loader; the daemon refuses to bind if another process owns port `1337`.
 - Verifies the signed install manifest, both archives and their build identity. A modified file,
   an expired manifest or a mixed release stops before the first write. `--beta` selects Beta;
   `--version vX.Y.Z` installs that exact signed release descriptor; `--pr N [--full]` installs the

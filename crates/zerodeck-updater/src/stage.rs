@@ -763,6 +763,7 @@ fn cached_generation(
                     schema: zerodeck_protocol::release::RELEASE_MANIFEST_SCHEMA,
                     version: layout.release().version().to_string(),
                     build_id: layout.release().build_id().to_owned(),
+                    data_schema: layout.release().data_schema(),
                 },
                 release,
             )?;

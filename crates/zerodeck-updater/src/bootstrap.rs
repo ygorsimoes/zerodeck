@@ -252,7 +252,7 @@ pub(crate) fn confirm_bootstrap_locked(
         journal.mark_committed(root)?;
         journal.finish(root)?;
     }
-    BootRecoveryMarker::record(store)?;
+    BootRecoveryMarker::record_best_effort(store);
     store.gc(&persisted, std::slice::from_ref(pending.candidate()))?;
 
     Ok(outcome(

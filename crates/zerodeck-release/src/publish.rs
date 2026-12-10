@@ -430,9 +430,11 @@ pub fn render_body(input: &Path, assets: Option<&Path>, output: &Path) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_names, asset_table, render_body, validate_dist};
+    use super::{PublishOptions, asset_names, asset_table, publish, render_body, validate_dist};
+    use crate::github::Gh;
     use crate::util::sha256_file;
     use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -536,6 +538,95 @@ mod tests {
         )
         .expect("candidate");
         assert!(validate_dist(&temp.0, tag, 1, &names).is_err());
+    }
+
+    fn published_fake_gh(temp: &Temp, tag: &str) -> (Gh, PublishOptions) {
+        let names = asset_names(tag);
+        let assets_dir = temp.0.join("remote-assets");
+        std::fs::create_dir_all(&assets_dir).expect("assets");
+        let mut assets = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let id = index as u64 + 1;
+            std::fs::copy(temp.0.join(name), assets_dir.join(id.to_string())).expect("copy");
+            assets.push(serde_json::json!({"id": id, "name": name}));
+        }
+        let release = serde_json::json!({
+            "id": 1,
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "immutable": true,
+            "upload_url": "https://uploads.github.com/repos/o/r/releases/1/assets{?name,label}",
+            "assets": assets,
+        });
+        let release_path = temp.0.join("release.json");
+        std::fs::write(
+            &release_path,
+            serde_json::to_vec(&release).expect("release"),
+        )
+        .expect("release");
+        let script = temp.0.join("gh");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+endpoint="$2"
+case "$endpoint" in
+  *releases/1) cat "{release}" ;;
+  *releases/assets/*) id="${{endpoint##*/}}"; cat "{assets}/$id" ;;
+  *) exit 1 ;;
+esac
+"#,
+            release = release_path.display(),
+            assets = assets_dir.display()
+        );
+        std::fs::write(&script, script_body).expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        (
+            Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
+            PublishOptions {
+                repository: "ygorsimoes/zerodeck".to_owned(),
+                release_id: 1,
+                tag: tag.to_owned(),
+                dist: temp.0.clone(),
+                publish: true,
+                prerelease: false,
+                from_draft: false,
+                body: None,
+                profile: None,
+                source_sha: None,
+            },
+        )
+    }
+
+    #[test]
+    fn publish_is_idempotent_for_an_immutable_release_with_the_same_bytes() {
+        let temp = Temp::new("publish-idempotent");
+        let tag = "v1.2.3";
+        complete_dist(&temp, tag);
+        let (gh, options) = published_fake_gh(&temp, tag);
+        let outcome = publish(&gh, &options).expect("idempotent publish");
+        assert!(outcome.published);
+        assert!(!outcome.changed);
+    }
+
+    #[test]
+    fn publish_refuses_changed_bytes_after_publication() {
+        let temp = Temp::new("publish-changed");
+        let tag = "v1.2.3";
+        let names = complete_dist(&temp, tag);
+        let (gh, options) = published_fake_gh(&temp, tag);
+        let changed = temp.0.join("zerodeck-v1.2.3-linux-x86_64.tar.gz");
+        std::fs::write(&changed, b"different local bytes").expect("change");
+        let mut sums = String::new();
+        for name in names
+            .iter()
+            .filter(|name| name.as_str() != "SHA256SUMS.txt" && name.as_str() != "candidate.json")
+        {
+            let digest = sha256_file(&temp.0.join(name)).expect("digest");
+            writeln!(sums, "{digest}  {name}").expect("write");
+        }
+        std::fs::write(temp.0.join("SHA256SUMS.txt"), sums).expect("sums");
+        assert!(publish(&gh, &options).is_err());
     }
 
     #[test]

@@ -87,6 +87,14 @@ pub fn verify_preview_bundle(
     })?;
     let qualification: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|error| rejected(format!("malformed qualification evidence: {error}")))?;
+    let bound = descriptor.qualification.as_ref().ok_or_else(|| {
+        rejected("the signed descriptor does not bind qualification.json".to_owned())
+    })?;
+    if bound.size != qualification_size || bound.digest != crate::util_sha256(&raw) {
+        return Err(rejected(
+            "qualification.json does not match the signed descriptor".to_owned(),
+        ));
+    }
     let names_signed_bytes = qualification["run_id"].as_u64() == Some(descriptor.run_id)
         && qualification["run_attempt"].as_u64() == Some(u64::from(descriptor.run_attempt))
         && qualification["tested_sha"].as_str() == Some(descriptor.tested_sha.as_str())
@@ -495,7 +503,7 @@ mod tests {
         import_preview_bundle, list_previews, read_record, remove_preview, resolve_record,
         verify_preview_bundle,
     };
-    use crate::{PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
+    use crate::{PreviewAsset, PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::Digest as _;
     use std::fs;
@@ -520,6 +528,18 @@ mod tests {
 
     fn bundle(directory: &Path, payload: &[u8]) -> (PathBuf, PathBuf) {
         let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let qualification = serde_json::json!({
+            "schema": 1,
+            "run_id": 987_654,
+            "run_attempt": 1,
+            "tested_sha": "b".repeat(40),
+            "artifact_id": 42,
+            "digest": hex::encode(sha2::Sha256::digest(payload)),
+            "size": payload.len(),
+            "suite": "ci-v1",
+            "jobs": ["rust", "deny", "python", "frontend", "docker"],
+        });
+        let qualification_bytes = serde_json::to_vec(&qualification).expect("qualification json");
         let descriptor = PreviewDescriptor {
             schema: 1,
             pr: 123,
@@ -535,6 +555,11 @@ mod tests {
             digest: hex::encode(sha2::Sha256::digest(payload)),
             size: payload.len() as u64,
             assets: None,
+            qualification: Some(PreviewAsset {
+                name: "qualification.json".to_owned(),
+                digest: hex::encode(sha2::Sha256::digest(&qualification_bytes)),
+                size: qualification_bytes.len() as u64,
+            }),
             expires: 4_000_000_000,
         };
         let document = serde_json::to_vec_pretty(&descriptor).expect("descriptor");
@@ -547,22 +572,8 @@ mod tests {
         .expect("signature");
         fs::create_dir_all(directory.join("payload")).expect("payload");
         fs::write(directory.join("payload/zerodeck.managed.tar.gz"), payload).expect("archive");
-        let qualification = serde_json::json!({
-            "schema": 1,
-            "run_id": 987_654,
-            "run_attempt": 1,
-            "tested_sha": "b".repeat(40),
-            "artifact_id": 42,
-            "digest": hex::encode(sha2::Sha256::digest(payload)),
-            "size": payload.len(),
-            "suite": "ci-v1",
-            "jobs": ["rust", "deny", "python", "frontend", "docker"],
-        });
-        fs::write(
-            directory.join("qualification.json"),
-            serde_json::to_vec(&qualification).expect("qualification json"),
-        )
-        .expect("qualification");
+        fs::write(directory.join("qualification.json"), &qualification_bytes)
+            .expect("qualification");
         let keys = directory.join("keys.json");
         fs::write(
             &keys,
@@ -665,6 +676,17 @@ mod tests {
             r#"{"run_id":1,"run_attempt":1}"#,
         )
         .expect("qualification");
+        assert!(verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_qualification_bytes() {
+        let source = Temp::new("qualification-tamper");
+        let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
+        let path = bundle_dir.join("qualification.json");
+        let mut raw = fs::read(&path).expect("qualification");
+        raw.push(b' ');
+        fs::write(&path, raw).expect("qualification");
         assert!(verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err());
     }
 

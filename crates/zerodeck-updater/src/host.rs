@@ -173,7 +173,19 @@ where
     }
     let layout = store.verify_generation(&generation)?;
     debug_assert_eq!(layout.identity(), managed_identity);
-    let _ = layout;
+    let persisted = StateStore::new(&state_path).read()?;
+    let current_schema = persisted
+        .confirmed
+        .as_ref()
+        .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+            confirmed.data_schema
+        });
+    crate::activation::backup_data_before_downgrade(
+        &store,
+        current_schema,
+        layout.release().data_schema(),
+        &data_dir_from_env(),
+    )?;
 
     let service = ServiceBefore::capture(options);
     let result = install_files(
@@ -328,7 +340,9 @@ fn install_files(
     }
     state.write(&persisted)?;
     crate::bootstrap::confirm_bootstrap_locked(store, store.root())?;
-    BootRecoveryMarker::record(store)?;
+    // The transaction is committed at this point. A marker write failure must not turn a
+    // committed install into an error that makes a caller delete its retained anchor backup.
+    BootRecoveryMarker::record_best_effort(store);
     Ok(())
 }
 
@@ -398,6 +412,9 @@ fn journal_paths(
     if !destination_existed {
         paths.push(destination.to_path_buf());
     }
+    if !options.data_dir.exists() {
+        paths.push(options.data_dir.clone());
+    }
     paths.extend(UNITS.iter().map(|unit| options.systemd_dir.join(unit)));
     let bin_link = store.root().join("bin/zerodeckctl");
     if bin_link != options.controller_root.join("bin/zerodeckctl") {
@@ -445,6 +462,7 @@ fn install_public_command(options: &HostInstallOptions) -> Result<(), UpdateErro
     let Some((directory, uid, gid)) = public_link_directory() else {
         return Ok(());
     };
+    ensure_link_directory(&directory)?;
     fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
         path: directory.clone(),
         source,
@@ -483,6 +501,20 @@ fn install_public_command(options: &HostInstallOptions) -> Result<(), UpdateErro
     Ok(())
 }
 
+fn ensure_link_directory(directory: &Path) -> Result<(), UpdateError> {
+    for ancestor in [directory.parent(), Some(directory)].into_iter().flatten() {
+        if let Ok(metadata) = fs::symlink_metadata(ancestor)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(refused(format!(
+                "refusing to write a user command link through symlinked directory {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn public_link_directory() -> Option<(PathBuf, u32, u32)> {
     if let Ok(directory) = std::env::var("ZERODECK_BIN_DIR") {
         let uid = rustix::process::getuid().as_raw();
@@ -510,30 +542,59 @@ fn public_link_directory() -> Option<(PathBuf, u32, u32)> {
 
 fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
     let existed = options.data_dir.exists();
+    if existed {
+        let metadata =
+            fs::symlink_metadata(&options.data_dir).map_err(|source| UpdateError::Io {
+                path: options.data_dir.clone(),
+                source,
+            })?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(refused(format!(
+                "the plugin data path is not a plain directory: {}",
+                options.data_dir.display()
+            )));
+        }
+    }
     fs::create_dir_all(&options.data_dir).map_err(|source| UpdateError::Io {
         path: options.data_dir.clone(),
         source,
     })?;
     #[cfg(unix)]
-    if !existed && zerodeck_platform::current_process_identity().euid == 0 {
+    if zerodeck_platform::current_process_identity().euid == 0 {
         let uid = std::env::var("SUDO_UID")
             .ok()
             .and_then(|value| value.parse().ok());
         let gid = std::env::var("SUDO_GID")
             .ok()
             .and_then(|value| value.parse().ok());
-        if let (Some(uid), Some(gid)) = (uid, gid)
-            && let Err(error) = rustix::fs::chown(
-                &options.data_dir,
-                Some(rustix::fs::Uid::from_raw(uid)),
-                Some(rustix::fs::Gid::from_raw(gid)),
-            )
-        {
-            return Err(UpdateError::Io {
-                path: options.data_dir.clone(),
-                source: std::io::Error::from(error),
-            });
+        if let (Some(uid), Some(gid)) = (uid, gid) {
+            repair_data_dir_owner(&options.data_dir, uid, gid)?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn repair_data_dir_owner(path: &Path, uid: u32, gid: u32) -> Result<(), UpdateError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::metadata(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // Repair a root-owned plugin directory left by an older install, but never change ownership
+    // of a directory the user already owns.
+    if metadata.uid() == 0
+        && (uid != 0 || gid != 0)
+        && let Err(error) = rustix::fs::chown(
+            path,
+            Some(rustix::fs::Uid::from_raw(uid)),
+            Some(rustix::fs::Gid::from_raw(gid)),
+        )
+    {
+        return Err(UpdateError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::from(error),
+        });
     }
     Ok(())
 }
@@ -581,15 +642,32 @@ fn systemctl(options: &HostInstallOptions, args: &[&str]) -> Result<(), UpdateEr
     Ok(())
 }
 
+fn data_dir_from_env() -> PathBuf {
+    std::env::var_os("ZERODECK_DATA_DIR")
+        .map_or_else(|| PathBuf::from("/home/deck/homebrew"), PathBuf::from)
+}
+
 fn write_update_env(options: &HostInstallOptions) -> Result<(), UpdateError> {
     fs::create_dir_all(&options.config_dir).map_err(|source| UpdateError::Io {
         path: options.config_dir.clone(),
         source,
     })?;
+    let path = options.config_dir.join("update.env");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing_value = |name: &str| {
+        existing.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| value.trim().to_owned())
+        })
+    };
     let metadata = std::env::var("ZERODECK_UPDATE_METADATA_URL")
-        .unwrap_or_else(|_| DEFAULT_METADATA_URL.to_owned());
+        .ok()
+        .or_else(|| existing_value("ZERODECK_UPDATE_METADATA_URL"))
+        .unwrap_or_else(|| DEFAULT_METADATA_URL.to_owned());
     let targets = std::env::var("ZERODECK_UPDATE_TARGETS_URL")
-        .unwrap_or_else(|_| DEFAULT_TARGETS_URL.to_owned());
+        .ok()
+        .or_else(|| existing_value("ZERODECK_UPDATE_TARGETS_URL"))
+        .unwrap_or_else(|| DEFAULT_TARGETS_URL.to_owned());
     let mut contents = String::new();
     let _ = writeln!(contents, "ZERODECK_UPDATE_METADATA_URL={metadata}");
     let _ = writeln!(contents, "ZERODECK_UPDATE_TARGETS_URL={targets}");
@@ -598,11 +676,7 @@ fn write_update_env(options: &HostInstallOptions) -> Result<(), UpdateError> {
         "ZERODECK_UPDATE_TRUSTED_ROOT={}",
         options.config_dir.join("trusted-root.json").display()
     );
-    atomic_write_mode(
-        &options.config_dir.join("update.env"),
-        contents.as_bytes(),
-        0o644,
-    )?;
+    atomic_write_mode(&path, contents.as_bytes(), 0o644)?;
     Ok(())
 }
 
@@ -974,7 +1048,10 @@ impl Drop for WorkDir {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseIdentity, extract, read_release_identity, verify_file, verify_identities};
+    use super::{
+        ReleaseIdentity, create_data_dir, ensure_link_directory, extract, read_release_identity,
+        repair_data_dir_owner, verify_file, verify_identities, write_update_env,
+    };
     use crate::{HostInstallOptions, UpdateError};
     use semver::Version;
     use std::io::Write as _;
@@ -1068,6 +1145,81 @@ mod tests {
         )
         .expect_err("build");
         assert!(error.to_string().contains("expects build build-b"));
+    }
+
+    #[test]
+    fn update_env_preserves_installed_endpoints() {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("config");
+        std::fs::write(
+            directory.join("update.env"),
+            "ZERODECK_UPDATE_METADATA_URL=https://custom.test/channels\nZERODECK_UPDATE_TARGETS_URL=https://custom.test/releases\n",
+        )
+        .expect("env");
+        let options = options(None, None);
+        let options = HostInstallOptions {
+            config_dir: directory.clone(),
+            ..options
+        };
+        write_update_env(&options).expect("write");
+        let contents = std::fs::read_to_string(directory.join("update.env")).expect("read");
+        assert!(
+            contents.contains("https://custom.test/channels"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("https://custom.test/releases"),
+            "{contents}"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[ignore = "requires root; run with just test-privileged"]
+    fn privileged_data_dir_owner_is_repaired() {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-chown-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        repair_data_dir_owner(&directory, 65_534, 65_534).expect("chown");
+        let metadata = std::fs::metadata(&directory).expect("metadata");
+        assert_eq!((metadata.uid(), metadata.gid()), (65_534, 65_534));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_symlinked_user_command_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        let target = directory.join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let link = directory.join("bin");
+        symlink(&target, &link).expect("link");
+        assert!(ensure_link_directory(&link).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_symlinked_plugin_data_path_is_refused() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-data-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        let target = directory.join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let link = directory.join("link");
+        symlink(&target, &link).expect("link");
+        let options = options(None, None);
+        let options = HostInstallOptions {
+            data_dir: link,
+            ..options
+        };
+        assert!(create_data_dir(&options).is_err());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

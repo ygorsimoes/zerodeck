@@ -37,6 +37,13 @@ pub struct ReleaseManifest {
     pub version: String,
     /// Unique build identity compiled into the packaged daemon.
     pub build_id: String,
+    /// Data schema understood by this generation. Older manifests default to 1.
+    #[serde(default = "default_data_schema")]
+    pub data_schema: u32,
+}
+
+fn default_data_schema() -> u32 {
+    1
 }
 
 impl ReleaseManifest {
@@ -72,6 +79,7 @@ mod tests {
         let manifest = ReleaseManifest::parse(VALID.as_bytes()).expect("valid manifest");
         assert_eq!(manifest.version, "0.1.0");
         assert_eq!(manifest.build_id, "v0.1.0-abc");
+        assert_eq!(manifest.data_schema, 1);
     }
 
     #[test]

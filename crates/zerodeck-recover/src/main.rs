@@ -77,7 +77,14 @@ fn main() {
 
 #[allow(clippy::too_many_lines)]
 fn run(cli: &Cli) -> Result<(), Error> {
-    let journal_path = cli.root.join("state").join(JOURNAL_FILE);
+    // `GenerationStore` canonicalizes the update root, so every journal path is recorded under the
+    // canonical path. Recover must canonicalize the same way or a TMPDIR symlink makes an intact
+    // backup look like it is outside the root.
+    let root = fs::canonicalize(&cli.root).map_err(|source| Error::Io {
+        path: cli.root.clone(),
+        source,
+    })?;
+    let journal_path = root.join("state").join(JOURNAL_FILE);
     let bytes = match fs::read(&journal_path) {
         Ok(bytes) => bytes,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -99,16 +106,20 @@ fn run(cli: &Cli) -> Result<(), Error> {
             journal.schema
         )));
     }
-    if journal.transaction_id.trim().is_empty() {
-        return Err(Error::Invalid("journal has no transaction id".to_owned()));
+    let transaction_id = uuid::Uuid::parse_str(journal.transaction_id.trim())
+        .map_err(|_| Error::Invalid("journal transaction id is not a UUID".to_owned()))?;
+    if transaction_id.to_string() != journal.transaction_id.trim() {
+        return Err(Error::Invalid(
+            "journal transaction id is not a canonical UUID".to_owned(),
+        ));
     }
-    let marker = fs::read_to_string(cli.root.join("state").join(MARKER_FILE))
+    let marker = fs::read_to_string(root.join("state").join(MARKER_FILE))
         .unwrap_or_default()
         .trim()
         .to_owned();
-    if marker == journal.transaction_id {
+    if marker == transaction_id.to_string() {
         if !cli.check {
-            remove_journal(&cli.root, &journal.transaction_id)?;
+            remove_journal(&root, &transaction_id.to_string())?;
         }
         println!(
             "zerodeck-recover: transaction {} is committed; nothing to restore",
@@ -117,7 +128,11 @@ fn run(cli: &Cli) -> Result<(), Error> {
         return Ok(());
     }
     for entry in &journal.backups {
-        if !entry.backup.starts_with(&cli.root) || !normalized(&entry.backup) {
+        let canonical_backup = fs::canonicalize(&entry.backup).map_err(|source| Error::Io {
+            path: entry.backup.clone(),
+            source,
+        })?;
+        if !canonical_backup.starts_with(&root) || !normalized(&entry.backup) {
             return Err(Error::Invalid(
                 "journal backup is outside the update root".to_owned(),
             ));
@@ -167,6 +182,14 @@ fn run(cli: &Cli) -> Result<(), Error> {
             })?;
             sync_file(&entry.path)?;
         }
+        if let Some(parent) = entry.path.parent() {
+            fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|source| Error::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -179,11 +202,11 @@ fn run(cli: &Cli) -> Result<(), Error> {
         }
     }
     if !cli.check {
-        remove_journal(&cli.root, &journal.transaction_id)?;
+        remove_journal(&root, &transaction_id.to_string())?;
         println!(
             "zerodeck-recover: restored {} file(s) from transaction {}",
             journal.backups.len(),
-            journal.transaction_id
+            transaction_id
         );
     }
     Ok(())
@@ -207,11 +230,18 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
             copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target).map_err(|source| Error::Io {
-                path: target,
+                path: target.clone(),
                 source,
             })?;
+            sync_file(&target)?;
         }
     }
+    fs::File::open(to)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| Error::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
     Ok(())
 }
 
@@ -309,6 +339,64 @@ mod tests {
         .expect("recover");
         assert_eq!(fs::read(&target).expect("read"), b"old");
         assert!(!root.0.join("state").join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn restores_through_a_symlinked_update_root() {
+        use std::os::unix::fs::symlink;
+        let root = Temp::new("symlink-root");
+        let (target, _) = seed(&root);
+        let link = root
+            .0
+            .parent()
+            .expect("parent")
+            .join(format!("zerodeck-recover-link-{}", uuid::Uuid::new_v4()));
+        symlink(&root.0, &link).expect("symlink");
+        run(&Cli {
+            root: link.clone(),
+            check: false,
+        })
+        .expect("recover through a symlink");
+        assert_eq!(fs::read(&target).expect("read"), b"old");
+        let _ = fs::remove_file(link);
+    }
+
+    #[test]
+    fn rejects_transaction_ids_that_are_not_canonical_uuids() {
+        for (index, id) in ["..", "/tmp/escape", "a/b", "not-a-uuid"]
+            .iter()
+            .enumerate()
+        {
+            let root = Temp::new(&format!("bad-id-{index}"));
+            let state_dir = root.0.join("state");
+            fs::create_dir_all(&state_dir).expect("state");
+            let target = state_dir.join("update.json");
+            fs::write(&target, b"new").expect("target");
+            let journal = serde_json::json!({
+                "schema": 1,
+                "transaction_id": id,
+                "phase": "mutating",
+                "created_at": 1,
+                "backups": [{
+                    "path": target,
+                    "backup": state_dir.join("0.backup"),
+                    "mode": 384
+                }]
+            });
+            fs::write(
+                state_dir.join(JOURNAL_FILE),
+                serde_json::to_vec(&journal).expect("json"),
+            )
+            .expect("journal");
+            assert!(
+                run(&Cli {
+                    root: root.0.clone(),
+                    check: false,
+                })
+                .is_err(),
+                "accepted transaction id {id:?}"
+            );
+        }
     }
 
     #[test]

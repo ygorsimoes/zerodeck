@@ -63,7 +63,8 @@ for `main`; `coverage` remains informative. `.github/workflows/qualify-release.y
 
 - checks out protected `main` and records its commit as `harnessSha`;
 - downloads the candidate by release id (never executes candidate test code);
-- compares the downloaded archives with the digests in the signed `candidate.json`;
+- compares the downloaded archives and the installer/launcher/install/recover/unit digests with
+  the signed `candidate.json`;
 - runs `just test-lifecycle` and `just test-qualification` in the pinned Docker dev image;
 - writes and attests a predicate bound to the tag, source SHA/ref, release id, run/attempt,
   `harnessSha`, platform, profile, scenario list, and the manual, managed, installer, host, units,
@@ -105,7 +106,9 @@ transaction and pins it; a later channel upgrade does not move it.
 `zerodeck-install`. Channel installs use `--channel stable|beta|testing` (`--beta` is an alias);
 `--version vX.Y.Z` follows the signed `channels/releases/<tag>/install-release.json` descriptor; and
 `--pr N [--full]` installs the official baseline and then runs the approved preview switch with the
-requested scope. There is no manual two-step requirement.
+requested scope. There is no manual two-step requirement. The installer reads the root-owned
+sequence floor before accepting a manifest; if an existing installation makes that file unreadable,
+it elevates the verifier instead of silently disabling replay protection.
 
 1. verifies the signed `<channel>-install.json` and its detached signature;
 2. plans the download and free-space requirement without changing anything;
@@ -116,7 +119,10 @@ requested scope. There is no manual two-step requirement.
    controller/unit/config/current path, switches `current` before stopping the old unit, starts the
    new unit, verifies its full authenticated readiness identity, and only then commits
    `UpdateState.host`. A failure stops/disables what the transaction started and restores every
-   journaled path.
+   journaled path. A marker failure after the commit is reported but does not turn the committed
+   transaction into an error. `update.env` keeps custom installed endpoints unless an explicit
+   environment override is supplied, and a lower `data_schema` copies plugin data under
+   `<root>/backups/` before activation.
 
 No Bash recovery shim exists. `zerodeck-recover` is a standalone binary that reads only the recovery
 journal and commit marker, restores controller/units/recover/state backups unless the transaction

@@ -48,6 +48,16 @@ impl BootRecoveryMarker {
         Self::record_boot_id(store, &boot_id)
     }
 
+    /// Records the marker after a committed transaction without turning a marker failure into a
+    /// transaction failure. The caller has already committed; the next boot recovery still runs.
+    pub fn record_best_effort(store: &GenerationStore) {
+        if let Err(error) = Self::record(store) {
+            eprintln!(
+                "zerodeck: the committed transaction could not record its boot marker: {error}"
+            );
+        }
+    }
+
     /// Records `boot_id` as reconciled. Exposed for tests and tooling.
     #[doc(hidden)]
     pub fn record_boot_id(store: &GenerationStore, boot_id: &str) -> Result<(), UpdateError> {
@@ -149,6 +159,15 @@ mod tests {
 
         BootRecoveryMarker::record(&store).expect("record this boot");
         BootRecoveryMarker::verify(&store).expect("current boot marker passes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_post_commit_marker_failure_is_best_effort() {
+        let dir = TestDir::new("marker-best-effort");
+        std::fs::write(dir.0.join("state"), b"not a directory").expect("state file");
+        let store = GenerationStore::new(&dir.0).expect("open store");
+        BootRecoveryMarker::record_best_effort(&store);
     }
 
     #[cfg(target_os = "linux")]

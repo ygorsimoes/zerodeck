@@ -401,6 +401,7 @@ fn write_release_json(stage: &Path, build_id: &str, version: &str) -> Result<(),
         "schema": 1,
         "build_id": build_id,
         "version": version,
+        "data_schema": 1,
     });
     let path = stage.join("release.json");
     crate::util::write_json(&path, &document)?;

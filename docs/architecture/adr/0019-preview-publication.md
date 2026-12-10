@@ -14,7 +14,13 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
   `sequence`, expiry and explicit revocations.
 - Managed previews replace the daemon, frontend and Python host only. Full previews replace the
   controller, units and host transaction and are not a sandbox; this is documented to the operator.
-- `zerodeck switch pr <N>` consumes the index; `switch back` restores the official Stable anchor.
+- `.github/workflows/preview.yml` is the only publisher. It validates an approved same-repository
+  PR, the exact successful CI run/attempt/tested merge and the retained 14-day artifact, creates an
+  immutable prerelease, and updates the signed index last. It never executes PR code with secrets.
+- `zerodeck switch pr <N>` verifies the index, preview keyring and monotonic `preview_sequence`,
+  selects the entry, verifies every asset, and installs. Managed uses the managed preview path; Full
+  uses the native host transaction and records `anchor_host`. `switch back` restores the anchor
+  host/generation/selection offline.
 - A branch can be installed on a physical Deck before merge through the dev key/root and the Full
   preview/host transaction. Official protections stay enabled.
 

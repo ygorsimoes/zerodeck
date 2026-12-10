@@ -269,6 +269,81 @@ enum Command {
         #[command(subcommand)]
         command: VersionsCommand,
     },
+    /// Build and sign a schema 2 preview descriptor from a JSON input.
+    PreviewPrepare {
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        tested_sha: String,
+        #[arg(long)]
+        base_sha: String,
+        #[arg(long)]
+        run_id: u64,
+        #[arg(long)]
+        run_attempt: u32,
+        #[arg(long)]
+        artifact_id: u64,
+        #[arg(long, value_parser = ["managed", "full"])]
+        scope: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        build_id: String,
+        #[arg(long)]
+        managed: PathBuf,
+        #[arg(long)]
+        manual: Option<PathBuf>,
+        #[arg(long)]
+        installer: Option<PathBuf>,
+        #[arg(long)]
+        recover: Option<PathBuf>,
+        #[arg(long, default_value_t = 14)]
+        expires_days: u64,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Publish an immutable preview release, upload assets and update the signed index last.
+    PreviewPublish {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        release_id: Option<u64>,
+        #[arg(long)]
+        descriptor: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        #[arg(long = "asset", required = true)]
+        assets: Vec<PathBuf>,
+        #[arg(long)]
+        index: Option<PathBuf>,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        output_index: PathBuf,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        expires: u64,
+    },
+    /// Revoke one preview entry and write the signed index.
+    PreviewRevoke {
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        index: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        output_index: PathBuf,
+        #[arg(long)]
+        sequence: u64,
+    },
     /// Sign a preview index with the dedicated preview key.
     SignPreviewIndex {
         #[arg(long)]
@@ -698,6 +773,133 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("release versions synchronized: {version}");
             }
         },
+        Command::PreviewPrepare {
+            pr,
+            head_sha,
+            tested_sha,
+            base_sha,
+            run_id,
+            run_attempt,
+            artifact_id,
+            scope,
+            version,
+            build_id,
+            managed,
+            manual,
+            installer,
+            recover,
+            expires_days,
+            key,
+            output,
+        } => {
+            let scope = match scope.as_str() {
+                "managed" => zerodeck_protocol::PreviewScope::Managed,
+                "full" => zerodeck_protocol::PreviewScope::Full,
+                _ => {
+                    return Err(zerodeck_release::Error::Preview(
+                        "scope must be managed or full".to_owned(),
+                    )
+                    .into());
+                }
+            };
+            let now = now();
+            let input = zerodeck_release::DescriptorInput {
+                pr,
+                head_sha,
+                tested_sha,
+                base_sha,
+                run_id,
+                run_attempt,
+                artifact_id,
+                scope,
+                version,
+                build_id,
+                managed: zerodeck_release::preview_asset(&managed)?,
+                manual: manual
+                    .as_deref()
+                    .map(zerodeck_release::preview_asset)
+                    .transpose()?,
+                installer: installer
+                    .as_deref()
+                    .map(zerodeck_release::preview_asset)
+                    .transpose()?,
+                recover: recover
+                    .as_deref()
+                    .map(zerodeck_release::preview_asset)
+                    .transpose()?,
+                units: manual
+                    .as_deref()
+                    .map(zerodeck_release::preview_units_digest)
+                    .transpose()?,
+                expires: now + expires_days * 86_400,
+            };
+            let input_path = output.with_extension("input.json");
+            zerodeck_release::util::write_json(&input_path, &input)?;
+            let outcome =
+                zerodeck_release::prepare_preview(&zerodeck_release::PreviewPrepareOptions {
+                    input: input_path,
+                    key,
+                    output,
+                })?;
+            println!(
+                "zerodeck-release: prepared {} and {} for {}",
+                outcome.descriptor.display(),
+                outcome.signature.display(),
+                outcome.tag
+            );
+        }
+        Command::PreviewPublish {
+            tag,
+            release_id,
+            descriptor,
+            signature,
+            assets,
+            index,
+            key,
+            output_index,
+            sequence,
+            expires,
+        } => {
+            let outcome = zerodeck_release::publish_preview(
+                &gh,
+                &zerodeck_release::PreviewPublishOptions {
+                    tag,
+                    release_id,
+                    descriptor,
+                    signature,
+                    assets,
+                    index,
+                    key,
+                    output_index,
+                    sequence,
+                    expires,
+                },
+            )?;
+            println!(
+                "zerodeck-release: published {} (release {}, index changed {})",
+                outcome.tag, outcome.release_id, outcome.index_changed
+            );
+        }
+        Command::PreviewRevoke {
+            pr,
+            digest,
+            index,
+            key,
+            output_index,
+            sequence,
+        } => {
+            let index: zerodeck_release::PreviewIndex =
+                serde_json::from_slice(&std::fs::read(&index)?)?;
+            let changed = zerodeck_release::revoke_preview(
+                &index,
+                pr,
+                &digest,
+                &key,
+                &output_index,
+                sequence,
+            )?;
+            println!("zerodeck-release: preview revocation changed={changed}");
+        }
         Command::SignPreviewIndex { input, key, output } => {
             let index: zerodeck_release::PreviewIndex =
                 serde_json::from_slice(&std::fs::read(&input)?)?;

@@ -23,7 +23,7 @@ zerodeck-updater (the `zerodeckctl`, `zerodeck`, `zerodeck-install` binaries)
  └── zerodeck-core, zerodeck-platform, zerodeck-protocol
 
 zerodeck-release (release/qualification tooling; never linked into runtime binaries)
- └── external crates only
+ └── zerodeck-protocol, external crates
 
 zerodeck-recover (independent recovery binary; never linked into the controller)
  └── external crates only
@@ -55,6 +55,7 @@ Never weaken or bypass these invariants:
 - **Monotonic trust:** channel sequences, preview sequences, revocations and trusted time live in a root-owned `state/trust.json`. Recovery and rollback never restore that file.
 - **Recovery journal:** write `state/recovery-journal.json` before the first mutation; a transaction is committed only when `state/last-committed` names its id. `zerodeck-recover` restores backups independently of the controller and never parses `UpdateState`.
 - **Qualification harness:** release qualification runs from protected `main` (record the harness commit as `harnessSha`) and consumes only the candidate archives. Never weaken the lifecycle tests in a PR to make a candidate qualify.
+- **Preview publisher:** only `preview.yml` publishes previews, manually, from an approved same-repository PR. It never checks out or executes PR code, requires the exact successful CI run/attempt/artifact and 14-day retention, creates an immutable prerelease, and updates the signed preview index last. Full preview installs use the native host transaction and retain the anchor host/generation/selection for offline return.
 
 ## 5. Commits, Releases & PR Workflow
 

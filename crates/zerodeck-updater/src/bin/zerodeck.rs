@@ -62,7 +62,10 @@ enum CommandKind {
         channel: Option<String>,
     },
     /// Select stable, beta, back, an exact version or a preview.
-    Switch { target: String },
+    Switch {
+        #[arg(required = true, num_args = 1..=2)]
+        target: Vec<String>,
+    },
     /// Restore the retained rollback generation.
     Rollback,
     /// Check the installation and report repair guidance.
@@ -138,7 +141,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         CommandKind::Switch { target } => {
             mutating = true;
-            args.extend(["switch".to_owned(), target.clone(), "--start".to_owned()]);
+            args.push("switch".to_owned());
+            args.extend(target.iter().cloned());
+            args.push("--start".to_owned());
         }
         CommandKind::Rollback => {
             mutating = true;

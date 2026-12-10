@@ -369,6 +369,7 @@ impl UpdateState {
             version: preview.version,
             build_id: preview.build_id,
             digest: preview.digest,
+            assets: None,
             anchor: preview.anchor.map(|generation| ConfirmedGeneration {
                 generation,
                 selection: preview
@@ -377,6 +378,7 @@ impl UpdateState {
                 data_schema: 1,
             }),
             anchor_host: None,
+            anchor_host_backup: None,
             previous_preview: preview.previous_preview,
             entered_at: preview.entered_at,
             expires: preview.expires,
@@ -762,8 +764,10 @@ mod tests {
                 version: "0.1.4".to_owned(),
                 build_id: "build-preview".to_owned(),
                 digest: candidate.clone(),
+                assets: None,
                 anchor: Some(ConfirmedGeneration::unknown(base)),
                 anchor_host: None,
+                anchor_host_backup: None,
                 previous_preview: None,
                 entered_at: 1,
                 expires: u64::MAX,
@@ -789,8 +793,10 @@ mod tests {
             version: "0.1.4".to_owned(),
             build_id: "build-preview".to_owned(),
             digest,
+            assets: None,
             anchor: Some(ConfirmedGeneration::unknown(anchor)),
             anchor_host: None,
+            anchor_host_backup: None,
             previous_preview: None,
             entered_at: 1,
             expires: u64::MAX,
@@ -867,6 +873,72 @@ mod tests {
 
         assert_eq!(state.rollback_target, Some(anchor));
         assert_eq!(state.preview.expect("new session").digest, new);
+    }
+
+    #[test]
+    fn replacing_a_full_preview_preserves_the_original_anchor_host_and_backup() {
+        use crate::{HostIdentity, PreviewScope, PreviewSession};
+
+        let anchor = generation_id('a');
+        let old = generation_id('b');
+        let new = generation_id('c');
+        let host = HostIdentity {
+            version: semver::Version::parse("0.1.7").expect("version"),
+            digest: generation_id('d'),
+            units_digest: "e".repeat(64),
+            min_controller: semver::Version::parse("0.1.7").expect("version"),
+        };
+        let mut state = UpdateState {
+            confirmed: Some(ConfirmedGeneration::unknown(old.clone())),
+            rollback_target: Some(anchor.clone()),
+            preview: Some(PreviewSession {
+                schema: crate::PREVIEW_SESSION_SCHEMA,
+                pr: 7,
+                tested_sha: "c".repeat(40),
+                scope: PreviewScope::Full,
+                version: "0.1.7".to_owned(),
+                build_id: "build".to_owned(),
+                digest: old.clone(),
+                assets: None,
+                anchor: Some(ConfirmedGeneration::unknown(anchor.clone())),
+                anchor_host: Some(host.clone()),
+                anchor_host_backup: Some(std::path::PathBuf::from("/tmp/anchor")),
+                previous_preview: None,
+                entered_at: 1,
+                expires: u64::MAX,
+            }),
+            ..UpdateState::new()
+        };
+        state.pending = Some(PendingTransaction {
+            preview: Some(PreviewSession {
+                schema: crate::PREVIEW_SESSION_SCHEMA,
+                pr: 7,
+                tested_sha: "d".repeat(40),
+                scope: PreviewScope::Full,
+                version: "0.1.7".to_owned(),
+                build_id: "build-2".to_owned(),
+                digest: new.clone(),
+                assets: None,
+                anchor: Some(ConfirmedGeneration::unknown(anchor.clone())),
+                anchor_host: Some(host.clone()),
+                anchor_host_backup: Some(std::path::PathBuf::from("/tmp/anchor")),
+                previous_preview: Some(old),
+                entered_at: 2,
+                expires: u64::MAX,
+            }),
+            ..pending(Some(anchor.clone()), new.clone())
+        });
+
+        state.confirm();
+
+        let session = state.preview.expect("preview");
+        assert_eq!(session.anchor.expect("anchor").generation, anchor);
+        assert_eq!(session.anchor_host, Some(host));
+        assert_eq!(
+            session.anchor_host_backup.as_deref(),
+            Some(std::path::Path::new("/tmp/anchor"))
+        );
+        assert_eq!(session.digest, new);
     }
 
     #[test]

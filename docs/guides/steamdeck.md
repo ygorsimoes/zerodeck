@@ -204,7 +204,8 @@ Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
 
 ## Update, channels and rollback
 
-The default channel is **Stable**. Testing is opt-in and should be selected explicitly.
+The default channel is **Stable**. Beta is the continuous prerelease channel; `testing` remains for
+older installations. Previews are explicit, approved PR builds and are not a sandbox in Full scope.
 
 ```bash
 # Check only: verifies the signed channel and records the result for the panel.
@@ -214,8 +215,13 @@ zerodeck update --check
 zerodeck update
 zerodeck upgrade
 
-# Explicit Testing opt-in.
+# Explicit Beta opt-in.
 zerodeck switch beta
+
+# Approved preview from the signed index; switch back restores the anchor offline.
+zerodeck switch pr 123
+zerodeck switch back
+
 # legacy installations may still use:
 sudo /home/.zerodeck/bin/zerodeckctl update --channel testing
 sudo /home/.zerodeck/bin/zerodeckctl upgrade --channel testing --start

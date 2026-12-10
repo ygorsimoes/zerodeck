@@ -59,9 +59,10 @@ pub use install_manifest::{
 pub use journal::{BackupEntry, COMMIT_MARKER_FILE, JOURNAL_FILE, JournalPhase, RecoveryJournal};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
-    PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
-    VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
-    verify_preview_files,
+    PREVIEW_SESSION_SCHEMA, PreviewAsset, PreviewAssets, PreviewDescriptor, PreviewDescriptorExt,
+    PreviewIndex, PreviewIndexEntry, PreviewScope, PreviewSession, VerifiedPreviewArchive,
+    is_expired, select_preview, verify_preview_archive, verify_preview_descriptor,
+    verify_preview_files, verify_preview_index,
 };
 pub use preview_bundle::{
     PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,

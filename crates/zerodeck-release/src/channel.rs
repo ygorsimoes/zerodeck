@@ -6,7 +6,6 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -588,44 +587,33 @@ pub fn select_testing(releases: &[Release]) -> Option<String> {
 
 /// Signs exact document bytes and writes a lowercase hex detached signature.
 pub fn sign_document(document: &Path, key: &Path) -> Result<PathBuf, Error> {
-    let binary = std::env::var("OPENSSL").unwrap_or_else(|_| "openssl".to_owned());
-    let temporary = document.with_extension("sig.bin");
-    let output = Command::new(&binary)
-        .args([
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            &key.display().to_string(),
-            "-in",
-            &document.display().to_string(),
-            "-out",
-            &temporary.display().to_string(),
-        ])
-        .output()
-        .map_err(|source| Error::Command {
-            program: binary.clone(),
-            source,
-        })?;
-    if !output.status.success() {
-        return Err(Error::Channel(format!(
-            "openssl signing failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let raw = std::fs::read(&temporary).map_err(|source| Error::Io {
-        path: temporary.clone(),
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+    let pem = std::fs::read_to_string(key).map_err(|source| Error::Io {
+        path: key.to_path_buf(),
         source,
     })?;
-    if raw.len() != 64 {
-        return Err(Error::Channel(
-            "expected a 64-byte ed25519 signature".to_owned(),
-        ));
-    }
-    let signature = document.with_extension("sig");
-    crate::util::write_bytes(&signature, format!("{}\n", hex::encode(raw)).as_bytes())?;
-    let _ = std::fs::remove_file(temporary);
-    Ok(signature)
+    let der = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<String>();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(der)
+        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
+    let signing = ed25519_dalek::SigningKey::from_pkcs8_der(&der)
+        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))?;
+    let bytes = std::fs::read(document).map_err(|source| Error::Io {
+        path: document.to_path_buf(),
+        source,
+    })?;
+    let signature = signing.sign(&bytes);
+    let signature_path = PathBuf::from(format!("{}.sig", document.display()));
+    crate::util::write_bytes(
+        &signature_path,
+        format!("{}\n", hex::encode(signature.to_bytes())).as_bytes(),
+    )?;
+    Ok(signature_path)
 }
 
 /// Reads `release.json` from a managed archive root or a manual wrapper.

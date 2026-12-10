@@ -1,118 +1,198 @@
-//! Signed preview index: monotonic sequence, expiry and explicit revocations.
+//! Signed preview index and descriptor helpers.
 
-use std::collections::BTreeSet;
 use std::path::Path;
+
+use sha2::Digest as _;
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use zerodeck_protocol::{
+    PREVIEW_DESCRIPTOR_SCHEMA_V2, PREVIEW_INDEX_SCHEMA, PreviewAsset, PreviewAssets,
+    PreviewDescriptor, PreviewScope,
+};
+
 use crate::Error;
 
-/// Index schema.
-pub const PREVIEW_INDEX_SCHEMA: u32 = 1;
+pub use zerodeck_protocol::{PreviewIndex, PreviewIndexEntry};
 
-/// One published preview.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Inputs for a schema 2 descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PreviewIndexEntry {
-    /// Pull request number.
+pub struct DescriptorInput {
+    /// Pull request.
     pub pr: u64,
-    /// Release tag.
-    pub tag: String,
-    /// Immutable release id.
-    pub release_id: u64,
-    /// `managed` or `full`.
-    pub scope: String,
+    /// PR head.
+    pub head_sha: String,
     /// Tested commit.
     pub tested_sha: String,
-    /// Exact archive digest.
-    pub digest: String,
-    /// Exact archive size.
-    pub size: u64,
-    /// Descriptor asset name.
-    pub descriptor: String,
-    /// Detached descriptor signature asset name.
-    pub descriptor_signature: String,
+    /// Base commit.
+    pub base_sha: String,
+    /// Run id.
+    pub run_id: u64,
+    /// Run attempt.
+    pub run_attempt: u32,
+    /// Artifact id.
+    pub artifact_id: u64,
+    /// `managed` or `full`.
+    pub scope: PreviewScope,
+    /// Release version.
+    pub version: String,
+    /// Build identity.
+    pub build_id: String,
+    /// Managed archive.
+    pub managed: PreviewAsset,
+    /// Manual archive, required for full.
+    #[serde(default)]
+    pub manual: Option<PreviewAsset>,
+    /// Installer asset, required for full.
+    #[serde(default)]
+    pub installer: Option<PreviewAsset>,
+    /// Recovery asset, required for full.
+    #[serde(default)]
+    pub recover: Option<PreviewAsset>,
+    /// Deterministic units digest, required for full.
+    #[serde(default)]
+    pub units: Option<String>,
     /// Unix expiry.
     pub expires: u64,
 }
 
-/// Signed preview index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewIndex {
-    /// Schema.
-    pub schema: u32,
-    /// Never-decreasing sequence.
-    pub sequence: u64,
-    /// Unix expiry.
-    pub expires: u64,
-    /// Revoked `pr/digest` entries.
-    #[serde(default)]
-    pub revocations: Vec<String>,
-    /// Published entries.
-    #[serde(default)]
-    pub entries: Vec<PreviewIndexEntry>,
+/// Builds an asset from a file.
+pub fn asset(path: &Path) -> Result<PreviewAsset, Error> {
+    let size = std::fs::metadata(path)
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    Ok(PreviewAsset {
+        name: path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+        digest: crate::util::sha256_file(path)?,
+        size,
+    })
 }
 
-impl PreviewIndex {
-    /// Validates the document and the monotonic/revocation contract.
-    pub fn verify(&self, sequence_floor: u64, now: u64) -> Result<(), Error> {
-        if self.schema != PREVIEW_INDEX_SCHEMA {
-            return Err(Error::Preview(format!(
-                "unsupported preview index schema {}",
-                self.schema
-            )));
+/// Deterministic units digest from a manual archive (same algorithm as the host transaction).
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+pub fn units_digest(manual: &Path) -> Result<String, Error> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(manual).map_err(|source| Error::Io {
+        path: manual.to_path_buf(),
+        source,
+    })?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut entries = Vec::new();
+    for entry in archive.entries().map_err(|source| Error::Io {
+        path: manual.to_path_buf(),
+        source,
+    })? {
+        let mut entry = entry.map_err(|source| Error::Io {
+            path: manual.to_path_buf(),
+            source,
+        })?;
+        let path = entry
+            .path()
+            .map_err(|source| Error::Io {
+                path: manual.to_path_buf(),
+                source,
+            })?
+            .to_string_lossy()
+            .into_owned();
+        if !path.contains("/systemd/") || !(path.ends_with(".service") || path.ends_with(".timer"))
+        {
+            continue;
         }
-        if self.sequence < sequence_floor {
-            return Err(Error::Preview(format!(
-                "preview index sequence {} is below the verified floor {sequence_floor}",
-                self.sequence
-            )));
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).map_err(|source| Error::Io {
+            path: manual.to_path_buf(),
+            source,
+        })?;
+        entries.push((path, bytes));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = sha2::Sha256::new();
+    for (name, bytes) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(bytes);
+        hasher.update([0]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+impl DescriptorInput {
+    /// Builds the signed descriptor document.
+    pub fn descriptor(&self) -> Result<PreviewDescriptor, Error> {
+        if self.pr == 0
+            || self.run_id == 0
+            || self.run_attempt == 0
+            || self.artifact_id == 0
+            || self.head_sha.len() != 40
+            || self.tested_sha.len() != 40
+            || self.base_sha.len() != 40
+            || self.managed.digest.len() != 64
+            || self.managed.size == 0
+            || self.build_id.is_empty()
+            || semver::Version::parse(&self.version).is_err()
+        {
+            return Err(Error::Preview(
+                "descriptor identity fields are invalid".to_owned(),
+            ));
         }
-        if self.expires <= now {
-            return Err(Error::Preview("preview index is expired".to_owned()));
-        }
-        let revoked: BTreeSet<&str> = self.revocations.iter().map(String::as_str).collect();
-        let mut seen = BTreeSet::new();
-        for entry in &self.entries {
-            if entry.pr == 0
-                || entry.release_id == 0
-                || entry.tested_sha.len() != 40
-                || entry.digest.len() != 64
-                || entry.size == 0
-                || entry.expires <= now
-                || !matches!(entry.scope.as_str(), "managed" | "full")
-            {
-                return Err(Error::Preview(format!(
-                    "invalid preview index entry for PR {}",
-                    entry.pr
-                )));
-            }
-            let key = format!("{}/{}", entry.pr, entry.digest);
-            if revoked.contains(key.as_str()) {
-                return Err(Error::Preview(format!("preview {} is revoked", entry.pr)));
-            }
-            if !seen.insert(key) {
-                return Err(Error::Preview(format!(
-                    "duplicate preview index entry for PR {}",
-                    entry.pr
-                )));
-            }
-        }
-        Ok(())
+        let assets = match self.scope {
+            PreviewScope::Managed => None,
+            PreviewScope::Full => Some(PreviewAssets {
+                managed: self.managed.clone(),
+                manual: self.manual.clone().ok_or_else(|| {
+                    Error::Preview("full preview requires a manual asset".to_owned())
+                })?,
+                installer: self.installer.clone().ok_or_else(|| {
+                    Error::Preview("full preview requires an installer asset".to_owned())
+                })?,
+                recover: self.recover.clone().ok_or_else(|| {
+                    Error::Preview("full preview requires a recover asset".to_owned())
+                })?,
+                units: self.units.clone().ok_or_else(|| {
+                    Error::Preview("full preview requires a units digest".to_owned())
+                })?,
+            }),
+        };
+        let schema = match self.scope {
+            PreviewScope::Managed => zerodeck_protocol::PREVIEW_DESCRIPTOR_SCHEMA_V1,
+            PreviewScope::Full => PREVIEW_DESCRIPTOR_SCHEMA_V2,
+        };
+        Ok(PreviewDescriptor {
+            schema,
+            pr: self.pr,
+            head_sha: self.head_sha.clone(),
+            tested_sha: self.tested_sha.clone(),
+            base_sha: self.base_sha.clone(),
+            run_id: self.run_id,
+            run_attempt: self.run_attempt,
+            artifact_id: self.artifact_id,
+            scope: self.scope,
+            version: self.version.clone(),
+            build_id: self.build_id.clone(),
+            digest: self.managed.digest.clone(),
+            size: self.managed.size,
+            assets,
+            expires: self.expires,
+        })
     }
 }
 
 /// Writes a signed index (`previews.json` + `previews.json.sig`).
 pub fn write_signed_index(index: &PreviewIndex, key: &Path, output: &Path) -> Result<(), Error> {
-    index.verify(0, 0)?;
+    index.validate(0, 0).map_err(Error::Preview)?;
     crate::util::write_json(output, index)?;
     crate::channel::sign_document(output, key)?;
     Ok(())
 }
 
-/// Verifies the detached signature and the index contract.
+/// Verifies the detached signature and the monotonic index contract.
 pub fn verify_signed_index(
     document: &[u8],
     signature_hex: &[u8],
@@ -144,38 +224,256 @@ pub fn verify_signed_index(
         ));
     }
     let index: PreviewIndex = serde_json::from_slice(document)?;
-    index.verify(sequence_floor, now)?;
+    index
+        .validate(sequence_floor, now)
+        .map_err(Error::Preview)?;
     Ok(index)
+}
+
+/// Builds an index entry from a descriptor.
+#[must_use]
+pub fn index_entry(
+    descriptor: &PreviewDescriptor,
+    managed_name: String,
+    tag: String,
+    release_id: u64,
+    descriptor_name: String,
+    signature_name: String,
+) -> PreviewIndexEntry {
+    PreviewIndexEntry {
+        pr: descriptor.pr,
+        tag,
+        release_id,
+        scope: descriptor.scope,
+        tested_sha: descriptor.tested_sha.clone(),
+        digest: descriptor.digest.clone(),
+        size: descriptor.size,
+        managed: managed_name,
+        manual: descriptor
+            .assets
+            .as_ref()
+            .map(|assets| assets.manual.name.clone()),
+        installer: descriptor
+            .assets
+            .as_ref()
+            .map(|assets| assets.installer.name.clone()),
+        recover: descriptor
+            .assets
+            .as_ref()
+            .map(|assets| assets.recover.name.clone()),
+        descriptor: descriptor_name,
+        descriptor_signature: signature_name,
+        expires: descriptor.expires,
+    }
+}
+
+/// Updates or inserts an entry, keeping the index monotonic and idempotent for the same digest.
+pub fn upsert_entry(
+    index: &mut PreviewIndex,
+    entry: PreviewIndexEntry,
+    sequence: u64,
+    expires: u64,
+) -> bool {
+    if let Some(existing) = index
+        .entries
+        .iter_mut()
+        .find(|existing| existing.pr == entry.pr && existing.digest == entry.digest)
+    {
+        if *existing == entry {
+            return false;
+        }
+        *existing = entry;
+    } else {
+        index.entries.push(entry);
+    }
+    index.schema = PREVIEW_INDEX_SCHEMA;
+    index.sequence = index.sequence.max(sequence);
+    index.expires = index.expires.max(expires);
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_INDEX_SCHEMA, PreviewIndex};
+    use super::{
+        DescriptorInput, PreviewIndex, PreviewIndexEntry, PreviewScope, asset, units_digest,
+        upsert_entry, write_signed_index,
+    };
+    use crate::preview_publish::{PreviewPrepareOptions, prepare};
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("zerodeck-preview-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn archive(path: &Path) {
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(path).expect("file"),
+            flate2::Compression::default(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in [
+            ("wrapper/systemd/zerodeck.service", b"[Unit]\n".as_slice()),
+            (
+                "wrapper/systemd/zerodeck-check.timer",
+                b"[Timer]\n".as_slice(),
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, bytes)
+                .expect("append");
+        }
+        builder.into_inner().expect("tar").finish().expect("gzip");
+    }
+
+    fn key(path: &Path) {
+        use base64::Engine as _;
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let der = signing.to_pkcs8_der().expect("der");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        std::fs::write(path, pem).expect("key");
+    }
 
     #[test]
-    fn rejects_a_replayed_expired_or_revoked_index() {
-        let index = PreviewIndex {
-            schema: PREVIEW_INDEX_SCHEMA,
-            sequence: 1,
-            expires: 100,
-            revocations: vec!["7/".to_owned() + &"a".repeat(64)],
-            entries: vec![super::PreviewIndexEntry {
-                pr: 7,
-                tag: "v0.1.0".to_owned(),
-                release_id: 1,
-                scope: "managed".to_owned(),
-                tested_sha: "b".repeat(40),
-                digest: "a".repeat(64),
-                size: 1,
-                descriptor: "descriptor.json".to_owned(),
-                descriptor_signature: "descriptor.json.sig".to_owned(),
-                expires: 100,
-            }],
+    fn prepare_builds_a_schema_two_full_descriptor_and_signature() {
+        let temp = Temp::new("prepare");
+        let managed = temp.0.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let manual = temp.0.join("manual.tar.gz");
+        archive(&manual);
+        let installer = temp.0.join("installer");
+        std::fs::write(&installer, b"installer").expect("installer");
+        let recover = temp.0.join("recover");
+        std::fs::write(&recover, b"recover").expect("recover");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let input = DescriptorInput {
+            pr: 7,
+            head_sha: "a".repeat(40),
+            tested_sha: "b".repeat(40),
+            base_sha: "c".repeat(40),
+            run_id: 9,
+            run_attempt: 1,
+            artifact_id: 10,
+            scope: PreviewScope::Full,
+            version: "0.1.7".to_owned(),
+            build_id: "build".to_owned(),
+            managed: asset(&managed).expect("asset"),
+            manual: Some(asset(&manual).expect("asset")),
+            installer: Some(asset(&installer).expect("asset")),
+            recover: Some(asset(&recover).expect("asset")),
+            units: Some(units_digest(&manual).expect("units")),
+            expires: 4_000_000_000,
         };
-        assert!(index.verify(0, 50).is_err());
-        assert!(index.verify(2, 50).is_err());
-        let mut expired = index.clone();
-        expired.revocations.clear();
-        assert!(expired.verify(0, 101).is_err());
+        let input_path = temp.0.join("input.json");
+        crate::util::write_json(&input_path, &input).expect("input");
+        let output = temp.0.join("descriptor.json");
+        let outcome = prepare(&PreviewPrepareOptions {
+            input: input_path,
+            key: key_path,
+            output: output.clone(),
+        })
+        .expect("prepare");
+        assert_eq!(outcome.tag, "preview-pr-7-run-9-attempt-1");
+        let descriptor: zerodeck_protocol::PreviewDescriptor =
+            crate::util::read_json(&output).expect("descriptor");
+        assert_eq!(descriptor.schema, 2);
+        assert!(descriptor.assets.is_some());
+        assert!(outcome.signature.is_file());
+    }
+
+    fn entry(digest: &str) -> PreviewIndexEntry {
+        PreviewIndexEntry {
+            pr: 7,
+            tag: "preview-pr-7-run-9-attempt-1".to_owned(),
+            release_id: 1,
+            scope: PreviewScope::Managed,
+            tested_sha: "b".repeat(40),
+            digest: digest.to_owned(),
+            size: 1,
+            managed: "managed.tar.gz".to_owned(),
+            manual: None,
+            installer: None,
+            recover: None,
+            descriptor: "descriptor.json".to_owned(),
+            descriptor_signature: "descriptor.json.sig".to_owned(),
+            expires: 4_000_000_000,
+        }
+    }
+
+    #[test]
+    fn index_upsert_is_idempotent_and_rejects_replay_expiry_and_revocation() {
+        let mut index = PreviewIndex {
+            schema: 1,
+            sequence: 1,
+            expires: 4_000_000_000,
+            revocations: Vec::new(),
+            entries: Vec::new(),
+        };
+        assert!(upsert_entry(
+            &mut index,
+            entry("a".repeat(64).as_str()),
+            2,
+            4_000_000_001
+        ));
+        assert!(!upsert_entry(
+            &mut index,
+            entry("a".repeat(64).as_str()),
+            2,
+            4_000_000_001
+        ));
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.sequence, 2);
+        assert!(index.validate(0, 1).is_ok());
+        assert!(index.validate(3, 1).is_err());
+        let mut revoked = index.clone();
+        revoked.revocations.push(format!("7/{}", "a".repeat(64)));
+        assert!(revoked.validate(0, 1).is_err());
+        let mut expired = index;
+        expired.expires = 1;
+        assert!(expired.validate(0, 2).is_err());
+    }
+
+    #[test]
+    fn an_index_write_failure_does_not_leave_a_selectable_index() {
+        let temp = Temp::new("index-failure");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let index = PreviewIndex {
+            schema: 1,
+            sequence: 1,
+            expires: 4_000_000_000,
+            revocations: Vec::new(),
+            entries: vec![entry(&"a".repeat(64))],
+        };
+        let output = temp.0.join("output");
+        std::fs::create_dir(&output).expect("directory");
+        let error = write_signed_index(&index, &key_path, &output).expect_err("write failure");
+        assert!(!output.join("previews.json").exists(), "{error}");
+        let _ = std::io::stdout().flush();
     }
 }

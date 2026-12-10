@@ -7,6 +7,7 @@ mod channel;
 mod github;
 mod package;
 mod preview;
+mod preview_publish;
 pub mod provenance;
 mod publish;
 mod release;
@@ -25,7 +26,12 @@ pub use channel::{
 pub use github::{Asset, Gh, Release};
 pub use package::{PackageMode, PackageOptions, PackageOutcome, package};
 pub use preview::{
-    PREVIEW_INDEX_SCHEMA, PreviewIndex, PreviewIndexEntry, verify_signed_index, write_signed_index,
+    DescriptorInput, PreviewIndex, PreviewIndexEntry, asset as preview_asset, index_entry,
+    units_digest as preview_units_digest, upsert_entry, verify_signed_index, write_signed_index,
+};
+pub use preview_publish::{
+    PreviewPrepareOptions, PreviewPrepareOutcome, PreviewPublishOptions, PreviewPublishOutcome,
+    prepare as prepare_preview, publish as publish_preview, revoke as revoke_preview,
 };
 pub use provenance::{Allowlist, QUALIFICATION_PREDICATE_TYPE};
 pub use publish::{ASSETS, PublishOptions, PublishOutcome, asset_table, publish, render_body};

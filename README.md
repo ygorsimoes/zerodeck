@@ -138,6 +138,21 @@ zerodeck backup --output ~/zerodeck-settings.tar.gz
 zerodeck uninstall
 ```
 
+### Previews
+
+Maintainers publish a Managed or Full preview from an approved same-repository PR with:
+
+```bash
+just preview 123          # managed
+just preview 123 --full   # full host transaction, not a sandbox
+```
+
+The publisher validates the exact successful CI run/attempt, tested merge commit and retained
+`ci-package` artifact (14-day retention), rejects fork or unapproved builds, creates one immutable
+prerelease, and updates the signed preview index last. Install one with `zerodeck switch pr 123`.
+`zerodeck switch back` restores the official anchor generation, selection and (for Full) the anchor
+host from a retained offline backup; with no active preview it falls back to the normal rollback.
+
 The [Steam Deck guide](docs/guides/steamdeck.md) covers first use, channel changes, safe mode,
 recovery and the exact uninstall behavior. The [release runbook](deploy/update/RELEASE.md) covers
 maintainer operations.

@@ -121,17 +121,40 @@ committed, and never touches `state/trust.json`.
 
 ## Previews
 
-The signed-index model lives in `crates/zerodeck-release` (`PreviewIndex`, `sign-preview-index` and
-`verify-preview-index`): monotonic sequence, expiry and explicit revocations. The client-side
-descriptor/session path already enforces managed versus full scope. The automated `just preview N`
-publisher that creates the immutable release and uploads the descriptor/index is **not complete** in
-this branch; see `IMPLEMENTATION-NOTES.md`. Until it lands, do not announce preview publication as
-available. Managed previews replace only the daemon, frontend and Python host; Full previews replace
-the controller, units and host transaction and are not a sandbox. `zerodeck switch back` restores
-the official Stable anchor.
+Previews are published manually and only from an approved same-repository PR:
 
-A branch can be installed on a physical Deck before merge through the dev key/root and the Full
-preview/host transaction. Official protections stay enabled; there is no unsigned root script.
+```bash
+just preview 123          # managed
+just preview 123 --full   # full host transaction
+```
+
+`.github/workflows/preview.yml` is the only publisher. It checks out protected `main`, never checks
+out or executes PR code, and validates:
+
+- the PR belongs to this repository (forks are rejected) and targets `main`;
+- the PR is approved (review decision `APPROVED` or the `preview-approved` label);
+- the exact successful `ci.yml` pull-request run/attempt and the `refs/pull/<n>/merge` tested commit;
+- the repository's 14-day artifact retention and the unexpired `ci-package` artifact.
+
+It downloads only that artifact, builds a schema 2 descriptor (`managed` for Managed; `managed`,
+`manual`, `installer`, `recover` and the deterministic `units` digest for Full), signs it with the
+dedicated preview key in the `release-preview` environment, creates one immutable prerelease tagged
+`preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
+`previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
+release exists but is not selectable. Re-running the same build is idempotent: matching assets and
+the same index entry are reused; a digest mismatch fails rather than overwriting an immutable
+release.
+
+The client (`zerodeck switch pr <n>`) verifies the index with the preview keyring and the monotonic
+`TrustState.preview_sequence`, selects the newest non-revoked entry, downloads and verifies the
+descriptor, signature, managed archive and (for Full) manual/installer/recover assets. Managed uses
+the existing managed preview path. Full runs the native host transaction, records `anchor`,
+`anchor_host` and the retained anchor-host backup, and installs the controller/units/recover from the
+preview manual archive. Full preview is not a sandbox.
+
+`zerodeck switch back` leaves an active preview and restores the anchor generation, selection and
+(for Full) host files offline from the retained backup. Replacing a preview preserves the original
+anchor. With no active preview, `switch back` falls back to the ordinary rollback.
 
 ## Verification
 

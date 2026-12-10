@@ -240,10 +240,12 @@ fn gc_keeps_the_preview_anchor_and_the_replaced_preview() {
         version: "0.1.4".to_owned(),
         build_id: "build".to_owned(),
         digest: active.clone(),
+        assets: None,
         anchor: Some(zerodeck_updater::ConfirmedGeneration::unknown(
             anchor.clone(),
         )),
         anchor_host: None,
+        anchor_host_backup: None,
         previous_preview: Some(previous_preview.clone()),
         entered_at: 1,
         expires: u64::MAX,

@@ -6,6 +6,7 @@ mod environment;
 mod error;
 mod ipc;
 mod manifest;
+pub mod preview;
 pub mod release;
 pub mod update;
 mod ws;
@@ -16,6 +17,10 @@ pub use ipc::{
     PluginIpcError, PluginIpcFromWorker, PluginIpcToWorker, PluginIpcType, WorkerStartup,
 };
 pub use manifest::{PackageManifest, PluginLoadType, PluginManifest, RemoteBinarySpec};
+pub use preview::{
+    PREVIEW_DESCRIPTOR_SCHEMA_V1, PREVIEW_DESCRIPTOR_SCHEMA_V2, PREVIEW_INDEX_SCHEMA, PreviewAsset,
+    PreviewAssets, PreviewDescriptor, PreviewIndex, PreviewIndexEntry, PreviewScope,
+};
 pub use ws::{WsCallPayload, WsClientMessage, WsErrorDetail, WsMessageType, WsServerMessage};
 
 #[cfg(test)]

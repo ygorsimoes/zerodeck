@@ -163,6 +163,16 @@ check-release-versions:
 sync-release-locks:
     {{ dev }} just _sync-release-locks
 
+# Publish a Managed (or `--full`) preview for one approved same-repository PR.
+[group('checks')]
+preview pr *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    scope="managed"
+    if [[ "{{ flags }}" == *"--full"* ]]; then scope="full"; fi
+    gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
+    gh run list --workflow preview.yml --limit 1
+
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]

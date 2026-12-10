@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22.1"
 clap.workspace = true
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true
 hex.workspace = true
 regex = "1.12.2"
@@ -28,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
+zerodeck-protocol.workspace = true
 url.workspace = true
 uuid.workspace = true
 

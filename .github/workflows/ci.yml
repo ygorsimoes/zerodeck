@@ -186,6 +186,7 @@ jobs:
             dist/install.sh.sha256
             dist/ZeroDeck-Install.desktop
             dist/zerodeck-install-linux-x86_64
+            dist/zerodeck-recover-linux-x86_64
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

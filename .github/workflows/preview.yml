@@ -1,0 +1,244 @@
+name: Preview
+
+# Manual publisher for Managed and Full previews. This workflow never checks out or executes PR
+# code. It validates a same-repository, approved PR and the exact successful CI run/attempt/artifact,
+# downloads the retained archive, creates one immutable prerelease, and updates the signed preview
+# index last. A failure before the index push leaves the release unselectable.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number in this repository
+        required: true
+        type: number
+      scope:
+        description: Preview scope
+        required: true
+        default: managed
+        type: choice
+        options: [managed, full]
+      run_id:
+        description: Exact successful CI run id (empty resolves the latest for the PR head)
+        required: false
+        default: ""
+        type: string
+      artifact_id:
+        description: Exact ci-package artifact id (empty resolves from the run)
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: preview-pr-${{ inputs.pr }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release-preview
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: just@1.59.0
+      - name: Validate the approved same-repository pull request
+        env:
+          PR: ${{ inputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/${REPO}/pulls/${PR}")"
+          jq -e --arg repo "${REPO}" '.head.repo.full_name == $repo' <<<"${pr}" >/dev/null || {
+            echo "preview publisher rejects fork PRs" >&2
+            exit 1
+          }
+          jq -e '.base.ref == "main" and .state == "open"' <<<"${pr}" >/dev/null || {
+            echo "preview publisher requires an open PR against main" >&2
+            exit 1
+          }
+          decision="$(gh pr view "${PR}" --repo "${REPO}" --json reviewDecision --jq .reviewDecision)"
+          labels="$(gh pr view "${PR}" --repo "${REPO}" --json labels --jq '.labels[].name')"
+          if [[ "${decision}" != "APPROVED" && "${labels}" != *preview-approved* ]]; then
+            echo "preview publisher requires an approved PR or the preview-approved label" >&2
+            exit 1
+          fi
+          head_sha="$(jq -r .head.sha <<<"${pr}")"
+          base_sha="$(jq -r .base.sha <<<"${pr}")"
+          head_ref="$(jq -r .head.ref <<<"${pr}")"
+          {
+            echo "PR_HEAD_SHA=${head_sha}"
+            echo "PR_BASE_SHA=${base_sha}"
+            echo "PR_HEAD_REF=${head_ref}"
+          } >>"${GITHUB_ENV}"
+      - name: Resolve and validate the exact CI run
+        env:
+          PR: ${{ inputs.pr }}
+          REPO: ${{ github.repository }}
+          RUN_INPUT: ${{ inputs.run_id }}
+          ARTIFACT_INPUT: ${{ inputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUN_INPUT}" ]]; then
+            run_id="${RUN_INPUT}"
+          else
+            run_id="$(gh run list --repo "${REPO}" --workflow ci.yml --event pull_request \
+              --branch "${PR_HEAD_REF}" --limit 30 --json databaseId,headBranch,conclusion \
+              --jq ".[] | select(.headBranch == \"${PR_HEAD_REF}\" and .conclusion == \"success\") | .databaseId" \
+              | head -n 1)"
+          fi
+          [[ "${run_id}" =~ ^[0-9]+$ ]] || {
+            echo "no successful CI run for PR head ${PR_HEAD_SHA}" >&2
+            exit 1
+          }
+          run="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
+          jq -e --arg repo "${REPO}" \
+            '.head_repository.full_name == $repo and .event == "pull_request" and .status == "completed" and .conclusion == "success"' \
+            <<<"${run}" >/dev/null || {
+            echo "run ${run_id} is not a successful same-repository PR run" >&2
+            exit 1
+          }
+          tested_sha="$(jq -r .head_sha <<<"${run}")"
+          run_attempt="$(jq -r .run_attempt <<<"${run}")"
+          merge_sha="$(gh api "repos/${REPO}/git/ref/pull/${PR}/merge" --jq .object.sha 2>/dev/null || true)"
+          if [[ -n "${merge_sha}" && "${merge_sha}" != "${tested_sha}" ]]; then
+            echo "run tested ${tested_sha}, but refs/pull/${PR}/merge is ${merge_sha}" >&2
+            exit 1
+          fi
+          retention="$(gh api "repos/${REPO}/actions/permissions/artifact-retention" --jq .days 2>/dev/null || true)"
+          [[ "${retention}" == "14" ]] || {
+            echo "repository artifact retention is ${retention:-unknown}; preview publication requires 14 days" >&2
+            exit 1
+          }
+          artifact_id="${ARTIFACT_INPUT}"
+          if [[ -z "${artifact_id}" ]]; then
+            artifact_id="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.name == "ci-package" and .expired == false) | .id' | head -n 1)"
+          fi
+          [[ "${artifact_id}" =~ ^[0-9]+$ ]] || {
+            echo "run ${run_id} has no unexpired ci-package artifact" >&2
+            exit 1
+          }
+          artifacts="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100")"
+          jq -e --argjson id "${artifact_id}" \
+            '.artifacts[] | select(.id == $id and .name == "ci-package" and .expired == false)' \
+            <<<"${artifacts}" >/dev/null || {
+            echo "artifact ${artifact_id} is not the unexpired ci-package artifact of run ${run_id}" >&2
+            exit 1
+          }
+          {
+            echo "RUN_ID=${run_id}"
+            echo "RUN_ATTEMPT=${run_attempt}"
+            echo "TESTED_SHA=${tested_sha}"
+            echo "ARTIFACT_ID=${artifact_id}"
+          } >>"${GITHUB_ENV}"
+      - name: Download only the retained CI artifact
+        run: |
+          set -euo pipefail
+          mkdir -p preview-assets
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" -n ci-package -D preview-assets
+          (cd preview-assets && sha256sum --check --strict SHA256SUMS.txt)
+          managed="$(find preview-assets -maxdepth 1 -name '*.managed.tar.gz' -print -quit)"
+          manual="$(find preview-assets -maxdepth 1 -name '*.tar.gz' ! -name '*.managed.tar.gz' -print -quit)"
+          [[ -n "${managed}" && -n "${manual}" ]] || {
+            echo "the artifact is missing the manual or managed archive" >&2
+            exit 1
+          }
+          version="$(tar -xOzf "${managed}" release.json | jq -r .version)"
+          build_id="$(tar -xOzf "${managed}" release.json | jq -r .build_id)"
+          {
+            echo "MANAGED_ASSET=${managed}"
+            echo "MANUAL_ASSET=${manual}"
+            echo "PREVIEW_VERSION=${version}"
+            echo "PREVIEW_BUILD=${build_id}"
+          } >>"${GITHUB_ENV}"
+      - name: Build and sign the schema 2 descriptor
+        env:
+          PR: ${{ inputs.pr }}
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
+          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
+          trap 'rm -f "${key}"' EXIT
+          args=(preview-prepare --pr "${PR}" --head-sha "${PR_HEAD_SHA}" \
+            --tested-sha "${TESTED_SHA}" --base-sha "${PR_BASE_SHA}" \
+            --run-id "${RUN_ID}" --run-attempt "${RUN_ATTEMPT}" --artifact-id "${ARTIFACT_ID}" \
+            --scope "${SCOPE}" --version "${PREVIEW_VERSION}" --build-id "${PREVIEW_BUILD}" \
+            --managed "${MANAGED_ASSET}" --manual "${MANUAL_ASSET}" \
+            --installer preview-assets/zerodeck-install-linux-x86_64 \
+            --recover preview-assets/zerodeck-recover-linux-x86_64 \
+            --key "${key}" --output dist/preview-descriptor.json)
+          cargo run --quiet --locked -p zerodeck-release -- "${args[@]}"
+      - name: Fetch the current signed preview index
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if gh api "repos/${GITHUB_REPOSITORY}/contents/previews.json?ref=channels" \
+            -H "Accept: application/vnd.github.raw" >dist/previews.json 2>/dev/null; then
+            gh api "repos/${GITHUB_REPOSITORY}/contents/previews.json.sig?ref=channels" \
+              -H "Accept: application/vnd.github.raw" >dist/previews.json.sig
+          else
+            rm -f dist/previews.json dist/previews.json.sig
+          fi
+      - name: Publish the immutable preview and update the index last
+        env:
+          PR: ${{ inputs.pr }}
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
+          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
+          trap 'rm -f "${key}"' EXIT
+          tag="preview-pr-${PR}-run-${RUN_ID}-attempt-${RUN_ATTEMPT}"
+          assets=(--asset "${MANAGED_ASSET}")
+          if [[ "${SCOPE}" == "full" ]]; then
+            assets+=(--asset "${MANUAL_ASSET}" --asset preview-assets/zerodeck-install-linux-x86_64 \
+              --asset preview-assets/zerodeck-recover-linux-x86_64)
+          fi
+          args=(preview-publish --tag "${tag}" --descriptor dist/preview-descriptor.json \
+            --signature dist/preview-descriptor.json.sig "${assets[@]}" \
+            --key "${key}" --output-index dist/previews.json \
+            --sequence "$(date +%s)" --expires "$(( $(date +%s) + 1209600 ))")
+          [[ ! -f dist/previews.json ]] || args+=(--index dist/previews.json)
+          cargo run --quiet --locked -p zerodeck-release -- "${args[@]}"
+      - name: Push the new signed index to the channels branch
+        run: |
+          set -euo pipefail
+          if [[ ! -f dist/previews.json ]]; then
+            echo "index output is missing" >&2
+            exit 1
+          fi
+          work="${RUNNER_TEMP}/channels"
+          if git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" channels >/dev/null; then
+            git clone --quiet --depth 1 --branch channels "https://github.com/${GITHUB_REPOSITORY}.git" "${work}"
+          else
+            git init --quiet --initial-branch=channels "${work}"
+          fi
+          cp dist/previews.json "${work}/previews.json"
+          cp dist/previews.json.sig "${work}/previews.json.sig"
+          cd "${work}"
+          git add previews.json previews.json.sig
+          if git diff --cached --quiet; then
+            echo "preview index is unchanged"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "chore(previews): publish PR #${{ inputs.pr }}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:channels

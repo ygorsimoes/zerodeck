@@ -531,6 +531,7 @@ mod tests {
             build_id: "ci-1-test".to_owned(),
             digest: hex::encode(sha2::Sha256::digest(payload)),
             size: payload.len() as u64,
+            assets: None,
             expires: 4_000_000_000,
         };
         let document = serde_json::to_vec_pretty(&descriptor).expect("descriptor");
@@ -704,8 +705,10 @@ mod tests {
                 version: "0.1.4".to_owned(),
                 build_id: "build".to_owned(),
                 digest: record.digest.clone(),
+                assets: None,
                 anchor: None,
                 anchor_host: None,
+                anchor_host_backup: None,
                 previous_preview: None,
                 entered_at: 1,
                 expires: u64::MAX,

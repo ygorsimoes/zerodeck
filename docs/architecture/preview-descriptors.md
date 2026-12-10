@@ -1,8 +1,8 @@
 # Development preview descriptors
 
 A preview lets a maintainer install one exact, CI-tested pull-request build on a development
-Steam Deck without publishing a Stable or Testing release. This document defines the descriptor, the
-importable bundle and the session lifecycle. Preview authorization is a separate signing domain; a
+Steam Deck without publishing a Stable or Testing release. This document defines the descriptor,
+signed index, importable bundle and session lifecycle. Preview authorization is a separate signing domain; a
 preview never authorizes or mutates a Stable/Testing channel.
 
 ## Trust model
@@ -24,9 +24,13 @@ preview never authorizes or mutates a Stable/Testing channel.
 
 ## Descriptor
 
+Schema 1 remains accepted for managed-only descriptors. Schema 2 adds an `assets` table so Full
+previews bind the managed archive, manual archive, installer, recovery binary and deterministic
+units digest:
+
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "pr": 123,
   "head_sha": "<40 hex>",
   "tested_sha": "<40 hex>",
@@ -37,15 +41,23 @@ preview never authorizes or mutates a Stable/Testing channel.
   "scope": "managed",
   "version": "0.1.4",
   "build_id": "ci-191-<40 hex>",
-  "digest": "<64 hex>",
+  "digest": "<managed 64 hex>",
   "size": 4770313,
+  "assets": {
+    "managed": {"name": "zerodeck-...managed.tar.gz", "digest": "<64 hex>", "size": 4770313},
+    "manual": {"name": "zerodeck-....tar.gz", "digest": "<64 hex>", "size": 1234},
+    "installer": {"name": "zerodeck-install-linux-x86_64", "digest": "<64 hex>", "size": 1234},
+    "recover": {"name": "zerodeck-recover-linux-x86_64", "digest": "<64 hex>", "size": 1234},
+    "units": "<64 hex>"
+  },
   "expires": 1767225600
 }
 ```
 
-`scope` is `managed` (daemon, frontend and Python host only) or `full` (manual and managed archives,
-controller and units). A managed preview cannot validate a change to the controller, host transaction or
-systemd units; those require `full` scope and a trusted controller upgrade/rollback path.
+Schema 1 carries only `digest`/`size` and is managed-only. Schema 2 requires the full table for
+`full` scope. `scope` is `managed` (daemon, frontend and Python host only) or `full` (manual and
+managed archives, controller, units and recovery). A managed preview cannot validate a change to the
+controller, host transaction or systemd units; those require `full` and the native host transaction.
 
 The detached signature is the hex-encoded ed25519 signature over the exact descriptor bytes, next to
 the descriptor as `<name>.sig`.
@@ -81,13 +93,17 @@ promotion used by a downloaded release. It does **not** switch the active genera
 service, or change the Stable/Testing selection, and a later GC may remove an unactivated staging
 tree.
 
-Only `managed` scope is accepted today. `full` scope fails closed because it needs the trusted
-controller upgrade and recovery path.
+Full scope is installed by `zerodeck switch pr <N>` through the native host transaction, not by
+`preview stage`: it records `anchor`, `anchor_host` and a retained anchor-host backup so
+`zerodeck switch back` can restore the exact prior host and generation offline. Full preview is not a
+sandbox.
 
 ## Importing an approved bundle
 
-The approval workflow publishes one directory with the signed descriptor, its signature, exactly one
-`payload/<managed>.tar.gz` and `qualification.json`. Import verifies all four before copying them
+An offline approval bundle is one directory with the signed descriptor, its signature, exactly one
+`payload/<managed>.tar.gz` and `qualification.json`. The online publisher uploads the descriptor and
+assets directly to the immutable preview release; the bundle import path remains for air-gapped
+review. Import verifies all four before copying them
 under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
 the same digest. The qualification evidence must name the signed identity exactly: `run_id`,
 `run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and the completed `jobs`. Evidence that
@@ -106,7 +122,26 @@ After import, an install resolves the immutable record by identity rather than a
 sudo zerodeckctl preview install --pr 123 --run 987654 --attempt 1 --sha <tested-sha> --check
 ```
 
-## Entering and leaving a preview
+## Signed index and switching
+
+The publisher writes `previews.json` plus `previews.json.sig` on the `channels` branch. The index
+carries a monotonic `sequence`, expiry, explicit `pr/digest` revocations and one entry per PR/scope
+with the immutable release tag, release id, tested commit, assets and descriptor names. The client
+persists the highest verified sequence in `state/trust.json` even if activation later fails, so a
+replay cannot select an older preview.
+
+```bash
+zerodeck switch pr 123    # verify index, descriptor, assets and install
+zerodeck switch back      # leave the preview and restore the anchor offline
+```
+
+`switch pr` downloads only the entry selected from the signed index, verifies every exact digest and
+size, then installs. Managed uses the managed preview path; Full uses the host transaction.
+`switch back` restores the anchor generation/selection and, for Full, the retained controller,
+units and recovery files. Replacing a preview keeps the original anchor. With no active preview,
+`switch back` falls back to rollback.
+
+## Entering and leaving a preview directly
 
 ```bash
 sudo zerodeckctl preview install \

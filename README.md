@@ -29,8 +29,9 @@
 
 ## Install on Steam Deck
 
-The official installer verifies the release before it asks for administrator access, reuses your
-existing `~/homebrew` plugins, and refuses to run on top of a running Decky install.
+The official installer verifies the release before it asks for administrator access and reuses your
+existing `~/homebrew` plugins. Stop Decky Loader before installing: both use `127.0.0.1:1337`, and
+the daemon refuses to bind while another process owns the port.
 
 1. **Switch to Desktop Mode:** press **STEAM**, open **Power**, choose **Switch to Desktop**.
 2. **Download `ZeroDeck-Install.desktop`** from the
@@ -120,8 +121,9 @@ Other guarantees:
 | Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
-**Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. The installer
-refuses to continue while Decky is active and leaves Decky's files untouched.
+**Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. Stop Decky
+before installing; the daemon refuses to bind while another process owns the port. The installer
+does not inspect or modify Decky's files.
 
 ## Everyday commands
 

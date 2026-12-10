@@ -17,7 +17,8 @@ device path.
   cancel, run `passwd` in Konsole and start again. ZeroDeck never creates or changes your password
   and never enables passwordless sudo.
 - **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing
-  ZeroDeck. The installer refuses to continue while Decky is active and never edits Decky's files.
+  ZeroDeck; the daemon refuses to bind while another process owns the port. The installer does not
+  inspect or modify Decky's files.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
   directory on install, update, rollback and uninstall. Back it up if it matters to you:
   `sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz`.

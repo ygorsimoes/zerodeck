@@ -1774,7 +1774,127 @@ fn replace_regex(text: &str, pattern: &str, replacement: &str) -> Result<String,
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_lists, parse_stable, python_version};
+    use super::{
+        CandidateOptions, compact_lists, compute_plan, parse_stable, python_version,
+        verify_candidate, verify_postconditions,
+    };
+    use crate::Error;
+    use crate::github::Gh;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("zerodeck-release-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_gh(temp: &Temp, release: &str, channel: &str) -> Gh {
+        let path = temp.0.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$1" != "api" ]; then exit 1; fi
+endpoint="$2"
+case "$endpoint" in
+  *"contents/stable.json?ref=channels") printf '%s' '{channel}' ;;
+  *"contents/testing.json?ref=channels") printf '%s' '{channel}' ;;
+  *"releases/1") printf '%s' '{release}' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        std::fs::write(&path, script).expect("fake gh");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        Gh::new(path.display().to_string(), "ygorsimoes/zerodeck")
+    }
+
+    #[test]
+    fn postconditions_reject_a_published_release_that_is_not_immutable() {
+        let temp = Temp::new("postconditions");
+        let draft = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3","draft":true,"immutable":false,"assets":[]}"#,
+            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+        );
+        assert!(matches!(
+            verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").expect_err("draft"),
+            Error::Release(_)
+        ));
+        let published = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":false,"assets":[]}"#,
+            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+        );
+        assert!(verify_postconditions(&published, "release", "v1.2.3", 1, "stable").is_err());
+        let immutable = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":true,"assets":[]}"#,
+            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+        );
+        assert!(verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable").is_ok());
+    }
+
+    #[test]
+    fn postconditions_prepare_requires_candidate_and_beta_channel() {
+        let temp = Temp::new("prepare-postconditions");
+        let draft = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3","draft":true,"immutable":false,"assets":[{"id":2,"name":"candidate.json"}]}"#,
+            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+        );
+        assert!(verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").is_ok());
+        let beta = fake_gh(
+            &temp,
+            r#"{"id":1,"tag_name":"v1.2.3-beta.1","draft":false,"immutable":true,"assets":[]}"#,
+            r#"{"target":"v1.2.3-beta.1/manual.tar.gz"}"#,
+        );
+        assert!(verify_postconditions(&beta, "release", "v1.2.3-beta.1", 1, "beta").is_ok());
+    }
+
+    #[test]
+    fn candidate_rejects_unknown_operations_before_any_network_read() {
+        let options = CandidateOptions {
+            root: std::path::PathBuf::from("."),
+            tag: "v1.2.3".to_owned(),
+            release_id: None,
+            source_sha: "a".repeat(40),
+            channel: "nightly".to_owned(),
+            operation: "release".to_owned(),
+            work_dir: std::path::PathBuf::from("."),
+        };
+        let gh = Gh::new("definitely-not-gh", "o/r");
+        assert!(matches!(
+            verify_candidate(&gh, &options).expect_err("channel"),
+            Error::Release(_)
+        ));
+    }
+
+    #[test]
+    fn plan_rejects_an_invalid_channel_and_short_source_before_git() {
+        let temp = Temp::new("plan");
+        let gh = Gh::new("definitely-not-gh", "o/r");
+        assert!(matches!(
+            compute_plan(&gh, &temp.0, "nightly", &"a".repeat(40), "main", None)
+                .expect_err("channel"),
+            Error::Release(_)
+        ));
+        assert!(matches!(
+            compute_plan(&gh, Path::new("."), "stable", "short", "main", None).expect_err("sha"),
+            Error::Release(_)
+        ));
+    }
 
     #[test]
     fn parses_stable_versions_only() {

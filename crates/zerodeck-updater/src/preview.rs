@@ -356,13 +356,13 @@ pub fn verify_preview_index(
     Ok(index)
 }
 
-/// Selects the newest non-revoked index entry for `pr`.
+/// Selects the newest non-revoked, unexpired index entry for `pr` at `now`.
 #[must_use]
-pub fn select_preview(index: &PreviewIndex, pr: u64) -> Option<&PreviewIndexEntry> {
+pub fn select_preview(index: &PreviewIndex, pr: u64, now: u64) -> Option<&PreviewIndexEntry> {
     index
         .entries
         .iter()
-        .filter(|entry| entry.pr == pr)
+        .filter(|entry| entry.pr == pr && entry.expires > now)
         .filter(|entry| {
             !index
                 .revocations
@@ -655,13 +655,22 @@ mod tests {
         let signature = format!("{}\n", hex::encode(signing.sign(&document).to_bytes()));
         let verified =
             verify_preview_index(&document, signature.as_bytes(), &keys, 7, now).expect("verified");
-        assert_eq!(select_preview(&verified, 7), Some(&entry));
+        assert_eq!(select_preview(&verified, 7, now), Some(&entry));
         assert!(verify_preview_index(&document, signature.as_bytes(), &keys, 8, now).is_err());
         let mut revoked = index.clone();
         revoked.revocations = vec![format!("7/{}", entry.digest)];
         let document = serde_json::to_vec_pretty(&revoked).expect("json");
         let signature = format!("{}\n", hex::encode(signing.sign(&document).to_bytes()));
-        assert!(verify_preview_index(&document, signature.as_bytes(), &keys, 7, now).is_err());
+        let verified = verify_preview_index(&document, signature.as_bytes(), &keys, 7, now)
+            .expect("a published revocation remains a valid signed index");
+        assert_eq!(select_preview(&verified, 7, now), None);
+        let mut expired_entry = index.clone();
+        expired_entry.entries[0].expires = now;
+        let document = serde_json::to_vec_pretty(&expired_entry).expect("json");
+        let signature = format!("{}\n", hex::encode(signing.sign(&document).to_bytes()));
+        let verified = verify_preview_index(&document, signature.as_bytes(), &keys, 7, now)
+            .expect("aged entries remain in the signed history");
+        assert_eq!(select_preview(&verified, 7, now), None);
         let mut expired = index;
         expired.expires = now;
         let document = serde_json::to_vec_pretty(&expired).expect("json");

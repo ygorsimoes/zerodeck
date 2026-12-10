@@ -7,9 +7,16 @@ use serde_json::Value;
 use crate::Error;
 use crate::github::Gh;
 use crate::preview::{
-    DescriptorInput, PreviewIndex, index_entry, upsert_entry, write_signed_index,
+    DescriptorInput, PreviewIndex, index_entry, upsert_entry, verify_descriptor_with_key,
+    verify_index_with_key, write_signed_index,
 };
 use crate::util::{read_json, sha256_file, write_json};
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// Inputs for `preview prepare`.
 #[derive(Debug, Clone)]
@@ -73,22 +80,22 @@ pub fn prepare(options: &PreviewPrepareOptions) -> Result<PreviewPrepareOutcome,
     })
 }
 
-/// Revokes one `pr/digest` entry and writes the signed index with a new sequence.
+/// Revokes one `pr/digest` entry after verifying the existing signed index.
 pub fn revoke(
-    index: &PreviewIndex,
+    index: &Path,
     pr: u64,
     digest: &str,
     key: &Path,
     output: &Path,
     sequence: u64,
 ) -> Result<bool, Error> {
-    let mut next = index.clone();
+    let mut next = verify_index_with_key(index, key)?;
     let revocation = format!("{pr}/{digest}");
     if next.revocations.contains(&revocation) {
         return Ok(false);
     }
     next.revocations.push(revocation);
-    next.sequence = next.sequence.max(sequence);
+    next.sequence = next.sequence.saturating_add(1).max(sequence);
     write_signed_index(&next, key, output)?;
     Ok(true)
 }
@@ -107,23 +114,26 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
             options.tag
         )));
     }
-    let descriptor_value: Value = read_json(&options.descriptor)?;
-    let pr = descriptor_value
-        .get("pr")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| Error::Preview("descriptor has no PR".to_owned()))?;
-    let tested_sha = descriptor_value
-        .get("tested_sha")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let scope = descriptor_value
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let expires = descriptor_value
-        .get("expires")
-        .and_then(Value::as_u64)
-        .unwrap_or(options.expires);
+    let parsed = verify_descriptor_with_key(
+        &options.descriptor,
+        &options.signature,
+        &options.key,
+        now_seconds(),
+    )?;
+    let expected_tag = format!(
+        "preview-pr-{}-run-{}-attempt-{}",
+        parsed.pr, parsed.run_id, parsed.run_attempt
+    );
+    if expected_tag != options.tag {
+        return Err(Error::Preview(format!(
+            "descriptor names tag {expected_tag}, not {}",
+            options.tag
+        )));
+    }
+    let pr = parsed.pr;
+    let tested_sha = parsed.tested_sha.clone();
+    let scope = parsed.scope.as_str();
+    let expires = parsed.expires.max(options.expires);
     let mut files = vec![options.descriptor.clone(), options.signature.clone()];
     files.extend(options.assets.iter().cloned());
     let mut release = match options.release_id {
@@ -214,7 +224,7 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
         }
     }
     let mut index: PreviewIndex = match &options.index {
-        Some(path) if path.is_file() => read_json(path)?,
+        Some(path) if path.is_file() => verify_index_with_key(path, &options.key)?,
         _ => PreviewIndex {
             schema: zerodeck_protocol::PREVIEW_INDEX_SCHEMA,
             sequence: 0,
@@ -223,7 +233,6 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
             entries: Vec::new(),
         },
     };
-    let parsed: zerodeck_protocol::PreviewDescriptor = serde_json::from_value(descriptor_value)?;
     let managed_name = parsed.assets.as_ref().map_or_else(
         || {
             files
@@ -249,7 +258,8 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
     );
-    let changed = upsert_entry(&mut index, entry, options.sequence, expires);
+    let sequence = index.sequence.saturating_add(1).max(options.sequence);
+    let changed = upsert_entry(&mut index, entry, sequence, expires);
     write_signed_index(&index, &options.key, &options.output_index)?;
     Ok(PreviewPublishOutcome {
         tag: options.tag.clone(),

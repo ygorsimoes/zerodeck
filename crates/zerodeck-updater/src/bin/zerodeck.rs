@@ -65,6 +65,9 @@ enum CommandKind {
     Switch {
         #[arg(required = true, num_args = 1..=2)]
         target: Vec<String>,
+        /// Require a PR preview to have full scope.
+        #[arg(long)]
+        full: bool,
     },
     /// Restore the retained rollback generation.
     Rollback,
@@ -214,7 +217,7 @@ fn supports_offline(command: &CommandKind) -> bool {
         | CommandKind::Logs { .. }
         | CommandKind::Rollback
         | CommandKind::Completions { .. } => true,
-        CommandKind::Switch { target } => target.as_slice() == ["back"],
+        CommandKind::Switch { target, .. } => target.as_slice() == ["back"],
         _ => false,
     }
 }
@@ -310,10 +313,13 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 args.extend(["--channel".to_owned(), channel.clone()]);
             }
         }
-        CommandKind::Switch { target } => {
+        CommandKind::Switch { target, full } => {
             args.push("switch".to_owned());
             args.extend(target.iter().cloned());
             args.push("--start".to_owned());
+            if *full {
+                args.push("--full".to_owned());
+            }
         }
         CommandKind::Rollback => args.push("rollback".to_owned()),
         CommandKind::Repair => return repair(cli),

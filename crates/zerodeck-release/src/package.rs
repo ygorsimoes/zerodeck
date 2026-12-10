@@ -244,6 +244,25 @@ fn stage_manual_tree(
         &root.join("deploy/update/trusted-root.json"),
         &stage.join("trusted-root.json"),
     )?;
+    let preview_root = root.join("deploy/update/preview-root.json");
+    if preview_root.is_file() {
+        copy_file(&preview_root, &stage.join("preview-root.json"))?;
+    } else if let Ok(key) = std::env::var("ZERODECK_PREVIEW_PUBLIC_KEY") {
+        let key = key.trim();
+        let valid = key.len() == 64
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !valid {
+            return Err(Error::Package(
+                "ZERODECK_PREVIEW_PUBLIC_KEY must be a 64-character lowercase hex key".to_owned(),
+            ));
+        }
+        write_bytes(
+            &stage.join("preview-root.json"),
+            format!("{{\"schema\":1,\"keys\":[\"{key}\"]}}\n").as_bytes(),
+        )?;
+    }
     copy_file(
         &root.join("deploy/update/ARCHIVE-README.md.in"),
         &stage.join("README.md"),

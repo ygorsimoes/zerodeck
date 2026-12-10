@@ -705,3 +705,82 @@ fn now() -> Result<u64, Error> {
 pub fn read_descriptor(path: &Path) -> Result<InstallDescriptor, Error> {
     crate::util::read_json(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{select_beta, select_stable, sign_document};
+    use crate::github::Release;
+    use std::path::Path;
+
+    fn key(path: &Path) {
+        use base64::Engine as _;
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let der = signing.to_pkcs8_der().expect("der");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        std::fs::write(path, pem).expect("key");
+    }
+
+    #[test]
+    fn signing_a_document_produces_a_verifiable_detached_signature() {
+        use ed25519_dalek::Verifier as _;
+        let temp =
+            std::env::temp_dir().join(format!("zerodeck-channel-sign-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let document = temp.join("stable.json");
+        std::fs::write(&document, br#"{"schema":1,"channel":"stable"}"#).expect("document");
+        let signature_path = sign_document(&document, &key_path).expect("sign");
+        let signature = std::fs::read_to_string(&signature_path).expect("signature");
+        let signature = hex::decode(signature.trim()).expect("hex");
+        let signature: [u8; 64] = signature.try_into().expect("64 bytes");
+        let signature = ed25519_dalek::Signature::from_bytes(&signature);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        signing
+            .verifying_key()
+            .verify(&std::fs::read(&document).expect("document"), &signature)
+            .expect("verified");
+        let mut tampered = std::fs::read(&document).expect("document");
+        tampered.push(b' ');
+        assert!(
+            signing
+                .verifying_key()
+                .verify(&tampered, &signature)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    fn release(tag: &str, draft: bool, prerelease: bool) -> Release {
+        Release {
+            id: 1,
+            tag_name: tag.to_owned(),
+            draft,
+            prerelease,
+            immutable: true,
+            target_commitish: String::new(),
+            body: String::new(),
+            upload_url: String::new(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn channel_selection_ignores_drafts_and_orders_versions() {
+        let releases = vec![
+            release("v1.0.0", false, false),
+            release("v2.0.0", true, false),
+            release("v1.5.0", false, false),
+            release("v1.6.0-beta.1", false, true),
+        ];
+        assert_eq!(select_stable(&releases), vec!["v1.5.0", "v1.0.0"]);
+        assert_eq!(select_beta(&releases).as_deref(), Some("v1.6.0-beta.1"));
+    }
+}

@@ -888,8 +888,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             output_index,
             sequence,
         } => {
-            let index: zerodeck_release::PreviewIndex =
-                serde_json::from_slice(&std::fs::read(&index)?)?;
             let changed = zerodeck_release::revoke_preview(
                 &index,
                 pr,

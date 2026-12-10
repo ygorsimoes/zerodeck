@@ -427,3 +427,138 @@ pub fn render_body(input: &Path, assets: Option<&Path>, output: &Path) -> Result
     write_bytes(output, rendered.trim_end().as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{asset_names, asset_table, render_body, validate_dist};
+    use crate::util::sha256_file;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("zerodeck-publish-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn asset_table_requires_every_published_asset() {
+        let temp = Temp::new("assets");
+        let tag = "v1.2.3";
+        let names = asset_names(tag);
+        for name in &names {
+            if name == "SHA256SUMS.txt" {
+                continue;
+            }
+            std::fs::write(temp.0.join(name), name.as_bytes()).expect("asset");
+        }
+        let table = asset_table(&temp.0, tag).expect("table");
+        for name in names
+            .iter()
+            .filter(|name| name.as_str() != "candidate.json" && name.as_str() != "SHA256SUMS.txt")
+        {
+            assert!(table.contains_key(name), "missing {name}");
+        }
+        let missing = Temp::new("missing");
+        std::fs::write(missing.0.join("zerodeck-v1.2.3-linux-x86_64.tar.gz"), b"x").expect("asset");
+        assert!(asset_table(&missing.0, tag).is_err());
+    }
+
+    fn complete_dist(temp: &Temp, tag: &str) -> Vec<String> {
+        let names = asset_names(tag);
+        for name in &names {
+            std::fs::write(temp.0.join(name), name.as_bytes()).expect("asset");
+        }
+        let install = sha256_file(&temp.0.join("install.sh")).expect("install");
+        std::fs::write(
+            temp.0.join("install.sh.sha256"),
+            format!("{install}  install.sh\n"),
+        )
+        .expect("install checksum");
+        let mut sums = String::new();
+        for name in names
+            .iter()
+            .filter(|name| name.as_str() != "SHA256SUMS.txt" && name.as_str() != "candidate.json")
+        {
+            let digest = sha256_file(&temp.0.join(name)).expect("digest");
+            writeln!(sums, "{digest}  {name}").expect("write");
+        }
+        std::fs::write(temp.0.join("SHA256SUMS.txt"), sums).expect("sums");
+        let mut table = serde_json::Map::new();
+        for name in &names {
+            table.insert(
+                name.clone(),
+                serde_json::json!({"size": 1, "sha256": "0".repeat(64)}),
+            );
+        }
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "tag": tag,
+            "releaseId": 1,
+            "assets": table,
+        });
+        std::fs::write(
+            temp.0.join("candidate.json"),
+            serde_json::to_vec(&manifest).expect("candidate"),
+        )
+        .expect("candidate");
+        names
+    }
+
+    #[test]
+    fn publish_preflight_rejects_tampered_bytes_and_a_mismatched_candidate() {
+        let temp = Temp::new("preflight");
+        let tag = "v1.2.3";
+        let names = complete_dist(&temp, tag);
+        validate_dist(&temp.0, tag, 1, &names).expect("complete dist");
+        std::fs::write(temp.0.join("install.sh"), b"changed").expect("tamper");
+        assert!(validate_dist(&temp.0, tag, 1, &names).is_err());
+        let temp = Temp::new("candidate-mismatch");
+        let names = complete_dist(&temp, tag);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(temp.0.join("candidate.json")).expect("read"))
+                .expect("json");
+        manifest["releaseId"] = serde_json::json!(2);
+        std::fs::write(
+            temp.0.join("candidate.json"),
+            serde_json::to_vec(&manifest).expect("candidate"),
+        )
+        .expect("candidate");
+        assert!(validate_dist(&temp.0, tag, 1, &names).is_err());
+    }
+
+    #[test]
+    fn body_rendering_uses_the_exact_asset_table() {
+        let temp = Temp::new("body");
+        let input = temp.0.join("body.md");
+        std::fs::write(&input, "# ZeroDeck\n\n<!-- zerodeck-assets -->\n").expect("body");
+        let assets = temp.0.join("assets.json");
+        std::fs::write(&assets, br#"{"example.tar.gz":{"size":3,"sha256":"abc"}}"#)
+            .expect("assets");
+        let output = temp.0.join("out.md");
+        render_body(&input, Some(&assets), &output).expect("render");
+        let rendered = std::fs::read_to_string(output).expect("read");
+        assert!(
+            rendered.contains("| `example.tar.gz` | 3 | `abc` |"),
+            "{rendered}"
+        );
+        let fallback = temp.0.join("fallback.md");
+        render_body(&input, None, &fallback).expect("fallback");
+        assert!(
+            std::fs::read_to_string(fallback)
+                .expect("read")
+                .contains("_Assets are attached by CI._")
+        );
+    }
+}

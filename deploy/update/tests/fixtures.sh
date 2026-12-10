@@ -407,6 +407,10 @@ fixture_release_assets() {
 
     printf '#!/usr/bin/env bash\nexit 0\n' >"${manual}/bin/zerodeckd"
     fixture_fake_controller "${manual}/bin/zerodeckctl"
+    for helper in zerodeck-install zerodeck-recover zerodeck; do
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${manual}/bin/${helper}"
+        chmod 0755 "${manual}/bin/${helper}"
+    done
     printf '# fixture\n' >"${manual}/python/zerodeck_py_host/__init__.py"
     printf 'export default {};\n' >"${manual}/frontend/index.js"
     cp "${FIXTURE_REPO_ROOT}/deploy/systemd/"*.service \

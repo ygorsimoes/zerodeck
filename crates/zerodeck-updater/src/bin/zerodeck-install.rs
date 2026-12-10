@@ -475,59 +475,44 @@ fn install_plan_assets(
             "the verified manual archive has no bin/zerodeck-install".to_owned(),
         ));
     }
-    let mut command = if options.no_sudo || zerodeck_platform::current_process_identity().euid == 0
-    {
-        ProcessCommand::new(&helper)
-    } else {
-        let mut command = ProcessCommand::new("sudo");
-        command.arg("--preserve-env=ZERODECK_UPDATE_METADATA_URL,ZERODECK_UPDATE_TARGETS_URL");
-        command.arg(&helper);
-        command
-    };
-    command
-        .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
-        .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
-        .arg("host")
-        .arg("--package")
-        .arg(&manual_path)
-        .arg("--sha256")
-        .arg(&manual_digest)
-        .arg("--generation")
-        .arg(&managed_path)
-        .arg("--generation-sha256")
-        .arg(&managed_digest)
-        .arg("--root")
-        .arg(&options.root)
-        .arg("--controller-root")
-        .arg(&options.controller_root)
-        .arg("--systemd-dir")
-        .arg(&options.systemd_dir)
-        .arg("--config-dir")
-        .arg(&options.config_dir)
-        .arg("--keep-list-dir")
-        .arg(&options.keep_list_dir)
-        .arg("--data-dir")
-        .arg(&options.data_dir)
-        .arg("--ready-url")
-        .arg(&options.ready_url)
-        .arg("--systemctl")
-        .arg(&options.systemctl)
-        .arg("--start")
-        .arg("--expected-version")
-        .arg(plan.version.to_string())
-        .arg("--expected-build-id")
-        .arg(&plan.build_id);
-    // An existing installation must always enter conversion mode; only the upgrade path may
-    // retain the previous generation as a rollback target.
+    let helper_digest = sha256_file(&helper)?;
+    let mut args = vec![
+        "host".to_owned(),
+        "--package".to_owned(),
+        manual_path.display().to_string(),
+        "--sha256".to_owned(),
+        manual_digest.clone(),
+        "--generation".to_owned(),
+        managed_path.display().to_string(),
+        "--generation-sha256".to_owned(),
+        managed_digest.clone(),
+        "--root".to_owned(),
+        options.root.display().to_string(),
+        "--controller-root".to_owned(),
+        options.controller_root.display().to_string(),
+        "--systemd-dir".to_owned(),
+        options.systemd_dir.display().to_string(),
+        "--config-dir".to_owned(),
+        options.config_dir.display().to_string(),
+        "--keep-list-dir".to_owned(),
+        options.keep_list_dir.display().to_string(),
+        "--data-dir".to_owned(),
+        options.data_dir.display().to_string(),
+        "--ready-url".to_owned(),
+        options.ready_url.clone(),
+        "--systemctl".to_owned(),
+        options.systemctl.display().to_string(),
+        "--start".to_owned(),
+        "--expected-version".to_owned(),
+        plan.version.to_string(),
+        "--expected-build-id".to_owned(),
+        plan.build_id.clone(),
+    ];
     if options.force_reinstall || installed_existing(options) {
-        command.arg("--convert-existing-zerodeck");
+        args.push("--convert-existing-zerodeck".to_owned());
     }
-    let output = command
-        .output()
-        .map_err(|source| UpdateError::ExternalCommand {
-            program: helper.display().to_string(),
-            status: source.to_string(),
-        })?;
+    let command = privileged_helper(&helper, &helper_digest, options, &args)?;
+    let output = command;
     if !output.status.success() {
         return Err(UpdateError::InstallRejected(format!(
             "host transaction failed: {}",
@@ -610,7 +595,7 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         ProcessCommand::new(&controller)
     } else {
         let mut command = ProcessCommand::new("sudo");
-        command.arg("--preserve-env=ZERODECK_PREVIEW_REQUIRE_FULL");
+
         command.arg(&controller);
         command
     };
@@ -621,7 +606,7 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         .arg(options.controller_root.join("bin/zerodeckctl"))
         .args(["switch", "pr", &pr.to_string()]);
     if options.full {
-        command.env("ZERODECK_PREVIEW_REQUIRE_FULL", "1");
+        command.arg("--full");
     }
     let output = command
         .output()
@@ -636,6 +621,96 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn privileged_helper(
+    helper: &Path,
+    expected_digest: &str,
+    options: &InstallOptions,
+    args: &[String],
+) -> Result<std::process::Output, UpdateError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let privileged = !options.no_sudo && zerodeck_platform::current_process_identity().euid != 0;
+    if privileged {
+        // The helper is copied into a root-only directory and re-hashed there before it runs.
+        // A user-writable temp path can be swapped between verification and execution; a path
+        // owned by root with mode 0700 cannot.
+        let script = r#"
+set -eu
+dir=$(mktemp -d /run/zerodeck-install.XXXXXX)
+trap 'rm -rf "$dir"' EXIT
+cp -- "$1" "$dir/zerodeck-install"
+chmod 700 "$dir/zerodeck-install"
+echo "$2  $dir/zerodeck-install" | sha256sum -c - >/dev/null
+shift 2
+set +e
+"$dir/zerodeck-install" "$@"
+status=$?
+rm -rf "$dir"
+exit $status
+"#;
+        let mut command = ProcessCommand::new("sudo");
+        command
+            .arg("--preserve-env=ZERODECK_UPDATE_METADATA_URL,ZERODECK_UPDATE_TARGETS_URL")
+            .arg("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(helper)
+            .arg(expected_digest)
+            .args(args)
+            .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
+            .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
+            .output()
+            .map_err(|source| UpdateError::ExternalCommand {
+                program: "sudo".to_owned(),
+                status: source.to_string(),
+            })
+    } else {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
+            path: directory.clone(),
+            source,
+        })?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            UpdateError::Io {
+                path: directory.clone(),
+                source,
+            }
+        })?;
+        let staged = directory.join("zerodeck-install");
+        let result = (|| {
+            fs::copy(helper, &staged).map_err(|source| UpdateError::Io {
+                path: staged.clone(),
+                source,
+            })?;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                UpdateError::Io {
+                    path: staged.clone(),
+                    source,
+                }
+            })?;
+            let actual = sha256_file(&staged)?;
+            if actual != expected_digest {
+                return Err(UpdateError::InstallRejected(
+                    "the verified installer helper changed before root execution".to_owned(),
+                ));
+            }
+            ProcessCommand::new(&staged)
+                .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
+                .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
+                .args(args)
+                .output()
+                .map_err(|source| UpdateError::ExternalCommand {
+                    program: staged.display().to_string(),
+                    status: source.to_string(),
+                })
+        })();
+        let _ = fs::remove_dir_all(&directory);
+        result
+    }
 }
 
 fn print_install_plan(plan: &InstallPlan) {

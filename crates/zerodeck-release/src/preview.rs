@@ -1,6 +1,6 @@
 //! Signed preview index and descriptor helpers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -220,6 +220,124 @@ pub fn verify_signed_index(
     Ok(index)
 }
 
+fn read_signing_key(key: &Path) -> Result<ed25519_dalek::SigningKey, Error> {
+    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+    let pem = std::fs::read_to_string(key).map_err(|source| Error::Io {
+        path: key.to_path_buf(),
+        source,
+    })?;
+    let der = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<String>();
+    let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, der)
+        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
+    ed25519_dalek::SigningKey::from_pkcs8_der(&der)
+        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))
+}
+
+/// Builds a `{schema, keys}` trusted-root document from the publisher's signing key.
+pub fn keyring_from_signing_key(key: &Path) -> Result<Vec<u8>, Error> {
+    let signing = read_signing_key(key)?;
+    let public = signing.verifying_key().to_bytes();
+    Ok(format!(r#"{{"schema":1,"keys":["{}"]}}"#, hex::encode(public)).into_bytes())
+}
+
+/// Verifies a descriptor document with the detached signature produced by `sign_document`.
+pub fn verify_descriptor_with_key(
+    document: &Path,
+    signature: &Path,
+    key: &Path,
+    now: u64,
+) -> Result<PreviewDescriptor, Error> {
+    let document_bytes = std::fs::read(document).map_err(|source| Error::Io {
+        path: document.to_path_buf(),
+        source,
+    })?;
+    let signature_bytes = std::fs::read(signature).map_err(|source| Error::Io {
+        path: signature.to_path_buf(),
+        source,
+    })?;
+    let signing = read_signing_key(key)?;
+    let signature = hex::decode(String::from_utf8_lossy(&signature_bytes).trim())
+        .map_err(|error| Error::Preview(format!("invalid descriptor signature hex: {error}")))?;
+    let signature: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| Error::Preview("descriptor signature is not 64 bytes".to_owned()))?;
+    let signature = Signature::from_bytes(&signature);
+    if signing
+        .verifying_key()
+        .verify_strict(&document_bytes, &signature)
+        .is_err()
+    {
+        return Err(Error::Preview(
+            "the preview key does not verify the descriptor".to_owned(),
+        ));
+    }
+    let descriptor: PreviewDescriptor = serde_json::from_slice(&document_bytes)?;
+    if descriptor.schema != PREVIEW_DESCRIPTOR_SCHEMA_V2
+        && descriptor.schema != zerodeck_protocol::PREVIEW_DESCRIPTOR_SCHEMA_V1
+    {
+        return Err(Error::Preview(
+            "unsupported preview descriptor schema".to_owned(),
+        ));
+    }
+    if descriptor.pr == 0
+        || descriptor.run_id == 0
+        || descriptor.run_attempt == 0
+        || descriptor.artifact_id == 0
+        || descriptor.tested_sha.len() != 40
+        || descriptor.digest.len() != 64
+        || descriptor.size == 0
+        || descriptor.expires <= now
+        || descriptor.build_id.is_empty()
+    {
+        return Err(Error::Preview(
+            "preview descriptor identity is incomplete".to_owned(),
+        ));
+    }
+    if descriptor.scope == PreviewScope::Full && descriptor.assets.is_none() {
+        return Err(Error::Preview(
+            "full preview descriptor has no asset table".to_owned(),
+        ));
+    }
+    if let Some(assets) = &descriptor.assets {
+        for asset in [
+            &assets.managed,
+            &assets.manual,
+            &assets.installer,
+            &assets.recover,
+        ] {
+            if asset.name.is_empty()
+                || asset.name.contains('/')
+                || asset.digest.len() != 64
+                || asset.size == 0
+            {
+                return Err(Error::Preview(format!(
+                    "preview descriptor asset `{}` is invalid",
+                    asset.name
+                )));
+            }
+        }
+    }
+    Ok(descriptor)
+}
+
+/// Reads and verifies a signed preview index with the publisher's key.
+pub fn verify_index_with_key(index: &Path, key: &Path) -> Result<PreviewIndex, Error> {
+    let document = std::fs::read(index).map_err(|source| Error::Io {
+        path: index.to_path_buf(),
+        source,
+    })?;
+    let signature_path = PathBuf::from(format!("{}.sig", index.display()));
+    let signature = std::fs::read(&signature_path).map_err(|source| Error::Io {
+        path: signature_path,
+        source,
+    })?;
+    let keyring = keyring_from_signing_key(key)?;
+    verify_signed_index(&document, &signature, &keyring, 0, 0)
+}
+
 /// Builds an index entry from a descriptor.
 #[must_use]
 pub fn index_entry(
@@ -286,7 +404,7 @@ pub fn upsert_entry(
 mod tests {
     use super::{
         DescriptorInput, PreviewIndex, PreviewIndexEntry, PreviewScope, asset, units_digest,
-        upsert_entry, write_signed_index,
+        upsert_entry, verify_descriptor_with_key, verify_index_with_key, write_signed_index,
     };
     use crate::preview_publish::{PreviewPrepareOptions, prepare};
     use std::io::Write as _;
@@ -442,10 +560,104 @@ mod tests {
         assert!(index.validate(3, 1).is_err());
         let mut revoked = index.clone();
         revoked.revocations.push(format!("7/{}", "a".repeat(64)));
-        assert!(revoked.validate(0, 1).is_err());
+        assert!(revoked.validate(0, 1).is_ok());
         let mut expired = index;
         expired.expires = 1;
         assert!(expired.validate(0, 2).is_err());
+    }
+
+    #[test]
+    fn signed_index_and_descriptor_are_verified_before_merge() {
+        let temp = Temp::new("verify-before-merge");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let index = PreviewIndex {
+            schema: 1,
+            sequence: 3,
+            expires: 4_000_000_000,
+            revocations: vec![format!("7/{}", "a".repeat(64))],
+            entries: vec![entry(&"a".repeat(64))],
+        };
+        let output = temp.0.join("previews.json");
+        write_signed_index(&index, &key_path, &output).expect("write");
+        let verified = verify_index_with_key(&output, &key_path).expect("verified");
+        assert_eq!(verified, index);
+        let mut tampered = index.clone();
+        tampered.sequence = 4;
+        std::fs::write(&output, serde_json::to_vec(&tampered).expect("json")).expect("tamper");
+        assert!(verify_index_with_key(&output, &key_path).is_err());
+    }
+
+    #[test]
+    fn descriptor_signature_is_verified_before_publication() {
+        let temp = Temp::new("descriptor-verify");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let managed = temp.0.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let input = temp.0.join("input.json");
+        let descriptor = DescriptorInput {
+            pr: 7,
+            head_sha: "a".repeat(40),
+            tested_sha: "b".repeat(40),
+            base_sha: "c".repeat(40),
+            run_id: 42,
+            run_attempt: 1,
+            artifact_id: 9,
+            scope: PreviewScope::Managed,
+            version: "0.1.7".to_owned(),
+            build_id: "build".to_owned(),
+            managed: asset(&managed).expect("asset"),
+            manual: None,
+            installer: None,
+            recover: None,
+            units: None,
+            expires: 4_000_000_000,
+        };
+        std::fs::write(&input, serde_json::to_vec(&descriptor).expect("json")).expect("input");
+        let outcome = prepare(&PreviewPrepareOptions {
+            input,
+            key: key_path.clone(),
+            output: temp.0.join("descriptor.json"),
+        })
+        .expect("prepare");
+        let now = 1_800_000_000;
+        let verified =
+            verify_descriptor_with_key(&outcome.descriptor, &outcome.signature, &key_path, now)
+                .expect("verified");
+        assert_eq!(verified.pr, 7);
+        let mut tampered = std::fs::read(&outcome.descriptor).expect("read");
+        tampered.push(b' ');
+        std::fs::write(&outcome.descriptor, tampered).expect("tamper");
+        assert!(
+            verify_descriptor_with_key(&outcome.descriptor, &outcome.signature, &key_path, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn revoke_requires_the_verified_index_and_preserves_history() {
+        let temp = Temp::new("revoke");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let index = PreviewIndex {
+            schema: 1,
+            sequence: 3,
+            expires: 4_000_000_000,
+            revocations: Vec::new(),
+            entries: vec![entry(&"a".repeat(64))],
+        };
+        let path = temp.0.join("previews.json");
+        write_signed_index(&index, &key_path, &path).expect("write");
+        let output = temp.0.join("revoked.json");
+        assert!(
+            crate::preview_publish::revoke(&path, 7, &"a".repeat(64), &key_path, &output, 3,)
+                .expect("revoke")
+        );
+        let revoked = verify_index_with_key(&output, &key_path).expect("verified");
+        assert_eq!(revoked.sequence, 4);
+        assert_eq!(revoked.entries, index.entries);
+        assert_eq!(revoked.revocations, vec![format!("7/{}", "a".repeat(64))]);
     }
 
     #[test]

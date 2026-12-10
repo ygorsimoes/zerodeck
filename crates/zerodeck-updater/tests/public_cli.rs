@@ -185,6 +185,15 @@ fn upgrade_applies_once_with_start() {
 }
 
 #[test]
+fn switch_forwards_full_scope_flag() {
+    let fixture = Fixture::new("switch-full");
+    let output = fixture.output(&["switch", "pr", "7", "--full"]);
+    assert_success(&output);
+    let args = fixture.controller_args();
+    assert!(args.contains("switch\npr\n7\n--start\n--full\n"), "{args}");
+}
+
+#[test]
 fn uninstall_forwards_yes_only_when_requested() {
     let fixture = Fixture::new("uninstall");
     let output = fixture.output(&["uninstall"]);

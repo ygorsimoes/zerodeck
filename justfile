@@ -546,17 +546,47 @@ _test-qualification:
     }
     ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
     mkdir -p dist
+    rm -rf dist/lifecycle-scenarios
+    mkdir -p dist/lifecycle-scenarios
     ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
+        ZERODECK_LIFECYCLE_RESULT_DIR="$PWD/dist/lifecycle-scenarios" \
         cargo test -p zerodeck-updater --test lifecycle --locked -- \
         --ignored packaged_ --nocapture
     profile="${ZERODECK_LIFECYCLE_PROFILE:-full}"
-    if [[ "${profile}" == "pr" ]]; then
-        scenarios='["install","confirm","recovery","negative-identity"]'
-    else
-        scenarios='["install","confirm","baseline","upgrade","rollback","recovery","negative-identity"]'
-    fi
-    printf '{"suite":"lifecycle-v2","profile":"%s","scenarios":%s}\n' "${profile}" "${scenarios}" \
-        >dist/lifecycle-result.json
+    python3 - "${profile}" <<'PY'
+import json
+import pathlib
+import sys
+
+profile = sys.argv[1]
+required = {
+    "pr": {"install", "confirm", "recovery", "negative-identity"},
+    "full": {
+        "install",
+        "confirm",
+        "baseline",
+        "upgrade",
+        "rollback",
+        "recovery",
+        "negative-identity",
+    },
+}[profile]
+directory = pathlib.Path("dist/lifecycle-scenarios")
+reported = set()
+for path in directory.glob("*.json"):
+    document = json.loads(path.read_text())
+    if document.get("status") == "passed":
+        reported.add(document["scenario"])
+missing = required - reported
+if missing:
+    raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
+result = {
+    "suite": "lifecycle-v2",
+    "profile": profile,
+    "scenarios": sorted(reported),
+}
+pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
+PY
 
 [private]
 _test-recovery:

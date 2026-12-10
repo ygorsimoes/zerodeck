@@ -38,6 +38,9 @@ defaults:
 
 jobs:
   sign:
+    # Scheduled and workflow_call runs execute from protected main; a manual dispatch from a PR
+    # branch must not reach the signing environment.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-signing

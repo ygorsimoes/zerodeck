@@ -181,26 +181,32 @@ impl PreviewIndex {
         if self.expires <= now {
             return Err("preview index is expired".to_owned());
         }
-        let revoked = |pr: u64, digest: &str| {
-            self.revocations
-                .iter()
-                .any(|entry| entry == &format!("{pr}/{digest}"))
-        };
         let mut seen = std::collections::BTreeSet::new();
+        for revocation in &self.revocations {
+            let Some((pr, digest)) = revocation.split_once('/') else {
+                return Err(format!("invalid preview revocation `{revocation}`"));
+            };
+            let valid = pr.parse::<u64>().is_ok_and(|pr| pr > 0)
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if !valid {
+                return Err(format!("invalid preview revocation `{revocation}`"));
+            }
+        }
         for entry in &self.entries {
+            // Expired entries stay in the signed history; selection ignores them. Revoked
+            // entries stay too, so a revocation can be published without rewriting history.
             if entry.pr == 0
                 || entry.release_id == 0
                 || entry.tested_sha.len() != 40
                 || entry.digest.len() != 64
                 || entry.size == 0
-                || entry.expires <= now
                 || entry.tag.is_empty()
                 || entry.managed.is_empty()
             {
                 return Err(format!("invalid preview index entry for PR {}", entry.pr));
-            }
-            if revoked(entry.pr, &entry.digest) {
-                return Err(format!("preview PR {} is revoked", entry.pr));
             }
             if !seen.insert(format!("{}/{}", entry.pr, entry.digest)) {
                 return Err(format!("duplicate preview index entry for PR {}", entry.pr));

@@ -71,8 +71,22 @@ const UNITS: [&str; 5] = [
 ];
 
 /// Runs the host transaction.
-#[allow(clippy::too_many_lines)]
 pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, UpdateError> {
+    install_host_with(options, |_| Ok(()))
+}
+
+/// Runs the host transaction and applies `mutate` to the pending state before confirmation.
+///
+/// The callback runs after readiness succeeds and before the journal commit, so a preview session,
+/// selection or result recorded here commits atomically with the controller/unit/generation swap.
+#[allow(clippy::too_many_lines)]
+pub fn install_host_with<F>(
+    options: &HostInstallOptions,
+    mutate: F,
+) -> Result<HostInstallOutcome, UpdateError>
+where
+    F: FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError>,
+{
     let work = WorkDir::new()?;
     // Copy both archives into the private work directory while hashing the same descriptor. The
     // verified bytes, not a user-writable path, are what the transaction extracts.
@@ -169,6 +183,7 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
         &trusted_root,
         &generation,
         &state_path,
+        Some(Box::new(mutate)),
     );
     match result {
         Ok(()) => {
@@ -195,6 +210,8 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
 }
 
 #[allow(clippy::too_many_lines)]
+type StateMutation<'a> = Box<dyn FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError> + 'a>;
+
 fn install_files(
     options: &HostInstallOptions,
     store: &GenerationStore,
@@ -202,6 +219,7 @@ fn install_files(
     trusted_root: &Path,
     generation: &GenerationId,
     state_path: &Path,
+    mutate: Option<StateMutation<'_>>,
 ) -> Result<(), UpdateError> {
     let controller = options.controller_root.join("bin/zerodeckctl");
     let installer = options.controller_root.join("bin/zerodeck-install");
@@ -223,6 +241,14 @@ fn install_files(
         &options.config_dir.join("trusted-root.json"),
         0o644,
     )?;
+    let preview_root = wrapper.join("preview-root.json");
+    if preview_root.is_file() {
+        install_file(
+            &preview_root,
+            &options.config_dir.join("preview-root.json"),
+            0o644,
+        )?;
+    }
     write_update_env(options)?;
     fs::create_dir_all(&options.keep_list_dir).map_err(|source| UpdateError::Io {
         path: options.keep_list_dir.clone(),
@@ -288,6 +314,9 @@ fn install_files(
             .version()
             .clone(),
     });
+    if let Some(mutate) = mutate {
+        mutate(&mut persisted)?;
+    }
     state.write(&persisted)?;
     crate::bootstrap::confirm_bootstrap_locked(store, store.root())?;
     BootRecoveryMarker::record(store)?;
@@ -354,6 +383,7 @@ fn journal_paths(
         options.controller_root.join("bin/zerodeck-recover"),
         options.config_dir.join("trusted-root.json"),
         options.config_dir.join("update.env"),
+        options.config_dir.join("preview-root.json"),
         options.keep_list_dir.join("zerodeck.conf"),
     ];
     if !destination_existed {

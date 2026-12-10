@@ -50,7 +50,7 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
-pub use host::{HostInstallOptions, HostInstallOutcome, install_host};
+pub use host::{HostInstallOptions, HostInstallOutcome, install_host, install_host_with};
 pub use install_manifest::{
     EXACT_INSTALL_DESCRIPTOR_SCHEMA, ExactInstallDescriptor, INSTALL_MANIFEST_SCHEMA, InstallAsset,
     InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES, MAX_INSTALL_MANIFEST_BYTES,

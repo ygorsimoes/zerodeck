@@ -639,8 +639,49 @@ fn clone_managed(
     (path, sha256(&bytes))
 }
 
+fn record_scenario(name: &str) {
+    let Some(directory) = std::env::var("ZERODECK_LIFECYCLE_RESULT_DIR").ok() else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    fs::create_dir_all(&directory).expect("scenario dir");
+    fs::write(
+        directory.join(format!("{name}.json")),
+        format!("{{\"scenario\":\"{name}\",\"status\":\"passed\"}}\n"),
+    )
+    .expect("scenario result");
+}
+
 fn daemon_pid(temp: &Temp) -> PathBuf {
     temp.0.join("systemctl-state/daemon.pid")
+}
+
+fn clone_manual(
+    temp: &Temp,
+    source: &Path,
+    label: &str,
+    version: &str,
+    build_id: &str,
+) -> (PathBuf, String) {
+    let root = temp.0.join(format!("manual-clone-{label}"));
+    extract_archive(source, &root);
+    let wrapper = fs::read_dir(&root)
+        .expect("manual root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("manual wrapper");
+    write_file(
+        &wrapper.join("release.json"),
+        &release_json(version, build_id),
+        0o644,
+    );
+    let bytes = archive(&root, "");
+    let path = temp
+        .0
+        .join(format!("zerodeck-v{version}-{label}-linux-x86_64.tar.gz"));
+    fs::write(&path, &bytes).expect("write manual clone");
+    (path, sha256(&bytes))
 }
 
 fn systemctl_log(temp: &Temp) -> String {
@@ -1094,6 +1135,8 @@ fn packaged_release_installs_and_confirms() {
             "systemctl log missing {expected}:\n{log}"
         );
     }
+    record_scenario("install");
+    record_scenario("confirm");
 }
 
 #[test]
@@ -1102,22 +1145,15 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
     require_qualification_platform();
     let manual = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANUAL").expect("manual"));
     let managed = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANAGED").expect("managed"));
-    let expected_manual = expected_digest("ZERODECK_LIFECYCLE_MANUAL_SHA256");
-    let expected_managed = expected_digest("ZERODECK_LIFECYCLE_MANAGED_SHA256");
     let temp = Temp::new("mismatch");
-    let (version, build_id) = release_identity(&managed, &temp.0.join("release"));
-    let daemon = daemon_bin();
-    let manual_dir = temp.0.join("manual");
-    extract_archive(&manual, &manual_dir);
-    let wrapper = fs::read_dir(&manual_dir)
-        .expect("manual root")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.is_dir())
-        .expect("wrapper");
-    let wrong = package_managed(&temp, &daemon, "9.9.9", "wrong-build");
-    let wrong_generation = temp.0.join("running-generation");
-    extract_archive(&wrong.0, &wrong_generation);
+    let generation = temp.0.join("packaged-generation");
+    extract_archive(&managed, &generation);
+    // Both archives agree on a forged identity, so the transaction reaches the daemon. The
+    // packaged binary reports its real build id, which cannot match the forged descriptor.
+    let (wrong_manual, wrong_manual_digest) =
+        clone_manual(&temp, &manual, "wrong", "0.0.1-test", "wrong-build");
+    let (wrong_managed, wrong_managed_digest) =
+        clone_managed(&temp, &generation, "wrong", "0.0.1-test", "wrong-build");
     let port = free_port();
     let systemctl = fake_systemctl(
         &temp,
@@ -1125,49 +1161,24 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
         port,
         &temp.0.join("install/home/deck/homebrew"),
     );
-    let running = Daemon::start(
-        &wrong_generation,
-        temp.0.join("home/deck/homebrew").as_path(),
+    let output = run_host(
+        Path::new(env!("CARGO_BIN_EXE_zerodeck-install")),
+        &wrong_manual,
+        &wrong_manual_digest,
+        &wrong_managed,
+        &wrong_managed_digest,
+        &temp,
+        &systemctl,
         port,
-        &temp.0.join("daemon.log"),
-        Some(&daemon_pid(&temp)),
+        false,
     );
-    let output = Command::new(wrapper.join("bin/zerodeck-install"))
-        .arg("host")
-        .arg("--package")
-        .arg(&manual)
-        .arg("--sha256")
-        .arg(&expected_manual)
-        .arg("--generation")
-        .arg(&wrong.0)
-        .arg("--generation-sha256")
-        .arg(&wrong.1)
-        .arg("--root")
-        .arg(temp.0.join("install/var/lib/zerodeck"))
-        .arg("--controller-root")
-        .arg(temp.0.join("install/usr/local/lib/zerodeck"))
-        .arg("--systemd-dir")
-        .arg(temp.0.join("install/etc/systemd/system"))
-        .arg("--config-dir")
-        .arg(temp.0.join("install/etc/zerodeck"))
-        .arg("--keep-list-dir")
-        .arg(temp.0.join("install/etc/atomic-update.conf.d"))
-        .arg("--data-dir")
-        .arg(temp.0.join("install/home/deck/homebrew"))
-        .arg("--ready-url")
-        .arg(format!("http://127.0.0.1:{port}"))
-        .arg("--systemctl")
-        .arg(&systemctl)
-        .arg("--start")
-        .env("FAKE_SYSTEMCTL_STATE", temp.0.join("systemctl-state"))
-        .env("FAKE_SYSTEMCTL_LOG", temp.0.join("systemctl.log"))
-        .output()
-        .expect("run bootstrap");
     assert!(
         !output.status.success(),
         "bootstrap accepted a mismatched readiness identity"
     );
-    let _ = (version, build_id, expected_managed, running);
+    let root = install_root(&temp);
+    assert!(!root.join("current").exists(), "current was left switched");
+    record_scenario("negative-identity");
 }
 
 #[test]
@@ -1222,13 +1233,8 @@ fn packaged_release_upgrades_and_rolls_back() {
     baseline.assert_identity(&version, &build_id);
     drop(baseline);
 
-    let (manual_b, manual_digest_b) = package_manual(
-        &temp,
-        Path::new(env!("CARGO_BIN_EXE_zerodeckctl")),
-        &daemon_bin(),
-        "0.0.1-test",
-        "test-build-2",
-    );
+    let (manual_b, manual_digest_b) =
+        clone_manual(&temp, &manual, "b", "0.0.1-test", "test-build-2");
     let (managed_b, managed_digest_b) =
         clone_managed(&temp, &generation, "b", "0.0.1-test", "test-build-2");
     let generation_b = temp.0.join("running-candidate");
@@ -1301,6 +1307,9 @@ fn packaged_release_upgrades_and_rolls_back() {
         serde_json::from_slice(&fs::read(root.join("state/update.json")).expect("state"))
             .expect("json");
     assert_eq!(state["confirmed"]["generation"], expected_managed);
+    record_scenario("baseline");
+    record_scenario("upgrade");
+    record_scenario("rollback");
 }
 
 #[test]
@@ -1312,9 +1321,6 @@ fn packaged_release_recovers_an_interrupted_bootstrap() {
     let expected_manual = expected_digest("ZERODECK_LIFECYCLE_MANUAL_SHA256");
     let expected_managed = expected_digest("ZERODECK_LIFECYCLE_MANAGED_SHA256");
     let temp = Temp::new("recovery");
-    let (version, build_id) = release_identity(&managed, &temp.0.join("release"));
-    let generation = temp.0.join("running-generation");
-    extract_archive(&managed, &generation);
     let manual_root = temp.0.join("manual-extract");
     extract_archive(&manual, &manual_root);
     let wrapper = fs::read_dir(&manual_root)
@@ -1330,44 +1336,75 @@ fn packaged_release_recovers_an_interrupted_bootstrap() {
         port,
         &temp.0.join("install/home/deck/homebrew"),
     );
-    let running = Daemon::start(
-        &generation,
-        temp.0.join("home/deck/homebrew").as_path(),
-        port,
-        &temp.0.join("daemon.log"),
-        Some(&daemon_pid(&temp)),
-    );
-    let output = run_host(
-        &wrapper.join("bin/zerodeck-install"),
-        &manual,
-        &expected_manual,
-        &managed,
-        &expected_managed,
-        &temp,
-        &systemctl,
-        port,
-        false,
-    );
-    assert_bootstrap_ok(&output);
-    running.assert_identity(&version, &build_id);
-
     let root = install_root(&temp);
-    let controller = controller_path(&temp);
-    assert!(controller.is_file(), "controller was not installed");
-    let status = Command::new(&controller)
+    let status = Command::new(wrapper.join("bin/zerodeck-install"))
+        .arg("host")
+        .arg("--package")
+        .arg(&manual)
+        .arg("--sha256")
+        .arg(&expected_manual)
+        .arg("--generation")
+        .arg(&managed)
+        .arg("--generation-sha256")
+        .arg(&expected_managed)
         .arg("--root")
         .arg(&root)
-        .arg("recover-boot")
+        .arg("--controller-root")
+        .arg(temp.0.join("install/usr/local/lib/zerodeck"))
+        .arg("--systemd-dir")
+        .arg(temp.0.join("install/etc/systemd/system"))
+        .arg("--config-dir")
+        .arg(temp.0.join("install/etc/zerodeck"))
+        .arg("--keep-list-dir")
+        .arg(temp.0.join("install/etc/atomic-update.conf.d"))
+        .arg("--data-dir")
+        .arg(temp.0.join("install/home/deck/homebrew"))
+        .arg("--ready-url")
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg("--systemctl")
+        .arg(&systemctl)
+        .arg("--start")
+        .env("ZERODECK_BIN_DIR", temp.0.join("install/bin"))
+        .env("ZERODECK_HOST_TEST_PANIC_AFTER_PREPARE", "1")
+        .env("ZERODECK_ACTIVATION_TIMEOUT_SECS", "2")
+        .output()
+        .expect("run interrupted host install");
+    assert!(
+        !status.status.success(),
+        "the interrupted host install unexpectedly succeeded"
+    );
+    assert!(
+        zerodeck_updater::RecoveryJournal::read(&root)
+            .expect("journal")
+            .is_some(),
+        "the interrupted transaction left no recovery journal"
+    );
+    let recovered = Command::new(wrapper.join("bin/zerodeck-recover"))
+        .arg("--root")
+        .arg(&root)
         .output()
         .expect("recover");
     assert!(
-        status.status.success(),
-        "recover failed: {}",
-        String::from_utf8_lossy(&status.stderr)
+        recovered.status.success(),
+        "recovery failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
     );
-    let state: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("state/update.json")).expect("state"))
-            .expect("json");
-    assert!(state["pending"].is_null());
-    assert_eq!(state["confirmed"]["generation"], expected_managed);
+    assert!(!root.join("current").exists(), "recovery left current set");
+    assert!(
+        !root.join("state/update.json").exists(),
+        "recovery left a confirmed state"
+    );
+    assert!(
+        !temp
+            .0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeckctl")
+            .exists(),
+        "recovery left the controller installed"
+    );
+    assert!(
+        zerodeck_updater::RecoveryJournal::read(&root)
+            .expect("journal")
+            .is_none()
+    );
+    record_scenario("recovery");
 }

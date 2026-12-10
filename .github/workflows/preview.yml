@@ -41,12 +41,16 @@ defaults:
 
 jobs:
   publish:
+    # Secrets are available to this environment. A manual dispatch from a PR branch must never see
+    # them; only the protected main branch may publish a preview.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release-preview
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:

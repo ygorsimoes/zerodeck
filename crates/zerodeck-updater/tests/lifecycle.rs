@@ -946,6 +946,11 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
         !enabled.lines().any(|line| line == "zerodeck.service"),
         "failed transaction left the service enabled"
     );
+    let log = systemctl_log(&temp);
+    assert!(
+        log.lines().any(|line| line.starts_with("stop")),
+        "failed transaction did not stop the service it started:\n{log}"
+    );
 }
 
 #[test]

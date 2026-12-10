@@ -422,9 +422,9 @@ impl ServiceBefore {
     }
 
     fn restore(&self, options: &HostInstallOptions) {
-        if self.active {
-            let _ = systemctl(options, &["stop", "zerodeck.service"]);
-        }
+        // Stop whatever the failed transaction started, even on a fresh install where there was
+        // no previous active unit.
+        let _ = systemctl(options, &["stop", "zerodeck.service"]);
         if !self.enabled {
             let _ = systemctl(
                 options,

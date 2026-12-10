@@ -224,6 +224,7 @@ jobs:
           ZERODECK_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
           ZERODECK_EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
           ZERODECK_EXPECTED_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
+          ZERODECK_PREVIEW_PUBLIC_KEY: ${{ secrets.PREVIEW_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           docker pull "${IMAGE_REF}"

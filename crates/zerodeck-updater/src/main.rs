@@ -1196,7 +1196,14 @@ async fn run_switch_exact_inner(
         verify_exact_descriptor_files(&descriptor_path, &signature_path, keys, unix_now(), None)?;
     let installed = installed_release(&GenerationStore::new(root)?).map(|(version, _)| version);
     let free = free_disk_bytes(root)?;
-    let plan = plan_exact_install(&descriptor, installed.as_ref(), free, unix_now(), None)?;
+    let plan = plan_exact_install(
+        &descriptor,
+        installed.as_ref(),
+        free,
+        unix_now(),
+        None,
+        true,
+    )?;
     let manual = work.join(&plan.manual.name);
     let managed = work.join(&plan.managed.name);
     let asset_base =
@@ -3168,6 +3175,10 @@ async fn run_preview_leave(
         let channel = Channel::parse(channel)
             .ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
         let (store, state, service) = open_runtime(root)?;
+        let active = state.read()?.preview.clone();
+        let full_preview = active
+            .as_ref()
+            .is_some_and(|session| session.anchor_host_backup.is_some());
         {
             let _guard = acquire_maintenance_exclusive(&store)?;
             if state.read()?.preview.is_none() {
@@ -3176,17 +3187,30 @@ async fn run_preview_leave(
                 ));
             }
         }
+        drop((store, state, service));
+        if full_preview {
+            let session = active.expect("full preview session");
+            restore_full_preview_anchor(root, &session, start).await?;
+        }
         let Some((release, digest)) = stage_channel_for_leave(root, channel).await? else {
-            println!(
-                "zerodeckctl: no newer {} release is available; the preview is still active",
-                channel_name(channel)
-            );
+            if full_preview {
+                println!(
+                    "zerodeckctl: no newer {} release is available; the anchor host and generation are restored",
+                    channel_name(channel)
+                );
+            } else {
+                println!(
+                    "zerodeckctl: no newer {} release is available; the preview is still active",
+                    channel_name(channel)
+                );
+            }
             return Ok(());
         };
+        let (store, state, service) = open_runtime(root)?;
         let request = {
             let _guard = acquire_maintenance_exclusive(&store)?;
             let persisted = state.read()?;
-            if persisted.preview.is_none() {
+            if persisted.preview.is_none() && !full_preview {
                 return Err(UpdateError::PreviewRejected(
                     "no preview is active".to_owned(),
                 ));
@@ -3202,7 +3226,11 @@ async fn run_preview_leave(
                 return Err(UpdateError::StartRequired);
             }
             let current = store.current_reference()?;
-            let request = ApplyRequest::upgrade_exit_preview(release, current, start);
+            let request = if full_preview {
+                ApplyRequest::upgrade(release, current, start)
+            } else {
+                ApplyRequest::upgrade_exit_preview(release, current, start)
+            };
             requests.enqueue(&request)?;
             request
         };

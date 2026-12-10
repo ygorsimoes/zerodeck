@@ -565,7 +565,14 @@ fn install_exact(
     )?;
     let installed = installed_version(&options.root, &options.controller_root);
     let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
-    let plan = plan_exact_install(&descriptor, installed.as_ref(), free, now(), sequence_floor)?;
+    let plan = plan_exact_install(
+        &descriptor,
+        installed.as_ref(),
+        free,
+        now(),
+        sequence_floor,
+        false,
+    )?;
     if options.check {
         print_install_plan(&plan);
         return Ok(());

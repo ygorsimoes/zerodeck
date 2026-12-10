@@ -8,8 +8,11 @@ preview never authorizes or mutates a Stable/Testing channel.
 ## Trust model
 
 - Preview authorization is a **separate signing domain**. Its keyring
-  (`/etc/zerodeck/preview-root.json`, shape `{"keys": ["<32-byte hex>"]}`) is installed only when an
-  operator explicitly opts in. The Stable/Testing root is never used to sign or verify a preview.
+  (`/etc/zerodeck/preview-root.json`, shape `{"keys": ["<32-byte hex>"]}`) is installed by the host
+  transaction when the manual archive carries one: release packaging writes it from
+  `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json`. Local development can set
+  `ZERODECK_PREVIEW_ROOT` to a copied keyring. The Stable/Testing root is never used to sign or
+  verify a preview.
 - The descriptor names **bytes**, not a branch: PR number, head commit, tested merge commit, base
   commit, run id, run attempt, artifact id, build identity, digest, size and expiry. A new push
   changes the head and invalidates the candidate as "latest"; it does not rewrite the signed
@@ -105,8 +108,9 @@ An offline approval bundle is one directory with the signed descriptor, its sign
 assets directly to the immutable preview release; the bundle import path remains for air-gapped
 review. Import verifies all four before copying them
 under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
-the same digest. The qualification evidence must name the signed identity exactly: `run_id`,
-`run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and the completed `jobs`. Evidence that
+the same digest. The qualification evidence must name the signed identity exactly: `suite: "ci-v1"`, `run_id`,
+`run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and exactly the required jobs `rust`,
+`deny`, `python`, `frontend` and `docker` (no VM or arbitrary job names). Evidence that
 does not match those bytes is rejected before anything is copied, and the copied bundle is verified
 again in its final layout.
 
@@ -126,19 +130,24 @@ sudo zerodeckctl preview install --pr 123 --run 987654 --attempt 1 --sha <tested
 
 The publisher writes `previews.json` plus `previews.json.sig` on the `channels` branch. The index
 carries a monotonic `sequence`, expiry, explicit `pr/digest` revocations and one entry per PR/scope
-with the immutable release tag, release id, tested commit, assets and descriptor names. The client
-persists the highest verified sequence in `state/trust.json` even if activation later fails, so a
-replay cannot select an older preview.
+with the immutable release tag, release id, tested commit, assets and descriptor names. Expired
+entries remain in the signed history but selection ignores them; revoked entries remain publishable
+so a revocation never requires rewriting history, and selection rejects them. The client merges
+index revocations into its local authoritative set and persists the highest verified sequence in
+`state/trust.json` even if activation later fails, so a replay cannot select an older preview and a
+freshly signed index cannot un-revoke a build this host already revoked.
 
 ```bash
-zerodeck switch pr 123    # verify index, descriptor, assets and install
-zerodeck switch back      # leave the preview and restore the anchor offline
+zerodeck switch pr 123           # verify index, descriptor, assets and install
+zerodeck switch pr 123 --full    # require the full host-preview transaction
+zerodeck switch back             # leave the preview and restore the anchor offline
 ```
 
 `switch pr` downloads only the entry selected from the signed index, verifies every exact digest and
-size, then installs. Managed uses the managed preview path; Full uses the host transaction.
+size, then installs. Managed uses the managed preview path; Full uses the host transaction and
+records the preview session in the host pending state so the host and runtime commit together.
 `switch back` restores the anchor generation/selection and, for Full, the retained controller,
-units and recovery files. Replacing a preview keeps the original anchor. With no active preview,
+units and recovery files under one lock with a daemon reload and readiness check. Replacing a preview keeps the original anchor. With no active preview,
 `switch back` falls back to rollback.
 
 ## Entering and leaving a preview directly
@@ -171,7 +180,8 @@ sudo zerodeckctl preview leave --channel stable --yes
 ```
 
 Offline leave restores the anchor without network access. Channel leave verifies the freshest signed
-release for that channel and activates it through the normal apply path; the downgrade guard is
+release for that channel and activates it through the normal apply path; for Full it first restores
+the anchor host, so the preview controller/units do not survive the leave. The downgrade guard is
 relaxed only for this explicit leave transition, and normal `update` keeps enforcing downgrade and
 version-reuse rules afterwards. Confirming either transition clears the session.
 

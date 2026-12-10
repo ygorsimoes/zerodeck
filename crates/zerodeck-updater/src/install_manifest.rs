@@ -269,11 +269,13 @@ pub fn plan_exact_install(
     free_bytes: u64,
     now: u64,
     sequence_floor: Option<u64>,
+    allow_downgrade: bool,
 ) -> Result<InstallPlan, UpdateError> {
     descriptor.validate(now, sequence_floor)?;
     let version = Version::parse(&descriptor.version)
         .map_err(|error| rejected(format!("exact release version: {error}")))?;
-    if let Some(installed) = installed
+    if !allow_downgrade
+        && let Some(installed) = installed
         && installed > &version
     {
         return Err(UpdateError::DowngradeRejected {
@@ -497,10 +499,38 @@ mod tests {
             Some(1),
         )
         .expect("verified");
-        let plan = plan_exact_install(&verified, None, 1_000_000_000, 1_700_000_000, Some(1))
-            .expect("plan");
+        let plan = plan_exact_install(
+            &verified,
+            None,
+            1_000_000_000,
+            1_700_000_000,
+            Some(1),
+            false,
+        )
+        .expect("plan");
         assert_eq!(plan.tag, "v0.1.7");
         assert_eq!(plan.version.to_string(), "0.1.7");
+        let installed = semver::Version::parse("0.2.0").expect("version");
+        assert!(matches!(
+            plan_exact_install(
+                &verified,
+                Some(&installed),
+                1_000_000_000,
+                1_700_000_000,
+                Some(1),
+                false,
+            ),
+            Err(UpdateError::DowngradeRejected { .. })
+        ));
+        plan_exact_install(
+            &verified,
+            Some(&installed),
+            1_000_000_000,
+            1_700_000_000,
+            Some(1),
+            true,
+        )
+        .expect("an explicit exact switch may downgrade");
         let _ = std::fs::remove_dir_all(directory);
     }
 

@@ -104,7 +104,21 @@ enum CommandKind {
     },
 }
 
+fn config_dir() -> PathBuf {
+    std::env::var("ZERODECK_CONFIG_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from)
+}
+
+fn update_env_value(name: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(config_dir().join("update.env")).ok()?;
+    contents.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == name).then(|| value.trim().to_owned())
+    })
+}
+
 fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let config_dir = config_dir();
     let installer = cli.controller.parent().map_or_else(
         || cli.root.join("bin/zerodeck-install"),
         |parent| parent.join("zerodeck-install"),
@@ -116,23 +130,54 @@ fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let args = vec![
+    if !cli.check && !cli.yes {
+        return Err(
+            "repair reinstalls the currently installed build; rerun with --yes after reviewing              `zerodeck repair --check`"
+                .into(),
+        );
+    }
+    let mut args = vec![
         "install".to_owned(),
-        "--yes".to_owned(),
         "--force-reinstall".to_owned(),
         "--root".to_owned(),
         cli.root.display().to_string(),
         "--keys".to_owned(),
-        "/etc/zerodeck/trusted-root.json".to_owned(),
+        config_dir.join("trusted-root.json").display().to_string(),
+        "--config-dir".to_owned(),
+        config_dir.display().to_string(),
     ];
+    if cli.check {
+        args.push("--check".to_owned());
+    }
+    if cli.yes {
+        args.push("--yes".to_owned());
+    }
+    if let Some(metadata) = update_env_value("ZERODECK_UPDATE_METADATA_URL") {
+        args.extend(["--metadata-url".to_owned(), metadata]);
+    }
+    if let Some(targets) = update_env_value("ZERODECK_UPDATE_TARGETS_URL") {
+        args.extend(["--targets-url".to_owned(), targets]);
+    }
     let mut command = if zerodeck_platform::current_process_identity().euid == 0 {
         Command::new(&installer)
     } else {
         let mut command = Command::new("sudo");
+        if cli.no_color {
+            command.arg("--preserve-env=NO_COLOR");
+        }
         command.arg(&installer);
         command
     };
     command.args(&args);
+    if cli.no_color {
+        command.env("NO_COLOR", "1");
+    }
+    command.stdout(if cli.quiet && !cli.json {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
+    command.stderr(Stdio::inherit());
     let status = command.status()?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -140,30 +185,103 @@ fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn main() {
-    let cli = Cli::parse();
-    if let Err(error) = run(&cli) {
-        eprintln!("zerodeck: {error}");
-        std::process::exit(1);
+fn supports_json(command: &CommandKind) -> bool {
+    matches!(
+        command,
+        CommandKind::Status | CommandKind::Doctor | CommandKind::Update { .. }
+    ) || matches!(command, CommandKind::Upgrade { .. })
+}
+
+fn supports_check(command: &CommandKind) -> bool {
+    matches!(
+        command,
+        CommandKind::Update { .. }
+            | CommandKind::Upgrade { .. }
+            | CommandKind::Repair
+            | CommandKind::Status
+            | CommandKind::Doctor
+            | CommandKind::Logs { .. }
+            | CommandKind::Backup { .. }
+            | CommandKind::Completions { .. }
+    )
+}
+
+fn supports_offline(command: &CommandKind) -> bool {
+    match command {
+        CommandKind::Update { .. }
+        | CommandKind::Status
+        | CommandKind::Doctor
+        | CommandKind::Logs { .. }
+        | CommandKind::Rollback
+        | CommandKind::Completions { .. } => true,
+        CommandKind::Switch { target } => target.as_slice() == ["back"],
+        _ => false,
     }
+}
+
+fn needs_privilege(cli: &Cli) -> bool {
+    match &cli.command {
+        CommandKind::Update { .. }
+        | CommandKind::Switch { .. }
+        | CommandKind::Rollback
+        | CommandKind::Restore { .. }
+        | CommandKind::Uninstall => true,
+        CommandKind::Upgrade { .. } => !cli.check,
+        CommandKind::Repair
+        | CommandKind::Status
+        | CommandKind::Doctor
+        | CommandKind::Logs { .. }
+        | CommandKind::Backup { .. }
+        | CommandKind::Completions { .. } => false,
+    }
+}
+
+fn keeps_stdout(command: &CommandKind) -> bool {
+    matches!(
+        command,
+        CommandKind::Status
+            | CommandKind::Doctor
+            | CommandKind::Logs { .. }
+            | CommandKind::Backup { .. }
+            | CommandKind::Completions { .. }
+    )
 }
 
 #[allow(clippy::too_many_lines)]
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.json && !supports_json(&cli.command) {
+        return Err("--json is not supported by this command".into());
+    }
+    if cli.check && !supports_check(&cli.command) {
+        return Err("--check is not supported by this command; use `--help`".into());
+    }
+    if cli.offline && !supports_offline(&cli.command) {
+        return Err("--offline is not supported by this command".into());
+    }
+    if matches!(cli.command, CommandKind::Upgrade { .. }) && cli.json && !cli.check {
+        return Err("--json with `upgrade` requires --check".into());
+    }
     let mut args = Vec::new();
-    let mut mutating = false;
     match &cli.command {
         CommandKind::Completions { shell } => {
             let mut command = Cli::command().name("zerodeck");
             clap_complete::generate(*shell, &mut command, "zerodeck", &mut std::io::stdout());
             return Ok(());
         }
-        CommandKind::Status => args.push("status".to_owned()),
+        CommandKind::Status => {
+            args.push("status".to_owned());
+            if cli.json {
+                args.push("--json".to_owned());
+            }
+        }
         CommandKind::Update { channel } => {
             // Public `update` is advisory only; `upgrade` performs the one-shot update.
             args.push("update".to_owned());
             args.push("--check-only".to_owned());
             args.push("--read-only".to_owned());
+            if cli.offline {
+                args.push("--offline".to_owned());
+            }
             if cli.json {
                 args.push("--json".to_owned());
             }
@@ -172,30 +290,39 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         CommandKind::Upgrade { channel } => {
-            mutating = true;
-            args.extend([
-                "update".to_owned(),
-                "--apply".to_owned(),
-                "--start".to_owned(),
-            ]);
+            if cli.check {
+                args.extend([
+                    "update".to_owned(),
+                    "--check-only".to_owned(),
+                    "--read-only".to_owned(),
+                ]);
+                if cli.json {
+                    args.push("--json".to_owned());
+                }
+            } else {
+                args.extend([
+                    "update".to_owned(),
+                    "--apply".to_owned(),
+                    "--start".to_owned(),
+                ]);
+            }
             if let Some(channel) = channel {
                 args.extend(["--channel".to_owned(), channel.clone()]);
             }
         }
         CommandKind::Switch { target } => {
-            mutating = true;
             args.push("switch".to_owned());
             args.extend(target.iter().cloned());
             args.push("--start".to_owned());
         }
-        CommandKind::Rollback => {
-            mutating = true;
-            args.push("rollback".to_owned());
+        CommandKind::Rollback => args.push("rollback".to_owned()),
+        CommandKind::Repair => return repair(cli),
+        CommandKind::Doctor => {
+            args.push("doctor".to_owned());
+            if cli.json {
+                args.push("--json".to_owned());
+            }
         }
-        CommandKind::Repair => {
-            return repair(cli);
-        }
-        CommandKind::Doctor => args.push("doctor".to_owned()),
         CommandKind::Logs { follow, lines } => {
             args.extend(["logs".to_owned(), "--lines".to_owned(), lines.to_string()]);
             if *follow {
@@ -216,7 +343,6 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             sha256,
             homebrew,
         } => {
-            mutating = true;
             args.extend([
                 "restore".to_owned(),
                 "--archive".to_owned(),
@@ -228,34 +354,33 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             ]);
         }
         CommandKind::Uninstall => {
-            mutating = true;
-            args.extend(["uninstall".to_owned(), "--yes".to_owned()]);
+            args.push("uninstall".to_owned());
+            if cli.yes {
+                args.push("--yes".to_owned());
+            }
         }
-    }
-    if cli.json
-        && matches!(
-            cli.command,
-            CommandKind::Status | CommandKind::Doctor | CommandKind::Repair
-        )
-    {
-        args.push("--json".to_owned());
     }
     args.push("--root".to_owned());
     args.push(cli.root.display().to_string());
-    let program = if mutating && zerodeck_platform::current_process_identity().euid != 0 {
+    let program = if needs_privilege(cli) && zerodeck_platform::current_process_identity().euid != 0
+    {
         "sudo".to_owned()
     } else {
         cli.controller.display().to_string()
     };
     let mut command = Command::new(&program);
     if program == "sudo" {
+        if cli.no_color {
+            command.arg("--preserve-env=NO_COLOR");
+        }
         command.arg(&cli.controller);
     }
     command.args(&args);
     if cli.no_color {
         command.env("NO_COLOR", "1");
     }
-    command.stdout(if cli.quiet && !cli.json {
+    let suppress = cli.quiet && !cli.json && !keeps_stdout(&cli.command);
+    command.stdout(if suppress {
         Stdio::null()
     } else {
         Stdio::inherit()
@@ -275,4 +400,12 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(error) = run(&cli) {
+        eprintln!("zerodeck: {error}");
+        std::process::exit(1);
+    }
 }

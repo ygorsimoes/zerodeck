@@ -379,6 +379,35 @@ async fn unsafe_targets_and_bad_digests_are_rejected() {
 }
 
 #[tokio::test]
+async fn beta_selects_prerelease_releases() {
+    let key = signing_key(1);
+    let keys = keys_document(&[&key]);
+    let root = TestDir::new("beta-prerelease");
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "beta",
+        &document("beta", "0.4.0-beta.2", 1, 'b'),
+        &key,
+    );
+    let catalog = load(&root, &source, &keys, Channel::Beta)
+        .await
+        .expect("load beta");
+    let beta = policy().with_channel(Channel::Beta).with_prereleases(true);
+    let release = catalog
+        .preview_candidate(&beta)
+        .expect("policy")
+        .expect("beta prerelease must be selectable");
+    assert_eq!(release.version.to_string(), "0.4.0-beta.2");
+    assert!(
+        catalog
+            .preview_candidate(&policy())
+            .expect("policy")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn unusable_trusted_keys_are_rejected() {
     let key = signing_key(1);
     let mut source = MemorySource::default();

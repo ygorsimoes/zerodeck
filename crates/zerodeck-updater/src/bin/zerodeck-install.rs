@@ -367,6 +367,15 @@ fn install_inner(
     if let Some(version) = &options.version {
         return install_exact(options, channel, metadata, work, version);
     }
+    if options.force_reinstall
+        && let Some(installed) = installed_version(&options.root, &options.controller_root)
+    {
+        // Repair is same-build: reinstall the exact signed descriptor for the installed version
+        // instead of silently following the channel to a newer release.
+        let mut exact = options.clone();
+        exact.version = Some(format!("v{installed}"));
+        return install_exact(&exact, channel, metadata, work, &format!("v{installed}"));
+    }
     if let Some(pr) = options.pr {
         let mut baseline = options.clone();
         baseline.version = None;
@@ -408,7 +417,7 @@ fn install_channel(
         &signature_path,
         1024 * 64,
     )?;
-    let sequence_floor = read_sequence_floor(&options.config_dir.join("trust.json"), channel);
+    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel);
     let manifest = verify_install_manifest_files(
         &manifest_path,
         &signature_path,
@@ -561,7 +570,7 @@ fn install_exact(
         &signature_path,
         64 * 1024,
     )?;
-    let sequence_floor = read_sequence_floor(&options.config_dir.join("trust.json"), channel);
+    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel);
     let descriptor = verify_exact_descriptor_files(
         &descriptor_path,
         &signature_path,
@@ -601,6 +610,7 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         ProcessCommand::new(&controller)
     } else {
         let mut command = ProcessCommand::new("sudo");
+        command.arg("--preserve-env=ZERODECK_PREVIEW_REQUIRE_FULL");
         command.arg(&controller);
         command
     };
@@ -772,16 +782,19 @@ fn read_sequence_floor(path: &Path, channel: Channel) -> Option<u64> {
 }
 
 fn installed_version(root: &Path, controller_root: &Path) -> Option<semver::Version> {
-    let state = zerodeck_updater::StateStore::new(root.join("state/update.json"));
-    let persisted = state.read().ok()?;
-    if let Some(confirmed) = persisted.confirmed.as_ref()
-        && let Ok(store) = zerodeck_updater::GenerationStore::open_existing(root)
-        && let Ok(layout) = store.verify_generation(&confirmed.generation)
-    {
-        return Some(layout.release().version().clone());
-    }
     let _ = controller_root;
-    None
+    let store = zerodeck_updater::GenerationStore::open_existing(root).ok();
+    let confirmed = zerodeck_updater::StateStore::new(root.join("state/update.json"))
+        .read()
+        .ok()
+        .and_then(|persisted| persisted.confirmed.map(|confirmed| confirmed.generation));
+    let generation = confirmed.or_else(|| {
+        store
+            .as_ref()
+            .and_then(|store| store.current_reference().ok().flatten())
+    })?;
+    let layout = store?.verify_generation(&generation).ok()?;
+    Some(layout.release().version().clone())
 }
 
 fn free_bytes(path: &Path) -> Result<u64, UpdateError> {

@@ -391,7 +391,9 @@ impl UpdateState {
                     );
                     transaction.was_running = pending.was_running;
                     transaction.start_attempted = pending.start_attempted;
-                    transaction.rollback_target.clone_from(&pending.rollback_target);
+                    transaction
+                        .rollback_target
+                        .clone_from(&pending.rollback_target);
                     transaction.preview = pending.preview.map(V1Preview::session);
                     transaction.preview_exit = pending.preview_exit;
                     state.pending = Some(transaction);

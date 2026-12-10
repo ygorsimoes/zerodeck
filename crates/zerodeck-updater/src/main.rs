@@ -74,6 +74,9 @@ enum Command {
         /// With --check-only, do not write the public status sidecar (public `zerodeck update`).
         #[arg(long, requires = "check_only")]
         read_only: bool,
+        /// Use the persisted authorization without any network access (requires --check-only).
+        #[arg(long, requires = "check_only")]
+        offline: bool,
         /// Print one JSON object instead of human text.
         #[arg(long)]
         json: bool,
@@ -480,6 +483,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             channel,
             check_only,
             read_only,
+            offline,
             json,
             apply,
             start,
@@ -489,6 +493,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 channel.as_deref(),
                 check_only,
                 read_only,
+                offline,
                 json,
                 apply,
                 start,
@@ -744,12 +749,17 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments
+)]
 async fn run_update(
     root: &Path,
     channel: Option<&str>,
     check_only: bool,
     read_only: bool,
+    offline: bool,
     json: bool,
     apply: bool,
     start: bool,
@@ -775,6 +785,7 @@ async fn run_update(
         Some(acquire_maintenance_exclusive(&store)?)
     };
     let persisted = state.read()?;
+    enforce_min_controller(&persisted)?;
     if channel.is_none()
         && let Some(confirmed) = &persisted.confirmed
         && let zerodeck_updater::Selection::Pinned(identity) = &confirmed.selection
@@ -813,6 +824,45 @@ async fn run_update(
         }
         return Err(UpdateError::PreviewActive);
     }
+    if offline {
+        if !check_only {
+            return Err(UpdateError::InstallRejected(
+                "--offline requires --check-only".to_owned(),
+            ));
+        }
+        match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
+            Ok(Some(release)) => {
+                if json {
+                    println!("{}", serde_json::to_string(&release)?);
+                } else {
+                    print_release("available (offline)", &release);
+                }
+            }
+            Ok(None) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"available": serde_json::Value::Null})
+                    );
+                } else {
+                    println!(
+                        "zerodeckctl: no persisted channel authorization; run an online check"
+                    );
+                }
+            }
+            Err(error) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"available": serde_json::Value::Null, "error": error.to_string()})
+                    );
+                } else {
+                    println!("zerodeckctl: offline check failed: {error}");
+                }
+            }
+        }
+        return Ok(None);
+    }
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
     if !read_only {
@@ -835,7 +885,7 @@ async fn run_update(
     };
     let mut policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
-        .with_prereleases(channel == Channel::Testing);
+        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing));
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
@@ -1016,30 +1066,38 @@ async fn run_switch(root: &Path, target: &str, start: bool) -> Result<(), Update
             let current = store
                 .current_reference()?
                 .ok_or(UpdateError::NoActiveGeneration)?;
-            let mut persisted = state.read()?;
-            let data_schema = persisted
-                .confirmed
-                .as_ref()
-                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
-                    confirmed.data_schema
-                });
-            persisted.set_confirmed(
-                current,
-                zerodeck_updater::Selection::Follow(channel),
-                data_schema,
-            );
-            state.write(&persisted)?;
+            let previous = state.read()?;
+            // Persist the freshly verified catalog authorization; a read-only check would leave
+            // `run_upgrade` without anything to authorize.
             run_update(
                 root,
                 Some(channel.as_str()),
                 false,
-                true,
+                false,
+                false,
                 false,
                 false,
                 false,
             )
             .await?;
-            return run_upgrade(root, start, Some(channel.as_str())).await;
+            let mut updated = state.read()?;
+            let data_schema = updated
+                .confirmed
+                .as_ref()
+                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                    confirmed.data_schema
+                });
+            updated.set_confirmed(
+                current,
+                zerodeck_updater::Selection::Follow(channel),
+                data_schema,
+            );
+            state.write(&updated)?;
+            let result = run_upgrade(root, start, Some(channel.as_str())).await;
+            if result.is_err() {
+                state.write(&previous)?;
+            }
+            result
         }
         _ if target.starts_with('v') => run_switch_exact(root, target).await,
         _ if target.starts_with("pr ") => {
@@ -2778,7 +2836,7 @@ async fn stage_channel_for_leave(
     let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
     let policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
-        .with_prereleases(channel == Channel::Testing)
+        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing))
         .with_quarantined(state.read()?.quarantined);
     let Some(release) = catalog.candidate(&policy)? else {
         return Ok(None);
@@ -3422,6 +3480,8 @@ async fn run_adopt_plugin(root: &Path, request: AdoptPluginRequest) -> Result<()
 fn open_runtime(root: &Path) -> Result<(GenerationStore, StateStore, SystemdService), UpdateError> {
     let store = GenerationStore::new(root)?;
     let state = state_store(root);
+    let persisted = state.read()?;
+    enforce_min_controller(&persisted)?;
     let service = managed_service()?;
     Ok((store, state, service))
 }
@@ -3498,6 +3558,18 @@ fn environment_url(name: &'static str) -> Result<Url, UpdateError> {
         name,
         reason: error.to_string(),
     })
+}
+
+fn enforce_min_controller(persisted: &zerodeck_updater::UpdateState) -> Result<(), UpdateError> {
+    if let Some(host) = &persisted.host
+        && crate_version() < host.min_controller
+    {
+        return Err(UpdateError::UpdaterTooOld {
+            required: host.min_controller.clone(),
+            current: crate_version(),
+        });
+    }
+    Ok(())
 }
 
 fn crate_version() -> Version {

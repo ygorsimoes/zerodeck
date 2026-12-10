@@ -1188,6 +1188,8 @@ async fn run_switch_exact_inner(
         start: true,
         convert: true,
         check: false,
+        expected_version: Some(plan.version.to_string()),
+        expected_build_id: Some(plan.build_id.clone()),
     })?;
     let state = state_store(root);
     let mut persisted = state.read()?;
@@ -1444,6 +1446,8 @@ async fn full_preview_install(
         start,
         convert: true,
         check: false,
+        expected_version: Some(descriptor.version.clone()),
+        expected_build_id: Some(descriptor.build_id.clone()),
     })?;
     let mut persisted = state.read()?;
     let identity = zerodeck_updater::ReleaseIdentity::new(

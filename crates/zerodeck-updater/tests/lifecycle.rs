@@ -254,9 +254,41 @@ fn package_managed(temp: &Temp, daemon: &Path, version: &str, build_id: &str) ->
     (path, sha256(&bytes))
 }
 
-fn fake_systemctl(temp: &Temp) -> PathBuf {
+#[allow(clippy::too_many_lines)]
+fn fake_systemctl(temp: &Temp, root: &Path, port: u16, home: &Path) -> PathBuf {
     let state = temp.0.join("systemctl-state");
     fs::create_dir_all(&state).expect("state");
+    let invocation = state.join("invocation");
+    fs::write(&invocation, "0").expect("invocation");
+    let hook = temp.0.join("start-hook");
+    let hook_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+invocation="$1"
+state="{state}"
+root="{root}"
+home="{home}"
+port="{port}"
+if [[ -f "$state/daemon.pid" ]]; then
+    pid="$(cat "$state/daemon.pid")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    rm -f "$state/daemon.pid"
+fi
+generation="$root/generations/$(cat "$root/current")"
+UNPRIVILEGED_PATH="$home" PRIVILEGED_PATH="$home" DECKY_USER_HOME="$home" \
+INVOCATION_ID="$invocation" PYTHONDONTWRITEBYTECODE=1 \
+nohup "$generation/bin/zerodeckd" --managed-generation "$generation" \
+    --host 127.0.0.1 --port "$port" >>"{log}" 2>&1 &
+echo $! >"$state/daemon.pid"
+"#,
+        state = state.display(),
+        root = root.display(),
+        home = home.display(),
+        port = port,
+        log = temp.0.join("daemon-hook.log").display()
+    );
+    write_file(&hook, hook_script.as_bytes(), 0o755);
     let path = temp.0.join("fake-systemctl");
     let script = format!(
         r#"#!/usr/bin/env bash
@@ -268,10 +300,12 @@ if [[ "${{1:-}}" == "show" ]]; then
     property="${{2:-}}"
     if [[ "${{property}}" == "-p" ]]; then property="${{3:-}}"; fi
     property="${{property#--property=}}"
+    active=false
+    [[ -f "$state/active" ]] && active=true
     case "$property" in
-        InvocationID) echo "{invocation}" ;;
-        MainPID) echo "1234" ;;
-        ActiveState) echo "active" ;;
+        InvocationID) if [[ "$active" == true ]]; then cat "$state/invocation"; fi ;;
+        MainPID) if [[ "$active" == true ]]; then echo "1234"; else echo "0"; fi ;;
+        ActiveState) if [[ "$active" == true ]]; then echo "active"; else echo "inactive"; fi ;;
         *) echo "" ;;
     esac
     exit 0
@@ -281,7 +315,8 @@ if [[ "${{1:-}}" == "is-active" ]]; then
     case "$unit" in
         decky.service|decky-loader.service|plugin_loader.service) exit 3 ;;
     esac
-    exit 0
+    [[ -f "$state/active" ]] && exit 0
+    exit 3
 fi
 if [[ "${{1:-}}" == "is-enabled" ]]; then
     if grep -qx "${{2:-}}" "$state/enabled" 2>/dev/null; then echo enabled; exit 0; fi
@@ -303,11 +338,32 @@ if [[ "${{1:-}}" == "disable" ]]; then
     done
     exit 0
 fi
+if [[ "${{1:-}}" == "stop" ]]; then
+    rm -f "$state/active"
+    if [[ -f "$state/daemon.pid" ]]; then
+        kill "$(cat "$state/daemon.pid")" 2>/dev/null || true
+        rm -f "$state/daemon.pid"
+    fi
+    exit 0
+fi
+if [[ "${{1:-}}" == "start" ]]; then
+    if [[ -f "$state/daemon.pid" ]]; then
+        kill "$(cat "$state/daemon.pid")" 2>/dev/null || true
+        rm -f "$state/daemon.pid"
+    fi
+    next=$(( $(cat "$state/invocation" 2>/dev/null | tr -dc "0-9" || echo 0) + 1 ))
+    value="invocation-$next"
+    echo "$value" >"$state/invocation"
+    touch "$state/active"
+    "{hook}" "$value"
+    exit 0
+fi
+if [[ "${{1:-}}" == "reset-failed" ]]; then exit 0; fi
 exit 0
 "#,
         state = state.display(),
         log = temp.0.join("systemctl.log").display(),
-        invocation = INVOCATION_ID
+        hook = hook.display()
     );
     write_file(&path, script.as_bytes(), 0o755);
     path
@@ -325,7 +381,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(generation: &Path, home: &Path, port: u16, logs: &Path) -> Self {
+    fn start(generation: &Path, home: &Path, port: u16, logs: &Path, pid: Option<&Path>) -> Self {
         let stdout = fs::File::create(logs).expect("daemon log");
         let stderr = stdout.try_clone().expect("clone log");
         let binary = generation.join("bin/zerodeckd");
@@ -352,6 +408,10 @@ impl Daemon {
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn daemon");
+        if let Some(pid) = pid {
+            fs::create_dir_all(pid.parent().expect("pid parent")).expect("pid dir");
+            fs::write(pid, child.id().to_string()).expect("pid file");
+        }
         let daemon = Self {
             child,
             port,
@@ -392,7 +452,13 @@ impl Daemon {
         let ready = self.readyz(&token).expect("readyz");
         assert_eq!(ready["version"], version);
         assert_eq!(ready["build_id"], build_id);
-        assert_eq!(ready["invocation_id"], INVOCATION_ID);
+        // The fake systemd start hook restarts the daemon with its own invocation id; the host
+        // transaction already compared that id with the unit's InvocationID.
+        assert!(
+            ready["invocation_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
         assert_eq!(ready["python_host_ready"], true);
     }
 }
@@ -528,6 +594,7 @@ fn run_host(
         .env("FAKE_SYSTEMCTL_STATE", temp.0.join("systemctl-state"))
         .env("FAKE_SYSTEMCTL_LOG", temp.0.join("systemctl.log"))
         .env("ZERODECK_BIN_DIR", temp.0.join("install/bin"))
+        .env("ZERODECK_ACTIVATION_TIMEOUT_SECS", "5")
         .output()
         .expect("run bootstrap")
 }
@@ -572,8 +639,84 @@ fn clone_managed(
     (path, sha256(&bytes))
 }
 
+fn daemon_pid(temp: &Temp) -> PathBuf {
+    temp.0.join("systemctl-state/daemon.pid")
+}
+
 fn systemctl_log(temp: &Temp) -> String {
     fs::read_to_string(temp.0.join("systemctl.log")).expect("systemctl log")
+}
+
+#[test]
+fn host_check_rejects_mixed_archives_without_creating_the_root() {
+    let temp = Temp::new("mixed-check");
+    let manual_root = temp.0.join("manual/zerodeck-v0.1.7-linux-x86_64");
+    for file in [
+        "bin/zerodeckctl",
+        "bin/zerodeck-install",
+        "bin/zerodeck-recover",
+        "bin/zerodeck",
+    ] {
+        write_file(&manual_root.join(file), b"#!/bin/sh\n", 0o755);
+    }
+    write_file(&manual_root.join("trusted-root.json"), b"{}\n", 0o644);
+    for unit in [
+        "zerodeck.service",
+        "zerodeck-apply.service",
+        "zerodeck-recovery.service",
+        "zerodeck-check.service",
+        "zerodeck-check.timer",
+    ] {
+        write_file(&manual_root.join("systemd").join(unit), b"[Unit]\n", 0o644);
+    }
+    write_file(
+        &manual_root.join("release.json"),
+        &release_json("0.1.7", "build-manual"),
+        0o644,
+    );
+    let managed_root = temp.0.join("managed");
+    write_file(&managed_root.join("bin/zerodeckd"), b"#!/bin/sh\n", 0o755);
+    fs::create_dir_all(managed_root.join("python/zerodeck_py_host")).expect("python");
+    fs::create_dir_all(managed_root.join("frontend")).expect("frontend");
+    write_file(
+        &managed_root.join("release.json"),
+        &release_json("0.1.7", "build-managed"),
+        0o644,
+    );
+    let manual = temp.0.join("manual.tar.gz");
+    fs::write(&manual, archive(&temp.0.join("manual"), "")).expect("manual archive");
+    let managed = temp.0.join("managed.tar.gz");
+    fs::write(&managed, archive(&managed_root, "")).expect("managed archive");
+    let root = install_root(&temp);
+    let error = zerodeck_updater::install_host(&zerodeck_updater::HostInstallOptions {
+        package: manual.clone(),
+        package_sha256: sha256_file(&manual),
+        generation: managed.clone(),
+        generation_sha256: sha256_file(&managed),
+        root: root.clone(),
+        controller_root: temp.0.join("install/usr/local/lib/zerodeck"),
+        systemd_dir: temp.0.join("install/etc/systemd/system"),
+        config_dir: temp.0.join("install/etc/zerodeck"),
+        keep_list_dir: temp.0.join("install/etc/atomic-update.conf.d"),
+        data_dir: temp.0.join("install/home/deck/homebrew"),
+        ready_url: "http://127.0.0.1:1".to_owned(),
+        systemctl: temp.0.join("fake-systemctl"),
+        start: false,
+        convert: false,
+        check: true,
+        expected_version: None,
+        expected_build_id: None,
+    })
+    .expect_err("mixed archives must be rejected");
+    assert!(
+        error.to_string().contains("managed archive identifies"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !root.exists(),
+        "a rejected check created the update root at {}",
+        root.display()
+    );
 }
 
 #[test]
@@ -585,8 +728,13 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
     let daemon = daemon_bin();
     let (manual, manual_digest) = package_manual(&temp, controller, &daemon, VERSION, BUILD_ID);
     let (managed, managed_digest) = package_managed(&temp, &daemon, VERSION, BUILD_ID);
-    let systemctl = fake_systemctl(&temp);
     let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
     let generation = temp.0.join("running-generation");
     extract_archive(&managed, &generation);
     let running = Daemon::start(
@@ -594,6 +742,7 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("daemon.log"),
+        Some(&daemon_pid(&temp)),
     );
 
     let output = run_host(
@@ -641,6 +790,214 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
             "systemctl log missing {expected}:\n{log}"
         );
     }
+}
+
+#[test]
+#[ignore = "packaged lifecycle test; run with just test-lifecycle"]
+fn bootstrap_rejects_a_ready_identity_mismatch() {
+    require_qualification_platform();
+    let temp = Temp::new("identity-mismatch");
+    let controller = Path::new(env!("CARGO_BIN_EXE_zerodeckctl"));
+    let daemon = daemon_bin();
+    // Both archives agree with each other, so the transaction reaches the daemon. The daemon
+    // binary itself reports the compile-time build id, which cannot match the forged descriptor.
+    let (manual, manual_digest) =
+        package_manual(&temp, controller, &daemon, "0.0.1-test", "wrong-build");
+    let (managed, managed_digest) = package_managed(&temp, &daemon, "0.0.1-test", "wrong-build");
+    let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
+    let output = run_host(
+        Path::new(env!("CARGO_BIN_EXE_zerodeck-install")),
+        &manual,
+        &manual_digest,
+        &managed,
+        &managed_digest,
+        &temp,
+        &systemctl,
+        port,
+        false,
+    );
+    assert!(
+        !output.status.success(),
+        "the host transaction accepted a mismatched readiness identity"
+    );
+    let _ = String::from_utf8_lossy(&output.stderr);
+    let root = install_root(&temp);
+    assert!(!root.join("current").exists(), "current was left switched");
+    assert!(
+        !temp
+            .0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeckctl")
+            .exists(),
+        "controller was left installed"
+    );
+}
+
+#[test]
+#[ignore = "packaged lifecycle test; run with just test-lifecycle"]
+fn bootstrap_failure_removes_every_new_file_and_unit() {
+    require_qualification_platform();
+    let temp = Temp::new("failure-cleanup");
+    let controller = Path::new(env!("CARGO_BIN_EXE_zerodeckctl"));
+    let daemon = daemon_bin();
+    let (manual, manual_digest) = package_manual(&temp, controller, &daemon, VERSION, BUILD_ID);
+    let (managed, managed_digest) = package_managed(&temp, &daemon, VERSION, BUILD_ID);
+    let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
+    // The unit starts but never becomes ready, forcing the transaction to roll back.
+    write_file(
+        &temp.0.join("start-hook"),
+        b"#!/usr/bin/env bash\nexit 0\n",
+        0o755,
+    );
+    let output = run_host(
+        Path::new(env!("CARGO_BIN_EXE_zerodeck-install")),
+        &manual,
+        &manual_digest,
+        &managed,
+        &managed_digest,
+        &temp,
+        &systemctl,
+        port,
+        false,
+    );
+    assert!(
+        !output.status.success(),
+        "host transaction unexpectedly succeeded"
+    );
+    let root = install_root(&temp);
+    for path in [
+        root.join("current"),
+        root.join("state/update.json"),
+        temp.0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeckctl"),
+        temp.0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeck-install"),
+        temp.0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeck-recover"),
+        temp.0.join("install/etc/systemd/system/zerodeck.service"),
+        temp.0
+            .join("install/etc/systemd/system/zerodeck-recovery.service"),
+        temp.0.join("install/etc/zerodeck/trusted-root.json"),
+        temp.0.join("install/etc/zerodeck/update.env"),
+        root.join("generations").join(&managed_digest),
+    ] {
+        assert!(!path.exists(), "failed transaction left {}", path.display());
+    }
+    assert!(
+        zerodeck_updater::RecoveryJournal::read(&root)
+            .expect("journal")
+            .is_none(),
+        "failed transaction left a recovery journal"
+    );
+    let enabled = fs::read_to_string(temp.0.join("systemctl-state/enabled")).unwrap_or_default();
+    assert!(
+        !enabled.lines().any(|line| line == "zerodeck.service"),
+        "failed transaction left the service enabled"
+    );
+}
+
+#[test]
+#[ignore = "packaged lifecycle test; run with just test-lifecycle"]
+fn an_interrupted_host_install_is_restored_by_zerodeck_recover() {
+    require_qualification_platform();
+    let temp = Temp::new("interrupted-host");
+    let controller = Path::new(env!("CARGO_BIN_EXE_zerodeckctl"));
+    let daemon = daemon_bin();
+    let (manual, manual_digest) = package_manual(&temp, controller, &daemon, VERSION, BUILD_ID);
+    let (managed, managed_digest) = package_managed(&temp, &daemon, VERSION, BUILD_ID);
+    let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_zerodeck-install"))
+        .arg("host")
+        .arg("--package")
+        .arg(&manual)
+        .arg("--sha256")
+        .arg(&manual_digest)
+        .arg("--generation")
+        .arg(&managed)
+        .arg("--generation-sha256")
+        .arg(&managed_digest)
+        .arg("--root")
+        .arg(install_root(&temp))
+        .arg("--controller-root")
+        .arg(temp.0.join("install/usr/local/lib/zerodeck"))
+        .arg("--systemd-dir")
+        .arg(temp.0.join("install/etc/systemd/system"))
+        .arg("--config-dir")
+        .arg(temp.0.join("install/etc/zerodeck"))
+        .arg("--keep-list-dir")
+        .arg(temp.0.join("install/etc/atomic-update.conf.d"))
+        .arg("--data-dir")
+        .arg(temp.0.join("install/home/deck/homebrew"))
+        .arg("--ready-url")
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg("--systemctl")
+        .arg(&systemctl)
+        .arg("--start")
+        .env("ZERODECK_BIN_DIR", temp.0.join("install/bin"))
+        .env("ZERODECK_HOST_TEST_PANIC_AFTER_PREPARE", "1")
+        .env("ZERODECK_ACTIVATION_TIMEOUT_SECS", "2")
+        .output()
+        .expect("run host");
+    assert!(
+        !status.status.success(),
+        "injected fault unexpectedly succeeded"
+    );
+    let root = install_root(&temp);
+    assert!(
+        zerodeck_updater::RecoveryJournal::read(&root)
+            .expect("journal")
+            .is_some(),
+        "the interrupted transaction did not leave a journal"
+    );
+
+    let recover = repo_file("target/debug/zerodeck-recover");
+    assert!(recover.is_file(), "build zerodeck-recover first");
+    let recovered = Command::new(&recover)
+        .arg("--root")
+        .arg(&root)
+        .output()
+        .expect("recover");
+    assert!(
+        recovered.status.success(),
+        "recovery failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    for path in [
+        root.join("current"),
+        root.join("state/update.json"),
+        temp.0
+            .join("install/usr/local/lib/zerodeck/bin/zerodeckctl"),
+        temp.0.join("install/etc/systemd/system/zerodeck.service"),
+        root.join("generations").join(&managed_digest),
+    ] {
+        assert!(
+            !path.exists(),
+            "recovery left an installed path {}",
+            path.display()
+        );
+    }
+    assert!(
+        zerodeck_updater::RecoveryJournal::read(&root)
+            .expect("journal")
+            .is_none()
+    );
 }
 
 #[test]
@@ -697,13 +1054,19 @@ fn packaged_release_installs_and_confirms() {
         .expect("manual wrapper");
     let installer = wrapper.join("bin/zerodeck-install");
     assert!(installer.is_file(), "packaged installer missing");
-    let systemctl = fake_systemctl(&temp);
     let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
     let running = Daemon::start(
         &generation,
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("daemon.log"),
+        Some(&daemon_pid(&temp)),
     );
 
     let output = run_host(
@@ -755,13 +1118,19 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
     let wrong = package_managed(&temp, &daemon, "9.9.9", "wrong-build");
     let wrong_generation = temp.0.join("running-generation");
     extract_archive(&wrong.0, &wrong_generation);
-    let systemctl = fake_systemctl(&temp);
     let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
     let running = Daemon::start(
         &wrong_generation,
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("daemon.log"),
+        Some(&daemon_pid(&temp)),
     );
     let output = Command::new(wrapper.join("bin/zerodeck-install"))
         .arg("host")
@@ -824,13 +1193,19 @@ fn packaged_release_upgrades_and_rolls_back() {
         .map(|entry| entry.path())
         .find(|path| path.is_dir())
         .expect("manual wrapper");
-    let systemctl = fake_systemctl(&temp);
     let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
     let baseline = Daemon::start(
         &generation,
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("baseline.log"),
+        Some(&daemon_pid(&temp)),
     );
     let output = run_host(
         &wrapper.join("bin/zerodeck-install"),
@@ -863,6 +1238,7 @@ fn packaged_release_upgrades_and_rolls_back() {
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("candidate.log"),
+        Some(&daemon_pid(&temp)),
     );
     let upgrade = run_host(
         &wrapper.join("bin/zerodeck-install"),
@@ -900,6 +1276,7 @@ fn packaged_release_upgrades_and_rolls_back() {
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("baseline-2.log"),
+        Some(&daemon_pid(&temp)),
     );
     let apply = Command::new(&controller)
         .arg("--root")
@@ -946,13 +1323,19 @@ fn packaged_release_recovers_an_interrupted_bootstrap() {
         .map(|entry| entry.path())
         .find(|path| path.is_dir())
         .expect("manual wrapper");
-    let systemctl = fake_systemctl(&temp);
     let port = free_port();
+    let systemctl = fake_systemctl(
+        &temp,
+        &install_root(&temp),
+        port,
+        &temp.0.join("install/home/deck/homebrew"),
+    );
     let running = Daemon::start(
         &generation,
         temp.0.join("home/deck/homebrew").as_path(),
         port,
         &temp.0.join("daemon.log"),
+        Some(&daemon_pid(&temp)),
     );
     let output = run_host(
         &wrapper.join("bin/zerodeck-install"),

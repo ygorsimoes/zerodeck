@@ -19,7 +19,7 @@ pub use ipc::{
 pub use manifest::{PackageManifest, PluginLoadType, PluginManifest, RemoteBinarySpec};
 pub use preview::{
     PREVIEW_DESCRIPTOR_SCHEMA_V1, PREVIEW_DESCRIPTOR_SCHEMA_V2, PREVIEW_INDEX_SCHEMA, PreviewAsset,
-    PreviewAssets, PreviewDescriptor, PreviewIndex, PreviewIndexEntry, PreviewScope,
+    PreviewAssets, PreviewDescriptor, PreviewIndex, PreviewIndexEntry, PreviewScope, units_digest,
 };
 pub use ws::{WsCallPayload, WsClientMessage, WsErrorDetail, WsMessageType, WsServerMessage};
 

@@ -45,6 +45,9 @@ pub struct BackupEntry {
     /// Whether the target existed before the transaction.
     #[serde(default = "default_existed")]
     pub existed: bool,
+    /// Whether the target is a directory (copied recursively).
+    #[serde(default)]
+    pub directory: bool,
 }
 
 fn default_existed() -> bool {
@@ -130,6 +133,11 @@ impl RecoveryJournal {
         transaction_id: Uuid,
         paths: &[PathBuf],
     ) -> Result<Self, UpdateError> {
+        if Self::read(root)?.is_some() {
+            return Err(UpdateError::BackupInvalid(
+                "a recovery journal is already active".to_owned(),
+            ));
+        }
         let directory = root.join("state/recovery").join(transaction_id.to_string());
         fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
             path: directory.clone(),
@@ -151,10 +159,14 @@ impl RecoveryJournal {
             let mut existed = true;
             let mode = match fs::metadata(path) {
                 Ok(metadata) => {
-                    fs::copy(path, &backup).map_err(|source| UpdateError::Io {
-                        path: backup.clone(),
-                        source,
-                    })?;
+                    if metadata.is_dir() {
+                        copy_tree(path, &backup)?;
+                    } else {
+                        fs::copy(path, &backup).map_err(|source| UpdateError::Io {
+                            path: backup.clone(),
+                            source,
+                        })?;
+                    }
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt as _;
@@ -190,6 +202,7 @@ impl RecoveryJournal {
                 backup,
                 mode,
                 existed,
+                directory: fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()),
             });
         }
         let journal = Self {
@@ -249,7 +262,14 @@ impl RecoveryJournal {
                 ));
             }
             if !entry.existed {
-                match fs::remove_file(&entry.path) {
+                let is_directory = entry.directory
+                    || fs::symlink_metadata(&entry.path).is_ok_and(|metadata| metadata.is_dir());
+                let removed = if is_directory {
+                    fs::remove_dir_all(&entry.path)
+                } else {
+                    fs::remove_file(&entry.path)
+                };
+                match removed {
                     Ok(()) => {}
                     Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
                     Err(source) => {
@@ -267,10 +287,15 @@ impl RecoveryJournal {
                     source,
                 })?;
             }
-            fs::copy(&entry.backup, &entry.path).map_err(|source| UpdateError::Io {
-                path: entry.path.clone(),
-                source,
-            })?;
+            if entry.directory {
+                let _ = fs::remove_dir_all(&entry.path);
+                copy_tree(&entry.backup, &entry.path)?;
+            } else {
+                fs::copy(&entry.backup, &entry.path).map_err(|source| UpdateError::Io {
+                    path: entry.path.clone(),
+                    source,
+                })?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -284,6 +309,32 @@ impl RecoveryJournal {
         }
         self.clone().finish(root)
     }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(to).map_err(|source| UpdateError::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    for entry in fs::read_dir(from).map_err(|source| UpdateError::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target).map_err(|source| UpdateError::Io {
+                path: target,
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn now() -> u64 {

@@ -50,6 +50,18 @@ pub fn prepare_bootstrap(
     let root = root.as_ref();
     let store = GenerationStore::new(root)?;
     let _guard = acquire_maintenance_exclusive(&store)?;
+    prepare_bootstrap_locked(&store, root, generation, convert, check)
+}
+
+/// Prepares a bootstrap while the caller holds the exclusive maintenance lock.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn prepare_bootstrap_locked(
+    store: &GenerationStore,
+    root: &Path,
+    generation: &str,
+    convert: bool,
+    check: bool,
+) -> Result<BootstrapOutcome, UpdateError> {
     let state = StateStore::new(root.join("state/update.json"));
     let requests = ApplyRequestStore::for_state(&state);
 
@@ -100,7 +112,7 @@ pub fn prepare_bootstrap(
             updated.last_error = None;
             state.write(&updated)?;
         }
-        BootRecoveryMarker::record(&store)?;
+        BootRecoveryMarker::record(store)?;
         return Ok(outcome(
             generation,
             None,
@@ -135,21 +147,28 @@ pub fn prepare_bootstrap(
         return Ok(outcome(generation, previous, rollback_target, false, false));
     }
 
+    let journal = match crate::RecoveryJournal::read(root)? {
+        Some(journal) if journal.phase == crate::JournalPhase::Mutating => journal,
+        Some(_) => {
+            return Err(UpdateError::BootstrapRefused(
+                "a committed recovery journal is still present; run zerodeck-recover".to_owned(),
+            ));
+        }
+        None => crate::RecoveryJournal::begin(
+            root,
+            Uuid::new_v4(),
+            &[state.path().to_path_buf(), root.join("current")],
+        )?,
+    };
     let transaction = PendingTransaction {
         rollback_target: rollback_target.clone(),
         ..PendingTransaction::runtime(
-            Uuid::new_v4(),
+            journal.transaction_id,
             previous.clone(),
             generation.clone(),
             TransactionPhase::Prepared,
         )
     };
-    let journal = crate::RecoveryJournal::begin(
-        root,
-        transaction.id,
-        &[state.path().to_path_buf(), root.join("current")],
-    )?;
-    let _ = journal;
     persisted.pending = Some(transaction.clone());
     state.write(&persisted)?;
 
@@ -160,7 +179,7 @@ pub fn prepare_bootstrap(
         .expect("pending was written above")
         .phase = TransactionPhase::Switched;
     state.write(&persisted)?;
-    BootRecoveryMarker::record(&store)?;
+    BootRecoveryMarker::record(store)?;
 
     Ok(outcome(generation, previous, rollback_target, true, false))
 }
@@ -173,6 +192,14 @@ pub fn confirm_bootstrap(root: impl AsRef<Path>) -> Result<BootstrapOutcome, Upd
     let root = root.as_ref();
     let store = GenerationStore::new(root)?;
     let _guard = acquire_maintenance_exclusive(&store)?;
+    confirm_bootstrap_locked(&store, root)
+}
+
+/// Confirms a prepared bootstrap while the caller holds the exclusive maintenance lock.
+pub(crate) fn confirm_bootstrap_locked(
+    store: &GenerationStore,
+    root: &Path,
+) -> Result<BootstrapOutcome, UpdateError> {
     let state = StateStore::new(root.join("state/update.json"));
     let mut persisted = state.read()?;
 
@@ -188,7 +215,7 @@ pub fn confirm_bootstrap(root: impl AsRef<Path>) -> Result<BootstrapOutcome, Upd
                     .to_owned(),
             ));
         }
-        BootRecoveryMarker::record(&store)?;
+        BootRecoveryMarker::record(store)?;
         return Ok(outcome(
             current.expect("confirmed current"),
             None,
@@ -225,7 +252,7 @@ pub fn confirm_bootstrap(root: impl AsRef<Path>) -> Result<BootstrapOutcome, Upd
         journal.mark_committed(root)?;
         journal.finish(root)?;
     }
-    BootRecoveryMarker::record(&store)?;
+    BootRecoveryMarker::record(store)?;
     store.gc(&persisted, std::slice::from_ref(pending.candidate()))?;
 
     Ok(outcome(

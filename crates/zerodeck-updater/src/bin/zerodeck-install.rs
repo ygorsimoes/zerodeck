@@ -147,6 +147,12 @@ enum Command {
         start: bool,
         #[arg(long)]
         convert_existing_zerodeck: bool,
+        /// Version from the signed installer/descriptor, when known.
+        #[arg(long)]
+        expected_version: Option<String>,
+        /// Build identity from the signed installer/descriptor, when known.
+        #[arg(long)]
+        expected_build_id: Option<String>,
         #[arg(long)]
         check: bool,
     },
@@ -260,6 +266,8 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             systemctl,
             start,
             convert_existing_zerodeck,
+            expected_version,
+            expected_build_id,
             check,
         } => {
             let outcome = install_host(&HostInstallOptions {
@@ -278,6 +286,8 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
                 start,
                 convert: convert_existing_zerodeck,
                 check,
+                expected_version,
+                expected_build_id,
             })?;
             println!(
                 "installed host transaction for {} (changed={})",
@@ -493,8 +503,14 @@ fn install_plan_assets(
         .arg(&options.ready_url)
         .arg("--systemctl")
         .arg(&options.systemctl)
-        .arg("--start");
-    if options.force_reinstall {
+        .arg("--start")
+        .arg("--expected-version")
+        .arg(plan.version.to_string())
+        .arg("--expected-build-id")
+        .arg(&plan.build_id);
+    // An existing installation must always enter conversion mode; only the upgrade path may
+    // retain the previous generation as a rollback target.
+    if options.force_reinstall || installed_existing(options) {
         command.arg("--convert-existing-zerodeck");
     }
     let output = command
@@ -566,6 +582,11 @@ fn install_exact(
         ));
     }
     install_plan_assets(options, &plan, work)
+}
+
+fn installed_existing(options: &InstallOptions) -> bool {
+    options.root.join("current").exists()
+        || options.controller_root.join("bin/zerodeckctl").exists()
 }
 
 fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> {

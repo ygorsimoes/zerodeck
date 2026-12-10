@@ -1,20 +1,35 @@
 //! Native host transaction: install the controller, units, recovery binary and one managed
 //! generation with backup, readiness confirmation and rollback.
+//!
+//! The transaction is ordered so that the active reference is switched before the old daemon is
+//! stopped, and so that confirmation happens only after the new unit reports its full identity
+//! through the authenticated readiness surface. One recovery journal covers every mutated path;
+//! the bootstrap prepare/confirm steps reuse that journal instead of starting a second one.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use flate2::read::GzDecoder;
+use semver::Version;
 use sha2::{Digest as _, Sha256};
+use url::Url;
 use uuid::Uuid;
 use zerodeck_platform::atomic_write_mode;
 
 use crate::journal::RecoveryJournal;
+use crate::service::{
+    ACTIVATION_DEADLINE, ReleaseIdentity, SystemdService, TokioSystemctl, verify_ready,
+};
 use crate::{BootRecoveryMarker, GenerationId, GenerationStore, StateStore, UpdateError};
+
+/// Default signed channel directory written to `update.env` when the installer did not override it.
+const DEFAULT_METADATA_URL: &str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels";
+/// Default release asset directory written to `update.env`.
+const DEFAULT_TARGETS_URL: &str = "https://github.com/ygorsimoes/zerodeck/releases/download";
 
 /// Inputs for `zerodeck-install --host`.
 #[derive(Debug, Clone)]
@@ -34,6 +49,10 @@ pub struct HostInstallOptions {
     pub start: bool,
     pub convert: bool,
     pub check: bool,
+    /// Version from the signed installer/descriptor, when known.
+    pub expected_version: Option<String>,
+    /// Build identity from the signed installer/descriptor, when known.
+    pub expected_build_id: Option<String>,
 }
 
 /// Result of a successful host transaction.
@@ -54,12 +73,20 @@ const UNITS: [&str; 5] = [
 /// Runs the host transaction.
 #[allow(clippy::too_many_lines)]
 pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, UpdateError> {
-    verify_file(&options.package, &options.package_sha256)?;
-    verify_file(&options.generation, &options.generation_sha256)?;
-    let generation = GenerationId::new(options.generation_sha256.clone())?;
     let work = WorkDir::new()?;
+    // Copy both archives into the private work directory while hashing the same descriptor. The
+    // verified bytes, not a user-writable path, are what the transaction extracts.
+    let package = work.path().join("manual.tar.gz");
+    let generation_archive = work.path().join("managed.tar.gz");
+    copy_verified(&options.package, &package, &options.package_sha256)?;
+    copy_verified(
+        &options.generation,
+        &generation_archive,
+        &options.generation_sha256,
+    )?;
+
     let manual = work.path().join("manual");
-    extract(&options.package, &manual, true)?;
+    extract(&package, &manual, true)?;
     let wrapper = single_directory(&manual)?;
     let trusted_root = wrapper.join("trusted-root.json");
     if !trusted_root.is_file() {
@@ -69,11 +96,24 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
         "bin/zerodeckctl",
         "bin/zerodeck-install",
         "bin/zerodeck-recover",
+        "bin/zerodeck",
     ] {
         if !wrapper.join(file).is_file() {
             return Err(refused(format!("the manual archive has no {file}")));
         }
     }
+
+    let managed_root = work.path().join("managed");
+    extract(&generation_archive, &managed_root, false)?;
+    let managed_layout = zerodeck_platform::GenerationLayout::open(&managed_root)
+        .map_err(|error| refused(format!("the managed archive is invalid: {error}")))?;
+    if managed_layout.manifest().build_id.trim().is_empty() {
+        return Err(refused("the managed archive has no build identity"));
+    }
+    let managed_identity = read_release_identity(&managed_root)?;
+    let manual_identity = read_release_identity(&wrapper)?;
+    verify_identities(&manual_identity, &managed_identity, options)?;
+
     let existing = options.root.join("current").exists()
         || options.controller_root.join("bin/zerodeckctl").exists();
     if existing && !options.convert && !options.check {
@@ -83,7 +123,7 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
     }
     if options.check {
         return Ok(HostInstallOutcome {
-            generation,
+            generation: GenerationId::new(options.generation_sha256.clone())?,
             changed: false,
         });
     }
@@ -92,75 +132,63 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
         source,
     })?;
     let store = GenerationStore::new(&options.root)?;
+    let generation = GenerationId::new(options.generation_sha256.clone())?;
+    let destination = store.generation_dir(&generation);
+    let destination_existed = destination.exists();
+    if destination_existed {
+        store.verify_generation(&generation)?;
+    }
     let staging = store
         .root()
         .join("generations")
         .join(format!(".staging-{}", Uuid::new_v4()));
-    extract(&options.generation, &staging, false)?;
-    let layout = zerodeck_platform::GenerationLayout::open(&staging)
-        .map_err(|error| refused(format!("the managed archive is invalid: {error}")))?;
-    if layout.manifest().build_id.trim().is_empty() {
-        return Err(refused("the managed archive has no build identity"));
+    if !destination_existed {
+        copy_tree(&managed_root, &staging)?;
     }
-    let destination = store.generation_dir(&generation);
-    if destination.exists() {
-        let _ = fs::remove_dir_all(&staging);
-    } else {
+
+    let guard = crate::acquire_maintenance_exclusive(&store)?;
+    let state_path = store.root().join("state/update.json");
+    let journal_paths = journal_paths(options, &store, &destination, destination_existed);
+    let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
+    if !destination_existed {
         fs::rename(&staging, &destination).map_err(|source| UpdateError::Io {
             path: destination.clone(),
             source,
         })?;
-        fs::File::open(store.root())
-            .and_then(|directory| directory.sync_all())
-            .map_err(|source| UpdateError::Io {
-                path: store.root().to_path_buf(),
-                source,
-            })?;
+        sync_directory(&store.root().join("generations"))?;
     }
-    store.verify_generation(&generation)?;
+    let layout = store.verify_generation(&generation)?;
+    debug_assert_eq!(layout.identity(), managed_identity);
+    let _ = layout;
 
-    let backup = options
-        .root
-        .join("backup")
-        .join(format!("host-{}", Uuid::new_v4()));
-    fs::create_dir_all(&backup).map_err(|source| UpdateError::Io {
-        path: backup.clone(),
-        source,
-    })?;
-    let state_path = options.root.join("state/update.json");
-    let journal = RecoveryJournal::begin(
-        &options.root,
-        Uuid::new_v4(),
-        &[
-            state_path.clone(),
-            options.root.join("current"),
-            options.controller_root.join("bin/zerodeckctl"),
-            options.controller_root.join("bin/zerodeck"),
-            options.systemd_dir.join("zerodeck.service"),
-            options.config_dir.join("trusted-root.json"),
-        ],
-    )?;
+    let service = ServiceBefore::capture(options);
     let result = install_files(
         options,
+        &store,
         &wrapper,
         &trusted_root,
         &generation,
-        &backup,
         &state_path,
     );
     match result {
         Ok(()) => {
-            let journal = journal.committing(&options.root)?;
-            journal.mark_committed(&options.root)?;
-            journal.finish(&options.root)?;
+            drop(guard);
+            if let Err(error) = install_public_command(options) {
+                eprintln!("zerodeck-install: public command link was not installed: {error}");
+            }
             Ok(HostInstallOutcome {
                 generation,
                 changed: true,
             })
         }
         Err(error) => {
-            let _ = journal.restore(&options.root);
-            let _ = restore_backup(options, &backup);
+            if journal.is_committed(store.root()) {
+                return Err(error);
+            }
+            service.restore(options);
+            let _ = journal.restore(store.root());
+            let _ = systemctl(options, &["daemon-reload"]);
+            service.restart_if_was_active(options);
             Err(error)
         }
     }
@@ -169,26 +197,12 @@ pub fn install_host(options: &HostInstallOptions) -> Result<HostInstallOutcome, 
 #[allow(clippy::too_many_lines)]
 fn install_files(
     options: &HostInstallOptions,
+    store: &GenerationStore,
     wrapper: &Path,
     trusted_root: &Path,
     generation: &GenerationId,
-    backup: &Path,
     state_path: &Path,
 ) -> Result<(), UpdateError> {
-    backup_path(&options.controller_root.join("bin/zerodeckctl"), backup)?;
-    for unit in UNITS {
-        backup_path(&options.systemd_dir.join(unit), backup)?;
-    }
-    backup_path(&options.config_dir.join("trusted-root.json"), backup)?;
-    backup_path(
-        &options.controller_root.join("bin/zerodeck-install"),
-        backup,
-    )?;
-    backup_path(
-        &options.controller_root.join("bin/zerodeck-recover"),
-        backup,
-    )?;
-
     let controller = options.controller_root.join("bin/zerodeckctl");
     let installer = options.controller_root.join("bin/zerodeck-install");
     let recover = options.controller_root.join("bin/zerodeck-recover");
@@ -197,7 +211,6 @@ fn install_files(
     install_file(&wrapper.join("bin/zerodeck-install"), &installer, 0o755)?;
     install_file(&wrapper.join("bin/zerodeck-recover"), &recover, 0o755)?;
     install_file(&wrapper.join("bin/zerodeck"), &public, 0o755)?;
-    install_public_command(options, &public)?;
     for unit in UNITS {
         install_file(
             &wrapper.join("systemd").join(unit),
@@ -218,14 +231,11 @@ fn install_files(
     let keep_list = options.keep_list_dir.join("zerodeck.conf");
     atomic_write_mode(
         &keep_list,
-        format!("{}/**\n", options.root.display()).as_bytes(),
+        format!("{}/**\n", store.root().display()).as_bytes(),
         0o644,
     )?;
-    fs::create_dir_all(&options.data_dir).map_err(|source| UpdateError::Io {
-        path: options.data_dir.clone(),
-        source,
-    })?;
-    let bin_link = options.root.join("bin/zerodeckctl");
+    create_data_dir(options)?;
+    let bin_link = store.root().join("bin/zerodeckctl");
     if let Some(parent) = bin_link.parent() {
         fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
             path: parent.to_path_buf(),
@@ -241,115 +251,274 @@ fn install_files(
         })?;
     }
 
+    // Switch the active reference before stopping the old daemon. The unit has
+    // ConditionPathExists=<root>/current, so a fresh install would otherwise never start.
+    crate::bootstrap::prepare_bootstrap_locked(
+        store,
+        store.root(),
+        generation.as_str(),
+        true,
+        false,
+    )?;
+    fault_inject("ZERODECK_HOST_TEST_PANIC_AFTER_PREPARE");
     systemctl(options, &["daemon-reload"])?;
     systemctl(
         options,
         &["enable", "zerodeck-recovery.service", "zerodeck.service"],
     )?;
     if options.start {
-        systemctl(options, &["start", "zerodeck.service"])?;
-    }
-    let controller_output = Command::new(&controller)
-        .args(["--root", &options.root.display().to_string(), "bootstrap"])
-        .args(["--generation", generation.as_str(), "--prepare"])
-        .arg("--convert-existing-zerodeck")
-        .output()
-        .map_err(|source| UpdateError::ExternalCommand {
-            program: controller.display().to_string(),
-            status: source.to_string(),
-        })?;
-    if !controller_output.status.success() {
-        return Err(refused(format!(
-            "controller bootstrap prepare failed: {}",
-            String::from_utf8_lossy(&controller_output.stderr).trim()
-        )));
-    }
-    if options.start {
-        wait_ready(&options.ready_url)?;
-    }
-    let confirm = Command::new(&controller)
-        .args([
-            "--root",
-            &options.root.display().to_string(),
-            "bootstrap",
-            "--confirm",
-        ])
-        .output()
-        .map_err(|source| UpdateError::ExternalCommand {
-            program: controller.display().to_string(),
-            status: source.to_string(),
-        })?;
-    if !confirm.status.success() {
-        return Err(refused(format!(
-            "controller bootstrap confirmation failed: {}",
-            String::from_utf8_lossy(&confirm.stderr).trim()
-        )));
-    }
-    let state = StateStore::new(state_path);
-    let mut persisted = state.read()?;
-    if !persisted.is_confirmed(generation) {
-        return Err(refused(
-            "controller did not confirm the installed generation",
-        ));
+        let expected = store.verify_generation(generation)?.identity();
+        start_and_verify(options, &expected)?;
     }
     let units_digest = units_digest(&wrapper.join("systemd"))?;
-    let release: serde_json::Value =
-        serde_json::from_slice(&fs::read(wrapper.join("release.json")).map_err(|source| {
-            UpdateError::Io {
-                path: wrapper.join("release.json"),
-                source,
-            }
-        })?)?;
-    let version = release
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| refused("the manual archive has no release version"))?;
-    let version = semver::Version::parse(version)
-        .map_err(|error| refused(format!("invalid host version: {error}")))?;
-    let digest = GenerationId::new(sha256_path(&installer)?)?;
+    let installer_digest = GenerationId::new(sha256_path(&installer)?)?;
+    let state = StateStore::new(state_path);
+    let mut persisted = state.read()?;
     persisted.host = Some(crate::HostIdentity {
-        version: version.clone(),
-        digest,
+        version: store
+            .verify_generation(generation)?
+            .release()
+            .version()
+            .clone(),
+        digest: installer_digest,
         units_digest,
-        min_controller: version,
+        min_controller: store
+            .verify_generation(generation)?
+            .release()
+            .version()
+            .clone(),
     });
     state.write(&persisted)?;
-    BootRecoveryMarker::record(&GenerationStore::new(&options.root)?)?;
+    crate::bootstrap::confirm_bootstrap_locked(store, store.root())?;
+    BootRecoveryMarker::record(store)?;
     Ok(())
 }
 
-fn install_public_command(options: &HostInstallOptions, public: &Path) -> Result<(), UpdateError> {
-    let bin_dir = std::env::var("ZERODECK_BIN_DIR")
-        .map_or_else(|_| PathBuf::from("/usr/local/bin"), PathBuf::from);
-    if bin_dir != options.controller_root.join("bin") {
-        fs::create_dir_all(&bin_dir).map_err(|source| UpdateError::Io {
-            path: bin_dir.clone(),
+fn start_and_verify(
+    options: &HostInstallOptions,
+    expected: &ReleaseIdentity,
+) -> Result<(), UpdateError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            UpdateError::ActivationFailed(format!("cannot create readiness runtime: {error}"))
+        })?;
+    let endpoint = Url::parse(&options.ready_url).map_err(|error| UpdateError::InvalidBaseUrl {
+        url: options.ready_url.clone(),
+        reason: error.to_string(),
+    })?;
+    let service = SystemdService::with_systemctl(
+        "zerodeck.service",
+        endpoint,
+        Arc::new(TokioSystemctl::with_binary(options.systemctl.clone())),
+    );
+    runtime.block_on(async {
+        service.begin_activation().await?;
+        if service.is_active().await? {
+            service.stop().await?;
+        }
+        service.start().await?;
+        verify_ready(&service, expected, activation_deadline()).await
+    })
+}
+
+#[cfg(debug_assertions)]
+fn fault_inject(name: &str) {
+    let injected = std::env::var(name).as_deref() == Ok("1");
+    assert!(!injected, "fault injection: {name}");
+}
+
+#[cfg(not(debug_assertions))]
+fn fault_inject(_name: &str) {}
+
+fn activation_deadline() -> std::time::Duration {
+    std::env::var("ZERODECK_ACTIVATION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or(ACTIVATION_DEADLINE, std::time::Duration::from_secs)
+}
+
+fn journal_paths(
+    options: &HostInstallOptions,
+    store: &GenerationStore,
+    destination: &Path,
+    destination_existed: bool,
+) -> Vec<PathBuf> {
+    let mut paths = vec![
+        store.root().join("state/update.json"),
+        store.root().join("current"),
+        options.controller_root.join("bin/zerodeckctl"),
+        options.controller_root.join("bin/zerodeck"),
+        options.controller_root.join("bin/zerodeck-install"),
+        options.controller_root.join("bin/zerodeck-recover"),
+        options.config_dir.join("trusted-root.json"),
+        options.config_dir.join("update.env"),
+        options.keep_list_dir.join("zerodeck.conf"),
+    ];
+    if !destination_existed {
+        paths.push(destination.to_path_buf());
+    }
+    paths.extend(UNITS.iter().map(|unit| options.systemd_dir.join(unit)));
+    let bin_link = store.root().join("bin/zerodeckctl");
+    if bin_link != options.controller_root.join("bin/zerodeckctl") {
+        paths.push(bin_link);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths
+}
+
+struct ServiceBefore {
+    active: bool,
+    enabled: bool,
+}
+
+impl ServiceBefore {
+    fn capture(options: &HostInstallOptions) -> Self {
+        Self {
+            active: service_active(options).unwrap_or(false),
+            enabled: service_enabled(options).unwrap_or(false),
+        }
+    }
+
+    fn restore(&self, options: &HostInstallOptions) {
+        if self.active {
+            let _ = systemctl(options, &["stop", "zerodeck.service"]);
+        }
+        if !self.enabled {
+            let _ = systemctl(
+                options,
+                &["disable", "zerodeck-recovery.service", "zerodeck.service"],
+            );
+        }
+    }
+
+    fn restart_if_was_active(&self, options: &HostInstallOptions) {
+        if self.active {
+            let _ = systemctl(options, &["start", "zerodeck.service"]);
+        }
+    }
+}
+
+fn install_public_command(options: &HostInstallOptions) -> Result<(), UpdateError> {
+    let public = options.controller_root.join("bin/zerodeck");
+    let Some((directory, uid, gid)) = public_link_directory() else {
+        return Ok(());
+    };
+    fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
+        path: directory.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if zerodeck_platform::current_process_identity().euid == 0 {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(&directory).map_err(|source| UpdateError::Io {
+            path: directory.clone(),
             source,
         })?;
-        let link = bin_dir.join("zerodeck");
-        let _ = fs::remove_file(&link);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(public, &link)
-            .map_err(|source| UpdateError::Io { path: link, source })?;
+        if meta.uid() == 0 && (uid != 0 || gid != 0) {
+            let _ = rustix::fs::chown(
+                &directory,
+                Some(rustix::fs::Uid::from_raw(uid)),
+                Some(rustix::fs::Gid::from_raw(gid)),
+            );
+        }
     }
-    if let Ok(user) = std::env::var("SUDO_USER")
-        && let Ok(entry) = std::fs::read_to_string("/etc/passwd")
-        && let Some(home) = entry.lines().find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next() == Some(user.as_str()))
-                .then(|| fields.nth(4))
-                .flatten()
-        })
+    let link = directory.join("zerodeck");
+    if let Ok(metadata) = fs::symlink_metadata(&link)
+        && !metadata.file_type().is_symlink()
     {
-        let directory = Path::new(home).join(".local/bin");
-        if fs::create_dir_all(&directory).is_ok() {
-            let link = directory.join("zerodeck");
-            let _ = fs::remove_file(&link);
-            #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(public, link);
+        return Ok(());
+    }
+    let _ = fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&public, &link).map_err(|source| UpdateError::Io {
+        path: link.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if zerodeck_platform::current_process_identity().euid == 0 && (uid != 0 || gid != 0) {
+        let _ = std::os::unix::fs::lchown(&link, Some(uid), Some(gid));
+    }
+    Ok(())
+}
+
+fn public_link_directory() -> Option<(PathBuf, u32, u32)> {
+    if let Ok(directory) = std::env::var("ZERODECK_BIN_DIR") {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        return Some((PathBuf::from(directory), uid, gid));
+    }
+    let user = std::env::var("SUDO_USER").ok()?;
+    let uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0_u32);
+    let gid = std::env::var("SUDO_GID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0_u32);
+    let entry = fs::read_to_string("/etc/passwd").ok()?;
+    let home = entry.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next() == Some(user.as_str()))
+            .then(|| fields.nth(4))
+            .flatten()
+    })?;
+    Some((Path::new(home).join(".local/bin"), uid, gid))
+}
+
+fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
+    let existed = options.data_dir.exists();
+    fs::create_dir_all(&options.data_dir).map_err(|source| UpdateError::Io {
+        path: options.data_dir.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if !existed && zerodeck_platform::current_process_identity().euid == 0 {
+        let uid = std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        let gid = std::env::var("SUDO_GID")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        if let (Some(uid), Some(gid)) = (uid, gid)
+            && let Err(error) = rustix::fs::chown(
+                &options.data_dir,
+                Some(rustix::fs::Uid::from_raw(uid)),
+                Some(rustix::fs::Gid::from_raw(gid)),
+            )
+        {
+            return Err(UpdateError::Io {
+                path: options.data_dir.clone(),
+                source: std::io::Error::from(error),
+            });
         }
     }
     Ok(())
+}
+
+fn service_active(options: &HostInstallOptions) -> Result<bool, UpdateError> {
+    let output = Command::new(&options.systemctl)
+        .args(["is-active", "zerodeck.service"])
+        .output()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: options.systemctl.display().to_string(),
+            status: source.to_string(),
+        })?;
+    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "active")
+}
+
+fn service_enabled(options: &HostInstallOptions) -> Result<bool, UpdateError> {
+    let output = Command::new(&options.systemctl)
+        .args(["is-enabled", "zerodeck.service"])
+        .output()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: options.systemctl.display().to_string(),
+            status: source.to_string(),
+        })?;
+    Ok(output.status.success())
 }
 
 fn systemctl(options: &HostInstallOptions, args: &[&str]) -> Result<(), UpdateError> {
@@ -378,15 +547,13 @@ fn write_update_env(options: &HostInstallOptions) -> Result<(), UpdateError> {
         path: options.config_dir.clone(),
         source,
     })?;
+    let metadata = std::env::var("ZERODECK_UPDATE_METADATA_URL")
+        .unwrap_or_else(|_| DEFAULT_METADATA_URL.to_owned());
+    let targets = std::env::var("ZERODECK_UPDATE_TARGETS_URL")
+        .unwrap_or_else(|_| DEFAULT_TARGETS_URL.to_owned());
     let mut contents = String::new();
-    for name in [
-        "ZERODECK_UPDATE_METADATA_URL",
-        "ZERODECK_UPDATE_TARGETS_URL",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            let _ = writeln!(contents, "{name}={value}");
-        }
-    }
+    let _ = writeln!(contents, "ZERODECK_UPDATE_METADATA_URL={metadata}");
+    let _ = writeln!(contents, "ZERODECK_UPDATE_TARGETS_URL={targets}");
     let _ = writeln!(
         contents,
         "ZERODECK_UPDATE_TRUSTED_ROOT={}",
@@ -400,96 +567,60 @@ fn write_update_env(options: &HostInstallOptions) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn wait_ready(url: &str) -> Result<(), UpdateError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|source| UpdateError::ReadyHttp {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(UpdateError::ActivationFailed(
-                "the host transaction did not become ready within 60 seconds".to_owned(),
-            ));
-        }
-        let token = client.get(format!("{url}/auth/token")).send();
-        if let Ok(response) = token
-            && let Ok(token) = response.text()
-        {
-            let token = token.trim();
-            if let Ok(response) = client
-                .get(format!("{url}/readyz"))
-                .header("X-Decky-Auth", token)
-                .send()
-                && response.status().is_success()
-                && let Ok(document) = response.json::<serde_json::Value>()
-                && document
-                    .get("python_host_ready")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            {
-                return Ok(());
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn read_release_identity(directory: &Path) -> Result<ReleaseIdentity, UpdateError> {
+    let path = directory.join("release.json");
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).map_err(|source| UpdateError::Io {
+            path: path.clone(),
+            source,
+        })?)?;
+    let version = document
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| refused("release.json has no version"))?;
+    let build_id = document
+        .get("build_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| refused("release.json has no build_id"))?;
+    let version = Version::parse(version)
+        .map_err(|error| refused(format!("release.json has an invalid version: {error}")))?;
+    if build_id.trim().is_empty() {
+        return Err(refused("release.json has an empty build_id"));
     }
+    Ok(ReleaseIdentity::new(version, build_id))
 }
 
-fn backup_path(path: &Path, backup: &Path) -> Result<(), UpdateError> {
-    if !path.exists() {
-        return Ok(());
+fn verify_identities(
+    manual: &ReleaseIdentity,
+    managed: &ReleaseIdentity,
+    options: &HostInstallOptions,
+) -> Result<(), UpdateError> {
+    if manual != managed {
+        return Err(refused(format!(
+            "the manual archive identifies {} ({}) but the managed archive identifies {} ({})",
+            manual.version, manual.build_id, managed.version, managed.build_id
+        )));
     }
-    let relative = path
-        .file_name()
-        .map_or_else(|| "file".into(), |name| name.to_string_lossy());
-    let destination = backup.join(relative.as_ref());
-    if path.is_dir() {
-        copy_tree(path, &destination)?;
-    } else {
-        copy_file(path, &destination)?;
+    if let Some(expected) = &options.expected_version
+        && expected != &managed.version.to_string()
+    {
+        return Err(refused(format!(
+            "the signed descriptor expects version {expected} but the archive contains {}",
+            managed.version
+        )));
     }
-    Ok(())
-}
-
-fn restore_backup(options: &HostInstallOptions, backup: &Path) -> Result<(), UpdateError> {
-    for (name, destination) in [
-        (
-            "zerodeckctl",
-            options.controller_root.join("bin/zerodeckctl"),
-        ),
-        (
-            "zerodeck-install",
-            options.controller_root.join("bin/zerodeck-install"),
-        ),
-        (
-            "zerodeck-recover",
-            options.controller_root.join("bin/zerodeck-recover"),
-        ),
-        (
-            "trusted-root.json",
-            options.config_dir.join("trusted-root.json"),
-        ),
-    ] {
-        let source = backup.join(name);
-        if source.is_file() {
-            copy_file(&source, &destination)?;
-        }
+    if let Some(expected) = &options.expected_build_id
+        && expected != &managed.build_id
+    {
+        return Err(refused(format!(
+            "the signed descriptor expects build {expected} but the archive contains {}",
+            managed.build_id
+        )));
     }
-    for unit in UNITS {
-        let source = backup.join(unit);
-        if source.is_file() {
-            copy_file(&source, &options.systemd_dir.join(unit))?;
-        }
-    }
-    let _ = systemctl(options, &["daemon-reload"]);
     Ok(())
 }
 
 fn units_digest(directory: &Path) -> Result<String, UpdateError> {
-    use sha2::Digest as _;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in fs::read_dir(directory).map_err(|source| UpdateError::Io {
         path: directory.to_path_buf(),
@@ -513,24 +644,65 @@ fn units_digest(directory: &Path) -> Result<String, UpdateError> {
             })?,
         ));
     }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut hasher = sha2::Sha256::new();
-    for (name, bytes) in entries {
-        hasher.update(name.as_bytes());
-        hasher.update([0]);
-        hasher.update(bytes);
-        hasher.update([0]);
+    if entries.is_empty() {
+        return Err(refused("the manual archive has no systemd units"));
+    }
+    Ok(zerodeck_protocol::units_digest(entries))
+}
+
+fn sha256_path(path: &Path) -> Result<String, UpdateError> {
+    let mut file = File::open(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
     }
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn sha256_path(path: &Path) -> Result<String, UpdateError> {
-    use sha2::Digest as _;
-    let bytes = fs::read(path).map_err(|source| UpdateError::Io {
-        path: path.to_path_buf(),
+fn sync_directory(path: &Path) -> Result<(), UpdateError> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(to).map_err(|source| UpdateError::Io {
+        path: to.to_path_buf(),
         source,
     })?;
-    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+    for entry in fs::read_dir(from).map_err(|source| UpdateError::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let destination = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &destination)?;
+        } else {
+            fs::copy(entry.path(), &destination).map_err(|source| UpdateError::Io {
+                path: destination,
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn install_file(from: &Path, to: &Path, mode: u32) -> Result<(), UpdateError> {
@@ -552,61 +724,61 @@ fn install_file(from: &Path, to: &Path, mode: u32) -> Result<(), UpdateError> {
     })
 }
 
-fn copy_file(from: &Path, to: &Path) -> Result<(), UpdateError> {
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    fs::copy(from, to).map_err(|source| UpdateError::Io {
-        path: to.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
-    fs::create_dir_all(to).map_err(|source| UpdateError::Io {
-        path: to.to_path_buf(),
-        source,
-    })?;
-    for entry in fs::read_dir(from).map_err(|source| UpdateError::Io {
-        path: from.to_path_buf(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| UpdateError::Io {
+fn copy_verified(from: &Path, to: &Path, expected: &str) -> Result<(), UpdateError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(from)
+        .map_err(|source| UpdateError::Io {
             path: from.to_path_buf(),
             source,
         })?;
-        let destination = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &destination)?;
-        } else {
-            copy_file(&entry.path(), &destination)?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_file(path: &Path, expected: &str) -> Result<(), UpdateError> {
-    let mut file = File::open(path).map_err(|source| UpdateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .map_err(|source| UpdateError::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(|source| UpdateError::Io {
-            path: path.to_path_buf(),
+        let read = source.read(&mut buffer).map_err(|source| UpdateError::Io {
+            path: from.to_path_buf(),
             source,
         })?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
+        destination
+            .write_all(&buffer[..read])
+            .map_err(|source| UpdateError::Io {
+                path: to.to_path_buf(),
+                source,
+            })?;
     }
+    destination.sync_all().map_err(|source| UpdateError::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
     let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        return Err(UpdateError::DigestMismatch {
+            expected: GenerationId::new(expected.to_owned())?,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_file(path: &Path, expected: &str) -> Result<(), UpdateError> {
+    let actual = sha256_path(path)?;
     if actual != expected {
         return Err(UpdateError::DigestMismatch {
             expected: GenerationId::new(expected.to_owned())?,
@@ -737,6 +909,16 @@ impl WorkDir {
             path: path.clone(),
             source,
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                UpdateError::Io {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        }
         Ok(Self(path))
     }
 
@@ -753,9 +935,37 @@ impl Drop for WorkDir {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract, verify_file};
-    use crate::UpdateError;
+    use super::{ReleaseIdentity, extract, read_release_identity, verify_file, verify_identities};
+    use crate::{HostInstallOptions, UpdateError};
+    use semver::Version;
     use std::io::Write as _;
+    use std::path::PathBuf;
+
+    fn options(version: Option<&str>, build: Option<&str>) -> HostInstallOptions {
+        HostInstallOptions {
+            package: PathBuf::new(),
+            package_sha256: String::new(),
+            generation: PathBuf::new(),
+            generation_sha256: String::new(),
+            root: PathBuf::new(),
+            controller_root: PathBuf::new(),
+            systemd_dir: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            keep_list_dir: PathBuf::new(),
+            data_dir: PathBuf::new(),
+            ready_url: String::new(),
+            systemctl: PathBuf::new(),
+            start: false,
+            convert: false,
+            check: true,
+            expected_version: version.map(str::to_owned),
+            expected_build_id: build.map(str::to_owned),
+        }
+    }
+
+    fn identity(version: &str, build: &str) -> ReleaseIdentity {
+        ReleaseIdentity::new(Version::parse(version).expect("version"), build)
+    }
 
     #[test]
     fn rejects_symlinks_in_a_release_archive() {
@@ -790,5 +1000,58 @@ mod tests {
         let error = verify_file(&path, &"0".repeat(64)).expect_err("digest");
         assert!(matches!(error, UpdateError::DigestMismatch { .. }));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mixed_manual_and_managed_identities_are_rejected() {
+        let error = verify_identities(
+            &identity("0.2.0", "build-a"),
+            &identity("0.2.0", "build-b"),
+            &options(None, None),
+        )
+        .expect_err("mixed identity");
+        assert!(error.to_string().contains("managed archive identifies"));
+    }
+
+    #[test]
+    fn descriptor_identity_must_match_both_archives() {
+        let error = verify_identities(
+            &identity("0.2.0", "build-a"),
+            &identity("0.2.0", "build-a"),
+            &options(Some("0.3.0"), None),
+        )
+        .expect_err("version");
+        assert!(error.to_string().contains("expects version 0.3.0"));
+        let error = verify_identities(
+            &identity("0.2.0", "build-a"),
+            &identity("0.2.0", "build-a"),
+            &options(None, Some("build-b")),
+        )
+        .expect_err("build");
+        assert!(error.to_string().contains("expects build build-b"));
+    }
+
+    #[test]
+    fn release_json_is_required_in_both_archives() {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-release-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        assert!(read_release_identity(&directory).is_err());
+        std::fs::write(
+            directory.join("release.json"),
+            br#"{"version":"0.2.0","build_id":""}"#,
+        )
+        .expect("release");
+        assert!(read_release_identity(&directory).is_err());
+        std::fs::write(
+            directory.join("release.json"),
+            br#"{"version":"0.2.0","build_id":"build-a"}"#,
+        )
+        .expect("release");
+        assert_eq!(
+            read_release_identity(&directory).expect("identity"),
+            identity("0.2.0", "build-a")
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

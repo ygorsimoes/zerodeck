@@ -269,6 +269,14 @@ impl Default for UpdateState {
 impl UpdateState {
     #[allow(clippy::too_many_lines)]
     fn migrate_v1(bytes: &[u8]) -> Result<Self, crate::UpdateError> {
+        Self::migrate_v1_at(bytes, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn migrate_v1_at(
+        bytes: &[u8],
+        path: Option<&std::path::Path>,
+    ) -> Result<Self, crate::UpdateError> {
         #[derive(Deserialize)]
         struct V1Preview {
             pr: u64,
@@ -321,69 +329,92 @@ impl UpdateState {
             #[serde(default)]
             last_error: Option<String>,
         }
+        impl V1Preview {
+            fn session(self) -> PreviewSession {
+                PreviewSession {
+                    schema: crate::PREVIEW_SESSION_SCHEMA,
+                    pr: self.pr,
+                    tested_sha: self.tested_sha,
+                    scope: self.scope,
+                    version: self.version,
+                    build_id: self.build_id,
+                    digest: self.digest,
+                    assets: None,
+                    anchor: self.anchor.map(|generation| ConfirmedGeneration {
+                        generation,
+                        selection: self
+                            .anchor_channel
+                            .map_or(Selection::Unknown, Selection::Follow),
+                        data_schema: CURRENT_DATA_SCHEMA,
+                    }),
+                    anchor_host: None,
+                    anchor_host_backup: None,
+                    previous_preview: self.previous_preview,
+                    entered_at: self.entered_at,
+                    expires: self.expires,
+                }
+            }
+        }
         let old: V1State = serde_json::from_slice(bytes).map_err(crate::UpdateError::Json)?;
         let mut state = Self::new();
-        state.rollback_target = old.rollback_target;
+        state.rollback_target.clone_from(&old.rollback_target);
         state.quarantined = old.quarantined;
         state.last_result = old.last_result;
         state.last_error = old.last_error;
-        let mut pending_note = None;
-        if let Some(pending) = &old.pending {
-            pending_note = Some(match pending.phase {
-                TransactionPhase::Confirmed
-                    if old.last_confirmed.as_ref() == Some(&pending.candidate) =>
-                {
-                    format!("migrated confirmed transaction {}", pending.id)
+        let current = path
+            .and_then(|path| path.parent())
+            .and_then(|state_dir| state_dir.parent())
+            .and_then(|root| std::fs::read_to_string(root.join("current")).ok())
+            .and_then(|value| GenerationId::new(value.trim()).ok());
+        let mut note = None;
+        let mut confirmed = old.last_confirmed.clone();
+        if let Some(pending) = old.pending {
+            let already_confirmed = pending.phase == TransactionPhase::Confirmed
+                && old.last_confirmed.as_ref() == Some(&pending.candidate);
+            if already_confirmed {
+                confirmed = Some(pending.candidate.clone());
+                note = Some(format!("migrated confirmed transaction {}", pending.id));
+            } else if current.as_ref() == Some(&pending.candidate) {
+                if old.last_confirmed.as_ref() == Some(&pending.candidate) {
+                    // The v1 state already recorded this generation as confirmed; the stale
+                    // pending record is the interrupted re-activation, not a new candidate.
+                    note = Some(format!(
+                        "dropped stale pending re-activation {} for confirmed {}",
+                        pending.id, pending.candidate
+                    ));
+                } else {
+                    let mut transaction = PendingTransaction::runtime(
+                        pending.id,
+                        pending.previous.clone(),
+                        pending.candidate.clone(),
+                        pending.phase,
+                    );
+                    transaction.was_running = pending.was_running;
+                    transaction.start_attempted = pending.start_attempted;
+                    transaction.rollback_target.clone_from(&pending.rollback_target);
+                    transaction.preview = pending.preview.map(V1Preview::session);
+                    transaction.preview_exit = pending.preview_exit;
+                    state.pending = Some(transaction);
+                    note = Some(format!(
+                        "reconciled v1 pending transaction {} in phase {:?}; current points at {}",
+                        pending.id, pending.phase, pending.candidate
+                    ));
                 }
-                _ => format!(
-                    "dropped uncommitted v1 transaction {} in phase {:?} (previous {:?}, running {},                      start_attempted {}, rollback {:?}, preview {}, preview_exit {})",
+            } else {
+                note = Some(format!(
+                    "dropped v1 transaction {} in phase {:?}; current is {} and candidate {} was not active",
                     pending.id,
                     pending.phase,
-                    pending.previous,
-                    pending.was_running,
-                    pending.start_attempted,
-                    pending.rollback_target,
-                    pending.preview.is_some(),
-                    pending.preview_exit
-                ),
-            });
+                    current.map_or_else(|| "absent".to_owned(), |current| current.to_string()),
+                    pending.candidate
+                ));
+            }
         }
-        let confirmed = if old.pending.as_ref().is_some_and(|pending| {
-            pending.phase == TransactionPhase::Confirmed
-                && old.last_confirmed.as_ref() == Some(&pending.candidate)
-        }) {
-            old.pending
-                .as_ref()
-                .map(|pending| pending.candidate.clone())
-        } else {
-            old.last_confirmed
-        };
         if let Some(generation) = confirmed {
             state.confirmed = Some(ConfirmedGeneration::unknown(generation));
         }
-        state.preview = old.preview.map(|preview| PreviewSession {
-            schema: crate::PREVIEW_SESSION_SCHEMA,
-            pr: preview.pr,
-            tested_sha: preview.tested_sha,
-            scope: preview.scope,
-            version: preview.version,
-            build_id: preview.build_id,
-            digest: preview.digest,
-            assets: None,
-            anchor: preview.anchor.map(|generation| ConfirmedGeneration {
-                generation,
-                selection: preview
-                    .anchor_channel
-                    .map_or(Selection::Unknown, Selection::Follow),
-                data_schema: 1,
-            }),
-            anchor_host: None,
-            anchor_host_backup: None,
-            previous_preview: preview.previous_preview,
-            entered_at: preview.entered_at,
-            expires: preview.expires,
-        });
-        if let Some(note) = pending_note {
+        state.preview = old.preview.map(V1Preview::session);
+        if let Some(note) = note {
             state.last_result = Some(note);
         }
         Ok(state)
@@ -566,6 +597,14 @@ impl Schema for UpdateState {
 
     fn migrate(bytes: &[u8], from: u32) -> Option<Result<Self, crate::UpdateError>> {
         (from == 1).then(|| Self::migrate_v1(bytes))
+    }
+
+    fn migrate_at(
+        bytes: &[u8],
+        from: u32,
+        path: &std::path::Path,
+    ) -> Option<Result<Self, crate::UpdateError>> {
+        (from == 1).then(|| Self::migrate_v1_at(bytes, Some(path)))
     }
 }
 
@@ -1105,6 +1144,120 @@ mod tests {
         );
         let second = store.read().expect("idempotent");
         assert_eq!(second, state);
+    }
+
+    fn seed_v1_pending(
+        dir: &TestDir,
+        phase: &str,
+        previous: &GenerationId,
+        candidate: &GenerationId,
+        last_confirmed: Option<&GenerationId>,
+        current: Option<&GenerationId>,
+    ) -> std::path::PathBuf {
+        let path = dir.0.join("state/update.json");
+        fs::create_dir_all(path.parent().expect("state")).expect("state dir");
+        let last = last_confirmed.map_or_else(|| "null".to_owned(), |value| format!("\"{value}\""));
+        fs::write(
+            &path,
+            format!(
+                r#"{{
+                    "schema": 1,
+                    "last_confirmed": {last},
+                    "rollback_target": null,
+                    "quarantined": [],
+                    "pending": {{
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "previous": "{previous}",
+                        "candidate": "{candidate}",
+                        "phase": "{phase}",
+                        "was_running": true,
+                        "start_attempted": true,
+                        "rollback_target": null,
+                        "preview": null,
+                        "preview_exit": false
+                    }},
+                    "preview": null,
+                    "last_result": null,
+                    "last_error": null
+                }}"#
+            ),
+        )
+        .expect("seed v1");
+        if let Some(current) = current {
+            fs::write(dir.0.join("current"), format!("{current}\n")).expect("current");
+        }
+        path
+    }
+
+    #[test]
+    fn v1_migration_reconciles_a_switched_pending_transaction() {
+        let dir = TestDir::new("migrate-switched");
+        let previous = generation_id('a');
+        let candidate = generation_id('b');
+        let path = seed_v1_pending(
+            &dir,
+            "switched",
+            &previous,
+            &candidate,
+            Some(&previous),
+            Some(&candidate),
+        );
+        let state = StateStore::new(&path).read().expect("migrate");
+        let pending = state
+            .pending
+            .as_ref()
+            .expect("pending is reconciled, not dropped");
+        assert_eq!(pending.candidate(), &candidate);
+        assert_eq!(pending.phase, TransactionPhase::Switched);
+        assert_eq!(state.confirmed_generation(), Some(&previous));
+        assert!(
+            state
+                .last_result
+                .as_deref()
+                .is_some_and(|note| note.contains("reconciled v1 pending"))
+        );
+    }
+
+    #[test]
+    fn v1_migration_drops_a_pending_transaction_that_never_switched() {
+        let dir = TestDir::new("migrate-prepared");
+        let previous = generation_id('a');
+        let candidate = generation_id('b');
+        let path = seed_v1_pending(
+            &dir,
+            "prepared",
+            &previous,
+            &candidate,
+            Some(&previous),
+            Some(&previous),
+        );
+        let state = StateStore::new(&path).read().expect("migrate");
+        assert!(state.pending.is_none());
+        assert_eq!(state.confirmed_generation(), Some(&previous));
+        assert!(
+            state
+                .last_result
+                .as_deref()
+                .is_some_and(|note| note.contains("was not active"))
+        );
+    }
+
+    #[test]
+    fn v1_migration_promotes_a_confirmed_candidate_without_a_pending_record() {
+        let dir = TestDir::new("migrate-confirmed");
+        let previous = generation_id('a');
+        let candidate = generation_id('b');
+        let path = seed_v1_pending(
+            &dir,
+            "confirmed",
+            &previous,
+            &candidate,
+            Some(&candidate),
+            Some(&candidate),
+        );
+        let state = StateStore::new(&path).read().expect("migrate");
+        assert!(state.pending.is_none());
+        assert_eq!(state.confirmed_generation(), Some(&candidate));
     }
 
     #[test]

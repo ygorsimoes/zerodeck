@@ -48,6 +48,8 @@ struct Backup {
     mode: u32,
     #[serde(default = "default_existed")]
     existed: bool,
+    #[serde(default)]
+    directory: bool,
 }
 
 fn default_existed() -> bool {
@@ -73,6 +75,7 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(cli: &Cli) -> Result<(), Error> {
     let journal_path = cli.root.join("state").join(JOURNAL_FILE);
     let bytes = match fs::read(&journal_path) {
@@ -124,7 +127,14 @@ fn run(cli: &Cli) -> Result<(), Error> {
             continue;
         }
         if !entry.existed {
-            match fs::remove_file(&entry.path) {
+            let is_directory = entry.directory
+                || fs::symlink_metadata(&entry.path).is_ok_and(|metadata| metadata.is_dir());
+            let removed = if is_directory {
+                fs::remove_dir_all(&entry.path)
+            } else {
+                fs::remove_file(&entry.path)
+            };
+            match removed {
                 Ok(()) => {}
                 Err(source) if source.kind() == io::ErrorKind::NotFound => {}
                 Err(source) => {
@@ -142,10 +152,15 @@ fn run(cli: &Cli) -> Result<(), Error> {
                 source,
             })?;
         }
-        fs::copy(&entry.backup, &entry.path).map_err(|source| Error::Io {
-            path: entry.path.clone(),
-            source,
-        })?;
+        if entry.directory {
+            let _ = fs::remove_dir_all(&entry.path);
+            copy_tree(&entry.backup, &entry.path)?;
+        } else {
+            fs::copy(&entry.backup, &entry.path).map_err(|source| Error::Io {
+                path: entry.path.clone(),
+                source,
+            })?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -164,6 +179,32 @@ fn run(cli: &Cli) -> Result<(), Error> {
             journal.backups.len(),
             journal.transaction_id
         );
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
+    fs::create_dir_all(to).map_err(|source| Error::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    for entry in fs::read_dir(from).map_err(|source| Error::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| Error::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target).map_err(|source| Error::Io {
+                path: target,
+                source,
+            })?;
+        }
     }
     Ok(())
 }

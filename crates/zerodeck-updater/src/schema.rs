@@ -33,6 +33,18 @@ pub trait Schema: Serialize + DeserializeOwned {
     {
         None
     }
+
+    /// Migrates an older document with knowledge of the file being replaced.
+    ///
+    /// State migration uses this to reconcile the active generation reference before schema 2 is
+    /// written.
+    #[must_use]
+    fn migrate_at(bytes: &[u8], from: u32, _path: &Path) -> Option<Result<Self, UpdateError>>
+    where
+        Self: Sized,
+    {
+        Self::migrate(bytes, from)
+    }
 }
 
 /// Atomic JSON persistence for one [`Schema`] document.
@@ -107,7 +119,7 @@ impl<T: Schema> SchemaFile<T> {
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(0);
         if from != T::SCHEMA {
-            let Some(migrated) = T::migrate(&bytes, from) else {
+            let Some(migrated) = T::migrate_at(&bytes, from, &self.path) else {
                 return Err(UpdateError::UnsupportedSchema(from));
             };
             let migrated = migrated?;

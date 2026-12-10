@@ -209,3 +209,46 @@ impl PreviewIndex {
         Ok(())
     }
 }
+
+/// Deterministic digest over systemd unit files, used by the host transaction, release
+/// packaging and preview descriptors.
+///
+/// Entries are reduced to their base file name and sorted, so the digest is identical whether it
+/// is computed from an extracted wrapper directory or from a manual archive. Every name and its
+/// bytes are separated by a NUL byte.
+#[must_use]
+pub fn units_digest<I>(entries: I) -> String
+where
+    I: IntoIterator<Item = (String, Vec<u8>)>,
+{
+    use sha2::Digest as _;
+
+    let mut entries: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .map(|(name, bytes)| {
+            let name = std::path::Path::new(&name)
+                .file_name()
+                .map_or(name.clone(), |name| name.to_string_lossy().into_owned());
+            (name, bytes)
+        })
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = sha2::Sha256::new();
+    for (name, bytes) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(bytes);
+        hasher.update([0]);
+    }
+    hex(&hasher.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    output
+}

@@ -462,15 +462,7 @@ fn units_digest(manual: &Path) -> Result<String, Error> {
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "no units"),
         });
     }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut hasher = Sha256::new();
-    for (name, bytes) in entries {
-        hasher.update(name.as_bytes());
-        hasher.update([0]);
-        hasher.update(bytes);
-        hasher.update([0]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(zerodeck_protocol::units_digest(entries))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

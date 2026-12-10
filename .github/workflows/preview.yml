@@ -113,6 +113,15 @@ jobs:
             echo "run ${run_id} is not a successful same-repository PR run" >&2
             exit 1
           }
+          jobs="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")"
+          for job in rust deny python frontend docker; do
+            jq -e --arg name "${job}" \
+              '.jobs[] | select(.name == $name and .conclusion == "success")' \
+              <<<"${jobs}" >/dev/null || {
+              echo "run ${run_id} did not complete required job ${job}" >&2
+              exit 1
+            }
+          done
           tested_sha="$(jq -r .head_sha <<<"${run}")"
           run_attempt="$(jq -r .run_attempt <<<"${run}")"
           merge_sha="$(gh api "repos/${REPO}/git/ref/pull/${PR}/merge" --jq .object.sha 2>/dev/null || true)"

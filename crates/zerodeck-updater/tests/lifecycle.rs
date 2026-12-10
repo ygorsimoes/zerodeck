@@ -167,6 +167,16 @@ fn daemon_bin() -> PathBuf {
     candidate
 }
 
+fn write_frontend_fixture(dir: &Path) {
+    for file in ["index.js", "bootstrap.js", "fallback.js"] {
+        write_file(
+            &dir.join(file),
+            b"console.log('zerodeck lifecycle fixture');\n",
+            0o644,
+        );
+    }
+}
+
 fn write_systemd_units(dir: &Path) {
     for unit in [
         "zerodeck.service",
@@ -219,7 +229,7 @@ fn package_manual(
         &repo_file("hosts/python/zerodeck_py_host"),
         &root.join("python/zerodeck_py_host"),
     );
-    copy_tree(&repo_file("frontend/dist"), &root.join("frontend"));
+    write_frontend_fixture(&root.join("frontend"));
     write_file(
         &root.join("release.json"),
         &release_json(version, build_id),
@@ -240,7 +250,7 @@ fn package_managed(temp: &Temp, daemon: &Path, version: &str, build_id: &str) ->
         &repo_file("hosts/python/zerodeck_py_host"),
         &root.join("python/zerodeck_py_host"),
     );
-    copy_tree(&repo_file("frontend/dist"), &root.join("frontend"));
+    write_frontend_fixture(&root.join("frontend"));
     write_file(
         &root.join("release.json"),
         &release_json(version, build_id),

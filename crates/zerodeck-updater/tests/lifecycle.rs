@@ -294,6 +294,7 @@ echo $! >"$state/daemon.pid"
         r#"#!/usr/bin/env bash
 set -euo pipefail
 state="{state}"
+root="{root}"
 mkdir -p "$state"
 printf '%s\n' "$*" >>"{log}"
 if [[ "${{1:-}}" == "show" ]]; then
@@ -347,6 +348,11 @@ if [[ "${{1:-}}" == "stop" ]]; then
     exit 0
 fi
 if [[ "${{1:-}}" == "start" ]]; then
+    if [[ "$*" == *"zerodeck-apply.service"* ]]; then
+        ZERODECK_SYSTEMCTL="$0" ZERODECK_READY_URL="http://127.0.0.1:{port}" \
+            "$root/bin/zerodeckctl" --root "$root" apply
+        exit $?
+    fi
     if [[ -f "$state/daemon.pid" ]]; then
         kill "$(cat "$state/daemon.pid")" 2>/dev/null || true
         rm -f "$state/daemon.pid"
@@ -363,7 +369,9 @@ exit 0
 "#,
         state = state.display(),
         log = temp.0.join("systemctl.log").display(),
-        hook = hook.display()
+        hook = hook.display(),
+        port = port,
+        root = root.display()
     );
     write_file(&path, script.as_bytes(), 0o755);
     path
@@ -513,8 +521,18 @@ fn extract_archive(archive: &Path, destination: &Path) {
 
 fn release_identity(managed: &Path, destination: &Path) -> (String, String) {
     extract_archive(managed, destination);
+    let mut release_path = destination.join("release.json");
+    if !release_path.is_file()
+        && let Some(wrapper) = fs::read_dir(destination)
+            .expect("release root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir())
+    {
+        release_path = wrapper.join("release.json");
+    }
     let document: serde_json::Value =
-        serde_json::from_slice(&fs::read(destination.join("release.json")).expect("release.json"))
+        serde_json::from_slice(&fs::read(&release_path).expect("release.json"))
             .expect("release json");
     (
         document["version"].as_str().expect("version").to_owned(),
@@ -626,6 +644,12 @@ fn clone_managed(
 ) -> (PathBuf, String) {
     let root = temp.0.join(format!("clone-{label}"));
     copy_tree(source, &root);
+    // copy_tree uses fixture modes; the daemon must stay executable for the restart hook.
+    fs::set_permissions(
+        root.join("bin/zerodeckd"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("daemon mode");
     write_file(
         &root.join("release.json"),
         &release_json(version, build_id),
@@ -653,6 +677,14 @@ fn record_scenario(name: &str) {
         format!("{{\"scenario\":\"{name}\",\"status\":\"passed\"}}\n"),
     )
     .expect("scenario result");
+}
+
+fn stop_fake_service(systemctl: &Path) {
+    let status = Command::new(systemctl)
+        .args(["stop", "--", "zerodeck.service"])
+        .status()
+        .expect("stop fake service");
+    assert!(status.success(), "fake systemctl stop failed");
 }
 
 fn daemon_pid(temp: &Temp) -> PathBuf {
@@ -1251,6 +1283,7 @@ fn packaged_release_upgrades_and_rolls_back() {
     assert_bootstrap_ok(&output);
     baseline.assert_identity(&version, &build_id);
     drop(baseline);
+    stop_fake_service(&systemctl);
 
     let (manual_b, manual_digest_b) = clone_manual(&temp, &manual, "b", &version, &build_id);
     let (managed_b, managed_digest_b) = clone_managed(&temp, &generation, "b", &version, &build_id);
@@ -1277,6 +1310,7 @@ fn packaged_release_upgrades_and_rolls_back() {
     assert_bootstrap_ok(&upgrade);
     candidate.assert_identity(&version, &build_id);
     drop(candidate);
+    stop_fake_service(&systemctl);
 
     let root = install_root(&temp);
     let controller = controller_path(&temp);
@@ -1291,29 +1325,15 @@ fn packaged_release_upgrades_and_rolls_back() {
         .arg("--root")
         .arg(&root)
         .arg("rollback")
+        .env("ZERODECK_SYSTEMCTL", &systemctl)
+        .env("ZERODECK_READY_URL", format!("http://127.0.0.1:{port}"))
         .output()
         .expect("rollback");
-    let _ = rollback;
-    let baseline = Daemon::start(
-        &generation,
-        temp.0.join("home/deck/homebrew").as_path(),
-        port,
-        &temp.0.join("baseline-2.log"),
-        Some(&daemon_pid(&temp)),
-    );
-    let apply = Command::new(&controller)
-        .arg("--root")
-        .arg(&root)
-        .arg("apply")
-        .output()
-        .expect("apply");
     assert!(
-        apply.status.success(),
-        "rollback apply failed: {}\n{}",
-        String::from_utf8_lossy(&apply.stdout),
-        String::from_utf8_lossy(&apply.stderr)
+        rollback.status.success(),
+        "rollback request failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
     );
-    baseline.assert_identity(&version, &build_id);
     assert_eq!(
         fs::read_to_string(root.join("current"))
             .expect("current")

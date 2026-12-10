@@ -53,6 +53,11 @@ units digest:
     "recover": {"name": "zerodeck-recover-linux-x86_64", "digest": "<64 hex>", "size": 1234},
     "units": "<64 hex>"
   },
+  "qualification": {
+    "name": "qualification.json",
+    "digest": "<64 hex>",
+    "size": 1234
+  },
   "expires": 1767225600
 }
 ```
@@ -63,7 +68,10 @@ managed archives, controller, units and recovery). A managed preview cannot vali
 controller, host transaction or systemd units; those require `full` and the native host transaction.
 
 The detached signature is the hex-encoded ed25519 signature over the exact descriptor bytes, next to
-the descriptor as `<name>.sig`.
+the descriptor as `<name>.sig`. `qualification` is optional for online previews and required for an
+importable bundle: `preview import` re-hashes `qualification.json` and rejects it unless it matches
+the signed size and digest. The evidence also carries `suite: "ci-v1"` and exactly the required
+`rust`, `deny`, `python`, `frontend` and `docker` jobs.
 
 ## Verifying a candidate
 

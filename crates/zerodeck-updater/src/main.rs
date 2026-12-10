@@ -18,8 +18,8 @@ use zerodeck_updater::{
     AuthorizedRelease, BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions,
     GenerationId, GenerationStore, HostInstallOptions, PreviewDescriptor, PreviewDescriptorExt,
     PreviewScope, RecoveryJournal, RecoveryMode, ReleaseIdentity, SelectionPolicy, StateStore,
-    SystemCommandRunner, SystemdService, TrustStateStore, UninstallOptions, UpdateError,
-    UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
+    SystemCommandRunner, SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions,
+    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
     bootstrap_generation, confirm_bootstrap, create_backup, disable_marker, enable_marker,
     enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
     execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
@@ -1654,7 +1654,17 @@ async fn full_preview_install(
         },
     );
     if outcome.is_err() && !had_backup {
-        let _ = fs::remove_dir_all(&backup);
+        // A failure after the journal commit can still leave a confirmed preview. Never delete the
+        // anchor backup that committed state references.
+        let committed = state.read().is_ok_and(|state| {
+            state.preview.as_ref().is_some_and(|session| {
+                session.digest
+                    == GenerationId::new(assets.managed.digest.clone()).expect("valid digest")
+            })
+        });
+        if !committed {
+            let _ = fs::remove_dir_all(&backup);
+        }
     }
     let outcome = outcome?;
     let _ = current;
@@ -3716,7 +3726,8 @@ async fn start_apply_and_report(
     expected: &zerodeck_updater::GenerationId,
 ) -> Result<(), UpdateError> {
     let requests = ApplyRequestStore::for_state(state);
-    let mut command = tokio::process::Command::new("systemctl");
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL").unwrap_or_else(|_| "systemctl".to_owned());
+    let mut command = tokio::process::Command::new(systemctl);
     command
         .args(["start", "--wait", "--", APPLY_UNIT])
         .kill_on_drop(true);
@@ -3902,7 +3913,13 @@ fn managed_service() -> Result<SystemdService, UpdateError> {
         endpoint: endpoint.clone(),
         reason: error.to_string(),
     })?;
-    Ok(SystemdService::new(DAEMON_UNIT, url))
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL")
+        .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from);
+    Ok(SystemdService::with_systemctl(
+        DAEMON_UNIT,
+        url,
+        std::sync::Arc::new(TokioSystemctl::with_binary(systemctl)),
+    ))
 }
 
 /// Looks `name` up in the environment first, then in the installer's `update.env`.

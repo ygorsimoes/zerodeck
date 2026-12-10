@@ -253,7 +253,11 @@ pub(crate) fn confirm_bootstrap_locked(
         journal.finish(root)?;
     }
     BootRecoveryMarker::record_best_effort(store);
-    store.gc(&persisted, std::slice::from_ref(pending.candidate()))?;
+    if let Err(error) = store.gc(&persisted, std::slice::from_ref(pending.candidate())) {
+        eprintln!(
+            "zerodeckctl: the committed transaction could not collect old generations: {error}"
+        );
+    }
 
     Ok(outcome(
         pending.candidate().clone(),

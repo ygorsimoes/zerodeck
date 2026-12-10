@@ -369,6 +369,12 @@ if [[ "${{1:-}}" == "stop" ]]; then
     exit 0
 fi
 if [[ "${{1:-}}" == "start" ]]; then
+    # Real interruption for the packaged recovery scenario: the release installer has no debug
+    # fault hook, so the fixture kills the process that invoked systemctl after the journal exists.
+    if [[ "${{FAKE_SYSTEMCTL_KILL_PARENT_ON_START:-0}}" == "1" ]]; then
+        kill -9 "$PPID" 2>/dev/null || true
+        exit 1
+    fi
     if [[ "$*" == *"zerodeck-apply.service"* ]]; then
         ZERODECK_SYSTEMCTL="$0" ZERODECK_READY_URL="http://127.0.0.1:{port}" \
             "$root/bin/zerodeckctl" --root "$root" apply
@@ -1417,7 +1423,7 @@ fn packaged_release_recovers_an_interrupted_bootstrap() {
         .arg(&systemctl)
         .arg("--start")
         .env("ZERODECK_BIN_DIR", temp.0.join("install/bin"))
-        .env("ZERODECK_HOST_TEST_PANIC_AFTER_PREPARE", "1")
+        .env("FAKE_SYSTEMCTL_KILL_PARENT_ON_START", "1")
         .env("ZERODECK_ACTIVATION_TIMEOUT_SECS", "2")
         .output()
         .expect("run interrupted host install");

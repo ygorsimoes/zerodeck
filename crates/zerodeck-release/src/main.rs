@@ -236,8 +236,6 @@ enum Command {
         min_updater: String,
         #[arg(long, default_value_t = 90)]
         expires_days: u64,
-        #[arg(long)]
-        allow_historical: bool,
     },
     /// Reconcile Stable and Beta/Testing from immutable release history.
     UpdateChannels {
@@ -692,7 +690,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             out,
             min_updater,
             expires_days,
-            allow_historical,
         } => {
             let outcome = sign_release(
                 &gh,
@@ -708,7 +705,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     out,
                     min_updater: Version::parse(&min_updater)?,
                     expires_days,
-                    allow_historical,
+                    allow_historical: false,
                 },
             )?;
             println!(

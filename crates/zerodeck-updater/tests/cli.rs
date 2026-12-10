@@ -170,8 +170,12 @@ fn check_only_while_a_preview_is_active_does_not_load_or_write_channel_state() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(
-        !root.0.join("state/catalog-state.json").exists(),
+        !root.0.join("state/catalog.json").exists(),
         "a timer check must not load or persist channel metadata during a preview"
+    );
+    assert!(
+        !root.0.join("state/trust.json").exists(),
+        "a timer check must not move the trusted sequence floor during a preview"
     );
 }
 

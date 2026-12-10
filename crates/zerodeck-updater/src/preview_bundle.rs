@@ -93,10 +93,13 @@ pub fn verify_preview_bundle(
         && qualification["artifact_id"].as_u64() == Some(descriptor.artifact_id)
         && qualification["digest"].as_str() == Some(descriptor.digest.as_str())
         && qualification["size"].as_u64() == Some(descriptor.size);
-    let completed_jobs = qualification["jobs"]
-        .as_array()
-        .is_some_and(|jobs| !jobs.is_empty() && jobs.iter().all(|job| job.as_str().is_some()));
-    if !names_signed_bytes || !completed_jobs {
+    let required_jobs = ["rust", "deny", "python", "frontend", "docker"];
+    let completed_jobs = qualification["jobs"].as_array().is_some_and(|jobs| {
+        let names: Vec<&str> = jobs.iter().filter_map(serde_json::Value::as_str).collect();
+        names.len() == required_jobs.len() && required_jobs.iter().all(|job| names.contains(job))
+    });
+    let supported_suite = qualification["suite"].as_str() == Some("ci-v1");
+    if !names_signed_bytes || !completed_jobs || !supported_suite {
         return Err(rejected(
             "qualification evidence does not name the signed run, bytes and completed jobs"
                 .to_owned(),
@@ -552,7 +555,8 @@ mod tests {
             "artifact_id": 42,
             "digest": hex::encode(sha2::Sha256::digest(payload)),
             "size": payload.len(),
-            "jobs": ["rust", "docker", "vm"],
+            "suite": "ci-v1",
+            "jobs": ["rust", "deny", "python", "frontend", "docker"],
         });
         fs::write(
             directory.join("qualification.json"),

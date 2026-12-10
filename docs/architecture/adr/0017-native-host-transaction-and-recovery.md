@@ -8,11 +8,15 @@ shell parser could make an interrupted install unrecoverable.
 
 ## Decision
 
-- `zerodeck-install host` runs the host transaction in Rust. It verifies the manual and managed
-  archives, writes `state/recovery-journal.json` before the first mutation, backs up the controller,
-  units, recovery binary and `UpdateState`, installs the generation, enables/starts units, waits for
-  the real authenticated `/readyz` identity, records `UpdateState.host`, and writes the commit marker
-  only after the state commit is durable.
+- `zerodeck-install host` runs the host transaction in Rust. It copies both archives into a
+  root-private directory, verifies the descriptor digests, compares the manual and managed
+  `release.json` identity with the signed expected version/build, and writes one recovery journal
+  covering every mutated controller, unit, config, keep-list, `current` and `UpdateState` path.
+- It switches `current` before stopping the old unit, starts the new unit, and verifies the full
+  authenticated identity (unit invocation, main PID, version, build, Python host, frontend and RPC
+  ping) before recording `UpdateState.host` and writing the commit marker.
+- The bootstrap prepare/confirm steps reuse the host journal instead of starting a second one. A
+  failure stops/disables whatever the transaction started and restores every journaled path.
 - `crates/zerodeck-recover` is a separate, minimal binary. It understands only the journal and
   marker; it does not link the controller or parse `UpdateState`. It restores backups unless the
   committed transaction id matches.

@@ -212,6 +212,13 @@ impl UpdateState {
         };
         let data_schema = pending.data_schema;
         self.set_confirmed(candidate.clone(), selection, data_schema);
+        match &pending.operation {
+            PendingOperation::Host { candidate, .. } => self.host = Some(candidate.clone()),
+            PendingOperation::HostAndRuntime { candidate_host, .. } => {
+                self.host = Some(candidate_host.clone());
+            }
+            PendingOperation::Runtime { .. } => {}
+        }
         if let Some(requested) = requested_rollback {
             self.rollback_target = Some(requested);
             self.rollback_selection = None;
@@ -745,8 +752,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ConfirmedGeneration, PendingTransaction, Selection, StateStore, TransactionPhase,
-        TrustState, TrustStateStore, UpdateState,
+        ConfirmedGeneration, HostIdentity, PendingOperation, PendingTransaction, Selection,
+        StateStore, TransactionPhase, TrustState, TrustStateStore, UpdateState,
     };
     use crate::{GenerationId, UpdateError};
 
@@ -1013,6 +1020,30 @@ mod tests {
         state.confirm();
 
         assert_eq!(state.rollback_target, Some(rollback));
+    }
+
+    #[test]
+    fn confirm_promotes_the_host_identity_from_a_host_and_runtime_transaction() {
+        let previous = generation_id('a');
+        let candidate = generation_id('b');
+        let host = HostIdentity {
+            version: semver::Version::parse("0.1.7").expect("version"),
+            digest: candidate.clone(),
+            units_digest: "e".repeat(64),
+            min_controller: semver::Version::parse("0.1.7").expect("version"),
+        };
+        let mut transaction = pending(Some(previous), candidate.clone());
+        transaction.operation = PendingOperation::HostAndRuntime {
+            previous: Some(generation_id('a')),
+            candidate: candidate.clone(),
+            previous_host: None,
+            candidate_host: host.clone(),
+        };
+        let mut state = UpdateState::new();
+        state.pending = Some(transaction);
+        state.confirm();
+        assert_eq!(state.host, Some(host));
+        assert_eq!(state.confirmed_generation(), Some(&candidate));
     }
 
     #[test]

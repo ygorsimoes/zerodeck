@@ -300,7 +300,7 @@ fn install_files(
     let installer_digest = GenerationId::new(sha256_path(&installer)?)?;
     let state = StateStore::new(state_path);
     let mut persisted = state.read()?;
-    persisted.host = Some(crate::HostIdentity {
+    let host = crate::HostIdentity {
         version: store
             .verify_generation(generation)?
             .release()
@@ -313,7 +313,16 @@ fn install_files(
             .release()
             .version()
             .clone(),
-    });
+    };
+    if let Some(pending) = persisted.pending.as_mut() {
+        pending.operation = crate::PendingOperation::HostAndRuntime {
+            previous: pending.previous().cloned(),
+            candidate: generation.clone(),
+            previous_host: persisted.host.clone(),
+            candidate_host: host.clone(),
+        };
+    }
+    persisted.host = Some(host);
     if let Some(mutate) = mutate {
         mutate(&mut persisted)?;
     }

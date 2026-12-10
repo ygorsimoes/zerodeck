@@ -57,7 +57,9 @@ cargo run -p zerodeck-release -- --repo owner/repo verify --channel stable \
 
 ## Qualification (`release-qualification/v2`)
 
-The retired VM/QEMU/KVM gate is gone. `.github/workflows/qualify-release.yml`:
+The retired VM/QEMU/KVM gate is gone. Repository branch protection must require the CI job ids
+`rust`, `deny`, `python`, `frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
+for `main`; `coverage` remains informative. `.github/workflows/qualify-release.yml`:
 
 - checks out protected `main` and records its commit as `harnessSha`;
 - downloads the candidate by release id (never executes candidate test code);
@@ -67,10 +69,14 @@ The retired VM/QEMU/KVM gate is gone. `.github/workflows/qualify-release.yml`:
   `harnessSha`, platform, profile, scenario list, and the manual, managed, installer, host, units,
   launcher, install-script and recovery digests.
 
-`just test-qualification` refuses to run unless the host is Linux/x86_64 and both expected archive
-digests are supplied. The packaged test starts the real packaged daemon, fetches `/auth/token`, and
-checks `/readyz` with the full identity. A daemon that cannot start, load Python or answer readiness
-fails qualification.
+`just test-qualification` refuses to run unless the host is Linux/x86_64 (or
+`ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1` is set for a non-qualifying local run) and both expected
+archive digests are supplied. The packaged scenarios emit their own result files; the recipe fails
+when a required scenario did not run and writes `dist/lifecycle-result.json` from the observed set.
+The packaged test starts the real packaged daemon, fetches `/auth/token`, and checks `/readyz` with
+the full identity, including the systemd invocation. A daemon that cannot start, load Python or
+answer readiness fails qualification. Upgrade/rollback use packaged bytes on both sides, and the
+recovery scenario interrupts a real host transaction and finishes it with `zerodeck-recover`.
 
 Published releases built before schema 2 are accepted only through an explicit
 `tag + sourceSha + manualSha256 + managedSha256 + profile` entry in
@@ -105,9 +111,12 @@ requested scope. There is no manual two-step requirement.
 2. plans the download and free-space requirement without changing anything;
 3. downloads the exact archives with bounded size and SHA-256 verification;
 4. extracts the manual archive with path and entry-type checks;
-5. elevates only for `zerodeck-install host`, which backs up the controller, units, state and
-   current reference, installs the managed generation, starts/enables the units, waits for the real
-   authenticated readiness identity, and records `UpdateState.host`.
+5. elevates only for `zerodeck-install host`, which copies the verified archives into a root-only
+   work directory, compares the manual and managed `release.json` identities, journals every
+   controller/unit/config/current path, switches `current` before stopping the old unit, starts the
+   new unit, verifies its full authenticated readiness identity, and only then commits
+   `UpdateState.host`. A failure stops/disables what the transaction started and restores every
+   journaled path.
 
 No Bash recovery shim exists. `zerodeck-recover` is a standalone binary that reads only the recovery
 journal and commit marker, restores controller/units/recover/state backups unless the transaction
@@ -115,9 +124,18 @@ committed, and never touches `state/trust.json`.
 
 The public command is `/home/.zerodeck/bin/zerodeck`; the host transaction also links it into the
 installing user's `~/.local/bin` when running through `sudo`. `zerodeck update` is advisory and does
-not write catalog/trust/update state; `zerodeck upgrade` is the one-shot check+download+activate;
-`zerodeck repair` explicitly delegates to the pinned installer with `--force-reinstall`.
+not write catalog/trust/update state (it is authorized because it reads root-owned state);
+`zerodeck upgrade` is the one-shot check+download+activate; `zerodeck repair` explicitly delegates
+to the pinned installer with the installed endpoints and the exact installed release.
 `zerodeckctl` keeps the administrative update/upgrade semantics.
+
+Full previews use the same journaled host transaction and retain the anchor controller/units/update
+endpoints. `switch pr N --full` is the explicit opt-in; `switch back` and `preview leave --offline`
+restore the anchor host, generation and selection under one lock, with a daemon reload and readiness
+check. The host installs `/etc/zerodeck/preview-root.json` from the manual archive when it is present;
+release packaging writes it from `ZERODECK_PREVIEW_PUBLIC_KEY` or
+`deploy/update/preview-root.json`. Development runs can set `ZERODECK_PREVIEW_ROOT` to a local
+keyring.
 
 ## Recovery and rollback
 

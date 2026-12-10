@@ -166,6 +166,7 @@ impl RecoveryJournal {
                             path: backup.clone(),
                             source,
                         })?;
+                        sync_file(&backup)?;
                     }
                     #[cfg(unix)]
                     {
@@ -240,6 +241,7 @@ impl RecoveryJournal {
                 });
             }
         }
+        sync_directory(&root.join("state"))?;
         Ok(())
     }
 
@@ -295,6 +297,7 @@ impl RecoveryJournal {
                     path: entry.path.clone(),
                     source,
                 })?;
+                sync_file(&entry.path)?;
             }
             #[cfg(unix)]
             {
@@ -309,6 +312,24 @@ impl RecoveryJournal {
         }
         self.clone().finish(root)
     }
+}
+
+fn sync_file(path: &Path) -> Result<(), UpdateError> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn sync_directory(path: &Path) -> Result<(), UpdateError> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {

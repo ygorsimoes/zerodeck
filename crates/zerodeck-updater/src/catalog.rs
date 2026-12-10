@@ -404,6 +404,20 @@ impl Catalog {
         {
             return Err(UpdateError::ClockRollback { now, floor });
         }
+        if let Some(floor) = trust.trusted_time
+            && now < floor
+        {
+            return Err(UpdateError::ClockRollback { now, floor });
+        }
+        let trusted_digest = crate::util_sha256(trusted_keys);
+        if let Some(accepted) = &trust.trusted_root
+            && accepted != &trusted_digest
+        {
+            return Err(UpdateError::InvalidTrustedKeys(
+                "the pinned trusted root changed; rotate it through a reviewed host transaction"
+                    .to_owned(),
+            ));
+        }
 
         let keys = parse_trusted_keys(trusted_keys)?;
         let channels_base_url = directory_url(channels_base_url)?;
@@ -464,8 +478,8 @@ impl Catalog {
                 .entry(channel.as_str().to_owned())
                 .and_modify(|sequence| *sequence = (*sequence).max(document.sequence))
                 .or_insert(document.sequence);
-            trust.trusted_time = Some(now);
-            trust.trusted_root = Some(crate::util_sha256(trusted_keys));
+            trust.trusted_time = Some(trust.trusted_time.map_or(now, |floor| floor.max(now)));
+            trust.trusted_root = Some(trusted_digest);
             trust_store.write(&TrustState {
                 schema: TRUST_STATE_SCHEMA,
                 ..trust

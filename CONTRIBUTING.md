@@ -65,8 +65,8 @@ The shipped runtime image and release archive:
 ```bash
 just up / just down / just logs   # hardened container on 127.0.0.1:1337
 just smoke                        # build, wait until healthy, probe /healthz, stop
-just check-runtime v0.0.0-local   # packaged smoke (WebSocket RPC) + both release archives
-just dist v0.0.0-local            # release tarballs + SHA256SUMS into dist/
+just check-runtime v0.1.7   # packaged smoke (WebSocket RPC) + both release archives
+just dist v0.1.7            # release tarballs + SHA256SUMS into dist/
 ```
 
 ### Dev Containers

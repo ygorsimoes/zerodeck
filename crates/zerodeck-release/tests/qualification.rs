@@ -76,7 +76,28 @@ fn write_assets(dist: &Path, tag: &str) -> (String, String) {
     fs::write(dist.join("zerodeck-install-linux-x86_64"), b"installer").expect("installer");
     fs::write(dist.join("ZeroDeck-Install.desktop"), b"launcher").expect("launcher");
     fs::write(dist.join("install.sh"), b"install-script").expect("install");
-    (digest(&manual), digest(&managed))
+    let manual_digest = digest(&manual);
+    let managed_digest = digest(&managed);
+    let units = zerodeck_release::preview_units_digest(&dist.join(manual_asset(tag)))
+        .expect("units digest");
+    let candidate = serde_json::json!({
+        "schema": 1,
+        "tag": tag,
+        "unitsSha256": units,
+        "assets": {
+            manual_asset(tag): {"size": manual.len(), "sha256": manual_digest},
+            managed_asset(tag): {"size": managed.len(), "sha256": managed_digest},
+            "zerodeck-install-linux-x86_64": {"size": 9, "sha256": digest(b"installer")},
+            "ZeroDeck-Install.desktop": {"size": 8, "sha256": digest(b"launcher")},
+            "install.sh": {"size": 14, "sha256": digest(b"install-script")},
+        },
+    });
+    fs::write(
+        dist.join("candidate.json"),
+        serde_json::to_vec(&candidate).expect("candidate"),
+    )
+    .expect("candidate");
+    (manual_digest, managed_digest)
 }
 
 fn input(dist: &Path, tag: &str, manual: &str, managed: &str) -> PredicateInput {

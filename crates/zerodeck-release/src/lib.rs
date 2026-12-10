@@ -239,6 +239,19 @@ impl Predicate {
         let host_sha256 = hash_required(&input.dist, &host)?;
         let units_sha256 = units_digest(&input.dist.join(&manual))?;
         let recover_sha256 = hash_optional(&input.dist, &recover)?;
+        verify_candidate_assets(
+            &input.dist,
+            &[
+                (&manual, &manual_sha256),
+                (&managed, &managed_sha256),
+                (&installer, &installer_sha256),
+                (&launcher, &launcher_sha256),
+                (&install, &install_sha256),
+                (&host, &host_sha256),
+            ],
+            recover_sha256.as_ref().map(|digest| (&recover, digest)),
+            Some(&units_sha256),
+        )?;
 
         Ok(Self {
             schema: PREDICATE_SCHEMA,
@@ -399,6 +412,58 @@ fn validate_scenarios(profile: Profile, scenarios: &[String]) -> Result<(), Erro
 fn validate_release_id(value: &str) -> Result<(), Error> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(Error::InvalidReleaseId(value.to_owned()));
+    }
+    Ok(())
+}
+
+fn verify_candidate_assets(
+    dist: &Path,
+    assets: &[(&String, &String)],
+    recover: Option<(&String, &String)>,
+    units: Option<&String>,
+) -> Result<(), Error> {
+    let path = dist.join(CANDIDATE);
+    let document: serde_json::Value = crate::util::read_json(&path).map_err(|error| {
+        Error::InvalidCandidate(format!(
+            "cannot read {} while checking self-hashes: {error}",
+            path.display()
+        ))
+    })?;
+    let table = document
+        .get("assets")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Error::InvalidCandidate(format!("{} has no asset table", path.display())))?;
+    let mut checked: Vec<(&String, &String)> = assets.to_vec();
+    if let Some(recover) = recover {
+        checked.push(recover);
+    }
+    for (name, actual) in checked {
+        let expected = table
+            .get(name.as_str())
+            .and_then(|record| record.get("sha256"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                Error::InvalidCandidate(format!("candidate.json does not list {name}"))
+            })?;
+        if expected != actual.as_str() {
+            return Err(Error::DigestMismatch {
+                asset: name.clone(),
+                expected: expected.to_owned(),
+                actual: actual.clone(),
+            });
+        }
+    }
+    if let Some(units) = units
+        && let Some(expected) = document
+            .get("unitsSha256")
+            .and_then(serde_json::Value::as_str)
+        && expected != units.as_str()
+    {
+        return Err(Error::DigestMismatch {
+            asset: "systemd units".to_owned(),
+            expected: expected.to_owned(),
+            actual: units.clone(),
+        });
     }
     Ok(())
 }
@@ -592,6 +657,9 @@ pub enum Error {
         /// Supplied value.
         value: String,
     },
+    /// The candidate manifest cannot prove the exact packaged bytes.
+    #[error("invalid candidate manifest: {0}")]
+    InvalidCandidate(String),
     /// A digest differs from the signed release evidence.
     #[error("digest mismatch for {asset}: expected {expected}, got {actual}")]
     DigestMismatch {

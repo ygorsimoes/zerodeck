@@ -536,10 +536,14 @@ _test-lifecycle:
 _test-qualification:
     #!/usr/bin/env bash
     set -euo pipefail
-    [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || {
-        echo "error: release qualification requires linux/x86_64, got $(uname -s)/$(uname -m)" >&2
-        exit 1
-    }
+    if [[ "${ZERODECK_LIFECYCLE_ALLOW_NON_X86_64:-0}" != "1" ]]; then
+        [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || {
+            echo "error: release qualification requires linux/x86_64, got $(uname -s)/$(uname -m)" >&2
+            exit 1
+        }
+    else
+        echo "warning: non-x86_64 qualification override is set; evidence is not release-qualifying" >&2
+    fi
     [[ -n "${ZERODECK_LIFECYCLE_MANUAL_SHA256:-}" && -n "${ZERODECK_LIFECYCLE_MANAGED_SHA256:-}" ]] || {
         echo "error: set ZERODECK_LIFECYCLE_MANUAL_SHA256 and ZERODECK_LIFECYCLE_MANAGED_SHA256 from signed evidence" >&2
         exit 1
@@ -554,39 +558,39 @@ _test-qualification:
         --ignored packaged_ --nocapture
     profile="${ZERODECK_LIFECYCLE_PROFILE:-full}"
     python3 - "${profile}" <<'PY'
-import json
-import pathlib
-import sys
+    import json
+    import pathlib
+    import sys
 
-profile = sys.argv[1]
-required = {
-    "pr": {"install", "confirm", "recovery", "negative-identity"},
-    "full": {
-        "install",
-        "confirm",
-        "baseline",
-        "upgrade",
-        "rollback",
-        "recovery",
-        "negative-identity",
-    },
-}[profile]
-directory = pathlib.Path("dist/lifecycle-scenarios")
-reported = set()
-for path in directory.glob("*.json"):
-    document = json.loads(path.read_text())
-    if document.get("status") == "passed":
-        reported.add(document["scenario"])
-missing = required - reported
-if missing:
-    raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
-result = {
-    "suite": "lifecycle-v2",
-    "profile": profile,
-    "scenarios": sorted(reported),
-}
-pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
-PY
+    profile = sys.argv[1]
+    required = {
+        "pr": {"install", "confirm", "recovery", "negative-identity"},
+        "full": {
+            "install",
+            "confirm",
+            "baseline",
+            "upgrade",
+            "rollback",
+            "recovery",
+            "negative-identity",
+        },
+    }[profile]
+    directory = pathlib.Path("dist/lifecycle-scenarios")
+    reported = set()
+    for path in directory.glob("*.json"):
+        document = json.loads(path.read_text())
+        if document.get("status") == "passed":
+            reported.add(document["scenario"])
+    missing = required - reported
+    if missing:
+        raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
+    result = {
+        "suite": "lifecycle-v2",
+        "profile": profile,
+        "scenarios": sorted(reported),
+    }
+    pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
+    PY
 
 [private]
 _test-recovery:

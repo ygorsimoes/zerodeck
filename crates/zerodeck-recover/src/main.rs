@@ -108,7 +108,7 @@ fn run(cli: &Cli) -> Result<(), Error> {
         .to_owned();
     if marker == journal.transaction_id {
         if !cli.check {
-            remove_journal(&cli.root)?;
+            remove_journal(&cli.root, &journal.transaction_id)?;
         }
         println!(
             "zerodeck-recover: transaction {} is committed; nothing to restore",
@@ -117,9 +117,14 @@ fn run(cli: &Cli) -> Result<(), Error> {
         return Ok(());
     }
     for entry in &journal.backups {
-        if !entry.backup.starts_with(&cli.root) {
+        if !entry.backup.starts_with(&cli.root) || !normalized(&entry.backup) {
             return Err(Error::Invalid(
                 "journal backup is outside the update root".to_owned(),
+            ));
+        }
+        if !normalized(&entry.path) {
+            return Err(Error::Invalid(
+                "journal target is not a normalized absolute path".to_owned(),
             ));
         }
         if cli.check {
@@ -160,6 +165,7 @@ fn run(cli: &Cli) -> Result<(), Error> {
                 path: entry.path.clone(),
                 source,
             })?;
+            sync_file(&entry.path)?;
         }
         #[cfg(unix)]
         {
@@ -173,7 +179,7 @@ fn run(cli: &Cli) -> Result<(), Error> {
         }
     }
     if !cli.check {
-        remove_journal(&cli.root)?;
+        remove_journal(&cli.root, &journal.transaction_id)?;
         println!(
             "zerodeck-recover: restored {} file(s) from transaction {}",
             journal.backups.len(),
@@ -209,14 +215,38 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn remove_journal(root: &Path) -> Result<(), Error> {
+fn remove_journal(root: &Path, transaction_id: &str) -> Result<(), Error> {
     let path = root.join("state").join(JOURNAL_FILE);
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(source) if source.kind() == io::ErrorKind::NotFound => {}
         Err(source) => return Err(Error::Io { path, source }),
     }
+    let retained = root.join("state/recovery").join(transaction_id);
+    let _ = fs::remove_dir_all(retained);
+    fs::File::open(root.join("state"))
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| Error::Io {
+            path: root.join("state"),
+            source,
+        })?;
     Ok(())
+}
+
+fn normalized(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+}
+
+fn sync_file(path: &Path) -> Result<(), Error> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 #[cfg(test)]
@@ -279,6 +309,74 @@ mod tests {
         .expect("recover");
         assert_eq!(fs::read(&target).expect("read"), b"old");
         assert!(!root.0.join("state").join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn recovery_removes_the_retained_backup_directory() {
+        let root = Temp::new("retained");
+        let state_dir = root.0.join("state");
+        fs::create_dir_all(&state_dir).expect("state");
+        let target = state_dir.join("update.json");
+        fs::write(&target, b"new").expect("target");
+        let retained = state_dir.join("recovery/00000000-0000-0000-0000-000000000002");
+        fs::create_dir_all(&retained).expect("retained");
+        let backup = retained.join("0.backup");
+        fs::write(&backup, b"old").expect("backup");
+        let journal = serde_json::json!({
+            "schema": 1,
+            "transaction_id": "00000000-0000-0000-0000-000000000002",
+            "phase": "mutating",
+            "created_at": 1,
+            "backups": [{
+                "path": target,
+                "backup": backup,
+                "mode": 384
+            }]
+        });
+        fs::write(
+            state_dir.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .expect("journal");
+        run(&Cli {
+            root: root.0.clone(),
+            check: false,
+        })
+        .expect("recover");
+        assert_eq!(fs::read(&target).expect("read"), b"old");
+        assert!(!retained.exists(), "recovery left its backup directory");
+    }
+
+    #[test]
+    fn rejects_a_lexically_escaping_backup_path() {
+        let root = Temp::new("escape");
+        let state_dir = root.0.join("state");
+        fs::create_dir_all(&state_dir).expect("state");
+        let target = state_dir.join("update.json");
+        fs::write(&target, b"new").expect("target");
+        let journal = serde_json::json!({
+            "schema": 1,
+            "transaction_id": "00000000-0000-0000-0000-000000000003",
+            "phase": "mutating",
+            "created_at": 1,
+            "backups": [{
+                "path": target,
+                "backup": root.0.join("state/../outside"),
+                "mode": 384
+            }]
+        });
+        fs::write(
+            state_dir.join(JOURNAL_FILE),
+            serde_json::to_vec(&journal).expect("json"),
+        )
+        .expect("journal");
+        assert!(
+            run(&Cli {
+                root: root.0.clone(),
+                check: false,
+            })
+            .is_err()
+        );
     }
 
     #[test]

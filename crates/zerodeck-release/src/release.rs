@@ -1185,10 +1185,10 @@ fn draft_source(gh: &Gh, draft: &Release, root: &Path) -> Result<Option<String>,
 }
 
 fn channel_tag(gh: &Gh, channel: &str) -> Result<Option<String>, Error> {
-    let name = if channel == "beta" {
+    let name = if channel == "testing" {
         "testing"
     } else {
-        "stable"
+        channel
     };
     let Some(bytes) = gh.channel_contents(&format!("{name}.json"))? else {
         return Ok(None);
@@ -1558,6 +1558,7 @@ pub fn write_candidate_manifest(
     profile: &str,
 ) -> Result<(), Error> {
     let assets = asset_table(dist, tag)?;
+    let units_sha256 = crate::units_digest(&dist.join(crate::manual_asset(tag)))?;
     let manifest = serde_json::json!({
         "schema": 1,
         "tag": tag,
@@ -1569,6 +1570,7 @@ pub fn write_candidate_manifest(
         "buildId": build_id,
         "imageDigest": image_digest,
         "qualificationProfile": profile,
+        "unitsSha256": units_sha256,
         "assets": assets,
     });
     write_json(output, &manifest)
@@ -1809,6 +1811,7 @@ if [ "$1" != "api" ]; then exit 1; fi
 endpoint="$2"
 case "$endpoint" in
   *"contents/stable.json?ref=channels") printf '%s' '{channel}' ;;
+  *"contents/beta.json?ref=channels") printf '%s' '{channel}' ;;
   *"contents/testing.json?ref=channels") printf '%s' '{channel}' ;;
   *"releases/1") printf '%s' '{release}' ;;
   *) exit 1 ;;

@@ -17,10 +17,18 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
 - `.github/workflows/preview.yml` is the only publisher. It validates an approved same-repository
   PR, the exact successful CI run/attempt/tested merge and the retained 14-day artifact, creates an
   immutable prerelease, and updates the signed index last. It never executes PR code with secrets.
-- `zerodeck switch pr <N>` verifies the index, preview keyring and monotonic `preview_sequence`,
-  selects the entry, verifies every asset, and installs. Managed uses the managed preview path; Full
-  uses the native host transaction and records `anchor_host`. `switch back` restores the anchor
-  host/generation/selection offline.
+- Before merging, the publisher verifies the existing signed index and descriptor with the preview
+  key, preserves revocations, derives the next sequence from the verified document, and re-hashes
+  every downloaded asset. A missing or invalid old signature is a hard failure, never an unsigned
+  reset.
+- Expired entries remain in the signed history but are ignored by selection; revoked entries remain
+  publishable and are rejected by selection. The local `state/trust.json` revocation set is
+  authoritative, so a freshly signed index cannot un-revoke a build this host already revoked.
+- `zerodeck switch pr <N> [--full]` verifies the index, preview keyring and monotonic
+  `preview_sequence`, selects the entry, verifies every asset, and installs. Managed uses the managed
+  preview path; Full uses the native host transaction, records the session in the pending state and
+  commits it with the host. `switch back`/`preview leave --offline` restore the anchor
+  host/generation/selection under one lock with a daemon reload and readiness check.
 - A branch can be installed on a physical Deck before merge through the dev key/root and the Full
   preview/host transaction. Official protections stay enabled.
 

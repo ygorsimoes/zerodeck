@@ -19,7 +19,7 @@ This directory contains templates and pinned inputs for the Rust release train i
 ## Quick commands
 
 ```bash
-just dist v0.0.0-local                 # build both archives, installer assets and SHA256SUMS
+just dist v0.1.7                 # build both archives, installer assets and SHA256SUMS
 just test-release-package dist/<archive>
 just check-release                     # Rust release tests, version markers and documentation links
 just test-lifecycle                    # packaged fixture with the real daemon and controller

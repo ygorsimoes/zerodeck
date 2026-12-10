@@ -65,8 +65,9 @@ What the installer does:
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 
-**Update:** run `zerodeck upgrade` in Konsole. `zerodeck update` is an advisory signed-channel check;
-`zerodeck upgrade` performs the one-shot check, download and activation. With no newer release it
+**Update:** run `zerodeck upgrade` in Konsole. `zerodeck update` is an advisory signed-channel check
+(it reads root-owned state, so it asks for the desktop password); `zerodeck upgrade` performs the
+one-shot check, download and activation. With no newer release it
 finishes without downloading or restarting anything. `zerodeck switch beta` opts into Beta;
 `zerodeck switch back` returns to the retained generation or preview anchor. `zerodeck switch vX.Y.Z`
 installs that exact signed release descriptor through the host transaction and pins it; channel
@@ -150,7 +151,8 @@ just preview 123 --full   # full host transaction, not a sandbox
 
 The publisher validates the exact successful CI run/attempt, tested merge commit and retained
 `ci-package` artifact (14-day retention), rejects fork or unapproved builds, creates one immutable
-prerelease, and updates the signed preview index last. Install one with `zerodeck switch pr 123`.
+prerelease, and updates the signed preview index last. Install one with `zerodeck switch pr 123`;
+add `--full` to require the full host-preview transaction.
 `zerodeck switch back` restores the official anchor generation, selection and (for Full) the anchor
 host from a retained offline backup; with no active preview it falls back to the normal rollback.
 

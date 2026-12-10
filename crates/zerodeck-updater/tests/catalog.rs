@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use url::Url;
 use zerodeck_updater::{
     Catalog, CatalogState, CatalogStateStore, Channel, ChannelSource, GenerationId,
-    SelectionPolicy, UpdateError,
+    SelectionPolicy, TrustState, TrustStateStore, UpdateError,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -153,6 +153,43 @@ async fn read_only_load_does_not_write_catalog_or_trust_state() {
     .expect("read-only verification");
     assert!(!root.0.join("state/catalog.json").exists());
     assert!(!root.0.join("state/trust.json").exists());
+}
+
+#[tokio::test]
+async fn trust_state_rejects_a_changed_root_and_a_time_rollback() {
+    let key = signing_key(1);
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "stable",
+        &document("stable", "0.2.0", 1, 'a'),
+        &key,
+    );
+    let root = TestDir::new("trust-root");
+    let store = TrustStateStore::new(root.0.join("state/trust.json"));
+    store
+        .write(&TrustState {
+            trusted_root: Some("f".repeat(64)),
+            ..TrustState::new()
+        })
+        .expect("trust");
+    assert!(matches!(
+        load(&root, &source, &keys_document(&[&key]), Channel::Stable).await,
+        Err(UpdateError::InvalidTrustedKeys(_))
+    ));
+
+    let root = TestDir::new("trust-time");
+    let store = TrustStateStore::new(root.0.join("state/trust.json"));
+    store
+        .write(&TrustState {
+            trusted_time: Some(u64::MAX),
+            ..TrustState::new()
+        })
+        .expect("trust");
+    assert!(matches!(
+        load(&root, &source, &keys_document(&[&key]), Channel::Stable).await,
+        Err(UpdateError::ClockRollback { .. })
+    ));
 }
 
 #[tokio::test]

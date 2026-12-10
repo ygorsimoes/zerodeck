@@ -103,6 +103,13 @@ alone. The full asset and refusal contract is in the
 
 ## The `zerodeck` command
 
+Full previews use the same host transaction as an installer upgrade: the anchor controller,
+units and update endpoints are retained under `/home/.zerodeck/previews/`, and `switch back`
+restores the anchor generation, selection and host as one journaled operation. The pinned preview
+keyring is `/etc/zerodeck/preview-root.json`; the official manual archive ships it when the release
+pipeline sets `ZERODECK_PREVIEW_PUBLIC_KEY`, and local development can point
+`ZERODECK_PREVIEW_ROOT` at a copied keyring.
+
 The host transaction installs the public command at `/home/.zerodeck/bin/zerodeck`. When the
 installer runs it through `sudo`, it also creates `~/.local/bin/zerodeck` as a link to that root-owned
 binary for the `SUDO_USER` account. It does not edit shell profiles or create per-user integration
@@ -115,10 +122,11 @@ The link is a convenience, not a privilege grant:
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
 | `zerodeck status`, `zerodeck status --json`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
-| `zerodeck update` | No | Advisory signed-channel check; it does not write catalog, trust or update state. |
-| `zerodeck update --json` | No | Same advisory check with a single clean JSON object on stdout. |
+| `zerodeck update` | Authorized (sudo) | Advisory signed-channel check; it reads root-owned state but writes no catalog, trust or update state. |
+| `zerodeck update --json` | Authorized (sudo) | Same advisory check with a single clean JSON object on stdout. |
+| `zerodeck update --offline` | Authorized (sudo) | Reports the persisted authorization without any network access. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
-| `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. |
+| `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
 | `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
@@ -212,6 +220,7 @@ zerodeck switch beta
 
 # Approved preview from the signed index; switch back restores the anchor offline.
 zerodeck switch pr 123
+zerodeck switch pr 123 --full   # require the full host-preview transaction
 zerodeck switch back
 
 # legacy installations may still use:

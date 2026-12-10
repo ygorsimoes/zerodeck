@@ -1323,12 +1323,36 @@ async fn run_switch_preview(
         trust.preview_sequence,
         now,
     )?;
+    // The local trust state is authoritative for revocations: a freshly signed index may be
+    // older than a revocation this host already observed.
+    for revocation in &trust.preview_revocations {
+        if !index.revocations.contains(revocation) {
+            return Err(UpdateError::PreviewRejected(format!(
+                "the signed preview index dropped the known revocation {revocation}"
+            )));
+        }
+    }
+    for revocation in &index.revocations {
+        if !trust.preview_revocations.contains(revocation) {
+            trust.preview_revocations.push(revocation.clone());
+        }
+    }
     trust.preview_sequence = trust.preview_sequence.max(index.sequence);
-    trust.trusted_time = Some(now);
+    trust.trusted_time = Some(trust.trusted_time.map_or(now, |floor| floor.max(now)));
     trust_store.write(&trust)?;
     let entry = select_preview(&index, pr, now).cloned().ok_or_else(|| {
         UpdateError::PreviewRejected(format!("PR #{pr} has no published preview"))
     })?;
+    if trust
+        .preview_revocations
+        .iter()
+        .any(|revocation| revocation == &format!("{}/{}", entry.pr, entry.digest))
+    {
+        return Err(UpdateError::PreviewRejected(format!(
+            "preview PR #{} ({}) is revoked",
+            entry.pr, entry.digest
+        )));
+    }
     let work = std::env::temp_dir().join(format!("zerodeck-preview-{pr}-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
         path: work.clone(),

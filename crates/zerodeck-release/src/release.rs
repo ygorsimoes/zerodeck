@@ -1803,7 +1803,7 @@ mod tests {
     }
 
     fn fake_gh(temp: &Temp, release: &str, channel: &str) -> Gh {
-        let path = temp.0.join("gh");
+        let path = temp.0.join(format!("gh-{}", uuid::Uuid::new_v4()));
         let script = format!(
             r#"#!/bin/sh
 set -eu
@@ -1847,7 +1847,8 @@ esac
             r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":true,"assets":[]}"#,
             r#"{"target":"v1.2.3/manual.tar.gz"}"#,
         );
-        assert!(verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable").is_ok());
+        verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable")
+            .expect("immutable published release satisfies release postconditions");
     }
 
     #[test]

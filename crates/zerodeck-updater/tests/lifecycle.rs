@@ -155,6 +155,17 @@ fn repo_file(relative: &str) -> PathBuf {
         .join(relative)
 }
 
+fn archive_env(name: &str) -> PathBuf {
+    let value = std::env::var(name)
+        .unwrap_or_else(|_| panic!("set {name} to the packaged release archive"));
+    let path = PathBuf::from(&value);
+    if path.is_absolute() {
+        path
+    } else {
+        repo_file(&value)
+    }
+}
+
 fn daemon_bin() -> PathBuf {
     if let Ok(path) = std::env::var("ZERODECK_DAEMON_BIN") {
         return PathBuf::from(path);
@@ -1097,14 +1108,8 @@ fn an_interrupted_host_install_is_restored_by_zerodeck_recover() {
 #[ignore = "requires packaged release archives; run with just test-qualification"]
 fn packaged_release_installs_and_confirms() {
     require_qualification_platform();
-    let manual = PathBuf::from(
-        std::env::var("ZERODECK_LIFECYCLE_MANUAL")
-            .expect("set ZERODECK_LIFECYCLE_MANUAL to the manual release archive"),
-    );
-    let managed = PathBuf::from(
-        std::env::var("ZERODECK_LIFECYCLE_MANAGED")
-            .expect("set ZERODECK_LIFECYCLE_MANAGED to the managed release archive"),
-    );
+    let manual = archive_env("ZERODECK_LIFECYCLE_MANUAL");
+    let managed = archive_env("ZERODECK_LIFECYCLE_MANAGED");
     assert!(
         manual.is_file(),
         "manual archive is missing: {}",
@@ -1195,8 +1200,8 @@ fn packaged_release_installs_and_confirms() {
 #[ignore = "requires packaged release archives; run with just test-qualification"]
 fn packaged_release_rejects_mismatched_readiness_identity() {
     require_qualification_platform();
-    let manual = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANUAL").expect("manual"));
-    let managed = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANAGED").expect("managed"));
+    let manual = archive_env("ZERODECK_LIFECYCLE_MANUAL");
+    let managed = archive_env("ZERODECK_LIFECYCLE_MANAGED");
     let temp = Temp::new("mismatch");
     let generation = temp.0.join("packaged-generation");
     extract_archive(&managed, &generation);
@@ -1247,8 +1252,8 @@ fn packaged_release_rejects_mismatched_readiness_identity() {
 #[allow(clippy::too_many_lines)]
 fn packaged_release_upgrades_and_rolls_back() {
     require_qualification_platform();
-    let manual = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANUAL").expect("manual"));
-    let managed = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANAGED").expect("managed"));
+    let manual = archive_env("ZERODECK_LIFECYCLE_MANUAL");
+    let managed = archive_env("ZERODECK_LIFECYCLE_MANAGED");
     let expected_manual = expected_digest("ZERODECK_LIFECYCLE_MANUAL_SHA256");
     let expected_managed = expected_digest("ZERODECK_LIFECYCLE_MANAGED_SHA256");
     let temp = Temp::new("upgrade");
@@ -1363,8 +1368,8 @@ fn packaged_release_upgrades_and_rolls_back() {
 #[ignore = "requires packaged release archives; run with just test-qualification"]
 fn packaged_release_recovers_an_interrupted_bootstrap() {
     require_qualification_platform();
-    let manual = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANUAL").expect("manual"));
-    let managed = PathBuf::from(std::env::var("ZERODECK_LIFECYCLE_MANAGED").expect("managed"));
+    let manual = archive_env("ZERODECK_LIFECYCLE_MANUAL");
+    let managed = archive_env("ZERODECK_LIFECYCLE_MANAGED");
     let expected_manual = expected_digest("ZERODECK_LIFECYCLE_MANUAL_SHA256");
     let expected_managed = expected_digest("ZERODECK_LIFECYCLE_MANAGED_SHA256");
     let temp = Temp::new("recovery");

@@ -99,7 +99,9 @@ pub fn revoke(
 /// index and therefore not selectable by clients.
 #[allow(clippy::too_many_lines)]
 pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublishOutcome, Error> {
-    if !options.tag.starts_with("preview-pr-") {
+    let tag_pattern = regex::Regex::new(r"^preview-pr-[0-9]+-run-[0-9]+-attempt-[0-9]+$")
+        .expect("preview tag regex");
+    if !tag_pattern.is_match(&options.tag) {
         return Err(Error::Preview(format!(
             "invalid preview tag: {}",
             options.tag

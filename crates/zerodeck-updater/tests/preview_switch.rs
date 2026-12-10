@@ -117,6 +117,42 @@ fn switch_back_restores_the_managed_anchor_and_selection_offline() {
 }
 
 #[test]
+fn switch_stable_keeps_the_selection_when_the_catalog_fails() {
+    let temp = Temp::new("selection-rollback");
+    let current = generation(&temp.0, 'c', "0.1.6");
+    fs::write(temp.0.join("current"), current.as_str()).expect("current");
+    let mut state = UpdateState::new();
+    state.set_confirmed(
+        current.clone(),
+        Selection::Follow(zerodeck_updater::Channel::Beta),
+        1,
+    );
+    write_state(&temp.0, &state);
+    let keys = temp.0.join("trusted-root.json");
+    fs::write(&keys, br#"{"schema":1,"keys":[]}"#).expect("keys");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["--root", temp.0.to_str().expect("root"), "switch", "stable"])
+        .env(
+            "ZERODECK_UPDATE_METADATA_URL",
+            "http://127.0.0.1:9/channels",
+        )
+        .env("ZERODECK_UPDATE_TARGETS_URL", "http://127.0.0.1:9/releases")
+        .env("ZERODECK_UPDATE_TRUSTED_ROOT", &keys)
+        .output()
+        .expect("switch");
+    assert!(!output.status.success());
+    let state = StateStore::new(temp.0.join("state/update.json"))
+        .read()
+        .expect("state");
+    assert_eq!(state.confirmed_generation(), Some(&current));
+    assert_eq!(
+        state.confirmed.as_ref().expect("confirmed").selection,
+        Selection::Follow(zerodeck_updater::Channel::Beta)
+    );
+}
+
+#[test]
 fn upgrade_refuses_a_pinned_selection() {
     let temp = Temp::new("pinned");
     let current = generation(&temp.0, 'f', "0.1.7");

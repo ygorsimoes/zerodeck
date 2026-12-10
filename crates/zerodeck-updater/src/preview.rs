@@ -271,6 +271,73 @@ pub fn verify_preview_descriptor(
     Ok(descriptor)
 }
 
+/// Exact environment names used by the preview client and publisher checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewEnvironment;
+
+impl PreviewEnvironment {
+    /// Signed index URL.
+    pub const INDEX_URL: &'static str = "ZERODECK_PREVIEW_INDEX_URL";
+    /// Release asset directory URL.
+    pub const TARGETS_URL: &'static str = "ZERODECK_PREVIEW_TARGETS_URL";
+    /// Explicit permission to replace an active preview.
+    pub const REPLACE: &'static str = "ZERODECK_PREVIEW_REPLACE";
+    /// Require a full-scope preview, used by the installer's `--pr ... --full`.
+    pub const REQUIRE_FULL: &'static str = "ZERODECK_PREVIEW_REQUIRE_FULL";
+    /// Pinned preview keyring path.
+    pub const ROOT: &'static str = "ZERODECK_PREVIEW_ROOT";
+
+    /// All accepted names, for regression tests and documentation checks.
+    #[must_use]
+    pub fn names() -> [&'static str; 5] {
+        [
+            Self::INDEX_URL,
+            Self::TARGETS_URL,
+            Self::REPLACE,
+            Self::REQUIRE_FULL,
+            Self::ROOT,
+        ]
+    }
+
+    /// Signed index URL, falling back to the published channels branch.
+    #[must_use]
+    pub fn index_url() -> String {
+        std::env::var(Self::INDEX_URL).unwrap_or_else(|_| {
+            "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json"
+                .to_owned()
+        })
+    }
+
+    /// Release asset base URL, falling back to GitHub releases.
+    #[must_use]
+    pub fn targets_url() -> String {
+        std::env::var(Self::TARGETS_URL).unwrap_or_else(|_| {
+            "https://github.com/ygorsimoes/zerodeck/releases/download".to_owned()
+        })
+    }
+
+    /// Whether replacing an active preview is explicitly allowed.
+    #[must_use]
+    pub fn replace() -> bool {
+        std::env::var(Self::REPLACE).is_ok_and(|value| value == "1")
+    }
+
+    /// Whether the caller requires a full-scope preview.
+    #[must_use]
+    pub fn require_full() -> bool {
+        std::env::var(Self::REQUIRE_FULL).is_ok_and(|value| value == "1")
+    }
+
+    /// Pinned preview keyring path.
+    #[must_use]
+    pub fn root() -> std::path::PathBuf {
+        std::env::var(Self::ROOT).map_or_else(
+            |_| std::path::PathBuf::from("/etc/zerodeck/preview-root.json"),
+            std::path::PathBuf::from,
+        )
+    }
+}
+
 /// Verifies a signed preview index with the pinned preview keyring.
 pub fn verify_preview_index(
     document: &[u8],
@@ -499,6 +566,26 @@ mod tests {
         let mut bad_size = descriptor(now);
         bad_size.size = MAX_PREVIEW_ARCHIVE_BYTES + 1;
         assert!(bad_size.validate(now).is_err());
+    }
+
+    #[test]
+    fn preview_environment_names_are_exact() {
+        use crate::PreviewEnvironment;
+        assert_eq!(
+            PreviewEnvironment::names(),
+            [
+                "ZERODECK_PREVIEW_INDEX_URL",
+                "ZERODECK_PREVIEW_TARGETS_URL",
+                "ZERODECK_PREVIEW_REPLACE",
+                "ZERODECK_PREVIEW_REQUIRE_FULL",
+                "ZERODECK_PREVIEW_ROOT",
+            ]
+        );
+        assert!(
+            PreviewEnvironment::names()
+                .iter()
+                .all(|name| name.starts_with("ZERODECK_"))
+        );
     }
 
     #[test]

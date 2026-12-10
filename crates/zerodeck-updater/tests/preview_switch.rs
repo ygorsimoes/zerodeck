@@ -117,6 +117,30 @@ fn switch_back_restores_the_managed_anchor_and_selection_offline() {
 }
 
 #[test]
+fn upgrade_refuses_a_pinned_selection() {
+    let temp = Temp::new("pinned");
+    let current = generation(&temp.0, 'f', "0.1.7");
+    fs::write(temp.0.join("current"), current.as_str()).expect("current");
+    let mut state = UpdateState::new();
+    state.set_confirmed(
+        current,
+        Selection::Pinned(zerodeck_updater::ReleaseIdentity::new(
+            semver::Version::parse("0.1.7").expect("version"),
+            "build-f".to_owned(),
+        )),
+        1,
+    );
+    write_state(&temp.0, &state);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .args(["--root", temp.0.to_str().expect("root"), "upgrade"])
+        .output()
+        .expect("upgrade");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pinned"));
+}
+
+#[test]
 fn switch_back_restores_a_full_preview_anchor_host_files() {
     let temp = Temp::new("full");
     let anchor = generation(&temp.0, 'd', "0.1.6");
@@ -160,9 +184,9 @@ fn switch_back_restores_a_full_preview_anchor_host_files() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
         .args(["--root", temp.0.to_str().expect("root"), "switch", "back"])
-        .env("ZERODEK_CONTROLLER_ROOT", &controller_root)
-        .env("ZERODEK_SYSTEMD_DIR", temp.0.join("units"))
-        .env("ZERODEK_CONFIG_DIR", temp.0.join("config"))
+        .env("ZERODECK_CONTROLLER_ROOT", &controller_root)
+        .env("ZERODECK_SYSTEMD_DIR", temp.0.join("units"))
+        .env("ZERODECK_CONFIG_DIR", temp.0.join("config"))
         .output()
         .expect("switch back");
     assert!(

@@ -192,9 +192,12 @@ fn install_files(
     let controller = options.controller_root.join("bin/zerodeckctl");
     let installer = options.controller_root.join("bin/zerodeck-install");
     let recover = options.controller_root.join("bin/zerodeck-recover");
+    let public = options.controller_root.join("bin/zerodeck");
     install_file(&wrapper.join("bin/zerodeckctl"), &controller, 0o755)?;
     install_file(&wrapper.join("bin/zerodeck-install"), &installer, 0o755)?;
     install_file(&wrapper.join("bin/zerodeck-recover"), &recover, 0o755)?;
+    install_file(&wrapper.join("bin/zerodeck"), &public, 0o755)?;
+    install_public_command(options, &public)?;
     for unit in UNITS {
         install_file(
             &wrapper.join("systemd").join(unit),
@@ -312,6 +315,40 @@ fn install_files(
     });
     state.write(&persisted)?;
     BootRecoveryMarker::record(&GenerationStore::new(&options.root)?)?;
+    Ok(())
+}
+
+fn install_public_command(options: &HostInstallOptions, public: &Path) -> Result<(), UpdateError> {
+    let bin_dir = std::env::var("ZERODECK_BIN_DIR")
+        .map_or_else(|_| PathBuf::from("/usr/local/bin"), PathBuf::from);
+    if bin_dir != options.controller_root.join("bin") {
+        fs::create_dir_all(&bin_dir).map_err(|source| UpdateError::Io {
+            path: bin_dir.clone(),
+            source,
+        })?;
+        let link = bin_dir.join("zerodeck");
+        let _ = fs::remove_file(&link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(public, &link)
+            .map_err(|source| UpdateError::Io { path: link, source })?;
+    }
+    if let Ok(user) = std::env::var("SUDO_USER")
+        && let Ok(entry) = std::fs::read_to_string("/etc/passwd")
+        && let Some(home) = entry.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            (fields.next() == Some(user.as_str()))
+                .then(|| fields.nth(4))
+                .flatten()
+        })
+    {
+        let directory = Path::new(home).join(".local/bin");
+        if fs::create_dir_all(&directory).is_ok() {
+            let link = directory.join("zerodeck");
+            let _ = fs::remove_file(&link);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(public, link);
+        }
+    }
     Ok(())
 }
 

@@ -188,7 +188,7 @@ jobs:
             dist/zerodeck-install-linux-x86_64
             dist/zerodeck-recover-linux-x86_64
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 14
           compression-level: 0
 
   # Packaged lifecycle in the pinned dev image: real archives, real controller, fake systemctl and
@@ -214,11 +214,28 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check --strict SHA256SUMS.txt)
-      - name: Run the packaged lifecycle
+      - name: Run the packaged lifecycle and qualification
+        env:
+          ZERODECK_LIFECYCLE_PROFILE: ${{ inputs.lifecycle_profile || 'full' }}
         run: |
           set -euo pipefail
           just test-lifecycle
           just test-recovery
+          manual="dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz"
+          managed="dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
+          [[ -f "${manual}" && -f "${managed}" ]] || {
+            echo "the CI package is missing the expected archives" >&2
+            exit 1
+          }
+          export ZERODECK_LIFECYCLE_MANUAL="${manual}"
+          export ZERODECK_LIFECYCLE_MANAGED="${managed}"
+          manual_sha="$(sha256sum "${manual}" | cut -d' ' -f1)"
+          managed_sha="$(sha256sum "${managed}" | cut -d' ' -f1)"
+          export ZERODECK_LIFECYCLE_MANUAL_SHA256="${manual_sha}"
+          export ZERODECK_LIFECYCLE_MANAGED_SHA256="${managed_sha}"
+          version="$(tar -xOzf "${managed}" release.json | jq -r .version)"
+          export ZERODECK_LIFECYCLE_TAG="v${version}"
+          just test-qualification
 
   # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
   # `privileged-test` container (not a required check).

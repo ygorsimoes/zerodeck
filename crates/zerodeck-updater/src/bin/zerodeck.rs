@@ -104,6 +104,42 @@ enum CommandKind {
     },
 }
 
+fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let installer = cli.controller.parent().map_or_else(
+        || cli.root.join("bin/zerodeck-install"),
+        |parent| parent.join("zerodeck-install"),
+    );
+    if !installer.is_file() {
+        return Err(format!(
+            "repair requires the pinned installer at {} (run install.sh --force-reinstall)",
+            installer.display()
+        )
+        .into());
+    }
+    let args = vec![
+        "install".to_owned(),
+        "--yes".to_owned(),
+        "--force-reinstall".to_owned(),
+        "--root".to_owned(),
+        cli.root.display().to_string(),
+        "--keys".to_owned(),
+        "/etc/zerodeck/trusted-root.json".to_owned(),
+    ];
+    let mut command = if zerodeck_platform::current_process_identity().euid == 0 {
+        Command::new(&installer)
+    } else {
+        let mut command = Command::new("sudo");
+        command.arg(&installer);
+        command
+    };
+    command.args(&args);
+    let status = command.status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(error) = run(&cli) {
@@ -124,9 +160,12 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         CommandKind::Status => args.push("status".to_owned()),
         CommandKind::Update { channel } => {
+            // Public `update` is advisory only; `upgrade` performs the one-shot update.
             args.push("update".to_owned());
-            if cli.check || cli.offline {
-                args.push("--check-only".to_owned());
+            args.push("--check-only".to_owned());
+            args.push("--read-only".to_owned());
+            if cli.json {
+                args.push("--json".to_owned());
             }
             if let Some(channel) = channel {
                 args.extend(["--channel".to_owned(), channel.clone()]);
@@ -134,7 +173,11 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         CommandKind::Upgrade { channel } => {
             mutating = true;
-            args.extend(["upgrade".to_owned(), "--start".to_owned()]);
+            args.extend([
+                "update".to_owned(),
+                "--apply".to_owned(),
+                "--start".to_owned(),
+            ]);
             if let Some(channel) = channel {
                 args.extend(["--channel".to_owned(), channel.clone()]);
             }
@@ -150,8 +193,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             args.push("rollback".to_owned());
         }
         CommandKind::Repair => {
-            args.push("doctor".to_owned());
-            args.push("--json".to_owned());
+            return repair(cli);
         }
         CommandKind::Doctor => args.push("doctor".to_owned()),
         CommandKind::Logs { follow, lines } => {
@@ -210,8 +252,14 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         command.arg(&cli.controller);
     }
     command.args(&args);
-    command.env("NO_COLOR", if cli.no_color { "1" } else { "0" });
-    command.stdout(Stdio::inherit());
+    if cli.no_color {
+        command.env("NO_COLOR", "1");
+    }
+    command.stdout(if cli.quiet && !cli.json {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
     command.stderr(Stdio::inherit());
     let status = command.status().map_err(|source| {
         format!(

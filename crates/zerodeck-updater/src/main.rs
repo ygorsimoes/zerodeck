@@ -21,10 +21,11 @@ use zerodeck_updater::{
     adopt_plugin, apply_pending, bootstrap_generation, confirm_bootstrap, create_backup,
     disable_marker, enable_marker, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel,
     execute_uninstall, execute_user_integration, inspect_steam_prerequisite, install_host,
-    lock_for_uninstall, plan_uninstall, plan_user_integration, prepare_bootstrap,
-    record_failure_best_effort, record_selection_best_effort, recover, recover_before_boot,
-    restore_backup, run_doctor, select_preview, stage_local_archive, stage_release,
-    verify_preview_archive, verify_preview_files, verify_preview_index,
+    lock_for_uninstall, plan_exact_install, plan_uninstall, plan_user_integration,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, select_preview, stage_local_archive,
+    stage_release, verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
+    verify_preview_index,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -70,9 +71,18 @@ enum Command {
         /// Report the selected release without downloading or staging it.
         #[arg(long)]
         check_only: bool,
+        /// With --check-only, do not write the public status sidecar (public `zerodeck update`).
+        #[arg(long, requires = "check_only")]
+        read_only: bool,
+        /// Print one JSON object instead of human text.
+        #[arg(long)]
+        json: bool,
         /// Stage and activate the selected release in one command (no-op when already current).
         #[arg(long, conflicts_with = "check_only")]
         apply: bool,
+        /// With --apply, start a stopped managed service.
+        #[arg(long, requires = "apply")]
+        start: bool,
     },
     /// Request privileged activation of the staged candidate.
     Upgrade {
@@ -469,15 +479,27 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         Command::Update {
             channel,
             check_only,
+            read_only,
+            json,
             apply,
+            start,
         } => {
-            let result = run_update(&cli.root, channel.as_deref(), check_only, apply)
-                .await
-                .map(|_| ());
+            let result = run_update(
+                &cli.root,
+                channel.as_deref(),
+                check_only,
+                read_only,
+                json,
+                apply,
+                start,
+            )
+            .await
+            .map(|_| ());
             // The panel reads the last check; keep the command result authoritative and only record
             // a coarse catalog failure. An invalid channel name or a local problem such as a held
             // maintenance lock leaves the previous snapshot untouched.
             if check_only
+                && !read_only
                 && let Err(error) = &result
                 && let Some(channel) = Channel::parse(channel.as_deref().unwrap_or("stable"))
             {
@@ -722,34 +744,60 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
+#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 async fn run_update(
     root: &Path,
     channel: Option<&str>,
     check_only: bool,
+    read_only: bool,
+    json: bool,
     apply: bool,
+    start: bool,
 ) -> Result<Option<GenerationId>, UpdateError> {
-    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    let store = GenerationStore::new(root)?;
+    if !read_only {
+        fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    }
+    let store = if read_only {
+        GenerationStore::open_existing(root)?
+    } else {
+        GenerationStore::new(root)?
+    };
     let state = state_store(root);
     // Take the exclusive maintenance guard before reading the preview flag. A concurrent
     // `preview install`/`leave` commits under this lock; reading first could let a timer check load
     // and persist a channel floor while a preview is active.
-    let guard = acquire_maintenance_exclusive(&store)?;
+    let guard = if read_only {
+        None
+    } else {
+        Some(acquire_maintenance_exclusive(&store)?)
+    };
     let persisted = state.read()?;
     if channel.is_none()
         && let Some(confirmed) = &persisted.confirmed
         && let zerodeck_updater::Selection::Pinned(identity) = &confirmed.selection
     {
         if check_only {
-            println!(
-                "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
-                identity.version, identity.build_id
-            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "pinned": identity.version.to_string(),
+                        "build_id": identity.build_id,
+                        "available": serde_json::Value::Null,
+                    }))?
+                );
+            } else {
+                println!(
+                    "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
+                    identity.version, identity.build_id
+                );
+            }
+            return Ok(None);
         }
-        return Ok(None);
+        return Err(UpdateError::PinnedSelection);
     }
     let channel = resolve_channel(channel, &persisted)?;
     if persisted.preview.is_some() {
@@ -767,7 +815,9 @@ async fn run_update(
     }
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
-    store.sweep()?;
+    if !read_only {
+        store.sweep()?;
+    }
 
     let installed = installed_release(&store);
     let metadata_url = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
@@ -778,7 +828,11 @@ async fn run_update(
         source,
     })?;
 
-    let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
+    let catalog = if read_only {
+        Catalog::load_read_only(root, metadata_url, targets_url, &trusted_root, channel).await?
+    } else {
+        Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?
+    };
     let mut policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
         .with_prereleases(channel == Channel::Testing);
@@ -792,18 +846,36 @@ async fn run_update(
         let candidate = catalog.preview_candidate(&policy)?;
         // Persist the public outcome so the panel can report the last check without the network.
         // A local write problem must not turn a successful verification into a failed command.
-        record_selection_best_effort(
-            root,
-            channel,
-            candidate.as_ref(),
-            catalog.verified_at(),
-            catalog.expires_at(),
-        );
-        // A check-only run does not write durable state, so refresh the public sidecar here.
-        zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
-        match candidate {
-            Some(release) => print_release("available", &release),
-            None => print_no_update_message(&catalog, &policy, channel),
+        if !read_only {
+            record_selection_best_effort(
+                root,
+                channel,
+                candidate.as_ref(),
+                catalog.verified_at(),
+                catalog.expires_at(),
+            );
+            // A check-only run does not write durable state, so refresh the public sidecar here.
+            zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "channel": channel.as_str(),
+                    "available": candidate.as_ref().map(|release| {
+                        serde_json::json!({
+                            "version": release.version.to_string(),
+                            "digest": release.digest,
+                            "build_id": release.build_id,
+                        })
+                    }),
+                }))?
+            );
+        } else {
+            match candidate {
+                Some(release) => print_release("available", &release),
+                None => print_no_update_message(&catalog, &policy, channel),
+            }
         }
         return Ok(None);
     }
@@ -822,7 +894,7 @@ async fn run_update(
     );
     drop(guard);
     if apply {
-        activate_staged_release(root, channel, &digest).await?;
+        activate_staged_release(root, channel, &digest, start).await?;
     }
     Ok(Some(digest))
 }
@@ -836,12 +908,13 @@ async fn activate_staged_release(
     root: &Path,
     channel: Channel,
     expected: &GenerationId,
+    start: bool,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
     let outcome = if channel == Channel::Stable {
-        enqueue_upgrade(&store, &state, &service, false).await?
+        enqueue_upgrade(&store, &state, &service, start).await?
     } else {
-        enqueue_upgrade_with_channel(&store, &state, &service, false, channel).await?
+        enqueue_upgrade_with_channel(&store, &state, &service, start, channel).await?
     };
     match outcome {
         UpgradeOutcome::RequiresStart { candidate } => {
@@ -956,38 +1029,19 @@ async fn run_switch(root: &Path, target: &str, start: bool) -> Result<(), Update
                 data_schema,
             );
             state.write(&persisted)?;
-            run_update(root, Some(channel.as_str()), false, false).await?;
+            run_update(
+                root,
+                Some(channel.as_str()),
+                false,
+                true,
+                false,
+                false,
+                false,
+            )
+            .await?;
             return run_upgrade(root, start, Some(channel.as_str())).await;
         }
-        _ if target.starts_with('v') => {
-            let (store, state, _service) = open_runtime(root)?;
-            let current = store
-                .current_reference()?
-                .ok_or(UpdateError::NoActiveGeneration)?;
-            let layout = store.verify_generation(&current)?;
-            let identity = layout.identity();
-            if format!("v{}", identity.version) != target {
-                return Err(UpdateError::BootstrapRefused(format!(
-                    "the installed release is v{}, not {target}; pinning an unavailable version is                      not supported by the signed channel",
-                    identity.version
-                )));
-            }
-            let mut persisted = state.read()?;
-            let data_schema = persisted
-                .confirmed
-                .as_ref()
-                .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
-                    confirmed.data_schema
-                });
-            persisted.set_confirmed(
-                current,
-                zerodeck_updater::Selection::Pinned(identity),
-                data_schema,
-            );
-            state.write(&persisted)?;
-            println!("zerodeckctl: pinned to {target}; upgrades will not move it");
-            Ok(())
-        }
+        _ if target.starts_with('v') => run_switch_exact(root, target).await,
         _ if target.starts_with("pr ") => {
             let pr = target
                 .trim_start_matches("pr ")
@@ -1002,12 +1056,179 @@ async fn run_switch(root: &Path, target: &str, start: bool) -> Result<(), Update
     }
 }
 
+async fn run_switch_exact(root: &Path, tag: &str) -> Result<(), UpdateError> {
+    let target = if tag.starts_with('v') {
+        tag.to_owned()
+    } else {
+        format!("v{tag}")
+    };
+    let metadata = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
+    let targets = environment_url("ZERODECK_UPDATE_TARGETS_URL")?;
+    let trusted_root_path = update_setting("ZERODECK_UPDATE_TRUSTED_ROOT")?;
+    let keys = PathBuf::from(trusted_root_path);
+    let work = std::env::temp_dir().join(format!("zerodeck-exact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
+        path: work.clone(),
+        source,
+    })?;
+    let result = run_switch_exact_inner(root, &target, metadata, targets, &keys, &work).await;
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_switch_exact_inner(
+    root: &Path,
+    tag: &str,
+    metadata: Url,
+    targets: Url,
+    keys: &Path,
+    work: &Path,
+) -> Result<(), UpdateError> {
+    let metadata = ensure_directory_url(metadata);
+    let targets = ensure_directory_url(targets);
+    let base = metadata
+        .join("releases/")
+        .map_err(|error| UpdateError::InvalidBaseUrl {
+            url: metadata.to_string(),
+            reason: error.to_string(),
+        })?;
+    let release_base =
+        base.join(&format!("{tag}/"))
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: base.to_string(),
+                reason: error.to_string(),
+            })?;
+    let descriptor_path = work.join("install-release.json");
+    let signature_path = work.join("install-release.json.sig");
+    download_file(
+        release_base
+            .join("install-release.json")
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: release_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &descriptor_path,
+        1024 * 1024,
+    )
+    .await?;
+    download_file(
+        release_base
+            .join("install-release.json.sig")
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: release_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &signature_path,
+        64 * 1024,
+    )
+    .await?;
+    let descriptor =
+        verify_exact_descriptor_files(&descriptor_path, &signature_path, keys, unix_now(), None)?;
+    let installed = installed_release(&GenerationStore::new(root)?).map(|(version, _)| version);
+    let free = free_disk_bytes(root)?;
+    let plan = plan_exact_install(&descriptor, installed.as_ref(), free, unix_now(), None)?;
+    let manual = work.join(&plan.manual.name);
+    let managed = work.join(&plan.managed.name);
+    let asset_base =
+        targets
+            .join(&format!("{tag}/"))
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: targets.to_string(),
+                reason: error.to_string(),
+            })?;
+    download_file(
+        asset_base
+            .join(&plan.manual.name)
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: asset_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &manual,
+        plan.manual.size,
+    )
+    .await?;
+    download_file(
+        asset_base
+            .join(&plan.managed.name)
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: asset_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &managed,
+        plan.managed.size,
+    )
+    .await?;
+    let outcome = install_host(&HostInstallOptions {
+        package: manual,
+        package_sha256: plan.manual.digest.clone(),
+        generation: managed,
+        generation_sha256: plan.managed.digest.clone(),
+        root: root.to_path_buf(),
+        controller_root: std::env::var("ZERODECK_CONTROLLER_ROOT")
+            .map_or_else(|_| root.to_path_buf(), PathBuf::from),
+        systemd_dir: std::env::var("ZERODECK_SYSTEMD_DIR")
+            .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from),
+        config_dir: std::env::var("ZERODECK_CONFIG_DIR")
+            .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from),
+        keep_list_dir: std::env::var("ZERODECK_KEEP_LIST_DIR").map_or_else(
+            |_| PathBuf::from("/etc/atomic-update.conf.d"),
+            PathBuf::from,
+        ),
+        data_dir: std::env::var("ZERODECK_DATA_DIR")
+            .map_or_else(|_| PathBuf::from("/home/deck/homebrew"), PathBuf::from),
+        ready_url: std::env::var("ZERODECK_READY_URL")
+            .unwrap_or_else(|_| DEFAULT_READY_URL.to_owned()),
+        systemctl: std::env::var("ZERODECK_SYSTEMCTL")
+            .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from),
+        start: true,
+        convert: true,
+        check: false,
+    })?;
+    let state = state_store(root);
+    let mut persisted = state.read()?;
+    let identity =
+        zerodeck_updater::ReleaseIdentity::new(plan.version.clone(), plan.build_id.clone());
+    persisted.set_confirmed(
+        outcome.generation,
+        zerodeck_updater::Selection::Pinned(identity),
+        1,
+    );
+    persisted.last_result = Some(format!("pinned exact release {}", plan.tag));
+    persisted.last_error = None;
+    state.write(&persisted)?;
+    println!(
+        "zerodeckctl: installed and pinned exact release {} ({})",
+        plan.tag, plan.version
+    );
+    Ok(())
+}
+
+fn ensure_directory_url(mut url: Url) -> Url {
+    if !url.path().ends_with('/') {
+        let mut path = url.path().to_owned();
+        path.push('/');
+        url.set_path(&path);
+    }
+    url
+}
+
+fn free_disk_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let stat = rustix::fs::statvfs(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::from(source),
+    })?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 async fn run_switch_preview(root: &Path, pr: u64, start: bool) -> Result<(), UpdateError> {
     let now = unix_now();
     let keys = preview_keys_path();
-    let index_url = std::env::var("ZERODEK_PREVIEW_INDEX_URL").unwrap_or_else(|_| {
-        "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json".to_owned()
-    });
+    let index_url = zerodeck_updater::PreviewEnvironment::index_url();
     let document = download_url(&index_url, 1024 * 1024).await?;
     let signature = download_url(&format!("{index_url}.sig"), 64 * 1024).await?;
     let keys_document = fs::read(&keys).map_err(|source| UpdateError::Io {
@@ -1047,8 +1268,7 @@ async fn switch_preview_inner(
     start: bool,
     now: u64,
 ) -> Result<(), UpdateError> {
-    let target_base = std::env::var("ZERODEK_PREVIEW_TARGETS_URL")
-        .unwrap_or_else(|_| "https://github.com/ygorsimoes/zerodeck/releases/download".to_owned());
+    let target_base = zerodeck_updater::PreviewEnvironment::targets_url();
     let base = format!("{}/{}/", target_base.trim_end_matches('/'), entry.tag);
     let descriptor_path = work.join(&entry.descriptor);
     let signature_path = work.join(&entry.descriptor_signature);
@@ -1164,9 +1384,7 @@ async fn full_preview_install(
     if persisted.pending.is_some() {
         return Err(UpdateError::DuplicateTransaction);
     }
-    if persisted.preview.is_some()
-        && !std::env::var("ZERODEK_PREVIEW_REPLACE").is_ok_and(|v| v == "1")
-    {
+    if persisted.preview.is_some() && !zerodeck_updater::PreviewEnvironment::replace() {
         return Err(UpdateError::PreviewRejected(
             "a preview is already active; rerun with --replace".to_owned(),
         ));
@@ -1194,21 +1412,21 @@ async fn full_preview_install(
         Some(path) => path,
         None => backup_preview_host(root)?,
     };
-    let controller_root =
-        std::env::var("ZERODEK_CONTROLLER_ROOT").map_or_else(|_| root.to_path_buf(), PathBuf::from);
-    let systemd_dir = std::env::var("ZERODEK_SYSTEMD_DIR")
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
         .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
-    let config_dir = std::env::var("ZERODEK_CONFIG_DIR")
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
         .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
-    let keep_list_dir = std::env::var("ZERODEK_KEEP_LIST_DIR").map_or_else(
+    let keep_list_dir = std::env::var("ZERODECK_KEEP_LIST_DIR").map_or_else(
         |_| PathBuf::from("/etc/atomic-update.conf.d"),
         PathBuf::from,
     );
-    let data_dir = std::env::var("ZERODEK_DATA_DIR")
+    let data_dir = std::env::var("ZERODECK_DATA_DIR")
         .map_or_else(|_| PathBuf::from("/home/deck/homebrew"), PathBuf::from);
     let ready_url =
-        std::env::var("ZERODEK_READY_URL").unwrap_or_else(|_| "http://127.0.0.1:1337".to_owned());
-    let systemctl = std::env::var("ZERODEK_SYSTEMCTL")
+        std::env::var("ZERODECK_READY_URL").unwrap_or_else(|_| "http://127.0.0.1:1337".to_owned());
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL")
         .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from);
     let outcome = install_host(&HostInstallOptions {
         package: manual,
@@ -1315,10 +1533,7 @@ async fn run_switch_back(root: &Path) -> Result<(), UpdateError> {
 }
 
 fn preview_keys_path() -> PathBuf {
-    std::env::var("ZERODEK_PREVIEW_ROOT").map_or_else(
-        |_| PathBuf::from("/etc/zerodeck/preview-root.json"),
-        PathBuf::from,
-    )
+    zerodeck_updater::PreviewEnvironment::root()
 }
 
 async fn download_url(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
@@ -1381,11 +1596,11 @@ fn backup_preview_host(root: &Path) -> Result<PathBuf, UpdateError> {
     let backup = root
         .join("previews")
         .join(format!("anchor-host-{}", uuid::Uuid::new_v4()));
-    let controller_root =
-        std::env::var("ZERODEK_CONTROLLER_ROOT").map_or_else(|_| root.to_path_buf(), PathBuf::from);
-    let systemd_dir = std::env::var("ZERODEK_SYSTEMD_DIR")
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
         .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
-    let config_dir = std::env::var("ZERODEK_CONFIG_DIR")
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
         .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
     fs::create_dir_all(&backup).map_err(|source| UpdateError::Io {
         path: backup.clone(),
@@ -1432,11 +1647,11 @@ fn backup_preview_host(root: &Path) -> Result<PathBuf, UpdateError> {
 }
 
 fn restore_preview_host(root: &Path, backup: &Path) -> Result<(), UpdateError> {
-    let controller_root =
-        std::env::var("ZERODEK_CONTROLLER_ROOT").map_or_else(|_| root.to_path_buf(), PathBuf::from);
-    let systemd_dir = std::env::var("ZERODEK_SYSTEMD_DIR")
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
         .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
-    let config_dir = std::env::var("ZERODEK_CONFIG_DIR")
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
         .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
     if !backup.is_dir() {
         return Err(UpdateError::PreviewRejected(
@@ -1578,6 +1793,24 @@ fn run_user_integration(user_home: &Path, yes: bool) -> Result<(), UpdateError> 
 /// The privileged process never reads the record or touches the home. `sudo` preserves `SUDO_UID`,
 /// `SUDO_GID` and `SUDO_USER`; the child runs the same binary as that user, so every path check and
 /// removal happens without root authority.
+fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
+    let link = user_home.join(".local/bin/zerodeck");
+    let Ok(metadata) = fs::symlink_metadata(&link) else {
+        return Ok(());
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let target = fs::read_link(&link).map_err(|source| UpdateError::Io {
+        path: link.clone(),
+        source,
+    })?;
+    if target == root.join("bin/zerodeck") {
+        fs::remove_file(&link).map_err(|source| UpdateError::Io { path: link, source })?;
+    }
+    Ok(())
+}
+
 fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateError> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -1726,13 +1959,14 @@ fn run_uninstall(
     }
 
     cleanup_user_integration_as_sudo_user(user_home)?;
+    remove_public_command_link(user_home, root)?;
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
         "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
         outcome.removed_units, outcome.config_removed
     );
     println!(
-        "zerodeckctl: user-level link, PATH blocks and Desktop entries are untouched; remove them as the desktop user with `zerodeckctl uninstall --user-integration`"
+        "zerodeckctl: the managed user-level zerodeck link was removed; manually created links, PATH blocks and Desktop entries are untouched"
     );
     if let Some(retained) = &outcome.retained {
         println!(

@@ -173,6 +173,19 @@ preview pr *flags:
     gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
     gh run list --workflow preview.yml --limit 1
 
+# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image).
+[group('runtime')]
+preview-prepare *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-prepare "$@"
+
+[group('runtime')]
+preview-publish *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-publish "$@"
+
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]

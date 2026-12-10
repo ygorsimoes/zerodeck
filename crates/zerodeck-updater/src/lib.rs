@@ -52,17 +52,18 @@ pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
 pub use host::{HostInstallOptions, HostInstallOutcome, install_host};
 pub use install_manifest::{
-    INSTALL_MANIFEST_SCHEMA, InstallAsset, InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES,
-    MAX_INSTALL_MANIFEST_BYTES, plan_install, verify_install_manifest,
+    EXACT_INSTALL_DESCRIPTOR_SCHEMA, ExactInstallDescriptor, INSTALL_MANIFEST_SCHEMA, InstallAsset,
+    InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES, MAX_INSTALL_MANIFEST_BYTES,
+    plan_exact_install, plan_install, verify_exact_descriptor_files, verify_install_manifest,
     verify_install_manifest_files,
 };
 pub use journal::{BackupEntry, COMMIT_MARKER_FILE, JOURNAL_FILE, JournalPhase, RecoveryJournal};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
     PREVIEW_SESSION_SCHEMA, PreviewAsset, PreviewAssets, PreviewDescriptor, PreviewDescriptorExt,
-    PreviewIndex, PreviewIndexEntry, PreviewScope, PreviewSession, VerifiedPreviewArchive,
-    is_expired, select_preview, verify_preview_archive, verify_preview_descriptor,
-    verify_preview_files, verify_preview_index,
+    PreviewEnvironment, PreviewIndex, PreviewIndexEntry, PreviewScope, PreviewSession,
+    VerifiedPreviewArchive, is_expired, select_preview, verify_preview_archive,
+    verify_preview_descriptor, verify_preview_files, verify_preview_index,
 };
 pub use preview_bundle::{
     PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,

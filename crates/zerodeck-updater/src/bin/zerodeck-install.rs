@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 use zerodeck_updater::{
     Channel, HostInstallOptions, InstallManifest, InstallPlan, UpdateError, install_host,
-    plan_install, verify_install_manifest_files,
+    plan_exact_install, plan_install, verify_exact_descriptor_files, verify_install_manifest_files,
 };
 
 #[derive(Debug, Parser)]
@@ -81,6 +81,15 @@ enum Command {
         targets_url: String,
         #[arg(long)]
         keys: PathBuf,
+        /// Exact signed release tag (`vX.Y.Z`) from `channels/releases/<tag>/`.
+        #[arg(long)]
+        version: Option<String>,
+        /// Install the official baseline, then switch to this approved PR preview.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Require the PR preview to be full scope.
+        #[arg(long)]
+        full: bool,
         #[arg(long)]
         check: bool,
         #[arg(long)]
@@ -198,6 +207,9 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             metadata_url,
             targets_url,
             keys,
+            version,
+            pr,
+            full,
             check,
             yes,
             force_reinstall,
@@ -216,6 +228,9 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             metadata_url,
             targets_url,
             keys,
+            version,
+            pr,
+            full,
             check,
             yes,
             force_reinstall,
@@ -273,12 +288,16 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 struct InstallOptions {
     channel: String,
     metadata_url: String,
     targets_url: String,
     keys: PathBuf,
+    version: Option<String>,
+    pr: Option<u64>,
+    full: bool,
     check: bool,
     yes: bool,
     force_reinstall: bool,
@@ -296,6 +315,16 @@ struct InstallOptions {
 
 #[allow(clippy::too_many_lines)]
 fn install(options: &InstallOptions) -> Result<(), UpdateError> {
+    if options.version.is_some() && options.pr.is_some() {
+        return Err(UpdateError::InstallRejected(
+            "choose --version or --pr, not both".to_owned(),
+        ));
+    }
+    if options.full && options.pr.is_none() {
+        return Err(UpdateError::InstallRejected(
+            "--full requires --pr".to_owned(),
+        ));
+    }
     let channel = parse_channel(&options.channel)?;
     let metadata = options.metadata_url.trim_end_matches('/');
     if !metadata.starts_with("https://") && !metadata.starts_with("http://") {
@@ -320,6 +349,26 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
 
 #[allow(clippy::too_many_lines)]
 fn install_inner(
+    options: &InstallOptions,
+    channel: Channel,
+    metadata: &str,
+    work: &Path,
+) -> Result<(), UpdateError> {
+    if let Some(version) = &options.version {
+        return install_exact(options, channel, metadata, work, version);
+    }
+    if let Some(pr) = options.pr {
+        let mut baseline = options.clone();
+        baseline.version = None;
+        baseline.pr = None;
+        baseline.full = false;
+        install_channel(&baseline, channel, metadata, work)?;
+        return switch_preview(options, pr);
+    }
+    install_channel(options, channel, metadata, work)
+}
+
+fn install_channel(
     options: &InstallOptions,
     channel: Channel,
     metadata: &str,
@@ -363,6 +412,14 @@ fn install_inner(
         println!("zerodeck-install: {} is already installed", plan.version);
         return Ok(());
     }
+    install_plan_assets(options, &plan, work)
+}
+
+fn install_plan_assets(
+    options: &InstallOptions,
+    plan: &InstallPlan,
+    work: &Path,
+) -> Result<(), UpdateError> {
     let manual_path = work.join(&plan.manual.name);
     let managed_path = work.join(&plan.managed.name);
     download_asset(
@@ -448,6 +505,94 @@ fn install_inner(
         &manual_digest[..12],
         &managed_digest[..12]
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn install_exact(
+    options: &InstallOptions,
+    channel: Channel,
+    metadata: &str,
+    work: &Path,
+    version: &str,
+) -> Result<(), UpdateError> {
+    let tag = if version.starts_with('v') {
+        version.to_owned()
+    } else {
+        format!("v{version}")
+    };
+    let base = format!("{metadata}/releases/{tag}");
+    let descriptor_path = work.join("install-release.json");
+    let signature_path = work.join("install-release.json.sig");
+    download(
+        &format!("{base}/install-release.json"),
+        &descriptor_path,
+        1024 * 1024,
+    )?;
+    download(
+        &format!("{base}/install-release.json.sig"),
+        &signature_path,
+        64 * 1024,
+    )?;
+    let sequence_floor = read_sequence_floor(&options.config_dir.join("trust.json"), channel);
+    let descriptor = verify_exact_descriptor_files(
+        &descriptor_path,
+        &signature_path,
+        &options.keys,
+        now(),
+        sequence_floor,
+    )?;
+    let installed = installed_version(&options.root, &options.controller_root);
+    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
+    let plan = plan_exact_install(&descriptor, installed.as_ref(), free, now(), sequence_floor)?;
+    if options.check {
+        print_install_plan(&plan);
+        return Ok(());
+    }
+    if !options.yes {
+        return Err(UpdateError::InstallRejected(
+            "rerun with --yes after reviewing the plan".to_owned(),
+        ));
+    }
+    install_plan_assets(options, &plan, work)
+}
+
+fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> {
+    let controller = options.controller_root.join("bin/zerodeck");
+    if !controller.is_file() {
+        return Err(UpdateError::InstallRejected(
+            "the baseline install did not provide the public zerodeck command".to_owned(),
+        ));
+    }
+    let mut command = if options.no_sudo || zerodeck_platform::current_process_identity().euid == 0
+    {
+        ProcessCommand::new(&controller)
+    } else {
+        let mut command = ProcessCommand::new("sudo");
+        command.arg(&controller);
+        command
+    };
+    command
+        .arg("--root")
+        .arg(&options.root)
+        .arg("--controller")
+        .arg(options.controller_root.join("bin/zerodeckctl"))
+        .args(["switch", "pr", &pr.to_string()]);
+    if options.full {
+        command.env("ZERODECK_PREVIEW_REQUIRE_FULL", "1");
+    }
+    let output = command
+        .output()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: controller.display().to_string(),
+            status: source.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(UpdateError::InstallRejected(format!(
+            "preview switch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
     Ok(())
 }
 

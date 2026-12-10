@@ -13,7 +13,8 @@ not express “follow Beta” or “stay on this exact release” without editin
 - `zerodeck switch stable|beta` persists the selection before staging; the timer and `update` with no
   explicit `--channel` follow it. `switch back` uses the retained rollback generation and its
   recorded selection.
-- `switch vX.Y.Z` pins the installed exact identity. A later channel upgrade does not move a pinned
+- `switch vX.Y.Z` verifies `channels/releases/<tag>/install-release.json`, installs that exact
+  release through the host transaction and pins it. A later channel upgrade does not move a pinned
   selection.
 - Beta never silently returns Stable. Leaving Beta is explicit.
 - Old controllers refuse schema 2 rather than silently reading a newer document.

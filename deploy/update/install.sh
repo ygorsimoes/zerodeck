@@ -18,12 +18,19 @@ CHECK_ONLY=0
 ASSUME_YES=0
 FORCE_REINSTALL=0
 ALLOW_HTTP=0
+VERSION=""
+PREVIEW_PR=""
+FULL_PREVIEW=0
 
 usage() {
     cat >&2 <<EOF
 usage: ${PROGRAM} [options]
 
   --channel stable|beta|testing   Signed channel (default: stable)
+  --beta                          Alias for --channel beta
+  --version vX.Y.Z                Install one exact signed release descriptor
+  --pr N                          Install the official baseline, then switch to PR N
+  --full                          Require the PR preview to be full scope
   --check                         Verify the signed manifest and print the plan
   --yes                           Skip the confirmation prompt
   --force-reinstall               Run the host transaction for the same version
@@ -48,6 +55,10 @@ need_value() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --channel) need_value "$@"; CHANNEL="$2"; shift 2 ;;
+        --beta) CHANNEL="beta"; shift ;;
+        --version) need_value "$@"; VERSION="$2"; shift 2 ;;
+        --pr) need_value "$@"; PREVIEW_PR="$2"; shift 2 ;;
+        --full) FULL_PREVIEW=1; shift ;;
         --metadata-url) need_value "$@"; METADATA_URL="$2"; shift 2 ;;
         --targets-url) need_value "$@"; TARGETS_URL="$2"; shift 2 ;;
         --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
@@ -62,6 +73,12 @@ done
 
 [[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "beta" || "${CHANNEL}" == "testing" ]] || \
     die "--channel must be stable, beta or testing"
+[[ -z "${VERSION}" || "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || \
+    die "--version must be v<SemVer>"
+[[ -z "${PREVIEW_PR}" || "${PREVIEW_PR}" =~ ^[1-9][0-9]*$ ]] || \
+    die "--pr must be a positive pull request number"
+[[ "${FULL_PREVIEW}" -eq 0 || -n "${PREVIEW_PR}" ]] || die "--full requires --pr"
+[[ -z "${VERSION}" || -z "${PREVIEW_PR}" ]] || die "choose --version or --pr, not both"
 [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || die "installer tag is not embedded"
 [[ "${HELPER_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installer digest is not embedded"
 [[ "${EMBEDDED_KEYS}" =~ ^[0-9a-f]{64}([[:space:]]+[0-9a-f]{64})*$ ]] || die "embedded keys are invalid"
@@ -110,4 +127,7 @@ args=(install --channel "${CHANNEL}" --metadata-url "${METADATA_URL}" \
 [[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
 [[ "${FORCE_REINSTALL}" -eq 1 ]] && args+=(--force-reinstall)
 [[ "${ALLOW_HTTP}" -eq 1 ]] && args+=(--allow-http)
+[[ -z "${VERSION}" ]] || args+=(--version "${VERSION}")
+[[ -z "${PREVIEW_PR}" ]] || args+=(--pr "${PREVIEW_PR}")
+[[ "${FULL_PREVIEW}" -eq 0 ]] || args+=(--full)
 exec "${helper}" "${args[@]}"

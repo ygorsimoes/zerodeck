@@ -527,6 +527,7 @@ fn run_host(
     command
         .env("FAKE_SYSTEMCTL_STATE", temp.0.join("systemctl-state"))
         .env("FAKE_SYSTEMCTL_LOG", temp.0.join("systemctl.log"))
+        .env("ZERODECK_BIN_DIR", temp.0.join("install/bin"))
         .output()
         .expect("run bootstrap")
 }

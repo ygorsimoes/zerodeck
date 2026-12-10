@@ -89,13 +89,17 @@ channels branch to choose a target.
 Each document carries a never-decreasing `sequence` and an expiry. The client persists the highest
 sequence and trusted time in the root-owned `state/trust.json`; rollback and install recovery never
 restore that file. Beta never silently returns Stable: leaving Beta requires an explicit
-`zerodeck switch stable`. `zerodeck switch vX.Y.Z` pins the exact installed identity, and a later
-channel upgrade does not move it.
+`zerodeck switch stable`. `zerodeck switch vX.Y.Z` verifies
+`channels/releases/<tag>/install-release.json`, installs that exact release through the host
+transaction and pins it; a later channel upgrade does not move it.
 
 ## Installer and host transaction
 
 `install.sh` is a minimal entry point. It verifies the pinned Rust installer digest, then
-`zerodeck-install`:
+`zerodeck-install`. Channel installs use `--channel stable|beta|testing` (`--beta` is an alias);
+`--version vX.Y.Z` follows the signed `channels/releases/<tag>/install-release.json` descriptor; and
+`--pr N [--full]` installs the official baseline and then runs the approved preview switch with the
+requested scope. There is no manual two-step requirement.
 
 1. verifies the signed `<channel>-install.json` and its detached signature;
 2. plans the download and free-space requirement without changing anything;
@@ -108,6 +112,12 @@ channel upgrade does not move it.
 No Bash recovery shim exists. `zerodeck-recover` is a standalone binary that reads only the recovery
 journal and commit marker, restores controller/units/recover/state backups unless the transaction
 committed, and never touches `state/trust.json`.
+
+The public command is `/home/.zerodeck/bin/zerodeck`; the host transaction also links it into the
+installing user's `~/.local/bin` when running through `sudo`. `zerodeck update` is advisory and does
+not write catalog/trust/update state; `zerodeck upgrade` is the one-shot check+download+activate;
+`zerodeck repair` explicitly delegates to the pinned installer with `--force-reinstall`.
+`zerodeckctl` keeps the administrative update/upgrade semantics.
 
 ## Recovery and rollback
 

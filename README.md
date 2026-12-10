@@ -51,22 +51,26 @@ What the installer does:
 - Detects an existing Decky Loader, a ZeroDeck install, a port conflict and unsupported systems
   before changing anything.
 - Verifies the signed install manifest, both archives and their build identity. A modified file,
-  an expired manifest or a mixed release stops before the first write.
+  an expired manifest or a mixed release stops before the first write. `--beta` selects Beta;
+  `--version vX.Y.Z` installs that exact signed release descriptor; `--pr N [--full]` installs the
+  official baseline and then switches to the approved preview.
 - Bounds every download, checks free space before downloading and removes its temporary directory on
   success, failure or interrupt.
 - Installs `zerodeckd` as a managed systemd service and confirms the authenticated `/readyz`
   identity before reporting success.
-- Installs the public `zerodeck` command at `/home/.zerodeck/bin/zerodeck`. The installer is
-  noninteractive by design; link it into your own `PATH` if you want the short command from a shell.
-  Reinstalling the same healthy build is explicit (`--force-reinstall`) and runs the host transaction.
+- Installs the public `zerodeck` command at `/home/.zerodeck/bin/zerodeck` and, through `sudo`, a
+  `~/.local/bin/zerodeck` link for the installing user. Add `~/.local/bin` to `PATH` if needed. The
+  explicit `/home/.zerodeck/bin/zerodeck` path is always supported. `zerodeck repair` delegates
+  explicitly to the pinned installer with `--force-reinstall`.
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 
-**Update:** open **Update ZeroDeck** in the Desktop application menu, or run
-`zerodeck update && zerodeck upgrade` in Konsole. With no newer release it finishes without
-downloading or restarting anything. `zerodeck switch beta` opts into Beta; `zerodeck switch back`
-returns to the retained generation. `zerodeck switch vX.Y.Z` pins the installed exact release and
-stops channel upgrades from moving it.
+**Update:** open **Update ZeroDeck** in the Desktop application menu, or run `zerodeck upgrade` in
+Konsole. `zerodeck update` is an advisory signed-channel check; `zerodeck upgrade` performs the
+one-shot check, download and activation. With no newer release it finishes without downloading or
+restarting anything. `zerodeck switch beta` opts into Beta; `zerodeck switch back`
+returns to the retained generation. `zerodeck switch vX.Y.Z` installs that exact signed release
+descriptor through the host transaction and pins it; channel upgrades do not move a pinned selection.
 
 **Uninstall:** open **Uninstall ZeroDeck** in the Desktop application menu, or run
 `sudo /home/.zerodeck/bin/zerodeckctl uninstall`. Plugins, settings and data under `~/homebrew` are
@@ -264,8 +268,8 @@ native ES modules; that integration is still in progress.
 <br />
 
 The signed `stable` channel is checked on demand. The daily timer is installed but not enabled by the
-installer, so the panel never promises a check that is off. `update --apply` installs what was
-verified; rollback never needs the network.
+installer, so the panel never promises a check that is off. `zerodeck upgrade` installs what was
+verified; `zerodeck update` is advisory, and rollback never needs the network.
 
 </details>
 

@@ -287,8 +287,29 @@ impl Catalog {
     }
 
     /// Loads `channel` from `source`; tests use an in-memory source.
+    /// Read-only load from an injected source, used by tests and the public advisory check.
     #[doc(hidden)]
-    #[allow(clippy::too_many_lines)]
+    pub async fn load_read_only_with_source<S: ChannelSource>(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+        source: &S,
+    ) -> Result<Self, UpdateError> {
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
+            source,
+            false,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
     pub async fn load_with_source<S: ChannelSource>(
         update_root: impl AsRef<Path>,
         channels_base_url: Url,
@@ -297,11 +318,56 @@ impl Catalog {
         channel: Channel,
         source: &S,
     ) -> Result<Self, UpdateError> {
-        let update_root = update_root.as_ref();
-        fs::create_dir_all(update_root).map_err(|source| UpdateError::Io {
-            path: update_root.to_path_buf(),
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
             source,
-        })?;
+            true,
+        )
+        .await
+    }
+
+    /// Loads and verifies a channel without writing catalog or trust state (public advisory check).
+    pub async fn load_read_only(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+    ) -> Result<Self, UpdateError> {
+        let source = HttpChannelSource::new()?;
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
+            &source,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn load_inner<S: ChannelSource>(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+        source: &S,
+        persist: bool,
+    ) -> Result<Self, UpdateError> {
+        let update_root = update_root.as_ref();
+        if persist {
+            fs::create_dir_all(update_root).map_err(|source| UpdateError::Io {
+                path: update_root.to_path_buf(),
+                source,
+            })?;
+        }
         let update_root = fs::canonicalize(update_root).map_err(|source| UpdateError::Io {
             path: update_root.to_path_buf(),
             source,
@@ -385,24 +451,26 @@ impl Catalog {
             .authorization
             .filter(|authorization| authorization.same_identity(&release));
         let selection = previous.selection.filter(|_| authorization.is_some());
-        state_store.write(&CatalogState {
-            schema: CATALOG_STATE_SCHEMA,
-            last_verified_at: Some(now),
-            expires_at: Some(document.expires),
-            authorization,
-            selection,
-        })?;
-        trust
-            .channel_sequences
-            .entry(channel.as_str().to_owned())
-            .and_modify(|sequence| *sequence = (*sequence).max(document.sequence))
-            .or_insert(document.sequence);
-        trust.trusted_time = Some(now);
-        trust.trusted_root = Some(crate::util_sha256(trusted_keys));
-        trust_store.write(&TrustState {
-            schema: TRUST_STATE_SCHEMA,
-            ..trust
-        })?;
+        if persist {
+            state_store.write(&CatalogState {
+                schema: CATALOG_STATE_SCHEMA,
+                last_verified_at: Some(now),
+                expires_at: Some(document.expires),
+                authorization,
+                selection,
+            })?;
+            trust
+                .channel_sequences
+                .entry(channel.as_str().to_owned())
+                .and_modify(|sequence| *sequence = (*sequence).max(document.sequence))
+                .or_insert(document.sequence);
+            trust.trusted_time = Some(now);
+            trust.trusted_root = Some(crate::util_sha256(trusted_keys));
+            trust_store.write(&TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                ..trust
+            })?;
+        }
 
         Ok(Self {
             release: Some(release),

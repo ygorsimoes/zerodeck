@@ -131,6 +131,31 @@ fn generation(fill: char) -> GenerationId {
 }
 
 #[tokio::test]
+async fn read_only_load_does_not_write_catalog_or_trust_state() {
+    let key = signing_key(1);
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "stable",
+        &document("stable", "0.2.0", 1, 'a'),
+        &key,
+    );
+    let root = TestDir::new("read-only");
+    Catalog::load_read_only_with_source(
+        &root.0,
+        Url::parse(CHANNELS).expect("channels url"),
+        Url::parse(RELEASES).expect("releases url"),
+        &keys_document(&[&key]),
+        Channel::Stable,
+        &source,
+    )
+    .await
+    .expect("read-only verification");
+    assert!(!root.0.join("state/catalog.json").exists());
+    assert!(!root.0.join("state/trust.json").exists());
+}
+
+#[tokio::test]
 async fn a_signed_channel_authorizes_exactly_its_release() {
     let key = signing_key(1);
     let mut source = MemorySource::default();

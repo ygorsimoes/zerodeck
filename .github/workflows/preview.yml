@@ -31,7 +31,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: preview-pr-${{ inputs.pr }}
+  # Index updates are global: two PRs must never read the same sequence and race the branch.
+  group: preview-publication
   cancel-in-progress: false
 
 defaults:
@@ -54,9 +55,7 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: just@1.59.0
+      - uses: ./.github/actions/dev-image
       - name: Validate the approved same-repository pull request
         env:
           PR: ${{ inputs.pr }}
@@ -129,11 +128,9 @@ jobs:
             echo "run tested ${tested_sha}, but refs/pull/${PR}/merge is ${merge_sha}" >&2
             exit 1
           fi
-          retention="$(gh api "repos/${REPO}/actions/permissions/artifact-retention" --jq .days 2>/dev/null || true)"
-          [[ "${retention}" == "14" ]] || {
-            echo "repository artifact retention is ${retention:-unknown}; preview publication requires 14 days" >&2
-            exit 1
-          }
+          # CI uploads ci-package with 14-day retention. The artifact must still be unexpired; a
+          # repo-wide retention API read needs administration scope and is not required here.
+
           artifact_id="${ARTIFACT_INPUT}"
           if [[ -z "${artifact_id}" ]]; then
             artifact_id="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
@@ -145,9 +142,9 @@ jobs:
           }
           artifacts="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100")"
           jq -e --argjson id "${artifact_id}" \
-            '.artifacts[] | select(.id == $id and .name == "ci-package" and .expired == false)' \
+            '.artifacts[] | select(.id == $id and .name == "ci-package" and .expired == false and (.expires_at | length > 0))' \
             <<<"${artifacts}" >/dev/null || {
-            echo "artifact ${artifact_id} is not the unexpired ci-package artifact of run ${run_id}" >&2
+            echo "artifact ${artifact_id} is not an unexpired, expiring ci-package artifact of run ${run_id}" >&2
             exit 1
           }
           {
@@ -176,15 +173,18 @@ jobs:
             echo "PREVIEW_VERSION=${version}"
             echo "PREVIEW_BUILD=${build_id}"
           } >>"${GITHUB_ENV}"
+      - name: Prepare the container-visible preview key
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >dist/.preview-signing-key.pem)
       - name: Build and sign the schema 2 descriptor
         env:
           PR: ${{ inputs.pr }}
           SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          key="${RUNNER_TEMP}/preview-signing-key.pem"
-          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
-          trap 'rm -f "${key}"' EXIT
+          key="dist/.preview-signing-key.pem"
           args=(preview-prepare --pr "${PR}" --head-sha "${PR_HEAD_SHA}" \
             --tested-sha "${TESTED_SHA}" --base-sha "${PR_BASE_SHA}" \
             --run-id "${RUN_ID}" --run-attempt "${RUN_ATTEMPT}" --artifact-id "${ARTIFACT_ID}" \
@@ -193,7 +193,7 @@ jobs:
             --installer preview-assets/zerodeck-install-linux-x86_64 \
             --recover preview-assets/zerodeck-recover-linux-x86_64 \
             --key "${key}" --output dist/preview-descriptor.json)
-          cargo run --quiet --locked -p zerodeck-release -- "${args[@]}"
+          just "${args[@]}"
       - name: Fetch the current signed preview index
         run: |
           set -euo pipefail
@@ -211,9 +211,7 @@ jobs:
           SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          key="${RUNNER_TEMP}/preview-signing-key.pem"
-          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
-          trap 'rm -f "${key}"' EXIT
+          key="dist/.preview-signing-key.pem"
           tag="preview-pr-${PR}-run-${RUN_ID}-attempt-${RUN_ATTEMPT}"
           assets=(--asset "${MANAGED_ASSET}")
           if [[ "${SCOPE}" == "full" ]]; then
@@ -225,7 +223,10 @@ jobs:
             --key "${key}" --output-index dist/previews.json \
             --sequence "$(date +%s)" --expires "$(( $(date +%s) + 1209600 ))")
           [[ ! -f dist/previews.json ]] || args+=(--index dist/previews.json)
-          cargo run --quiet --locked -p zerodeck-release -- "${args[@]}"
+          just "${args[@]}"
+      - name: Remove the preview key
+        if: always()
+        run: rm -f dist/.preview-signing-key.pem
       - name: Push the new signed index to the channels branch
         run: |
           set -euo pipefail

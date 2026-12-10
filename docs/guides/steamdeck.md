@@ -102,30 +102,23 @@ alone. The full asset and refusal contract is in the
 
 ## The `zerodeck` command
 
-The installer publishes `~/.local/bin/zerodeck` as a link to the root-owned controller, so a new
-Konsole can run `zerodeck --help` without the hidden absolute path. Open a new terminal after
-installing; if the link directory is not on `PATH`, the installer prints the exact `export` line and
-the absolute fallback. The interactive installer offers to add a marked, opt-in block to `~/.bashrc` and the first readable
-of `~/.bash_profile`, `~/.bash_login` or `~/.profile` for Bash (or `~/.zshrc`/`~/.zprofile` for Zsh)
-instead of guessing or rewriting the whole shell configuration. Noninteractive runs pass
-`--add-path`. Both login and interactive non-login Konsole sessions then see the command, and the
-installer verifies that with a fresh isolated shell.
-
-The installer records the link, each PATH block and each Desktop entry in
-`~/.local/state/zerodeck/install-integration.json`. The privileged uninstall never edits your home:
-it re-runs `zerodeckctl uninstall --user-integration` with your user credentials, which removes only
-artifacts it recorded as created and that still match. An edited block, a manually created link or a
-profile without the marker is preserved, and the command reports what it left behind. Reinstalling the same verified build repairs only missing user-level
-items and does not download archives, create a host-transaction backup or restart the daemon; pass
-`--force-reinstall` to run the host transaction again.
+The host transaction installs the public command at `/home/.zerodeck/bin/zerodeck`. When the
+installer runs it through `sudo`, it also creates `~/.local/bin/zerodeck` as a link to that root-owned
+binary for the `SUDO_USER` account. It does not edit shell profiles or create per-user integration
+records; add `~/.local/bin` to `PATH` in your shell if your distribution does not already do so. The
+Desktop entry shipped with the release is the install/update launcher; the supported explicit command
+path is `/home/.zerodeck/bin/zerodeck` and is exercised by the packaged lifecycle test.
 
 The link is a convenience, not a privilege grant:
 
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
 | `zerodeck status`, `zerodeck status --json`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
-| `zerodeck update --check-only` | Yes | Verifies the signed channel and records the result; it writes verification state. |
-| `zerodeck update`, `zerodeck rollback` | Yes | Stages or activates a generation. |
+| `zerodeck update` | No | Advisory signed-channel check; it does not write catalog, trust or update state. |
+| `zerodeck update --json` | No | Same advisory check with a single clean JSON object on stdout. |
+| `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
+| `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. |
+| `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
 | `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
 | `zerodeck uninstall` | Yes | Removes managed files and keeps plugins, settings and data. |

@@ -1,8 +1,9 @@
 name: Channels
 
 # Publishes the signed `stable` and `testing` channel documents that `zerodeckctl update` follows.
-# Fully automatic: the Qualify Stable workflow dispatches this after the VM scenarios pass, and a
-# daily run both catches anything missed and re-signs a channel before its document expires. Signing happens only here, in the
+# Fully automatic: the Qualify Release workflow dispatches this after the Docker lifecycle scenarios
+# pass, and a daily run both catches anything missed and re-signs a channel before its document
+# expires. Signing happens only here, in the
 # `release-signing` environment (restricted to protected branches); the private key never leaves it.
 # The documents live on the unprotected `channels` branch, so a push there cannot forge a channel
 # without the key.
@@ -37,6 +38,9 @@ defaults:
 
 jobs:
   sign:
+    # Scheduled and workflow_call runs execute from protected main; a manual dispatch from a PR
+    # branch must not reach the signing environment.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-signing
@@ -50,6 +54,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: just@1.59.0

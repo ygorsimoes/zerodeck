@@ -16,11 +16,15 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::state::{CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, SelectionRecord};
+use crate::state::{
+    CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, SelectionRecord, TRUST_STATE_SCHEMA,
+    TrustState, TrustStateStore,
+};
 use crate::{GenerationId, UpdateError};
 
 const STATE_DIR: &str = "state";
 const CATALOG_STATE_FILE: &str = "catalog.json";
+const TRUST_STATE_FILE: &str = "trust.json";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest channel document or signature accepted from the network.
@@ -35,7 +39,9 @@ pub enum Channel {
     /// Stable releases.
     #[default]
     Stable,
-    /// Testing releases, selected only by an explicit Testing policy.
+    /// Beta releases (the continuous prerelease channel).
+    Beta,
+    /// Historical Testing compatibility channel.
     Testing,
 }
 
@@ -45,6 +51,7 @@ impl Channel {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
             "testing" => Some(Self::Testing),
             _ => None,
         }
@@ -55,6 +62,7 @@ impl Channel {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stable => "stable",
+            Self::Beta => "beta",
             Self::Testing => "testing",
         }
     }
@@ -279,6 +287,28 @@ impl Catalog {
     }
 
     /// Loads `channel` from `source`; tests use an in-memory source.
+    /// Read-only load from an injected source, used by tests and the public advisory check.
+    #[doc(hidden)]
+    pub async fn load_read_only_with_source<S: ChannelSource>(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+        source: &S,
+    ) -> Result<Self, UpdateError> {
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
+            source,
+            false,
+        )
+        .await
+    }
+
     #[doc(hidden)]
     pub async fn load_with_source<S: ChannelSource>(
         update_root: impl AsRef<Path>,
@@ -288,24 +318,105 @@ impl Catalog {
         channel: Channel,
         source: &S,
     ) -> Result<Self, UpdateError> {
-        let update_root = update_root.as_ref();
-        fs::create_dir_all(update_root).map_err(|source| UpdateError::Io {
-            path: update_root.to_path_buf(),
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
             source,
-        })?;
+            true,
+        )
+        .await
+    }
+
+    /// Loads and verifies a channel without writing catalog or trust state (public advisory check).
+    pub async fn load_read_only(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+    ) -> Result<Self, UpdateError> {
+        let source = HttpChannelSource::new()?;
+        Self::load_inner(
+            update_root,
+            channels_base_url,
+            releases_base_url,
+            trusted_keys,
+            channel,
+            &source,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn load_inner<S: ChannelSource>(
+        update_root: impl AsRef<Path>,
+        channels_base_url: Url,
+        releases_base_url: Url,
+        trusted_keys: &[u8],
+        channel: Channel,
+        source: &S,
+        persist: bool,
+    ) -> Result<Self, UpdateError> {
+        let update_root = update_root.as_ref();
+        if persist {
+            fs::create_dir_all(update_root).map_err(|source| UpdateError::Io {
+                path: update_root.to_path_buf(),
+                source,
+            })?;
+        }
         let update_root = fs::canonicalize(update_root).map_err(|source| UpdateError::Io {
             path: update_root.to_path_buf(),
             source,
         })?;
         let state_store =
             CatalogStateStore::new(update_root.join(STATE_DIR).join(CATALOG_STATE_FILE));
+        let trust_store = TrustStateStore::new(update_root.join(STATE_DIR).join(TRUST_STATE_FILE));
 
         let previous = state_store.read()?;
+        let mut trust = trust_store.read()?;
+        // Preserve the replay floor from a pre-v2 catalog document on first upgrade.
+        if trust.channel_sequences.is_empty()
+            && let Ok(bytes) = fs::read(state_store.path())
+            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(sequences) = document
+                .get("channel_sequences")
+                .and_then(serde_json::Value::as_object)
+        {
+            for (channel, sequence) in sequences {
+                if let Some(sequence) = sequence.as_u64() {
+                    trust.channel_sequences.insert(channel.clone(), sequence);
+                }
+            }
+            if !trust.channel_sequences.is_empty() {
+                trust_store.write(&TrustState {
+                    schema: TRUST_STATE_SCHEMA,
+                    ..trust.clone()
+                })?;
+            }
+        }
         let now = now_seconds()?;
         if let Some(floor) = previous.last_verified_at
             && now < floor
         {
             return Err(UpdateError::ClockRollback { now, floor });
+        }
+        if let Some(floor) = trust.trusted_time
+            && now < floor
+        {
+            return Err(UpdateError::ClockRollback { now, floor });
+        }
+        let trusted_digest = crate::util_sha256(trusted_keys);
+        if let Some(accepted) = &trust.trusted_root
+            && accepted != &trusted_digest
+        {
+            return Err(UpdateError::InvalidTrustedKeys(
+                "the pinned trusted root changed; rotate it through a reviewed host transaction"
+                    .to_owned(),
+            ));
         }
 
         let keys = parse_trusted_keys(trusted_keys)?;
@@ -336,7 +447,7 @@ impl Catalog {
                 expires: document.expires,
             });
         }
-        let floor = previous
+        let floor = trust
             .channel_sequences
             .get(channel.as_str())
             .copied()
@@ -354,16 +465,26 @@ impl Catalog {
             .authorization
             .filter(|authorization| authorization.same_identity(&release));
         let selection = previous.selection.filter(|_| authorization.is_some());
-        let mut channel_sequences = previous.channel_sequences;
-        channel_sequences.insert(channel.as_str().to_owned(), document.sequence);
-        state_store.write(&CatalogState {
-            schema: CATALOG_STATE_SCHEMA,
-            last_verified_at: Some(now),
-            expires_at: Some(document.expires),
-            authorization,
-            selection,
-            channel_sequences,
-        })?;
+        if persist {
+            state_store.write(&CatalogState {
+                schema: CATALOG_STATE_SCHEMA,
+                last_verified_at: Some(now),
+                expires_at: Some(document.expires),
+                authorization,
+                selection,
+            })?;
+            trust
+                .channel_sequences
+                .entry(channel.as_str().to_owned())
+                .and_modify(|sequence| *sequence = (*sequence).max(document.sequence))
+                .or_insert(document.sequence);
+            trust.trusted_time = Some(trust.trusted_time.map_or(now, |floor| floor.max(now)));
+            trust.trusted_root = Some(trusted_digest);
+            trust_store.write(&TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                ..trust
+            })?;
+        }
 
         Ok(Self {
             release: Some(release),
@@ -704,6 +825,7 @@ mod tests {
     #[test]
     fn channel_parses_only_the_signed_loader_channels() {
         assert_eq!(Channel::parse("stable"), Some(Channel::Stable));
+        assert_eq!(Channel::parse("beta"), Some(Channel::Beta));
         assert_eq!(Channel::parse("testing"), Some(Channel::Testing));
         assert_eq!(Channel::parse("Stable"), None);
         assert_eq!(Channel::parse("nightly"), None);

@@ -77,7 +77,10 @@ def check(root: Path, required: list[str]) -> int:
             failures += 1
     for source in sorted(root.rglob("*.md")):
         relative = source.relative_to(root)
-        if any(part in {".git", "node_modules", "target", ".superpowers"} for part in relative.parts):
+        if any(
+            part in {".git", "node_modules", "target", ".superpowers", ".ci-cache"}
+            for part in relative.parts
+        ):
             continue
         # The design archive is local-only and intentionally gitignored.
         if relative.parts[:2] == ("docs", "superpowers"):

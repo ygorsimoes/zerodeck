@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use url::Url;
@@ -94,20 +94,51 @@ pub trait Systemctl: std::fmt::Debug + Send + Sync {
     }
 }
 
-/// Production [`Systemctl`] backed by the host's `systemctl` binary.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioSystemctl;
+/// Production [`Systemctl`] backed by a `systemctl` binary.
+#[derive(Debug, Clone)]
+pub struct TokioSystemctl {
+    binary: std::path::PathBuf,
+}
+
+impl Default for TokioSystemctl {
+    fn default() -> Self {
+        Self {
+            binary: std::path::PathBuf::from("systemctl"),
+        }
+    }
+}
+
+impl TokioSystemctl {
+    /// Creates a client that runs the given `systemctl` path.
+    #[must_use]
+    pub fn with_binary(binary: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+        }
+    }
+
+    async fn run(
+        &self,
+        unit: &str,
+        operation: &'static str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<std::process::Output, UpdateError> {
+        run_systemctl(&self.binary, unit, operation, args, timeout).await
+    }
+}
 
 impl Systemctl for TokioSystemctl {
     fn invocation_id<'a>(&'a self, unit: &'a str) -> SystemctlFuture<'a, String> {
         Box::pin(async move {
-            let output = run_systemctl(
-                unit,
-                "invocation-id",
-                &["show", "--property=InvocationID", "--value"],
-                SYSTEMCTL_TIMEOUT,
-            )
-            .await?;
+            let output = self
+                .run(
+                    unit,
+                    "invocation-id",
+                    &["show", "--property=InvocationID", "--value"],
+                    SYSTEMCTL_TIMEOUT,
+                )
+                .await?;
             if !output.status.success() {
                 return Err(systemctl_status_error(unit, "invocation-id", &output));
             }
@@ -117,13 +148,14 @@ impl Systemctl for TokioSystemctl {
 
     fn is_active<'a>(&'a self, unit: &'a str) -> SystemctlFuture<'a, bool> {
         Box::pin(async move {
-            let output = run_systemctl(
-                unit,
-                "is-active",
-                &["is-active", "--quiet"],
-                SYSTEMCTL_TIMEOUT,
-            )
-            .await?;
+            let output = self
+                .run(
+                    unit,
+                    "is-active",
+                    &["is-active", "--quiet"],
+                    SYSTEMCTL_TIMEOUT,
+                )
+                .await?;
             match output.status.code() {
                 Some(0) => Ok(true),
                 Some(3 | 4) => Ok(false),
@@ -134,13 +166,14 @@ impl Systemctl for TokioSystemctl {
 
     fn main_pid<'a>(&'a self, unit: &'a str) -> SystemctlFuture<'a, u32> {
         Box::pin(async move {
-            let output = run_systemctl(
-                unit,
-                "main-pid",
-                &["show", "--property=MainPID", "--value"],
-                SYSTEMCTL_TIMEOUT,
-            )
-            .await?;
+            let output = self
+                .run(
+                    unit,
+                    "main-pid",
+                    &["show", "--property=MainPID", "--value"],
+                    SYSTEMCTL_TIMEOUT,
+                )
+                .await?;
             if !output.status.success() {
                 return Err(systemctl_status_error(unit, "main-pid", &output));
             }
@@ -158,7 +191,9 @@ impl Systemctl for TokioSystemctl {
 
     fn stop<'a>(&'a self, unit: &'a str) -> SystemctlFuture<'a, ()> {
         Box::pin(async move {
-            let output = run_systemctl(unit, "stop", &["stop"], SYSTEMCTL_STOP_TIMEOUT).await?;
+            let output = self
+                .run(unit, "stop", &["stop"], SYSTEMCTL_STOP_TIMEOUT)
+                .await?;
             if !output.status.success() {
                 return Err(systemctl_status_error(unit, "stop", &output));
             }
@@ -172,22 +207,24 @@ impl Systemctl for TokioSystemctl {
             // trips; the unit then refuses every later start, including the revert to the
             // previous generation. Clear that state before starting; failure here is harmless
             // because a unit with no recorded failure has nothing to reset.
-            let _ = run_systemctl(
-                unit,
-                "reset-failed",
-                &["reset-failed"],
-                SYSTEMCTL_STOP_TIMEOUT,
-            )
-            .await;
+            let _ = self
+                .run(
+                    unit,
+                    "reset-failed",
+                    &["reset-failed"],
+                    SYSTEMCTL_STOP_TIMEOUT,
+                )
+                .await;
             // Readiness is owned by `verify_ready`; do not let systemd's default start timeout
             // outlive the activation deadline.
-            let output = run_systemctl(
-                unit,
-                "start",
-                &["start", "--no-block"],
-                SYSTEMCTL_START_TIMEOUT,
-            )
-            .await?;
+            let output = self
+                .run(
+                    unit,
+                    "start",
+                    &["start", "--no-block"],
+                    SYSTEMCTL_START_TIMEOUT,
+                )
+                .await?;
             if !output.status.success() {
                 return Err(systemctl_status_error(unit, "start", &output));
             }
@@ -197,12 +234,13 @@ impl Systemctl for TokioSystemctl {
 }
 
 async fn run_systemctl(
+    binary: &std::path::Path,
     unit: &str,
     operation: &'static str,
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, UpdateError> {
-    let mut command = tokio::process::Command::new("systemctl");
+    let mut command = tokio::process::Command::new(binary);
     command.args(args).args(["--", unit]).kill_on_drop(true);
     tokio::time::timeout(timeout, command.output())
         .await
@@ -232,7 +270,7 @@ fn systemctl_status_error(
 }
 
 /// Expected release identity for the generation that was just activated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseIdentity {
     /// Release version reported by the daemon.
     pub version: Version,
@@ -265,7 +303,7 @@ impl SystemdService {
     /// Creates a service using the host's `systemctl` and a local HTTP endpoint.
     #[must_use]
     pub fn new(unit: impl Into<String>, endpoint: Url) -> Self {
-        Self::with_systemctl(unit, endpoint, Arc::new(TokioSystemctl))
+        Self::with_systemctl(unit, endpoint, Arc::new(TokioSystemctl::default()))
     }
 
     /// Creates a service with an injected `systemctl` seam.

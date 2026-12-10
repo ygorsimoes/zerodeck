@@ -1,5 +1,7 @@
 //! Privileged activation, offline rollback, and crash recovery.
 
+use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use semver::Version;
@@ -155,6 +157,7 @@ pub async fn enqueue_upgrade(
 /// Testing authorization is never accepted by the Stable entry point. The persisted selection and
 /// the signed release must both match `channel`, and the candidate is rechecked against the live
 /// installed generation and the running updater version under the exclusive lock.
+#[allow(clippy::too_many_lines)]
 pub async fn enqueue_upgrade_with_channel(
     store: &GenerationStore,
     state: &StateStore,
@@ -223,6 +226,18 @@ pub async fn enqueue_upgrade_with_channel(
     }
 
     let current = store.current_reference()?;
+    let current_schema = persisted
+        .confirmed
+        .as_ref()
+        .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+            confirmed.data_schema
+        });
+    backup_data_before_downgrade(
+        store,
+        current_schema,
+        layout.release().data_schema(),
+        &data_dir_from_env(),
+    )?;
     if let Some(current) = &current {
         let installed = store.verify_generation(current)?;
         if release.version < *installed.release().version() {
@@ -256,6 +271,71 @@ pub async fn enqueue_upgrade_with_channel(
     })
 }
 
+fn data_dir_from_env() -> std::path::PathBuf {
+    std::env::var_os("ZERODECK_DATA_DIR").map_or_else(
+        || std::path::PathBuf::from("/home/deck/homebrew"),
+        std::path::PathBuf::from,
+    )
+}
+
+/// Copies plugin data before a generation with a lower data schema is activated.
+pub(crate) fn backup_data_before_downgrade(
+    store: &GenerationStore,
+    current: u32,
+    candidate: u32,
+    data_dir: &Path,
+) -> Result<(), UpdateError> {
+    if candidate >= current || !data_dir.is_dir() {
+        return Ok(());
+    }
+    let destination = store.root().join("backups").join(format!(
+        "data-schema-{current}-to-{candidate}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    copy_tree(data_dir, &destination)?;
+    fs::File::open(store.root().join("backups"))
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| UpdateError::Io {
+            path: store.root().join("backups"),
+            source,
+        })?;
+    println!(
+        "zerodeckctl: retained a data backup for the schema downgrade at {}",
+        destination.display()
+    );
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(to).map_err(|source| UpdateError::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    for entry in fs::read_dir(from).map_err(|source| UpdateError::Io {
+        path: from.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let target = to.join(entry.file_name());
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|source| UpdateError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if metadata.is_file() {
+            fs::copy(entry.path(), &target).map_err(|source| UpdateError::Io {
+                path: target,
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn running_updater_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer")
 }
@@ -286,7 +366,14 @@ pub fn enqueue_rollback(
     if persisted.quarantined.contains(&target) {
         return Err(UpdateError::Quarantined(target));
     }
-    store.verify_generation(&target)?;
+    let target_schema = store.verify_generation(&target)?.release().data_schema();
+    let current_schema = persisted
+        .confirmed
+        .as_ref()
+        .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+            confirmed.data_schema
+        });
+    backup_data_before_downgrade(store, current_schema, target_schema, &data_dir_from_env())?;
     let current = store.current_reference()?;
     if current.as_ref() == Some(&target) {
         return Err(UpdateError::AlreadyActive(target));
@@ -357,16 +444,46 @@ pub async fn apply_pending_with(
     }
 
     faults.checkpoint(ActivationCheckpoint::BeforeIntent)?;
+    let selection = match request.kind {
+        ApplyKind::Upgrade => request
+            .release
+            .as_ref()
+            .map_or(crate::Selection::Unknown, |release| {
+                crate::Selection::Follow(release.channel)
+            }),
+        ApplyKind::Preview => {
+            request
+                .release
+                .as_ref()
+                .map_or(crate::Selection::Unknown, |release| {
+                    crate::Selection::Pinned(crate::ReleaseIdentity::new(
+                        release.version.clone(),
+                        release.build_id.clone(),
+                    ))
+                })
+        }
+        ApplyKind::Rollback => persisted
+            .rollback_selection
+            .clone()
+            .unwrap_or(crate::Selection::Unknown),
+    };
     let transaction = PendingTransaction {
-        id: request.id,
-        previous: prepared.previous_id,
-        candidate: request.generation.clone(),
-        phase: TransactionPhase::Prepared,
         was_running: prepared.was_running,
-        start_attempted: false,
-        rollback_target: None,
         preview: request.preview.clone(),
         preview_exit: request.preview_exit,
+        selection,
+        data_schema: persisted
+            .confirmed
+            .as_ref()
+            .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+                confirmed.data_schema
+            }),
+        ..PendingTransaction::runtime(
+            request.id,
+            prepared.previous_id,
+            request.generation.clone(),
+            TransactionPhase::Prepared,
+        )
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -560,15 +677,17 @@ fn offline_rollback(
 ) -> Result<(), UpdateError> {
     faults.checkpoint(ActivationCheckpoint::BeforeIntent)?;
     let transaction = PendingTransaction {
-        id: request.id,
-        previous,
-        candidate: request.generation.clone(),
-        phase: TransactionPhase::Prepared,
-        was_running: false,
-        start_attempted: false,
-        rollback_target: None,
-        preview: None,
-        preview_exit: false,
+        selection: persisted
+            .rollback_selection
+            .clone()
+            .unwrap_or(crate::Selection::Unknown),
+        data_schema: persisted.rollback_data_schema,
+        ..PendingTransaction::runtime(
+            request.id,
+            previous,
+            request.generation.clone(),
+            TransactionPhase::Prepared,
+        )
     };
     persisted.pending = Some(transaction.clone());
     persisted.last_result = None;
@@ -628,7 +747,7 @@ async fn run_trial(
         write_phase(state, transaction.id, TransactionPhase::Stopped)?;
         faults.checkpoint(ActivationCheckpoint::AfterStop)?;
         faults.checkpoint(ActivationCheckpoint::BeforeSwitch)?;
-        store.switch_to(&transaction.candidate)?;
+        store.switch_to(transaction.candidate())?;
         write_phase(state, transaction.id, TransactionPhase::Switched)?;
         faults.checkpoint(ActivationCheckpoint::AfterSwitch)?;
 
@@ -657,9 +776,9 @@ fn finish_success(
     transaction: &PendingTransaction,
 ) -> Result<(), UpdateError> {
     let current = store.current_reference()?;
-    if current.as_ref() != Some(&transaction.candidate) {
+    if current.as_ref() != Some(transaction.candidate()) {
         return Err(UpdateError::StaleRequest {
-            expected: Some(transaction.candidate.clone()),
+            expected: Some(transaction.candidate().clone()),
             found: current,
         });
     }
@@ -669,7 +788,7 @@ fn finish_success(
     // crash cannot leave a stale request that a no-pending recovery must not delete.
     remove_owned_request(requests, transaction.id)?;
     confirmed.confirm();
-    confirmed.last_result = Some(format!("confirmed {}", transaction.candidate));
+    confirmed.last_result = Some(format!("confirmed {}", transaction.candidate()));
     confirmed.last_error = None;
     state.write(&confirmed)?;
     // Housekeeping runs under the exclusive guard the caller already holds. `gc` itself keeps
@@ -740,7 +859,7 @@ async fn reconcile_failure(
                     state,
                     Some(service),
                     requests,
-                    &transaction.candidate,
+                    transaction.candidate(),
                     &format!("previous generation `{previous_id}` is unhealthy: {previous_error}"),
                     start_attempted,
                 )
@@ -751,11 +870,11 @@ async fn reconcile_failure(
 
         let mut recovered = state.read()?;
         if start_attempted {
-            recovered.quarantine(transaction.candidate.clone());
+            recovered.quarantine(transaction.candidate().clone());
         }
         recovered.last_result = Some(format!(
             "reverted {} -> {previous_id}",
-            transaction.candidate
+            transaction.candidate()
         ));
         recovered.last_error = Some(error.to_string());
         state.write(&recovered)?;
@@ -770,7 +889,7 @@ async fn reconcile_failure(
         state,
         Some(service),
         requests,
-        &transaction.candidate,
+        transaction.candidate(),
         &error.to_string(),
         start_attempted,
     )
@@ -879,6 +998,13 @@ async fn recover_inner(
         RecoveryMode::BeforeBootStart => lock_for_recovery(store, BOOT_LOCK_WAIT).await?,
         RecoveryMode::AfterApply => lock_for_recovery(store, LOCK_WAIT).await?,
     };
+    if let Some(journal) = crate::RecoveryJournal::read(store.root())? {
+        if journal.is_committed(store.root()) {
+            journal.finish(store.root())?;
+        } else {
+            journal.restore(store.root())?;
+        }
+    }
     let requests = ApplyRequestStore::for_state(state);
     let mut persisted = state.read()?;
     let Some(pending) = persisted.pending.clone() else {
@@ -891,11 +1017,11 @@ async fn recover_inner(
     // means the confirmation cannot be trusted, so it reconciles like any unconfirmed trial
     // instead of returning an error that would keep the daemon from ever starting.
     if pending.phase == TransactionPhase::Confirmed
-        && store.current_reference()?.as_ref() == Some(&pending.candidate)
+        && store.current_reference()?.as_ref() == Some(pending.candidate())
     {
         remove_owned_request(&requests, pending.id)?;
         persisted.confirm();
-        persisted.last_result = Some(format!("confirmed {}", pending.candidate));
+        persisted.last_result = Some(format!("confirmed {}", pending.candidate()));
         persisted.last_error = None;
         state.write(&persisted)?;
         gc_keeping_staged(store, &persisted)?;
@@ -903,8 +1029,8 @@ async fn recover_inner(
     }
 
     let previous = pending
-        .previous
-        .clone()
+        .previous()
+        .cloned()
         .filter(|generation| !persisted.quarantined.contains(generation))
         .and_then(|generation| store.verify_generation(&generation).ok());
     persisted
@@ -924,10 +1050,10 @@ async fn recover_inner(
                 "recovered {previous_id} before boot (service not started)"
             ));
             if pending.start_attempted {
-                persisted.quarantine(pending.candidate.clone());
+                persisted.quarantine(pending.candidate().clone());
                 persisted.last_error = Some(format!(
                     "interrupted activation; candidate {} was started and is quarantined",
-                    pending.candidate
+                    pending.candidate()
                 ));
             } else {
                 persisted.last_error = None;
@@ -945,7 +1071,7 @@ async fn recover_inner(
                 state,
                 None,
                 &requests,
-                &pending.candidate,
+                pending.candidate(),
                 "no healthy previous generation is available; managed service left stopped",
                 pending.start_attempted,
             )
@@ -977,7 +1103,7 @@ async fn recover_inner(
                         state,
                         Some(service),
                         &requests,
-                        &pending.candidate,
+                        pending.candidate(),
                         &format!(
                             "previous generation `{previous_id}` is unhealthy: {previous_error}"
                         ),
@@ -990,10 +1116,10 @@ async fn recover_inner(
 
             persisted.last_result = Some(format!("recovered {previous_id}"));
             if pending.start_attempted {
-                persisted.quarantine(pending.candidate.clone());
+                persisted.quarantine(pending.candidate().clone());
                 persisted.last_error = Some(format!(
                     "interrupted activation; candidate {} was started and is quarantined",
-                    pending.candidate
+                    pending.candidate()
                 ));
             } else {
                 persisted.last_error = None;
@@ -1015,7 +1141,7 @@ async fn recover_inner(
                 state,
                 Some(service),
                 &requests,
-                &pending.candidate,
+                pending.candidate(),
                 "no healthy previous generation is available; managed service left stopped",
                 pending.start_attempted,
             )
@@ -1073,4 +1199,58 @@ fn generation_from_layout(layout: &GenerationLayout) -> Result<GenerationId, Upd
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     GenerationId::new(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup_data_before_downgrade;
+    use crate::GenerationStore;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zerodeck-activation-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path).expect("temp");
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_lower_data_schema_copies_plugin_data_first() {
+        let root = Temp::new("data-schema");
+        let store = GenerationStore::new(&root.0).expect("store");
+        let data = root.0.join("homebrew");
+        fs::create_dir_all(data.join("data/plugin")).expect("data");
+        fs::write(data.join("data/plugin/settings.json"), b"{\"a\":1}").expect("settings");
+
+        backup_data_before_downgrade(&store, 2, 1, &data).expect("backup");
+        let backups = fs::read_dir(root.0.join("backups"))
+            .expect("backups")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(backups[0].join("data/plugin/settings.json").is_file());
+
+        backup_data_before_downgrade(&store, 1, 1, &data).expect("same schema");
+        backup_data_before_downgrade(&store, 1, 2, &data).expect("upgrade");
+        assert_eq!(
+            fs::read_dir(root.0.join("backups"))
+                .expect("backups")
+                .count(),
+            1
+        );
+    }
 }

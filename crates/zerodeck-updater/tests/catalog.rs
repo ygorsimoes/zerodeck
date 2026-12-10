@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use url::Url;
 use zerodeck_updater::{
     Catalog, CatalogState, CatalogStateStore, Channel, ChannelSource, GenerationId,
-    SelectionPolicy, UpdateError,
+    SelectionPolicy, TrustState, TrustStateStore, UpdateError,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -128,6 +128,68 @@ fn policy() -> SelectionPolicy {
 
 fn generation(fill: char) -> GenerationId {
     GenerationId::new(digest(fill)).expect("valid digest")
+}
+
+#[tokio::test]
+async fn read_only_load_does_not_write_catalog_or_trust_state() {
+    let key = signing_key(1);
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "stable",
+        &document("stable", "0.2.0", 1, 'a'),
+        &key,
+    );
+    let root = TestDir::new("read-only");
+    Catalog::load_read_only_with_source(
+        &root.0,
+        Url::parse(CHANNELS).expect("channels url"),
+        Url::parse(RELEASES).expect("releases url"),
+        &keys_document(&[&key]),
+        Channel::Stable,
+        &source,
+    )
+    .await
+    .expect("read-only verification");
+    assert!(!root.0.join("state/catalog.json").exists());
+    assert!(!root.0.join("state/trust.json").exists());
+}
+
+#[tokio::test]
+async fn trust_state_rejects_a_changed_root_and_a_time_rollback() {
+    let key = signing_key(1);
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "stable",
+        &document("stable", "0.2.0", 1, 'a'),
+        &key,
+    );
+    let root = TestDir::new("trust-root");
+    let store = TrustStateStore::new(root.0.join("state/trust.json"));
+    store
+        .write(&TrustState {
+            trusted_root: Some("f".repeat(64)),
+            ..TrustState::new()
+        })
+        .expect("trust");
+    assert!(matches!(
+        load(&root, &source, &keys_document(&[&key]), Channel::Stable).await,
+        Err(UpdateError::InvalidTrustedKeys(_))
+    ));
+
+    let root = TestDir::new("trust-time");
+    let store = TrustStateStore::new(root.0.join("state/trust.json"));
+    store
+        .write(&TrustState {
+            trusted_time: Some(u64::MAX),
+            ..TrustState::new()
+        })
+        .expect("trust");
+    assert!(matches!(
+        load(&root, &source, &keys_document(&[&key]), Channel::Stable).await,
+        Err(UpdateError::ClockRollback { .. })
+    ));
 }
 
 #[tokio::test]
@@ -351,6 +413,35 @@ async fn unsafe_targets_and_bad_digests_are_rejected() {
     publish(&mut source, "stable", &bad, &key);
     let root = TestDir::new("digest");
     assert!(load(&root, &source, &keys, Channel::Stable).await.is_err());
+}
+
+#[tokio::test]
+async fn beta_selects_prerelease_releases() {
+    let key = signing_key(1);
+    let keys = keys_document(&[&key]);
+    let root = TestDir::new("beta-prerelease");
+    let mut source = MemorySource::default();
+    publish(
+        &mut source,
+        "beta",
+        &document("beta", "0.4.0-beta.2", 1, 'b'),
+        &key,
+    );
+    let catalog = load(&root, &source, &keys, Channel::Beta)
+        .await
+        .expect("load beta");
+    let beta = policy().with_channel(Channel::Beta).with_prereleases(true);
+    let release = catalog
+        .preview_candidate(&beta)
+        .expect("policy")
+        .expect("beta prerelease must be selectable");
+    assert_eq!(release.version.to_string(), "0.4.0-beta.2");
+    assert!(
+        catalog
+            .preview_candidate(&policy())
+            .expect("policy")
+            .is_none()
+    );
 }
 
 #[tokio::test]

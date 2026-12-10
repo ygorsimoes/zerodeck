@@ -28,6 +28,9 @@ cat >"${fixture}/docs/guide.md" <<'EOF'
 [Back](../README.md)
 EOF
 : >"${fixture}/assets/logo.svg"
+# CI mounts the cargo cache inside the checkout; registry READMEs must never be scanned.
+mkdir -p "${fixture}/.ci-cache/cargo-home/registry"
+printf '\n[Not repository docs](missing.md)\n' >"${fixture}/.ci-cache/cargo-home/registry/README.md"
 
 "${python}" "${checker}" check "${fixture}" --require README.md --require docs/guide.md
 

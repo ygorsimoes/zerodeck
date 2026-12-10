@@ -10,7 +10,9 @@ mod bootstrap;
 mod catalog;
 pub mod doctor;
 mod generation;
+mod host;
 mod install_manifest;
+mod journal;
 mod plugin_adoption;
 mod preview;
 mod preview_bundle;
@@ -48,16 +50,20 @@ pub use catalog::{
 };
 pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
+pub use host::{HostInstallOptions, HostInstallOutcome, install_host, install_host_with};
 pub use install_manifest::{
-    INSTALL_MANIFEST_SCHEMA, InstallAsset, InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES,
-    MAX_INSTALL_MANIFEST_BYTES, plan_install, verify_install_manifest,
+    EXACT_INSTALL_DESCRIPTOR_SCHEMA, ExactInstallDescriptor, INSTALL_MANIFEST_SCHEMA, InstallAsset,
+    InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES, MAX_INSTALL_MANIFEST_BYTES,
+    plan_exact_install, plan_install, verify_exact_descriptor_files, verify_install_manifest,
     verify_install_manifest_files,
 };
+pub use journal::{BackupEntry, COMMIT_MARKER_FILE, JOURNAL_FILE, JournalPhase, RecoveryJournal};
 pub use preview::{
     MAX_PREVIEW_ARCHIVE_BYTES, MAX_PREVIEW_DESCRIPTOR_BYTES, PREVIEW_DESCRIPTOR_SCHEMA,
-    PREVIEW_SESSION_SCHEMA, PreviewDescriptor, PreviewScope, PreviewSession,
-    VerifiedPreviewArchive, is_expired, verify_preview_archive, verify_preview_descriptor,
-    verify_preview_files,
+    PREVIEW_SESSION_SCHEMA, PreviewAsset, PreviewAssets, PreviewDescriptor, PreviewDescriptorExt,
+    PreviewEnvironment, PreviewIndex, PreviewIndexEntry, PreviewScope, PreviewSession,
+    VerifiedPreviewArchive, is_expired, select_preview, verify_preview_archive,
+    verify_preview_descriptor, verify_preview_files, verify_preview_index,
 };
 pub use preview_bundle::{
     PREVIEW_RECORD_SCHEMA, PreviewRecord, VerifiedPreviewBundle, import_preview_bundle,
@@ -75,8 +81,10 @@ pub use service::{
 };
 pub use stage::{StageFault, StageLimits, stage_local_archive, stage_release, stage_release_with};
 pub use state::{
-    CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, PendingTransaction, SelectionRecord,
-    StateStore, TransactionPhase, UPDATE_STATE_SCHEMA, UpdateState,
+    CATALOG_STATE_SCHEMA, CURRENT_DATA_SCHEMA, CatalogState, CatalogStateStore,
+    ConfirmedGeneration, HostIdentity, PendingOperation, PendingTransaction, Selection,
+    SelectionRecord, StateStore, TRUST_STATE_SCHEMA, TransactionPhase, TrustState, TrustStateStore,
+    UPDATE_STATE_SCHEMA, UpdateState,
 };
 pub use steam_integration::{
     CEF_MARKER, MarkerChange, MarkerProvenance, SteamPrerequisite, disable_marker, enable_marker,
@@ -440,6 +448,12 @@ pub enum UpdateError {
     #[error("unsupported update channel `{0}`")]
     InvalidChannel(String),
 
+    /// The installation is pinned to an exact release and refuses a channel upgrade.
+    #[error(
+        "this installation is pinned; pass an explicit --channel to leave the pinned selection"
+    )]
+    PinnedSelection,
+
     /// A `systemctl` query or transition for the activation service failed.
     #[error("systemctl operation `{operation}` for `{unit}` failed: {reason}")]
     Systemctl {
@@ -550,6 +564,13 @@ impl From<zerodeck_core::CoreError> for UpdateError {
     fn from(error: zerodeck_core::CoreError) -> Self {
         Self::Core(Box::new(error))
     }
+}
+
+/// SHA-256 helper used for the pinned trusted-root identity.
+#[must_use]
+pub(crate) fn util_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 pub use plugin_adoption::{

@@ -42,7 +42,7 @@ check:
 # Everything CI runs except fuzzing and coverage: check + Python matrix + infra lint + smoke +
 # root-only tests
 [group('dev')]
-ci: check py-matrix lint-infra smoke test-privileged
+ci: check py-matrix lint-infra test-lifecycle test-recovery smoke test-privileged
 
 # Format Rust and frontend code
 [group('dev')]
@@ -58,6 +58,21 @@ lint:
 [group('dev')]
 test:
     {{ dev }} just _cargo-test _py-test _fe-test
+
+# Packaged lifecycle: real bootstrap/controller install in a disposable redirected root
+[group('checks')]
+test-lifecycle:
+    {{ dev }} just _test-lifecycle
+
+# Qualify exact packaged archives (set ZERODECK_LIFECYCLE_MANUAL/MANAGED to /workspace paths)
+[group('checks')]
+test-qualification:
+    {{ dev }} just _test-qualification
+
+# Independent recovery journal and binary tests
+[group('checks')]
+test-recovery:
+    {{ dev }} just _test-recovery
 
 # Run zerodeckd from source on 127.0.0.1:1337, using ./.dev-homebrew as its home
 [group('dev')]
@@ -120,7 +135,7 @@ py-matrix:
 docs-links:
     {{ dev }} just _docs-links
 
-# Release tooling tests: publish and channel-signing scripts, bootstrap and the VM harness
+# Release tooling tests: packaging, publish, channel signing, installer and release planning
 [group('checks')]
 check-release:
     {{ dev }} just _release-scripts
@@ -146,57 +161,55 @@ check-release-versions:
 # After a manual version change: rewrite local crate versions in Cargo.lock and fuzz/Cargo.lock
 [group('checks')]
 sync-release-locks:
-    python3 deploy/update/tests/release-versions.py sync
+    {{ dev }} just _sync-release-locks
 
-# Boot a disposable Linux/systemd VM and run the updater crash/rollback gate:
-#   just test-updater-vm <image> <ssh-key> <ssh-user> <manual> <managed> [<candidate>]
-# Runs on this host (it needs qemu-system-x86_64, qemu-img and the caller's image); exits 77 with
-# `skipped: no qemu/image` when they are absent. Pass `-` as candidate to test the installed
-# generation's apply/rollback path.
+# Run the release tool in the pinned dev image.
+[group('runtime')]
+release *args:
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- {{ args }}
+
+# Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
-test-updater-vm image ssh_key ssh_user manual managed candidate="-" candidate_manual="":
-    just _test-updater-vm "{{ image }}" "{{ ssh_key }}" "{{ ssh_user }}" "{{ manual }}" "{{ managed }}" "{{ candidate }}" "{{ candidate_manual }}"
+preview pr *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    scope="managed"
+    if [[ "{{ flags }}" == *"--full"* ]]; then scope="full"; fi
+    gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
+    gh run list --workflow preview.yml --limit 1
 
-# Run the updater VM gate against the pinned Arch cloud image (needs KVM, qemu, cloud-image-utils)
-[group('checks')]
-test-updater-vm-ci dist_dir tag candidate candidate_sha256="" candidate_manual="" installer_bundle="":
-    bash deploy/update/tests/vm-ci.sh "{{ dist_dir }}" "{{ tag }}" "{{ candidate }}" "{{ candidate_sha256 }}" "{{ candidate_manual }}" "{{ installer_bundle }}"
+# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image).
+[group('runtime')]
+preview-prepare *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-prepare "$@"
 
-# Install the Linux CI runner's QEMU tools and allow the runner to open KVM.
-[group('checks')]
-setup-vm-ci:
-    just _setup-vm-ci
+[group('runtime')]
+preview-publish *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-publish "$@"
 
-[private]
-_setup-vm-ci:
-    sudo apt-get update
-    sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
-    echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-        | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-    sudo udevadm control --reload-rules
-    sudo udevadm trigger --name-match=kvm
-
-# Build an archive of another version (a second image build) for the VM update scenarios
-[group('checks')]
-build-vm-candidate version out_dir mode="managed":
-    bash deploy/update/tests/build-candidate.sh "{{ version }}" "{{ out_dir }}" "{{ mode }}"
-
-# Verify the exact Stable candidate in a Linux VM and write its attestation predicate. Pass a draft
-# release ID, source SHA and both archive digests to qualify the same bytes before publication.
+# Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
+# protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]
 [positional-arguments]
-qualify-stable repo tag out_dir release_id="" source_sha="" manual_sha256="" managed_sha256="":
-    just _qualify-stable "$@"
+qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
+    just _qualify-release "$@"
 
 [private]
 [positional-arguments]
-_qualify-stable repo tag out_dir release_id="" source_sha="" manual_sha256="" managed_sha256="":
-    bash deploy/update/tests/qualify-stable.sh "$@"
-
-# Exercise the VM harness itself with fake qemu/ssh (no image or hardware required)
-[group('checks')]
-test-updater-vm-selftest:
-    {{ dev }} just _test-updater-vm-selftest
+_qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
+    cargo run --locked -p zerodeck-release -- qualify \
+        --dist "{{ dist }}" --tag "{{ tag }}" --profile "{{ profile }}" \
+        --source-sha "{{ source_sha }}" --source-ref "{{ source_ref }}" \
+        --release-id "{{ release_id }}" --run-id "{{ run_id }}" \
+        --run-attempt "{{ run_attempt }}" --harness-sha "{{ harness_sha }}" \
+        --expected-manual-sha256 "{{ manual_sha256 }}" \
+        --expected-managed-sha256 "{{ managed_sha256 }}" \
+        --scenarios-file "{{ scenarios_file }}" \
+        --output "{{ dist }}/release-qualification.json"
 
 # Lint the infrastructure: version pins in sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('checks')]
@@ -311,7 +324,8 @@ test-release-package archive:
 # (runs in the `channels` workflow; needs gh, openssl and python3 on the host)
 [group('runtime')]
 update-channels repository channels_dir key:
-    bash deploy/update/update-channels.sh "{{ repository }}" "{{ channels_dir }}" "{{ key }}"
+    cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" update-channels \
+        --directory "{{ channels_dir }}" --key "{{ key }}"
 
 # Tag the image after the release workflow publishes it.
 [group('runtime')]
@@ -322,7 +336,8 @@ promote-image-aliases repository tag digest image_version:
 [private]
 [positional-arguments]
 _promote-image-aliases repository tag digest image_version:
-    bash deploy/update/promote-image-aliases.sh "$@"
+    cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" promote-image-aliases \
+        --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
 
 # Unpack a managed archive and require the packaged daemon to accept its embedded identity and
 # importable Python worker host
@@ -344,7 +359,8 @@ verify-managed-image image archive:
 
 [private]
 _dist mode tag image:
-    bash deploy/update/package-release.sh "{{ mode }}" "{{ tag }}" "{{ image }}" dist
+    cargo run --locked -p zerodeck-release -- package --mode "{{ mode }}" --tag "{{ tag }}" \
+        --image "{{ image }}" --outdir dist
 
 [private]
 _perf:
@@ -515,6 +531,78 @@ _cargo-test:
     cargo test --workspace --locked
 
 [private]
+_test-lifecycle:
+    ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
+    ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1 ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
+        cargo test -p zerodeck-updater --test lifecycle --locked -- \
+        --ignored --skip packaged_ --nocapture
+
+[private]
+_test-qualification:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "${ZERODECK_LIFECYCLE_ALLOW_NON_X86_64:-0}" != "1" ]]; then
+        [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || {
+            echo "error: release qualification requires linux/x86_64, got $(uname -s)/$(uname -m)" >&2
+            exit 1
+        }
+    else
+        echo "warning: non-x86_64 qualification override is set; evidence is not release-qualifying" >&2
+    fi
+    [[ -n "${ZERODECK_LIFECYCLE_MANUAL_SHA256:-}" && -n "${ZERODECK_LIFECYCLE_MANAGED_SHA256:-}" ]] || {
+        echo "error: set ZERODECK_LIFECYCLE_MANUAL_SHA256 and ZERODECK_LIFECYCLE_MANAGED_SHA256 from signed evidence" >&2
+        exit 1
+    }
+    ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
+    mkdir -p dist
+    rm -rf dist/lifecycle-scenarios
+    mkdir -p dist/lifecycle-scenarios
+    ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
+        ZERODECK_LIFECYCLE_RESULT_DIR="$PWD/dist/lifecycle-scenarios" \
+        cargo test -p zerodeck-updater --test lifecycle --locked -- \
+        --ignored packaged_ --nocapture
+    profile="${ZERODECK_LIFECYCLE_PROFILE:-full}"
+    python3 - "${profile}" <<'PY'
+    import json
+    import pathlib
+    import sys
+
+    profile = sys.argv[1]
+    required = {
+        "pr": {"install", "confirm", "recovery", "negative-identity"},
+        "full": {
+            "install",
+            "confirm",
+            "baseline",
+            "upgrade",
+            "rollback",
+            "recovery",
+            "negative-identity",
+        },
+    }[profile]
+    directory = pathlib.Path("dist/lifecycle-scenarios")
+    reported = set()
+    for path in directory.glob("*.json"):
+        document = json.loads(path.read_text())
+        if document.get("status") == "passed":
+            reported.add(document["scenario"])
+    missing = required - reported
+    if missing:
+        raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
+    result = {
+        "suite": "lifecycle-v2",
+        "profile": profile,
+        "scenarios": sorted(reported),
+    }
+    pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
+    PY
+
+[private]
+_test-recovery:
+    cargo test --locked -p zerodeck-recover
+    cargo test --locked -p zerodeck-updater journal::tests
+
+[private]
 _test-privileged:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -527,51 +615,22 @@ _test-privileged:
 [private]
 _release-scripts:
     bash deploy/update/tests/release-fixture.sh
-    bash deploy/update/tests/release-versions.sh
     bash deploy/update/tests/git_cliff_baseline.sh
-    bash deploy/update/tests/release_train.sh
-    bash deploy/update/tests/release_candidate.sh
+    cargo test --locked -p zerodeck-release
     bash deploy/update/tests/beta-version.sh
     bash deploy/update/tests/docs-links.sh
-    bash deploy/update/tests/install.sh
-    bash deploy/update/tests/bootstrap.sh
-    bash deploy/update/tests/publish.sh
-    bash deploy/update/tests/promote-image-aliases.sh
-    bash deploy/update/tests/sign-channel.sh
-    bash deploy/update/tests/update-channels.sh
-    bash deploy/update/tests/qualification.sh
-    just _test-updater-vm-selftest
 
 [private]
 _docs-links:
     bash deploy/update/tests/docs-links.sh
 
 [private]
+_sync-release-locks:
+    cargo run --locked -p zerodeck-release -- versions sync
+
+[private]
 _check-release-versions:
-    bash deploy/update/tests/release-versions.sh
-
-[private]
-_test-updater-vm image ssh_key ssh_user manual managed candidate candidate_manual:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    args=(
-        --image "{{ image }}"
-        --ssh-key "{{ ssh_key }}"
-        --ssh-user "{{ ssh_user }}"
-        --manual "{{ manual }}"
-        --managed "{{ managed }}"
-    )
-    if [[ "{{ candidate }}" != "-" ]]; then
-        args+=(--candidate "{{ candidate }}")
-    fi
-    if [[ -n "{{ candidate_manual }}" ]]; then
-        args+=(--candidate-manual "{{ candidate_manual }}")
-    fi
-    exec bash deploy/update/tests/vm.sh "${args[@]}"
-
-[private]
-_test-updater-vm-selftest:
-    bash deploy/update/tests/vm.sh --self-test
+    cargo run --locked -p zerodeck-release -- versions check
 
 [private]
 _coverage:

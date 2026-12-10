@@ -79,6 +79,7 @@ impl<'de> Deserialize<'de> for GenerationId {
 pub struct GenerationRelease {
     build_id: String,
     version: Version,
+    data_schema: u32,
 }
 
 impl GenerationRelease {
@@ -92,6 +93,12 @@ impl GenerationRelease {
     #[must_use]
     pub fn build_id(&self) -> &str {
         &self.build_id
+    }
+
+    /// Data schema understood by this generation.
+    #[must_use]
+    pub fn data_schema(&self) -> u32 {
+        self.data_schema
     }
 }
 
@@ -306,6 +313,7 @@ impl GenerationStore {
             release: GenerationRelease {
                 build_id: manifest.build_id.clone(),
                 version,
+                data_schema: manifest.data_schema,
             },
         })
     }
@@ -419,23 +427,25 @@ impl GenerationStore {
     /// guard so a concurrent stage cannot race this collection.
     pub fn gc(&self, state: &UpdateState, staged: &[GenerationId]) -> Result<(), UpdateError> {
         let mut keep = BTreeSet::new();
-        if let Some(generation) = &state.last_confirmed {
+        if let Some(generation) = state.confirmed_generation() {
             keep.insert(generation.clone());
         }
         if let Some(generation) = &state.rollback_target {
             keep.insert(generation.clone());
         }
         if let Some(pending) = &state.pending {
-            if let Some(previous) = &pending.previous {
+            if let Some(previous) = pending.previous() {
                 keep.insert(previous.clone());
             }
-            keep.insert(pending.candidate.clone());
+            if let Some(candidate) = pending.runtime_candidate() {
+                keep.insert(candidate.clone());
+            }
         }
         if let Some(preview) = &state.preview {
             // The pre-preview anchor is the offline return target even after several previews.
             keep.insert(preview.digest.clone());
             if let Some(anchor) = &preview.anchor {
-                keep.insert(anchor.clone());
+                keep.insert(anchor.generation.clone());
             }
             if let Some(previous) = &preview.previous_preview {
                 keep.insert(previous.clone());
@@ -645,18 +655,17 @@ mod tests {
         }
 
         let state = UpdateState {
-            last_confirmed: Some(confirmed.clone()),
+            confirmed: Some(crate::ConfirmedGeneration::unknown(confirmed.clone())),
             rollback_target: Some(rollback.clone()),
             pending: Some(PendingTransaction {
-                id: Uuid::new_v4(),
-                previous: Some(pending_previous.clone()),
-                candidate: pending_candidate.clone(),
-                phase: TransactionPhase::Switched,
                 was_running: true,
                 start_attempted: true,
-                rollback_target: None,
-                preview: None,
-                preview_exit: false,
+                ..PendingTransaction::runtime(
+                    Uuid::new_v4(),
+                    Some(pending_previous.clone()),
+                    pending_candidate.clone(),
+                    TransactionPhase::Switched,
+                )
             }),
             ..UpdateState::new()
         };
@@ -686,7 +695,7 @@ mod tests {
         store.switch_to(&current).expect("activate current");
 
         let state = UpdateState {
-            last_confirmed: Some(confirmed.clone()),
+            confirmed: Some(crate::ConfirmedGeneration::unknown(confirmed.clone())),
             ..UpdateState::new()
         };
         store

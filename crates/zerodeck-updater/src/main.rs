@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg(unix)]
+#![allow(clippy::large_futures)]
 
 use std::fs;
 use std::io::{IsTerminal as _, Write as _};
@@ -13,17 +14,20 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
-    APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore, AuthorizedRelease,
-    BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions, GenerationId,
-    GenerationStore, PreviewDescriptor, PreviewScope, RecoveryMode, SelectionPolicy, StateStore,
-    SystemCommandRunner, SystemdService, UninstallOptions, UpdateError, UpgradeOutcome,
-    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    confirm_bootstrap, create_backup, disable_marker, enable_marker, enqueue_rollback,
-    enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall, execute_user_integration,
-    inspect_steam_prerequisite, lock_for_uninstall, plan_uninstall, plan_user_integration,
-    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, stage_local_archive, stage_release,
-    verify_preview_archive, verify_preview_files,
+    ACTIVATION_DEADLINE, APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore,
+    AuthorizedRelease, BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions,
+    GenerationId, GenerationStore, HostInstallOptions, PreviewDescriptor, PreviewDescriptorExt,
+    PreviewScope, RecoveryJournal, RecoveryMode, ReleaseIdentity, SelectionPolicy, StateStore,
+    SystemCommandRunner, SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions,
+    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
+    bootstrap_generation, confirm_bootstrap, create_backup, disable_marker, enable_marker,
+    enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
+    execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
+    plan_exact_install, plan_uninstall, plan_user_integration, prepare_bootstrap,
+    record_failure_best_effort, record_selection_best_effort, recover, recover_before_boot,
+    restore_backup, run_doctor, select_preview, stage_local_archive, stage_release,
+    verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
+    verify_preview_index, verify_ready,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -63,33 +67,49 @@ struct Cli {
 enum Command {
     /// Verify the trusted catalog and stage the newest eligible release.
     Update {
-        /// Signed loader channel.
-        #[arg(
-            long,
-            default_value = "stable",
-            value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"])
-        )]
-        channel: String,
+        /// Signed loader channel; defaults to the persisted selection.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
+        channel: Option<String>,
         /// Report the selected release without downloading or staging it.
         #[arg(long)]
         check_only: bool,
+        /// With --check-only, do not write the public status sidecar (public `zerodeck update`).
+        #[arg(long, requires = "check_only")]
+        read_only: bool,
+        /// Use the persisted authorization without any network access (requires --check-only).
+        #[arg(long, requires = "check_only")]
+        offline: bool,
+        /// Print one JSON object instead of human text.
+        #[arg(long)]
+        json: bool,
         /// Stage and activate the selected release in one command (no-op when already current).
         #[arg(long, conflicts_with = "check_only")]
         apply: bool,
+        /// With --apply, start a stopped managed service.
+        #[arg(long, requires = "apply")]
+        start: bool,
     },
     /// Request privileged activation of the staged candidate.
     Upgrade {
         /// Explicitly start a stopped managed service (required for a first install).
         #[arg(long)]
         start: bool,
-        /// Channel the operator selected for the staged candidate. Testing requires this explicit
-        /// opt-in; the default refuses a Testing authorization.
-        #[arg(
-            long,
-            default_value = "stable",
-            value_parser = clap::builder::PossibleValuesParser::new(["stable", "testing"])
-        )]
-        channel: String,
+        /// Channel the operator selected for the staged candidate; defaults to the persisted
+        /// selection (Stable when unknown).
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
+        channel: Option<String>,
+    },
+    /// Select Stable, Beta, an exact version, or return to the rollback generation.
+    Switch {
+        /// `stable`, `beta`, `back`, `v<X.Y.Z>`, or `pr <N>`.
+        #[arg(required = true, num_args = 1..=2)]
+        target: Vec<String>,
+        /// Start a stopped managed service as part of the switch.
+        #[arg(long)]
+        start: bool,
+        /// Require the PR preview to have full scope.
+        #[arg(long)]
+        full: bool,
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status {
@@ -467,24 +487,45 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
         Command::Update {
             channel,
             check_only,
+            read_only,
+            offline,
+            json,
             apply,
+            start,
         } => {
-            let result = run_update(&cli.root, &channel, check_only, apply)
-                .await
-                .map(|_| ());
+            let result = run_update(
+                &cli.root,
+                channel.as_deref(),
+                check_only,
+                read_only,
+                offline,
+                json,
+                apply,
+                start,
+            )
+            .await
+            .map(|_| ());
             // The panel reads the last check; keep the command result authoritative and only record
             // a coarse catalog failure. An invalid channel name or a local problem such as a held
             // maintenance lock leaves the previous snapshot untouched.
             if check_only
+                && !read_only
                 && let Err(error) = &result
-                && let Some(channel) = Channel::parse(&channel)
+                && let Some(channel) = Channel::parse(channel.as_deref().unwrap_or("stable"))
             {
                 record_failure_best_effort(&cli.root, channel, error);
                 zerodeck_updater::public_status::refresh_from_root(&cli.root);
             }
             result
         }
-        Command::Upgrade { start, channel } => run_upgrade(&cli.root, start, &channel).await,
+        Command::Upgrade { start, channel } => {
+            run_upgrade(&cli.root, start, channel.as_deref()).await
+        }
+        Command::Switch {
+            target,
+            start,
+            full,
+        } => run_switch(&cli.root, &target.join(" "), start, full).await,
         Command::Status { json } => run_status(&cli.root, json),
         Command::SteamPreflight {
             home,
@@ -717,25 +758,68 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments
+)]
 async fn run_update(
     root: &Path,
-    channel: &str,
+    channel: Option<&str>,
     check_only: bool,
+    read_only: bool,
+    offline: bool,
+    json: bool,
     apply: bool,
+    start: bool,
 ) -> Result<Option<GenerationId>, UpdateError> {
-    let channel =
-        Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
-    fs::create_dir_all(root).map_err(|source| UpdateError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    let store = GenerationStore::new(root)?;
+    if !read_only {
+        fs::create_dir_all(root).map_err(|source| UpdateError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    }
+    let store = if read_only {
+        GenerationStore::open_existing(root)?
+    } else {
+        GenerationStore::new(root)?
+    };
     let state = state_store(root);
     // Take the exclusive maintenance guard before reading the preview flag. A concurrent
     // `preview install`/`leave` commits under this lock; reading first could let a timer check load
     // and persist a channel floor while a preview is active.
-    let guard = acquire_maintenance_exclusive(&store)?;
+    let guard = if read_only {
+        None
+    } else {
+        Some(acquire_maintenance_exclusive(&store)?)
+    };
     let persisted = state.read()?;
+    enforce_min_controller(&persisted)?;
+    if channel.is_none()
+        && let Some(confirmed) = &persisted.confirmed
+        && let zerodeck_updater::Selection::Pinned(identity) = &confirmed.selection
+    {
+        if check_only {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "pinned": identity.version.to_string(),
+                        "build_id": identity.build_id,
+                        "available": serde_json::Value::Null,
+                    }))?
+                );
+            } else {
+                println!(
+                    "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
+                    identity.version, identity.build_id
+                );
+            }
+            return Ok(None);
+        }
+        return Err(UpdateError::PinnedSelection);
+    }
+    let channel = resolve_channel(channel, &persisted)?;
     if persisted.preview.is_some() {
         if check_only {
             // A timer check may report the last verified channel candidate, but it must not fetch
@@ -749,9 +833,50 @@ async fn run_update(
         }
         return Err(UpdateError::PreviewActive);
     }
+    if offline {
+        if !check_only {
+            return Err(UpdateError::InstallRejected(
+                "--offline requires --check-only".to_owned(),
+            ));
+        }
+        match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
+            Ok(Some(release)) => {
+                if json {
+                    println!("{}", serde_json::to_string(&release)?);
+                } else {
+                    print_release("available (offline)", &release);
+                }
+            }
+            Ok(None) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"available": serde_json::Value::Null})
+                    );
+                } else {
+                    println!(
+                        "zerodeckctl: no persisted channel authorization; run an online check"
+                    );
+                }
+            }
+            Err(error) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"available": serde_json::Value::Null, "error": error.to_string()})
+                    );
+                } else {
+                    println!("zerodeckctl: offline check failed: {error}");
+                }
+            }
+        }
+        return Ok(None);
+    }
     // A previous run killed mid-download (SIGINT, OOM, power loss) leaves its staging tree behind;
     // every update holds this lock, so nothing else can be staging right now.
-    store.sweep()?;
+    if !read_only {
+        store.sweep()?;
+    }
 
     let installed = installed_release(&store);
     let metadata_url = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
@@ -762,10 +887,14 @@ async fn run_update(
         source,
     })?;
 
-    let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
+    let catalog = if read_only {
+        Catalog::load_read_only(root, metadata_url, targets_url, &trusted_root, channel).await?
+    } else {
+        Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?
+    };
     let mut policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
-        .with_prereleases(channel == Channel::Testing);
+        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing));
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
@@ -776,18 +905,36 @@ async fn run_update(
         let candidate = catalog.preview_candidate(&policy)?;
         // Persist the public outcome so the panel can report the last check without the network.
         // A local write problem must not turn a successful verification into a failed command.
-        record_selection_best_effort(
-            root,
-            channel,
-            candidate.as_ref(),
-            catalog.verified_at(),
-            catalog.expires_at(),
-        );
-        // A check-only run does not write durable state, so refresh the public sidecar here.
-        zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
-        match candidate {
-            Some(release) => print_release("available", &release),
-            None => print_no_update_message(&catalog, &policy, channel),
+        if !read_only {
+            record_selection_best_effort(
+                root,
+                channel,
+                candidate.as_ref(),
+                catalog.verified_at(),
+                catalog.expires_at(),
+            );
+            // A check-only run does not write durable state, so refresh the public sidecar here.
+            zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "channel": channel.as_str(),
+                    "available": candidate.as_ref().map(|release| {
+                        serde_json::json!({
+                            "version": release.version.to_string(),
+                            "digest": release.digest,
+                            "build_id": release.build_id,
+                        })
+                    }),
+                }))?
+            );
+        } else {
+            match candidate {
+                Some(release) => print_release("available", &release),
+                None => print_no_update_message(&catalog, &policy, channel),
+            }
         }
         return Ok(None);
     }
@@ -806,7 +953,7 @@ async fn run_update(
     );
     drop(guard);
     if apply {
-        activate_staged_release(root, channel, &digest).await?;
+        activate_staged_release(root, channel, &digest, start).await?;
     }
     Ok(Some(digest))
 }
@@ -820,12 +967,13 @@ async fn activate_staged_release(
     root: &Path,
     channel: Channel,
     expected: &GenerationId,
+    start: bool,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
     let outcome = if channel == Channel::Stable {
-        enqueue_upgrade(&store, &state, &service, false).await?
+        enqueue_upgrade(&store, &state, &service, start).await?
     } else {
-        enqueue_upgrade_with_channel(&store, &state, &service, false, channel).await?
+        enqueue_upgrade_with_channel(&store, &state, &service, start, channel).await?
     };
     match outcome {
         UpgradeOutcome::RequiresStart { candidate } => {
@@ -870,10 +1018,34 @@ fn ensure_request_matches(
     }
 }
 
-async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), UpdateError> {
-    let channel =
-        Channel::parse(channel).ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
+fn resolve_channel(
+    requested: Option<&str>,
+    state: &zerodeck_updater::UpdateState,
+) -> Result<Channel, UpdateError> {
+    if let Some(value) = requested {
+        return Channel::parse(value).ok_or_else(|| UpdateError::InvalidChannel(value.to_owned()));
+    }
+    Ok(state
+        .confirmed
+        .as_ref()
+        .and_then(|confirmed| match confirmed.selection {
+            zerodeck_updater::Selection::Follow(channel) => Some(channel),
+            _ => None,
+        })
+        .unwrap_or(Channel::Stable))
+}
+
+async fn run_upgrade(root: &Path, start: bool, channel: Option<&str>) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
+    let persisted = state.read()?;
+    if channel.is_none()
+        && persisted.confirmed.as_ref().is_some_and(|confirmed| {
+            matches!(confirmed.selection, zerodeck_updater::Selection::Pinned(_))
+        })
+    {
+        return Err(UpdateError::PinnedSelection);
+    }
+    let channel = resolve_channel(channel, &persisted)?;
     let outcome = if channel == Channel::Stable {
         enqueue_upgrade(&store, &state, &service, start).await?
     } else {
@@ -891,6 +1063,1054 @@ async fn run_upgrade(root: &Path, start: bool, channel: &str) -> Result<(), Upda
             start_apply_and_report(&state, &request.generation).await
         }
     }
+}
+
+async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Result<(), UpdateError> {
+    match target {
+        "back" => return run_switch_back(root, start).await,
+        "stable" | "beta" => {
+            let channel = Channel::parse(target)
+                .ok_or_else(|| UpdateError::InvalidChannel(target.to_owned()))?;
+            let (store, state, _service) = open_runtime(root)?;
+            store
+                .current_reference()?
+                .ok_or(UpdateError::NoActiveGeneration)?;
+            let previous = state.read()?;
+            let already_selected = previous.preview.is_none()
+                && previous.confirmed.as_ref().is_some_and(|confirmed| {
+                    confirmed.selection == zerodeck_updater::Selection::Follow(channel)
+                });
+            if already_selected {
+                println!(
+                    "zerodeckctl: already following {}; nothing to change",
+                    channel_name(channel)
+                );
+                return Ok(());
+            }
+            // Persist the freshly verified catalog authorization; a read-only check would leave
+            // `run_upgrade` without anything to authorize.
+            let staged = run_update(
+                root,
+                Some(channel.as_str()),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .await?;
+            if staged.is_none() {
+                return if already_selected {
+                    println!(
+                        "zerodeckctl: already following {}; no newer release",
+                        channel_name(channel)
+                    );
+                    Ok(())
+                } else {
+                    Err(UpdateError::NoStagedRelease)
+                };
+            }
+            let result = run_upgrade(root, start, Some(channel.as_str())).await;
+            match result {
+                Ok(()) | Err(UpdateError::AlreadyActive(_)) => {
+                    // Commit the selection only after activation (or an idempotent already-active
+                    // result), under the same exclusive lock every other state transition uses.
+                    let (store, state, _service) = open_runtime(root)?;
+                    let _guard = acquire_maintenance_exclusive(&store)?;
+                    let mut updated = state.read()?;
+                    let current = store
+                        .current_reference()?
+                        .ok_or(UpdateError::NoActiveGeneration)?;
+                    let data_schema = updated
+                        .confirmed
+                        .as_ref()
+                        .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                            confirmed.data_schema
+                        });
+                    updated.set_confirmed(
+                        current,
+                        zerodeck_updater::Selection::Follow(channel),
+                        data_schema,
+                    );
+                    state.write(&updated)?;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ if target.starts_with('v') => run_switch_exact(root, target).await,
+        _ if target.starts_with("pr ") => {
+            let pr = target
+                .trim_start_matches("pr ")
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| {
+                    UpdateError::PreviewRejected("pr target must be a number".to_owned())
+                })?;
+            run_switch_preview(root, pr, start, full).await
+        }
+        _ => Err(UpdateError::InvalidChannel(target.to_owned())),
+    }
+}
+
+async fn run_switch_exact(root: &Path, tag: &str) -> Result<(), UpdateError> {
+    let target = if tag.starts_with('v') {
+        tag.to_owned()
+    } else {
+        format!("v{tag}")
+    };
+    let metadata = environment_url("ZERODECK_UPDATE_METADATA_URL")?;
+    let targets = environment_url("ZERODECK_UPDATE_TARGETS_URL")?;
+    let trusted_root_path = update_setting("ZERODECK_UPDATE_TRUSTED_ROOT")?;
+    let keys = PathBuf::from(trusted_root_path);
+    let work = std::env::temp_dir().join(format!("zerodeck-exact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
+        path: work.clone(),
+        source,
+    })?;
+    let result = run_switch_exact_inner(root, &target, metadata, targets, &keys, &work).await;
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_switch_exact_inner(
+    root: &Path,
+    tag: &str,
+    metadata: Url,
+    targets: Url,
+    keys: &Path,
+    work: &Path,
+) -> Result<(), UpdateError> {
+    let metadata = ensure_directory_url(metadata);
+    let targets = ensure_directory_url(targets);
+    let base = metadata
+        .join("releases/")
+        .map_err(|error| UpdateError::InvalidBaseUrl {
+            url: metadata.to_string(),
+            reason: error.to_string(),
+        })?;
+    let release_base =
+        base.join(&format!("{tag}/"))
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: base.to_string(),
+                reason: error.to_string(),
+            })?;
+    let descriptor_path = work.join("install-release.json");
+    let signature_path = work.join("install-release.json.sig");
+    download_file(
+        release_base
+            .join("install-release.json")
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: release_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &descriptor_path,
+        1024 * 1024,
+    )
+    .await?;
+    download_file(
+        release_base
+            .join("install-release.json.sig")
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: release_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &signature_path,
+        64 * 1024,
+    )
+    .await?;
+    let descriptor =
+        verify_exact_descriptor_files(&descriptor_path, &signature_path, keys, unix_now(), None)?;
+    let installed = installed_release(&GenerationStore::new(root)?).map(|(version, _)| version);
+    let free = free_disk_bytes(root)?;
+    let plan = plan_exact_install(
+        &descriptor,
+        installed.as_ref(),
+        free,
+        unix_now(),
+        None,
+        true,
+    )?;
+    let manual = work.join(&plan.manual.name);
+    let managed = work.join(&plan.managed.name);
+    let asset_base =
+        targets
+            .join(&format!("{tag}/"))
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: targets.to_string(),
+                reason: error.to_string(),
+            })?;
+    download_file(
+        asset_base
+            .join(&plan.manual.name)
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: asset_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &manual,
+        plan.manual.size,
+    )
+    .await?;
+    download_file(
+        asset_base
+            .join(&plan.managed.name)
+            .map_err(|error| UpdateError::InvalidBaseUrl {
+                url: asset_base.to_string(),
+                reason: error.to_string(),
+            })?
+            .as_str(),
+        &managed,
+        plan.managed.size,
+    )
+    .await?;
+    let identity =
+        zerodeck_updater::ReleaseIdentity::new(plan.version.clone(), plan.build_id.clone());
+    let tag = plan.tag.clone();
+    let _outcome = install_host_with(
+        &HostInstallOptions {
+            package: manual,
+            package_sha256: plan.manual.digest.clone(),
+            generation: managed,
+            generation_sha256: plan.managed.digest.clone(),
+            root: root.to_path_buf(),
+            controller_root: std::env::var("ZERODECK_CONTROLLER_ROOT")
+                .map_or_else(|_| root.to_path_buf(), PathBuf::from),
+            systemd_dir: std::env::var("ZERODECK_SYSTEMD_DIR")
+                .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from),
+            config_dir: std::env::var("ZERODECK_CONFIG_DIR")
+                .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from),
+            keep_list_dir: std::env::var("ZERODECK_KEEP_LIST_DIR").map_or_else(
+                |_| PathBuf::from("/etc/atomic-update.conf.d"),
+                PathBuf::from,
+            ),
+            data_dir: std::env::var("ZERODECK_DATA_DIR")
+                .map_or_else(|_| PathBuf::from("/home/deck/homebrew"), PathBuf::from),
+            ready_url: std::env::var("ZERODECK_READY_URL")
+                .unwrap_or_else(|_| DEFAULT_READY_URL.to_owned()),
+            systemctl: std::env::var("ZERODECK_SYSTEMCTL")
+                .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from),
+            start: true,
+            convert: true,
+            check: false,
+            expected_version: Some(plan.version.to_string()),
+            expected_build_id: Some(plan.build_id.clone()),
+        },
+        move |state| {
+            let pending = state.pending.as_mut().ok_or_else(|| {
+                UpdateError::InstallRejected(
+                    "the exact install did not leave a pending transaction".to_owned(),
+                )
+            })?;
+            pending.selection = zerodeck_updater::Selection::Pinned(identity);
+            pending.data_schema = zerodeck_updater::CURRENT_DATA_SCHEMA;
+            state.last_result = Some(format!("pinned exact release {tag}"));
+            state.last_error = None;
+            Ok(())
+        },
+    )?;
+    println!(
+        "zerodeckctl: installed and pinned exact release {} ({})",
+        plan.tag, plan.version
+    );
+    Ok(())
+}
+
+fn ensure_directory_url(mut url: Url) -> Url {
+    if !url.path().ends_with('/') {
+        let mut path = url.path().to_owned();
+        path.push('/');
+        url.set_path(&path);
+    }
+    url
+}
+
+fn free_disk_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let stat = rustix::fs::statvfs(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::from(source),
+    })?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+async fn run_switch_preview(
+    root: &Path,
+    pr: u64,
+    start: bool,
+    full: bool,
+) -> Result<(), UpdateError> {
+    let now = unix_now();
+    let keys = preview_keys_path();
+    let index_url = zerodeck_updater::PreviewEnvironment::index_url();
+    let document = download_url(&index_url, 1024 * 1024).await?;
+    let signature = download_url(&format!("{index_url}.sig"), 64 * 1024).await?;
+    let keys_document = fs::read(&keys).map_err(|source| UpdateError::Io {
+        path: keys.clone(),
+        source,
+    })?;
+    let trust_store = TrustStateStore::new(root.join("state/trust.json"));
+    let mut trust = trust_store.read()?;
+    let preview_root = digest_bytes(&keys_document);
+    if let Some(accepted) = &trust.preview_root
+        && accepted != &preview_root
+    {
+        return Err(UpdateError::PreviewRejected(
+            "the pinned preview keyring changed; rotate it explicitly before switching previews"
+                .to_owned(),
+        ));
+    }
+    let index = verify_preview_index(
+        &document,
+        &signature,
+        &keys_document,
+        trust.preview_sequence,
+        now,
+    )?;
+    // The local trust state is authoritative for revocations: a freshly signed index may be
+    // older than a revocation this host already observed.
+    for revocation in &trust.preview_revocations {
+        if !index.revocations.contains(revocation) {
+            return Err(UpdateError::PreviewRejected(format!(
+                "the signed preview index dropped the known revocation {revocation}"
+            )));
+        }
+    }
+    for revocation in &index.revocations {
+        if !trust.preview_revocations.contains(revocation) {
+            trust.preview_revocations.push(revocation.clone());
+        }
+    }
+    trust.preview_sequence = trust.preview_sequence.max(index.sequence);
+    trust.preview_root = Some(preview_root);
+    trust.trusted_time = Some(trust.trusted_time.map_or(now, |floor| floor.max(now)));
+    trust_store.write(&trust)?;
+    let entry = select_preview(&index, pr, now).cloned().ok_or_else(|| {
+        UpdateError::PreviewRejected(format!("PR #{pr} has no published preview"))
+    })?;
+    if trust
+        .preview_revocations
+        .iter()
+        .any(|revocation| revocation == &format!("{}/{}", entry.pr, entry.digest))
+    {
+        return Err(UpdateError::PreviewRejected(format!(
+            "preview PR #{} ({}) is revoked",
+            entry.pr, entry.digest
+        )));
+    }
+    let work = std::env::temp_dir().join(format!("zerodeck-preview-{pr}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
+        path: work.clone(),
+        source,
+    })?;
+    let result = switch_preview_inner(root, &entry, &keys, &work, start, full, now).await;
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+async fn switch_preview_inner(
+    root: &Path,
+    entry: &zerodeck_protocol::PreviewIndexEntry,
+    keys: &Path,
+    work: &Path,
+    start: bool,
+    full: bool,
+    now: u64,
+) -> Result<(), UpdateError> {
+    let target_base = zerodeck_updater::PreviewEnvironment::targets_url();
+    let base = format!("{}/{}/", target_base.trim_end_matches('/'), entry.tag);
+    let descriptor_path = work.join(&entry.descriptor);
+    let signature_path = work.join(&entry.descriptor_signature);
+    download_file(
+        &format!("{base}{}", entry.descriptor),
+        &descriptor_path,
+        1024 * 1024,
+    )
+    .await?;
+    download_file(
+        &format!("{base}{}", entry.descriptor_signature),
+        &signature_path,
+        64 * 1024,
+    )
+    .await?;
+    let descriptor = verify_preview_files(&descriptor_path, &signature_path, keys, now)?;
+    if descriptor.pr != entry.pr
+        || descriptor.tested_sha != entry.tested_sha
+        || descriptor.digest != entry.digest
+        || descriptor.size != entry.size
+        || descriptor.scope != entry.scope
+    {
+        return Err(UpdateError::PreviewRejected(
+            "signed index entry disagrees with the descriptor".to_owned(),
+        ));
+    }
+    let managed = work.join(&entry.managed);
+    download_file(
+        &format!("{base}{}", entry.managed),
+        &managed,
+        descriptor.size,
+    )
+    .await?;
+    let _ = verify_preview_archive(&managed, &descriptor)?;
+    let require_full = full || zerodeck_updater::PreviewEnvironment::require_full();
+    if require_full && descriptor.scope != PreviewScope::Full {
+        return Err(UpdateError::PreviewRejected(
+            "this preview is managed-only but --full was requested".to_owned(),
+        ));
+    }
+    if descriptor.scope == PreviewScope::Managed {
+        run_preview_install(
+            root,
+            &descriptor_path,
+            &signature_path,
+            keys,
+            &managed,
+            false,
+            true,
+            true,
+            start,
+        )
+        .await?;
+        mark_preview_selection(root, &descriptor)?;
+        return Ok(());
+    }
+    full_preview_install(
+        root,
+        entry,
+        &descriptor,
+        keys,
+        work,
+        &base,
+        &managed,
+        start,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+async fn full_preview_install(
+    root: &Path,
+    entry: &zerodeck_protocol::PreviewIndexEntry,
+    descriptor: &PreviewDescriptor,
+    keys: &Path,
+    work: &Path,
+    base: &str,
+    managed: &Path,
+    start: bool,
+    now: u64,
+) -> Result<(), UpdateError> {
+    let assets = descriptor
+        .assets
+        .as_ref()
+        .ok_or_else(|| UpdateError::PreviewRejected("full preview has no assets".to_owned()))?;
+    let manual = work.join(&assets.manual.name);
+    let installer = work.join(&assets.installer.name);
+    let recover = work.join(&assets.recover.name);
+    download_file(
+        &format!("{base}{}", assets.manual.name),
+        &manual,
+        assets.manual.size,
+    )
+    .await?;
+    download_file(
+        &format!("{base}{}", assets.installer.name),
+        &installer,
+        assets.installer.size,
+    )
+    .await?;
+    download_file(
+        &format!("{base}{}", assets.recover.name),
+        &recover,
+        assets.recover.size,
+    )
+    .await?;
+    for (path, asset) in [
+        (&manual, &assets.manual),
+        (&installer, &assets.installer),
+        (&recover, &assets.recover),
+    ] {
+        verify_asset(path, asset)?;
+    }
+    let _ = keys;
+    let state = state_store(root);
+    let persisted = state.read()?;
+    if persisted.pending.is_some() {
+        return Err(UpdateError::DuplicateTransaction);
+    }
+    if persisted.preview.is_some() && !zerodeck_updater::PreviewEnvironment::replace() {
+        return Err(UpdateError::PreviewRejected(
+            "a preview is already active; rerun with --replace".to_owned(),
+        ));
+    }
+    let current = GenerationStore::new(root)?.current_reference()?;
+    let existing_preview = persisted.preview.as_ref();
+    let anchor = existing_preview
+        .and_then(|session| session.anchor.clone())
+        .or_else(|| {
+            let current = current.clone()?;
+            let confirmed = persisted
+                .confirmed
+                .as_ref()
+                .filter(|confirmed| confirmed.generation == current);
+            Some(zerodeck_updater::ConfirmedGeneration {
+                generation: current,
+                selection: confirmed.map_or(zerodeck_updater::Selection::Unknown, |confirmed| {
+                    confirmed.selection.clone()
+                }),
+                data_schema: confirmed.map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
+                    confirmed.data_schema
+                }),
+            })
+        })
+        .or_else(|| persisted.confirmed.clone());
+    let anchor_schema = anchor
+        .as_ref()
+        .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |anchor| {
+            anchor.data_schema
+        });
+    let anchor_host = existing_preview
+        .and_then(|session| session.anchor_host.clone())
+        .or_else(|| persisted.host.clone());
+    let anchor_host_backup = persisted
+        .preview
+        .as_ref()
+        .and_then(|session| session.anchor_host_backup.clone());
+    let previous_preview = persisted
+        .preview
+        .as_ref()
+        .map(|session| session.digest.clone());
+    let backup = match anchor_host_backup {
+        Some(path) => path,
+        None => backup_preview_host(root)?,
+    };
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
+    let keep_list_dir = std::env::var("ZERODECK_KEEP_LIST_DIR").map_or_else(
+        |_| PathBuf::from("/etc/atomic-update.conf.d"),
+        PathBuf::from,
+    );
+    let data_dir = std::env::var("ZERODECK_DATA_DIR")
+        .map_or_else(|_| PathBuf::from("/home/deck/homebrew"), PathBuf::from);
+    let ready_url =
+        std::env::var("ZERODECK_READY_URL").unwrap_or_else(|_| "http://127.0.0.1:1337".to_owned());
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL")
+        .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from);
+    let identity = zerodeck_updater::ReleaseIdentity::new(
+        Version::parse(&descriptor.version)
+            .map_err(|error| UpdateError::PreviewRejected(format!("preview version: {error}")))?,
+        descriptor.build_id.clone(),
+    );
+    let mut session = descriptor.session(anchor, anchor_host, previous_preview, now);
+    session.anchor_host_backup = Some(backup.clone());
+    let pr = entry.pr;
+    let tag = entry.tag.clone();
+    let version = descriptor.version.clone();
+    let build_id = descriptor.build_id.clone();
+    let had_backup = persisted
+        .preview
+        .as_ref()
+        .is_some_and(|session| session.anchor_host_backup.is_some());
+    let outcome = install_host_with(
+        &HostInstallOptions {
+            package: manual,
+            package_sha256: assets.manual.digest.clone(),
+            generation: managed.to_path_buf(),
+            generation_sha256: assets.managed.digest.clone(),
+            root: root.to_path_buf(),
+            controller_root,
+            systemd_dir,
+            config_dir,
+            keep_list_dir,
+            data_dir,
+            ready_url,
+            systemctl,
+            start,
+            convert: true,
+            check: false,
+            expected_version: Some(descriptor.version.clone()),
+            expected_build_id: Some(descriptor.build_id.clone()),
+        },
+        move |state| {
+            let pending = state.pending.as_mut().ok_or_else(|| {
+                UpdateError::PreviewRejected(
+                    "the host transaction did not leave a pending runtime transaction".to_owned(),
+                )
+            })?;
+            pending.selection = zerodeck_updater::Selection::Pinned(identity);
+            pending.data_schema = anchor_schema;
+            pending.preview = Some(session);
+            state.last_result = Some(format!("entered full preview PR #{pr} ({tag})"));
+            state.last_error = None;
+            Ok(())
+        },
+    );
+    if outcome.is_err() && !had_backup {
+        // A failure after the journal commit can still leave a confirmed preview. Never delete the
+        // anchor backup that committed state references.
+        let committed = state.read().is_ok_and(|state| {
+            state.preview.as_ref().is_some_and(|session| {
+                session.digest
+                    == GenerationId::new(assets.managed.digest.clone()).expect("valid digest")
+            })
+        });
+        if !committed {
+            let _ = fs::remove_dir_all(&backup);
+        }
+    }
+    let outcome = outcome?;
+    let _ = current;
+    println!(
+        "entered full preview PR #{pr} ({version} {build_id}); `zerodeck switch back` restores the anchor host and generation"
+    );
+    let _ = outcome;
+    Ok(())
+}
+
+fn mark_preview_selection(root: &Path, descriptor: &PreviewDescriptor) -> Result<(), UpdateError> {
+    let state = state_store(root);
+    let mut persisted = state.read()?;
+    let Some(generation) = persisted.confirmed_generation().cloned() else {
+        return Ok(());
+    };
+    let identity = zerodeck_updater::ReleaseIdentity::new(
+        Version::parse(&descriptor.version)
+            .map_err(|error| UpdateError::PreviewRejected(format!("preview version: {error}")))?,
+        descriptor.build_id.clone(),
+    );
+    persisted.set_confirmed(generation, zerodeck_updater::Selection::Pinned(identity), 1);
+    state.write(&persisted)
+}
+
+async fn run_switch_back(root: &Path, start: bool) -> Result<(), UpdateError> {
+    let (store, state, service) = open_runtime(root)?;
+    let persisted = state.read()?;
+    let Some(session) = persisted.preview.clone() else {
+        return run_rollback(root).await;
+    };
+    if session.anchor_host_backup.is_some() {
+        return restore_full_preview_anchor(root, &session, start).await;
+    }
+    drop((store, state, service));
+    restore_preview_runtime(root, &session, start).await
+}
+
+/// Restores a managed preview's anchor generation and selection as one locked transaction.
+async fn restore_preview_runtime(
+    root: &Path,
+    session: &zerodeck_updater::PreviewSession,
+    start: bool,
+) -> Result<(), UpdateError> {
+    let anchor = session.anchor.clone().ok_or_else(|| {
+        UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
+    })?;
+    let store = GenerationStore::new(root)?;
+    let state = state_store(root);
+    let service = managed_service()?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let persisted = state.read()?;
+    if persisted
+        .preview
+        .as_ref()
+        .is_none_or(|active| active.digest != session.digest)
+    {
+        return Err(UpdateError::PreviewRejected(
+            "the active preview changed while it was being left".to_owned(),
+        ));
+    }
+    let identity = store.verify_generation(&anchor.generation)?.identity();
+    let journal = RecoveryJournal::begin(
+        store.root(),
+        uuid::Uuid::new_v4(),
+        &[state.path().to_path_buf(), store.root().join("current")],
+    )?;
+    let was_running = service.is_active().await.unwrap_or(false);
+    let should_run = was_running || start;
+    let result: Result<(), UpdateError> = async {
+        if should_run {
+            service.begin_activation().await?;
+        }
+        if was_running {
+            service.stop().await?;
+        }
+        store.switch_to(&anchor.generation)?;
+        if should_run {
+            if was_running {
+                reload_systemd()?;
+            }
+            service.start().await?;
+            verify_ready(&service, &identity, ACTIVATION_DEADLINE).await?;
+        }
+        let mut next = state.read()?;
+        next.set_confirmed(
+            anchor.generation.clone(),
+            anchor.selection.clone(),
+            anchor.data_schema,
+        );
+        next.preview = None;
+        next.last_result = Some(format!("left preview and restored {}", anchor.generation));
+        next.last_error = None;
+        state.write(&next)?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            let journal = journal.committing(store.root())?;
+            journal.mark_committed(store.root())?;
+            journal.finish(store.root())?;
+            let next = state.read()?;
+            store.gc(&next, &[])?;
+            println!("left the preview and restored {}", anchor.generation);
+            Ok(())
+        }
+        Err(error) => {
+            if should_run {
+                let _ = service.stop().await;
+            }
+            let _ = journal.restore(store.root());
+            if was_running {
+                let _ = reload_systemd();
+                let _ = service.start().await;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Restores a full preview's anchor host, generation and selection as one journaled transaction.
+async fn restore_full_preview_anchor(
+    root: &Path,
+    session: &zerodeck_updater::PreviewSession,
+    start: bool,
+) -> Result<(), UpdateError> {
+    let anchor = session.anchor.clone().ok_or_else(|| {
+        UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
+    })?;
+    let backup = session.anchor_host_backup.clone().ok_or_else(|| {
+        UpdateError::PreviewRejected("this preview has no host backup".to_owned())
+    })?;
+    let store = GenerationStore::new(root)?;
+    let state = state_store(root);
+    let service = managed_service()?;
+    let _guard = acquire_maintenance_exclusive(&store)?;
+    let persisted = state.read()?;
+    if persisted
+        .preview
+        .as_ref()
+        .is_none_or(|active| active.digest != session.digest)
+    {
+        return Err(UpdateError::PreviewRejected(
+            "the active preview changed while it was being left".to_owned(),
+        ));
+    }
+    let identity: ReleaseIdentity = store.verify_generation(&anchor.generation)?.identity();
+    let paths = preview_host_paths(root);
+    let journal = RecoveryJournal::begin(store.root(), uuid::Uuid::new_v4(), &paths)?;
+    let was_running = service.is_active().await.unwrap_or(false);
+    let should_run = was_running || start;
+    let result: Result<(), UpdateError> = async {
+        if should_run {
+            service.begin_activation().await?;
+        }
+        if was_running {
+            service.stop().await?;
+        }
+        restore_preview_host(root, &backup)?;
+        store.switch_to(&anchor.generation)?;
+        if should_run {
+            if was_running {
+                reload_systemd()?;
+            }
+            service.start().await?;
+            verify_ready(&service, &identity, ACTIVATION_DEADLINE).await?;
+        }
+        let mut next = state.read()?;
+        next.set_confirmed(
+            anchor.generation.clone(),
+            anchor.selection.clone(),
+            anchor.data_schema,
+        );
+        if let Some(host) = session.anchor_host.clone() {
+            next.host = Some(host);
+        }
+        next.preview = None;
+        next.last_result = Some(format!("left preview and restored {}", anchor.generation));
+        next.last_error = None;
+        state.write(&next)?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            let journal = journal.committing(store.root())?;
+            journal.mark_committed(store.root())?;
+            journal.finish(store.root())?;
+            let next = state.read()?;
+            store.gc(&next, &[])?;
+            let _ = fs::remove_dir_all(&backup);
+            println!("left the preview and restored {}", anchor.generation);
+            Ok(())
+        }
+        Err(error) => {
+            if should_run {
+                let _ = service.stop().await;
+            }
+            let _ = journal.restore(store.root());
+            if was_running {
+                let _ = reload_systemd();
+                let _ = service.start().await;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn preview_host_paths(root: &Path) -> Vec<PathBuf> {
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
+    let mut paths = vec![
+        root.join("state/update.json"),
+        root.join("current"),
+        controller_root.join("bin/zerodeckctl"),
+        controller_root.join("bin/zerodeck"),
+        controller_root.join("bin/zerodeck-install"),
+        controller_root.join("bin/zerodeck-recover"),
+        config_dir.join("trusted-root.json"),
+        config_dir.join("update.env"),
+        config_dir.join("preview-root.json"),
+    ];
+    paths.extend(
+        [
+            "zerodeck.service",
+            "zerodeck-apply.service",
+            "zerodeck-recovery.service",
+            "zerodeck-check.service",
+            "zerodeck-check.timer",
+        ]
+        .iter()
+        .map(|unit| systemd_dir.join(unit)),
+    );
+    paths
+}
+
+fn reload_systemd() -> Result<(), UpdateError> {
+    let binary = std::env::var("ZERODECK_SYSTEMCTL").unwrap_or_else(|_| "systemctl".to_owned());
+    let status = std::process::Command::new(&binary)
+        .arg("daemon-reload")
+        .status()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: binary.clone(),
+            status: source.to_string(),
+        })?;
+    if !status.success() {
+        return Err(UpdateError::ExternalCommand {
+            program: binary,
+            status: status.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn preview_keys_path() -> PathBuf {
+    zerodeck_updater::PreviewEnvironment::root()
+}
+
+async fn download_url(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
+    let response = reqwest::get(url)
+        .await
+        .map_err(|source| UpdateError::Download {
+            url: url.to_owned(),
+            source: Box::new(source),
+        })?;
+    if !response.status().is_success() {
+        return Err(UpdateError::DownloadStatus {
+            url: url.to_owned(),
+            status: response.status().as_u16(),
+        });
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|source| UpdateError::Download {
+            url: url.to_owned(),
+            source: Box::new(source),
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(UpdateError::DownloadTooLarge { limit });
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn download_file(url: &str, path: &Path, limit: u64) -> Result<(), UpdateError> {
+    let bytes = download_url(url, limit).await?;
+    fs::write(path, bytes).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn verify_asset(path: &Path, asset: &zerodeck_protocol::PreviewAsset) -> Result<(), UpdateError> {
+    let metadata = fs::metadata(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.len() != asset.size {
+        return Err(UpdateError::SizeMismatch {
+            url: path.display().to_string(),
+            expected: asset.size,
+            actual: metadata.len(),
+        });
+    }
+    let digest = sha256_file(path)?;
+    if digest != asset.digest {
+        return Err(UpdateError::DigestMismatch {
+            expected: zerodeck_updater::GenerationId::new(asset.digest.clone())?,
+            actual: digest,
+        });
+    }
+    Ok(())
+}
+
+fn backup_preview_host(root: &Path) -> Result<PathBuf, UpdateError> {
+    let backup = root
+        .join("previews")
+        .join(format!("anchor-host-{}", uuid::Uuid::new_v4()));
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
+    fs::create_dir_all(&backup).map_err(|source| UpdateError::Io {
+        path: backup.clone(),
+        source,
+    })?;
+    for path in [
+        controller_root.join("bin/zerodeckctl"),
+        controller_root.join("bin/zerodeck"),
+        controller_root.join("bin/zerodeck-install"),
+        controller_root.join("bin/zerodeck-recover"),
+        config_dir.join("trusted-root.json"),
+        config_dir.join("update.env"),
+    ] {
+        if !path.is_file() {
+            return Err(UpdateError::PreviewRejected(format!(
+                "cannot retain the anchor host: {} is missing",
+                path.display()
+            )));
+        }
+        let name = path.file_name().expect("file name");
+        fs::copy(&path, backup.join(name)).map_err(|source| UpdateError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    }
+    let preview_root = config_dir.join("preview-root.json");
+    if preview_root.is_file() {
+        fs::copy(&preview_root, backup.join("preview-root.json")).map_err(|source| {
+            UpdateError::Io {
+                path: preview_root.clone(),
+                source,
+            }
+        })?;
+    }
+    let units = backup.join("units");
+    fs::create_dir_all(&units).map_err(|source| UpdateError::Io {
+        path: units.clone(),
+        source,
+    })?;
+    for unit in [
+        "zerodeck.service",
+        "zerodeck-apply.service",
+        "zerodeck-recovery.service",
+        "zerodeck-check.service",
+        "zerodeck-check.timer",
+    ] {
+        let path = systemd_dir.join(unit);
+        if !path.is_file() {
+            return Err(UpdateError::PreviewRejected(format!(
+                "cannot retain the anchor host: {} is missing",
+                path.display()
+            )));
+        }
+        fs::copy(&path, units.join(unit)).map_err(|source| UpdateError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    }
+    Ok(backup)
+}
+
+fn restore_preview_host(root: &Path, backup: &Path) -> Result<(), UpdateError> {
+    let controller_root = std::env::var("ZERODECK_CONTROLLER_ROOT")
+        .map_or_else(|_| root.to_path_buf(), PathBuf::from);
+    let systemd_dir = std::env::var("ZERODECK_SYSTEMD_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/systemd/system"), PathBuf::from);
+    let config_dir = std::env::var("ZERODECK_CONFIG_DIR")
+        .map_or_else(|_| PathBuf::from("/etc/zerodeck"), PathBuf::from);
+    if !backup.is_dir() {
+        return Err(UpdateError::PreviewRejected(
+            "the full-preview anchor host backup is missing".to_owned(),
+        ));
+    }
+    for name in [
+        "zerodeckctl",
+        "zerodeck",
+        "zerodeck-install",
+        "zerodeck-recover",
+    ] {
+        let source = backup.join(name);
+        if source.is_file() {
+            let destination = controller_root.join("bin").join(name);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            fs::copy(&source, &destination).map_err(|source| UpdateError::Io {
+                path: destination,
+                source,
+            })?;
+        }
+    }
+    for name in ["trusted-root.json", "update.env", "preview-root.json"] {
+        let source = backup.join(name);
+        if source.is_file() {
+            fs::create_dir_all(&config_dir).map_err(|source| UpdateError::Io {
+                path: config_dir.clone(),
+                source,
+            })?;
+            fs::copy(&source, config_dir.join(name)).map_err(|source| UpdateError::Io {
+                path: config_dir.join(name),
+                source,
+            })?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(backup.join("units")) {
+        for entry in entries.flatten() {
+            fs::copy(entry.path(), systemd_dir.join(entry.file_name())).map_err(|source| {
+                UpdateError::Io {
+                    path: entry.path(),
+                    source,
+                }
+            })?;
+        }
+    }
+    Ok(())
 }
 
 async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
@@ -981,6 +2201,32 @@ fn run_user_integration(user_home: &Path, yes: bool) -> Result<(), UpdateError> 
 /// The privileged process never reads the record or touches the home. `sudo` preserves `SUDO_UID`,
 /// `SUDO_GID` and `SUDO_USER`; the child runs the same binary as that user, so every path check and
 /// removal happens without root authority.
+fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
+    // Older installers wrote `/usr/local/bin/zerodeck`. Remove it only while it still points at
+    // the managed controller, never a user-created file.
+    let legacy = Path::new("/usr/local/bin/zerodeck");
+    if fs::symlink_metadata(legacy).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && fs::read_link(legacy).is_ok_and(|target| target == root.join("bin/zerodeck"))
+    {
+        let _ = fs::remove_file(legacy);
+    }
+    let link = user_home.join(".local/bin/zerodeck");
+    let Ok(metadata) = fs::symlink_metadata(&link) else {
+        return Ok(());
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let target = fs::read_link(&link).map_err(|source| UpdateError::Io {
+        path: link.clone(),
+        source,
+    })?;
+    if target == root.join("bin/zerodeck") {
+        fs::remove_file(&link).map_err(|source| UpdateError::Io { path: link, source })?;
+    }
+    Ok(())
+}
+
 fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateError> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -1129,13 +2375,14 @@ fn run_uninstall(
     }
 
     cleanup_user_integration_as_sudo_user(user_home)?;
+    remove_public_command_link(user_home, root)?;
     let outcome = execute_uninstall(&plan, &SystemCommandRunner)?;
     println!(
         "zerodeckctl: uninstalled (units_removed={}, config_removed={})",
         outcome.removed_units, outcome.config_removed
     );
     println!(
-        "zerodeckctl: user-level link, PATH blocks and Desktop entries are untouched; remove them as the desktop user with `zerodeckctl uninstall --user-integration`"
+        "zerodeckctl: the managed user-level zerodeck link was removed; manually created links, PATH blocks and Desktop entries are untouched"
     );
     if let Some(retained) = &outcome.retained {
         println!(
@@ -1262,8 +2509,8 @@ fn status_document(
     let pending = persisted.pending.as_ref().map(|pending| {
         serde_json::json!({
             "phase": phase_name(pending.phase),
-            "candidate": pending.candidate,
-            "previous": pending.previous,
+            "candidate": pending.runtime_candidate(),
+            "previous": pending.runtime_previous(),
             "was_running": pending.was_running,
         })
     });
@@ -1355,7 +2602,12 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
     match &status.pending {
         Some(pending) => println!(
             "pending: {} candidate={} was_running={}",
-            pending.phase, pending.candidate, pending.was_running
+            pending.phase,
+            pending
+                .candidate
+                .as_ref()
+                .map_or_else(|| "host".to_owned(), ToString::to_string),
+            pending.was_running
         ),
         None => println!("pending: none"),
     }
@@ -1469,10 +2721,11 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         Some(pending) => println!(
             "pending: {} candidate={} previous={} was_running={}",
             phase_name(pending.phase),
-            pending.candidate,
             pending
-                .previous
-                .as_ref()
+                .runtime_candidate()
+                .map_or_else(|| "host".to_owned(), ToString::to_string),
+            pending
+                .runtime_previous()
                 .map_or_else(|| "none".to_owned(), ToString::to_string),
             pending.was_running
         ),
@@ -1496,7 +2749,7 @@ fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {
             session
                 .anchor
                 .as_ref()
-                .map_or_else(|| "none".to_owned(), ToString::to_string)
+                .map_or_else(|| "none".to_owned(), |anchor| anchor.generation.to_string())
         ),
         None => println!("preview: none"),
     }
@@ -1789,6 +3042,7 @@ fn run_preview_list(root: &Path, pr: Option<u64>, json: bool) -> Result<(), Upda
     clippy::fn_params_excessive_bools,
     reason = "one admin flow; each flag is an explicit user confirmation or mode"
 )]
+#[allow(clippy::too_many_lines)]
 async fn run_preview_install(
     root: &Path,
     descriptor: &Path,
@@ -1800,7 +3054,6 @@ async fn run_preview_install(
     replace: bool,
     start: bool,
 ) -> Result<(), UpdateError> {
-    require_root_for_previews()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -1876,10 +3129,34 @@ async fn run_preview_install(
         let anchor = existing
             .as_ref()
             .and_then(|session| session.anchor.clone())
-            .or_else(|| current.clone());
-        let anchor_channel = existing.as_ref().and_then(|session| session.anchor_channel);
+            .or_else(|| {
+                let current = current.clone()?;
+                let selection = persisted
+                    .confirmed
+                    .as_ref()
+                    .map_or(zerodeck_updater::Selection::Unknown, |confirmed| {
+                        confirmed.selection.clone()
+                    });
+                let data_schema = persisted
+                    .confirmed
+                    .as_ref()
+                    .map_or(1, |confirmed| confirmed.data_schema);
+                Some(zerodeck_updater::ConfirmedGeneration {
+                    generation: current,
+                    selection,
+                    data_schema,
+                })
+            });
         let previous_preview = existing.as_ref().map(|session| session.digest.clone());
-        let session = preview.session(anchor, anchor_channel, previous_preview, now);
+        let anchor_host = existing
+            .as_ref()
+            .and_then(|session| session.anchor_host.clone())
+            .or_else(|| persisted.host.clone());
+        let anchor_host_backup = existing
+            .as_ref()
+            .and_then(|session| session.anchor_host_backup.clone());
+        let mut session = preview.session(anchor, anchor_host, previous_preview, now);
+        session.anchor_host_backup = anchor_host_backup;
         let request = ApplyRequest::preview(release, session, current, start);
         requests.enqueue(&request)?;
         request
@@ -1913,7 +3190,7 @@ async fn stage_channel_for_leave(
     let catalog = Catalog::load(root, metadata_url, targets_url, &trusted_root, channel).await?;
     let policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
-        .with_prereleases(channel == Channel::Testing)
+        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing))
         .with_quarantined(state.read()?.quarantined);
     let Some(release) = catalog.candidate(&policy)? else {
         return Ok(None);
@@ -1957,6 +3234,10 @@ async fn run_preview_leave(
         let channel = Channel::parse(channel)
             .ok_or_else(|| UpdateError::InvalidChannel(channel.to_owned()))?;
         let (store, state, service) = open_runtime(root)?;
+        let active = state.read()?.preview.clone();
+        let full_preview = active
+            .as_ref()
+            .is_some_and(|session| session.anchor_host_backup.is_some());
         {
             let _guard = acquire_maintenance_exclusive(&store)?;
             if state.read()?.preview.is_none() {
@@ -1965,17 +3246,30 @@ async fn run_preview_leave(
                 ));
             }
         }
+        drop((store, state, service));
+        if full_preview {
+            let session = active.expect("full preview session");
+            restore_full_preview_anchor(root, &session, start).await?;
+        }
         let Some((release, digest)) = stage_channel_for_leave(root, channel).await? else {
-            println!(
-                "zerodeckctl: no newer {} release is available; the preview is still active",
-                channel_name(channel)
-            );
+            if full_preview {
+                println!(
+                    "zerodeckctl: no newer {} release is available; the anchor host and generation are restored",
+                    channel_name(channel)
+                );
+            } else {
+                println!(
+                    "zerodeckctl: no newer {} release is available; the preview is still active",
+                    channel_name(channel)
+                );
+            }
             return Ok(());
         };
+        let (store, state, service) = open_runtime(root)?;
         let request = {
             let _guard = acquire_maintenance_exclusive(&store)?;
             let persisted = state.read()?;
-            if persisted.preview.is_none() {
+            if persisted.preview.is_none() && !full_preview {
                 return Err(UpdateError::PreviewRejected(
                     "no preview is active".to_owned(),
                 ));
@@ -1991,7 +3285,11 @@ async fn run_preview_leave(
                 return Err(UpdateError::StartRequired);
             }
             let current = store.current_reference()?;
-            let request = ApplyRequest::upgrade_exit_preview(release, current, start);
+            let request = if full_preview {
+                ApplyRequest::upgrade(release, current, start)
+            } else {
+                ApplyRequest::upgrade_exit_preview(release, current, start)
+            };
             requests.enqueue(&request)?;
             request
         };
@@ -2002,7 +3300,14 @@ async fn run_preview_leave(
         return start_apply_and_report(&state, &request.generation).await;
     }
 
-    let (store, state, _service) = open_runtime(root)?;
+    let (store, state, service) = open_runtime(root)?;
+    let active = state.read()?.preview.clone();
+    if let Some(session) = active
+        && session.anchor_host_backup.is_some()
+    {
+        drop((store, state, service));
+        return restore_full_preview_anchor(root, &session, start).await;
+    }
     let request = {
         let _guard = acquire_maintenance_exclusive(&store)?;
         let mut persisted = state.read()?;
@@ -2013,12 +3318,15 @@ async fn run_preview_leave(
         let anchor = session.anchor.clone().ok_or_else(|| {
             UpdateError::PreviewRejected("this preview has no offline anchor".to_owned())
         })?;
-        store.verify_generation(&anchor)?;
+        store.verify_generation(&anchor.generation)?;
         let current = store.current_reference()?;
-        if current.as_ref() == Some(&anchor) {
+        if current.as_ref() == Some(&anchor.generation) {
             persisted.preview = None;
             state.write(&persisted)?;
-            println!("already at the pre-preview generation {anchor}");
+            println!(
+                "already at the pre-preview generation {}",
+                anchor.generation
+            );
             return Ok(());
         }
         if persisted.pending.is_some() {
@@ -2029,9 +3337,9 @@ async fn run_preview_leave(
             return Err(UpdateError::RequestPending);
         }
         // The rollback path requires the anchor to be the retained rollback target.
-        persisted.rollback_target = Some(anchor.clone());
+        persisted.rollback_target = Some(anchor.generation.clone());
         state.write(&persisted)?;
-        let request = ApplyRequest::rollback(anchor, current);
+        let request = ApplyRequest::rollback(anchor.generation, current);
         requests.enqueue(&request)?;
         request
     };
@@ -2418,7 +3726,8 @@ async fn start_apply_and_report(
     expected: &zerodeck_updater::GenerationId,
 ) -> Result<(), UpdateError> {
     let requests = ApplyRequestStore::for_state(state);
-    let mut command = tokio::process::Command::new("systemctl");
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL").unwrap_or_else(|_| "systemctl".to_owned());
+    let mut command = tokio::process::Command::new(systemctl);
     command
         .args(["start", "--wait", "--", APPLY_UNIT])
         .kill_on_drop(true);
@@ -2439,7 +3748,7 @@ async fn start_apply_and_report(
     let persisted = state.read()?;
     let request_pending = requests.read_optional()?.is_some();
     if persisted.pending.is_none() && !request_pending {
-        if persisted.last_confirmed.as_ref() == Some(expected) {
+        if persisted.is_confirmed(expected) {
             println!("zerodeckctl: activated {expected}");
             return Ok(());
         }
@@ -2554,8 +3863,43 @@ async fn run_adopt_plugin(root: &Path, request: AdoptPluginRequest) -> Result<()
 fn open_runtime(root: &Path) -> Result<(GenerationStore, StateStore, SystemdService), UpdateError> {
     let store = GenerationStore::new(root)?;
     let state = state_store(root);
+    let persisted = state.read()?;
+    enforce_min_controller(&persisted)?;
     let service = managed_service()?;
     Ok((store, state, service))
+}
+
+fn digest_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn sha256_file(path: &Path) -> Result<String, UpdateError> {
+    use sha2::Digest as _;
+    let mut file = fs::File::open(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read =
+            std::io::Read::read(&mut file, &mut buffer).map_err(|source| UpdateError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 fn state_store(root: &Path) -> StateStore {
@@ -2569,7 +3913,13 @@ fn managed_service() -> Result<SystemdService, UpdateError> {
         endpoint: endpoint.clone(),
         reason: error.to_string(),
     })?;
-    Ok(SystemdService::new(DAEMON_UNIT, url))
+    let systemctl = std::env::var("ZERODECK_SYSTEMCTL")
+        .map_or_else(|_| PathBuf::from("systemctl"), PathBuf::from);
+    Ok(SystemdService::with_systemctl(
+        DAEMON_UNIT,
+        url,
+        std::sync::Arc::new(TokioSystemctl::with_binary(systemctl)),
+    ))
 }
 
 /// Looks `name` up in the environment first, then in the installer's `update.env`.
@@ -2602,6 +3952,18 @@ fn environment_url(name: &'static str) -> Result<Url, UpdateError> {
         name,
         reason: error.to_string(),
     })
+}
+
+fn enforce_min_controller(persisted: &zerodeck_updater::UpdateState) -> Result<(), UpdateError> {
+    if let Some(host) = &persisted.host
+        && crate_version() < host.min_controller
+    {
+        return Err(UpdateError::UpdaterTooOld {
+            required: host.min_controller.clone(),
+            current: crate_version(),
+        });
+    }
+    Ok(())
 }
 
 fn crate_version() -> Version {
@@ -2646,6 +4008,7 @@ fn summary_line(state: &zerodeck_updater::UpdateState) -> String {
 fn channel_name(channel: Channel) -> &'static str {
     match channel {
         Channel::Stable => "stable",
+        Channel::Beta => "beta",
         Channel::Testing => "testing",
     }
 }
@@ -2653,6 +4016,8 @@ fn channel_name(channel: Channel) -> &'static str {
 fn phase_name(phase: zerodeck_updater::TransactionPhase) -> &'static str {
     match phase {
         zerodeck_updater::TransactionPhase::Prepared => "prepared",
+        zerodeck_updater::TransactionPhase::Journaled => "journaled",
+        zerodeck_updater::TransactionPhase::Committing => "committing",
         zerodeck_updater::TransactionPhase::Stopped => "stopped",
         zerodeck_updater::TransactionPhase::Switched => "switched",
         zerodeck_updater::TransactionPhase::Verifying => "verifying",

@@ -30,7 +30,9 @@ fn status_falls_back_to_the_public_snapshot_when_private_state_is_unreadable() {
     let root = TempRoot::new("public");
     let generation = GenerationId::new("a".repeat(64)).expect("generation");
     let state = UpdateState {
-        last_confirmed: Some(generation.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            generation.clone(),
+        )),
         ..UpdateState::new()
     };
     let status = PublicStatus {
@@ -137,8 +139,10 @@ fn check_only_while_a_preview_is_active_does_not_load_or_write_channel_state() {
         version: "0.1.4".to_owned(),
         build_id: "build".to_owned(),
         digest: digest.clone(),
+        assets: None,
         anchor: None,
-        anchor_channel: None,
+        anchor_host: None,
+        anchor_host_backup: None,
         previous_preview: None,
         entered_at: 1,
         expires: u64::MAX,
@@ -166,8 +170,12 @@ fn check_only_while_a_preview_is_active_does_not_load_or_write_channel_state() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(
-        !root.0.join("state/catalog-state.json").exists(),
+        !root.0.join("state/catalog.json").exists(),
         "a timer check must not load or persist channel metadata during a preview"
+    );
+    assert!(
+        !root.0.join("state/trust.json").exists(),
+        "a timer check must not move the trusted sequence floor during a preview"
     );
 }
 

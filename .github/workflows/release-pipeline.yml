@@ -2,8 +2,9 @@ name: Release pipeline
 
 # Runs at the exact release tag. `prepare` validates the draft and decides whether the candidate
 # can be reused; `build` runs only when no valid candidate exists; `qualify` runs only when the
-# candidate has no verified VM evidence; `publish` never builds. The final job enforces the
-# requested operation's real postconditions, so an execution cannot be green with skipped jobs.
+# candidate has no verified release-qualification/v2 evidence; `publish` never builds. The final job
+# enforces the requested operation's real postconditions, so an execution cannot be green with
+# skipped jobs.
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +64,7 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -84,7 +86,7 @@ jobs:
           }
           work="${RUNNER_TEMP}/candidate"
           rm -rf "${work}"
-          python3 deploy/update/release.py \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             candidate --verify --channel "${CHANNEL}" --operation "${OPERATION}" \
             --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \
@@ -148,6 +150,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Verify the checked-out commit
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -223,6 +226,7 @@ jobs:
           ZERODECK_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
           ZERODECK_EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
           ZERODECK_EXPECTED_BUILD_ID: ${{ inputs.tag }}-${{ github.sha }}
+          ZERODECK_PREVIEW_PUBLIC_KEY: ${{ secrets.PREVIEW_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           docker pull "${IMAGE_REF}"
@@ -249,15 +253,15 @@ jobs:
           PROFILE: ${{ needs.prepare.outputs.profile }}
         run: |
           set -euo pipefail
-          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" assets \
+          just release --repo "${GITHUB_REPOSITORY}" assets \
             --dist dist --tag "${TAG}" --output dist/assets.json
-          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" manifest \
+          just release --repo "${GITHUB_REPOSITORY}" manifest \
             --tag "${TAG}" --version "${VERSION}" --channel "${CHANNEL}" \
             --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" --release-sha "${SOURCE_SHA}" \
             --build-id "${TAG}-${SOURCE_SHA}" --image-digest "${IMAGE_DIGEST}" \
             --profile "${PROFILE}" --dist dist --output dist/candidate.json
           gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq .body >"${RUNNER_TEMP}/draft-body.md"
-          python3 deploy/update/release.py --repo "${GITHUB_REPOSITORY}" body \
+          just release --repo "${GITHUB_REPOSITORY}" body \
             --input "${RUNNER_TEMP}/draft-body.md" --assets dist/assets.json \
             --output dist/release-body.md
       - name: Attest the archives, installer and candidate manifest
@@ -267,6 +271,7 @@ jobs:
             dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
             dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
             dist/install.sh
+            dist/zerodeck-recover-linux-x86_64
             dist/ZeroDeck-Install.desktop
             dist/candidate.json
       - name: Upload, download and verify the draft assets
@@ -276,9 +281,9 @@ jobs:
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
         run: |
           set -euo pipefail
-          bash deploy/update/publish-release.sh \
-            --repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" \
-            --tag "${TAG}" --dist dist --body dist/release-body.md
+          just release \
+            --repo "${GITHUB_REPOSITORY}" publish \
+            --release-id "${RELEASE_ID}" --tag "${TAG}" --dist dist --body dist/release-body.md
       - name: Verify build provenance before publication
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -291,10 +296,12 @@ jobs:
             "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
             "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
             "dist/install.sh" \
+            "dist/zerodeck-recover-linux-x86_64" \
             "dist/ZeroDeck-Install.desktop" \
             "dist/candidate.json"; do
-            bash deploy/update/provenance.sh verify-build \
-              --repo "${GITHUB_REPOSITORY}" --file "${artifact}" --tag "${TAG}" \
+            just release \
+              --repo "${GITHUB_REPOSITORY}" provenance verify-build \
+              --file "${artifact}" --tag "${TAG}" \
               --source-sha "${SOURCE_SHA}" --source-ref "${SOURCE_REF}"
           done
 
@@ -313,7 +320,7 @@ jobs:
       attestations: write
       id-token: write
       actions: write
-    uses: ./.github/workflows/qualify-stable.yml
+    uses: ./.github/workflows/qualify-release.yml
     with:
       tag: ${{ inputs.tag }}
       release_id: ${{ needs.prepare.outputs.release_id }}
@@ -343,6 +350,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Confirm the immutable-release policy with the narrow admin token
         env:
           GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
@@ -355,6 +363,7 @@ jobs:
           }
           echo "IMMUTABLE_RELEASES_CONFIRMED=1" >>"${GITHUB_ENV}"
       - name: Publish or reconcile the exact draft bytes
+        # zizmor: ignore[use-trusted-publishing]
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
@@ -366,7 +375,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/dist"
-          args=(--repo "${GITHUB_REPOSITORY}" --release-id "${RELEASE_ID}" --tag "${TAG}"
+          args=(--release-id "${RELEASE_ID}" --tag "${TAG}"
             --dist "${RUNNER_TEMP}/dist" --from-draft --profile "${PROFILE}" --source-sha "${SOURCE_SHA}")
           if [[ "${STATE}" == "draft" ]]; then
             args+=(--publish)
@@ -374,7 +383,8 @@ jobs:
           if [[ "${CHANNEL}" == "beta" ]]; then
             args+=(--prerelease)
           fi
-          bash deploy/update/publish-release.sh "${args[@]}"
+          just release \
+            --repo "${GITHUB_REPOSITORY}" publish "${args[@]}"
 
   channels:
     name: Re-sign the channels from main
@@ -486,6 +496,7 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -501,7 +512,7 @@ jobs:
             echo "prepare did not produce a release id" >&2
             exit 1
           }
-          python3 deploy/update/release.py \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             verify --channel "${CHANNEL}" --operation "${OPERATION}" --tag "${TAG}" \
             --release-id "${RELEASE_ID}"
@@ -525,7 +536,7 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          python3 deploy/update/release.py \
+          just release \
             --repo "${GITHUB_REPOSITORY}" --root . \
             candidate --verify --channel "${CHANNEL}" --operation prepare \
             --tag "${TAG}" --release-id "${RELEASE_ID}" --source-sha "${SOURCE_SHA}" \

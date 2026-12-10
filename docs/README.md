@@ -27,7 +27,7 @@ other documents link here instead of repeating commands.
 |---|---|
 | [Manual archive guide](../deploy/update/README.md) | Someone who extracted a release tarball and needs the included binaries and docs. |
 | [Release and channel runbook](../deploy/update/RELEASE.md) | Maintainers publishing releases, signing channels and recovering an installation. |
-| [Updater VM gate](../deploy/update/tests/README.md) | Maintainers running the disposable Linux/systemd crash and rollback suite. |
+| [Release qualification](../docs/architecture/adr/0016-container-qualification.md) | Maintainers qualifying exact release archives in the Docker lifecycle suite. |
 
 ## Contributing
 

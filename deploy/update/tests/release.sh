@@ -127,10 +127,4 @@ for mutation in "${mutations[@]}"; do
     printf 'release archive rejected (%s): %s\n' "${mutation}" "$(tail -n 1 "${tmp}/${mutation}.log")"
 done
 
-# ── Publication and channel-signing boundaries ────────────────────────────────────────────────────
-if [[ "${ZERODECK_RELEASE_SKIP_SIMULATIONS:-0}" != "1" ]]; then
-    bash "${tests_dir}/publish.sh"
-    bash "${tests_dir}/sign-channel.sh"
-fi
-
 echo "release package test passed: ${name} (${mode}, version ${expected_version}, build ${expected_build_id})"

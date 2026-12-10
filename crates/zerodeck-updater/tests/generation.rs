@@ -229,7 +229,9 @@ fn gc_keeps_the_preview_anchor_and_the_replaced_preview() {
         make_generation(&store, generation);
     }
     let mut state = UpdateState::new();
-    state.last_confirmed = Some(active.clone());
+    state.confirmed = Some(zerodeck_updater::ConfirmedGeneration::unknown(
+        active.clone(),
+    ));
     state.preview = Some(PreviewSession {
         schema: zerodeck_updater::PREVIEW_SESSION_SCHEMA,
         pr: 7,
@@ -238,8 +240,12 @@ fn gc_keeps_the_preview_anchor_and_the_replaced_preview() {
         version: "0.1.4".to_owned(),
         build_id: "build".to_owned(),
         digest: active.clone(),
-        anchor: Some(anchor.clone()),
-        anchor_channel: None,
+        assets: None,
+        anchor: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            anchor.clone(),
+        )),
+        anchor_host: None,
+        anchor_host_backup: None,
         previous_preview: Some(previous_preview.clone()),
         entered_at: 1,
         expires: u64::MAX,

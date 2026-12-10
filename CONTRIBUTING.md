@@ -65,8 +65,8 @@ The shipped runtime image and release archive:
 ```bash
 just up / just down / just logs   # hardened container on 127.0.0.1:1337
 just smoke                        # build, wait until healthy, probe /healthz, stop
-just check-runtime v0.0.0-local   # packaged smoke (WebSocket RPC) + both release archives
-just dist v0.0.0-local            # release tarballs + SHA256SUMS into dist/
+just check-runtime v0.1.7   # packaged smoke (WebSocket RPC) + both release archives
+just dist v0.1.7            # release tarballs + SHA256SUMS into dist/
 ```
 
 ### Dev Containers
@@ -103,8 +103,8 @@ in its terminal runs directly.
 | `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
-| `vm-baseline` | `just build-vm-candidate 0.0.0 vm-baseline all` | |
-| `vm` | `just test-updater-vm-ci <dist> <tag> <candidate> <digest> <candidate-manual>` on KVM | |
+| `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
+| `qualify` | `just test-qualification` on exact release archives (release pipeline) | |
 | `privileged` | `just test-privileged` | |
 | `coverage` | `just coverage` (artifact only; never uploaded to a third party) | |
 | `fuzz` | `just fuzz-all 30` | |
@@ -196,7 +196,7 @@ A maintainer runs **Actions → Release** with an operation and a channel:
 - `publish` publishes an already prepared candidate without rebuilding.
 
 The cut creates a tag-only release commit (nothing is pushed to `main`), a GitHub draft and an
-attested `candidate.json`; the pipeline reuses valid candidates, records the VM profile, publishes
+attested `candidate.json`; the pipeline reuses valid candidates, records the release profile, publishes
 only immutable qualified bytes and promotes `stable`/`testing` monotonically. The complete contract,
 including retries, provenance and recovery, is in
 [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md).

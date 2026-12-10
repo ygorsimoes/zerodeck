@@ -14,6 +14,8 @@ use crate::{Channel, UpdateError};
 
 /// Only install-manifest schema this build accepts.
 pub const INSTALL_MANIFEST_SCHEMA: u32 = 1;
+/// Exact-release descriptor schema.
+pub const EXACT_INSTALL_DESCRIPTOR_SCHEMA: u32 = 1;
 /// Largest manifest document accepted; it is small JSON.
 pub const MAX_INSTALL_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Largest release asset accepted, matching the managed archive budget.
@@ -178,6 +180,134 @@ pub fn verify_install_manifest(
     Ok(manifest)
 }
 
+/// Release-specific installer descriptor from `channels/releases/<tag>/install-release.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactInstallDescriptor {
+    pub schema: u32,
+    pub tag: String,
+    pub version: String,
+    pub build_id: String,
+    #[serde(default)]
+    pub source_sha: String,
+    pub expires: u64,
+    #[serde(default)]
+    pub sequence: u64,
+    pub manual: InstallAsset,
+    pub managed: InstallAsset,
+    pub installer: InstallAsset,
+    pub launcher: InstallAsset,
+    pub helper: InstallAsset,
+}
+
+/// Verifies an exact-release descriptor from files.
+pub fn verify_exact_descriptor_files(
+    descriptor: &Path,
+    signature: &Path,
+    keys: &Path,
+    now: u64,
+    sequence_floor: Option<u64>,
+) -> Result<ExactInstallDescriptor, UpdateError> {
+    let document = read_bounded(descriptor, MAX_INSTALL_MANIFEST_BYTES)?;
+    let signature = read_bounded(signature, 1024)?;
+    let keys = read_bounded(keys, MAX_INSTALL_MANIFEST_BYTES)?;
+    let keys = crate::catalog::parse_trusted_keys(&keys)?;
+    if !crate::catalog::signature_matches(&keys, &document, &signature) {
+        return Err(rejected(
+            "exact release descriptor signature is not trusted".to_owned(),
+        ));
+    }
+    let descriptor: ExactInstallDescriptor = serde_json::from_slice(&document)
+        .map_err(|error| rejected(format!("malformed exact release descriptor: {error}")))?;
+    descriptor.validate(now, sequence_floor)?;
+    Ok(descriptor)
+}
+
+impl ExactInstallDescriptor {
+    fn validate(&self, now: u64, sequence_floor: Option<u64>) -> Result<(), UpdateError> {
+        if self.schema != INSTALL_MANIFEST_SCHEMA {
+            return Err(rejected(format!(
+                "exact release descriptor schema is {}",
+                self.schema
+            )));
+        }
+        if self.expires <= now {
+            return Err(rejected("exact release descriptor is expired".to_owned()));
+        }
+        if let Some(floor) = sequence_floor
+            && self.sequence < floor
+        {
+            return Err(rejected(format!(
+                "exact release descriptor sequence {} is below the floor {floor}",
+                self.sequence
+            )));
+        }
+        let version = Version::parse(&self.version)
+            .map_err(|error| rejected(format!("exact release version: {error}")))?;
+        if self.tag != format!("v{version}") {
+            return Err(rejected(
+                "exact release tag does not match its version".to_owned(),
+            ));
+        }
+        validate_build_id(&self.build_id)?;
+        for (label, asset) in [
+            ("manual", &self.manual),
+            ("managed", &self.managed),
+            ("installer", &self.installer),
+            ("launcher", &self.launcher),
+            ("helper", &self.helper),
+        ] {
+            validate_asset(label, asset)?;
+        }
+        Ok(())
+    }
+}
+
+/// Plans an exact-version install without downloading or mutating.
+pub fn plan_exact_install(
+    descriptor: &ExactInstallDescriptor,
+    installed: Option<&Version>,
+    free_bytes: u64,
+    now: u64,
+    sequence_floor: Option<u64>,
+    allow_downgrade: bool,
+) -> Result<InstallPlan, UpdateError> {
+    descriptor.validate(now, sequence_floor)?;
+    let version = Version::parse(&descriptor.version)
+        .map_err(|error| rejected(format!("exact release version: {error}")))?;
+    if !allow_downgrade
+        && let Some(installed) = installed
+        && installed > &version
+    {
+        return Err(UpdateError::DowngradeRejected {
+            installed: installed.clone(),
+            candidate: version,
+        });
+    }
+    let download_bytes = descriptor
+        .manual
+        .size
+        .checked_add(descriptor.managed.size)
+        .ok_or_else(|| rejected("exact release asset sizes overflow".to_owned()))?;
+    let required_disk_bytes = download_bytes
+        .checked_add(INSTALL_OVERHEAD_BYTES)
+        .ok_or_else(|| rejected("exact release disk requirement overflows".to_owned()))?;
+    if free_bytes < required_disk_bytes {
+        return Err(rejected(format!(
+            "not enough free space: need {required_disk_bytes} bytes, have {free_bytes}"
+        )));
+    }
+    Ok(InstallPlan {
+        channel: Channel::Stable,
+        version,
+        build_id: descriptor.build_id.clone(),
+        tag: descriptor.tag.clone(),
+        manual: descriptor.manual.clone(),
+        managed: descriptor.managed.clone(),
+        download_bytes,
+        required_disk_bytes,
+    })
+}
+
 /// Verifies a manifest from files.
 ///
 /// # Errors
@@ -327,6 +457,81 @@ mod tests {
     #[test]
     fn accepts_a_valid_signed_manifest() {
         assert_eq!(verify(&manifest()).expect("valid"), manifest());
+    }
+
+    #[test]
+    fn exact_release_descriptor_binds_one_tag_and_plans() {
+        use super::{ExactInstallDescriptor, plan_exact_install};
+        let descriptor = ExactInstallDescriptor {
+            schema: 1,
+            tag: "v0.1.7".to_owned(),
+            version: "0.1.7".to_owned(),
+            build_id: "v0.1.7-deadbeef".to_owned(),
+            source_sha: "a".repeat(40),
+            expires: 4_000_000_000,
+            sequence: 10,
+            manual: asset("zerodeck-v0.1.7-linux-x86_64.tar.gz", 10),
+            managed: asset("zerodeck-v0.1.7-linux-x86_64.managed.tar.gz", 20),
+            installer: asset("zerodeck-install-linux-x86_64", 5),
+            launcher: asset("ZeroDeck-Install.desktop", 5),
+            helper: asset("zerodeck-install-linux-x86_64", 5),
+        };
+        let key = SigningKey::from_bytes(&[7_u8; 32]);
+        let document = serde_json::to_vec(&descriptor).expect("json");
+        let signature = hex::encode(key.sign(&document).to_bytes());
+        let keys = serde_json::json!({
+            "keys": [hex::encode(key.verifying_key().to_bytes())]
+        });
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-exact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        let descriptor_path = directory.join("install-release.json");
+        let signature_path = directory.join("install-release.json.sig");
+        let keys_path = directory.join("keys.json");
+        std::fs::write(&descriptor_path, &document).expect("descriptor");
+        std::fs::write(&signature_path, signature).expect("signature");
+        std::fs::write(&keys_path, keys.to_string()).expect("keys");
+        let verified = super::verify_exact_descriptor_files(
+            &descriptor_path,
+            &signature_path,
+            &keys_path,
+            1_700_000_000,
+            Some(1),
+        )
+        .expect("verified");
+        let plan = plan_exact_install(
+            &verified,
+            None,
+            1_000_000_000,
+            1_700_000_000,
+            Some(1),
+            false,
+        )
+        .expect("plan");
+        assert_eq!(plan.tag, "v0.1.7");
+        assert_eq!(plan.version.to_string(), "0.1.7");
+        let installed = semver::Version::parse("0.2.0").expect("version");
+        assert!(matches!(
+            plan_exact_install(
+                &verified,
+                Some(&installed),
+                1_000_000_000,
+                1_700_000_000,
+                Some(1),
+                false,
+            ),
+            Err(UpdateError::DowngradeRejected { .. })
+        ));
+        plan_exact_install(
+            &verified,
+            Some(&installed),
+            1_000_000_000,
+            1_700_000_000,
+            Some(1),
+            true,
+        )
+        .expect("an explicit exact switch may downgrade");
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

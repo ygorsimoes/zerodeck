@@ -87,16 +87,27 @@ pub fn verify_preview_bundle(
     })?;
     let qualification: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|error| rejected(format!("malformed qualification evidence: {error}")))?;
+    let bound = descriptor.qualification.as_ref().ok_or_else(|| {
+        rejected("the signed descriptor does not bind qualification.json".to_owned())
+    })?;
+    if bound.size != qualification_size || bound.digest != crate::util_sha256(&raw) {
+        return Err(rejected(
+            "qualification.json does not match the signed descriptor".to_owned(),
+        ));
+    }
     let names_signed_bytes = qualification["run_id"].as_u64() == Some(descriptor.run_id)
         && qualification["run_attempt"].as_u64() == Some(u64::from(descriptor.run_attempt))
         && qualification["tested_sha"].as_str() == Some(descriptor.tested_sha.as_str())
         && qualification["artifact_id"].as_u64() == Some(descriptor.artifact_id)
         && qualification["digest"].as_str() == Some(descriptor.digest.as_str())
         && qualification["size"].as_u64() == Some(descriptor.size);
-    let completed_jobs = qualification["jobs"]
-        .as_array()
-        .is_some_and(|jobs| !jobs.is_empty() && jobs.iter().all(|job| job.as_str().is_some()));
-    if !names_signed_bytes || !completed_jobs {
+    let required_jobs = ["rust", "deny", "python", "frontend", "docker"];
+    let completed_jobs = qualification["jobs"].as_array().is_some_and(|jobs| {
+        let names: Vec<&str> = jobs.iter().filter_map(serde_json::Value::as_str).collect();
+        names.len() == required_jobs.len() && required_jobs.iter().all(|job| names.contains(job))
+    });
+    let supported_suite = qualification["suite"].as_str() == Some("ci-v1");
+    if !names_signed_bytes || !completed_jobs || !supported_suite {
         return Err(rejected(
             "qualification evidence does not name the signed run, bytes and completed jobs"
                 .to_owned(),
@@ -441,7 +452,10 @@ pub fn prune_previews(root: &Path, state: &UpdateState, keep: usize) -> Result<u
 fn is_protected(digest: &GenerationId, state: &UpdateState) -> bool {
     state.preview.as_ref().is_some_and(|session| {
         &session.digest == digest
-            || session.anchor.as_ref() == Some(digest)
+            || session
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| &anchor.generation == digest)
             || session.previous_preview.as_ref() == Some(digest)
     })
 }
@@ -489,7 +503,7 @@ mod tests {
         import_preview_bundle, list_previews, read_record, remove_preview, resolve_record,
         verify_preview_bundle,
     };
-    use crate::{PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
+    use crate::{PreviewAsset, PreviewDescriptor, PreviewScope, PreviewSession, UpdateState};
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::Digest as _;
     use std::fs;
@@ -514,6 +528,18 @@ mod tests {
 
     fn bundle(directory: &Path, payload: &[u8]) -> (PathBuf, PathBuf) {
         let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let qualification = serde_json::json!({
+            "schema": 1,
+            "run_id": 987_654,
+            "run_attempt": 1,
+            "tested_sha": "b".repeat(40),
+            "artifact_id": 42,
+            "digest": hex::encode(sha2::Sha256::digest(payload)),
+            "size": payload.len(),
+            "suite": "ci-v1",
+            "jobs": ["rust", "deny", "python", "frontend", "docker"],
+        });
+        let qualification_bytes = serde_json::to_vec(&qualification).expect("qualification json");
         let descriptor = PreviewDescriptor {
             schema: 1,
             pr: 123,
@@ -528,6 +554,12 @@ mod tests {
             build_id: "ci-1-test".to_owned(),
             digest: hex::encode(sha2::Sha256::digest(payload)),
             size: payload.len() as u64,
+            assets: None,
+            qualification: Some(PreviewAsset {
+                name: "qualification.json".to_owned(),
+                digest: hex::encode(sha2::Sha256::digest(&qualification_bytes)),
+                size: qualification_bytes.len() as u64,
+            }),
             expires: 4_000_000_000,
         };
         let document = serde_json::to_vec_pretty(&descriptor).expect("descriptor");
@@ -540,21 +572,8 @@ mod tests {
         .expect("signature");
         fs::create_dir_all(directory.join("payload")).expect("payload");
         fs::write(directory.join("payload/zerodeck.managed.tar.gz"), payload).expect("archive");
-        let qualification = serde_json::json!({
-            "schema": 1,
-            "run_id": 987_654,
-            "run_attempt": 1,
-            "tested_sha": "b".repeat(40),
-            "artifact_id": 42,
-            "digest": hex::encode(sha2::Sha256::digest(payload)),
-            "size": payload.len(),
-            "jobs": ["rust", "docker", "vm"],
-        });
-        fs::write(
-            directory.join("qualification.json"),
-            serde_json::to_vec(&qualification).expect("qualification json"),
-        )
-        .expect("qualification");
+        fs::write(directory.join("qualification.json"), &qualification_bytes)
+            .expect("qualification");
         let keys = directory.join("keys.json");
         fs::write(
             &keys,
@@ -661,6 +680,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tampered_qualification_bytes() {
+        let source = Temp::new("qualification-tamper");
+        let (keys, bundle_dir) = bundle(&source.0, b"archive bytes");
+        let path = bundle_dir.join("qualification.json");
+        let mut raw = fs::read(&path).expect("qualification");
+        raw.push(b' ');
+        fs::write(&path, raw).expect("qualification");
+        assert!(verify_preview_bundle(&bundle_dir, &keys, 1_700_000_000).is_err());
+    }
+
+    #[test]
     fn rejects_qualification_that_does_not_name_the_signed_bytes() {
         for (label, field, value) in [
             ("digest", "digest", serde_json::json!("f".repeat(64))),
@@ -701,8 +731,10 @@ mod tests {
                 version: "0.1.4".to_owned(),
                 build_id: "build".to_owned(),
                 digest: record.digest.clone(),
+                assets: None,
                 anchor: None,
-                anchor_channel: None,
+                anchor_host: None,
+                anchor_host_backup: None,
                 previous_preview: None,
                 entered_at: 1,
                 expires: u64::MAX,

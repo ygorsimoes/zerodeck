@@ -29,8 +29,9 @@
 
 ## Install on Steam Deck
 
-The official installer verifies the release before it asks for administrator access, reuses your
-existing `~/homebrew` plugins, and refuses to run on top of a running Decky install.
+The official installer verifies the release before it asks for administrator access and reuses your
+existing `~/homebrew` plugins. Stop Decky Loader before installing: both use `127.0.0.1:1337`, and
+the daemon refuses to bind while another process owns the port.
 
 1. **Switch to Desktop Mode:** press **STEAM**, open **Power**, choose **Switch to Desktop**.
 2. **Download `ZeroDeck-Install.desktop`** from the
@@ -46,29 +47,34 @@ existing `~/homebrew` plugins, and refuses to run on top of a running Decky inst
 What the installer does:
 
 - Shows the launcher tag, channel and target version before it downloads the archives. Stable can lag
-  the newest published release until that release passes VM qualification; the installer says so and
-  never falls back to Testing silently.
-- Detects an existing Decky Loader, a ZeroDeck install, a port conflict and unsupported systems
-  before changing anything.
+  the newest published release until that release passes the Docker lifecycle qualification; the
+  installer says so and never falls back to Testing or Beta silently.
+- Detects an existing ZeroDeck install and unsupported systems before changing anything. It does
+  not stop or inspect Decky Loader; the daemon refuses to bind if another process owns port `1337`.
 - Verifies the signed install manifest, both archives and their build identity. A modified file,
-  an expired manifest or a mixed release stops before the first write.
+  an expired manifest or a mixed release stops before the first write. `--beta` selects Beta;
+  `--version vX.Y.Z` installs that exact signed release descriptor; `--pr N [--full]` installs the
+  official baseline and then switches to the approved preview.
 - Bounds every download, checks free space before downloading and removes its temporary directory on
   success, failure or interrupt.
 - Installs `zerodeckd` as a managed systemd service and confirms the authenticated `/readyz`
   identity before reporting success.
-- Publishes `~/.local/bin/zerodeck` and offers to put it on the Bash or Zsh `PATH` with marked,
-  reversible blocks; pass `--add-path` in noninteractive runs. Reinstalling the same healthy build
-  repairs only those user-level items, without downloading archives or restarting the daemon.
+- Installs the public `zerodeck` command at `/home/.zerodeck/bin/zerodeck` and, through `sudo`, a
+  `~/.local/bin/zerodeck` link for the installing user. Add `~/.local/bin` to `PATH` if needed. The
+  explicit `/home/.zerodeck/bin/zerodeck` path is always supported. `zerodeck repair` delegates
+  explicitly to the pinned installer with `--force-reinstall`.
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 
-**Update:** open **Update ZeroDeck** in the Desktop application menu, or run
-`sudo /home/.zerodeck/bin/zerodeckctl update --apply` in Konsole. With no newer release it finishes
-without downloading or restarting anything.
+**Update:** run `zerodeck upgrade` in Konsole. `zerodeck update` is an advisory signed-channel check
+(it reads root-owned state, so it asks for the desktop password); `zerodeck upgrade` performs the
+one-shot check, download and activation. With no newer release it
+finishes without downloading or restarting anything. `zerodeck switch beta` opts into Beta;
+`zerodeck switch back` returns to the retained generation or preview anchor. `zerodeck switch vX.Y.Z`
+installs that exact signed release descriptor through the host transaction and pins it; channel
+upgrades do not move a pinned selection.
 
-**Uninstall:** open **Uninstall ZeroDeck** in the Desktop application menu, or run
-`sudo /home/.zerodeck/bin/zerodeckctl uninstall`. Plugins, settings and data under `~/homebrew` are
-preserved.
+**Uninstall:** run `zerodeck uninstall`. Plugins, settings and data under `~/homebrew` are preserved.
 
 ## Open it in Gaming Mode
 
@@ -81,8 +87,7 @@ tab adapter is the main remaining integration milestone.
 
 **The panel did not appear?**
 
-- Open **ZeroDeck Diagnostics** in Desktop Mode, or run
-  `sudo /home/.zerodeck/bin/zerodeckctl doctor`. The
+- Run `zerodeck doctor` in Desktop Mode. The
   `steam integration` line reports whether the daemon found Steam and whether the page could load
   the panel.
 - If the line says the Steam client uses **native ES modules**, the loader tried to resolve React from
@@ -100,7 +105,7 @@ There are three independent things to check. A change in one does not imply a ch
 |---|---|---|
 | **SteamOS** | The system image (Stable, Beta, Preview). | Read and reported by the installer and `doctor`. |
 | **Steam client** | The UI layer. Stable uses Webpack; recent Beta builds use native ES modules. | Webpack and preinstalled React globals bootstrap synchronously. A native ES module client resolves React from Steam's own module scripts; a physical ESM client is not yet verified. |
-| **ZeroDeck** | The loader release channel. Stable is the default; Testing is opt-in. | Signed channels, offline rollback and explicit activation. |
+| **ZeroDeck** | The loader release channel. Stable follows immutable Stable releases; Beta is the continuous prerelease channel; `testing` remains for older installations. | Signed channels, monotonic sequences, offline rollback, explicit upgrade and optional version pinning. |
 
 Other guarantees:
 
@@ -116,27 +121,64 @@ Other guarantees:
 | Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
-**Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. The installer
-refuses to continue while Decky is active and leaves Decky's files untouched.
+**Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. Stop Decky
+before installing; the daemon refuses to bind while another process owns the port. The installer
+does not inspect or modify Decky's files.
 
 ## Everyday commands
 
-Run these in Konsole. `zerodeckctl` lives at `/home/.zerodeck/bin/zerodeckctl`; the Desktop menu
-wraps the same commands.
+Run these in Konsole. `zerodeck` is the supported public command; `zerodeckctl` remains the
+administrative interface at `/home/.zerodeck/bin/zerodeckctl`.
 
 ```bash
-sudo /home/.zerodeck/bin/zerodeckctl status
-sudo /home/.zerodeck/bin/zerodeckctl update --check-only
-sudo /home/.zerodeck/bin/zerodeckctl update --apply
-sudo /home/.zerodeck/bin/zerodeckctl doctor
-sudo /home/.zerodeck/bin/zerodeckctl rollback
-sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings.tar.gz
-sudo /home/.zerodeck/bin/zerodeckctl uninstall
+zerodeck status
+zerodeck update --check
+zerodeck update
+zerodeck upgrade
+zerodeck switch stable|beta|back
+zerodeck doctor
+zerodeck rollback
+zerodeck backup --output ~/zerodeck-settings.tar.gz
+zerodeck uninstall
 ```
+
+### Previews
+
+Maintainers publish a Managed or Full preview from an approved same-repository PR with:
+
+```bash
+just preview 123          # managed
+just preview 123 --full   # full host transaction, not a sandbox
+```
+
+The publisher validates the exact successful CI run/attempt, tested merge commit and retained
+`ci-package` artifact (14-day retention), rejects fork or unapproved builds, creates one immutable
+prerelease, and updates the signed preview index last. Install one with `zerodeck switch pr 123`;
+add `--full` to require the full host-preview transaction.
+`zerodeck switch back` restores the official anchor generation, selection and (for Full) the anchor
+host from a retained offline backup; with no active preview it falls back to the normal rollback.
 
 The [Steam Deck guide](docs/guides/steamdeck.md) covers first use, channel changes, safe mode,
 recovery and the exact uninstall behavior. The [release runbook](deploy/update/RELEASE.md) covers
 maintainer operations.
+
+## Development and qualification
+
+The canonical environment is the pinned Docker `dev` service. There is no VM, QEMU, KVM or cloud
+image:
+
+```bash
+just check
+just test-lifecycle       # packaged fixture with the real daemon and controller
+just test-recovery        # independent journal and zerodeck-recover tests
+just test-qualification   # exact release archives, linux/x86_64 only
+just ci                   # full CI set
+```
+
+Release qualification is generated by `.github/workflows/qualify-release.yml` from protected `main`
+and records `harnessSha`, the tag, source SHA/ref, release id, run/attempt, profile, scenarios and
+every asset digest in `release-qualification/v2`. A non-linux/x86_64 host fails closed unless
+`ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1` is set for a non-qualifying local run.
 
 ## Get help
 
@@ -227,8 +269,8 @@ native ES modules; that integration is still in progress.
 <br />
 
 The signed `stable` channel is checked on demand. The daily timer is installed but not enabled by the
-installer, so the panel never promises a check that is off. `update --apply` installs what was
-verified; rollback never needs the network.
+installer, so the panel never promises a check that is off. `zerodeck upgrade` installs what was
+verified; `zerodeck update` is advisory, and rollback never needs the network.
 
 </details>
 

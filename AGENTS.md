@@ -19,8 +19,14 @@ zerodeckd
  ├── zerodeck-core ──── zerodeck-platform, zerodeck-plugin-host, zerodeck-protocol
  └── zerodeck-plugin-host ── zerodeck-platform, zerodeck-protocol
 
-zerodeck-updater (the `zerodeckctl` binary; not linked into `zerodeckd`)
+zerodeck-updater (the `zerodeckctl`, `zerodeck`, `zerodeck-install` binaries)
  └── zerodeck-core, zerodeck-platform, zerodeck-protocol
+
+zerodeck-release (release/qualification tooling; never linked into runtime binaries)
+ └── zerodeck-protocol, external crates
+
+zerodeck-recover (independent recovery binary; never linked into the controller)
+ └── external crates only
 ```
 
 - `zerodeck-protocol` MUST have **zero** internal `zerodeck-*` dependencies.
@@ -46,12 +52,17 @@ Never weaken or bypass these invariants:
 - **Archive & binary safety:** Enforce `enclosed_name()` Zip-Slip checks, `0755` (never `0777`) permissions, and fail-closed SHA-256 verification on remote downloads unless explicitly overridden by developer opt-in.
 - **Privilege & IPC isolation:** Drop `uid`/`gid` to the unprivileged host user for plugins without the `"root"` flag; use inherited Unix `socketpair()` FDs or per-plugin `0700` directories (never predictable `/tmp` socket paths).
 - **CORS & Auth:** Restrict CORS to `https://steamloopback.host` and protect mutating/IPC endpoints with the ephemeral `X-Decky-Auth` / `?auth=` token.
+- **Monotonic trust:** channel sequences, preview sequences, revocations and trusted time live in a root-owned `state/trust.json`. Recovery and rollback never restore that file.
+- **Recovery journal:** write `state/recovery-journal.json` before the first mutation; a transaction is committed only when `state/last-committed` names its id. `zerodeck-recover` canonicalizes the root, requires a canonical UUID transaction id, restores backups independently of the controller and never parses `UpdateState`.
+- **Qualification harness:** release qualification runs from protected `main` (record the harness commit as `harnessSha`) and consumes only the candidate archives. Never weaken the lifecycle tests in a PR to make a candidate qualify.
+- **Preview publisher:** only `preview.yml` publishes previews, manually, from an approved same-repository PR. It never checks out or executes PR code, uses the pinned dev image and `just` recipes, requires the exact successful CI run/attempt, matching PR/head branch, artifact id and a real 14-day retention window, serializes index updates globally, creates an immutable prerelease, and updates the signed preview index last. Bundle qualification is bound into the signed descriptor. Full preview installs use the native host transaction and retain the anchor host/generation/selection for offline return.
+- **Public command semantics:** `zerodeck update` is advisory/read-only but authorized (it reads root-owned state); `zerodeck upgrade` is one-shot; `zerodeck repair` explicitly delegates to the pinned installer with the installed endpoints. `zerodeckctl` keeps administrative semantics. Preview environment variables are exactly `ZERODECK_PREVIEW_*`; `switch pr N --full` is the explicit full-preview opt-in, and the host installs `/etc/zerodeck/preview-root.json` when the manual archive carries one.
 
 ## 5. Commits, Releases & PR Workflow
 
 - Use **Conventional Commits** (`feat`, `fix`, `perf`, `refactor`, `docs`, `style`, `test`, `build`, `ci`, `chore`, `revert`) — enforced on PR titles by `.github/workflows/pr-lint.yml`.
 - Releases are cut by the **Release workflow** (`.github/workflows/release.yml` → `release-pipeline.yml`). The git tag and the GitHub Release are the only source of truth; there is no release pull request and nothing is pushed to `main` or to a branch. Any PATCH to a draft release must resend `tag_name`: GitHub otherwise replaces it with an `untagged-*` placeholder, and publishing that draft creates an immutable release under the wrong tag.
-  - Versioning, changelog and release notes are owned by `deploy/update/release.py` and `cliff.toml`. Do **not** manually bump versions in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
+  - Versioning, changelog and release notes are owned by `crates/zerodeck-release` and `cliff.toml`. Do **not** manually bump versions in `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`, or `Dockerfile` unless fixing release automation itself.
   - Preserve `# x-zerodeck-version`, `# x-zerodeck-start-version`, and `# x-zerodeck-end` markers in `Cargo.toml` and `Dockerfile`.
   - A release candidate is a GitHub draft; `candidate.json` is the attested identity. Never rebuild a candidate whose digest or attestation disagrees.
   - `PAT_ADM_READ` is a repository-scoped fine-grained token with `Administration: read` only. It is used solely for `GET /repos/{owner}/{repo}/immutable-releases`; every other operation uses `GITHUB_TOKEN`. The signing key stays in the `release-signing` environment.

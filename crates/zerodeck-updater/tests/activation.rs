@@ -503,7 +503,6 @@ impl Harness {
                     installed_version: None,
                     installed_digest: None,
                 }),
-                ..CatalogState::new()
             })
             .expect("write catalog state");
     }
@@ -649,7 +648,9 @@ async fn crashed_at(checkpoint: ActivationCheckpoint) -> Harness {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -742,7 +743,10 @@ async fn activation_recovers_after_every_interrupted_transition() {
             result.expect("durable confirmation must be completed");
             assert_eq!(harness.current(), Some(candidate.clone()));
             let state = harness.read_state();
-            assert_eq!(state.last_confirmed, Some(candidate.clone()));
+            assert_eq!(
+                state.confirmed_generation().cloned(),
+                Some(candidate.clone())
+            );
             assert_eq!(state.rollback_target, Some(previous.clone()));
             assert!(state.pending.is_none());
             assert_eq!(harness.calls(), calls_before, "no restart after commit");
@@ -754,7 +758,10 @@ async fn activation_recovers_after_every_interrupted_transition() {
             result.expect("interrupted activation must recover the previous identity");
             assert_eq!(harness.current(), Some(previous.clone()), "{checkpoint:?}");
             let state = harness.read_state();
-            assert_eq!(state.last_confirmed, Some(previous.clone()));
+            assert_eq!(
+                state.confirmed_generation().cloned(),
+                Some(previous.clone())
+            );
             assert!(state.pending.is_none());
             assert!(
                 harness.runtime.active.load(Ordering::SeqCst),
@@ -864,7 +871,9 @@ async fn activation_confirms_a_durable_successful_commit() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -879,7 +888,10 @@ async fn activation_confirms_a_durable_successful_commit() {
 
     assert_eq!(harness.current(), Some(candidate.clone()));
     let state = harness.read_state();
-    assert_eq!(state.last_confirmed, Some(candidate.clone()));
+    assert_eq!(
+        state.confirmed_generation().cloned(),
+        Some(candidate.clone())
+    );
     assert_eq!(state.rollback_target, Some(previous));
     assert!(state.pending.is_none());
     assert_eq!(state.quarantined, Vec::new());
@@ -914,7 +926,9 @@ async fn activation_captures_the_invocation_before_stopping() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -952,7 +966,9 @@ async fn activation_rejects_readiness_from_an_unrelated_process() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -982,7 +998,7 @@ async fn activation_rejects_readiness_from_an_unrelated_process() {
     );
     assert_eq!(harness.current(), Some(previous.clone()));
     let state = harness.read_state();
-    assert_eq!(state.last_confirmed, Some(previous));
+    assert_eq!(state.confirmed_generation().cloned(), Some(previous));
     assert!(state.quarantined.contains(&candidate));
 }
 
@@ -1087,7 +1103,9 @@ async fn activation_does_not_block_boot_recovery_or_interleave_with_plugins() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -1209,7 +1227,9 @@ async fn ordinary_upgrade_leaves_an_intentionally_stopped_service_stopped() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -1307,7 +1327,9 @@ async fn duplicate_and_foreign_apply_requests_are_rejected() {
         .switch_to(&current)
         .expect("activate current");
     mismatch.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(generation_id('c')),
         ..UpdateState::new()
     });
@@ -1348,7 +1370,9 @@ async fn expiry_and_supersession_are_checked_before_stopping() {
         .switch_to(&previous)
         .expect("activate previous");
     expired.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     expired.set_catalog(candidate_release.clone(), now() - 100, now() - 1);
@@ -1379,7 +1403,9 @@ async fn expiry_and_supersession_are_checked_before_stopping() {
         .switch_to(&previous)
         .expect("activate previous");
     superseded.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     superseded.set_catalog(newer_release, now() - 10, now() + 3_600);
@@ -1408,7 +1434,9 @@ async fn expiry_and_supersession_are_checked_before_stopping() {
         .switch_to(&previous)
         .expect("activate previous");
     rolled_back_clock.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     rolled_back_clock.set_catalog(candidate_release.clone(), now() + 3_600, now() + 7_200);
@@ -1431,13 +1459,16 @@ async fn expiry_and_supersession_are_checked_before_stopping() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn rollback_is_offline_and_rejects_a_quarantined_target() {
     let harness = Harness::new("rollback").await;
     let (target, _) = harness.add_generation('a', "1.0.0", "build-old");
     let (current, current_release) = harness.add_generation('b', "2.0.0", "build-new");
     harness.store.switch_to(&current).expect("activate current");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(target.clone()),
         ..UpdateState::new()
     });
@@ -1455,7 +1486,7 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
         .expect("explicit rollback ignores expired catalog metadata");
     assert_eq!(harness.current(), Some(target.clone()));
     let state = harness.read_state();
-    assert_eq!(state.last_confirmed, Some(target.clone()));
+    assert_eq!(state.confirmed_generation().cloned(), Some(target.clone()));
     assert_eq!(state.rollback_target, Some(current.clone()));
     assert!(state.pending.is_none());
     assert_eq!(harness.catalog_bytes(), catalog_before);
@@ -1469,7 +1500,9 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
         .switch_to(&current)
         .expect("activate current");
     quarantined.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(target.clone()),
         quarantined: vec![target.clone()],
         ..UpdateState::new()
@@ -1511,7 +1544,9 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
     let (current, current_release) = stopped.add_generation('b', "2.0.0", "build-new");
     stopped.store.switch_to(&current).expect("activate current");
     stopped.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(target.clone()),
         ..UpdateState::new()
     });
@@ -1530,7 +1565,10 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
         "stopped rollback needs no service calls"
     );
     assert_eq!(stopped.catalog_bytes(), catalog_before);
-    assert_eq!(stopped.read_state().last_confirmed, Some(target));
+    assert_eq!(
+        stopped.read_state().confirmed_generation().cloned(),
+        Some(target)
+    );
 }
 
 #[tokio::test]
@@ -1540,7 +1578,7 @@ async fn a_preview_activates_and_leave_clears_the_session() {
     // A preview may be numerically lower than the installed Stable; the descriptor authorizes it.
     let (candidate, release) = harness.add_generation('b', "0.1.2", "build-preview");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(base.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(base.clone())),
         ..UpdateState::new()
     });
     harness.store.switch_to(&base).expect("activate base");
@@ -1555,8 +1593,10 @@ async fn a_preview_activates_and_leave_clears_the_session() {
         version: "0.1.2".to_owned(),
         build_id: "build-preview".to_owned(),
         digest: candidate.clone(),
-        anchor: Some(base.clone()),
-        anchor_channel: Some(Channel::Stable),
+        assets: None,
+        anchor: Some(zerodeck_updater::ConfirmedGeneration::unknown(base.clone())),
+        anchor_host: None,
+        anchor_host_backup: None,
         previous_preview: None,
         entered_at: entered,
         expires: entered + 3_600,
@@ -1595,7 +1635,7 @@ async fn an_expired_preview_never_activates() {
     let (base, _) = harness.add_generation('a', "0.1.3", "build-base");
     let (candidate, release) = harness.add_generation('b', "0.1.4", "build-preview");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(base.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(base.clone())),
         ..UpdateState::new()
     });
     harness.store.switch_to(&base).expect("activate base");
@@ -1610,8 +1650,10 @@ async fn an_expired_preview_never_activates() {
         version: "0.1.4".to_owned(),
         build_id: "build-preview".to_owned(),
         digest: candidate.clone(),
-        anchor: Some(base.clone()),
-        anchor_channel: None,
+        assets: None,
+        anchor: Some(zerodeck_updater::ConfirmedGeneration::unknown(base.clone())),
+        anchor_host: None,
+        anchor_host_backup: None,
         previous_preview: None,
         entered_at: entered - 100,
         expires: entered - 1,
@@ -1850,7 +1892,9 @@ async fn terminal_pre_intent_failure_releases_the_apply_request_slot() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -1918,7 +1962,9 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         .switch_to(&previous)
         .expect("activate previous");
     testing.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     testing.set_catalog_for(
@@ -1958,7 +2004,9 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         .switch_to(&current)
         .expect("activate current");
     stable_with_testing_release.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         ..UpdateState::new()
     });
     stable_with_testing_release.set_catalog_for(
@@ -1991,7 +2039,9 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         .switch_to(&installed)
         .expect("activate installed");
     downgrade.write_state(&UpdateState {
-        last_confirmed: Some(installed.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            installed.clone(),
+        )),
         ..UpdateState::new()
     });
     downgrade.set_catalog(older, now() - 10, now() + 3_600);
@@ -2019,7 +2069,9 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         .switch_to(&installed)
         .expect("activate installed");
     reuse.write_state(&UpdateState {
-        last_confirmed: Some(installed.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            installed.clone(),
+        )),
         ..UpdateState::new()
     });
     reuse.set_catalog(same_version, now() - 10, now() + 3_600);
@@ -2041,7 +2093,9 @@ async fn enqueue_rechecks_channel_downgrade_and_min_updater() {
         .switch_to(&installed)
         .expect("activate installed");
     too_new.write_state(&UpdateState {
-        last_confirmed: Some(installed.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            installed.clone(),
+        )),
         ..UpdateState::new()
     });
     too_new.set_catalog(release, now() - 10, now() + 3_600);
@@ -2067,7 +2121,9 @@ async fn successful_activation_collects_unreferenced_generations() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -2097,7 +2153,9 @@ async fn failed_candidate_is_quarantined_and_previous_is_kept() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -2120,7 +2178,7 @@ async fn failed_candidate_is_quarantined_and_previous_is_kept() {
     assert_eq!(harness.current(), Some(previous.clone()));
     assert!(harness.runtime.active.load(Ordering::SeqCst));
     let state = harness.read_state();
-    assert_eq!(state.last_confirmed, Some(previous));
+    assert_eq!(state.confirmed_generation().cloned(), Some(previous));
     assert!(state.pending.is_none());
     assert!(state.quarantined.contains(&candidate));
     assert!(state.last_error.is_some());
@@ -2136,7 +2194,9 @@ async fn a_crash_looping_candidate_is_stopped_before_the_previous_generation_sta
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -2258,17 +2318,18 @@ async fn duplicate_pending_transaction_is_rejected_without_touching_the_service(
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         pending: Some(PendingTransaction {
-            id: Uuid::new_v4(),
-            previous: Some(previous.clone()),
-            candidate: generation_id('b'),
-            phase: TransactionPhase::Switched,
             was_running: true,
             start_attempted: true,
-            rollback_target: None,
-            preview: None,
-            preview_exit: false,
+            ..PendingTransaction::runtime(
+                Uuid::new_v4(),
+                Some(previous.clone()),
+                generation_id('b'),
+                TransactionPhase::Switched,
+            )
         }),
         ..UpdateState::new()
     });
@@ -2356,7 +2417,9 @@ async fn concurrent_enqueue_never_overwrites_the_single_request() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         rollback_target: Some(rollback),
         ..UpdateState::new()
     });
@@ -2405,7 +2468,7 @@ async fn pre_start_failures_do_not_quarantine_a_candidate() {
     let (_, candidate_release) = previous.add_generation('b', "2.0.0", "build-new");
     previous.store.switch_to(&old).expect("activate previous");
     previous.write_state(&UpdateState {
-        last_confirmed: Some(old.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(old.clone())),
         ..UpdateState::new()
     });
     previous.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -2570,17 +2633,12 @@ fn recover_discards_a_stale_request_only_without_a_pending_transaction() {
     );
 
     let mut pending_state = UpdateState::new();
-    pending_state.pending = Some(PendingTransaction {
-        id: Uuid::new_v4(),
-        previous: None,
-        candidate: generation_id('b'),
-        phase: TransactionPhase::Prepared,
-        was_running: false,
-        start_attempted: false,
-        rollback_target: None,
-        preview: None,
-        preview_exit: false,
-    });
+    pending_state.pending = Some(PendingTransaction::runtime(
+        Uuid::new_v4(),
+        None,
+        generation_id('b'),
+        TransactionPhase::Prepared,
+    ));
     state.write(&pending_state).expect("write pending state");
     requests.write(&request).expect("seed request");
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
@@ -2738,7 +2796,9 @@ async fn rollback_succeeds_with_corrupt_catalog_state_and_rejects_start_requests
     let (current, _) = harness.add_generation('b', "2.0.0", "build-new");
     harness.store.switch_to(&current).expect("activate current");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(target.clone()),
         ..UpdateState::new()
     });
@@ -2785,7 +2845,9 @@ async fn rollback_ignores_the_clock_floor_and_expired_authorization() {
     let (current, release) = harness.add_generation('b', "2.0.0", "build-new");
     harness.store.switch_to(&current).expect("activate current");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(current.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
         rollback_target: Some(target.clone()),
         ..UpdateState::new()
     });
@@ -2837,7 +2899,9 @@ async fn post_apply_recovery_does_not_delete_a_new_request() {
         .switch_to(&previous)
         .expect("activate previous");
     harness.write_state(&UpdateState {
-        last_confirmed: Some(previous.clone()),
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
         ..UpdateState::new()
     });
     harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
@@ -2884,17 +2948,12 @@ async fn first_install_pre_start_interruption_does_not_quarantine() {
     let harness = Harness::new("first-install-pre-start").await;
     let (candidate, _) = harness.add_generation('b', "2.0.0", "build-new");
     harness.write_state(&UpdateState {
-        pending: Some(PendingTransaction {
-            id: Uuid::new_v4(),
-            previous: None,
-            candidate: candidate.clone(),
-            phase: TransactionPhase::Prepared,
-            was_running: false,
-            start_attempted: false,
-            rollback_target: None,
-            preview: None,
-            preview_exit: false,
-        }),
+        pending: Some(PendingTransaction::runtime(
+            Uuid::new_v4(),
+            None,
+            candidate.clone(),
+            TransactionPhase::Prepared,
+        )),
         ..UpdateState::new()
     });
     let calls = harness.calls();

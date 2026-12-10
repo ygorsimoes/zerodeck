@@ -378,7 +378,7 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
         Some(pending) => checks.push(Check::new(
             "pending transaction",
             CheckStatus::Warn,
-            format!("candidate {} ({:?})", pending.candidate, pending.phase),
+            format!("candidate {} ({:?})", pending.candidate(), pending.phase),
         )),
         None => checks.push(Check::new("pending transaction", CheckStatus::Ok, "none")),
     }
@@ -401,7 +401,7 @@ fn check_update_state(root: &Path, active: Option<&crate::GenerationId>) -> Vec<
     if let Some(active) = active {
         checks.push(check_confirmation(
             active,
-            persisted.last_confirmed.as_ref(),
+            persisted.confirmed_generation(),
             persisted.pending.is_some(),
         ));
     }
@@ -431,7 +431,14 @@ fn checks_from_public(
         Some(pending) => checks.push(Check::new(
             "pending transaction",
             CheckStatus::Warn,
-            format!("candidate {} ({})", pending.candidate, pending.phase),
+            format!(
+                "candidate {} ({})",
+                pending
+                    .candidate
+                    .as_ref()
+                    .map_or_else(|| "host".to_owned(), ToString::to_string),
+                pending.phase
+            ),
         )),
         None => checks.push(Check::new("pending transaction", CheckStatus::Ok, "none")),
     }

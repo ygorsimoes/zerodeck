@@ -60,6 +60,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/dev-image
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: git-cliff@2.14.2
@@ -74,13 +75,14 @@ jobs:
           DISPATCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          args=(--repo "${GITHUB_REPOSITORY}" --root . cut --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
+          args=(cut --operation "${INPUT_OPERATION}" --channel "${INPUT_CHANNEL}")
           if [[ "${INPUT_OPERATION}" != "publish" ]]; then
             sha="${INPUT_SHA:-${DISPATCH_SHA}}"
             args+=(--sha "${sha}")
           fi
           [[ -z "${INPUT_VERSION}" ]] || args+=(--version "${INPUT_VERSION}")
-          python3 deploy/update/release.py "${args[@]}" | tee "${RUNNER_TEMP}/release.json"
+          just release --repo "${GITHUB_REPOSITORY}" --root . \
+            "${args[@]}" | tee "${RUNNER_TEMP}/release.json"
           python3 - "${RUNNER_TEMP}/release.json" "${GITHUB_OUTPUT}" <<'PY'
           import json
           import sys

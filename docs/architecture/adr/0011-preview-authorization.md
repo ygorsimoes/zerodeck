@@ -26,9 +26,10 @@ must remain able to return to a known-good release offline.
   persisted channel candidate without fetching metadata or moving a sequence floor.
 - Leaving offline restores the anchor without network access; leaving to a channel selects a fresh
   signed release and relaxes the downgrade guard only for that explicit transition.
-- Only managed previews (daemon, frontend and Python host) are accepted. Controller, bootstrap or
-  systemd changes need a separate full-install qualification and are refused rather than claimed
-  as covered.
+- Managed previews replace the daemon, frontend and Python host only. Full previews replace the
+  controller, units and recovery path through the native host transaction and are not a sandbox.
+  The session records the anchor host/generation/selection and a retained host backup; Full is never
+  selected implicitly.
 
 ## Consequences
 

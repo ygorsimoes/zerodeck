@@ -130,4 +130,18 @@ args=(install --channel "${CHANNEL}" --metadata-url "${METADATA_URL}" \
 [[ -z "${VERSION}" ]] || args+=(--version "${VERSION}")
 [[ -z "${PREVIEW_PR}" ]] || args+=(--pr "${PREVIEW_PR}")
 [[ "${FULL_PREVIEW}" -eq 0 ]] || args+=(--full)
+
+# Show the verified plan before asking for the desktop password. The Rust installer performs the
+# authoritative plan; this entry point only adds the human confirmation and then passes --yes.
+if [[ "${CHECK_ONLY}" -eq 0 && "${ASSUME_YES}" -eq 0 ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+        "${helper}" "${args[@]}" --check || die "the installer rejected the verified plan"
+        read -r -p "${PROGRAM}: install this verified plan now? [y/N] " answer || die "cancelled"
+        [[ "${answer}" =~ ^[Yy]$ ]] || die "cancelled"
+        args+=(--yes)
+    else
+        die "rerun with --yes in a noninteractive environment"
+    fi
+fi
+
 exec "${helper}" "${args[@]}"

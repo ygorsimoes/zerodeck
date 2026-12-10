@@ -65,16 +65,14 @@ What the installer does:
 - Never creates a sudo password, never disables the SteamOS read-only root and never edits Steam's
   remote-debugging settings.
 
-**Update:** open **Update ZeroDeck** in the Desktop application menu, or run `zerodeck upgrade` in
-Konsole. `zerodeck update` is an advisory signed-channel check; `zerodeck upgrade` performs the
-one-shot check, download and activation. With no newer release it finishes without downloading or
-restarting anything. `zerodeck switch beta` opts into Beta; `zerodeck switch back`
-returns to the retained generation. `zerodeck switch vX.Y.Z` installs that exact signed release
-descriptor through the host transaction and pins it; channel upgrades do not move a pinned selection.
+**Update:** run `zerodeck upgrade` in Konsole. `zerodeck update` is an advisory signed-channel check;
+`zerodeck upgrade` performs the one-shot check, download and activation. With no newer release it
+finishes without downloading or restarting anything. `zerodeck switch beta` opts into Beta;
+`zerodeck switch back` returns to the retained generation or preview anchor. `zerodeck switch vX.Y.Z`
+installs that exact signed release descriptor through the host transaction and pins it; channel
+upgrades do not move a pinned selection.
 
-**Uninstall:** open **Uninstall ZeroDeck** in the Desktop application menu, or run
-`sudo /home/.zerodeck/bin/zerodeckctl uninstall`. Plugins, settings and data under `~/homebrew` are
-preserved.
+**Uninstall:** run `zerodeck uninstall`. Plugins, settings and data under `~/homebrew` are preserved.
 
 ## Open it in Gaming Mode
 
@@ -87,8 +85,7 @@ tab adapter is the main remaining integration milestone.
 
 **The panel did not appear?**
 
-- Open **ZeroDeck Diagnostics** in Desktop Mode, or run
-  `sudo /home/.zerodeck/bin/zerodeckctl doctor`. The
+- Run `zerodeck doctor` in Desktop Mode. The
   `steam integration` line reports whether the daemon found Steam and whether the page could load
   the panel.
 - If the line says the Steam client uses **native ES modules**, the loader tried to resolve React from
@@ -127,8 +124,8 @@ refuses to continue while Decky is active and leaves Decky's files untouched.
 
 ## Everyday commands
 
-Run these in Konsole. `zerodeckctl` lives at `/home/.zerodeck/bin/zerodeckctl`; the Desktop menu
-wraps the same commands.
+Run these in Konsole. `zerodeck` is the supported public command; `zerodeckctl` remains the
+administrative interface at `/home/.zerodeck/bin/zerodeckctl`.
 
 ```bash
 zerodeck status

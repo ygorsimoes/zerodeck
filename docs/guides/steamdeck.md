@@ -32,8 +32,9 @@ device path.
 3. Read the summary. It shows the installer version, the channel and the release the signed manifest
    selected, then asks for confirmation before downloading the archives. Approve it and enter your
    desktop password (the input is invisible).
-4. When it finishes, return to Gaming Mode. The installer also adds **Update ZeroDeck**,
-   **ZeroDeck Diagnostics** and **Uninstall ZeroDeck** to the Desktop application menu.
+4. When it finishes, return to Gaming Mode. The installer publishes the public `zerodeck` command
+   and a `~/.local/bin/zerodeck` link for the installing user; use it from Konsole for status,
+   upgrades, channel changes and diagnostics.
 
 The installer verifies the signed install manifest and both archives before it changes anything. It
 downloads as your user and only calls `sudo` for the host transaction. A failed install leaves the
@@ -158,11 +159,9 @@ Run the read-only diagnosis first. On current controllers this is:
 sudo /home/.zerodeck/bin/zerodeckctl doctor
 ```
 
-The installer only writes Desktop actions the installed controller actually accepts. A controller
-that predates `doctor` (0.1.1) gets a read-only **ZeroDeck Diagnostics** helper instead, which runs
-as your desktop user and never elevates. It prints the service state, a bounded recent log and the
-daemon's `/readyz` and `/cef/status` responses. The installer also omits any unsupported privileged
-action and lists it at the end of the install. The equivalent manual checks are:
+Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. A controller that
+predates `doctor` (0.1.1) can still be diagnosed with the manual checks below, which print the
+service state, a bounded recent log and the daemon's `/readyz` and `/cef/status` responses.
 
 ```bash
 systemctl status zerodeck --no-pager -l
@@ -223,8 +222,8 @@ sudo /home/.zerodeck/bin/zerodeckctl upgrade --channel testing --start
 sudo /home/.zerodeck/bin/zerodeckctl rollback
 ```
 
-Controller `0.1.1` has no `--apply`; it stages and activates in two steps. The Desktop **Update
-ZeroDeck** action uses this form automatically when it detects that controller:
+Controller `0.1.1` has no `--apply`; it stages and activates in two steps. The public command uses
+this form automatically when it detects that controller:
 
 ```bash
 zerodeck update
@@ -237,7 +236,7 @@ the previous generation is restored; rollback never needs the network.
 
 The **ZeroDeck → Updates** area in the panel is read-only. It shows the running version, the last
 signed check and whether that authorization is still valid. Installing, changing channels and
-rolling back stay explicit commands or Desktop menu actions.
+rolling back stay explicit commands.
 
 ### Automatic checks
 
@@ -287,8 +286,8 @@ sudo /home/.zerodeck/bin/zerodeckctl uninstall
 
 The command prints what it will remove and asks you to type `yes`; `--yes` skips the prompt for
 automation. It waits for an in-flight activation, disables and stops the daemon and recovery units,
-removes the packaged units, their drop-ins, the Desktop menu entries, the keep-list entry and
-`/etc/zerodeck`, and renames the update root to `/home/.zerodeck.removed-<timestamp>`.
+removes the packaged units, their drop-ins, the keep-list entry and `/etc/zerodeck`, and renames the
+update root to `/home/.zerodeck.removed-<timestamp>`.
 `--retain <dir>` chooses another retained path.
 
 | Preserved | Removed or retained |
@@ -296,7 +295,7 @@ removes the packaged units, their drop-ins, the Desktop menu entries, the keep-l
 | `~/homebrew` plugins, settings and data | `/etc/systemd/system/zerodeck*.service`, `zerodeck-check.timer` |
 | Your Steam and SteamOS configuration | `/etc/zerodeck` (trusted keys and update endpoints) |
 | Decky Loader files, if installed | `/etc/atomic-update.conf.d/zerodeck.conf` |
-| The retained generations at the printed path | ZeroDeck systemd drop-ins and Desktop menu entries |
+| The retained generations at the printed path | ZeroDeck systemd drop-ins |
 | | The active unit and the update root (moved, not deleted) |
 
 The retained directory is the only destructive cleanup and is intentionally manual. Review it before

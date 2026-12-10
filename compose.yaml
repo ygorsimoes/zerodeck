@@ -53,6 +53,9 @@ x-dev: &dev
     - ZERODECK_LIFECYCLE_ALLOW_NON_X86_64
     - ZERODECK_PREVIEW_INDEX_URL
     - ZERODECK_PREVIEW_TARGETS_URL
+    # Release/preview tools call pinned `gh`; pass the ambient token only when CI provides one.
+    - GH_TOKEN
+    - GITHUB_REPOSITORY
     - ZERODECK_PREVIEW_REPLACE
     - ZERODECK_PREVIEW_ROOT
 

@@ -363,6 +363,17 @@ fn install_inner(
         baseline.pr = None;
         baseline.full = false;
         install_channel(&baseline, channel, metadata, work)?;
+        if options.check {
+            println!(
+                "plan: after the official baseline, switch to the approved preview for PR #{pr}{}",
+                if options.full {
+                    " (full scope required)"
+                } else {
+                    ""
+                }
+            );
+            return Ok(());
+        }
         return switch_preview(options, pr);
     }
     install_channel(options, channel, metadata, work)

@@ -31,6 +31,9 @@ ARG JUST_SHA256_ARM64=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b1
 ARG GIT_CLIFF_VERSION=2.14.2
 ARG GIT_CLIFF_SHA256_AMD64=24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4
 ARG GIT_CLIFF_SHA256_ARM64=69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69
+ARG GH_VERSION=2.106.1
+ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
 ARG PNPM_VERSION
 ARG PYRIGHT_VERSION=1.1.414
 ARG RUFF_VERSION=0.17.6
@@ -65,8 +68,8 @@ RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_DOWNLOADS
 # Prebuilt cargo-deny, cargo-llvm-cov, just and git-cliff, verified against SHA-256 digests
 # pinned in this file (fail closed).
 RUN case "${TARGETARCH:-amd64}" in \
-        amd64) triple="x86_64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_AMD64}"; just_sha="${JUST_SHA256_AMD64}"; cov_sha="${CARGO_LLVM_COV_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}" ;; \
-        arm64) triple="aarch64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_ARM64}"; just_sha="${JUST_SHA256_ARM64}"; cov_sha="${CARGO_LLVM_COV_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}" ;; \
+        amd64) triple="x86_64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_AMD64}"; just_sha="${JUST_SHA256_AMD64}"; cov_sha="${CARGO_LLVM_COV_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}"; gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
+        arm64) triple="aarch64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_ARM64}"; just_sha="${JUST_SHA256_ARM64}"; cov_sha="${CARGO_LLVM_COV_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}"; gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
@@ -88,9 +91,14 @@ RUN case "${TARGETARCH:-amd64}" in \
     && echo "${cliff_sha}  ${tmp}/git-cliff.tar.gz" | sha256sum -c - \
     && tar -xzf "${tmp}/git-cliff.tar.gz" -C /usr/local/bin --strip-components=1 \
         "git-cliff-${GIT_CLIFF_VERSION}/git-cliff" \
+    && curl -fsSL -o "${tmp}/gh.tar.gz" \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
+    && echo "${gh_sha}  ${tmp}/gh.tar.gz" | sha256sum -c - \
+    && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
+        "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
     && rm -rf "${tmp}" \
     && cargo deny --version && cargo llvm-cov --version && just --version && git-cliff --version \
-    && ruff --version && pyright --version && pnpm --version
+    && gh --version && ruff --version && pyright --version && pnpm --version
 
 # Day-to-day development image: `just <recipe>` runs here (see compose.yaml `dev`). The user takes
 # the host UID/GID so files written into the bind-mounted checkout keep the right owner.

@@ -172,7 +172,7 @@ endpoints. `switch pr N --full` is the explicit opt-in; `switch back` and `previ
 restore the anchor host, generation and selection under one lock, with a daemon reload and readiness
 check. The host installs `/etc/zerodeck/preview-root.json` from the manual archive when it is present;
 release packaging writes it from `ZERODECK_PREVIEW_PUBLIC_KEY` or
-`deploy/update/preview-root.json`. Development runs can set `ZERODECK_PREVIEW_ROOT` to a local
+`deploy/update/preview-root.json` when configured. Development runs can set `ZERODECK_PREVIEW_ROOT` to a local
 keyring.
 
 ## Recovery and rollback

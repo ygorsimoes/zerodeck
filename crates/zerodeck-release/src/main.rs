@@ -245,6 +245,8 @@ enum Command {
         key: PathBuf,
         #[arg(long, default_value = "deploy/update/qualification-allowlist.json")]
         allowlist: PathBuf,
+        #[arg(long, default_value = "deploy/update/trusted-root.json")]
+        trusted_root: PathBuf,
     },
     /// Build the two release archives from one runtime image.
     Package {
@@ -721,6 +723,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             directory,
             key,
             allowlist,
+            trusted_root,
         } => {
             let outcome = update_channels(
                 &gh,
@@ -729,6 +732,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     directory,
                     key,
                     allowlist,
+                    trusted_root,
                 },
             )?;
             println!(

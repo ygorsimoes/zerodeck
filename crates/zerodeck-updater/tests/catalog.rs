@@ -611,9 +611,10 @@ async fn offline_catalogs_cannot_select() {
     ));
 }
 
-/// The release automation signs with `openssl`; the client must accept exactly what it produces.
-/// Skipped where the local `openssl` cannot do raw ed25519 (for example macOS `LibreSSL`); the dev
-/// image and CI have `OpenSSL` 3.
+/// Historical releases were signed with `openssl`; the client must keep accepting those detached
+/// signatures. Current release automation signs the same bytes with `ed25519-dalek`. Skipped where
+/// the local `openssl` cannot do raw ed25519 (for example macOS `LibreSSL`); the dev image and CI
+/// have `OpenSSL` 3.
 #[tokio::test]
 async fn documents_signed_by_openssl_verify() {
     use std::process::Command;

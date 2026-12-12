@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::Signature;
 use serde::{Deserialize, Serialize};
 
 use zerodeck_protocol::{
@@ -194,29 +194,10 @@ pub fn verify_signed_index(
     sequence_floor: u64,
     now: u64,
 ) -> Result<PreviewIndex, Error> {
-    let keys: serde_json::Value = serde_json::from_slice(keys_document)?;
-    let keys = keys
-        .get("keys")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| Error::Preview("trusted root has no keys".to_owned()))?;
-    let signature = hex::decode(String::from_utf8_lossy(signature_hex).trim())
-        .map_err(|error| Error::Preview(format!("invalid signature hex: {error}")))?;
-    let signature: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| Error::Preview("signature is not 64 bytes".to_owned()))?;
-    let signature = Signature::from_bytes(&signature);
-    let verified = keys.iter().any(|key| {
-        key.as_str()
-            .and_then(|key| hex::decode(key).ok())
-            .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-            .and_then(|raw| VerifyingKey::from_bytes(&raw).ok())
-            .is_some_and(|key| key.verify_strict(document, &signature).is_ok())
-    });
-    if !verified {
-        return Err(Error::Preview(
-            "no trusted preview key verifies the index".to_owned(),
-        ));
-    }
+    let keys = crate::signature::keys_from_document(keys_document)
+        .map_err(|error| Error::Preview(error.to_string()))?;
+    crate::signature::verify_detached(document, signature_hex, &keys)
+        .map_err(|_| Error::Preview("no trusted preview key verifies the index".to_owned()))?;
     let index: PreviewIndex = serde_json::from_slice(document)?;
     index
         .validate(sequence_floor, now)

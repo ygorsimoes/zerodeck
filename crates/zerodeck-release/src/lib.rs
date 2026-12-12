@@ -11,6 +11,7 @@ mod preview_publish;
 pub mod provenance;
 mod publish;
 mod release;
+mod signature;
 mod tag;
 pub mod util;
 mod versions;

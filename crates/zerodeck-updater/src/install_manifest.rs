@@ -204,6 +204,7 @@ pub fn verify_exact_descriptor_files(
     descriptor: &Path,
     signature: &Path,
     keys: &Path,
+    expected_tag: &str,
     now: u64,
     sequence_floor: Option<u64>,
 ) -> Result<ExactInstallDescriptor, UpdateError> {
@@ -219,6 +220,12 @@ pub fn verify_exact_descriptor_files(
     let descriptor: ExactInstallDescriptor = serde_json::from_slice(&document)
         .map_err(|error| rejected(format!("malformed exact release descriptor: {error}")))?;
     descriptor.validate(now, sequence_floor)?;
+    if descriptor.tag != expected_tag {
+        return Err(rejected(format!(
+            "exact release descriptor is for {}, not {expected_tag}",
+            descriptor.tag
+        )));
+    }
     Ok(descriptor)
 }
 
@@ -495,6 +502,7 @@ mod tests {
             &descriptor_path,
             &signature_path,
             &keys_path,
+            "v0.1.7",
             1_700_000_000,
             Some(1),
         )
@@ -531,6 +539,51 @@ mod tests {
             true,
         )
         .expect("an explicit exact switch may downgrade");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn exact_release_descriptor_rejects_a_different_requested_tag() {
+        use super::ExactInstallDescriptor;
+        let descriptor = ExactInstallDescriptor {
+            schema: 1,
+            tag: "v0.1.7".to_owned(),
+            version: "0.1.7".to_owned(),
+            build_id: "v0.1.7-deadbeef".to_owned(),
+            source_sha: "a".repeat(40),
+            expires: 4_000_000_000,
+            sequence: 10,
+            manual: asset("zerodeck-v0.1.7-linux-x86_64.tar.gz", 10),
+            managed: asset("zerodeck-v0.1.7-linux-x86_64.managed.tar.gz", 20),
+            installer: asset("zerodeck-install-linux-x86_64", 5),
+            launcher: asset("ZeroDeck-Install.desktop", 5),
+            helper: asset("zerodeck-install-linux-x86_64", 5),
+        };
+        let key = SigningKey::from_bytes(&[7_u8; 32]);
+        let document = serde_json::to_vec(&descriptor).expect("json");
+        let signature = hex::encode(key.sign(&document).to_bytes());
+        let keys = serde_json::json!({
+            "keys": [hex::encode(key.verifying_key().to_bytes())]
+        });
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-exact-tag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        let descriptor_path = directory.join("install-release.json");
+        let signature_path = directory.join("install-release.json.sig");
+        let keys_path = directory.join("keys.json");
+        std::fs::write(&descriptor_path, &document).expect("descriptor");
+        std::fs::write(&signature_path, signature).expect("signature");
+        std::fs::write(&keys_path, keys.to_string()).expect("keys");
+        let error = super::verify_exact_descriptor_files(
+            &descriptor_path,
+            &signature_path,
+            &keys_path,
+            "v0.1.8",
+            1_700_000_000,
+            Some(1),
+        )
+        .expect_err("a descriptor from another tag must be rejected");
+        assert!(matches!(error, UpdateError::InstallRejected(_)));
         let _ = std::fs::remove_dir_all(directory);
     }
 

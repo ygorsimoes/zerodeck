@@ -1223,8 +1223,14 @@ async fn run_switch_exact_inner(
         64 * 1024,
     )
     .await?;
-    let descriptor =
-        verify_exact_descriptor_files(&descriptor_path, &signature_path, keys, unix_now(), None)?;
+    let descriptor = verify_exact_descriptor_files(
+        &descriptor_path,
+        &signature_path,
+        keys,
+        tag,
+        unix_now(),
+        None,
+    )?;
     let installed = installed_release(&GenerationStore::new(root)?).map(|(version, _)| version);
     let free = free_disk_bytes(root)?;
     let plan = plan_exact_install(

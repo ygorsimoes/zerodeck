@@ -16,11 +16,15 @@ kept a VM code path alive long after the controller and recovery logic moved to 
   release id, workflow run/attempt, platform, profile, scenario list, and the digests of every
   shipped asset (`manual`, `managed`, `installer`, `launcher`, `install.sh`, `host`, `units`,
   `recover`).
-- The qualification workflow checks out protected `main` for its harness. Candidate archives are
-  downloaded by release id and never executed; the candidate's own test code never runs.
+- The qualification workflow checks out protected `main` for its harness and must run at the
+  release tag (`--ref <tag>`), so the attestation source ref is `refs/tags/<tag>`; a caller-supplied
+  source ref that disagrees is rejected. Candidate archives are downloaded by release id and never
+  executed; the candidate's own test code never runs.
 - Published releases built before this schema are accepted only through an explicit
   `tag + source + manual digest + managed digest + profile` allowlist in
   `deploy/update/qualification-allowlist.json`. There is no fallback to the retired VM evidence.
+  The current `v0.1.8` entry is a reviewed historical bridge backed by its verified `stable-vm/v1`
+  attestation and exact archive digests.
 - The Stable profile runs the full lifecycle, recovery, host-transaction, channel-switch, and
   preview scenarios. The `pr` profile runs the same install/confirm/recover core without the
   long-running fault matrix.

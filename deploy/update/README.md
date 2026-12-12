@@ -8,7 +8,7 @@ This directory contains templates and pinned inputs for the Rust release train i
 | Path | Purpose |
 |---|---|
 | `trusted-root.json` | Pinned ed25519 channel public keys. Root-owned after installation. |
-| `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`. |
+| `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`; `v0.1.8` is the current reviewed entry. |
 | `release-migration.json` | Version/changelog baseline used while `main` declares a version no tag has reserved. |
 | `install.sh` | Minimal release installer template; packaging injects the pinned keys, helper digest and launcher tag. |
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
@@ -30,6 +30,12 @@ just test-qualification                # exact archives; linux/x86_64 only
 `just dist`, channel signing, publishing, candidate verification, version bumps and qualification
 predicates all run through `cargo run -p zerodeck-release -- …`. There are no Python or Bash release
 scripts left to maintain.
+
+`update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
+signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable
+releases are ignored, and signing runs only from protected `main`. Metadata writes are atomic and
+replace symlinks rather than following them. The private key is delivered to the pinned dev container
+as a read-only mount and never enters the workspace.
 
 ## Documentation ownership
 

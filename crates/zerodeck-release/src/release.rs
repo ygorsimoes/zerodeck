@@ -118,6 +118,7 @@ pub fn verify_candidate(gh: &Gh, options: &CandidateOptions) -> Result<Candidate
             "--channel must be stable or beta".to_owned(),
         ));
     }
+    crate::tag::ReleaseTag::parse(&options.tag)?;
     if options.operation != "release"
         && options.operation != "prepare"
         && options.operation != "publish"
@@ -285,30 +286,38 @@ pub fn verify_candidate(gh: &Gh, options: &CandidateOptions) -> Result<Candidate
         ));
     }
     let mut needs_qualify = 1;
-    if let Ok(()) = provenance::verify_qualification(
+    let source_ref = format!("refs/tags/{}", options.tag);
+    match provenance::verify_qualification(
         gh,
         &managed,
         &options.tag,
-        &format!("refs/tags/{}", options.tag),
         expected_profile,
+        &provenance::QualificationExpectation {
+            source_sha: &options.source_sha,
+            source_ref: &source_ref,
+            release_id: Some(release.id),
+            release: Some(&release),
+        },
     ) {
-        needs_qualify = 0;
-    } else {
-        let allowlist = Allowlist::load(
-            &options
-                .root
-                .join("deploy/update/qualification-allowlist.json"),
-        )?;
-        let manual_name = crate::assets::manual(&options.tag, "x86_64");
-        if allowlist.contains(
-            &options.tag,
-            &options.source_sha,
-            &asset_digest(assets, &manual_name),
-            &expected,
-            expected_profile,
-        ) {
-            needs_qualify = 0;
+        Ok(()) => needs_qualify = 0,
+        Err(Error::QualificationMissing(_)) => {
+            let allowlist = Allowlist::load(
+                &options
+                    .root
+                    .join("deploy/update/qualification-allowlist.json"),
+            )?;
+            let manual_name = crate::assets::manual(&options.tag, "x86_64");
+            if allowlist.contains(
+                &options.tag,
+                &options.source_sha,
+                &asset_digest(assets, &manual_name),
+                &expected,
+                expected_profile,
+            ) {
+                needs_qualify = 0;
+            }
         }
+        Err(error) => return Err(error),
     }
     if needs_qualify == 1 && options.operation == "publish" {
         return Err(Error::Release(format!(
@@ -360,7 +369,9 @@ fn asset_digest(assets: &serde_json::Map<String, Value>, name: &str) -> String {
 }
 
 fn required_assets(tag: &str) -> Vec<String> {
-    crate::assets::checksum_assets(tag, "x86_64")
+    let mut assets = crate::assets::checksum_assets(tag, "x86_64");
+    assets.push(crate::assets::SUMS.to_owned());
+    assets
 }
 
 fn validate_manifest(
@@ -442,6 +453,20 @@ pub struct CutOutcome {
 /// Cuts a release (or dispatches publish for an existing candidate).
 #[allow(clippy::too_many_lines)]
 pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
+    if options.channel != "stable" && options.channel != "beta" {
+        return Err(Error::Release(
+            "--channel must be beta or stable".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.operation.as_str(),
+        "release" | "prepare" | "publish"
+    ) {
+        return Err(Error::Release(format!(
+            "--operation must be release, prepare or publish, got {}",
+            options.operation
+        )));
+    }
     if options.operation == "publish" {
         let mut tag = options.tag.clone();
         if tag.is_none()
@@ -449,8 +474,10 @@ pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
         {
             tag = Some(format!("v{}", version.trim_start_matches('v')));
         }
-        let candidate = find_draft(gh, tag.as_deref(), &options.channel)
-            .or_else(|_| find_published(gh, tag.as_deref(), &options.channel))?;
+        let candidate = match find_draft(gh, tag.as_deref(), &options.channel)? {
+            Some(candidate) => candidate,
+            None => find_published(gh, tag.as_deref(), &options.channel)?,
+        };
         let dispatch = dispatch_publish(
             gh,
             &candidate.tag_name,
@@ -669,10 +696,20 @@ pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
         "draft": true,
         "prerelease": options.channel == "beta",
     });
-    let created = gh.create_release(&payload)?;
-    let release_id = created.get("id").and_then(Value::as_u64).ok_or_else(|| {
-        Error::Release("draft creation returned no numeric release id".to_owned())
-    })?;
+    let created = match gh.create_release(&payload) {
+        Ok(created) => created,
+        Err(error) => {
+            // No draft exists, so leaving the tag would block every later cut at this version.
+            let _ = gh.delete_tag(&plan.tag);
+            return Err(error);
+        }
+    };
+    let Some(release_id) = created.get("id").and_then(Value::as_u64) else {
+        let _ = gh.delete_tag(&plan.tag);
+        return Err(Error::Release(
+            "draft creation returned no numeric release id".to_owned(),
+        ));
+    };
     if created.get("tag_name").and_then(Value::as_str) != Some(plan.tag.as_str()) {
         let _ = gh.delete_release(release_id);
         let _ = gh.delete_tag(&plan.tag);
@@ -735,18 +772,19 @@ fn dispatch_publish(
     serde_json::from_str(&text).or(Ok(Value::Null))
 }
 
-fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Error> {
+fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Option<Release>, Error> {
     let mut drafts: Vec<Release> = gh
         .releases()?
         .into_iter()
         .filter(|release| {
-            release.draft
+            is_release(release)
+                && release.draft
                 && tag.is_none_or(|tag| release.tag_name == tag)
                 && release.prerelease == (channel == "beta")
         })
         .collect();
     if drafts.is_empty() {
-        return Err(Error::Release("no active draft candidate".to_owned()));
+        return Ok(None);
     }
     if drafts.len() > 1 {
         return Err(Error::Release(format!(
@@ -758,7 +796,7 @@ fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Erro
                 .join(", ")
         )));
     }
-    Ok(drafts.remove(0))
+    Ok(Some(drafts.remove(0)))
 }
 
 fn find_published(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Error> {
@@ -766,7 +804,9 @@ fn find_published(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, 
         .releases()?
         .into_iter()
         .filter(|release| {
-            !release.draft
+            is_release(release)
+                && !release.draft
+                && release.immutable
                 && tag.is_none_or(|tag| release.tag_name == tag)
                 && release.prerelease == (channel == "beta")
         })
@@ -850,7 +890,10 @@ pub fn compute_plan(
     }
     let published = gh.releases()?;
     let published_stable = latest_release(&published, true);
-    let drafts: Vec<&Release> = published.iter().filter(|release| release.draft).collect();
+    let drafts: Vec<&Release> = published
+        .iter()
+        .filter(|release| is_release(release) && release.draft)
+        .collect();
     let published_stable_version = published_stable
         .and_then(|release| ReleaseTag::parse(&release.tag_name).ok())
         .map(|tag| {
@@ -861,7 +904,7 @@ pub fn compute_plan(
         });
     let mut beta_base_versions: BTreeSet<String> = published
         .iter()
-        .filter(|release| !release.draft && release.prerelease)
+        .filter(|release| !release.draft && release.immutable && release.prerelease)
         .filter_map(|release| ReleaseTag::parse(&release.tag_name).ok())
         .map(|tag| {
             format!(
@@ -1011,7 +1054,7 @@ pub fn compute_plan(
         .map(|release| release.tag_name.as_str())
         .collect();
     if published_tags.contains(tag.as_str()) {
-        blocker = Some(format!("tag {tag} is already published and immutable"));
+        blocker = Some(format!("tag {tag} is already published"));
     }
     if drafts.len() > 1 {
         blocker = Some(format!(
@@ -1076,7 +1119,7 @@ pub fn compute_plan(
         } else {
             latest_release(&published, false)
         };
-        let selected = channel_tag(gh, channel)?;
+        let selected = channel_tag(gh, channel, root)?;
         if let (Some(latest), Some(selected)) = (latest_channel, selected)
             && latest.tag_name != selected
         {
@@ -1148,10 +1191,14 @@ fn is_stable_version(value: &str) -> bool {
     parse_stable(value).is_some()
 }
 
+fn is_release(release: &Release) -> bool {
+    ReleaseTag::parse(&release.tag_name).is_ok()
+}
+
 fn latest_release(releases: &[Release], stable: bool) -> Option<&Release> {
     releases
         .iter()
-        .filter(|release| !release.draft && (!stable || !release.prerelease))
+        .filter(|release| !release.draft && release.immutable && (!stable || !release.prerelease))
         .filter_map(|release| {
             ReleaseTag::parse(&release.tag_name)
                 .ok()
@@ -1184,32 +1231,26 @@ fn draft_source(gh: &Gh, draft: &Release, root: &Path) -> Result<Option<String>,
     Ok(None)
 }
 
-fn channel_tag(gh: &Gh, channel: &str) -> Result<Option<String>, Error> {
+fn channel_tag(gh: &Gh, channel: &str, root: &Path) -> Result<Option<String>, Error> {
     let name = if channel == "testing" {
         "testing"
     } else {
         channel
     };
-    let Some(bytes) = gh.channel_contents(&format!("{name}.json"))? else {
+    let trusted_root = root.join("deploy/update/trusted-root.json");
+    let Some(document) = crate::channel::verify_channel_remote(gh, name, &trusted_root, None)?
+    else {
         return Ok(None);
     };
-    let document: Value = serde_json::from_slice(&bytes)?;
-    if let Some(target) = document.get("target").and_then(Value::as_str)
-        && let Some(candidate) = target.split('/').next()
-        && ReleaseTag::parse(candidate).is_ok()
-    {
-        return Ok(Some(candidate.to_owned()));
-    }
-    if let Some(version) = document.get("version").and_then(Value::as_str) {
-        let candidate = format!("v{}", version.trim_start_matches('v'));
-        if ReleaseTag::parse(&candidate).is_ok() {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(document
-        .get("tag")
-        .and_then(Value::as_str)
-        .map(str::to_owned))
+    let candidate = document
+        .target
+        .split('/')
+        .next()
+        .filter(|candidate| ReleaseTag::parse(candidate).is_ok())
+        .ok_or_else(|| {
+            Error::Release(format!("the {name} channel document has an invalid target"))
+        })?;
+    Ok(Some(candidate.to_owned()))
 }
 
 fn cargo_version(root: &Path, reference: &str) -> Result<String, Error> {
@@ -1583,11 +1624,31 @@ pub fn verify_postconditions(
     tag: &str,
     release_id: u64,
     channel: &str,
+    root: &Path,
 ) -> Result<(), Error> {
-    let release = gh
-        .release(release_id)?
-        .or_else(|| gh.release_by_tag(tag).ok().flatten())
-        .ok_or_else(|| Error::Release(format!("release {tag} not found")))?;
+    if !matches!(operation, "release" | "publish" | "prepare") {
+        return Err(Error::Release(format!(
+            "--operation must be release, publish or prepare, got {operation}"
+        )));
+    }
+    if !matches!(channel, "stable" | "beta" | "testing") {
+        return Err(Error::Release(format!(
+            "--channel must be stable, beta or testing, got {channel}"
+        )));
+    }
+    crate::tag::ReleaseTag::parse(tag)?;
+    let release = match gh.release(release_id)? {
+        Some(release) => release,
+        None => gh
+            .release_by_tag(tag)?
+            .ok_or_else(|| Error::Release(format!("release {tag} not found")))?,
+    };
+    if release.tag_name != tag {
+        return Err(Error::Release(format!(
+            "release {release_id} has tag {}, expected {tag}",
+            release.tag_name
+        )));
+    }
     let published = !release.draft;
     if matches!(operation, "release" | "publish") && (!published || !release.immutable) {
         return Err(Error::Release(format!(
@@ -1606,7 +1667,7 @@ pub fn verify_postconditions(
         }
     }
     if matches!(operation, "release" | "publish")
-        && channel_tag(gh, channel)?.as_deref() != Some(tag)
+        && channel_tag(gh, channel, root)?.as_deref() != Some(tag)
     {
         return Err(Error::Release(format!(
             "the {channel} channel does not select {tag}"
@@ -1777,12 +1838,11 @@ fn replace_regex(text: &str, pattern: &str, replacement: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateOptions, CutOptions, compact_lists, compute_plan, cut, parse_stable,
+        CandidateOptions, CutOptions, compact_lists, compute_plan, cut, is_release, parse_stable,
         python_version, verify_candidate, verify_postconditions,
     };
     use crate::Error;
     use crate::github::Gh;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
     struct Temp(std::path::PathBuf);
@@ -1819,9 +1879,106 @@ case "$endpoint" in
 esac
 "#
         );
-        std::fs::write(&path, script).expect("fake gh");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&path, &script);
         Gh::new(path.display().to_string(), "ygorsimoes/zerodeck")
+    }
+
+    fn signed_channel_gh(temp: &Temp, release: &str, channel: &str, tag: &str) -> Gh {
+        use base64::Engine as _;
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let key_path = temp.0.join("channel-key.pem");
+        let der = signing.to_pkcs8_der().expect("der");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        std::fs::write(&key_path, pem).expect("key");
+        std::fs::create_dir_all(temp.0.join("deploy/update")).expect("trusted root dir");
+        std::fs::write(
+            temp.0.join("deploy/update/trusted-root.json"),
+            serde_json::json!({
+                "keys": [hex::encode(signing.verifying_key().to_bytes())]
+            })
+            .to_string(),
+        )
+        .expect("trusted root");
+        let version = tag.trim_start_matches('v');
+        let build_id = format!("{tag}-deadbeef");
+        let managed_name = format!("zerodeck-{tag}-linux-x86_64.managed.tar.gz");
+        let manual_name = format!("zerodeck-{tag}-linux-x86_64.tar.gz");
+        let document = crate::channel::ChannelDocument {
+            schema: 1,
+            channel: channel.to_owned(),
+            sequence: 1,
+            expires: 4_000_000_000,
+            version: version.to_owned(),
+            digest: "c".repeat(64),
+            size: 30,
+            build_id: build_id.clone(),
+            min_updater: "0.1.0".to_owned(),
+            target: format!("{tag}/{managed_name}"),
+        };
+        let install = crate::channel::InstallManifestDocument {
+            schema: 1,
+            channel: channel.to_owned(),
+            sequence: 1,
+            expires: 4_000_000_000,
+            version: version.to_owned(),
+            build_id,
+            tag: tag.to_owned(),
+            manual: crate::channel::NamedAsset {
+                name: manual_name,
+                digest: "b".repeat(64),
+                size: 20,
+            },
+            managed: crate::channel::NamedAsset {
+                name: managed_name,
+                digest: "c".repeat(64),
+                size: 30,
+            },
+        };
+        let document_path = temp.0.join(format!("{channel}.json"));
+        let install_path = temp.0.join(format!("{channel}-install.json"));
+        std::fs::write(
+            &document_path,
+            serde_json::to_vec(&document).expect("document"),
+        )
+        .expect("document");
+        crate::channel::sign_document(&document_path, &key_path).expect("sign document");
+        std::fs::write(
+            &install_path,
+            serde_json::to_vec(&install).expect("install"),
+        )
+        .expect("install");
+        crate::channel::sign_document(&install_path, &key_path).expect("sign install");
+        let release_path = temp.0.join("release.json");
+        std::fs::write(&release_path, release).expect("release");
+        let script = temp.0.join(format!("gh-{}", uuid::Uuid::new_v4()));
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+endpoint="$2"
+case "$endpoint" in
+  *"contents/{channel}.json?ref=channels") cat "{document}" ;;
+  *"contents/{channel}.json.sig?ref=channels") cat "{document}.sig" ;;
+  *"contents/{channel}-install.json?ref=channels") cat "{install}" ;;
+  *"contents/{channel}-install.json.sig?ref=channels") cat "{install}.sig" ;;
+  *"releases/1") cat "{release}" ;;
+  *"releases/tags/"*) cat "{release}" ;;
+  *) exit 1 ;;
+esac
+"#,
+            channel = channel,
+            document = document_path.display(),
+            install = install_path.display(),
+            release = release_path.display()
+        );
+        crate::util::write_executable(&script, &script_body);
+        Gh::new(script.display().to_string(), "ygorsimoes/zerodeck")
     }
 
     #[test]
@@ -1833,21 +1990,26 @@ esac
             r#"{"target":"v1.2.3/manual.tar.gz"}"#,
         );
         assert!(matches!(
-            verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").expect_err("draft"),
+            verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable", &temp.0)
+                .expect_err("draft"),
             Error::Release(_)
         ));
-        let published = fake_gh(
+        let published = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":false,"assets":[]}"#,
-            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+            "stable",
+            "v1.2.3",
         );
-        assert!(verify_postconditions(&published, "release", "v1.2.3", 1, "stable").is_err());
-        let immutable = fake_gh(
+        assert!(
+            verify_postconditions(&published, "release", "v1.2.3", 1, "stable", &temp.0).is_err()
+        );
+        let immutable = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":true,"assets":[]}"#,
-            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+            "stable",
+            "v1.2.3",
         );
-        verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable")
+        verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable", &temp.0)
             .expect("immutable published release satisfies release postconditions");
     }
 
@@ -1859,13 +2021,24 @@ esac
             r#"{"id":1,"tag_name":"v1.2.3","draft":true,"immutable":false,"assets":[{"id":2,"name":"candidate.json"}]}"#,
             r#"{"target":"v1.2.3/manual.tar.gz"}"#,
         );
-        assert!(verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").is_ok());
-        let beta = fake_gh(
+        assert!(verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable", &temp.0).is_ok());
+        let beta = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3-beta.1","draft":false,"immutable":true,"assets":[]}"#,
-            r#"{"target":"v1.2.3-beta.1/manual.tar.gz"}"#,
+            "beta",
+            "v1.2.3-beta.1",
         );
-        assert!(verify_postconditions(&beta, "release", "v1.2.3-beta.1", 1, "beta").is_ok());
+        assert!(
+            verify_postconditions(&beta, "release", "v1.2.3-beta.1", 1, "beta", &temp.0).is_ok()
+        );
+    }
+
+    #[test]
+    fn postconditions_reject_an_unknown_operation_or_channel() {
+        let gh = Gh::new("definitely-not-gh", "o/r");
+        let temp = Temp::new("postconditions-unknown");
+        assert!(verify_postconditions(&gh, "bogus", "v1.2.3", 1, "stable", &temp.0).is_err());
+        assert!(verify_postconditions(&gh, "prepare", "v1.2.3", 1, "nightly", &temp.0).is_err());
     }
 
     #[test]
@@ -1916,7 +2089,7 @@ esac
     fn cut_dispatches_publish_for_the_single_draft() {
         let temp = Temp::new("cut-publish");
         let script = temp.0.join("gh");
-        std::fs::write(
+        crate::util::write_executable(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -1926,9 +2099,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 "#,
-        )
-        .expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        );
         let gh = Gh::new(script.display().to_string(), "ygorsimoes/zerodeck");
         let outcome = cut(
             &gh,
@@ -1962,6 +2133,25 @@ esac
             compute_plan(&gh, Path::new("."), "stable", "short", "main", None).expect_err("sha"),
             Error::Release(_)
         ));
+    }
+
+    #[test]
+    fn release_selection_ignores_preview_tags() {
+        let release = |tag: &str| crate::github::Release {
+            id: 1,
+            tag_name: tag.to_owned(),
+            draft: false,
+            prerelease: false,
+            immutable: true,
+            target_commitish: String::new(),
+            body: String::new(),
+            upload_url: String::new(),
+            assets: Vec::new(),
+        };
+        assert!(is_release(&release("v1.2.3")));
+        assert!(is_release(&release("v1.2.3-beta.1")));
+        assert!(!is_release(&release("preview-pr-1-run-2-attempt-1")));
+        assert!(!is_release(&release("v1.2")));
     }
 
     #[test]

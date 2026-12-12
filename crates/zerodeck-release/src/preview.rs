@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::Signature;
 use serde::{Deserialize, Serialize};
 
 use zerodeck_protocol::{
@@ -194,29 +194,10 @@ pub fn verify_signed_index(
     sequence_floor: u64,
     now: u64,
 ) -> Result<PreviewIndex, Error> {
-    let keys: serde_json::Value = serde_json::from_slice(keys_document)?;
-    let keys = keys
-        .get("keys")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| Error::Preview("trusted root has no keys".to_owned()))?;
-    let signature = hex::decode(String::from_utf8_lossy(signature_hex).trim())
-        .map_err(|error| Error::Preview(format!("invalid signature hex: {error}")))?;
-    let signature: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| Error::Preview("signature is not 64 bytes".to_owned()))?;
-    let signature = Signature::from_bytes(&signature);
-    let verified = keys.iter().any(|key| {
-        key.as_str()
-            .and_then(|key| hex::decode(key).ok())
-            .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-            .and_then(|raw| VerifyingKey::from_bytes(&raw).ok())
-            .is_some_and(|key| key.verify_strict(document, &signature).is_ok())
-    });
-    if !verified {
-        return Err(Error::Preview(
-            "no trusted preview key verifies the index".to_owned(),
-        ));
-    }
+    let keys = crate::signature::keys_from_document(keys_document)
+        .map_err(|error| Error::Preview(error.to_string()))?;
+    crate::signature::verify_detached(document, signature_hex, &keys)
+        .map_err(|_| Error::Preview("no trusted preview key verifies the index".to_owned()))?;
     let index: PreviewIndex = serde_json::from_slice(document)?;
     index
         .validate(sequence_floor, now)
@@ -225,19 +206,7 @@ pub fn verify_signed_index(
 }
 
 fn read_signing_key(key: &Path) -> Result<ed25519_dalek::SigningKey, Error> {
-    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-    let pem = std::fs::read_to_string(key).map_err(|source| Error::Io {
-        path: key.to_path_buf(),
-        source,
-    })?;
-    let der = pem
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<String>();
-    let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, der)
-        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
-    ed25519_dalek::SigningKey::from_pkcs8_der(&der)
-        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))
+    crate::signature::read_signing_key(key)
 }
 
 /// Builds a `{schema, keys}` trusted-root document from the publisher's signing key.
@@ -290,11 +259,14 @@ pub fn verify_descriptor_with_key(
         || descriptor.run_id == 0
         || descriptor.run_attempt == 0
         || descriptor.artifact_id == 0
+        || descriptor.head_sha.len() != 40
         || descriptor.tested_sha.len() != 40
+        || descriptor.base_sha.len() != 40
         || descriptor.digest.len() != 64
         || descriptor.size == 0
         || descriptor.expires <= now
         || descriptor.build_id.is_empty()
+        || semver::Version::parse(&descriptor.version).is_err()
     {
         return Err(Error::Preview(
             "preview descriptor identity is incomplete".to_owned(),
@@ -305,7 +277,17 @@ pub fn verify_descriptor_with_key(
             "full preview descriptor has no asset table".to_owned(),
         ));
     }
+    if descriptor.scope == PreviewScope::Managed && descriptor.assets.is_some() {
+        return Err(Error::Preview(
+            "managed preview descriptor must not carry a full asset table".to_owned(),
+        ));
+    }
     if let Some(assets) = &descriptor.assets {
+        if assets.managed.digest != descriptor.digest || assets.managed.size != descriptor.size {
+            return Err(Error::Preview(
+                "preview descriptor managed asset differs from its generation identity".to_owned(),
+            ));
+        }
         for asset in [
             &assets.managed,
             &assets.manual,
@@ -323,6 +305,16 @@ pub fn verify_descriptor_with_key(
                 )));
             }
         }
+    }
+    if let Some(asset) = &descriptor.qualification
+        && (asset.name.is_empty()
+            || asset.name.contains('/')
+            || asset.digest.len() != 64
+            || asset.size == 0)
+    {
+        return Err(Error::Preview(
+            "preview qualification evidence is invalid".to_owned(),
+        ));
     }
     Ok(descriptor)
 }

@@ -11,6 +11,7 @@ use crate::preview::{
     verify_index_with_key, write_signed_index,
 };
 use crate::util::{read_json, sha256_file, write_json};
+use zerodeck_protocol::PreviewScope;
 
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -61,20 +62,14 @@ pub struct PreviewPublishOutcome {
 pub fn prepare(options: &PreviewPrepareOptions) -> Result<PreviewPrepareOutcome, Error> {
     let input: DescriptorInput = read_json(&options.input)?;
     let descriptor = input.descriptor()?;
-    let directory = options.output.parent().unwrap_or_else(|| Path::new("."));
-    let descriptor_path = options
-        .output
-        .parent()
-        .map_or_else(|| options.output.clone(), |_| options.output.clone());
-    write_json(&descriptor_path, &descriptor)?;
-    let signature = crate::channel::sign_document(&descriptor_path, &options.key)?;
+    write_json(&options.output, &descriptor)?;
+    let signature = crate::channel::sign_document(&options.output, &options.key)?;
     let tag = format!(
         "preview-pr-{}-run-{}-attempt-{}",
         descriptor.pr, descriptor.run_id, descriptor.run_attempt
     );
-    std::fs::create_dir_all(directory).map_err(Error::from)?;
     Ok(PreviewPrepareOutcome {
-        descriptor: descriptor_path,
+        descriptor: options.output.clone(),
         signature,
         tag,
     })
@@ -130,6 +125,7 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
             options.tag
         )));
     }
+    verify_descriptor_assets(&parsed, &options.assets)?;
     let pr = parsed.pr;
     let tested_sha = parsed.tested_sha.clone();
     let scope = parsed.scope.as_str();
@@ -168,9 +164,9 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
             release.id, release.tag_name, options.tag
         )));
     }
-    if !release.draft && !release.immutable {
+    if !release.draft && (!release.immutable || !release.prerelease) {
         return Err(Error::Preview(
-            "published preview is not immutable".to_owned(),
+            "published preview is not an immutable prerelease".to_owned(),
         ));
     }
     for file in &files {
@@ -239,7 +235,7 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
                 .iter()
                 .filter_map(|file| file.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
-                .find(|name| name.ends_with(".managed.tar.gz"))
+                .find(|name| name.ends_with("managed.tar.gz"))
                 .unwrap_or_else(|| "managed.tar.gz".to_owned())
         },
         |assets| assets.managed.name.clone(),
@@ -266,6 +262,110 @@ pub fn publish(gh: &Gh, options: &PreviewPublishOptions) -> Result<PreviewPublis
         release_id: release.id,
         index_changed: changed,
     })
+}
+
+fn asset_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+fn verify_descriptor_assets(
+    descriptor: &zerodeck_protocol::PreviewDescriptor,
+    paths: &[PathBuf],
+) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for path in paths {
+        let name = asset_name(path);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            return Err(Error::Preview(format!(
+                "preview asset name is empty or duplicated: {name:?}"
+            )));
+        }
+    }
+    if descriptor.scope == PreviewScope::Managed {
+        let expected_len = if descriptor.qualification.is_some() {
+            2
+        } else {
+            1
+        };
+        if paths.len() != expected_len {
+            return Err(Error::Preview(
+                "a managed preview carries one archive and optional qualification evidence"
+                    .to_owned(),
+            ));
+        }
+        let path = paths
+            .iter()
+            .find(|path| asset_name(path).ends_with("managed.tar.gz"))
+            .ok_or_else(|| {
+                Error::Preview("a managed preview requires a managed archive".to_owned())
+            })?;
+        let size = std::fs::metadata(path)
+            .map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        if sha256_file(path)? != descriptor.digest || size != descriptor.size {
+            return Err(Error::Preview(
+                "preview archive does not match the signed descriptor".to_owned(),
+            ));
+        }
+        if let Some(qualification) = &descriptor.qualification {
+            verify_one_asset(qualification, paths)?;
+        }
+        return Ok(());
+    }
+    let assets = descriptor
+        .assets
+        .as_ref()
+        .ok_or_else(|| Error::Preview("full preview descriptor has no asset table".to_owned()))?;
+    let mut expected = vec![
+        &assets.managed,
+        &assets.manual,
+        &assets.installer,
+        &assets.recover,
+    ];
+    if let Some(qualification) = &descriptor.qualification {
+        expected.push(qualification);
+    }
+    if paths.len() != expected.len() {
+        return Err(Error::Preview(
+            "the uploaded assets do not match the signed descriptor set".to_owned(),
+        ));
+    }
+    for asset in expected {
+        verify_one_asset(asset, paths)?;
+    }
+    Ok(())
+}
+
+fn verify_one_asset(
+    asset: &zerodeck_protocol::PreviewAsset,
+    paths: &[PathBuf],
+) -> Result<(), Error> {
+    let path = paths
+        .iter()
+        .find(|path| asset_name(path) == asset.name)
+        .ok_or_else(|| {
+            Error::Preview(format!(
+                "the signed descriptor expects asset {}",
+                asset.name
+            ))
+        })?;
+    let size = std::fs::metadata(path)
+        .map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?
+        .len();
+    if sha256_file(path)? != asset.digest || size != asset.size {
+        return Err(Error::Preview(format!(
+            "preview asset {} does not match the signed descriptor",
+            asset.name
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,5 +461,59 @@ mod tests {
         )
         .expect_err("tampered descriptor signature");
         assert!(error.to_string().contains("descriptor"));
+    }
+
+    #[test]
+    fn publish_rejects_an_archive_that_does_not_match_the_descriptor() {
+        let temp = Temp::new("assets");
+        let key_path = temp.0.join("key.pem");
+        key(&key_path);
+        let managed = temp.0.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let input = temp.0.join("input.json");
+        let descriptor = DescriptorInput {
+            pr: 7,
+            head_sha: "a".repeat(40),
+            tested_sha: "b".repeat(40),
+            base_sha: "c".repeat(40),
+            run_id: 42,
+            run_attempt: 1,
+            artifact_id: 9,
+            scope: zerodeck_protocol::PreviewScope::Managed,
+            version: "0.1.7".to_owned(),
+            build_id: "build".to_owned(),
+            managed: crate::preview::asset(&managed).expect("asset"),
+            manual: None,
+            installer: None,
+            recover: None,
+            units: None,
+            qualification: None,
+            expires: 4_000_000_000,
+        };
+        std::fs::write(&input, serde_json::to_vec(&descriptor).expect("json")).expect("input");
+        let outcome = super::prepare(&super::PreviewPrepareOptions {
+            input,
+            key: key_path.clone(),
+            output: temp.0.join("descriptor.json"),
+        })
+        .expect("prepare");
+        std::fs::write(&managed, b"tampered").expect("tamper");
+        let error = publish(
+            &Gh::new("definitely-not-gh", "ygorsimoes/zerodeck"),
+            &super::PreviewPublishOptions {
+                tag: outcome.tag,
+                release_id: Some(1),
+                descriptor: outcome.descriptor,
+                signature: outcome.signature,
+                assets: vec![managed],
+                index: None,
+                key: key_path,
+                output_index: temp.0.join("previews.json"),
+                sequence: 1,
+                expires: 4_000_000_000,
+            },
+        )
+        .expect_err("tampered archive");
+        assert!(error.to_string().contains("signed descriptor"), "{error}");
     }
 }

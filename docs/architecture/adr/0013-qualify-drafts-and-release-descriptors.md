@@ -10,27 +10,41 @@ soon as Stable advanced to another tag.
 
 ## Decision
 
-- The release workflow builds once, uploads and verifies assets on the unpublished draft, attests
-  the exact bytes, and keeps `dist/` as a workflow artifact. It does not publish.
+- The release workflow builds once, uploads and verifies the assets on the unpublished draft, and
+  attests the exact bytes. It does not publish.
 - A reusable `Qualify Stable` workflow accepts a draft **release ID** and the exact source SHA. It
   downloads draft assets by asset ID (never by tag), verifies the historical release provenance
   attestation, runs the same Docker lifecycle scenarios, and attests the
   `release-qualification/v2` predicate on the candidate digest. Historical baselines come from
   published immutable releases with v2 evidence or an explicit allowlist entry.
-- Only after qualification succeeds does the publication job download the same `dist/` artifact,
-  re-verify it against the draft, and publish the immutable release. A failed, cancelled or missing
-  required gate leaves the candidate as a draft.
-- A reusable `Channels` workflow performs signing and promotion after publication. The release
-  workflow passes the expected Stable tag and fails unless the signed `stable.json` selects it, so a
-  green release run means promotion was verified, not merely dispatched.
+- Only after qualification succeeds does the publication job re-download the draft bytes, re-verify
+  them against the attested candidate, and publish the immutable release. A failed, cancelled or missing
+  required gate leaves the candidate as a draft. A `--from-draft` reconciliation re-downloads every
+  release asset before validating the local set, so leftover files cannot become publication input;
+  `candidate.json` records every asset except itself, so its integrity comes from the build
+  attestation rather than a circular self-reference. The publisher compares every authenticated
+  manifest record (SHA-256 and size) with the local file and requires `SHA256SUMS.txt` to list
+  exactly the checksummed release assets. Qualification verification passes the expected source
+  digest and compares the predicate's source SHA/ref, release id and asset digests with the release
+  assets.
+- Release planning and publish reconciliation consider only immutable `v<SemVer>` releases; preview
+  tags and mutable releases are ignored, and selection errors are propagated instead of falling back
+  to another release.
+- A `Channels` workflow performs signing and promotion after publication from protected `main`. The
+  release workflow passes the expected Stable tag and fails unless the signed `stable.json` selects
+  it, so a green release run means promotion was verified, not merely dispatched.
 - `zerodeck-release update-channels` writes a signed `releases/<tag>/install-release.json` beside the channel
   documents. It binds tag, version, build ID, source SHA, expiry and the exact manual, managed,
   installer, launcher and helper digests. The versioned launcher fetches and verifies it and installs
   those bytes even after Stable advances; a universal installer without a descriptor keeps the
-  channel behaviour.
+  channel behaviour. The client also requires the descriptor tag to match the requested tag, so a
+  valid descriptor for another release cannot be replayed into the requested release path.
 - Descriptors expire. A fresh authorization for the same immutable digest can be written to the
-  channels branch without changing the published release bytes. Normal downgrade checks still apply
-  to the installed version.
+  channels branch without changing the published release bytes. Renewal first verifies the previous
+  detached signature with `deploy/update/trusted-root.json` and checks the document identity, expiry
+  agreement and `sequence` against the immutable release; unauthenticated metadata is never re-signed.
+  Metadata writes are atomic and replace symlinks rather than following them. Normal downgrade checks
+  still apply to the installed version.
 
 ## Consequences
 

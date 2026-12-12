@@ -11,11 +11,13 @@ must remain able to return to a known-good release offline.
 - Preview authorization is a separate signing domain with a dedicated keyring
   (`/etc/zerodeck/preview-root.json`). A preview key cannot sign a Stable/Testing channel document,
   and channel roots never verify a preview.
-- A trusted, reviewed publisher verifies the same-repository PR, workflow, event, tested SHA,
-  run/attempt, artifact id, archive size/digest and required jobs, then signs a short-lived
-  descriptor. The descriptor names bytes, not a branch.
-- The approved bundle contains `descriptor.json`, `descriptor.json.sig`, exactly one
-  `payload/*.tar.gz` and `qualification.json`. `zerodeck preview import` verifies the whole bundle
+- A trusted, reviewed publisher verifies the same-repository PR, official `ci.yml` pull-request
+  event, current head, tested merge with the approved head parent, run/attempt, artifact creation and
+  id, archive size/digest and required jobs, then signs a short-lived descriptor. The descriptor names
+  bytes, not a branch; every uploaded archive is bound to the descriptor digest and size.
+- The online publisher (ADR 0019) creates one immutable prerelease and updates the signed monotonic
+  index last. The approved offline bundle contains `descriptor.json`, `descriptor.json.sig`, exactly
+  one `payload/*.tar.gz` and `qualification.json`. `zerodeck preview import` verifies the whole bundle
   before copying it under `<root>/previews/<pr>/<digest>/`; import never stages or activates.
 - `zerodeck preview install --pr … --run … --attempt … --sha …` resolves the immutable record and
   activates through the normal apply, readiness, quarantine and boot-recovery path.
@@ -39,4 +41,5 @@ must remain able to return to a known-good release offline.
   loss.
 - A stale or revoked descriptor cannot start a new activation; an already-running preview keeps
   working until the operator leaves it.
-- Full-install previews and a required hosted publisher remain follow-up work.
+- Full-install previews use the native host transaction; the hosted publisher is the manual
+  `preview.yml` workflow and never runs PR code with release secrets.

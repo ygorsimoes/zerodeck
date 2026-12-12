@@ -165,8 +165,9 @@ sync-release-locks:
 
 # Run the release tool in the pinned dev image.
 [group('runtime')]
+[positional-arguments]
 release *args:
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- {{ args }}
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- "$@"
 
 # Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
@@ -178,25 +179,46 @@ preview pr *flags:
     gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
     gh run list --workflow preview.yml --limit 1
 
-# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image).
+# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image). The private key
+# is mounted read-only at a fixed container path; it never enters the workspace.
 [group('runtime')]
-preview-prepare *args:
+[positional-arguments]
+preview-prepare key *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-prepare "$@"
+    shift
+    if [[ "{{ native }}" == "true" ]]; then
+        exec cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "{{ key }}"
+    fi
+    key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
+    [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
+    container_key="/run/zerodeck/preview-signing-key"
+    exec docker compose run --rm -T \
+        -v "${key_path}:${container_key}:ro" \
+        dev cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "${container_key}"
 
 [group('runtime')]
-preview-publish *args:
+[positional-arguments]
+preview-publish key *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- preview-publish "$@"
+    shift
+    if [[ "{{ native }}" == "true" ]]; then
+        exec cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "{{ key }}"
+    fi
+    key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
+    [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
+    container_key="/run/zerodeck/preview-signing-key"
+    exec docker compose run --rm -T \
+        -v "${key_path}:${container_key}:ro" \
+        dev cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "${container_key}"
 
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]
 [positional-arguments]
 qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
-    just _qualify-release "$@"
+    {{ dev }} just _qualify-release "$@"
 
 [private]
 [positional-arguments]
@@ -277,7 +299,8 @@ smoke *flags="--build":
     echo "smoke: zerodeckd is healthy"
 
 # Package the manual/diagnostic tarball, the managed generation archive and SHA256SUMS from one
-# runtime image into dist/. Set ZERODECK_BUILD_ID for a real release.
+# runtime image into dist/. Set ZERODECK_BUILD_ID for a real release. Host-native: packaging pulls
+# and inspects the runtime image through the host Docker daemon.
 [group('runtime')]
 dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
@@ -320,14 +343,27 @@ _build-browser-harness out_dir:
 test-release-package archive:
     just _test-release-package "{{ archive }}"
 
-# Re-sign the stable/testing channel documents when a release changed or one is close to expiry
-# (runs in the `channels` workflow; needs gh, openssl and python3 on the host)
+# Re-sign the stable/beta/testing channel documents when a release changed or one is close to
+# expiry. Runs in the pinned dev image; the private key is mounted read-only at a fixed path.
 [group('runtime')]
 update-channels repository channels_dir key:
-    cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" update-channels \
-        --directory "{{ channels_dir }}" --key "{{ key }}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "{{ native }}" == "true" ]]; then
+        cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" update-channels \
+            --directory "{{ channels_dir }}" --key "{{ key }}"
+        exit 0
+    fi
+    key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
+    [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
+    container_key="/run/zerodeck/channel-signing-key"
+    exec docker compose run --rm -T \
+        -v "${key_path}:${container_key}:ro" \
+        dev cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" \
+        update-channels --directory "{{ channels_dir }}" --key "${container_key}"
 
-# Tag the image after the release workflow publishes it.
+# Tag the image after the release workflow publishes it. Host-native on purpose: the command calls
+# `docker buildx imagetools`, and the unprivileged dev container has no Docker socket.
 [group('runtime')]
 [positional-arguments]
 promote-image-aliases repository tag digest image_version:

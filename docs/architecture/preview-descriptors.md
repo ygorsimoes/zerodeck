@@ -10,7 +10,8 @@ preview never authorizes or mutates a Stable/Testing channel.
 - Preview authorization is a **separate signing domain**. Its keyring
   (`/etc/zerodeck/preview-root.json`, shape `{"keys": ["<32-byte hex>"]}`) is installed by the host
   transaction when the manual archive carries one: release packaging writes it from
-  `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json`. Local development can set
+  `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json` when configured; an empty key
+  is treated as absent, while a malformed key fails closed. Local development can set
   `ZERODECK_PREVIEW_ROOT` to a copied keyring. The Stable/Testing root is never used to sign or
   verify a preview.
 - The descriptor names **bytes**, not a branch: PR number, head commit, tested merge commit, base
@@ -19,9 +20,18 @@ preview never authorizes or mutates a Stable/Testing channel.
   identity of an earlier run.
 - `head_sha` and `tested_sha` are distinct because CI may test the merge result. A preview installs
   what CI tested, never an untested PR head.
-- The publisher verifies the official repository, workflow, event, run attempt, artifact id,
-  archive digest/size and the required jobs before signing. It must not execute PR-controlled code
-  with publishing credentials and must not trust artifact-supplied scripts.
+- The publisher verifies the official repository, `ci.yml` workflow, pull-request event, current
+  run attempt, artifact id/creation time, archive digest/size and the required jobs (including
+  `lifecycle`) before signing. The CI run's `head_sha` must be the current PR head; `tested_sha` is
+  derived from the artifact's `ci-<run>-<sha>` build id, never from comparing the PR head to the
+  synthetic `refs/pull/<n>/merge` commit. A tested merge commit must have the approved head as a
+  parent, and its other parent becomes the descriptor's base. A reused descriptor must match the
+  requested PR, head, tested merge, base, run id, run attempt, artifact id, version, build id and
+  scope. The uploaded archives are compared with the signed descriptor digests and sizes before any
+  release mutation. It must not execute PR-controlled code with publishing credentials and must not
+  trust artifact-supplied scripts. The preview signing key is written to the runner temp directory,
+  its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the pinned dev
+  container; it is never placed in `dist/`, an artifact, the Docker image or a cache.
 - The descriptor is verified before any field is interpreted. An expired descriptor cannot start a
   new activation. A preview cannot authorize a Stable/Testing channel document.
 
@@ -112,8 +122,9 @@ sandbox.
 ## Importing an approved bundle
 
 An offline approval bundle is one directory with the signed descriptor, its signature, exactly one
-`payload/<managed>.tar.gz` and `qualification.json`. The online publisher uploads the descriptor and
-assets directly to the immutable preview release; the bundle import path remains for air-gapped
+`payload/<managed>.tar.gz` and `qualification.json`. The online publisher verifies every uploaded
+archive against the signed descriptor digest and size, then uploads the descriptor and assets
+directly to the immutable preview release; the bundle import path remains for air-gapped
 review. Import verifies all four before copying them
 under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
 the same digest. The qualification evidence must name the signed identity exactly: `suite: "ci-v1"`, `run_id`,

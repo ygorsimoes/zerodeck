@@ -19,6 +19,7 @@ other documents link here instead of repeating commands.
 | [Wire and plugin protocol](architecture/wire-protocol.md) | HTTP/WebSocket routes, auth, plugin IPC, manifests and worker environment. |
 | [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | The browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
 | [Threat model](architecture/threat-model.md) | Assets, trust boundaries, mitigations and residual risks. |
+| [Preview descriptors](architecture/preview-descriptors.md) | Descriptor, signed index, bundle import, activation and offline return. |
 | [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader. |
 
 ## Operating and releasing

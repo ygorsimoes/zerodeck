@@ -1,13 +1,14 @@
 //! Signed channel documents, install manifests and release-history promotion.
 //!
-//! The private signing key is only read by [`sign_document`], which shells out to OpenSSL with
-//! `pkeyutl -sign -rawin`; document construction, identity validation and selection stay in Rust.
+//! The private signing key is only read by [`sign_document`], which signs the exact document bytes
+//! with `ed25519-dalek`; document construction, identity validation and selection stay in Rust.
 
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::VerifyingKey;
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,12 @@ const DAY: u64 = 86_400;
 const DESCRIPTOR_LIFETIME: u64 = 180 * DAY;
 /// Renew a descriptor when less than 30 days remain.
 const DESCRIPTOR_RENEW: u64 = 30 * DAY;
+/// Renew channel documents when less than 30 days remain.
+const CHANNEL_RENEW: u64 = 30 * DAY;
+/// Minimum controller version advertised by every channel document.
+const MIN_UPDATER: &str = "0.1.0";
+/// Current channel/install manifest schema.
+const MANIFEST_SCHEMA: u32 = 1;
 
 /// One signed channel document (schema 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +165,11 @@ pub struct SignOutcome {
 
 /// Signs one release into a channel after verifying archive identity and provenance.
 #[allow(clippy::too_many_lines)]
-pub fn sign_release(gh: &Gh, options: &SignOptions) -> Result<SignOutcome, Error> {
+pub fn sign_release(
+    gh: &Gh,
+    options: &SignOptions,
+    qualification: Option<&provenance::QualificationExpectation<'_>>,
+) -> Result<SignOutcome, Error> {
     if !matches!(options.channel.as_str(), "stable" | "beta" | "testing") {
         return Err(Error::Channel(
             "--channel must be stable, beta or testing".to_owned(),
@@ -218,21 +229,32 @@ pub fn sign_release(gh: &Gh, options: &SignOptions) -> Result<SignOutcome, Error
         _ => "",
     };
     if !qualification_profile.is_empty() && !options.allow_historical {
-        provenance::verify_qualification(
-            gh,
-            &options.archive,
-            &options.tag,
-            &format!("refs/tags/{}", options.tag),
-            qualification_profile,
-        )
-        .map_err(|_| {
-            Error::QualificationMissing(format!(
-                "no verified release-qualification/v2 evidence for {} ({managed_digest})",
-                options.tag
-            ))
-        })?;
+        if let Some(expected) = qualification {
+            provenance::verify_qualification(
+                gh,
+                &options.archive,
+                &options.tag,
+                qualification_profile,
+                expected,
+            )?;
+        } else {
+            let source_ref = format!("refs/tags/{}", options.tag);
+            provenance::verify_qualification(
+                gh,
+                &options.archive,
+                &options.tag,
+                qualification_profile,
+                &provenance::QualificationExpectation {
+                    source_sha: &options.source_sha,
+                    source_ref: &source_ref,
+                    release_id: None,
+                    release: None,
+                },
+            )?;
+        }
     }
 
+    reject_symlink(&options.out)?;
     make_dir(&options.out)?;
     let expires = now()? + options.expires_days * DAY;
     let document = ChannelDocument {
@@ -301,6 +323,8 @@ pub struct UpdateChannelsOptions {
     pub key: PathBuf,
     /// Historical qualification allowlist.
     pub allowlist: PathBuf,
+    /// Pinned channel public keys.
+    pub trusted_root: PathBuf,
 }
 
 /// Summary of a channel reconciliation.
@@ -321,8 +345,22 @@ pub fn update_channels(
     gh: &Gh,
     options: &UpdateChannelsOptions,
 ) -> Result<UpdateChannelsOutcome, Error> {
-    make_dir(&options.directory)?;
     let allowlist = Allowlist::load(&options.allowlist)?;
+    reject_symlink(&options.trusted_root)?;
+    let trusted = crate::signature::keys_from_document(
+        &std::fs::read(&options.trusted_root).map_err(|source| Error::Io {
+            path: options.trusted_root.clone(),
+            source,
+        })?,
+    )?;
+    let signing = crate::signature::read_signing_key(&options.key)?;
+    if !crate::signature::key_is_trusted(&signing, &trusted) {
+        return Err(Error::Channel(
+            "the channel signing key is not present in trusted-root.json".to_owned(),
+        ));
+    }
+    reject_symlink(&options.directory)?;
+    make_dir(&options.directory)?;
     let releases = gh.releases()?;
     let stable = select_stable(&releases);
     let beta = select_beta(&releases);
@@ -331,10 +369,10 @@ pub fn update_channels(
     let mut changed = false;
     let mut stable_signed = None;
     for tag in stable {
-        match sign_from_release(gh, options, &tag, "stable", sequence, &allowlist) {
-            Ok(()) => {
+        match sign_from_release(gh, options, &tag, "stable", sequence, &allowlist, &trusted) {
+            Ok(wrote) => {
                 stable_signed = Some(tag);
-                changed = true;
+                changed |= wrote;
                 break;
             }
             Err(Error::QualificationMissing(message)) => {
@@ -349,11 +387,12 @@ pub fn update_channels(
         );
     }
     let mut beta_signed = None;
-    if let Some(tag) = beta {
-        match sign_from_release(gh, options, &tag, "beta", sequence, &allowlist) {
-            Ok(()) => {
+    for tag in beta {
+        match sign_from_release(gh, options, &tag, "beta", sequence, &allowlist, &trusted) {
+            Ok(wrote) => {
                 beta_signed = Some(tag);
-                changed = true;
+                changed |= wrote;
+                break;
             }
             Err(Error::QualificationMissing(message)) => {
                 eprintln!("update-channels: {message}");
@@ -361,21 +400,47 @@ pub fn update_channels(
             Err(error) => return Err(error),
         }
     }
+    if beta_signed.is_none() {
+        eprintln!("update-channels: no qualified Beta release is available; leaving it unchanged");
+    }
     let mut testing_signed = None;
     if let Some(tag) = testing {
-        sign_from_release(gh, options, &tag, "testing", sequence, &allowlist)?;
+        let wrote =
+            sign_from_release(gh, options, &tag, "testing", sequence, &allowlist, &trusted)?;
         testing_signed = Some(tag);
-        changed = true;
+        changed |= wrote;
     } else {
         eprintln!("update-channels: no published immutable release for Testing; leaving it alone");
     }
-    refresh_descriptors(gh, options)?;
+    changed |= refresh_descriptors(gh, options, &trusted)?;
     Ok(UpdateChannelsOutcome {
         stable: stable_signed,
         beta: beta_signed,
         testing: testing_signed,
         changed,
     })
+}
+
+struct VerifiedRelease {
+    tag: String,
+    version: String,
+    build_id: String,
+    source_sha: String,
+    managed_name: String,
+    managed_digest: String,
+    managed_size: u64,
+    manual_name: String,
+    manual_digest: String,
+    manual_size: u64,
+    target: String,
+}
+
+#[derive(Clone, Copy)]
+struct DescriptorInput<'a> {
+    release: &'a Release,
+    expected: &'a VerifiedRelease,
+    sequence: u64,
+    now: u64,
 }
 
 fn sign_from_release(
@@ -385,7 +450,8 @@ fn sign_from_release(
     channel: &str,
     sequence: u64,
     allowlist: &Allowlist,
-) -> Result<(), Error> {
+    trusted: &[VerifyingKey],
+) -> Result<bool, Error> {
     let release = gh
         .release_by_tag(tag)?
         .ok_or_else(|| Error::Release(format!("release {tag} disappeared")))?;
@@ -402,23 +468,52 @@ fn sign_from_release(
     let source_sha = gh.commit_for_tag(tag)?;
     let managed_digest = sha256_file(&managed)?;
     let manual_digest = sha256_file(&manual)?;
+    let managed_size = file_size(&managed)?;
+    let manual_size = file_size(&manual)?;
+    let release_tag = ReleaseTag::parse(tag)?;
+    let version = release_tag.version.to_string();
+    let build_id = archive_build_id(&managed, &release_tag.version, true)?;
+    let managed_file = file_name(&managed);
+    let manual_file = file_name(&manual);
+    let target = format!("{tag}/{managed_file}");
+    let expected = VerifiedRelease {
+        tag: tag.to_owned(),
+        version,
+        build_id,
+        source_sha,
+        managed_name: managed_file,
+        managed_digest,
+        managed_size,
+        manual_name: manual_file,
+        manual_digest,
+        manual_size,
+        target,
+    };
+    let now = now()?;
     let historical = channel == "stable"
-        && allowlist.contains(tag, &source_sha, &manual_digest, &managed_digest, "full");
-    if channel == "stable" && !historical {
-        provenance::verify_qualification(gh, &managed, tag, &format!("refs/tags/{tag}"), "full")?;
+        && allowlist.contains(
+            tag,
+            &expected.source_sha,
+            &expected.manual_digest,
+            &expected.managed_digest,
+            "full",
+        );
+    let previous = previous_sequence(&options.directory, channel, trusted)?;
+    let sequence = sequence.max(previous.map_or(0, |value| value.saturating_add(1)));
+    if documents_fresh(&options.directory, channel, &expected, trusted, now)? {
+        return write_descriptor(
+            gh,
+            options,
+            DescriptorInput {
+                release: &release,
+                expected: &expected,
+                sequence,
+                now,
+            },
+            trusted,
+        );
     }
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(options.directory.join(format!("{channel}-install.json")))
-            .unwrap_or_default(),
-    )
-    .unwrap_or(Value::Null);
-    let sequence = sequence.max(
-        manifest
-            .get("sequence")
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-            .saturating_add(1),
-    );
+    let source_ref = format!("refs/tags/{tag}");
     sign_release(
         gh,
         &SignOptions {
@@ -427,70 +522,339 @@ fn sign_from_release(
             tag: tag.to_owned(),
             channel: channel.to_owned(),
             repository: options.repository.clone(),
-            source_sha,
+            source_sha: expected.source_sha.clone(),
             sequence,
             key: options.key.clone(),
             out: options.directory.clone(),
-            min_updater: Version::parse("0.1.0").expect("hard-coded SemVer"),
+            min_updater: Version::parse(MIN_UPDATER).expect("hard-coded SemVer"),
             expires_days: 90,
             allow_historical: historical,
         },
+        Some(&provenance::QualificationExpectation {
+            source_sha: &expected.source_sha,
+            source_ref: &source_ref,
+            release_id: Some(release.id),
+            release: Some(&release),
+        }),
     )?;
-    write_descriptor(gh, options, tag, &release, &managed, &manual)?;
+    write_descriptor(
+        gh,
+        options,
+        DescriptorInput {
+            release: &release,
+            expected: &expected,
+            sequence,
+            now,
+        },
+        trusted,
+    )?;
+    Ok(true)
+}
+
+fn previous_sequence(
+    directory: &Path,
+    channel: &str,
+    trusted: &[VerifyingKey],
+) -> Result<Option<u64>, Error> {
+    let manifest: Option<InstallManifestDocument> =
+        read_verified(&directory.join(format!("{channel}-install.json")), trusted)?;
+    let document: Option<ChannelDocument> =
+        read_verified(&directory.join(format!("{channel}.json")), trusted)?;
+    let mut sequences = Vec::new();
+    if let Some(manifest) = manifest {
+        if manifest.channel != channel {
+            return Err(Error::Channel(format!(
+                "the previous {channel} install manifest names channel {}",
+                manifest.channel
+            )));
+        }
+        sequences.push(manifest.sequence);
+    }
+    if let Some(document) = document {
+        if document.channel != channel {
+            return Err(Error::Channel(format!(
+                "the previous {channel} document names channel {}",
+                document.channel
+            )));
+        }
+        sequences.push(document.sequence);
+    }
+    Ok(sequences.into_iter().max())
+}
+
+fn documents_fresh(
+    directory: &Path,
+    channel: &str,
+    expected: &VerifiedRelease,
+    trusted: &[VerifyingKey],
+    now: u64,
+) -> Result<bool, Error> {
+    let Some(channel_document): Option<ChannelDocument> =
+        read_verified(&directory.join(format!("{channel}.json")), trusted)?
+    else {
+        return Ok(false);
+    };
+    let Some(install_document): Option<InstallManifestDocument> =
+        read_verified(&directory.join(format!("{channel}-install.json")), trusted)?
+    else {
+        return Ok(false);
+    };
+    validate_channel_identity(&channel_document, &install_document, channel)?;
+    Ok(channel_document.expires.saturating_sub(now) > CHANNEL_RENEW
+        && install_document.expires.saturating_sub(now) > CHANNEL_RENEW
+        && channel_document.version == expected.version
+        && channel_document.digest == expected.managed_digest
+        && channel_document.size == expected.managed_size
+        && channel_document.build_id == expected.build_id
+        && channel_document.min_updater == MIN_UPDATER
+        && channel_document.target == expected.target
+        && install_document.version == expected.version
+        && install_document.build_id == expected.build_id
+        && install_document.tag == expected.tag
+        && install_document.manual.name == expected.manual_name
+        && install_document.manual.digest == expected.manual_digest
+        && install_document.manual.size == expected.manual_size
+        && install_document.managed.name == expected.managed_name
+        && install_document.managed.digest == expected.managed_digest
+        && install_document.managed.size == expected.managed_size)
+}
+
+/// Verifies a channel document pair from a local `channels` checkout.
+pub fn verify_channel_directory(
+    directory: &Path,
+    channel: &str,
+    trusted_root: &Path,
+    expected_tag: Option<&str>,
+) -> Result<ChannelDocument, Error> {
+    reject_symlink(directory)?;
+    reject_symlink(trusted_root)?;
+    let trusted =
+        crate::signature::keys_from_document(&std::fs::read(trusted_root).map_err(|source| {
+            Error::Io {
+                path: trusted_root.to_path_buf(),
+                source,
+            }
+        })?)?;
+    let document: ChannelDocument =
+        read_verified(&directory.join(format!("{channel}.json")), &trusted)?
+            .ok_or_else(|| Error::Channel(format!("{channel}.json is missing")))?;
+    let install: InstallManifestDocument =
+        read_verified(&directory.join(format!("{channel}-install.json")), &trusted)?
+            .ok_or_else(|| Error::Channel(format!("{channel}-install.json is missing")))?;
+    validate_channel_pair(&document, &install, channel, expected_tag, now()?)?;
+    Ok(document)
+}
+
+/// Verifies a channel document pair from the `channels` branch.
+pub fn verify_channel_remote(
+    gh: &Gh,
+    channel: &str,
+    trusted_root: &Path,
+    expected_tag: Option<&str>,
+) -> Result<Option<ChannelDocument>, Error> {
+    let Some(document) = gh.channel_contents(&format!("{channel}.json"))? else {
+        return Ok(None);
+    };
+    reject_symlink(trusted_root)?;
+    let trusted =
+        crate::signature::keys_from_document(&std::fs::read(trusted_root).map_err(|source| {
+            Error::Io {
+                path: trusted_root.to_path_buf(),
+                source,
+            }
+        })?)?;
+    let signature = gh
+        .channel_contents(&format!("{channel}.json.sig"))?
+        .ok_or_else(|| Error::Channel(format!("{channel}.json.sig is missing")))?;
+    let install = gh
+        .channel_contents(&format!("{channel}-install.json"))?
+        .ok_or_else(|| Error::Channel(format!("{channel}-install.json is missing")))?;
+    let install_signature = gh
+        .channel_contents(&format!("{channel}-install.json.sig"))?
+        .ok_or_else(|| Error::Channel(format!("{channel}-install.json.sig is missing")))?;
+    crate::signature::verify_detached(&document, &signature, &trusted)?;
+    crate::signature::verify_detached(&install, &install_signature, &trusted)?;
+    let document: ChannelDocument = serde_json::from_slice(&document)?;
+    let install: InstallManifestDocument = serde_json::from_slice(&install)?;
+    validate_channel_pair(&document, &install, channel, expected_tag, now()?)?;
+    Ok(Some(document))
+}
+
+fn validate_channel_identity(
+    document: &ChannelDocument,
+    install: &InstallManifestDocument,
+    channel: &str,
+) -> Result<(), Error> {
+    if document.channel != channel || install.channel != channel {
+        return Err(Error::Channel(format!(
+            "the {channel} documents name a different channel"
+        )));
+    }
+    if document.schema != MANIFEST_SCHEMA || install.schema != MANIFEST_SCHEMA {
+        return Err(Error::Channel(format!(
+            "the {channel} documents use an unsupported schema"
+        )));
+    }
+    if document.sequence != install.sequence {
+        return Err(Error::Channel(format!(
+            "the {channel} document and install manifest sequences differ"
+        )));
+    }
+    if document.expires != install.expires {
+        return Err(Error::Channel(format!(
+            "the {channel} document and install manifest expiry differ"
+        )));
+    }
+    if document.version != install.version || document.build_id != install.build_id {
+        return Err(Error::Channel(format!(
+            "the {channel} document and install manifest identity differ"
+        )));
+    }
+    if install.tag != format!("v{}", document.version) {
+        return Err(Error::Channel(format!(
+            "the {channel} install manifest tag does not match its version"
+        )));
+    }
+    if document.digest != install.managed.digest || document.size != install.managed.size {
+        return Err(Error::Channel(format!(
+            "the {channel} document and install manifest managed asset differ"
+        )));
+    }
+    if document.target != format!("{}/{}", install.tag, install.managed.name) {
+        return Err(Error::Channel(format!(
+            "the {channel} document target does not match the install manifest"
+        )));
+    }
     Ok(())
+}
+
+fn validate_channel_pair(
+    document: &ChannelDocument,
+    install: &InstallManifestDocument,
+    channel: &str,
+    expected_tag: Option<&str>,
+    now: u64,
+) -> Result<(), Error> {
+    validate_channel_identity(document, install, channel)?;
+    if document.expires <= now {
+        return Err(Error::Channel(format!("the {channel} document is expired")));
+    }
+    if let Some(expected) = expected_tag
+        && install.tag != expected
+    {
+        return Err(Error::Channel(format!(
+            "the {channel} channel selects {}, expected {expected}",
+            install.tag
+        )));
+    }
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), Error> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(Error::Channel(format!(
+            "{} is a symbolic link",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_verified<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    trusted: &[VerifyingKey],
+) -> Result<Option<T>, Error> {
+    let signature_path = PathBuf::from(format!("{}.sig", path.display()));
+    reject_symlink(path)?;
+    reject_symlink(&signature_path)?;
+    if !path.is_file() {
+        return if signature_path.is_file() {
+            Err(Error::Channel(format!(
+                "{} has a detached signature but no document",
+                path.display()
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+    let document = std::fs::read(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let signature = std::fs::read(&signature_path).map_err(|source| Error::Io {
+        path: signature_path,
+        source,
+    })?;
+    crate::signature::verify_detached(&document, &signature, trusted)?;
+    Ok(Some(serde_json::from_slice(&document)?))
 }
 
 fn write_descriptor(
     gh: &Gh,
     options: &UpdateChannelsOptions,
-    tag: &str,
-    release: &Release,
-    managed: &Path,
-    manual: &Path,
-) -> Result<(), Error> {
-    let directory = options.directory.join("releases").join(tag);
+    input: DescriptorInput<'_>,
+    trusted: &[VerifyingKey],
+) -> Result<bool, Error> {
+    let releases = options.directory.join("releases");
+    let directory = releases.join(&input.expected.tag);
+    let path = directory.join("install-release.json");
+    reject_symlink(&releases)?;
+    reject_symlink(&directory)?;
+    if let Some(existing) = read_verified::<InstallDescriptor>(&path, trusted)? {
+        if descriptor_matches(&existing, input.expected, input.release) {
+            return Ok(false);
+        }
+        return Err(Error::Channel(format!(
+            "existing install descriptor for {} does not match the immutable release",
+            input.expected.tag
+        )));
+    }
     make_dir(&directory)?;
-    let Some(installer) = release.asset("install.sh") else {
+    let Some(installer) = input.release.asset(crate::assets::INSTALL) else {
         eprintln!(
-            "update-channels: {tag} has no installer assets; channel signed without a descriptor"
+            "update-channels: {} has no installer assets; channel signed without a descriptor",
+            input.expected.tag
         );
-        return Ok(());
+        return Ok(false);
     };
-    let Some(launcher) = release.asset("ZeroDeck-Install.desktop") else {
+    let Some(launcher) = input.release.asset(crate::assets::LAUNCHER) else {
         eprintln!(
-            "update-channels: {tag} has no installer assets; channel signed without a descriptor"
+            "update-channels: {} has no installer assets; channel signed without a descriptor",
+            input.expected.tag
         );
-        return Ok(());
+        return Ok(false);
     };
-    let Some(helper) = release.asset("zerodeck-install-linux-x86_64") else {
+    let helper_name = crate::assets::installer("x86_64");
+    let Some(helper) = input.release.asset(&helper_name) else {
         eprintln!(
-            "update-channels: {tag} has no installer assets; channel signed without a descriptor"
+            "update-channels: {} has no installer assets; channel signed without a descriptor",
+            input.expected.tag
         );
-        return Ok(());
+        return Ok(false);
     };
     let work = crate::util::TempDir::new("zerodeck-descriptor")?;
-    let installer_path = gh.download_release_asset(release, &installer.name, work.path())?;
-    let launcher_path = gh.download_release_asset(release, &launcher.name, work.path())?;
-    let helper_path = gh.download_release_asset(release, &helper.name, work.path())?;
-    let build_id = archive_build_id(managed, &ReleaseTag::parse(tag)?.version, true)?;
-    let source_sha = gh.commit_for_tag(tag)?;
+    let installer_path = gh.download_release_asset(input.release, &installer.name, work.path())?;
+    let launcher_path = gh.download_release_asset(input.release, &launcher.name, work.path())?;
+    let helper_path = gh.download_release_asset(input.release, &helper.name, work.path())?;
     let document = InstallDescriptor {
-        schema: 1,
-        tag: tag.to_owned(),
-        version: ReleaseTag::parse(tag)?.version.to_string(),
-        build_id,
-        source_sha,
-        expires: now()? + DESCRIPTOR_LIFETIME,
-        sequence: now()?,
+        schema: MANIFEST_SCHEMA,
+        tag: input.expected.tag.clone(),
+        version: input.expected.version.clone(),
+        build_id: input.expected.build_id.clone(),
+        source_sha: input.expected.source_sha.clone(),
+        expires: input.now + DESCRIPTOR_LIFETIME,
+        sequence: input.sequence,
         manual: NamedAsset {
-            name: file_name(manual),
-            digest: sha256_file(manual)?,
-            size: file_size(manual)?,
+            name: input.expected.manual_name.clone(),
+            digest: input.expected.manual_digest.clone(),
+            size: input.expected.manual_size,
         },
         managed: NamedAsset {
-            name: file_name(managed),
-            digest: sha256_file(managed)?,
-            size: file_size(managed)?,
+            name: input.expected.managed_name.clone(),
+            digest: input.expected.managed_digest.clone(),
+            size: input.expected.managed_size,
         },
         installer: NamedAsset {
             name: installer.name.clone(),
@@ -508,45 +872,150 @@ fn write_descriptor(
             size: file_size(&helper_path)?,
         },
     };
-    let path = directory.join("install-release.json");
     write_json(&path, &document)?;
     sign_document(&path, &options.key)?;
-    Ok(())
+    Ok(true)
 }
 
-fn refresh_descriptors(gh: &Gh, options: &UpdateChannelsOptions) -> Result<(), Error> {
+fn descriptor_matches(
+    existing: &InstallDescriptor,
+    expected: &VerifiedRelease,
+    release: &Release,
+) -> bool {
+    existing.schema == MANIFEST_SCHEMA
+        && existing.tag == expected.tag
+        && existing.version == expected.version
+        && existing.build_id == expected.build_id
+        && existing.source_sha == expected.source_sha
+        && existing.manual.name == expected.manual_name
+        && existing.manual.digest == expected.manual_digest
+        && existing.manual.size == expected.manual_size
+        && existing.managed.name == expected.managed_name
+        && existing.managed.digest == expected.managed_digest
+        && existing.managed.size == expected.managed_size
+        && asset_matches(&existing.installer, release, crate::assets::INSTALL)
+        && asset_matches(&existing.launcher, release, crate::assets::LAUNCHER)
+        && asset_matches(
+            &existing.helper,
+            release,
+            &crate::assets::installer("x86_64"),
+        )
+}
+
+fn asset_matches(asset: &NamedAsset, release: &Release, name: &str) -> bool {
+    asset.name == name
+        && release
+            .asset(name)
+            .is_some_and(|candidate| asset_identity_matches(asset, candidate))
+}
+
+fn release_asset_matches(asset: &NamedAsset, release: &Release) -> bool {
+    release
+        .asset(&asset.name)
+        .is_some_and(|candidate| asset_identity_matches(asset, candidate))
+}
+
+fn asset_identity_matches(asset: &NamedAsset, candidate: &crate::github::Asset) -> bool {
+    candidate.size == asset.size
+        && candidate
+            .digest
+            .as_deref()
+            .is_none_or(|digest| digest == format!("sha256:{}", asset.digest))
+}
+
+fn descriptor_assets_match(document: &InstallDescriptor, release: &Release) -> bool {
+    document.installer.name == crate::assets::INSTALL
+        && document.launcher.name == crate::assets::LAUNCHER
+        && document.helper.name == crate::assets::installer("x86_64")
+        && release_asset_matches(&document.manual, release)
+        && release_asset_matches(&document.managed, release)
+        && release_asset_matches(&document.installer, release)
+        && release_asset_matches(&document.launcher, release)
+        && release_asset_matches(&document.helper, release)
+}
+
+fn refresh_descriptors(
+    gh: &Gh,
+    options: &UpdateChannelsOptions,
+    trusted: &[VerifyingKey],
+) -> Result<bool, Error> {
     let releases = options.directory.join("releases");
-    let Ok(entries) = std::fs::read_dir(&releases) else {
-        return Ok(());
+    reject_symlink(&releases)?;
+    let entries = match std::fs::read_dir(&releases) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(Error::Io {
+                path: releases,
+                source,
+            });
+        }
     };
     let now = now()?;
-    for entry in entries.flatten() {
-        let path = entry.path().join("install-release.json");
-        if !path.is_file() {
+    let mut changed = false;
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: options.directory.join("releases"),
+            source,
+        })?;
+        if !entry
+            .file_type()
+            .map_err(|source| Error::Io {
+                path: entry.path(),
+                source,
+            })?
+            .is_dir()
+        {
             continue;
         }
-        let Ok(mut document) = crate::util::read_json::<InstallDescriptor>(&path) else {
+        let tag = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path().join("install-release.json");
+        let Some(mut document): Option<InstallDescriptor> = read_verified(&path, trusted)? else {
             continue;
         };
+        if document.tag != tag {
+            return Err(Error::Channel(format!(
+                "descriptor in releases/{tag} names {}",
+                document.tag
+            )));
+        }
         if document.expires.saturating_sub(now) > DESCRIPTOR_RENEW {
             continue;
         }
-        let Ok(Some(release)) = gh.release_by_tag(&document.tag) else {
+        let Some(release) = gh.release_by_tag(&tag)? else {
+            eprintln!(
+                "update-channels: release {tag} is unavailable; leaving its descriptor alone"
+            );
             continue;
         };
         if release.draft || !release.immutable {
             continue;
         }
+        let release_tag = ReleaseTag::parse(&tag)?;
+        if document.version != release_tag.version.to_string() {
+            return Err(Error::Channel(format!(
+                "descriptor for {tag} names version {}",
+                document.version
+            )));
+        }
+        if document.source_sha != gh.commit_for_tag(&tag)? {
+            return Err(Error::Channel(format!(
+                "descriptor for {tag} names a different source commit"
+            )));
+        }
+        if !descriptor_assets_match(&document, &release) {
+            return Err(Error::Channel(format!(
+                "descriptor for {tag} does not match the immutable release assets"
+            )));
+        }
         document.expires = now + DESCRIPTOR_LIFETIME;
-        document.sequence = now;
+        document.sequence = now.max(document.sequence.saturating_add(1));
         write_json(&path, &document)?;
         sign_document(&path, &options.key)?;
-        eprintln!(
-            "update-channels: renewed install descriptor for {}",
-            document.tag
-        );
+        changed = true;
+        eprintln!("update-channels: renewed install descriptor for {tag}");
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Selects Stable tags: published immutable non-prereleases, newest first.
@@ -564,14 +1033,15 @@ pub fn select_stable(releases: &[Release]) -> Vec<String> {
 
 /// Selects Beta tags: published immutable prereleases, newest full `SemVer` first.
 #[must_use]
-pub fn select_beta(releases: &[Release]) -> Option<String> {
-    releases
+pub fn select_beta(releases: &[Release]) -> Vec<String> {
+    let mut tags: Vec<ReleaseTag> = releases
         .iter()
         .filter(|release| !release.draft && release.immutable && release.prerelease)
         .filter_map(|release| ReleaseTag::parse(&release.tag_name).ok())
         .filter(ReleaseTag::is_prerelease)
-        .max_by(|left, right| left.version.cmp(&right.version))
-        .map(|tag| tag.text)
+        .collect();
+    tags.sort_by(|left, right| right.version.cmp(&left.version));
+    tags.into_iter().map(|tag| tag.text).collect()
 }
 
 /// Selects Testing tags: every published immutable release, newest full `SemVer` first.
@@ -587,22 +1057,8 @@ pub fn select_testing(releases: &[Release]) -> Option<String> {
 
 /// Signs exact document bytes and writes a lowercase hex detached signature.
 pub fn sign_document(document: &Path, key: &Path) -> Result<PathBuf, Error> {
-    use base64::Engine as _;
     use ed25519_dalek::Signer as _;
-    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-    let pem = std::fs::read_to_string(key).map_err(|source| Error::Io {
-        path: key.to_path_buf(),
-        source,
-    })?;
-    let der = pem
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<String>();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(der)
-        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
-    let signing = ed25519_dalek::SigningKey::from_pkcs8_der(&der)
-        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))?;
+    let signing = crate::signature::read_signing_key(key)?;
     let bytes = std::fs::read(document).map_err(|source| Error::Io {
         path: document.to_path_buf(),
         source,
@@ -708,14 +1164,18 @@ pub fn read_descriptor(path: &Path) -> Result<InstallDescriptor, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_beta, select_stable, sign_document};
+    use super::{
+        InstallDescriptor, InstallManifestDocument, NamedAsset, UpdateChannelsOptions,
+        previous_sequence, refresh_descriptors, select_beta, select_stable, sign_document,
+        update_channels, verify_channel_directory,
+    };
     use crate::github::Release;
     use std::path::Path;
 
-    fn key(path: &Path) {
+    fn key_seed(path: &Path, seed: u8) {
         use base64::Engine as _;
         use ed25519_dalek::pkcs8::EncodePrivateKey as _;
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let der = signing.to_pkcs8_der().expect("der");
         let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
         let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
@@ -725,6 +1185,10 @@ mod tests {
         }
         pem.push_str("-----END PRIVATE KEY-----\n");
         std::fs::write(path, pem).expect("key");
+    }
+
+    fn key(path: &Path) {
+        key_seed(path, 7);
     }
 
     #[test]
@@ -779,8 +1243,408 @@ mod tests {
             release("v2.0.0", true, false),
             release("v1.5.0", false, false),
             release("v1.6.0-beta.1", false, true),
+            release("v1.6.0-beta.2", false, true),
         ];
         assert_eq!(select_stable(&releases), vec!["v1.5.0", "v1.0.0"]);
-        assert_eq!(select_beta(&releases).as_deref(), Some("v1.6.0-beta.1"));
+        assert_eq!(
+            select_beta(&releases),
+            vec!["v1.6.0-beta.2", "v1.6.0-beta.1"]
+        );
+    }
+
+    fn trusted_keys() -> (ed25519_dalek::SigningKey, Vec<ed25519_dalek::VerifyingKey>) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let document = serde_json::json!({
+            "keys": [hex::encode(signing.verifying_key().to_bytes())]
+        });
+        let keys = crate::signature::keys_from_document(&serde_json::to_vec(&document).unwrap())
+            .expect("trusted keys");
+        (signing, keys)
+    }
+
+    fn fake_gh(directory: &Path, release: &Path, source: &str) -> crate::github::Gh {
+        let script = directory.join("gh");
+        let body = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             [[ \"$1\" == \"api\" ]] || exit 1\n\
+             case \"$2\" in\n\
+               repos/o/r/releases/tags/v0.1.8) cat \"{}\" ;;\n\
+               repos/o/r/commits/v0.1.8) printf '{{\"sha\":\"{}\"}}\\n' ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            release.display(),
+            source
+        );
+        crate::util::write_executable(&script, &body);
+        crate::github::Gh::new(script.display().to_string(), "o/r")
+    }
+
+    fn descriptor() -> InstallDescriptor {
+        let source = "a".repeat(40);
+        InstallDescriptor {
+            schema: 1,
+            tag: "v0.1.8".to_owned(),
+            version: "0.1.8".to_owned(),
+            build_id: "v0.1.8-deadbeef".to_owned(),
+            source_sha: source,
+            expires: 1,
+            sequence: 10,
+            manual: NamedAsset {
+                name: "zerodeck-v0.1.8-linux-x86_64.tar.gz".to_owned(),
+                digest: "b".repeat(64),
+                size: 20,
+            },
+            managed: NamedAsset {
+                name: "zerodeck-v0.1.8-linux-x86_64.managed.tar.gz".to_owned(),
+                digest: "c".repeat(64),
+                size: 30,
+            },
+            installer: NamedAsset {
+                name: crate::assets::INSTALL.to_owned(),
+                digest: "d".repeat(64),
+                size: 10,
+            },
+            launcher: NamedAsset {
+                name: crate::assets::LAUNCHER.to_owned(),
+                digest: "e".repeat(64),
+                size: 5,
+            },
+            helper: NamedAsset {
+                name: crate::assets::installer("x86_64"),
+                digest: "f".repeat(64),
+                size: 7,
+            },
+        }
+    }
+
+    fn release_document() -> String {
+        serde_json::json!({
+            "id": 1,
+            "tag_name": "v0.1.8",
+            "draft": false,
+            "prerelease": false,
+            "immutable": true,
+            "assets": [
+                {"id": 1, "name": "zerodeck-v0.1.8-linux-x86_64.tar.gz", "size": 20,
+                 "digest": format!("sha256:{}", "b".repeat(64))},
+                {"id": 2, "name": "zerodeck-v0.1.8-linux-x86_64.managed.tar.gz", "size": 30,
+                 "digest": format!("sha256:{}", "c".repeat(64))},
+                {"id": 3, "name": "install.sh", "size": 10,
+                 "digest": format!("sha256:{}", "d".repeat(64))},
+                {"id": 4, "name": "ZeroDeck-Install.desktop", "size": 5,
+                 "digest": format!("sha256:{}", "e".repeat(64))},
+                {"id": 5, "name": "zerodeck-install-linux-x86_64", "size": 7,
+                 "digest": format!("sha256:{}", "f".repeat(64))}
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn refresh_renews_an_authentic_descriptor() {
+        let temp = std::env::temp_dir().join(format!("zerodeck-refresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let (_, trusted) = trusted_keys();
+        let release_path = temp.join("release.json");
+        std::fs::write(&release_path, release_document()).expect("release");
+        let source = "a".repeat(40);
+        let gh = fake_gh(&temp, &release_path, &source);
+        let channels = temp.join("channels");
+        let release_dir = channels.join("releases/v0.1.8");
+        std::fs::create_dir_all(&release_dir).expect("release dir");
+        let descriptor_path = release_dir.join("install-release.json");
+        std::fs::write(
+            &descriptor_path,
+            serde_json::to_vec(&descriptor()).expect("descriptor"),
+        )
+        .expect("descriptor");
+        sign_document(&descriptor_path, &key_path).expect("sign");
+        let options = UpdateChannelsOptions {
+            repository: "o/r".to_owned(),
+            directory: channels,
+            key: key_path,
+            allowlist: temp.join("allowlist.json"),
+            trusted_root: temp.join("trusted-root.json"),
+        };
+        assert!(
+            refresh_descriptors(&gh, &options, &trusted).expect("refresh"),
+            "the expired descriptor must be renewed"
+        );
+        let document = std::fs::read(&descriptor_path).expect("document");
+        let signature = std::fs::read(format!("{}.sig", descriptor_path.display())).expect("sig");
+        crate::signature::verify_detached(&document, &signature, &trusted)
+            .expect("the renewed signature must verify");
+        let renewed: InstallDescriptor = serde_json::from_slice(&document).expect("json");
+        assert!(renewed.sequence > 10);
+        assert!(renewed.expires > 1);
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn refresh_never_renews_a_tampered_descriptor() {
+        let temp = std::env::temp_dir().join(format!("zerodeck-tampered-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let (_, trusted) = trusted_keys();
+        let release_path = temp.join("release.json");
+        std::fs::write(&release_path, release_document()).expect("release");
+        let source = "a".repeat(40);
+        let gh = fake_gh(&temp, &release_path, &source);
+        let channels = temp.join("channels");
+        let release_dir = channels.join("releases/v0.1.8");
+        std::fs::create_dir_all(&release_dir).expect("release dir");
+        let descriptor_path = release_dir.join("install-release.json");
+        std::fs::write(
+            &descriptor_path,
+            serde_json::to_vec(&descriptor()).expect("descriptor"),
+        )
+        .expect("descriptor");
+        sign_document(&descriptor_path, &key_path).expect("sign");
+        let signature_path = std::path::PathBuf::from(format!("{}.sig", descriptor_path.display()));
+        let before_signature = std::fs::read(&signature_path).expect("signature");
+        let mut document = std::fs::read(&descriptor_path).expect("document");
+        document.push(b' ');
+        std::fs::write(&descriptor_path, &document).expect("tampered");
+        let options = UpdateChannelsOptions {
+            repository: "o/r".to_owned(),
+            directory: channels,
+            key: key_path,
+            allowlist: temp.join("allowlist.json"),
+            trusted_root: temp.join("trusted-root.json"),
+        };
+        let error = refresh_descriptors(&gh, &options, &trusted)
+            .expect_err("a tampered descriptor must never be re-signed");
+        assert!(matches!(error, crate::Error::Channel(_)));
+        assert_eq!(
+            std::fs::read(&signature_path).expect("signature"),
+            before_signature,
+            "the old signature must not be replaced"
+        );
+        assert_eq!(
+            std::fs::read(&descriptor_path).expect("document"),
+            document,
+            "the tampered document must not be rewritten"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fresh_documents_must_match_the_immutable_release() {
+        use super::{ChannelDocument, VerifiedRelease, documents_fresh};
+        let temp = std::env::temp_dir().join(format!("zerodeck-fresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let (_, trusted) = trusted_keys();
+        let expected = VerifiedRelease {
+            tag: "v0.1.8".to_owned(),
+            version: "0.1.8".to_owned(),
+            build_id: "v0.1.8-deadbeef".to_owned(),
+            source_sha: "a".repeat(40),
+            managed_name: "zerodeck-v0.1.8-linux-x86_64.managed.tar.gz".to_owned(),
+            managed_digest: "c".repeat(64),
+            managed_size: 30,
+            manual_name: "zerodeck-v0.1.8-linux-x86_64.tar.gz".to_owned(),
+            manual_digest: "b".repeat(64),
+            manual_size: 20,
+            target: "v0.1.8/zerodeck-v0.1.8-linux-x86_64.managed.tar.gz".to_owned(),
+        };
+        let channel_document = ChannelDocument {
+            schema: 1,
+            channel: "stable".to_owned(),
+            sequence: 10,
+            expires: 4_000_000_000,
+            version: expected.version.clone(),
+            digest: expected.managed_digest.clone(),
+            size: expected.managed_size,
+            build_id: expected.build_id.clone(),
+            min_updater: "0.1.0".to_owned(),
+            target: expected.target.clone(),
+        };
+        let install_document = InstallManifestDocument {
+            schema: 1,
+            channel: "stable".to_owned(),
+            sequence: 10,
+            expires: 4_000_000_000,
+            version: expected.version.clone(),
+            build_id: expected.build_id.clone(),
+            tag: expected.tag.clone(),
+            manual: NamedAsset {
+                name: expected.manual_name.clone(),
+                digest: expected.manual_digest.clone(),
+                size: expected.manual_size,
+            },
+            managed: NamedAsset {
+                name: expected.managed_name.clone(),
+                digest: expected.managed_digest.clone(),
+                size: expected.managed_size,
+            },
+        };
+        let channel_path = temp.join("stable.json");
+        let install_path = temp.join("stable-install.json");
+        std::fs::write(
+            &channel_path,
+            serde_json::to_vec(&channel_document).expect("channel"),
+        )
+        .expect("channel");
+        sign_document(&channel_path, &key_path).expect("sign channel");
+        std::fs::write(
+            &install_path,
+            serde_json::to_vec(&install_document).expect("install"),
+        )
+        .expect("install");
+        sign_document(&install_path, &key_path).expect("sign install");
+        assert!(
+            documents_fresh(&temp, "stable", &expected, &trusted, 1_700_000_000).expect("fresh"),
+            "the matching signed documents must be recognized as fresh"
+        );
+        let mut divergent = install_document;
+        divergent.sequence = 9;
+        std::fs::write(
+            &install_path,
+            serde_json::to_vec(&divergent).expect("install"),
+        )
+        .expect("install");
+        sign_document(&install_path, &key_path).expect("sign install");
+        assert!(
+            documents_fresh(&temp, "stable", &expected, &trusted, 1_700_000_000).is_err(),
+            "document and install manifest sequences must agree"
+        );
+        let mut tampered = std::fs::read(&channel_path).expect("channel");
+        tampered.push(b' ');
+        std::fs::write(&channel_path, tampered).expect("tampered");
+        assert!(
+            documents_fresh(&temp, "stable", &expected, &trusted, 1_700_000_000).is_err(),
+            "a tampered document must not be treated as fresh"
+        );
+        std::fs::write(
+            &channel_path,
+            serde_json::to_vec(&channel_document).expect("channel"),
+        )
+        .expect("channel");
+        sign_document(&channel_path, &key_path).expect("sign channel");
+        divergent.sequence = 10;
+        std::fs::write(
+            &install_path,
+            serde_json::to_vec(&divergent).expect("install"),
+        )
+        .expect("install");
+        sign_document(&install_path, &key_path).expect("sign install");
+        let trusted_root = temp.join("trusted-root.json");
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        std::fs::write(
+            &trusted_root,
+            serde_json::json!({
+                "keys": [hex::encode(signing.verifying_key().to_bytes())]
+            })
+            .to_string(),
+        )
+        .expect("trusted root");
+        let verified = verify_channel_directory(&temp, "stable", &trusted_root, Some("v0.1.8"))
+            .expect("signed channel pair");
+        assert_eq!(verified.version, "0.1.8");
+        assert!(
+            verify_channel_directory(&temp, "stable", &trusted_root, Some("v0.2.0")).is_err(),
+            "a different expected tag must fail"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn read_verified_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let temp = std::env::temp_dir().join(format!("zerodeck-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let document = temp.join("document.json");
+        std::fs::write(&document, b"{}").expect("document");
+        let link = temp.join("link.json");
+        symlink(&document, &link).expect("symlink");
+        let (_, trusted) = trusted_keys();
+        assert!(
+            super::read_verified::<serde_json::Value>(&link, &trusted).is_err(),
+            "a symlinked metadata path must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn update_channels_rejects_a_key_outside_the_trusted_root() {
+        let temp = std::env::temp_dir().join(format!("zerodeck-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let trusted_key = temp.join("trusted.pem");
+        let wrong_key = temp.join("wrong.pem");
+        key_seed(&trusted_key, 7);
+        key_seed(&wrong_key, 8);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        std::fs::write(
+            temp.join("trusted-root.json"),
+            serde_json::json!({
+                "keys": [hex::encode(signing.verifying_key().to_bytes())]
+            })
+            .to_string(),
+        )
+        .expect("trusted root");
+        let options = UpdateChannelsOptions {
+            repository: "o/r".to_owned(),
+            directory: temp.join("channels"),
+            key: wrong_key,
+            allowlist: temp.join("missing-allowlist.json"),
+            trusted_root: temp.join("trusted-root.json"),
+        };
+        let error = update_channels(
+            &crate::github::Gh::new("definitely-not-gh", "o/r"),
+            &options,
+        )
+        .expect_err("an untrusted signing key must be rejected before any mutation");
+        assert!(matches!(error, crate::Error::Channel(_)));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn previous_sequence_requires_an_authenticated_manifest() {
+        let temp = std::env::temp_dir().join(format!("zerodeck-sequence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let (_, trusted) = trusted_keys();
+        let channels = temp.join("channels");
+        std::fs::create_dir_all(&channels).expect("channels");
+        let path = channels.join("stable-install.json");
+        let manifest = InstallManifestDocument {
+            schema: 1,
+            channel: "stable".to_owned(),
+            sequence: u64::MAX,
+            expires: 1,
+            version: "0.1.8".to_owned(),
+            build_id: "v0.1.8-deadbeef".to_owned(),
+            tag: "v0.1.8".to_owned(),
+            manual: NamedAsset {
+                name: "zerodeck-v0.1.8-linux-x86_64.tar.gz".to_owned(),
+                digest: "b".repeat(64),
+                size: 20,
+            },
+            managed: NamedAsset {
+                name: "zerodeck-v0.1.8-linux-x86_64.managed.tar.gz".to_owned(),
+                digest: "c".repeat(64),
+                size: 30,
+            },
+        };
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("manifest")).expect("manifest");
+        std::fs::write(format!("{}.sig", path.display()), b"00").expect("bad signature");
+        assert!(
+            previous_sequence(&channels, "stable", &trusted).is_err(),
+            "an unauthenticated sequence must never be trusted"
+        );
+        sign_document(&path, &key_path).expect("sign");
+        assert_eq!(
+            previous_sequence(&channels, "stable", &trusted).expect("authenticated"),
+            Some(u64::MAX)
+        );
+        let _ = std::fs::remove_dir_all(temp);
     }
 }

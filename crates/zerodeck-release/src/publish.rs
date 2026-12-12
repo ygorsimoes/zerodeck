@@ -64,8 +64,8 @@ pub const ASSETS: [&str; 9] = [
 /// Publishes or reconciles one release.
 #[allow(clippy::too_many_lines)]
 pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Error> {
+    crate::tag::ReleaseTag::parse(&options.tag)?;
     let names = asset_names(&options.tag);
-    validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
     let mut changed = options.from_draft;
     let mut release = fetch(gh, options)?;
     assert_tag(&release, &options.tag)?;
@@ -85,13 +85,12 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
     }
 
     if options.from_draft {
+        // Reconcile from the release itself: local leftovers must never become publication input.
         for name in &names {
-            if !options.dist.join(name).is_file() {
-                gh.download_release_asset(&release, name, &options.dist)?;
-            }
+            gh.download_release_asset(&release, name, &options.dist)?;
         }
-        validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
     }
+    validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
 
     if let Some(profile) = &options.profile {
         let source_sha = options
@@ -111,6 +110,7 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
                 &format!("refs/tags/{}", options.tag),
             )?;
         }
+        let source_ref = format!("refs/tags/{}", options.tag);
         provenance::verify_qualification(
             gh,
             &options.dist.join(format!(
@@ -118,8 +118,13 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
                 options.tag
             )),
             &options.tag,
-            &format!("refs/tags/{}", options.tag),
             profile,
+            &provenance::QualificationExpectation {
+                source_sha,
+                source_ref: &source_ref,
+                release_id: Some(options.release_id),
+                release: Some(&release),
+            },
         )?;
     }
 
@@ -178,11 +183,7 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
             "immutable releases were not confirmed by the isolated policy step".to_owned(),
         ));
     }
-    let version = options
-        .tag
-        .strip_prefix('v')
-        .ok_or_else(|| Error::Publish("tag must start with v".to_owned()))?;
-    let is_prerelease = version.contains('-');
+    let is_prerelease = crate::tag::ReleaseTag::parse(&options.tag)?.is_prerelease();
     if is_prerelease != options.prerelease {
         return Err(Error::Publish(format!(
             "{} prerelease flag does not match the tag",
@@ -323,12 +324,42 @@ fn validate_dist(dist: &Path, tag: &str, release_id: u64, names: &[String]) -> R
         .get("assets")
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Publish("candidate.json has no asset table".to_owned()))?;
-    for name in names {
-        if !table.contains_key(name) {
+    let expected_assets: BTreeSet<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != crate::assets::CANDIDATE)
+        .collect();
+    let actual_assets: BTreeSet<&str> = table.keys().map(String::as_str).collect();
+    if expected_assets != actual_assets {
+        return Err(Error::Publish(
+            "candidate.json asset table does not match the release asset set".to_owned(),
+        ));
+    }
+    for name in expected_assets {
+        let expected: AssetRecord = serde_json::from_value(
+            table
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::Publish(format!("candidate.json does not list {name}")))?,
+        )?;
+        let actual = AssetRecord::from_file(&dist.join(name))?;
+        if actual != expected {
             return Err(Error::Publish(format!(
-                "candidate.json does not list {name}"
+                "candidate.json digest or size does not match {name}"
             )));
         }
+    }
+    let expected_checksums: BTreeSet<String> = names
+        .iter()
+        .filter(|name| {
+            name.as_str() != crate::assets::SUMS && name.as_str() != crate::assets::CANDIDATE
+        })
+        .cloned()
+        .collect();
+    if entries != expected_checksums {
+        return Err(Error::Publish(
+            "SHA256SUMS.txt does not list exactly the release assets".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -434,7 +465,6 @@ mod tests {
     use crate::github::Gh;
     use crate::util::sha256_file;
     use std::fmt::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -497,13 +527,7 @@ mod tests {
             writeln!(sums, "{digest}  {name}").expect("write");
         }
         std::fs::write(temp.0.join("SHA256SUMS.txt"), sums).expect("sums");
-        let mut table = serde_json::Map::new();
-        for name in &names {
-            table.insert(
-                name.clone(),
-                serde_json::json!({"size": 1, "sha256": "0".repeat(64)}),
-            );
-        }
+        let table = asset_table(&temp.0, tag).expect("asset table");
         let manifest = serde_json::json!({
             "schema": 1,
             "tag": tag,
@@ -534,6 +558,20 @@ mod tests {
         manifest["releaseId"] = serde_json::json!(2);
         std::fs::write(
             temp.0.join("candidate.json"),
+            serde_json::to_vec(&manifest).expect("candidate"),
+        )
+        .expect("candidate");
+        assert!(validate_dist(&temp.0, tag, 1, &names).is_err());
+
+        let temp = Temp::new("manifest-digest");
+        let names = complete_dist(&temp, tag);
+        let manifest_path = temp.0.join("candidate.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read")).expect("json");
+        manifest["assets"]["ZeroDeck-Install.desktop"]["sha256"] =
+            serde_json::json!("0".repeat(64));
+        std::fs::write(
+            &manifest_path,
             serde_json::to_vec(&manifest).expect("candidate"),
         )
         .expect("candidate");
@@ -579,8 +617,7 @@ esac
             release = release_path.display(),
             assets = assets_dir.display()
         );
-        std::fs::write(&script, script_body).expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&script, &script_body);
         (
             Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
             PublishOptions {
@@ -596,6 +633,81 @@ esac
                 source_sha: None,
             },
         )
+    }
+
+    fn draft_fake_gh(temp: &Temp, tag: &str) -> (Gh, PublishOptions) {
+        let names = asset_names(tag);
+        let assets_dir = temp.0.join("draft-assets");
+        std::fs::create_dir_all(&assets_dir).expect("assets");
+        let mut assets = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let id = index as u64 + 1;
+            std::fs::copy(temp.0.join(name), assets_dir.join(id.to_string())).expect("copy");
+            assets.push(serde_json::json!({"id": id, "name": name}));
+        }
+        let release = serde_json::json!({
+            "id": 1,
+            "tag_name": tag,
+            "draft": true,
+            "prerelease": false,
+            "immutable": false,
+            "upload_url": "https://uploads.github.com/repos/o/r/releases/1/assets{?name,label}",
+            "assets": assets,
+        });
+        let release_path = temp.0.join("draft-release.json");
+        std::fs::write(
+            &release_path,
+            serde_json::to_vec(&release).expect("release"),
+        )
+        .expect("release");
+        let script = temp.0.join("draft-gh");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+endpoint="$2"
+case "$endpoint" in
+  *releases/1) cat "{release}" ;;
+  *releases/assets/*) id="${{endpoint##*/}}"; cat "{assets}/$id" ;;
+  *) exit 1 ;;
+esac
+"#,
+            release = release_path.display(),
+            assets = assets_dir.display()
+        );
+        crate::util::write_executable(&script, &script_body);
+        (
+            Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
+            PublishOptions {
+                repository: "ygorsimoes/zerodeck".to_owned(),
+                release_id: 1,
+                tag: tag.to_owned(),
+                dist: temp.0.join("download"),
+                publish: false,
+                prerelease: false,
+                from_draft: true,
+                body: None,
+                profile: None,
+                source_sha: None,
+            },
+        )
+    }
+
+    #[test]
+    fn from_draft_downloads_the_assets_before_validating_them() {
+        let temp = Temp::new("from-draft");
+        let tag = "v1.2.3";
+        complete_dist(&temp, tag);
+        let (gh, options) = draft_fake_gh(&temp, tag);
+        std::fs::create_dir_all(&options.dist).expect("download dir");
+        let outcome = publish(&gh, &options).expect("download and validate the draft");
+        assert!(!outcome.published);
+        assert!(options.dist.join("candidate.json").is_file());
+        assert!(
+            options
+                .dist
+                .join("zerodeck-v1.2.3-linux-x86_64.tar.gz")
+                .is_file()
+        );
     }
 
     #[test]

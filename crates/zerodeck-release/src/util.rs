@@ -188,18 +188,38 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     write_bytes(path, &bytes)
 }
 
-/// Writes bytes, creating parent directories.
+/// Writes bytes atomically, creating parent directories.
+///
+/// The temporary file lives beside the destination so the final `rename` cannot cross a
+/// filesystem boundary. Replacing the directory entry (instead of truncating it) also means a
+/// symbolic link at the destination is replaced rather than followed.
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if let Some(parent) = path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|source| Error::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| Error::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy());
+    let temporary = parent.join(format!(".{name}.tmp.{}", uuid::Uuid::new_v4()));
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    fs::write(path, bytes).map_err(|source| Error::Io {
+    result.map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -274,8 +294,25 @@ pub fn normalize_markdown(value: &str) -> String {
 }
 
 #[cfg(test)]
+/// Writes an executable test fixture through a temporary file, so a concurrently forked child
+/// can never inherit a still-open write descriptor for the final path (`ETXTBSY`).
+pub(crate) fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temporary = path.with_file_name(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .map_or_else(|| "fixture".into(), |name| name.to_string_lossy()),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&temporary, contents).expect("fake executable");
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    std::fs::rename(&temporary, path).expect("publish fake executable");
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{normalize_markdown, sha256_bytes};
+    use super::{normalize_markdown, sha256_bytes, write_bytes};
 
     #[test]
     fn sha256_matches_a_known_vector() {
@@ -283,6 +320,27 @@ mod tests {
             sha256_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn write_bytes_replaces_a_symlink_without_following_it() {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp");
+        let target = directory.join("target");
+        let link = directory.join("link");
+        std::fs::write(&target, b"original").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        write_bytes(&link, b"replacement").expect("write");
+        assert_eq!(std::fs::read(&target).expect("target"), b"original");
+        assert_eq!(std::fs::read(&link).expect("link"), b"replacement");
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .expect("metadata")
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

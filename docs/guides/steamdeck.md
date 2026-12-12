@@ -108,9 +108,9 @@ alone. The full asset and refusal contract is in the
 Full previews use the same host transaction as an installer upgrade: the anchor controller,
 units and update endpoints are retained under `/home/.zerodeck/previews/`, and `switch back`
 restores the anchor generation, selection and host as one journaled operation. The pinned preview
-keyring is `/etc/zerodeck/preview-root.json`; the official manual archive ships it when the release
-pipeline sets `ZERODECK_PREVIEW_PUBLIC_KEY`, and local development can point
-`ZERODECK_PREVIEW_ROOT` at a copied keyring.
+keyring is `/etc/zerodeck/preview-root.json`; the official manual archive ships it when release
+packaging is configured with `ZERODECK_PREVIEW_PUBLIC_KEY` (an empty value is ignored), and local
+development can point `ZERODECK_PREVIEW_ROOT` at a copied keyring.
 
 The host transaction installs the public command at `/home/.zerodeck/bin/zerodeck`. When the
 installer runs it through `sudo`, it also creates `~/.local/bin/zerodeck` as a link to that root-owned
@@ -209,6 +209,8 @@ Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
 
 The default channel is **Stable**. Beta is the continuous prerelease channel; `testing` remains for
 older installations. Previews are explicit, approved PR builds and are not a sandbox in Full scope.
+Only the manual preview workflow from protected `main` publishes them; it verifies the exact CI
+run/attempt and binds every uploaded archive to the signed descriptor.
 
 ```bash
 # Check only: verifies the signed channel and records the result for the panel.

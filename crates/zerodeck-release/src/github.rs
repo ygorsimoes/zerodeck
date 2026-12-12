@@ -22,6 +22,9 @@ pub struct Asset {
     /// Exact size in bytes.
     #[serde(default)]
     pub size: u64,
+    /// `sha256:<hex>` digest reported by GitHub, when available.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// One GitHub release, draft or published.
@@ -122,7 +125,14 @@ impl Gh {
                 source,
             })?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("HTTP 404") {
+                return Ok(None);
+            }
+            return Err(Error::Release(format!(
+                "gh api {endpoint} failed: {}",
+                stderr.trim()
+            )));
         }
         serde_json::from_slice(&output.stdout)
             .map(Some)
@@ -131,8 +141,27 @@ impl Gh {
 
     /// Lists releases, newest first as returned by GitHub.
     pub fn releases(&self) -> Result<Vec<Release>, Error> {
-        let value = self.api(&format!("repos/{}/releases?per_page=100", self.repo))?;
-        serde_json::from_value(value).map_err(Error::Serialize)
+        let mut releases: Vec<Release> = serde_json::from_value(
+            self.api(&format!("repos/{}/releases?per_page=100", self.repo))?,
+        )
+        .map_err(Error::Serialize)?;
+        while !releases.is_empty() && releases.len().is_multiple_of(100) {
+            let page = releases.len() / 100 + 1;
+            let next: Vec<Release> = serde_json::from_value(self.api(&format!(
+                "repos/{}/releases?per_page=100&page={page}",
+                self.repo
+            ))?)
+            .map_err(Error::Serialize)?;
+            if next.is_empty() {
+                break;
+            }
+            let before = releases.len();
+            releases.extend(next);
+            if releases.len() == before {
+                break;
+            }
+        }
+        Ok(releases)
     }
 
     /// Reads a release by numeric id.
@@ -312,7 +341,14 @@ impl Gh {
                 source,
             })?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("HTTP 404") {
+                return Ok(None);
+            }
+            return Err(Error::Release(format!(
+                "cannot read {name} from the channels branch: {}",
+                stderr.trim()
+            )));
         }
         Ok(Some(output.stdout))
     }
@@ -354,5 +390,38 @@ impl AssetRecord {
                 })?
                 .len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gh;
+
+    fn fake(directory: &std::path::Path, stderr: &str) -> Gh {
+        let script = directory.join(format!("gh-{}", uuid::Uuid::new_v4()));
+        crate::util::write_executable(
+            &script,
+            &format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n"),
+        );
+        Gh::new(script.display().to_string(), "o/r")
+    }
+
+    #[test]
+    fn api_optional_returns_none_only_for_a_missing_resource() {
+        let directory = std::env::temp_dir().join(format!("zerodeck-gh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp");
+        let missing = fake(&directory, "HTTP 404: Not Found");
+        assert!(
+            missing
+                .api_optional("repos/o/r/releases/tags/v1")
+                .expect("missing")
+                .is_none()
+        );
+        let failed = fake(&directory, "dial tcp 127.0.0.1:443: connection refused");
+        assert!(
+            failed.api_optional("repos/o/r/releases/tags/v1").is_err(),
+            "an operational API failure must not look like a missing release"
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -1,4 +1,12 @@
 {
   "schema": 1,
-  "releases": []
+  "releases": [
+    {
+      "tag": "v0.1.8",
+      "sourceSha": "f9b35391c9f9e8ed49eec5f6d44b7af426f91af8",
+      "manualSha256": "731e35b86a9179cd4af8a104856b6f8fd062159e65af631fc1f3abd107bfdc4c",
+      "managedSha256": "d335642de8444c6d227bd7378a14d2105db0bcfe0abaf6d7f6110a0cc91a0977",
+      "profile": "full"
+    }
+  ]
 }

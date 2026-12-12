@@ -560,6 +560,7 @@ fn install_exact(
         &descriptor_path,
         &signature_path,
         &options.keys,
+        &tag,
         now(),
         sequence_floor,
     )?;

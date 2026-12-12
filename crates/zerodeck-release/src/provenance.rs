@@ -108,7 +108,7 @@ pub fn verify_build(
             "releases must be verified from refs/tags/{tag}"
         )));
     }
-    let output = Command::new("gh")
+    let output = Command::new(gh.binary())
         .args([
             "attestation",
             "verify",
@@ -125,7 +125,7 @@ pub fn verify_build(
         ])
         .output()
         .map_err(|source| Error::Command {
-            program: "gh".to_owned(),
+            program: gh.binary().to_owned(),
             source,
         })?;
     if !output.status.success() {
@@ -136,13 +136,27 @@ pub fn verify_build(
     Ok(())
 }
 
+/// Expected identity for a qualification attestation.
+#[derive(Debug, Clone, Copy)]
+pub struct QualificationExpectation<'a> {
+    /// Source commit the release must have been built from.
+    pub source_sha: &'a str,
+    /// Source ref, which must be `refs/tags/<tag>`.
+    pub source_ref: &'a str,
+    /// Release id, when known.
+    pub release_id: Option<u64>,
+    /// Release assets, when known, so their digests can be compared.
+    pub release: Option<&'a crate::github::Release>,
+}
+
 /// Verifies release-qualification/v2 evidence for an artifact.
+#[allow(clippy::too_many_lines)]
 pub fn verify_qualification(
     gh: &Gh,
     file: &Path,
     tag: &str,
-    source_ref: &str,
     profile: &str,
+    expected: &QualificationExpectation<'_>,
 ) -> Result<(), Error> {
     if !file.is_file() {
         return Err(Error::Provenance(format!(
@@ -153,13 +167,14 @@ pub fn verify_qualification(
     if profile != "pr" && profile != "full" {
         return Err(Error::Provenance("profile must be pr or full".to_owned()));
     }
-    if source_ref != format!("refs/tags/{tag}") {
+    crate::tag::ReleaseTag::parse(tag)?;
+    if expected.source_ref != format!("refs/tags/{tag}") {
         return Err(Error::Provenance(format!(
             "qualification evidence must be from refs/tags/{tag}"
         )));
     }
     let digest = sha256_file(file)?;
-    let output = Command::new("gh")
+    let output = Command::new(gh.binary())
         .args([
             "attestation",
             "verify",
@@ -169,7 +184,9 @@ pub fn verify_qualification(
             "--signer-workflow",
             &format!("{}/.github/workflows/qualify-release.yml", gh.repo()),
             "--source-ref",
-            source_ref,
+            expected.source_ref,
+            "--source-digest",
+            expected.source_sha,
             "--predicate-type",
             &QUALIFICATION_PREDICATE_TYPE.replace("{repo}", gh.repo()),
             "--format",
@@ -178,12 +195,22 @@ pub fn verify_qualification(
         ])
         .output()
         .map_err(|source| Error::Command {
-            program: "gh".to_owned(),
+            program: gh.binary().to_owned(),
             source,
         })?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let attestations = format!("/repos/{}/attestations/", gh.repo());
+        if (stderr.contains("HTTP 404") && stderr.contains(&attestations))
+            || stderr.contains("no attestations found")
+        {
+            return Err(Error::QualificationMissing(format!(
+                "no release-qualification/v2 attestation for {tag} ({digest})"
+            )));
+        }
         return Err(Error::Provenance(format!(
-            "no release-qualification/v2 attestation for {tag}"
+            "gh attestation verify failed for {tag}: {}",
+            stderr.trim()
         )));
     }
     let payload: serde_json::Value =
@@ -202,6 +229,90 @@ pub fn verify_qualification(
         return Err(Error::Provenance(
             "qualification attestation is for a different managed digest".to_owned(),
         ));
+    }
+    if predicate.source_sha != expected.source_sha {
+        return Err(Error::Provenance(format!(
+            "qualification attestation names source {}, expected {}",
+            predicate.source_sha, expected.source_sha
+        )));
+    }
+    if predicate.source_ref != expected.source_ref {
+        return Err(Error::Provenance(format!(
+            "qualification attestation names ref {}, expected {}",
+            predicate.source_ref, expected.source_ref
+        )));
+    }
+    if let Some(release_id) = expected.release_id
+        && predicate.release_id != release_id.to_string()
+    {
+        return Err(Error::Provenance(format!(
+            "qualification attestation names release {}, expected {release_id}",
+            predicate.release_id
+        )));
+    }
+    if let Some(release) = expected.release {
+        for (label, digest, name) in [
+            (
+                "manual",
+                &predicate.manual_sha256,
+                crate::assets::manual(tag, "x86_64"),
+            ),
+            (
+                "managed",
+                &predicate.managed_sha256,
+                crate::assets::managed(tag, "x86_64"),
+            ),
+            (
+                "installer",
+                &predicate.installer_sha256,
+                crate::assets::installer("x86_64"),
+            ),
+            (
+                "launcher",
+                &predicate.launcher_sha256,
+                crate::assets::LAUNCHER.to_owned(),
+            ),
+            (
+                "install",
+                &predicate.install_sha256,
+                crate::assets::INSTALL.to_owned(),
+            ),
+            (
+                "host",
+                &predicate.host_sha256,
+                crate::assets::installer("x86_64"),
+            ),
+        ] {
+            let Some(asset) = release.asset(&name) else {
+                return Err(Error::Provenance(format!(
+                    "qualification release has no {label} asset {name}"
+                )));
+            };
+            if let Some(api_digest) = asset.digest.as_deref() {
+                let api_digest = api_digest.strip_prefix("sha256:").unwrap_or(api_digest);
+                if api_digest != digest {
+                    return Err(Error::Provenance(format!(
+                        "qualification {label} digest does not match the release asset"
+                    )));
+                }
+            }
+        }
+        if let Some(recover) = &predicate.recover_sha256 {
+            let name = crate::assets::recover("x86_64");
+            let Some(asset) = release.asset(&name) else {
+                return Err(Error::Provenance(format!(
+                    "qualification release has no recovery asset {name}"
+                )));
+            };
+            if let Some(api_digest) = asset.digest.as_deref() {
+                let api_digest = api_digest.strip_prefix("sha256:").unwrap_or(api_digest);
+                if api_digest != recover {
+                    return Err(Error::Provenance(
+                        "qualification recovery digest does not match the release asset".to_owned(),
+                    ));
+                }
+            }
+        }
     }
     if predicate.profile.as_str() != profile {
         return Err(Error::Provenance(format!(
@@ -224,7 +335,177 @@ fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
 
 #[cfg(test)]
 mod tests {
-    use super::{Allowlist, find_key};
+    use super::{Allowlist, QualificationExpectation, find_key, verify_qualification};
+    use std::path::Path;
+
+    fn fake_gh(directory: &Path, message: &str) -> crate::github::Gh {
+        let script = directory.join("gh");
+        crate::util::write_executable(
+            &script,
+            &format!("#!/usr/bin/env bash\necho '{message}' >&2\nexit 1\n"),
+        );
+        crate::github::Gh::new(script.display().to_string(), "o/r")
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qualification_binds_source_release_and_asset_digests() {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-qualified-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp");
+        let managed = directory.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let managed_digest = crate::util::sha256_file(&managed).expect("managed digest");
+        let tag = "v1.0.0";
+        let predicate = crate::Predicate {
+            schema: crate::PREDICATE_SCHEMA,
+            tag: tag.to_owned(),
+            source_sha: "a".repeat(40),
+            source_ref: format!("refs/tags/{tag}"),
+            release_id: "1".to_owned(),
+            run_id: 1,
+            run_attempt: 1,
+            harness_sha: "b".repeat(40),
+            platform: crate::QUALIFICATION_PLATFORM.to_owned(),
+            suite: crate::QUALIFICATION_SUITE.to_owned(),
+            profile: crate::Profile::Full,
+            scenarios: crate::FULL_SCENARIOS
+                .iter()
+                .map(|scenario| (*scenario).to_owned())
+                .collect(),
+            completed_at: 1,
+            manual_sha256: "a".repeat(64),
+            managed_sha256: managed_digest.clone(),
+            installer_sha256: "a".repeat(64),
+            launcher_sha256: "a".repeat(64),
+            install_sha256: "a".repeat(64),
+            host_sha256: "a".repeat(64),
+            units_sha256: "a".repeat(64),
+            recover_sha256: Some("a".repeat(64)),
+        };
+        let predicate_path = directory.join("predicate.json");
+        std::fs::write(
+            &predicate_path,
+            serde_json::to_vec(&serde_json::json!({"predicate": predicate})).expect("json"),
+        )
+        .expect("predicate");
+        let script = directory.join("gh");
+        crate::util::write_executable(
+            &script,
+            &format!("#!/bin/sh\ncat '{}'\n", predicate_path.display()),
+        );
+        let gh = crate::github::Gh::new(script.display().to_string(), "o/r");
+        let assets = [
+            ("zerodeck-v1.0.0-linux-x86_64.tar.gz", "a".repeat(64)),
+            (
+                "zerodeck-v1.0.0-linux-x86_64.managed.tar.gz",
+                managed_digest.clone(),
+            ),
+            ("zerodeck-install-linux-x86_64", "a".repeat(64)),
+            ("ZeroDeck-Install.desktop", "a".repeat(64)),
+            ("install.sh", "a".repeat(64)),
+            ("zerodeck-recover-linux-x86_64", "a".repeat(64)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, digest))| crate::github::Asset {
+            id: index as u64 + 1,
+            name: name.to_owned(),
+            size: 1,
+            digest: Some(format!("sha256:{digest}")),
+        })
+        .collect::<Vec<_>>();
+        let release = crate::github::Release {
+            id: 1,
+            tag_name: tag.to_owned(),
+            draft: false,
+            prerelease: false,
+            immutable: true,
+            target_commitish: String::new(),
+            body: String::new(),
+            upload_url: String::new(),
+            assets,
+        };
+        let source_sha = "a".repeat(40);
+        let expectation = QualificationExpectation {
+            source_sha: &source_sha,
+            source_ref: "refs/tags/v1.0.0",
+            release_id: Some(1),
+            release: Some(&release),
+        };
+        verify_qualification(&gh, &managed, tag, "full", &expectation).expect("valid predicate");
+        let mut tampered = release.clone();
+        for asset in &mut tampered.assets {
+            if asset.name == "zerodeck-install-linux-x86_64" {
+                asset.digest = Some(format!("sha256:{}", "b".repeat(64)));
+            }
+        }
+        let tampered_expectation = QualificationExpectation {
+            release: Some(&tampered),
+            ..expectation
+        };
+        assert!(
+            verify_qualification(&gh, &managed, tag, "full", &tampered_expectation).is_err(),
+            "a release asset with a different digest must not be qualified"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn missing_qualification_is_a_policy_skip_not_an_operational_error() {
+        let temp =
+            std::env::temp_dir().join(format!("zerodeck-qualification-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let managed = temp.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let gh = fake_gh(
+            &temp,
+            "Error: HTTP 404: Not Found (https://api.github.com/repos/o/r/attestations/sha256:x)",
+        );
+        let error = verify_qualification(
+            &gh,
+            &managed,
+            "v1.0.0",
+            "full",
+            &QualificationExpectation {
+                source_sha: &"a".repeat(40),
+                source_ref: "refs/tags/v1.0.0",
+                release_id: None,
+                release: None,
+            },
+        )
+        .expect_err("missing evidence");
+        assert!(matches!(error, crate::Error::QualificationMissing(_)));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn qualification_command_failures_are_operational_errors() {
+        let temp =
+            std::env::temp_dir().join(format!("zerodeck-qualification-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let managed = temp.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let gh = fake_gh(
+            &temp,
+            "Error: dial tcp 127.0.0.1:443: connect: connection refused",
+        );
+        let error = verify_qualification(
+            &gh,
+            &managed,
+            "v1.0.0",
+            "full",
+            &QualificationExpectation {
+                source_sha: &"a".repeat(40),
+                source_ref: "refs/tags/v1.0.0",
+                release_id: None,
+                release: None,
+            },
+        )
+        .expect_err("operational failure");
+        assert!(matches!(error, crate::Error::Provenance(_)));
+        let _ = std::fs::remove_dir_all(temp);
+    }
 
     #[test]
     fn allowlist_requires_every_identity_field() {

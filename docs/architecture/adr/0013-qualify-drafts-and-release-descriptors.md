@@ -17,8 +17,8 @@ soon as Stable advanced to another tag.
   attestation, runs the same Docker lifecycle scenarios, and attests the
   `release-qualification/v2` predicate on the candidate digest. Historical baselines come from
   published immutable releases with v2 evidence or an explicit allowlist entry.
-- Only after qualification succeeds does the publication job download the same `dist/` artifact,
-  re-verify it against the draft, and publish the immutable release. A failed, cancelled or missing
+- Only after qualification succeeds does the publication job re-download the draft bytes, re-verify
+  them against the attested candidate, and publish the immutable release. A failed, cancelled or missing
   required gate leaves the candidate as a draft. A `--from-draft` reconciliation re-downloads every
   release asset before validating the local set, so leftover files cannot become publication input;
   `candidate.json` records every asset except itself, so its integrity comes from the build

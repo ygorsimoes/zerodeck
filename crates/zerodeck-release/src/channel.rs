@@ -1272,9 +1272,11 @@ mod tests {
             release.display(),
             source
         );
-        std::fs::write(&script, body).expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        let temporary = directory.join("gh.tmp");
+        std::fs::write(&temporary, body).expect("fake gh");
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
             .expect("fake gh executable");
+        std::fs::rename(&temporary, &script).expect("publish fake gh");
         crate::github::Gh::new(script.display().to_string(), "o/r")
     }
 

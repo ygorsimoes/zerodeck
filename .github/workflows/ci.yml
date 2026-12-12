@@ -32,10 +32,6 @@ defaults:
 
 env:
   CARGO_INCREMENTAL: "0"
-  # Host directories (cached by actions/cache) that compose mounts instead of its named volumes.
-  ZERODECK_CARGO_HOME: ./.ci-cache/cargo-home
-  ZERODECK_CARGO_TARGET: ./.ci-cache/target
-  ZERODECK_FUZZ_TARGET: ./.ci-cache/fuzz-target
 
 jobs:
   rust:
@@ -61,6 +57,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-image
+      - name: Verify the dev-image cache contract
+        run: |
+          set -euo pipefail
+          for directory in \
+            "${ZERODECK_CARGO_HOME}" \
+            "${ZERODECK_CARGO_TARGET}" \
+            "${ZERODECK_FUZZ_TARGET}"; do
+            test -d "${directory}"
+            test -w "${directory}"
+          done
       - name: cargo deny check
         run: just deny
 

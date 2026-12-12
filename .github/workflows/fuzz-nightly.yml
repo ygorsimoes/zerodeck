@@ -21,10 +21,6 @@ defaults:
 
 env:
   CARGO_INCREMENTAL: "0"
-  # Host directories (cached by actions/cache) that compose mounts instead of its named volumes.
-  ZERODECK_CARGO_HOME: ./.ci-cache/cargo-home
-  ZERODECK_CARGO_TARGET: ./.ci-cache/target
-  ZERODECK_FUZZ_TARGET: ./.ci-cache/fuzz-target
 
 jobs:
   fuzz-nightly:

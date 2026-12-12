@@ -25,10 +25,31 @@ runs:
       shell: bash
       run: |
         # Created here (owned by the runner user) before compose bind-mounts them; Docker would
-        # otherwise create them as root and the unprivileged dev user could not write.
-        mkdir -p "${ZERODECK_CARGO_HOME}" "${ZERODECK_CARGO_TARGET}" "${ZERODECK_FUZZ_TARGET}"
-        echo "uid=$(id -u)" >> "${GITHUB_OUTPUT}"
-        echo "gid=$(id -g)" >> "${GITHUB_OUTPUT}"
+        # otherwise create them as root and the unprivileged dev user could not write. The action
+        # owns the paths so callers do not need to know how compose organizes the Cargo caches.
+        set -euo pipefail
+        cargo_home="${GITHUB_WORKSPACE}/.ci-cache/cargo-home"
+        cargo_target="${GITHUB_WORKSPACE}/.ci-cache/target"
+        fuzz_target="${GITHUB_WORKSPACE}/.ci-cache/fuzz-target"
+        mkdir -p "${cargo_home}" "${cargo_target}" "${fuzz_target}"
+        for directory in "${cargo_home}" "${cargo_target}" "${fuzz_target}"; do
+          [[ -d "${directory}" && -w "${directory}" ]] || {
+            echo "dev-image: cache directory is not writable: ${directory}" >&2
+            exit 1
+          }
+        done
+        {
+          echo "ZERODECK_CARGO_HOME=${cargo_home}"
+          echo "ZERODECK_CARGO_TARGET=${cargo_target}"
+          echo "ZERODECK_FUZZ_TARGET=${fuzz_target}"
+        } >>"${GITHUB_ENV}"
+        {
+          echo "cargo_home=${cargo_home}"
+          echo "cargo_target=${cargo_target}"
+          echo "fuzz_target=${fuzz_target}"
+          echo "uid=$(id -u)"
+          echo "gid=$(id -g)"
+        } >>"${GITHUB_OUTPUT}"
 
     - name: Resolve build cache scopes
       id: cache
@@ -51,9 +72,9 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          ${{ env.ZERODECK_CARGO_HOME }}
-          ${{ env.ZERODECK_CARGO_TARGET }}
-          ${{ env.ZERODECK_FUZZ_TARGET }}
+          ${{ steps.prep.outputs.cargo_home }}
+          ${{ steps.prep.outputs.cargo_target }}
+          ${{ steps.prep.outputs.fuzz_target }}
         key: cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}
         restore-keys: |
           cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-

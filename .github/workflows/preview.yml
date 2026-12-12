@@ -283,14 +283,29 @@ jobs:
             --recover preview-assets/zerodeck-recover-linux-x86_64 \
             --output dist/preview-descriptor.json)
           just preview-prepare "${key}" "${args[@]}"
-      - name: Validate the preview descriptor scope
+      - name: Validate the preview descriptor identity and scope
         env:
+          PR: ${{ inputs.pr }}
           SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          actual="$(jq -r .scope dist/preview-descriptor.json)"
-          [[ "${actual}" == "${SCOPE}" ]] || {
-            echo "preview descriptor scope is ${actual}, requested ${SCOPE}" >&2
+          jq -e --argjson pr "${PR}" --arg head "${PR_HEAD_SHA}" \
+            --arg tested "${TESTED_SHA}" --arg base "${TESTED_BASE_SHA}" \
+            --argjson run "${RUN_ID}" --argjson attempt "${RUN_ATTEMPT}" \
+            --argjson artifact "${ARTIFACT_ID}" --arg scope "${SCOPE}" \
+            --arg version "${PREVIEW_VERSION}" --arg build "${PREVIEW_BUILD}" \
+            '.pr == $pr
+             and .head_sha == $head
+             and .tested_sha == $tested
+             and .base_sha == $base
+             and .run_id == $run
+             and .run_attempt == $attempt
+             and .artifact_id == $artifact
+             and .scope == $scope
+             and .version == $version
+             and .build_id == $build' \
+            dist/preview-descriptor.json >/dev/null || {
+            echo "preview descriptor does not match the requested PR, run, artifact or scope" >&2
             exit 1
           }
       - name: Fetch the current signed preview index

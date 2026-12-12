@@ -130,6 +130,10 @@ jobs:
             echo "qualification evidence must be produced from refs/tags/${TAG}, not ${GITHUB_REF}" >&2
             exit 1
           }
+          if [[ -n "${SOURCE_REF}" && "${SOURCE_REF}" != "refs/tags/${TAG}" ]]; then
+            echo "qualification source ref ${SOURCE_REF} is not refs/tags/${TAG}" >&2
+            exit 1
+          fi
           mkdir -p dist
           if [[ -n "${RELEASE_ID}" ]]; then
             gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" >"${RUNNER_TEMP}/release.json"

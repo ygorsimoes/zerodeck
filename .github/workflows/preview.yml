@@ -114,6 +114,7 @@ jobs:
           run="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
           jq -e --arg repo "${REPO}" --arg branch "${PR_HEAD_REF}" --argjson pr "${PR}" \
             '.head_repository.full_name == $repo
+             and .path == ".github/workflows/ci.yml"
              and .event == "pull_request"
              and .status == "completed"
              and .conclusion == "success"
@@ -139,6 +140,7 @@ jobs:
           fi
           run_attempt="$(jq -r .run_attempt <<<"${run}")"
           run_number="$(jq -r .run_number <<<"${run}")"
+          run_started_at="$(jq -r .run_started_at <<<"${run}")"
           # CI uploads ci-package with 14-day retention. The artifact must still be unexpired; a
           # repo-wide retention API read needs administration scope and is not required here.
 
@@ -152,11 +154,12 @@ jobs:
             exit 1
           }
           artifacts="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100")"
-          jq -e --argjson id "${artifact_id}" \
+          jq -e --argjson id "${artifact_id}" --arg started "${run_started_at}" \
             '.artifacts[] | select(
               .id == $id
               and .name == "ci-package"
               and .expired == false
+              and (.created_at | fromdateiso8601) >= ($started | fromdateiso8601)
               and (.expires_at | length > 0)
               and (((.expires_at | fromdateiso8601) - (.created_at | fromdateiso8601)) >= (14 * 86400 - 3600))
             )' <<<"${artifacts}" >/dev/null || {
@@ -167,6 +170,7 @@ jobs:
             echo "RUN_ID=${run_id}"
             echo "RUN_ATTEMPT=${run_attempt}"
             echo "RUN_NUMBER=${run_number}"
+            echo "RUN_STARTED_AT=${run_started_at}"
             echo "ARTIFACT_ID=${artifact_id}"
           } >>"${GITHUB_ENV}"
       - name: Download only the retained CI artifact
@@ -195,22 +199,43 @@ jobs:
             echo "artifact build id has no tested merge commit: ${build_id}" >&2
             exit 1
           }
+          tested_base="${PR_BASE_SHA}"
+          if [[ "${tested_sha}" != "${PR_HEAD_SHA}" ]]; then
+            commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tested_sha}")"
+            jq -e --arg head "${PR_HEAD_SHA}" \
+              '.parents | any(.sha == $head)' <<<"${commit}" >/dev/null || {
+              echo "tested merge commit ${tested_sha} has no parent ${PR_HEAD_SHA}" >&2
+              exit 1
+            }
+            tested_base="$(jq -r --arg head "${PR_HEAD_SHA}" \
+              '.parents[] | select(.sha != $head) | .sha' <<<"${commit}")"
+            [[ "${tested_base}" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "tested merge commit ${tested_sha} has an invalid base parent" >&2
+              exit 1
+            }
+          fi
           {
             echo "MANAGED_ASSET=${managed}"
             echo "MANUAL_ASSET=${manual}"
             echo "PREVIEW_VERSION=${version}"
             echo "PREVIEW_BUILD=${build_id}"
             echo "TESTED_SHA=${tested_sha}"
+            echo "TESTED_BASE_SHA=${tested_base}"
           } >>"${GITHUB_ENV}"
       - name: Reuse an existing preview descriptor
         run: |
           set -euo pipefail
           tag="preview-pr-${{ inputs.pr }}-run-${RUN_ID}-attempt-${RUN_ATTEMPT}"
           mkdir -p dist
-          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" >/dev/null 2>dist/release.err; then
-            if gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" \
-              --pattern preview-descriptor.json --pattern preview-descriptor.json.sig \
-              --dir dist --clobber >/dev/null 2>&1; then
+          if release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" 2>dist/release.err)"; then
+            if jq -e '[.assets[].name] | (index("preview-descriptor.json") != null and index("preview-descriptor.json.sig") != null)' \
+              <<<"${release_json}" >/dev/null; then
+              gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" \
+                --pattern preview-descriptor.json --pattern preview-descriptor.json.sig \
+                --dir dist --clobber >/dev/null || {
+                echo "cannot recover the existing preview descriptor for ${tag}" >&2
+                exit 1
+              }
               echo "PREVIEW_REUSE=1" >>"${GITHUB_ENV}"
             fi
           else
@@ -250,7 +275,7 @@ jobs:
           set -euo pipefail
           key="${RUNNER_TEMP}/preview-signing-key.pem"
           args=(--pr "${PR}" --head-sha "${PR_HEAD_SHA}" \
-            --tested-sha "${TESTED_SHA}" --base-sha "${PR_BASE_SHA}" \
+            --tested-sha "${TESTED_SHA}" --base-sha "${TESTED_BASE_SHA}" \
             --run-id "${RUN_ID}" --run-attempt "${RUN_ATTEMPT}" --artifact-id "${ARTIFACT_ID}" \
             --scope "${SCOPE}" --version "${PREVIEW_VERSION}" --build-id "${PREVIEW_BUILD}" \
             --managed "${MANAGED_ASSET}" --manual "${MANUAL_ASSET}" \
@@ -258,6 +283,16 @@ jobs:
             --recover preview-assets/zerodeck-recover-linux-x86_64 \
             --output dist/preview-descriptor.json)
           just preview-prepare "${key}" "${args[@]}"
+      - name: Validate the preview descriptor scope
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          actual="$(jq -r .scope dist/preview-descriptor.json)"
+          [[ "${actual}" == "${SCOPE}" ]] || {
+            echo "preview descriptor scope is ${actual}, requested ${SCOPE}" >&2
+            exit 1
+          }
       - name: Fetch the current signed preview index
         run: |
           set -euo pipefail

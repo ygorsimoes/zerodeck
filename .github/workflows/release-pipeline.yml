@@ -394,7 +394,7 @@ jobs:
     # and never promotes the channels even though publish itself succeeded.
     if: always() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     permissions:
       contents: write
       actions: write
@@ -429,7 +429,7 @@ jobs:
           }
           # The dispatch response can arrive before the new run is queryable, and a first
           # `gh run watch` may then fail with a transient 404. Poll the run by ID first.
-          for attempt in $(seq 1 1020); do
+          for attempt in $(seq 1 720); do
             run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" 2>/dev/null || true)"
             if [[ -n "${run_json}" ]]; then
               read -r status conclusion < <(python3 -c \
@@ -443,11 +443,11 @@ jobs:
                 break
               fi
             fi
-            if [[ "${attempt}" -eq 1020 ]]; then
+            if [[ "${attempt}" -eq 720 ]]; then
               echo "channels run ${run_id} did not complete" >&2
               exit 1
             fi
-            sleep 2
+            sleep 5
           done
 
   aliases:

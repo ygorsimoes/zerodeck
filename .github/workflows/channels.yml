@@ -84,6 +84,15 @@ jobs:
           just release verify-channel --repo "${GITHUB_REPOSITORY}" \
             --channel stable --directory channels --expected-tag "${EXPECTED}"
 
+      - name: Verify the signed channels before publishing
+        run: |
+          set -euo pipefail
+          just release verify-channel --channel stable --directory channels
+          just release verify-channel --channel testing --directory channels
+          if [[ -f channels/beta.json ]]; then
+            just release verify-channel --channel beta --directory channels
+          fi
+
       - name: Publish the channels branch
         run: |
           set -euo pipefail
@@ -98,10 +107,16 @@ jobs:
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:channels
 
       - name: Verify the published signed channels
-        if: inputs.expected_stable_tag != ''
         env:
           EXPECTED: ${{ inputs.expected_stable_tag }}
         run: |
           set -euo pipefail
+          args=(--channel stable --directory channels --remote)
+          [[ -z "${EXPECTED}" ]] || args+=(--expected-tag "${EXPECTED}")
+          just release verify-channel --repo "${GITHUB_REPOSITORY}" "${args[@]}"
           just release verify-channel --repo "${GITHUB_REPOSITORY}" \
-            --channel stable --directory channels --expected-tag "${EXPECTED}"
+            --channel testing --directory channels --remote
+          if [[ -f channels/beta.json ]]; then
+            just release verify-channel --repo "${GITHUB_REPOSITORY}" \
+              --channel beta --directory channels --remote
+          fi

@@ -266,6 +266,7 @@ pub fn verify_descriptor_with_key(
         || descriptor.size == 0
         || descriptor.expires <= now
         || descriptor.build_id.is_empty()
+        || semver::Version::parse(&descriptor.version).is_err()
     {
         return Err(Error::Preview(
             "preview descriptor identity is incomplete".to_owned(),

@@ -2,12 +2,12 @@ name: Channels
 
 # Publishes the signed `stable`, `beta` and `testing` channel documents that `zerodeckctl update`
 # follows.
-# Fully automatic: the Qualify Release workflow dispatches this after the Docker lifecycle scenarios
-# pass, and a daily run both catches anything missed and re-signs a channel before its document
-# expires. Signing happens only here, in the
-# `release-signing` environment (restricted to protected branches); the private key never leaves it.
-# The documents live on the unprotected `channels` branch, so a push there cannot forge a channel
-# without the key.
+# Automatic: the release pipeline dispatches this from main after publishing, and the Qualify Release
+# workflow dispatches it after manually qualifying an already-published release. A daily run both
+# catches anything missed and re-signs a channel before its document expires. Signing happens only
+# here, in the `release-signing` environment (restricted to protected main); the private key never
+# leaves it. The documents live on the unprotected `channels` branch, so a push there cannot forge a
+# channel without the key.
 
 on:
   schedule:

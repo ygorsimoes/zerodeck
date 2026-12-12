@@ -43,7 +43,9 @@ from a reviewed `main` commit:
    isolated immutable-release policy check, and deletes a mutable release rather than leaving
    mutable bytes public. A `--from-draft` reconciliation downloads the draft assets before
    validating them. `candidate.json` records every release asset except itself; its own integrity is
-   covered by the build attestation, avoiding a circular self-reference.
+   covered by the build attestation, avoiding a circular self-reference. Every authenticated
+   `candidate.json` asset record (SHA-256 and size) is compared with the local bytes, and
+   `SHA256SUMS.txt` must list exactly the release assets.
 7. `channels` re-signs Stable, Beta and the compatibility Testing document from immutable release
    history, then the final job re-checks the requested operation's postconditions.
 
@@ -110,11 +112,14 @@ dev container; it never enters the workspace.
 The workflow refuses to sign unless the private key's public half is present in
 `trusted-root.json`. The final channel check (`zerodeck-release verify-channel`) authenticates both
 the channel document and its install manifest, and requires their sequence, expiry, version, build
-identity, managed digest/size and target to agree. The release-pipeline `verify` job performs the
-same authenticated check against the published `channels` branch. Metadata paths and their
-signatures must be regular files; symbolic links in the untrusted checkout are rejected. Release
-discovery follows GitHub pagination, so a growing preview history cannot push Stable or Beta out of
-the first page.
+identity, managed digest/size and target to agree. It is run before publishing and again against the
+published `channels` branch after the push; the release-pipeline `verify` job performs the same
+authenticated check. Qualification verification passes the expected source digest to the attestation
+verifier and compares the predicate's source SHA/ref, release id, manual/installer/launcher/install/
+host/recovery digests against the release assets, so valid evidence for another release is rejected.
+Metadata paths and their signatures must be regular files; symbolic links in the untrusted checkout
+are rejected. Release discovery follows GitHub pagination, so a growing preview history cannot push
+Stable or Beta out of the first page.
 
 Each document carries a never-decreasing `sequence` and an expiry. A document whose selected release
 and expiry are still current is left untouched, so an unchanged daily run does not create a commit.
@@ -200,10 +205,13 @@ It downloads only that artifact, builds a schema 2 descriptor (`managed` for Man
 dedicated preview key in the `release-preview` environment. The key is written to `RUNNER_TEMP` and
 mounted read-only into the dev container; it never enters the workspace or `dist/`. The workflow
 derives the key's public half and requires it to equal `PREVIEW_PUBLIC_KEY`, and requires the
-`lifecycle` CI job as well as the core jobs. The CI run's `head_sha` must equal the current PR head;
-`tested_sha` is derived from the artifact's `ci-<run>-<sha>` build id, never from a comparison
-against the synthetic `refs/pull/<n>/merge` commit. It creates one
-immutable prerelease tagged
+`lifecycle` CI job as well as the core jobs. The CI run must be the official `ci.yml` pull-request
+run, its `head_sha` must equal the current PR head, and the selected artifact must have been created
+after the current attempt started. `tested_sha` is derived from the artifact's
+`ci-<run>-<sha>` build id; a merge commit must have the approved head as one parent, and the other
+parent becomes the descriptor's `base_sha`. The workflow never compares the PR head with the
+synthetic `refs/pull/<n>/merge` commit. A reused descriptor must match the requested scope. It
+creates one immutable prerelease tagged
 `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
 release exists but is not selectable. Re-running the same build is idempotent: it reuses the

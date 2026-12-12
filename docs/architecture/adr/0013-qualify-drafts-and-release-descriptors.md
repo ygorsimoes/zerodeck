@@ -22,6 +22,10 @@ soon as Stable advanced to another tag.
   required gate leaves the candidate as a draft. A `--from-draft` reconciliation downloads every
   missing draft asset before validating the local set; `candidate.json` records every asset except
   itself, so its integrity comes from the build attestation rather than a circular self-reference.
+  The publisher compares every authenticated manifest record (SHA-256 and size) with the local file
+  and requires `SHA256SUMS.txt` to list exactly the release assets. Qualification verification
+  passes the expected source digest and compares the predicate's source SHA/ref, release id and
+  asset digests with the release assets.
 - A reusable `Channels` workflow performs signing and promotion after publication. The release
   workflow passes the expected Stable tag and fails unless the signed `stable.json` selects it, so a
   green release run means promotion was verified, not merely dispatched.

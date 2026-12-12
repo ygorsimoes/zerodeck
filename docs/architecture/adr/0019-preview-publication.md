@@ -17,12 +17,15 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
 - `.github/workflows/preview.yml` is the only publisher. It validates an approved same-repository
   PR, the exact successful CI run/attempt/tested merge and the retained 14-day artifact, creates an
   immutable prerelease, and updates the signed index last. It never executes PR code with secrets.
-  The run's `head_sha` must be the current PR head; `tested_sha` comes from the artifact's
-  `ci-<run>-<sha>` build id, never from a comparison with the synthetic `refs/pull/<n>/merge` ref.
-  The `lifecycle` job is required alongside the core CI jobs. The preview key is written to the
-  runner temp directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted
-  read-only into the pinned dev container; it never enters the workspace or `dist/`. Preview and
-  Channels runs share one concurrency group because both write the unprotected `channels` branch.
+  The run must be the official `ci.yml` pull-request run and its `head_sha` must be the current PR
+  head; the selected artifact must be created after the current attempt started. `tested_sha` comes
+  from the artifact's `ci-<run>-<sha>` build id, never from a comparison with the synthetic
+  `refs/pull/<n>/merge` ref. A merge commit must have the approved head as a parent, and the other
+  parent becomes the descriptor's base. The `lifecycle` job is required alongside the core CI jobs.
+  A reused descriptor must match the requested scope. The preview key is written to the runner temp
+  directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the
+  pinned dev container; it never enters the workspace or `dist/`. Preview and Channels runs share
+  one concurrency group because both write the unprotected `channels` branch.
 - Before merging, the publisher verifies the existing signed index and descriptor with the preview
   key, preserves revocations, derives the next sequence from the verified document, and re-hashes
   every downloaded asset. A missing or invalid old signature is a hard failure, never an unsigned

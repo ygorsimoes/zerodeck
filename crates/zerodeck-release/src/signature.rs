@@ -1,6 +1,10 @@
 //! Detached Ed25519 signatures and pinned trusted roots shared by release documents.
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use std::path::Path;
+
+use base64::Engine as _;
+use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::Deserialize;
 
 use crate::Error;
@@ -27,6 +31,31 @@ pub(crate) fn keys_from_document(document: &[u8]) -> Result<Vec<VerifyingKey>, E
                 .map_err(|error| Error::Channel(format!("invalid trusted key: {error}")))
         })
         .collect()
+}
+
+/// Reads a PKCS#8 PEM Ed25519 private key.
+pub(crate) fn read_signing_key(path: &Path) -> Result<SigningKey, Error> {
+    let pem = std::fs::read_to_string(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let der = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<String>();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(der)
+        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
+    SigningKey::from_pkcs8_der(&der)
+        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))
+}
+
+/// Whether the private key's public half is one of the pinned keys.
+pub(crate) fn key_is_trusted(key: &SigningKey, trusted: &[VerifyingKey]) -> bool {
+    let public = key.verifying_key().to_bytes();
+    trusted
+        .iter()
+        .any(|candidate| candidate.to_bytes() == public)
 }
 
 /// Verifies a detached signature over the exact document bytes with any trusted key.

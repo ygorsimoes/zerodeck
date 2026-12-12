@@ -22,7 +22,8 @@ pub use assets::{
 pub use channel::{
     ChannelDocument, InstallDescriptor, InstallManifestDocument, NamedAsset, SignOptions,
     SignOutcome, UpdateChannelsOptions, UpdateChannelsOutcome, read_descriptor, select_beta,
-    select_stable, select_testing, sign_release, update_channels,
+    select_stable, select_testing, sign_release, update_channels, verify_channel_directory,
+    verify_channel_remote,
 };
 pub use github::{Asset, Gh, Release};
 pub use package::{PackageMode, PackageOptions, PackageOutcome, package};

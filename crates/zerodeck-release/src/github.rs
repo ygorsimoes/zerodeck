@@ -22,6 +22,9 @@ pub struct Asset {
     /// Exact size in bytes.
     #[serde(default)]
     pub size: u64,
+    /// `sha256:<hex>` digest reported by GitHub, when available.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// One GitHub release, draft or published.
@@ -131,8 +134,27 @@ impl Gh {
 
     /// Lists releases, newest first as returned by GitHub.
     pub fn releases(&self) -> Result<Vec<Release>, Error> {
-        let value = self.api(&format!("repos/{}/releases?per_page=100", self.repo))?;
-        serde_json::from_value(value).map_err(Error::Serialize)
+        let mut releases: Vec<Release> = serde_json::from_value(
+            self.api(&format!("repos/{}/releases?per_page=100", self.repo))?,
+        )
+        .map_err(Error::Serialize)?;
+        while !releases.is_empty() && releases.len().is_multiple_of(100) {
+            let page = releases.len() / 100 + 1;
+            let next: Vec<Release> = serde_json::from_value(self.api(&format!(
+                "repos/{}/releases?per_page=100&page={page}",
+                self.repo
+            ))?)
+            .map_err(Error::Serialize)?;
+            if next.is_empty() {
+                break;
+            }
+            let before = releases.len();
+            releases.extend(next);
+            if releases.len() == before {
+                break;
+            }
+        }
+        Ok(releases)
     }
 
     /// Reads a release by numeric id.
@@ -312,7 +334,14 @@ impl Gh {
                 source,
             })?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("HTTP 404") {
+                return Ok(None);
+            }
+            return Err(Error::Release(format!(
+                "cannot read {name} from the channels branch: {}",
+                stderr.trim()
+            )));
         }
         Ok(Some(output.stdout))
     }

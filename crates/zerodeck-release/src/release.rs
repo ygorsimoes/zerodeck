@@ -1078,7 +1078,7 @@ pub fn compute_plan(
         } else {
             latest_release(&published, false)
         };
-        let selected = channel_tag(gh, channel)?;
+        let selected = channel_tag(gh, channel, root)?;
         if let (Some(latest), Some(selected)) = (latest_channel, selected)
             && latest.tag_name != selected
         {
@@ -1186,32 +1186,26 @@ fn draft_source(gh: &Gh, draft: &Release, root: &Path) -> Result<Option<String>,
     Ok(None)
 }
 
-fn channel_tag(gh: &Gh, channel: &str) -> Result<Option<String>, Error> {
+fn channel_tag(gh: &Gh, channel: &str, root: &Path) -> Result<Option<String>, Error> {
     let name = if channel == "testing" {
         "testing"
     } else {
         channel
     };
-    let Some(bytes) = gh.channel_contents(&format!("{name}.json"))? else {
+    let trusted_root = root.join("deploy/update/trusted-root.json");
+    let Some(document) = crate::channel::verify_channel_remote(gh, name, &trusted_root, None)?
+    else {
         return Ok(None);
     };
-    let document: Value = serde_json::from_slice(&bytes)?;
-    if let Some(target) = document.get("target").and_then(Value::as_str)
-        && let Some(candidate) = target.split('/').next()
-        && ReleaseTag::parse(candidate).is_ok()
-    {
-        return Ok(Some(candidate.to_owned()));
-    }
-    if let Some(version) = document.get("version").and_then(Value::as_str) {
-        let candidate = format!("v{}", version.trim_start_matches('v'));
-        if ReleaseTag::parse(&candidate).is_ok() {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(document
-        .get("tag")
-        .and_then(Value::as_str)
-        .map(str::to_owned))
+    let candidate = document
+        .target
+        .split('/')
+        .next()
+        .filter(|candidate| ReleaseTag::parse(candidate).is_ok())
+        .ok_or_else(|| {
+            Error::Release(format!("the {name} channel document has an invalid target"))
+        })?;
+    Ok(Some(candidate.to_owned()))
 }
 
 fn cargo_version(root: &Path, reference: &str) -> Result<String, Error> {
@@ -1585,6 +1579,7 @@ pub fn verify_postconditions(
     tag: &str,
     release_id: u64,
     channel: &str,
+    root: &Path,
 ) -> Result<(), Error> {
     let release = gh
         .release(release_id)?
@@ -1608,7 +1603,7 @@ pub fn verify_postconditions(
         }
     }
     if matches!(operation, "release" | "publish")
-        && channel_tag(gh, channel)?.as_deref() != Some(tag)
+        && channel_tag(gh, channel, root)?.as_deref() != Some(tag)
     {
         return Err(Error::Release(format!(
             "the {channel} channel does not select {tag}"
@@ -1826,6 +1821,105 @@ esac
         Gh::new(path.display().to_string(), "ygorsimoes/zerodeck")
     }
 
+    fn signed_channel_gh(temp: &Temp, release: &str, channel: &str, tag: &str) -> Gh {
+        use base64::Engine as _;
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        let key_path = temp.0.join("channel-key.pem");
+        let der = signing.to_pkcs8_der().expect("der");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        std::fs::write(&key_path, pem).expect("key");
+        std::fs::create_dir_all(temp.0.join("deploy/update")).expect("trusted root dir");
+        std::fs::write(
+            temp.0.join("deploy/update/trusted-root.json"),
+            serde_json::json!({
+                "keys": [hex::encode(signing.verifying_key().to_bytes())]
+            })
+            .to_string(),
+        )
+        .expect("trusted root");
+        let version = tag.trim_start_matches('v');
+        let build_id = format!("{tag}-deadbeef");
+        let managed_name = format!("zerodeck-{tag}-linux-x86_64.managed.tar.gz");
+        let manual_name = format!("zerodeck-{tag}-linux-x86_64.tar.gz");
+        let document = crate::channel::ChannelDocument {
+            schema: 1,
+            channel: channel.to_owned(),
+            sequence: 1,
+            expires: 4_000_000_000,
+            version: version.to_owned(),
+            digest: "c".repeat(64),
+            size: 30,
+            build_id: build_id.clone(),
+            min_updater: "0.1.0".to_owned(),
+            target: format!("{tag}/{managed_name}"),
+        };
+        let install = crate::channel::InstallManifestDocument {
+            schema: 1,
+            channel: channel.to_owned(),
+            sequence: 1,
+            expires: 4_000_000_000,
+            version: version.to_owned(),
+            build_id,
+            tag: tag.to_owned(),
+            manual: crate::channel::NamedAsset {
+                name: manual_name,
+                digest: "b".repeat(64),
+                size: 20,
+            },
+            managed: crate::channel::NamedAsset {
+                name: managed_name,
+                digest: "c".repeat(64),
+                size: 30,
+            },
+        };
+        let document_path = temp.0.join(format!("{channel}.json"));
+        let install_path = temp.0.join(format!("{channel}-install.json"));
+        std::fs::write(
+            &document_path,
+            serde_json::to_vec(&document).expect("document"),
+        )
+        .expect("document");
+        crate::channel::sign_document(&document_path, &key_path).expect("sign document");
+        std::fs::write(
+            &install_path,
+            serde_json::to_vec(&install).expect("install"),
+        )
+        .expect("install");
+        crate::channel::sign_document(&install_path, &key_path).expect("sign install");
+        let release_path = temp.0.join("release.json");
+        std::fs::write(&release_path, release).expect("release");
+        let script = temp.0.join(format!("gh-{}", uuid::Uuid::new_v4()));
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+endpoint="$2"
+case "$endpoint" in
+  *"contents/{channel}.json?ref=channels") cat "{document}" ;;
+  *"contents/{channel}.json.sig?ref=channels") cat "{document}.sig" ;;
+  *"contents/{channel}-install.json?ref=channels") cat "{install}" ;;
+  *"contents/{channel}-install.json.sig?ref=channels") cat "{install}.sig" ;;
+  *"releases/1") cat "{release}" ;;
+  *"releases/tags/"*) cat "{release}" ;;
+  *) exit 1 ;;
+esac
+"#,
+            channel = channel,
+            document = document_path.display(),
+            install = install_path.display(),
+            release = release_path.display()
+        );
+        std::fs::write(&script, script_body).expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        Gh::new(script.display().to_string(), "ygorsimoes/zerodeck")
+    }
+
     #[test]
     fn postconditions_reject_a_published_release_that_is_not_immutable() {
         let temp = Temp::new("postconditions");
@@ -1835,21 +1929,26 @@ esac
             r#"{"target":"v1.2.3/manual.tar.gz"}"#,
         );
         assert!(matches!(
-            verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").expect_err("draft"),
+            verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable", &temp.0)
+                .expect_err("draft"),
             Error::Release(_)
         ));
-        let published = fake_gh(
+        let published = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":false,"assets":[]}"#,
-            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+            "stable",
+            "v1.2.3",
         );
-        assert!(verify_postconditions(&published, "release", "v1.2.3", 1, "stable").is_err());
-        let immutable = fake_gh(
+        assert!(
+            verify_postconditions(&published, "release", "v1.2.3", 1, "stable", &temp.0).is_err()
+        );
+        let immutable = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3","draft":false,"immutable":true,"assets":[]}"#,
-            r#"{"target":"v1.2.3/manual.tar.gz"}"#,
+            "stable",
+            "v1.2.3",
         );
-        verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable")
+        verify_postconditions(&immutable, "release", "v1.2.3", 1, "stable", &temp.0)
             .expect("immutable published release satisfies release postconditions");
     }
 
@@ -1861,13 +1960,16 @@ esac
             r#"{"id":1,"tag_name":"v1.2.3","draft":true,"immutable":false,"assets":[{"id":2,"name":"candidate.json"}]}"#,
             r#"{"target":"v1.2.3/manual.tar.gz"}"#,
         );
-        assert!(verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable").is_ok());
-        let beta = fake_gh(
+        assert!(verify_postconditions(&draft, "prepare", "v1.2.3", 1, "stable", &temp.0).is_ok());
+        let beta = signed_channel_gh(
             &temp,
             r#"{"id":1,"tag_name":"v1.2.3-beta.1","draft":false,"immutable":true,"assets":[]}"#,
-            r#"{"target":"v1.2.3-beta.1/manual.tar.gz"}"#,
+            "beta",
+            "v1.2.3-beta.1",
         );
-        assert!(verify_postconditions(&beta, "release", "v1.2.3-beta.1", 1, "beta").is_ok());
+        assert!(
+            verify_postconditions(&beta, "release", "v1.2.3-beta.1", 1, "beta", &temp.0).is_ok()
+        );
     }
 
     #[test]

@@ -206,19 +206,7 @@ pub fn verify_signed_index(
 }
 
 fn read_signing_key(key: &Path) -> Result<ed25519_dalek::SigningKey, Error> {
-    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-    let pem = std::fs::read_to_string(key).map_err(|source| Error::Io {
-        path: key.to_path_buf(),
-        source,
-    })?;
-    let der = pem
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<String>();
-    let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, der)
-        .map_err(|error| Error::Channel(format!("invalid PEM key: {error}")))?;
-    ed25519_dalek::SigningKey::from_pkcs8_der(&der)
-        .map_err(|error| Error::Channel(format!("invalid PKCS#8 key: {error}")))
+    crate::signature::read_signing_key(key)
 }
 
 /// Builds a `{schema, keys}` trusted-root document from the publisher's signing key.

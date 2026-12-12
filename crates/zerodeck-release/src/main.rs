@@ -186,6 +186,17 @@ enum Command {
         #[arg(long)]
         release_id: u64,
     },
+    /// Verify the signed channel and install-manifest pair from a channels checkout.
+    VerifyChannel {
+        #[arg(long)]
+        channel: String,
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long, default_value = "deploy/update/trusted-root.json")]
+        trusted_root: PathBuf,
+        #[arg(long)]
+        expected_tag: Option<String>,
+    },
     /// Upload, verify and optionally publish one draft release.
     Publish {
         #[arg(long)]
@@ -430,6 +441,7 @@ fn main() {
 #[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let gh = Gh::new(cli.gh, cli.repo);
+    let root = cli.root.clone();
     match cli.command {
         Command::Qualify {
             dist,
@@ -625,7 +637,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             operation,
             tag,
             release_id,
-        } => verify_postconditions(&gh, &operation, &tag, release_id, &channel)?,
+        } => verify_postconditions(&gh, &operation, &tag, release_id, &channel, &root)?,
+        Command::VerifyChannel {
+            channel,
+            directory,
+            trusted_root,
+            expected_tag,
+        } => {
+            let document = zerodeck_release::verify_channel_directory(
+                &directory,
+                &channel,
+                &trusted_root,
+                expected_tag.as_deref(),
+            )?;
+            println!(
+                "zerodeck-release: verified {channel} channel {} (sequence {}, expires {})",
+                document.version, document.sequence, document.expires
+            );
+        }
         Command::Publish {
             release_id,
             tag,

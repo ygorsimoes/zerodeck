@@ -10,8 +10,8 @@ soon as Stable advanced to another tag.
 
 ## Decision
 
-- The release workflow builds once, uploads and verifies assets on the unpublished draft, attests
-  the exact bytes, and keeps `dist/` as a workflow artifact. It does not publish.
+- The release workflow builds once, uploads and verifies the assets on the unpublished draft, and
+  attests the exact bytes. It does not publish.
 - A reusable `Qualify Stable` workflow accepts a draft **release ID** and the exact source SHA. It
   downloads draft assets by asset ID (never by tag), verifies the historical release provenance
   attestation, runs the same Docker lifecycle scenarios, and attests the

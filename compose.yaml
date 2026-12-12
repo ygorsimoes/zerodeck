@@ -56,6 +56,9 @@ x-dev: &dev
     # Release/preview tools call pinned `gh`; pass the ambient token only when CI provides one.
     - GH_TOKEN
     - GITHUB_REPOSITORY
+    # The publish job confirms the repository policy with the narrow admin token on the host and
+    # passes only this result into the container; the admin token itself never enters it.
+    - IMMUTABLE_RELEASES_CONFIRMED
     - ZERODECK_PREVIEW_REPLACE
     - ZERODECK_PREVIEW_ROOT
 

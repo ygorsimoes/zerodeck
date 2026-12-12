@@ -165,8 +165,9 @@ sync-release-locks:
 
 # Run the release tool in the pinned dev image.
 [group('runtime')]
+[positional-arguments]
 release *args:
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- {{ args }}
+    exec {{ dev }} cargo run --locked -p zerodeck-release -- "$@"
 
 # Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
@@ -181,9 +182,11 @@ preview pr *flags:
 # Prepare/sign a preview descriptor or publish it (runs in the pinned dev image). The private key
 # is mounted read-only at a fixed container path; it never enters the workspace.
 [group('runtime')]
+[positional-arguments]
 preview-prepare key *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    shift
     if [[ "{{ native }}" == "true" ]]; then
         exec cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "{{ key }}"
     fi
@@ -195,9 +198,11 @@ preview-prepare key *args:
         dev cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "${container_key}"
 
 [group('runtime')]
+[positional-arguments]
 preview-publish key *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    shift
     if [[ "{{ native }}" == "true" ]]; then
         exec cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "{{ key }}"
     fi

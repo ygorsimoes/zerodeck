@@ -65,7 +65,6 @@ pub const ASSETS: [&str; 9] = [
 #[allow(clippy::too_many_lines)]
 pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Error> {
     let names = asset_names(&options.tag);
-    validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
     let mut changed = options.from_draft;
     let mut release = fetch(gh, options)?;
     assert_tag(&release, &options.tag)?;
@@ -90,8 +89,8 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
                 gh.download_release_asset(&release, name, &options.dist)?;
             }
         }
-        validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
     }
+    validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
 
     if let Some(profile) = &options.profile {
         let source_sha = options
@@ -323,7 +322,10 @@ fn validate_dist(dist: &Path, tag: &str, release_id: u64, names: &[String]) -> R
         .get("assets")
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Publish("candidate.json has no asset table".to_owned()))?;
-    for name in names {
+    for name in names
+        .iter()
+        .filter(|name| name.as_str() != crate::assets::CANDIDATE)
+    {
         if !table.contains_key(name) {
             return Err(Error::Publish(format!(
                 "candidate.json does not list {name}"
@@ -497,13 +499,7 @@ mod tests {
             writeln!(sums, "{digest}  {name}").expect("write");
         }
         std::fs::write(temp.0.join("SHA256SUMS.txt"), sums).expect("sums");
-        let mut table = serde_json::Map::new();
-        for name in &names {
-            table.insert(
-                name.clone(),
-                serde_json::json!({"size": 1, "sha256": "0".repeat(64)}),
-            );
-        }
+        let table = asset_table(&temp.0, tag).expect("asset table");
         let manifest = serde_json::json!({
             "schema": 1,
             "tag": tag,
@@ -596,6 +592,82 @@ esac
                 source_sha: None,
             },
         )
+    }
+
+    fn draft_fake_gh(temp: &Temp, tag: &str) -> (Gh, PublishOptions) {
+        let names = asset_names(tag);
+        let assets_dir = temp.0.join("draft-assets");
+        std::fs::create_dir_all(&assets_dir).expect("assets");
+        let mut assets = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let id = index as u64 + 1;
+            std::fs::copy(temp.0.join(name), assets_dir.join(id.to_string())).expect("copy");
+            assets.push(serde_json::json!({"id": id, "name": name}));
+        }
+        let release = serde_json::json!({
+            "id": 1,
+            "tag_name": tag,
+            "draft": true,
+            "prerelease": false,
+            "immutable": false,
+            "upload_url": "https://uploads.github.com/repos/o/r/releases/1/assets{?name,label}",
+            "assets": assets,
+        });
+        let release_path = temp.0.join("draft-release.json");
+        std::fs::write(
+            &release_path,
+            serde_json::to_vec(&release).expect("release"),
+        )
+        .expect("release");
+        let script = temp.0.join("draft-gh");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+endpoint="$2"
+case "$endpoint" in
+  *releases/1) cat "{release}" ;;
+  *releases/assets/*) id="${{endpoint##*/}}"; cat "{assets}/$id" ;;
+  *) exit 1 ;;
+esac
+"#,
+            release = release_path.display(),
+            assets = assets_dir.display()
+        );
+        std::fs::write(&script, script_body).expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        (
+            Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
+            PublishOptions {
+                repository: "ygorsimoes/zerodeck".to_owned(),
+                release_id: 1,
+                tag: tag.to_owned(),
+                dist: temp.0.join("download"),
+                publish: false,
+                prerelease: false,
+                from_draft: true,
+                body: None,
+                profile: None,
+                source_sha: None,
+            },
+        )
+    }
+
+    #[test]
+    fn from_draft_downloads_the_assets_before_validating_them() {
+        let temp = Temp::new("from-draft");
+        let tag = "v1.2.3";
+        complete_dist(&temp, tag);
+        let (gh, options) = draft_fake_gh(&temp, tag);
+        std::fs::create_dir_all(&options.dist).expect("download dir");
+        let outcome = publish(&gh, &options).expect("download and validate the draft");
+        assert!(!outcome.published);
+        assert!(options.dist.join("candidate.json").is_file());
+        assert!(
+            options
+                .dist
+                .join("zerodeck-v1.2.3-linux-x86_64.tar.gz")
+                .is_file()
+        );
     }
 
     #[test]

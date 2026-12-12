@@ -4,6 +4,8 @@ name: Qualify a release candidate
 # always checked out from protected `main`; candidate archives are downloaded from the draft or
 # published release by ID and never executed. The resulting in-toto predicate binds the tag, source
 # SHA/ref, release id, run/attempt, platform, profile, scenario list and every shipped asset digest.
+# Manual dispatches must target the tag ref (`gh workflow run ... --ref <tag>`) so the attestation's
+# source ref is `refs/tags/<tag>`; a dispatch from `main` cannot produce acceptable evidence.
 on:
   workflow_dispatch:
     inputs:
@@ -84,9 +86,10 @@ defaults:
 
 jobs:
   qualify:
-    # Called at the release tag by the pipeline, or dispatched from protected `main` for an already
-    # published release. The harness itself is always checked out from `main`.
-    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    # Called at the release tag by the pipeline, or dispatched at a tag for an already published
+    # release. The attestation source ref must be refs/tags/<tag>, so a dispatch from main is not
+    # allowed to produce evidence; the harness itself is still checked out from protected main.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -121,6 +124,10 @@ jobs:
           set -euo pipefail
           [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
             echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          }
+          [[ "${GITHUB_REF}" == "refs/tags/${TAG}" ]] || {
+            echo "qualification evidence must be produced from refs/tags/${TAG}, not ${GITHUB_REF}" >&2
             exit 1
           }
           mkdir -p dist
@@ -211,6 +218,7 @@ jobs:
           } >>"${GITHUB_ENV}"
       - name: Verify the candidate manifest provenance
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail

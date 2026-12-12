@@ -37,7 +37,8 @@ from a reviewed `main` commit:
    draft still targets the reviewed source, and decides whether a build or qualification is needed.
 4. `build` packages and attests the assets once. Re-run operations never rebuild a candidate whose
    digest or attestation already exists.
-5. `qualify` downloads the draft archives and runs the lifecycle suite from protected `main`.
+5. `qualify` downloads the draft archives and runs the lifecycle suite from the protected `main`
+   harness with the workflow run targeting the release tag.
 6. `publish` uploads by release id, re-downloads and verifies every byte, publishes only after the
    isolated immutable-release policy check, and deletes a mutable release rather than leaving
    mutable bytes public.
@@ -61,7 +62,9 @@ The retired VM/QEMU/KVM gate is gone. Repository branch protection must require 
 `rust`, `deny`, `python`, `frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
 for `main`; `coverage` remains informative. `.github/workflows/qualify-release.yml`:
 
-- checks out protected `main` and records its commit as `harnessSha`;
+- checks out protected `main` and records its commit as `harnessSha`; the workflow run itself must
+  target the release tag (`gh workflow run ... --ref <tag>`), so the attestation source ref is
+  `refs/tags/<tag>`;
 - downloads the candidate by release id (never executes candidate test code);
 - compares the downloaded archives and the installer/launcher/install/recover/unit digests with
   the signed `candidate.json`;
@@ -81,19 +84,30 @@ recovery scenario interrupts a real host transaction and finishes it with `zerod
 
 Published releases built before schema 2 are accepted only through an explicit
 `tag + sourceSha + manualSha256 + managedSha256 + profile` entry in
-`deploy/update/qualification-allowlist.json`. There is no implicit fallback.
+`deploy/update/qualification-allowlist.json`. There is no implicit fallback. The `v0.1.8`
+entry is the historical bridge for the last release published before schema 2: it is backed by
+the verified `stable-vm/v1` attestation (`archiveSha256`, `sourceCommit` and profile `full`) and
+by the exact manual/managed digests. It is not evidence of a `release-qualification/v2` run.
 
 ## Channels
 
 `zerodeck-release update-channels` signs from immutable release history; it never follows the mutable
-channels branch to choose a target.
+channels branch to choose a target. Before renewing anything it verifies the existing detached
+signatures with `trusted-root.json`, checks the document identity against the immutable release and
+uses only an authenticated `sequence`. A tampered or mismatched document fails closed instead of
+being re-signed. The private key is written to `RUNNER_TEMP` and mounted read-only into the pinned
+dev container; it never enters the workspace.
 
 - **Stable** selects the newest published immutable non-prerelease with `full` qualification.
-- **Beta** selects the newest published immutable prerelease with `pr` qualification.
+- **Beta** selects the newest published immutable prerelease with `pr` qualification. Until an
+  eligible beta has v2 evidence, the workflow skips it with a clear message and leaves `beta.json`
+  absent.
 - **Testing** remains a compatibility document for older controllers and selects the newest
   published immutable release of any kind.
 
-Each document carries a never-decreasing `sequence` and an expiry. The client persists the highest
+Each document carries a never-decreasing `sequence` and an expiry. A document whose selected release
+and expiry are still current is left untouched, so an unchanged daily run does not create a commit.
+The client persists the highest
 sequence and trusted time in the root-owned `state/trust.json`; rollback and install recovery never
 restore that file. Beta never silently returns Stable: leaving Beta requires an explicit
 `zerodeck switch stable`. `zerodeck switch vX.Y.Z` verifies
@@ -172,7 +186,9 @@ out or executes PR code, and validates:
 
 It downloads only that artifact, builds a schema 2 descriptor (`managed` for Managed; `managed`,
 `manual`, `installer`, `recover` and the deterministic `units` digest for Full), signs it with the
-dedicated preview key in the `release-preview` environment, creates one immutable prerelease tagged
+dedicated preview key in the `release-preview` environment. The key is written to `RUNNER_TEMP` and
+mounted read-only into the dev container; it never enters the workspace or `dist/`. It creates one
+immutable prerelease tagged
 `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
 release exists but is not selectable. Re-running the same build is idempotent: matching assets and

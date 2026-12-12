@@ -27,10 +27,13 @@ soon as Stable advanced to another tag.
   documents. It binds tag, version, build ID, source SHA, expiry and the exact manual, managed,
   installer, launcher and helper digests. The versioned launcher fetches and verifies it and installs
   those bytes even after Stable advances; a universal installer without a descriptor keeps the
-  channel behaviour.
+  channel behaviour. The client also requires the descriptor tag to match the requested tag, so a
+  valid descriptor for another release cannot be replayed into the requested release path.
 - Descriptors expire. A fresh authorization for the same immutable digest can be written to the
-  channels branch without changing the published release bytes. Normal downgrade checks still apply
-  to the installed version.
+  channels branch without changing the published release bytes. Renewal first verifies the previous
+  detached signature with `deploy/update/trusted-root.json` and checks the document identity and
+  `sequence` against the immutable release; unauthenticated metadata is never re-signed. Normal
+  downgrade checks still apply to the installed version.
 
 ## Consequences
 

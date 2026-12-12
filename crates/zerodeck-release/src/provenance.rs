@@ -108,7 +108,7 @@ pub fn verify_build(
             "releases must be verified from refs/tags/{tag}"
         )));
     }
-    let output = Command::new("gh")
+    let output = Command::new(gh.binary())
         .args([
             "attestation",
             "verify",
@@ -125,7 +125,7 @@ pub fn verify_build(
         ])
         .output()
         .map_err(|source| Error::Command {
-            program: "gh".to_owned(),
+            program: gh.binary().to_owned(),
             source,
         })?;
     if !output.status.success() {
@@ -159,7 +159,7 @@ pub fn verify_qualification(
         )));
     }
     let digest = sha256_file(file)?;
-    let output = Command::new("gh")
+    let output = Command::new(gh.binary())
         .args([
             "attestation",
             "verify",
@@ -178,12 +178,22 @@ pub fn verify_qualification(
         ])
         .output()
         .map_err(|source| Error::Command {
-            program: "gh".to_owned(),
+            program: gh.binary().to_owned(),
             source,
         })?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let attestations = format!("/repos/{}/attestations/", gh.repo());
+        if (stderr.contains("HTTP 404") && stderr.contains(&attestations))
+            || stderr.contains("no attestations found")
+        {
+            return Err(Error::QualificationMissing(format!(
+                "no release-qualification/v2 attestation for {tag} ({digest})"
+            )));
+        }
         return Err(Error::Provenance(format!(
-            "no release-qualification/v2 attestation for {tag}"
+            "gh attestation verify failed for {tag}: {}",
+            stderr.trim()
         )));
     }
     let payload: serde_json::Value =
@@ -224,7 +234,55 @@ fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
 
 #[cfg(test)]
 mod tests {
-    use super::{Allowlist, find_key};
+    use super::{Allowlist, find_key, verify_qualification};
+    use std::path::Path;
+
+    fn fake_gh(directory: &Path, message: &str) -> crate::github::Gh {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = directory.join("gh");
+        std::fs::write(
+            &script,
+            format!("#!/usr/bin/env bash\necho '{message}' >&2\nexit 1\n"),
+        )
+        .expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("fake gh executable");
+        crate::github::Gh::new(script.display().to_string(), "o/r")
+    }
+
+    #[test]
+    fn missing_qualification_is_a_policy_skip_not_an_operational_error() {
+        let temp =
+            std::env::temp_dir().join(format!("zerodeck-qualification-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let managed = temp.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let gh = fake_gh(
+            &temp,
+            "Error: HTTP 404: Not Found (https://api.github.com/repos/o/r/attestations/sha256:x)",
+        );
+        let error = verify_qualification(&gh, &managed, "v1.0.0", "refs/tags/v1.0.0", "full")
+            .expect_err("missing evidence");
+        assert!(matches!(error, crate::Error::QualificationMissing(_)));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn qualification_command_failures_are_operational_errors() {
+        let temp =
+            std::env::temp_dir().join(format!("zerodeck-qualification-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let managed = temp.join("managed.tar.gz");
+        std::fs::write(&managed, b"managed").expect("managed");
+        let gh = fake_gh(
+            &temp,
+            "Error: dial tcp 127.0.0.1:443: connect: connection refused",
+        );
+        let error = verify_qualification(&gh, &managed, "v1.0.0", "refs/tags/v1.0.0", "full")
+            .expect_err("operational failure");
+        assert!(matches!(error, crate::Error::Provenance(_)));
+        let _ = std::fs::remove_dir_all(temp);
+    }
 
     #[test]
     fn allowlist_requires_every_identity_field() {

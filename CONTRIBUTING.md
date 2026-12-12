@@ -80,7 +80,8 @@ in its terminal runs directly.
 
 - Your checkout is bind-mounted at `/workspace`; `target/`, `node_modules/` and the cargo/pnpm caches
   live in named Docker volumes, so host builds never mix with Linux ones and rebuilds stay
-  incremental. `just clean` drops those volumes.
+  incremental. `just clean` drops those volumes. CI points the Cargo mounts at cached host
+  directories under `.ci-cache`; the shared `dev-image` action owns those paths.
 - The container user takes your UID/GID, so files it writes (formatting, `frontend/dist`) stay yours.
   Dev containers run without Linux capabilities and with `no-new-privileges`.
 - Each public recipe forwards to a private `_recipe`: in Docker by default, directly when
@@ -93,8 +94,9 @@ in its terminal runs directly.
 ### CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job inside the
-`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml). Jobs marked
-**required** gate merges into `main`.
+`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml). The action
+owns the `.ci-cache` Cargo paths and exports them to later steps; workflows must not duplicate the
+`ZERODECK_CARGO_*` values. Jobs marked **required** gate merges into `main`.
 
 | Job | Recipe | Required |
 |---|---|:---:|
@@ -104,7 +106,7 @@ in its terminal runs directly.
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
-| `qualify` | `just test-qualification` on exact release archives (release pipeline) | |
+| `qualify` | `just test-qualification` + `just qualify-release` on exact release archives (release pipeline) | |
 | `privileged` | `just test-privileged` | |
 | `coverage` | `just coverage` (artifact only; never uploaded to a third party) | |
 | `fuzz` | `just fuzz-all 30` | |
@@ -197,6 +199,6 @@ A maintainer runs **Actions → Release** with an operation and a channel:
 
 The cut creates a tag-only release commit (nothing is pushed to `main`), a GitHub draft and an
 attested `candidate.json`; the pipeline reuses valid candidates, records the release profile, publishes
-only immutable qualified bytes and promotes `stable`/`testing` monotonically. The complete contract,
-including retries, provenance and recovery, is in
+only immutable qualified bytes and promotes `stable`/`beta`/`testing` monotonically. The complete
+contract, including retries, provenance and recovery, is in
 [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md).

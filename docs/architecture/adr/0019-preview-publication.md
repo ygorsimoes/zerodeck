@@ -17,6 +17,9 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
 - `.github/workflows/preview.yml` is the only publisher. It validates an approved same-repository
   PR, the exact successful CI run/attempt/tested merge and the retained 14-day artifact, creates an
   immutable prerelease, and updates the signed index last. It never executes PR code with secrets.
+  The preview key is written to the runner temp directory and mounted read-only into the pinned dev
+  container; it never enters the workspace or `dist/`. Preview and Channels runs share one
+  concurrency group because both write the unprotected `channels` branch.
 - Before merging, the publisher verifies the existing signed index and descriptor with the preview
   key, preserves revocations, derives the next sequence from the verified document, and re-hashes
   every downloaded asset. A missing or invalid old signature is a hard failure, never an unsigned

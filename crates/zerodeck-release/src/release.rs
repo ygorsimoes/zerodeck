@@ -285,30 +285,32 @@ pub fn verify_candidate(gh: &Gh, options: &CandidateOptions) -> Result<Candidate
         ));
     }
     let mut needs_qualify = 1;
-    if let Ok(()) = provenance::verify_qualification(
+    match provenance::verify_qualification(
         gh,
         &managed,
         &options.tag,
         &format!("refs/tags/{}", options.tag),
         expected_profile,
     ) {
-        needs_qualify = 0;
-    } else {
-        let allowlist = Allowlist::load(
-            &options
-                .root
-                .join("deploy/update/qualification-allowlist.json"),
-        )?;
-        let manual_name = crate::assets::manual(&options.tag, "x86_64");
-        if allowlist.contains(
-            &options.tag,
-            &options.source_sha,
-            &asset_digest(assets, &manual_name),
-            &expected,
-            expected_profile,
-        ) {
-            needs_qualify = 0;
+        Ok(()) => needs_qualify = 0,
+        Err(Error::QualificationMissing(_)) => {
+            let allowlist = Allowlist::load(
+                &options
+                    .root
+                    .join("deploy/update/qualification-allowlist.json"),
+            )?;
+            let manual_name = crate::assets::manual(&options.tag, "x86_64");
+            if allowlist.contains(
+                &options.tag,
+                &options.source_sha,
+                &asset_digest(assets, &manual_name),
+                &expected,
+                expected_profile,
+            ) {
+                needs_qualify = 0;
+            }
         }
+        Err(error) => return Err(error),
     }
     if needs_qualify == 1 && options.operation == "publish" {
         return Err(Error::Release(format!(

@@ -19,7 +19,9 @@ soon as Stable advanced to another tag.
   published immutable releases with v2 evidence or an explicit allowlist entry.
 - Only after qualification succeeds does the publication job download the same `dist/` artifact,
   re-verify it against the draft, and publish the immutable release. A failed, cancelled or missing
-  required gate leaves the candidate as a draft.
+  required gate leaves the candidate as a draft. A `--from-draft` reconciliation downloads every
+  missing draft asset before validating the local set; `candidate.json` records every asset except
+  itself, so its integrity comes from the build attestation rather than a circular self-reference.
 - A reusable `Channels` workflow performs signing and promotion after publication. The release
   workflow passes the expected Stable tag and fails unless the signed `stable.json` selects it, so a
   green release run means promotion was verified, not merely dispatched.

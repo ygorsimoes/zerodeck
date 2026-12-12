@@ -17,13 +17,18 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
 - `.github/workflows/preview.yml` is the only publisher. It validates an approved same-repository
   PR, the exact successful CI run/attempt/tested merge and the retained 14-day artifact, creates an
   immutable prerelease, and updates the signed index last. It never executes PR code with secrets.
-  The preview key is written to the runner temp directory and mounted read-only into the pinned dev
-  container; it never enters the workspace or `dist/`. Preview and Channels runs share one
-  concurrency group because both write the unprotected `channels` branch.
+  The run's `head_sha` must be the current PR head; `tested_sha` comes from the artifact's
+  `ci-<run>-<sha>` build id, never from a comparison with the synthetic `refs/pull/<n>/merge` ref.
+  The `lifecycle` job is required alongside the core CI jobs. The preview key is written to the
+  runner temp directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted
+  read-only into the pinned dev container; it never enters the workspace or `dist/`. Preview and
+  Channels runs share one concurrency group because both write the unprotected `channels` branch.
 - Before merging, the publisher verifies the existing signed index and descriptor with the preview
   key, preserves revocations, derives the next sequence from the verified document, and re-hashes
   every downloaded asset. A missing or invalid old signature is a hard failure, never an unsigned
-  reset.
+  reset. Only an explicit HTTP 404 starts an empty index; any other fetch failure aborts. Re-running
+  the same build reuses the existing signed descriptor and index entry instead of regenerating a
+  different expiry.
 - Expired entries remain in the signed history but are ignored by selection; revoked entries remain
   publishable and are rejected by selection. The local `state/trust.json` revocation set is
   authoritative, so a freshly signed index cannot un-revoke a build this host already revoked.

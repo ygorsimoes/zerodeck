@@ -41,7 +41,9 @@ from a reviewed `main` commit:
    harness with the workflow run targeting the release tag.
 6. `publish` uploads by release id, re-downloads and verifies every byte, publishes only after the
    isolated immutable-release policy check, and deletes a mutable release rather than leaving
-   mutable bytes public.
+   mutable bytes public. A `--from-draft` reconciliation downloads the draft assets before
+   validating them. `candidate.json` records every release asset except itself; its own integrity is
+   covered by the build attestation, avoiding a circular self-reference.
 7. `channels` re-signs Stable, Beta and the compatibility Testing document from immutable release
    history, then the final job re-checks the requested operation's postconditions.
 
@@ -99,11 +101,20 @@ being re-signed. The private key is written to `RUNNER_TEMP` and mounted read-on
 dev container; it never enters the workspace.
 
 - **Stable** selects the newest published immutable non-prerelease with `full` qualification.
-- **Beta** selects the newest published immutable prerelease with `pr` qualification. Until an
-  eligible beta has v2 evidence, the workflow skips it with a clear message and leaves `beta.json`
-  absent.
+- **Beta** walks published immutable prereleases in descending version order with `pr`
+  qualification, so an older qualified beta is still selected when the newest candidate lacks
+  evidence. If none qualifies, the workflow leaves `beta.json` absent.
 - **Testing** remains a compatibility document for older controllers and selects the newest
   published immutable release of any kind.
+
+The workflow refuses to sign unless the private key's public half is present in
+`trusted-root.json`. The final channel check (`zerodeck-release verify-channel`) authenticates both
+the channel document and its install manifest, and requires their sequence, expiry, version, build
+identity, managed digest/size and target to agree. The release-pipeline `verify` job performs the
+same authenticated check against the published `channels` branch. Metadata paths and their
+signatures must be regular files; symbolic links in the untrusted checkout are rejected. Release
+discovery follows GitHub pagination, so a growing preview history cannot push Stable or Beta out of
+the first page.
 
 Each document carries a never-decreasing `sequence` and an expiry. A document whose selected release
 and expiry are still current is left untouched, so an unchanged daily run does not create a commit.
@@ -187,13 +198,19 @@ out or executes PR code, and validates:
 It downloads only that artifact, builds a schema 2 descriptor (`managed` for Managed; `managed`,
 `manual`, `installer`, `recover` and the deterministic `units` digest for Full), signs it with the
 dedicated preview key in the `release-preview` environment. The key is written to `RUNNER_TEMP` and
-mounted read-only into the dev container; it never enters the workspace or `dist/`. It creates one
+mounted read-only into the dev container; it never enters the workspace or `dist/`. The workflow
+derives the key's public half and requires it to equal `PREVIEW_PUBLIC_KEY`, and requires the
+`lifecycle` CI job as well as the core jobs. The CI run's `head_sha` must equal the current PR head;
+`tested_sha` is derived from the artifact's `ci-<run>-<sha>` build id, never from a comparison
+against the synthetic `refs/pull/<n>/merge` commit. It creates one
 immutable prerelease tagged
 `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
-release exists but is not selectable. Re-running the same build is idempotent: matching assets and
-the same index entry are reused; a digest mismatch fails rather than overwriting an immutable
-release.
+release exists but is not selectable. Re-running the same build is idempotent: it reuses the
+existing signed descriptor, matching assets and the same index entry; a digest mismatch fails rather
+than overwriting an immutable release. A failed index fetch is distinguished from an absent index:
+only an explicit HTTP 404 starts a new index, so an operational failure cannot erase the signed
+history or revocations.
 
 The client (`zerodeck switch pr <n>`) verifies the index with the preview keyring and the monotonic
 `TrustState.preview_sequence`, selects the newest non-revoked entry, downloads and verifies the

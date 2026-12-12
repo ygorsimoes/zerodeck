@@ -20,10 +20,13 @@ preview never authorizes or mutates a Stable/Testing channel.
 - `head_sha` and `tested_sha` are distinct because CI may test the merge result. A preview installs
   what CI tested, never an untested PR head.
 - The publisher verifies the official repository, workflow, event, run attempt, artifact id,
-  archive digest/size and the required jobs before signing. It must not execute PR-controlled code
-  with publishing credentials and must not trust artifact-supplied scripts. The preview signing key
-  is written to the runner temp directory and mounted read-only into the pinned dev container; it is
-  never placed in `dist/`, an artifact, the Docker image or a cache.
+  archive digest/size and the required jobs (including `lifecycle`) before signing. The CI run's
+  `head_sha` must be the current PR head; `tested_sha` is derived from the artifact's
+  `ci-<run>-<sha>` build id, never from comparing the PR head to the synthetic
+  `refs/pull/<n>/merge` commit. It must not execute PR-controlled code with publishing credentials
+  and must not trust artifact-supplied scripts. The preview signing key is written to the runner
+  temp directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into
+  the pinned dev container; it is never placed in `dist/`, an artifact, the Docker image or a cache.
 - The descriptor is verified before any field is interpreted. An expired descriptor cannot start a
   new activation. A preview cannot authorize a Stable/Testing channel document.
 

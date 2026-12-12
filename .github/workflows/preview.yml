@@ -31,9 +31,11 @@ on:
 permissions: {}
 
 concurrency:
-  # Index updates are global: two PRs must never read the same sequence and race the branch.
-  group: preview-publication
+  # Every writer of the unprotected `channels` branch shares this group: two previews or a preview
+  # and a channel re-sign must never race a non-fast-forward push.
+  group: channels-branch
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -189,27 +191,27 @@ jobs:
             echo "PREVIEW_VERSION=${version}"
             echo "PREVIEW_BUILD=${build_id}"
           } >>"${GITHUB_ENV}"
-      - name: Prepare the container-visible preview key
+      - name: Prepare the preview signing key
         run: |
           set -euo pipefail
-          mkdir -p dist
-          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >dist/.preview-signing-key.pem)
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
+          (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
       - name: Build and sign the schema 2 descriptor
         env:
           PR: ${{ inputs.pr }}
           SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          key="dist/.preview-signing-key.pem"
-          args=(preview-prepare --pr "${PR}" --head-sha "${PR_HEAD_SHA}" \
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
+          args=(--pr "${PR}" --head-sha "${PR_HEAD_SHA}" \
             --tested-sha "${TESTED_SHA}" --base-sha "${PR_BASE_SHA}" \
             --run-id "${RUN_ID}" --run-attempt "${RUN_ATTEMPT}" --artifact-id "${ARTIFACT_ID}" \
             --scope "${SCOPE}" --version "${PREVIEW_VERSION}" --build-id "${PREVIEW_BUILD}" \
             --managed "${MANAGED_ASSET}" --manual "${MANUAL_ASSET}" \
             --installer preview-assets/zerodeck-install-linux-x86_64 \
             --recover preview-assets/zerodeck-recover-linux-x86_64 \
-            --key "${key}" --output dist/preview-descriptor.json)
-          just "${args[@]}"
+            --output dist/preview-descriptor.json)
+          just preview-prepare "${key}" "${args[@]}"
       - name: Fetch the current signed preview index
         run: |
           set -euo pipefail
@@ -227,22 +229,22 @@ jobs:
           SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
-          key="dist/.preview-signing-key.pem"
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
           tag="preview-pr-${PR}-run-${RUN_ID}-attempt-${RUN_ATTEMPT}"
           assets=(--asset "${MANAGED_ASSET}")
           if [[ "${SCOPE}" == "full" ]]; then
             assets+=(--asset "${MANUAL_ASSET}" --asset preview-assets/zerodeck-install-linux-x86_64 \
               --asset preview-assets/zerodeck-recover-linux-x86_64)
           fi
-          args=(preview-publish --tag "${tag}" --descriptor dist/preview-descriptor.json \
+          args=(--tag "${tag}" --descriptor dist/preview-descriptor.json \
             --signature dist/preview-descriptor.json.sig "${assets[@]}" \
-            --key "${key}" --output-index dist/previews.json \
+            --output-index dist/previews.json \
             --sequence "$(date +%s)" --expires "$(( $(date +%s) + 1209600 ))")
           [[ ! -f dist/previews.json ]] || args+=(--index dist/previews.json)
-          just "${args[@]}"
+          just preview-publish "${key}" "${args[@]}"
       - name: Remove the preview key
         if: always()
-        run: rm -f dist/.preview-signing-key.pem
+        run: rm -f "${RUNNER_TEMP}/preview-signing-key.pem"
       - name: Push the new signed index to the channels branch
         run: |
           set -euo pipefail

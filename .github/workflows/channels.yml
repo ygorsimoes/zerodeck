@@ -1,6 +1,7 @@
 name: Channels
 
-# Publishes the signed `stable` and `testing` channel documents that `zerodeckctl update` follows.
+# Publishes the signed `stable`, `beta` and `testing` channel documents that `zerodeckctl update`
+# follows.
 # Fully automatic: the Qualify Release workflow dispatches this after the Docker lifecycle scenarios
 # pass, and a daily run both catches anything missed and re-signs a channel before its document
 # expires. Signing happens only here, in the
@@ -29,8 +30,11 @@ on:
 permissions: {}
 
 concurrency:
-  group: channels
+  # Every writer of the unprotected `channels` branch shares this group, so a channel re-sign and
+  # a preview index update never race a non-fast-forward push.
+  group: channels-branch
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -55,9 +59,6 @@ jobs:
           ref: main
           persist-credentials: false
       - uses: ./.github/actions/dev-image
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: just@1.59.0
       - name: Check out the channels branch (created on first use)
         run: |
           if git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" channels >/dev/null; then

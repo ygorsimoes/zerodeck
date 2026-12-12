@@ -47,7 +47,7 @@ from a reviewed `main` commit:
    validating them. `candidate.json` records every release asset except itself; its own integrity is
    covered by the build attestation, avoiding a circular self-reference. Every authenticated
    `candidate.json` asset record (SHA-256 and size) is compared with the local bytes, and
-   `SHA256SUMS.txt` must list exactly the release assets.
+   `SHA256SUMS.txt` must list exactly the checksummed release assets.
 7. `channels` re-signs Stable, Beta and the compatibility Testing document from immutable release
    history, then the final job re-checks the requested operation's postconditions.
 

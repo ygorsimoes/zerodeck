@@ -23,7 +23,7 @@ soon as Stable advanced to another tag.
   missing draft asset before validating the local set; `candidate.json` records every asset except
   itself, so its integrity comes from the build attestation rather than a circular self-reference.
   The publisher compares every authenticated manifest record (SHA-256 and size) with the local file
-  and requires `SHA256SUMS.txt` to list exactly the release assets. Qualification verification
+  and requires `SHA256SUMS.txt` to list exactly the checksummed release assets. Qualification verification
   passes the expected source digest and compares the predicate's source SHA/ref, release id and
   asset digests with the release assets.
 - A reusable `Channels` workflow performs signing and promotion after publication. The release

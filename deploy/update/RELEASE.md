@@ -32,7 +32,8 @@ from a reviewed `main` commit:
 2. `cut` clones the source, bumps every version marker, synchronizes both lockfiles, prepends the
    changelog, commits and pushes **only the tag**, creates a draft with the same tag, and dispatches
    the pipeline at that tag. Any later draft PATCH resends `tag_name`; a body-only PATCH would make
-   GitHub replace the identity with an `untagged-*` placeholder.
+   GitHub replace the identity with an `untagged-*` placeholder. The pipeline refuses a dispatch whose
+   `GITHUB_REF` is not exactly `refs/tags/<tag>`.
 3. `prepare` downloads the draft `candidate.json`, verifies its build attestation, checks that the
    draft still targets the reviewed source, and decides whether a build or qualification is needed.
    A complete release asset set, including `SHA256SUMS.txt`, is required; a partial draft is
@@ -40,16 +41,20 @@ from a reviewed `main` commit:
 4. `build` packages and attests the assets once. Re-run operations never rebuild a candidate whose
    digest or attestation already exists.
 5. `qualify` downloads the draft archives and runs the lifecycle suite from the protected `main`
-   harness with the workflow run targeting the release tag.
+   harness with the workflow run targeting the release tag and the caller source ref matching
+   `refs/tags/<tag>`.
 6. `publish` uploads by release id, re-downloads and verifies every byte, publishes only after the
    isolated immutable-release policy check, and deletes a mutable release rather than leaving
-   mutable bytes public. A `--from-draft` reconciliation downloads the draft assets before
-   validating them. `candidate.json` records every release asset except itself; its own integrity is
+   mutable bytes public. A `--from-draft` reconciliation re-downloads every release asset before
+   validating them, so leftover local files never become publication input. `candidate.json`
+   records every release asset except itself; its own integrity is
    covered by the build attestation, avoiding a circular self-reference. Every authenticated
    `candidate.json` asset record (SHA-256 and size) is compared with the local bytes, and
    `SHA256SUMS.txt` must list exactly the checksummed release assets.
 7. `channels` re-signs Stable, Beta and the compatibility Testing document from immutable release
-   history, then the final job re-checks the requested operation's postconditions.
+   history, then the final job re-checks the requested operation's postconditions. Signing runs only
+   from protected `main`; preview tags and mutable releases are never candidates. Metadata writes are
+   atomic and replace symlinks rather than following them.
 
 Useful commands:
 
@@ -70,7 +75,7 @@ for `main`; `coverage` remains informative. `.github/workflows/qualify-release.y
 
 - checks out protected `main` and records its commit as `harnessSha`; the workflow run itself must
   target the release tag (`gh workflow run ... --ref <tag>`), so the attestation source ref is
-  `refs/tags/<tag>`;
+  `refs/tags/<tag>`, and a caller-supplied source ref that disagrees is rejected;
 - downloads the candidate by release id (never executes candidate test code);
 - compares the downloaded archives and the installer/launcher/install/recover/unit digests with
   the signed `candidate.json`;
@@ -97,12 +102,13 @@ by the exact manual/managed digests. It is not evidence of a `release-qualificat
 
 ## Channels
 
-`zerodeck-release update-channels` signs from immutable release history; it never follows the mutable
-channels branch to choose a target. Before renewing anything it verifies the existing detached
-signatures with `trusted-root.json`, checks the document identity against the immutable release and
-uses only an authenticated `sequence`. A tampered or mismatched document fails closed instead of
-being re-signed. The private key is written to `RUNNER_TEMP` and mounted read-only into the pinned
-dev container; it never enters the workspace.
+`zerodeck-release update-channels` signs from immutable `v<SemVer>` release history; it never follows
+the mutable channels branch to choose a target, and it ignores preview tags and mutable releases.
+Before renewing anything it verifies the existing detached signatures with `trusted-root.json`,
+checks the document identity against the immutable release and uses only an authenticated
+`sequence`. A tampered or mismatched document fails closed instead of being re-signed. The workflow
+runs only from protected `main`; the private key is written to `RUNNER_TEMP` and mounted read-only
+into the pinned dev container, and it never enters the workspace.
 
 - **Stable** selects the newest published immutable non-prerelease with `full` qualification.
 - **Beta** walks published immutable prereleases in descending version order with `pr`
@@ -194,28 +200,28 @@ just preview 123          # managed
 just preview 123 --full   # full host transaction
 ```
 
-`.github/workflows/preview.yml` is the only publisher. It checks out protected `main`, never checks
-out or executes PR code, and validates:
+`.github/workflows/preview.yml` is the only publisher. It runs only from protected `main`, checks out
+`main`, never checks out or executes PR code, and validates:
 
 - the PR belongs to this repository (forks are rejected) and targets `main`;
 - the PR is approved (review decision `APPROVED` or the `preview-approved` label);
-- the exact successful `ci.yml` pull-request run/attempt and the `refs/pull/<n>/merge` tested commit;
-- the repository's 14-day artifact retention and the unexpired `ci-package` artifact.
+- the exact successful `ci.yml` pull-request run/attempt: the run's `head_sha` is the current PR head,
+  and `tested_sha` is derived from the artifact's `ci-<run>-<sha>` build id, never by comparing the
+  PR head with the synthetic `refs/pull/<n>/merge` ref;
+- the artifact was created after the current attempt started, belongs to this run, and still has at
+  least 14 days of retention.
 
 It downloads only that artifact, builds a schema 2 descriptor (`managed` for Managed; `managed`,
-`manual`, `installer`, `recover` and the deterministic `units` digest for Full), signs it with the
+`manual`, `installer`, `recover` and the deterministic `units` digest for Full), and signs it with the
 dedicated preview key in the `release-preview` environment. The key is written to `RUNNER_TEMP` and
 mounted read-only into the dev container; it never enters the workspace or `dist/`. The workflow
 derives the key's public half and requires it to equal `PREVIEW_PUBLIC_KEY`, and requires the
-`lifecycle` CI job as well as the core jobs. The CI run must be the official `ci.yml` pull-request
-run, its `head_sha` must equal the current PR head, and the selected artifact must have been created
-after the current attempt started. `tested_sha` is derived from the artifact's
-`ci-<run>-<sha>` build id; a merge commit must have the approved head as one parent, and the other
-parent becomes the descriptor's `base_sha`. The workflow never compares the PR head with the
-synthetic `refs/pull/<n>/merge` commit. A reused descriptor must match the requested PR, head,
-tested merge, base, run attempt, artifact id, version, build id and scope, and the uploaded
-archives must match the signed descriptor digests. It creates one immutable prerelease tagged
-`preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
+`lifecycle` CI job as well as the core jobs. A tested merge commit must have the approved head as one
+parent, and the other parent becomes the descriptor's `base_sha`. A reused descriptor must match the
+requested PR, head, tested merge, base, run id, run attempt, artifact id, version, build id and
+scope, and the uploaded archives must match the signed descriptor digests. It creates one immutable
+prerelease tagged `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the
+signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
 release exists but is not selectable. Re-running the same build is idempotent: it reuses the
 existing signed descriptor, matching assets and the same index entry; a digest mismatch fails rather

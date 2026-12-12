@@ -22,17 +22,19 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
   from the artifact's `ci-<run>-<sha>` build id, never from a comparison with the synthetic
   `refs/pull/<n>/merge` ref. A merge commit must have the approved head as a parent, and the other
   parent becomes the descriptor's base. The `lifecycle` job is required alongside the core CI jobs.
-  A reused descriptor must match the requested PR, head, tested merge, base, run attempt, artifact
-  id, version, build id and scope. The preview key is written to the runner temp
-  directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the
+  A reused descriptor must match the requested PR, head, tested merge, base, run id, run attempt,
+  artifact id, version, build id and scope. The preview key is written to the runner temp directory,
+  its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the
   pinned dev container; it never enters the workspace or `dist/`. Preview and Channels runs share
-  one concurrency group because both write the unprotected `channels` branch.
+  one concurrency group because both write the unprotected `channels` branch, and Channels signing
+  runs only from protected `main`.
 - Before merging, the publisher verifies the existing signed index and descriptor with the preview
   key, preserves revocations, derives the next sequence from the verified document, and re-hashes
-  every downloaded asset. A missing or invalid old signature is a hard failure, never an unsigned
-  reset. Only an explicit HTTP 404 starts an empty index; any other fetch failure aborts. Re-running
-  the same build reuses the existing signed descriptor and index entry instead of regenerating a
-  different expiry.
+  every downloaded asset. Every uploaded archive is also compared with the signed descriptor digest
+  and size before any release mutation. A missing or invalid old signature is a hard failure, never
+  an unsigned reset. Only an explicit HTTP 404 starts an empty index; any other fetch failure aborts.
+  Re-running the same build reuses the existing signed descriptor and index entry instead of
+  regenerating a different expiry.
 - Expired entries remain in the signed history but are ignored by selection; revoked entries remain
   publishable and are rejected by selection. The local `state/trust.json` revocation set is
   authoritative, so a freshly signed index cannot un-revoke a build this host already revoked.

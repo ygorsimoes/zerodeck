@@ -17,8 +17,9 @@ kept a VM code path alive long after the controller and recovery logic moved to 
   shipped asset (`manual`, `managed`, `installer`, `launcher`, `install.sh`, `host`, `units`,
   `recover`).
 - The qualification workflow checks out protected `main` for its harness and must run at the
-  release tag (`--ref <tag>`), so the attestation source ref is `refs/tags/<tag>`. Candidate archives
-  are downloaded by release id and never executed; the candidate's own test code never runs.
+  release tag (`--ref <tag>`), so the attestation source ref is `refs/tags/<tag>`; a caller-supplied
+  source ref that disagrees is rejected. Candidate archives are downloaded by release id and never
+  executed; the candidate's own test code never runs.
 - Published releases built before this schema are accepted only through an explicit
   `tag + source + manual digest + managed digest + profile` allowlist in
   `deploy/update/qualification-allowlist.json`. There is no fallback to the retired VM evidence.

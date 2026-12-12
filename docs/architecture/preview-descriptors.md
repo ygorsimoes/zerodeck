@@ -10,7 +10,8 @@ preview never authorizes or mutates a Stable/Testing channel.
 - Preview authorization is a **separate signing domain**. Its keyring
   (`/etc/zerodeck/preview-root.json`, shape `{"keys": ["<32-byte hex>"]}`) is installed by the host
   transaction when the manual archive carries one: release packaging writes it from
-  `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json`. Local development can set
+  `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json` when configured; an empty key
+  is treated as absent, while a malformed key fails closed. Local development can set
   `ZERODECK_PREVIEW_ROOT` to a copied keyring. The Stable/Testing root is never used to sign or
   verify a preview.
 - The descriptor names **bytes**, not a branch: PR number, head commit, tested merge commit, base
@@ -25,8 +26,8 @@ preview never authorizes or mutates a Stable/Testing channel.
   derived from the artifact's `ci-<run>-<sha>` build id, never from comparing the PR head to the
   synthetic `refs/pull/<n>/merge` commit. A tested merge commit must have the approved head as a
   parent, and its other parent becomes the descriptor's base. A reused descriptor must match the
-  requested PR, head, tested merge, base, run attempt, artifact id, version, build id and scope.
-  The uploaded archives are compared with the signed descriptor digests and sizes before any
+  requested PR, head, tested merge, base, run id, run attempt, artifact id, version, build id and
+  scope. The uploaded archives are compared with the signed descriptor digests and sizes before any
   release mutation. It must not execute PR-controlled code with publishing credentials and must not
   trust artifact-supplied scripts. The preview signing key is written to the runner temp directory,
   its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the pinned dev
@@ -121,8 +122,9 @@ sandbox.
 ## Importing an approved bundle
 
 An offline approval bundle is one directory with the signed descriptor, its signature, exactly one
-`payload/<managed>.tar.gz` and `qualification.json`. The online publisher uploads the descriptor and
-assets directly to the immutable preview release; the bundle import path remains for air-gapped
+`payload/<managed>.tar.gz` and `qualification.json`. The online publisher verifies every uploaded
+archive against the signed descriptor digest and size, then uploads the descriptor and assets
+directly to the immutable preview release; the bundle import path remains for air-gapped
 review. Import verifies all four before copying them
 under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
 the same digest. The qualification evidence must name the signed identity exactly: `suite: "ci-v1"`, `run_id`,

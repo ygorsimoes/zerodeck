@@ -32,8 +32,10 @@ predicates all run through `cargo run -p zerodeck-release -- …`. There are no 
 scripts left to maintain.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
-signatures before renewal. The private key is delivered to the pinned dev container as a read-only
-mount and never enters the workspace.
+signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable
+releases are ignored, and signing runs only from protected `main`. Metadata writes are atomic and
+replace symlinks rather than following them. The private key is delivered to the pinned dev container
+as a read-only mount and never enters the workspace.
 
 ## Documentation ownership
 

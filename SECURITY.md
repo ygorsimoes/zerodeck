@@ -64,7 +64,10 @@ mitigations and residual risks. This section is the short version.
 - **Supply chain.** `cargo-deny` enforces the license, advisory and source policy. Actions are pinned
   by commit SHA and audited with `zizmor`; downloaded tools are pinned by SHA-256. Releases are
   immutable and carry signed build-provenance attestations; the container image ships an SBOM.
-  Channels are signed with ed25519 and clients pin the public keys outside the generation.
+  Release planning ignores preview tags and mutable releases. Channels are signed with ed25519 from
+  protected `main` and clients pin the public keys outside the generation. Previews are published
+  manually from approved same-repository PRs with a separate key, and every uploaded archive is bound
+  to the signed descriptor.
 
 ## Residual risks
 

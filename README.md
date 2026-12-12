@@ -153,8 +153,8 @@ just preview 123 --full   # full host transaction, not a sandbox
 
 The publisher validates the exact successful CI run/attempt, the current PR head, the tested merge
 commit and its approved head parent, and the retained `ci-package` artifact (14-day retention),
-rejects fork or unapproved builds, verifies a reused descriptor against the requested PR/run/artifact
-identity, binds every uploaded archive to the signed descriptor, creates one immutable prerelease,
+rejects fork or unapproved builds, verifies a reused descriptor against the full requested identity,
+binds every uploaded archive to the signed descriptor, creates one immutable prerelease,
 and updates the signed preview index last. Install one with `zerodeck switch pr 123`;
 add `--full` to require the full host-preview transaction.
 `zerodeck switch back` restores the official anchor generation, selection and (for Full) the anchor

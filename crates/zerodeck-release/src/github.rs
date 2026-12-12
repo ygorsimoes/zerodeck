@@ -398,11 +398,11 @@ mod tests {
     use super::Gh;
 
     fn fake(directory: &std::path::Path, stderr: &str) -> Gh {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = directory.join(format!("gh-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&script, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n"))
-            .expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(
+            &script,
+            &format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n"),
+        );
         Gh::new(script.display().to_string(), "o/r")
     }
 

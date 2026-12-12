@@ -259,7 +259,9 @@ pub fn verify_descriptor_with_key(
         || descriptor.run_id == 0
         || descriptor.run_attempt == 0
         || descriptor.artifact_id == 0
+        || descriptor.head_sha.len() != 40
         || descriptor.tested_sha.len() != 40
+        || descriptor.base_sha.len() != 40
         || descriptor.digest.len() != 64
         || descriptor.size == 0
         || descriptor.expires <= now
@@ -274,7 +276,17 @@ pub fn verify_descriptor_with_key(
             "full preview descriptor has no asset table".to_owned(),
         ));
     }
+    if descriptor.scope == PreviewScope::Managed && descriptor.assets.is_some() {
+        return Err(Error::Preview(
+            "managed preview descriptor must not carry a full asset table".to_owned(),
+        ));
+    }
     if let Some(assets) = &descriptor.assets {
+        if assets.managed.digest != descriptor.digest || assets.managed.size != descriptor.size {
+            return Err(Error::Preview(
+                "preview descriptor managed asset differs from its generation identity".to_owned(),
+            ));
+        }
         for asset in [
             &assets.managed,
             &assets.manual,
@@ -292,6 +304,16 @@ pub fn verify_descriptor_with_key(
                 )));
             }
         }
+    }
+    if let Some(asset) = &descriptor.qualification
+        && (asset.name.is_empty()
+            || asset.name.contains('/')
+            || asset.digest.len() != 64
+            || asset.size == 0)
+    {
+        return Err(Error::Preview(
+            "preview qualification evidence is invalid".to_owned(),
+        ));
     }
     Ok(descriptor)
 }

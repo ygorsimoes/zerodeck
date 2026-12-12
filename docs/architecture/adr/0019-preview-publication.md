@@ -22,7 +22,8 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
   from the artifact's `ci-<run>-<sha>` build id, never from a comparison with the synthetic
   `refs/pull/<n>/merge` ref. A merge commit must have the approved head as a parent, and the other
   parent becomes the descriptor's base. The `lifecycle` job is required alongside the core CI jobs.
-  A reused descriptor must match the requested scope. The preview key is written to the runner temp
+  A reused descriptor must match the requested PR, head, tested merge, base, run attempt, artifact
+  id, version, build id and scope. The preview key is written to the runner temp
   directory, its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the
   pinned dev container; it never enters the workspace or `dist/`. Preview and Channels runs share
   one concurrency group because both write the unprotected `channels` branch.

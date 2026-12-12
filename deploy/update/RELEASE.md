@@ -35,6 +35,8 @@ from a reviewed `main` commit:
    GitHub replace the identity with an `untagged-*` placeholder.
 3. `prepare` downloads the draft `candidate.json`, verifies its build attestation, checks that the
    draft still targets the reviewed source, and decides whether a build or qualification is needed.
+   A complete release asset set, including `SHA256SUMS.txt`, is required; a partial draft is
+   rejected rather than published.
 4. `build` packages and attests the assets once. Re-run operations never rebuild a candidate whose
    digest or attestation already exists.
 5. `qualify` downloads the draft archives and runs the lifecycle suite from the protected `main`
@@ -210,8 +212,9 @@ run, its `head_sha` must equal the current PR head, and the selected artifact mu
 after the current attempt started. `tested_sha` is derived from the artifact's
 `ci-<run>-<sha>` build id; a merge commit must have the approved head as one parent, and the other
 parent becomes the descriptor's `base_sha`. The workflow never compares the PR head with the
-synthetic `refs/pull/<n>/merge` commit. A reused descriptor must match the requested scope. It
-creates one immutable prerelease tagged
+synthetic `refs/pull/<n>/merge` commit. A reused descriptor must match the requested PR, head,
+tested merge, base, run attempt, artifact id, version, build id and scope, and the uploaded
+archives must match the signed descriptor digests. It creates one immutable prerelease tagged
 `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
 release exists but is not selectable. Re-running the same build is idempotent: it reuses the

@@ -64,6 +64,7 @@ pub const ASSETS: [&str; 9] = [
 /// Publishes or reconciles one release.
 #[allow(clippy::too_many_lines)]
 pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Error> {
+    crate::tag::ReleaseTag::parse(&options.tag)?;
     let names = asset_names(&options.tag);
     let mut changed = options.from_draft;
     let mut release = fetch(gh, options)?;
@@ -84,10 +85,9 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
     }
 
     if options.from_draft {
+        // Reconcile from the release itself: local leftovers must never become publication input.
         for name in &names {
-            if !options.dist.join(name).is_file() {
-                gh.download_release_asset(&release, name, &options.dist)?;
-            }
+            gh.download_release_asset(&release, name, &options.dist)?;
         }
     }
     validate_dist(&options.dist, &options.tag, options.release_id, &names)?;
@@ -183,11 +183,7 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
             "immutable releases were not confirmed by the isolated policy step".to_owned(),
         ));
     }
-    let version = options
-        .tag
-        .strip_prefix('v')
-        .ok_or_else(|| Error::Publish("tag must start with v".to_owned()))?;
-    let is_prerelease = version.contains('-');
+    let is_prerelease = crate::tag::ReleaseTag::parse(&options.tag)?.is_prerelease();
     if is_prerelease != options.prerelease {
         return Err(Error::Publish(format!(
             "{} prerelease flag does not match the tag",
@@ -469,7 +465,6 @@ mod tests {
     use crate::github::Gh;
     use crate::util::sha256_file;
     use std::fmt::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -622,8 +617,7 @@ esac
             release = release_path.display(),
             assets = assets_dir.display()
         );
-        std::fs::write(&script, script_body).expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&script, &script_body);
         (
             Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
             PublishOptions {
@@ -680,8 +674,7 @@ esac
             release = release_path.display(),
             assets = assets_dir.display()
         );
-        std::fs::write(&script, script_body).expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&script, &script_body);
         (
             Gh::new(script.display().to_string(), "ygorsimoes/zerodeck"),
             PublishOptions {

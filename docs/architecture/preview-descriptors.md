@@ -25,7 +25,9 @@ preview never authorizes or mutates a Stable/Testing channel.
   derived from the artifact's `ci-<run>-<sha>` build id, never from comparing the PR head to the
   synthetic `refs/pull/<n>/merge` commit. A tested merge commit must have the approved head as a
   parent, and its other parent becomes the descriptor's base. A reused descriptor must match the
-  requested scope. It must not execute PR-controlled code with publishing credentials and must not
+  requested PR, head, tested merge, base, run attempt, artifact id, version, build id and scope.
+  The uploaded archives are compared with the signed descriptor digests and sizes before any
+  release mutation. It must not execute PR-controlled code with publishing credentials and must not
   trust artifact-supplied scripts. The preview signing key is written to the runner temp directory,
   its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the pinned dev
   container; it is never placed in `dist/`, an artifact, the Docker image or a cache.

@@ -254,6 +254,7 @@ pub fn sign_release(
         }
     }
 
+    reject_symlink(&options.out)?;
     make_dir(&options.out)?;
     let expires = now()? + options.expires_days * DAY;
     let document = ChannelDocument {
@@ -345,6 +346,7 @@ pub fn update_channels(
     options: &UpdateChannelsOptions,
 ) -> Result<UpdateChannelsOutcome, Error> {
     let allowlist = Allowlist::load(&options.allowlist)?;
+    reject_symlink(&options.trusted_root)?;
     let trusted = crate::signature::keys_from_document(
         &std::fs::read(&options.trusted_root).map_err(|source| Error::Io {
             path: options.trusted_root.clone(),
@@ -624,6 +626,8 @@ pub fn verify_channel_directory(
     trusted_root: &Path,
     expected_tag: Option<&str>,
 ) -> Result<ChannelDocument, Error> {
+    reject_symlink(directory)?;
+    reject_symlink(trusted_root)?;
     let trusted =
         crate::signature::keys_from_document(&std::fs::read(trusted_root).map_err(|source| {
             Error::Io {
@@ -651,6 +655,7 @@ pub fn verify_channel_remote(
     let Some(document) = gh.channel_contents(&format!("{channel}.json"))? else {
         return Ok(None);
     };
+    reject_symlink(trusted_root)?;
     let trusted =
         crate::signature::keys_from_document(&std::fs::read(trusted_root).map_err(|source| {
             Error::Io {
@@ -1258,7 +1263,6 @@ mod tests {
     }
 
     fn fake_gh(directory: &Path, release: &Path, source: &str) -> crate::github::Gh {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = directory.join("gh");
         let body = format!(
             "#!/usr/bin/env bash\n\
@@ -1272,11 +1276,7 @@ mod tests {
             release.display(),
             source
         );
-        let temporary = directory.join("gh.tmp");
-        std::fs::write(&temporary, body).expect("fake gh");
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
-            .expect("fake gh executable");
-        std::fs::rename(&temporary, &script).expect("publish fake gh");
+        crate::util::write_executable(&script, &body);
         crate::github::Gh::new(script.display().to_string(), "o/r")
     }
 

@@ -167,6 +167,7 @@ pub fn verify_qualification(
     if profile != "pr" && profile != "full" {
         return Err(Error::Provenance("profile must be pr or full".to_owned()));
     }
+    crate::tag::ReleaseTag::parse(tag)?;
     if expected.source_ref != format!("refs/tags/{tag}") {
         return Err(Error::Provenance(format!(
             "qualification evidence must be from refs/tags/{tag}"
@@ -335,19 +336,14 @@ fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
 #[cfg(test)]
 mod tests {
     use super::{Allowlist, QualificationExpectation, find_key, verify_qualification};
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
     fn fake_gh(directory: &Path, message: &str) -> crate::github::Gh {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = directory.join("gh");
-        std::fs::write(
+        crate::util::write_executable(
             &script,
-            format!("#!/usr/bin/env bash\necho '{message}' >&2\nexit 1\n"),
-        )
-        .expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("fake gh executable");
+            &format!("#!/usr/bin/env bash\necho '{message}' >&2\nexit 1\n"),
+        );
         crate::github::Gh::new(script.display().to_string(), "o/r")
     }
 
@@ -394,12 +390,10 @@ mod tests {
         )
         .expect("predicate");
         let script = directory.join("gh");
-        std::fs::write(
+        crate::util::write_executable(
             &script,
-            format!("#!/bin/sh\ncat '{}'\n", predicate_path.display()),
-        )
-        .expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            &format!("#!/bin/sh\ncat '{}'\n", predicate_path.display()),
+        );
         let gh = crate::github::Gh::new(script.display().to_string(), "o/r");
         let assets = [
             ("zerodeck-v1.0.0-linux-x86_64.tar.gz", "a".repeat(64)),

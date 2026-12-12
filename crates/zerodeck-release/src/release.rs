@@ -118,6 +118,7 @@ pub fn verify_candidate(gh: &Gh, options: &CandidateOptions) -> Result<Candidate
             "--channel must be stable or beta".to_owned(),
         ));
     }
+    crate::tag::ReleaseTag::parse(&options.tag)?;
     if options.operation != "release"
         && options.operation != "prepare"
         && options.operation != "publish"
@@ -368,7 +369,9 @@ fn asset_digest(assets: &serde_json::Map<String, Value>, name: &str) -> String {
 }
 
 fn required_assets(tag: &str) -> Vec<String> {
-    crate::assets::checksum_assets(tag, "x86_64")
+    let mut assets = crate::assets::checksum_assets(tag, "x86_64");
+    assets.push(crate::assets::SUMS.to_owned());
+    assets
 }
 
 fn validate_manifest(
@@ -450,6 +453,20 @@ pub struct CutOutcome {
 /// Cuts a release (or dispatches publish for an existing candidate).
 #[allow(clippy::too_many_lines)]
 pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
+    if options.channel != "stable" && options.channel != "beta" {
+        return Err(Error::Release(
+            "--channel must be beta or stable".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.operation.as_str(),
+        "release" | "prepare" | "publish"
+    ) {
+        return Err(Error::Release(format!(
+            "--operation must be release, prepare or publish, got {}",
+            options.operation
+        )));
+    }
     if options.operation == "publish" {
         let mut tag = options.tag.clone();
         if tag.is_none()
@@ -457,8 +474,10 @@ pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
         {
             tag = Some(format!("v{}", version.trim_start_matches('v')));
         }
-        let candidate = find_draft(gh, tag.as_deref(), &options.channel)
-            .or_else(|_| find_published(gh, tag.as_deref(), &options.channel))?;
+        let candidate = match find_draft(gh, tag.as_deref(), &options.channel)? {
+            Some(candidate) => candidate,
+            None => find_published(gh, tag.as_deref(), &options.channel)?,
+        };
         let dispatch = dispatch_publish(
             gh,
             &candidate.tag_name,
@@ -677,10 +696,20 @@ pub fn cut(gh: &Gh, options: &CutOptions) -> Result<CutOutcome, Error> {
         "draft": true,
         "prerelease": options.channel == "beta",
     });
-    let created = gh.create_release(&payload)?;
-    let release_id = created.get("id").and_then(Value::as_u64).ok_or_else(|| {
-        Error::Release("draft creation returned no numeric release id".to_owned())
-    })?;
+    let created = match gh.create_release(&payload) {
+        Ok(created) => created,
+        Err(error) => {
+            // No draft exists, so leaving the tag would block every later cut at this version.
+            let _ = gh.delete_tag(&plan.tag);
+            return Err(error);
+        }
+    };
+    let Some(release_id) = created.get("id").and_then(Value::as_u64) else {
+        let _ = gh.delete_tag(&plan.tag);
+        return Err(Error::Release(
+            "draft creation returned no numeric release id".to_owned(),
+        ));
+    };
     if created.get("tag_name").and_then(Value::as_str) != Some(plan.tag.as_str()) {
         let _ = gh.delete_release(release_id);
         let _ = gh.delete_tag(&plan.tag);
@@ -743,18 +772,19 @@ fn dispatch_publish(
     serde_json::from_str(&text).or(Ok(Value::Null))
 }
 
-fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Error> {
+fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Option<Release>, Error> {
     let mut drafts: Vec<Release> = gh
         .releases()?
         .into_iter()
         .filter(|release| {
-            release.draft
+            is_release(release)
+                && release.draft
                 && tag.is_none_or(|tag| release.tag_name == tag)
                 && release.prerelease == (channel == "beta")
         })
         .collect();
     if drafts.is_empty() {
-        return Err(Error::Release("no active draft candidate".to_owned()));
+        return Ok(None);
     }
     if drafts.len() > 1 {
         return Err(Error::Release(format!(
@@ -766,7 +796,7 @@ fn find_draft(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Erro
                 .join(", ")
         )));
     }
-    Ok(drafts.remove(0))
+    Ok(Some(drafts.remove(0)))
 }
 
 fn find_published(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, Error> {
@@ -774,7 +804,9 @@ fn find_published(gh: &Gh, tag: Option<&str>, channel: &str) -> Result<Release, 
         .releases()?
         .into_iter()
         .filter(|release| {
-            !release.draft
+            is_release(release)
+                && !release.draft
+                && release.immutable
                 && tag.is_none_or(|tag| release.tag_name == tag)
                 && release.prerelease == (channel == "beta")
         })
@@ -858,7 +890,10 @@ pub fn compute_plan(
     }
     let published = gh.releases()?;
     let published_stable = latest_release(&published, true);
-    let drafts: Vec<&Release> = published.iter().filter(|release| release.draft).collect();
+    let drafts: Vec<&Release> = published
+        .iter()
+        .filter(|release| is_release(release) && release.draft)
+        .collect();
     let published_stable_version = published_stable
         .and_then(|release| ReleaseTag::parse(&release.tag_name).ok())
         .map(|tag| {
@@ -869,7 +904,7 @@ pub fn compute_plan(
         });
     let mut beta_base_versions: BTreeSet<String> = published
         .iter()
-        .filter(|release| !release.draft && release.prerelease)
+        .filter(|release| !release.draft && release.immutable && release.prerelease)
         .filter_map(|release| ReleaseTag::parse(&release.tag_name).ok())
         .map(|tag| {
             format!(
@@ -1019,7 +1054,7 @@ pub fn compute_plan(
         .map(|release| release.tag_name.as_str())
         .collect();
     if published_tags.contains(tag.as_str()) {
-        blocker = Some(format!("tag {tag} is already published and immutable"));
+        blocker = Some(format!("tag {tag} is already published"));
     }
     if drafts.len() > 1 {
         blocker = Some(format!(
@@ -1156,10 +1191,14 @@ fn is_stable_version(value: &str) -> bool {
     parse_stable(value).is_some()
 }
 
+fn is_release(release: &Release) -> bool {
+    ReleaseTag::parse(&release.tag_name).is_ok()
+}
+
 fn latest_release(releases: &[Release], stable: bool) -> Option<&Release> {
     releases
         .iter()
-        .filter(|release| !release.draft && (!stable || !release.prerelease))
+        .filter(|release| !release.draft && release.immutable && (!stable || !release.prerelease))
         .filter_map(|release| {
             ReleaseTag::parse(&release.tag_name)
                 .ok()
@@ -1587,10 +1626,29 @@ pub fn verify_postconditions(
     channel: &str,
     root: &Path,
 ) -> Result<(), Error> {
-    let release = gh
-        .release(release_id)?
-        .or_else(|| gh.release_by_tag(tag).ok().flatten())
-        .ok_or_else(|| Error::Release(format!("release {tag} not found")))?;
+    if !matches!(operation, "release" | "publish" | "prepare") {
+        return Err(Error::Release(format!(
+            "--operation must be release, publish or prepare, got {operation}"
+        )));
+    }
+    if !matches!(channel, "stable" | "beta" | "testing") {
+        return Err(Error::Release(format!(
+            "--channel must be stable, beta or testing, got {channel}"
+        )));
+    }
+    crate::tag::ReleaseTag::parse(tag)?;
+    let release = match gh.release(release_id)? {
+        Some(release) => release,
+        None => gh
+            .release_by_tag(tag)?
+            .ok_or_else(|| Error::Release(format!("release {tag} not found")))?,
+    };
+    if release.tag_name != tag {
+        return Err(Error::Release(format!(
+            "release {release_id} has tag {}, expected {tag}",
+            release.tag_name
+        )));
+    }
     let published = !release.draft;
     if matches!(operation, "release" | "publish") && (!published || !release.immutable) {
         return Err(Error::Release(format!(
@@ -1780,12 +1838,11 @@ fn replace_regex(text: &str, pattern: &str, replacement: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateOptions, CutOptions, compact_lists, compute_plan, cut, parse_stable,
+        CandidateOptions, CutOptions, compact_lists, compute_plan, cut, is_release, parse_stable,
         python_version, verify_candidate, verify_postconditions,
     };
     use crate::Error;
     use crate::github::Gh;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
     struct Temp(std::path::PathBuf);
@@ -1822,8 +1879,7 @@ case "$endpoint" in
 esac
 "#
         );
-        std::fs::write(&path, script).expect("fake gh");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&path, &script);
         Gh::new(path.display().to_string(), "ygorsimoes/zerodeck")
     }
 
@@ -1921,8 +1977,7 @@ esac
             install = install_path.display(),
             release = release_path.display()
         );
-        std::fs::write(&script, script_body).expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        crate::util::write_executable(&script, &script_body);
         Gh::new(script.display().to_string(), "ygorsimoes/zerodeck")
     }
 
@@ -1979,6 +2034,14 @@ esac
     }
 
     #[test]
+    fn postconditions_reject_an_unknown_operation_or_channel() {
+        let gh = Gh::new("definitely-not-gh", "o/r");
+        let temp = Temp::new("postconditions-unknown");
+        assert!(verify_postconditions(&gh, "bogus", "v1.2.3", 1, "stable", &temp.0).is_err());
+        assert!(verify_postconditions(&gh, "prepare", "v1.2.3", 1, "nightly", &temp.0).is_err());
+    }
+
+    #[test]
     fn candidate_rejects_unknown_operations_before_any_network_read() {
         let options = CandidateOptions {
             root: std::path::PathBuf::from("."),
@@ -2026,7 +2089,7 @@ esac
     fn cut_dispatches_publish_for_the_single_draft() {
         let temp = Temp::new("cut-publish");
         let script = temp.0.join("gh");
-        std::fs::write(
+        crate::util::write_executable(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -2036,9 +2099,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 "#,
-        )
-        .expect("fake gh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        );
         let gh = Gh::new(script.display().to_string(), "ygorsimoes/zerodeck");
         let outcome = cut(
             &gh,
@@ -2072,6 +2133,25 @@ esac
             compute_plan(&gh, Path::new("."), "stable", "short", "main", None).expect_err("sha"),
             Error::Release(_)
         ));
+    }
+
+    #[test]
+    fn release_selection_ignores_preview_tags() {
+        let release = |tag: &str| crate::github::Release {
+            id: 1,
+            tag_name: tag.to_owned(),
+            draft: false,
+            prerelease: false,
+            immutable: true,
+            target_commitish: String::new(),
+            body: String::new(),
+            upload_url: String::new(),
+            assets: Vec::new(),
+        };
+        assert!(is_release(&release("v1.2.3")));
+        assert!(is_release(&release("v1.2.3-beta.1")));
+        assert!(!is_release(&release("preview-pr-1-run-2-attempt-1")));
+        assert!(!is_release(&release("v1.2")));
     }
 
     #[test]

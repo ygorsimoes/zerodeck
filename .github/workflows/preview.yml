@@ -124,7 +124,7 @@ jobs:
             exit 1
           }
           jobs="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")"
-          for job in rust deny python frontend docker; do
+          for job in rust deny python frontend docker lifecycle; do
             jq -e --arg name "${job}" \
               '.jobs[] | select(.name == $name and .conclusion == "success")' \
               <<<"${jobs}" >/dev/null || {
@@ -132,13 +132,13 @@ jobs:
               exit 1
             }
           done
-          tested_sha="$(jq -r .head_sha <<<"${run}")"
-          run_attempt="$(jq -r .run_attempt <<<"${run}")"
-          merge_sha="$(gh api "repos/${REPO}/git/ref/pull/${PR}/merge" --jq .object.sha 2>/dev/null || true)"
-          if [[ -n "${merge_sha}" && "${merge_sha}" != "${tested_sha}" ]]; then
-            echo "run tested ${tested_sha}, but refs/pull/${PR}/merge is ${merge_sha}" >&2
+          run_head="$(jq -r .head_sha <<<"${run}")"
+          if [[ "${run_head}" != "${PR_HEAD_SHA}" ]]; then
+            echo "run ${run_id} tested head ${run_head}, not the current PR head ${PR_HEAD_SHA}" >&2
             exit 1
           fi
+          run_attempt="$(jq -r .run_attempt <<<"${run}")"
+          run_number="$(jq -r .run_number <<<"${run}")"
           # CI uploads ci-package with 14-day retention. The artifact must still be unexpired; a
           # repo-wide retention API read needs administration scope and is not required here.
 
@@ -166,7 +166,7 @@ jobs:
           {
             echo "RUN_ID=${run_id}"
             echo "RUN_ATTEMPT=${run_attempt}"
-            echo "TESTED_SHA=${tested_sha}"
+            echo "RUN_NUMBER=${run_number}"
             echo "ARTIFACT_ID=${artifact_id}"
           } >>"${GITHUB_ENV}"
       - name: Download only the retained CI artifact
@@ -185,18 +185,64 @@ jobs:
           }
           version="$(tar -xOzf "${managed}" release.json | jq -r .version)"
           build_id="$(tar -xOzf "${managed}" release.json | jq -r .build_id)"
+          prefix="ci-${RUN_NUMBER}-"
+          [[ "${build_id}" == "${prefix}"* ]] || {
+            echo "artifact build id ${build_id} does not belong to run ${RUN_NUMBER}" >&2
+            exit 1
+          }
+          tested_sha="${build_id#"${prefix}"}"
+          [[ "${tested_sha}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "artifact build id has no tested merge commit: ${build_id}" >&2
+            exit 1
+          }
           {
             echo "MANAGED_ASSET=${managed}"
             echo "MANUAL_ASSET=${manual}"
             echo "PREVIEW_VERSION=${version}"
             echo "PREVIEW_BUILD=${build_id}"
+            echo "TESTED_SHA=${tested_sha}"
           } >>"${GITHUB_ENV}"
+      - name: Reuse an existing preview descriptor
+        run: |
+          set -euo pipefail
+          tag="preview-pr-${{ inputs.pr }}-run-${RUN_ID}-attempt-${RUN_ATTEMPT}"
+          mkdir -p dist
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" >/dev/null 2>dist/release.err; then
+            if gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" \
+              --pattern preview-descriptor.json --pattern preview-descriptor.json.sig \
+              --dir dist --clobber >/dev/null 2>&1; then
+              echo "PREVIEW_REUSE=1" >>"${GITHUB_ENV}"
+            fi
+          else
+            if ! grep -q 'HTTP 404' dist/release.err; then
+              cat dist/release.err >&2
+              exit 1
+            fi
+          fi
+          rm -f dist/release.err
       - name: Prepare the preview signing key
         run: |
           set -euo pipefail
           key="${RUNNER_TEMP}/preview-signing-key.pem"
           (umask 077 && printf '%s\n' "${{ secrets.PREVIEW_SIGNING_KEY }}" >"${key}")
+      - name: Verify the preview key against the pinned public key
+        env:
+          PREVIEW_PUBLIC_KEY: ${{ secrets.PREVIEW_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          key="${RUNNER_TEMP}/preview-signing-key.pem"
+          [[ -n "${PREVIEW_PUBLIC_KEY}" ]] || {
+            echo "PREVIEW_PUBLIC_KEY is not configured in the release-preview environment" >&2
+            exit 1
+          }
+          derived="$(openssl pkey -in "${key}" -pubout -outform DER 2>/dev/null \
+            | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          [[ "${derived}" == "${PREVIEW_PUBLIC_KEY}" ]] || {
+            echo "the preview signing key does not match PREVIEW_PUBLIC_KEY" >&2
+            exit 1
+          }
       - name: Build and sign the schema 2 descriptor
+        if: env.PREVIEW_REUSE != '1'
         env:
           PR: ${{ inputs.pr }}
           SCOPE: ${{ inputs.scope }}
@@ -217,12 +263,21 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           if gh api "repos/${GITHUB_REPOSITORY}/contents/previews.json?ref=channels" \
-            -H "Accept: application/vnd.github.raw" >dist/previews.json 2>/dev/null; then
+            -H "Accept: application/vnd.github.raw" >dist/previews.json 2>dist/previews.err; then
             gh api "repos/${GITHUB_REPOSITORY}/contents/previews.json.sig?ref=channels" \
-              -H "Accept: application/vnd.github.raw" >dist/previews.json.sig
+              -H "Accept: application/vnd.github.raw" >dist/previews.json.sig 2>dist/previews.err || {
+              cat dist/previews.err >&2
+              exit 1
+            }
           else
-            rm -f dist/previews.json dist/previews.json.sig
+            if grep -q 'HTTP 404' dist/previews.err; then
+              rm -f dist/previews.json dist/previews.json.sig
+            else
+              cat dist/previews.err >&2
+              exit 1
+            fi
           fi
+          rm -f dist/previews.err
       - name: Publish the immutable preview and update the index last
         env:
           PR: ${{ inputs.pr }}

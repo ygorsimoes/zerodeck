@@ -110,6 +110,7 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
                 &format!("refs/tags/{}", options.tag),
             )?;
         }
+        let source_ref = format!("refs/tags/{}", options.tag);
         provenance::verify_qualification(
             gh,
             &options.dist.join(format!(
@@ -117,8 +118,13 @@ pub fn publish(gh: &Gh, options: &PublishOptions) -> Result<PublishOutcome, Erro
                 options.tag
             )),
             &options.tag,
-            &format!("refs/tags/{}", options.tag),
             profile,
+            &provenance::QualificationExpectation {
+                source_sha,
+                source_ref: &source_ref,
+                release_id: Some(options.release_id),
+                release: Some(&release),
+            },
         )?;
     }
 
@@ -322,15 +328,42 @@ fn validate_dist(dist: &Path, tag: &str, release_id: u64, names: &[String]) -> R
         .get("assets")
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Publish("candidate.json has no asset table".to_owned()))?;
-    for name in names
+    let expected_assets: BTreeSet<&str> = names
         .iter()
-        .filter(|name| name.as_str() != crate::assets::CANDIDATE)
-    {
-        if !table.contains_key(name) {
+        .map(String::as_str)
+        .filter(|name| *name != crate::assets::CANDIDATE)
+        .collect();
+    let actual_assets: BTreeSet<&str> = table.keys().map(String::as_str).collect();
+    if expected_assets != actual_assets {
+        return Err(Error::Publish(
+            "candidate.json asset table does not match the release asset set".to_owned(),
+        ));
+    }
+    for name in expected_assets {
+        let expected: AssetRecord = serde_json::from_value(
+            table
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::Publish(format!("candidate.json does not list {name}")))?,
+        )?;
+        let actual = AssetRecord::from_file(&dist.join(name))?;
+        if actual != expected {
             return Err(Error::Publish(format!(
-                "candidate.json does not list {name}"
+                "candidate.json digest or size does not match {name}"
             )));
         }
+    }
+    let expected_checksums: BTreeSet<String> = names
+        .iter()
+        .filter(|name| {
+            name.as_str() != crate::assets::SUMS && name.as_str() != crate::assets::CANDIDATE
+        })
+        .cloned()
+        .collect();
+    if entries != expected_checksums {
+        return Err(Error::Publish(
+            "SHA256SUMS.txt does not list exactly the release assets".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -530,6 +563,20 @@ mod tests {
         manifest["releaseId"] = serde_json::json!(2);
         std::fs::write(
             temp.0.join("candidate.json"),
+            serde_json::to_vec(&manifest).expect("candidate"),
+        )
+        .expect("candidate");
+        assert!(validate_dist(&temp.0, tag, 1, &names).is_err());
+
+        let temp = Temp::new("manifest-digest");
+        let names = complete_dist(&temp, tag);
+        let manifest_path = temp.0.join("candidate.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read")).expect("json");
+        manifest["assets"]["ZeroDeck-Install.desktop"]["sha256"] =
+            serde_json::json!("0".repeat(64));
+        std::fs::write(
+            &manifest_path,
             serde_json::to_vec(&manifest).expect("candidate"),
         )
         .expect("candidate");

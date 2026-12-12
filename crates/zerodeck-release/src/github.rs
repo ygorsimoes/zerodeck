@@ -125,7 +125,14 @@ impl Gh {
                 source,
             })?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("HTTP 404") {
+                return Ok(None);
+            }
+            return Err(Error::Release(format!(
+                "gh api {endpoint} failed: {}",
+                stderr.trim()
+            )));
         }
         serde_json::from_slice(&output.stdout)
             .map(Some)
@@ -383,5 +390,38 @@ impl AssetRecord {
                 })?
                 .len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gh;
+
+    fn fake(directory: &std::path::Path, stderr: &str) -> Gh {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = directory.join(format!("gh-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&script, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n"))
+            .expect("fake gh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        Gh::new(script.display().to_string(), "o/r")
+    }
+
+    #[test]
+    fn api_optional_returns_none_only_for_a_missing_resource() {
+        let directory = std::env::temp_dir().join(format!("zerodeck-gh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp");
+        let missing = fake(&directory, "HTTP 404: Not Found");
+        assert!(
+            missing
+                .api_optional("repos/o/r/releases/tags/v1")
+                .expect("missing")
+                .is_none()
+        );
+        let failed = fake(&directory, "dial tcp 127.0.0.1:443: connection refused");
+        assert!(
+            failed.api_optional("repos/o/r/releases/tags/v1").is_err(),
+            "an operational API failure must not look like a missing release"
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

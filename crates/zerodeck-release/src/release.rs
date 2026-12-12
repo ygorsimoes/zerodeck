@@ -285,12 +285,18 @@ pub fn verify_candidate(gh: &Gh, options: &CandidateOptions) -> Result<Candidate
         ));
     }
     let mut needs_qualify = 1;
+    let source_ref = format!("refs/tags/{}", options.tag);
     match provenance::verify_qualification(
         gh,
         &managed,
         &options.tag,
-        &format!("refs/tags/{}", options.tag),
         expected_profile,
+        &provenance::QualificationExpectation {
+            source_sha: &options.source_sha,
+            source_ref: &source_ref,
+            release_id: Some(release.id),
+            release: Some(&release),
+        },
     ) {
         Ok(()) => needs_qualify = 0,
         Err(Error::QualificationMissing(_)) => {

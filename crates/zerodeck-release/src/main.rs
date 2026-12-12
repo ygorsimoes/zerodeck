@@ -196,6 +196,9 @@ enum Command {
         trusted_root: PathBuf,
         #[arg(long)]
         expected_tag: Option<String>,
+        /// Verify the published `channels` branch instead of the local checkout.
+        #[arg(long)]
+        remote: bool,
     },
     /// Upload, verify and optionally publish one draft release.
     Publish {
@@ -416,6 +419,8 @@ enum ProvenanceCommand {
         file: PathBuf,
         #[arg(long)]
         tag: String,
+        #[arg(long)]
+        source_sha: String,
         #[arg(long)]
         source_ref: String,
         #[arg(long)]
@@ -643,13 +648,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             directory,
             trusted_root,
             expected_tag,
+            remote,
         } => {
-            let document = zerodeck_release::verify_channel_directory(
-                &directory,
-                &channel,
-                &trusted_root,
-                expected_tag.as_deref(),
-            )?;
+            let document = if remote {
+                zerodeck_release::verify_channel_remote(
+                    &gh,
+                    &channel,
+                    &trusted_root,
+                    expected_tag.as_deref(),
+                )?
+                .ok_or_else(|| {
+                    zerodeck_release::Error::Channel(format!("{channel} channel is missing"))
+                })?
+            } else {
+                zerodeck_release::verify_channel_directory(
+                    &directory,
+                    &channel,
+                    &trusted_root,
+                    expected_tag.as_deref(),
+                )?
+            };
             println!(
                 "zerodeck-release: verified {channel} channel {} (sequence {}, expires {})",
                 document.version, document.sequence, document.expires
@@ -702,14 +720,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ProvenanceCommand::VerifyQualification {
                 file,
                 tag,
+                source_sha,
                 source_ref,
                 profile,
             } => zerodeck_release::provenance::verify_qualification(
                 &gh,
                 &file,
                 &tag,
-                &source_ref,
                 &profile,
+                &zerodeck_release::provenance::QualificationExpectation {
+                    source_sha: &source_sha,
+                    source_ref: &source_ref,
+                    release_id: None,
+                    release: None,
+                },
             )?,
         },
         Command::SignChannel {
@@ -741,6 +765,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     expires_days,
                     allow_historical: false,
                 },
+                None,
             )?;
             println!(
                 "zerodeck-release: signed {} and {}",

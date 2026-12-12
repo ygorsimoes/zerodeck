@@ -165,7 +165,11 @@ pub struct SignOutcome {
 
 /// Signs one release into a channel after verifying archive identity and provenance.
 #[allow(clippy::too_many_lines)]
-pub fn sign_release(gh: &Gh, options: &SignOptions) -> Result<SignOutcome, Error> {
+pub fn sign_release(
+    gh: &Gh,
+    options: &SignOptions,
+    qualification: Option<&provenance::QualificationExpectation<'_>>,
+) -> Result<SignOutcome, Error> {
     if !matches!(options.channel.as_str(), "stable" | "beta" | "testing") {
         return Err(Error::Channel(
             "--channel must be stable, beta or testing".to_owned(),
@@ -225,13 +229,29 @@ pub fn sign_release(gh: &Gh, options: &SignOptions) -> Result<SignOutcome, Error
         _ => "",
     };
     if !qualification_profile.is_empty() && !options.allow_historical {
-        provenance::verify_qualification(
-            gh,
-            &options.archive,
-            &options.tag,
-            &format!("refs/tags/{}", options.tag),
-            qualification_profile,
-        )?;
+        if let Some(expected) = qualification {
+            provenance::verify_qualification(
+                gh,
+                &options.archive,
+                &options.tag,
+                qualification_profile,
+                expected,
+            )?;
+        } else {
+            let source_ref = format!("refs/tags/{}", options.tag);
+            provenance::verify_qualification(
+                gh,
+                &options.archive,
+                &options.tag,
+                qualification_profile,
+                &provenance::QualificationExpectation {
+                    source_sha: &options.source_sha,
+                    source_ref: &source_ref,
+                    release_id: None,
+                    release: None,
+                },
+            )?;
+        }
     }
 
     make_dir(&options.out)?;
@@ -491,6 +511,7 @@ fn sign_from_release(
             trusted,
         );
     }
+    let source_ref = format!("refs/tags/{tag}");
     sign_release(
         gh,
         &SignOptions {
@@ -507,6 +528,12 @@ fn sign_from_release(
             expires_days: 90,
             allow_historical: historical,
         },
+        Some(&provenance::QualificationExpectation {
+            source_sha: &expected.source_sha,
+            source_ref: &source_ref,
+            release_id: Some(release.id),
+            release: Some(&release),
+        }),
     )?;
     write_descriptor(
         gh,
@@ -570,22 +597,15 @@ fn documents_fresh(
     else {
         return Ok(false);
     };
-    if channel_document.channel != channel || install_document.channel != channel {
-        return Err(Error::Channel(format!(
-            "the existing {channel} documents name a different channel"
-        )));
-    }
+    validate_channel_identity(&channel_document, &install_document, channel)?;
     Ok(channel_document.expires.saturating_sub(now) > CHANNEL_RENEW
         && install_document.expires.saturating_sub(now) > CHANNEL_RENEW
-        && channel_document.sequence == install_document.sequence
-        && channel_document.schema == MANIFEST_SCHEMA
         && channel_document.version == expected.version
         && channel_document.digest == expected.managed_digest
         && channel_document.size == expected.managed_size
         && channel_document.build_id == expected.build_id
         && channel_document.min_updater == MIN_UPDATER
         && channel_document.target == expected.target
-        && install_document.schema == MANIFEST_SCHEMA
         && install_document.version == expected.version
         && install_document.build_id == expected.build_id
         && install_document.tag == expected.tag
@@ -655,12 +675,10 @@ pub fn verify_channel_remote(
     Ok(Some(document))
 }
 
-fn validate_channel_pair(
+fn validate_channel_identity(
     document: &ChannelDocument,
     install: &InstallManifestDocument,
     channel: &str,
-    expected_tag: Option<&str>,
-    now: u64,
 ) -> Result<(), Error> {
     if document.channel != channel || install.channel != channel {
         return Err(Error::Channel(format!(
@@ -702,6 +720,17 @@ fn validate_channel_pair(
             "the {channel} document target does not match the install manifest"
         )));
     }
+    Ok(())
+}
+
+fn validate_channel_pair(
+    document: &ChannelDocument,
+    install: &InstallManifestDocument,
+    channel: &str,
+    expected_tag: Option<&str>,
+    now: u64,
+) -> Result<(), Error> {
+    validate_channel_identity(document, install, channel)?;
     if document.expires <= now {
         return Err(Error::Channel(format!("the {channel} document is expired")));
     }
@@ -906,13 +935,32 @@ fn refresh_descriptors(
     trusted: &[VerifyingKey],
 ) -> Result<bool, Error> {
     let releases = options.directory.join("releases");
-    let Ok(entries) = std::fs::read_dir(&releases) else {
-        return Ok(false);
+    reject_symlink(&releases)?;
+    let entries = match std::fs::read_dir(&releases) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(Error::Io {
+                path: releases,
+                source,
+            });
+        }
     };
     let now = now()?;
     let mut changed = false;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: options.directory.join("releases"),
+            source,
+        })?;
+        if !entry
+            .file_type()
+            .map_err(|source| Error::Io {
+                path: entry.path(),
+                source,
+            })?
+            .is_dir()
+        {
             continue;
         }
         let tag = entry.file_name().to_string_lossy().into_owned();
@@ -1462,7 +1510,7 @@ mod tests {
         .expect("install");
         sign_document(&install_path, &key_path).expect("sign install");
         assert!(
-            !documents_fresh(&temp, "stable", &expected, &trusted, 1_700_000_000).expect("valid"),
+            documents_fresh(&temp, "stable", &expected, &trusted, 1_700_000_000).is_err(),
             "document and install manifest sequences must agree"
         );
         let mut tampered = std::fs::read(&channel_path).expect("channel");

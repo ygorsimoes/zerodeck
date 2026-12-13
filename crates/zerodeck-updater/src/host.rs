@@ -249,6 +249,14 @@ fn install_files(
             0o644,
         )?;
     }
+    let authorizer = wrapper.join("polkit/zerodeck-authorize");
+    if authorizer.is_file() {
+        install_file(
+            &authorizer,
+            &options.controller_root.join("bin/zerodeck-authorize"),
+            0o755,
+        )?;
+    }
     let polkit_file = wrapper.join("polkit/com.zerodeck.admin.policy");
     if polkit_file.is_file() {
         let actions = options

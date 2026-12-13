@@ -1,0 +1,27 @@
+#!/bin/sh
+# Narrow root-owned entry point for the Polkit QAM authorization action.
+#
+# pkexec invokes this wrapper as root. It accepts exactly one shape:
+#   zerodeck-authorize admin authorize --plan <canonical-uuid>
+# and then delegates to the installed controller. It never accepts another subcommand or free-form
+# argument from the caller.
+set -eu
+
+if [ "$#" -ne 4 ]; then
+    echo "usage: zerodeck-authorize admin authorize --plan <uuid>" >&2
+    exit 2
+fi
+if [ "$1" != "admin" ] || [ "$2" != "authorize" ] || [ "$3" != "--plan" ]; then
+    echo "zerodeck-authorize: unsupported arguments" >&2
+    exit 2
+fi
+case "$4" in
+    [0-9a-fA-F]*-[0-9a-fA-F]*-[0-9a-fA-F]*-[0-9a-fA-F]*-[0-9a-fA-F]*) ;;
+    *)
+        echo "zerodeck-authorize: invalid plan id" >&2
+        exit 2
+        ;;
+esac
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+exec "$root/bin/zerodeckctl" admin authorize --plan "$4" --root "$root"

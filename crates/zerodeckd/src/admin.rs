@@ -181,7 +181,7 @@ impl AdminBackend for ControllerAdmin {
             // bypass the OS prompt. The page receives the exact command for a user-level helper.
             Err(AdminError::AuthorizationRequired {
                 command: format!(
-                    "pkexec /home/.zerodeck/bin/zerodeckctl admin authorize --plan {plan_id}"
+                    "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
                 ),
             })
         })

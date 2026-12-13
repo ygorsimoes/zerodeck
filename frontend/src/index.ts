@@ -7,11 +7,14 @@ import {
 import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
+import { renderFallback } from './fallback-banner.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { discoverVisibleContext } from './qam/context.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
 import { discoverNativeQamRenderer } from './qam/native/discovery.ts';
 import { defaultQamStatus, type QamStatus } from './qam/status.ts';
+import { claimOwner, releaseOwner } from './steam/ownership.ts';
 import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
 import { detectRuntime } from './steam/runtime.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
@@ -50,6 +53,16 @@ function isSuperseded(): boolean {
 
 function start(): void {
   document.getElementById('zerodeck-fallback')?.remove();
+  const claim = claimOwner(window, owner);
+  if (claim === 'foreign') {
+    const message =
+      'ZeroDeck detected another Decky loader on this page and will not overwrite it. Remove one of the loaders and restart Steam.';
+    console.error(`[ZeroDeck] ${message}`);
+    renderFallback(discoverVisibleContext(), message);
+    return;
+  }
+  // Teardown removes only the marker this attempt installed, never a newer instance's marker.
+  const claimedMark = { ...owner };
   let stopped = false;
   let qamStatus: QamStatus = defaultQamStatus;
 
@@ -225,6 +238,7 @@ function start(): void {
     qam.unmount();
     cancelActivePickers();
     loader.dispose();
+    releaseOwner(window, claimedMark);
     delete window.__zerodeckTeardown;
   };
 

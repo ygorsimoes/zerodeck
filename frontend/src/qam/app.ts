@@ -33,6 +33,8 @@ export interface QamAppProps {
   getToken: () => string | undefined;
   /** Runs after React commits the panel host. */
   onReady?: () => void;
+  /** Runs when the panel content unmounts without the host tearing down. */
+  onUnmounted?: () => void;
   /** Surface the host mounted into: Steam's Quick Access Menu or the page overlay. */
   surface?: QamSurface;
   /** Opens a local ZIP through the QAM picker. */
@@ -82,6 +84,17 @@ function authorizationRequired(err: unknown): boolean {
   return err instanceof Error && err.name.includes('AdminAuthorizationRequired');
 }
 
+const AUTHORIZATION_MARKER = 'administrative authorization is required: ';
+
+/** Extracts the executable command from the daemon's authorization error, if present. */
+export function extractAuthorizationCommand(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  const index = err.message.indexOf(AUTHORIZATION_MARKER);
+  if (index < 0) return null;
+  const command = err.message.slice(index + AUTHORIZATION_MARKER.length).trim();
+  return command.length > 0 ? command : null;
+}
+
 interface UpdateStatusReply {
   installed: QamInstalledInfo;
   update: QamUpdateStatus;
@@ -121,7 +134,15 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     props.onReady?.();
   }, [props.onReady]);
 
-  useEffect(() => () => setQuickAccessVisible(false), []);
+  const onUnmounted = useRef(props.onUnmounted);
+  onUnmounted.current = props.onUnmounted;
+  useEffect(
+    () => () => {
+      setQuickAccessVisible(false);
+      onUnmounted.current?.();
+    },
+    [],
+  );
 
   useEffect(() => {
     const visibility = props.nativeVisibility;
@@ -162,9 +183,17 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     const onBack = () => {
       if (open) closePanel();
     };
+    const panelHasFocus = () => {
+      if (!context) return true;
+      const panel = viewDocument.getElementById('zerodeck-qam-panel');
+      const active = viewDocument.activeElement;
+      return Boolean(panel && active && panel.contains(active));
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (context && handleGamepadKey(event, context, open)) return;
-      if (event.key === 'Escape' && open) closePanel();
+      // Never consume Steam's Back key while focus is outside our panel (for example inside a
+      // plugin modal or a sibling document region).
+      if (event.key === 'Escape' && open && panelHasFocus()) closePanel();
     };
     viewWindow.addEventListener('zerodeck:qam-toggle', onToggle);
     viewWindow.addEventListener('zerodeck:qam-back', onBack);
@@ -174,7 +203,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       viewWindow.removeEventListener('zerodeck:qam-back', onBack);
       viewWindow.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, togglePanel, closePanel, context, viewWindow]);
+  }, [open, togglePanel, closePanel, context, viewWindow, viewDocument]);
 
   useEffect(() => {
     if (open) {
@@ -224,7 +253,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
           systemTab
             ? props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null)
             : Promise.resolve(null),
-          systemApi.status().catch(() => null),
+          systemTab ? systemApi.status().catch(() => null) : Promise.resolve(null),
         ]);
         if (cancelled) return;
         setCefState(cef.state);
@@ -233,17 +262,17 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
           setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
           setUpdate(status?.update ?? null);
           setInstalled(status?.installed ?? null);
-        }
-        // The typed system snapshot is authoritative. The legacy update_status route is still
-        // fetched for plugin health/update summaries, but it must not overwrite selection or
-        // availability: its channel is the last checked channel, not the selected one.
-        setSystemStatus(system);
-        if (system) {
-          setSystemOperation(system.operation ?? null);
-          // The daemon filters consumed and expired plans; only a valid snapshot may clear the
-          // local plan. A transient RPC failure must not discard an authorized plan.
-          setSystemPlan(system.pending_plan ?? null);
-          if (!system.pending_plan) setSystemAuthorization(null);
+          // The typed system snapshot is authoritative. The legacy update_status route is still
+          // fetched for plugin health/update summaries, but it must not overwrite selection or
+          // availability: its channel is the last checked channel, not the selected one.
+          setSystemStatus(system);
+          if (system) {
+            setSystemOperation(system.operation ?? null);
+            // The daemon filters consumed and expired plans; only a valid snapshot may clear the
+            // local plan. A transient RPC failure must not discard an authorized plan.
+            setSystemPlan(system.pending_plan ?? null);
+            if (!system.pending_plan) setSystemAuthorization(null);
+          }
         }
       } finally {
         inFlight = false;
@@ -351,6 +380,8 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       const status = await systemApi.status();
       setSystemStatus(status);
       setSystemOperation(status.operation ?? null);
+      setSystemPlan(status.pending_plan ?? null);
+      if (!status.pending_plan) setSystemAuthorization(null);
     } catch (err: unknown) {
       console.warn('[ZeroDeck] system status refresh failed', err);
     }
@@ -378,9 +409,10 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (!authorizationRequired(err)) throw err;
       // The page can never approve its own privileged action. Show the exact external command
       // and leave the plan ready for a retry after the operator runs it.
-      const message = describeActionError(err);
-      setSystemAuthorization(message);
-      setActionError({ name: 'system', message });
+      const command = extractAuthorizationCommand(err);
+      if (!command) throw err;
+      setSystemAuthorization(command);
+      setActionError({ name: 'system', message: describeActionError(err) });
       return false;
     }
   };
@@ -388,21 +420,26 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const prepareSystemPlan = async (action: AdminAction) => {
     setSystemBusy(true);
     setActionError(null);
-    setSystemAuthorization(null);
     try {
       const plan = await systemApi.plan(action);
+      setSystemAuthorization(null);
       setSystemPlan(plan);
       setSystemOperation(null);
       if (!(await authorizePlan(plan.id))) return;
       const operation = await systemApi.apply(plan.id);
       setSystemOperation(operation);
-      setSystemPlan(null);
-      setSystemAuthorization(null);
+      clearPendingPlan();
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
       setSystemBusy(false);
     }
+  };
+
+  const clearPendingPlan = () => {
+    setSystemPlan(null);
+    setSystemAuthorization(null);
+    setSystemStatus((previous) => (previous ? { ...previous, pending_plan: null } : previous));
   };
 
   const systemPlanUpgrade = async () => {
@@ -426,8 +463,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (!(await authorizePlan(planId))) return;
       const operation = await systemApi.apply(planId);
       setSystemOperation(operation);
-      setSystemPlan(null);
-      setSystemAuthorization(null);
+      clearPendingPlan();
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
@@ -443,8 +479,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     try {
       const result = await systemApi.cancel(planId);
       if (result.cancelled) {
-        setSystemPlan(null);
-        setSystemAuthorization(null);
+        clearPendingPlan();
         setSystemOperation(null);
       }
     } catch (err: unknown) {
@@ -547,7 +582,10 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       void systemUninstall();
     },
     onToggleOpen: togglePanel,
-    onOpenTab: setTab,
+    onOpenTab: (next) => {
+      setActionError(null);
+      setTab(next);
+    },
     onSelect: (name) => {
       setActionError(null);
       setSelected(name);

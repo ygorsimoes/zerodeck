@@ -29,6 +29,17 @@ function fact(label: string, value: string): ReactNode {
   return createElement('div', { className: 'zerodeck-qam-fact', key: label }, `${label}: ${value}`);
 }
 
+/** Formats a root-owned Unix timestamp without letting a bad value blank the panel. */
+function formatTimestamp(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return 'data inválida';
+  const milliseconds = seconds * 1000;
+  if (!Number.isFinite(milliseconds) || Math.abs(milliseconds) > 8.64e15) {
+    return 'data inválida';
+  }
+  const date = new Date(milliseconds);
+  return Number.isNaN(date.getTime()) ? 'data inválida' : date.toISOString();
+}
+
 function operationText(operation: AdminOperation | null | undefined): string | null {
   if (!operation) return null;
   if (operation.phase === 'downloading' && typeof operation.progress === 'number') {
@@ -81,12 +92,10 @@ function planDetails(plan: AdminPlan): ReactNode {
     preview ? fact('Preview', `PR #${preview.pr} · ${preview.commit} · ${preview.scope}`) : null,
     plan.source_generation ? fact('Geração de origem', plan.source_generation) : null,
     plan.source_anchor ? fact('Âncora de retorno', plan.source_anchor) : null,
-    fact('Expira em', new Date(plan.expires_at * 1000).toISOString()),
+    fact('Expira em', formatTimestamp(plan.expires_at)),
     fact(
       'Autorização externa',
-      plan.authorized_at
-        ? `registrada em ${new Date(plan.authorized_at * 1000).toISOString()}`
-        : 'pendente',
+      plan.authorized_at ? `registrada em ${formatTimestamp(plan.authorized_at)}` : 'pendente',
     ),
   );
 }
@@ -106,20 +115,31 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
     operation !== null &&
     operation !== undefined &&
     ['checking', 'downloading', 'verifying', 'applying', 'reconnecting'].includes(operation.phase);
+  const previewActive = status?.preview !== null && status?.preview !== undefined;
+  const planPending = planId !== null && planId !== undefined;
+  // A preview owns the active generation; channel and exact-version plans are rejected until it is
+  // left. The preview-return control stays available.
+  const channelDisabled = props.busy || operationActive || previewActive;
   const disabled = props.busy || operationActive;
+  // The single plan slot rejects a second plan. Keep the current plan and its command intact.
+  const planDisabled = channelDisabled || planPending;
+  const exactValid = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(exactVersion.trim());
+  const previewValid = /^[1-9][0-9]*$/.test(previewPr.trim());
+  // The daemon includes the plan id in the command. A command for another plan is stale.
+  const authorizationCommand =
+    props.authorizationCommand && planId && props.authorizationCommand.includes(planId)
+      ? props.authorizationCommand
+      : null;
+  const showAuthorizationHint = Boolean(authorizationCommand) && !plan?.authorized_at;
 
   const switchTarget = (target: ReleaseTarget) => props.onSwitch?.(target);
   const exactTarget = (): void => {
-    const version = exactVersion.trim();
-    if (!version) return;
-    switchTarget({ kind: 'exact_version', version });
+    if (!exactValid) return;
+    switchTarget({ kind: 'exact_version', version: exactVersion.trim() });
   };
   const previewTarget = (): void => {
-    const raw = previewPr.trim();
-    if (!/^[0-9]+$/.test(raw)) return;
-    const pr = Number(raw);
-    if (!Number.isSafeInteger(pr) || pr <= 0) return;
-    switchTarget({ kind: 'preview', pr, full: previewFull });
+    if (!previewValid) return;
+    switchTarget({ kind: 'preview', pr: Number(previewPr.trim()), full: previewFull });
   };
 
   return createElement(
@@ -160,11 +180,11 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           `${props.error.name}: ${props.error.message}`,
         )
       : null,
-    props.authorizationCommand
+    authorizationCommand
       ? createElement(
           'pre',
           { className: 'zerodeck-qam-command', 'data-testid': 'zerodeck-authorization-command' },
-          props.authorizationCommand,
+          authorizationCommand,
         )
       : null,
     createElement(
@@ -172,7 +192,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       { className: 'zerodeck-qam-actions' },
       createElement(
         'button',
-        { type: 'button', disabled: props.busy, onClick: () => props.onCheck?.() },
+        { type: 'button', disabled, onClick: () => props.onCheck?.() },
         props.busy ? 'Working…' : 'Verificar atualizações',
       ),
       available
@@ -180,7 +200,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'button',
             {
               type: 'button',
-              disabled: disabled || status?.pinned,
+              disabled: planDisabled || status?.pinned,
               onClick: () => props.onPlanUpgrade?.(),
             },
             'Atualizar canal',
@@ -191,7 +211,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'button',
             {
               type: 'button',
-              disabled: props.busy,
+              disabled: planDisabled,
               onClick: () => switchTarget({ kind: 'stable' }),
             },
             'Stable',
@@ -200,7 +220,11 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       available
         ? createElement(
             'button',
-            { type: 'button', disabled, onClick: () => switchTarget({ kind: 'beta' }) },
+            {
+              type: 'button',
+              disabled: planDisabled,
+              onClick: () => switchTarget({ kind: 'beta' }),
+            },
             'Beta',
           )
         : null,
@@ -228,7 +252,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       available
         ? createElement(
             'button',
-            { type: 'button', disabled, onClick: () => props.onUninstall?.() },
+            { type: 'button', disabled: planDisabled, onClick: () => props.onUninstall?.() },
             'Desinstalar',
           )
         : null,
@@ -245,7 +269,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           }),
           createElement(
             'button',
-            { type: 'button', disabled, onClick: exactTarget },
+            { type: 'button', disabled: planDisabled || !exactValid, onClick: exactTarget },
             'Instalar versão',
           ),
           createElement('input', {
@@ -268,7 +292,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           ),
           createElement(
             'button',
-            { type: 'button', disabled, onClick: previewTarget },
+            { type: 'button', disabled: planDisabled || !previewValid, onClick: previewTarget },
             'Instalar preview',
           ),
         )
@@ -280,14 +304,14 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           `Plano: ${planId}`,
         )
       : null,
-    status?.admin_authorization === 'cli-only'
+    showAuthorizationHint && status?.admin_authorization === 'cli-only'
       ? createElement(
           'p',
           { className: 'zerodeck-qam-hint' },
           'Autorize no Desktop Mode com o comando acima; depois volte ao painel e aplique o plano.',
         )
       : null,
-    status?.admin_authorization === 'polkit'
+    showAuthorizationHint && status?.admin_authorization === 'polkit'
       ? createElement(
           'p',
           { className: 'zerodeck-qam-hint' },

@@ -372,7 +372,7 @@ test('an available release names its version and channel', () => {
     failure: null,
   });
   assert.match(html, /Versão 0\.3\.0 disponível no canal stable/);
-  assert.match(html, /Para instalar, use o zerodeckctl/);
+  assert.match(html, /prepare o plano no painel e autorize/);
 });
 
 test('a failed check names the coarse reason', () => {

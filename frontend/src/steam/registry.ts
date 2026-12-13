@@ -50,8 +50,10 @@ export function createWebpackRegistry(scope: WebpackScope): ModuleRegistry | und
   return {
     modules(): ModuleEntry[] {
       const entries: ModuleEntry[] = [];
+      let visited = 0;
       for (const id of Object.keys(cache)) {
-        if (entries.length >= MODULE_LIMIT) break;
+        if (visited >= MODULE_LIMIT) break;
+        visited += 1;
         const exports = cache[id]?.exports;
         if (exports !== undefined) entries.push({ id, exports });
       }
@@ -68,7 +70,7 @@ export function createEsmRegistry(scope: EsmScope): ModuleRegistry | undefined {
     modules(): ModuleEntry[] {
       const entries: ModuleEntry[] = [];
       for (const [index, module] of modules.entries()) {
-        if (entries.length >= MODULE_LIMIT) break;
+        if (index >= MODULE_LIMIT) break;
         if (module.exports !== undefined) {
           entries.push({ id: module.id ?? String(index), exports: module.exports });
         }

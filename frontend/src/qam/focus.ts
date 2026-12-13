@@ -14,7 +14,12 @@ export function restoreFocus(previous: HTMLElement | null, context: QamContext):
     previous.focus();
     return;
   }
-  context.document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
+  const fallback =
+    context.document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]') ??
+    context.document.querySelector<HTMLElement>(
+      '[data-testid="zerodeck-qam-native-landing"] button',
+    );
+  fallback?.focus();
 }
 
 /**

@@ -219,7 +219,7 @@ export function describeUpdate(
           ? `Versão ${release.version} disponível no canal ${channel}`
           : 'Atualização disponível',
         detail:
-          `Verificado em ${checked ?? 'data desconhecida'}. Para instalar, use o zerodeckctl no modo Desktop. ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
+          `Verificado em ${checked ?? 'data desconhecida'}. Para instalar, prepare o plano no painel e autorize no Desktop Mode. ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
         tone: validity === 'valid' ? 'ok' : 'warn',
       };
     }
@@ -339,7 +339,7 @@ function renderSystem(props: QamViewProps): ReactNode {
       createElement(
         'p',
         { className: 'zerodeck-qam-hint' },
-        'Instalar, trocar de canal e fazer rollback continuam no zerodeckctl.',
+        'Ações privilegiadas exigem autorização externa; o painel mostra o comando exato.',
       ),
     ),
     createElement(DiagnosticsPanel, props),

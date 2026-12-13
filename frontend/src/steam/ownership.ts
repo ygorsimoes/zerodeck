@@ -43,16 +43,20 @@ function hasForeignLoader(scope: Record<string, unknown>): boolean {
 /** Claims the marker, reporting whether it was free, owned by an older instance or foreign. */
 export function claimOwner(scope: object, mark: OwnerMark): OwnerClaim {
   const target = scope as Record<string, unknown>;
-  if (hasForeignLoader(target)) return 'foreign';
+  // Check our marker before the globals: a previous ZeroDeck instance also published
+  // `DeckyBackend`, `DFL` and `deckyAuthToken`, and those must not be mistaken for a foreign loader.
   const existing = target[OWNER_KEY];
-  if (existing === undefined) {
+  if (existing !== undefined) {
+    if (!isOwnerMark(existing)) return 'foreign';
+    if (sameMark(existing, mark)) return 'owned';
+    // A newer attempt safely replaces an older ZeroDeck instance. Take the marker so the old
+    // instance's teardown cannot remove it.
     target[OWNER_KEY] = mark;
-    return 'owned';
+    return 'stale';
   }
-  if (isOwnerMark(existing)) {
-    return sameMark(existing, mark) ? 'owned' : 'stale';
-  }
-  return 'foreign';
+  if (hasForeignLoader(target)) return 'foreign';
+  target[OWNER_KEY] = mark;
+  return 'owned';
 }
 
 /** Removes the marker only when it still belongs to the ending instance. */

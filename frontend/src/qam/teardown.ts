@@ -36,5 +36,4 @@ export function teardownForUninstall(scope: object = globalThis): void {
   const target = scope as Record<string, unknown>;
   delete target.__zerodeckOwner;
   delete target.__zerodeckQamTab;
-  delete target.__zerodeckQamContainer;
 }

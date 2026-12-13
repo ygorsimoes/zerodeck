@@ -91,6 +91,37 @@ test('polkit exposes the same actions without the Desktop Mode hint', () => {
   assert.doesNotMatch(html, /Desktop Mode/);
 });
 
+test('an active operation disables every mutating control', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'polkit' },
+      operation: {
+        schema: 1,
+        id: 'op',
+        plan_id: 'plan',
+        action: { kind: 'upgrade' },
+        phase: 'applying',
+        started_at: 1,
+      },
+    }),
+  );
+  for (const label of [
+    'Verificar atualizações',
+    'Atualizar canal',
+    'Stable',
+    'Beta',
+    'Rollback offline',
+    'Instalar versão',
+    'Instalar preview',
+  ]) {
+    assert.match(
+      html,
+      new RegExp(`<button[^>]*disabled[^>]*>${label}</button>`),
+      `${label} must be disabled while an operation is active`,
+    );
+  }
+});
+
 test('an operation with known progress is rendered as a bounded percentage', () => {
   const html = renderToStaticMarkup(
     createElement(SystemPanel, {
@@ -107,4 +138,69 @@ test('an operation with known progress is rendered as a bounded percentage', () 
     }),
   );
   assert.match(html, /42%/);
+});
+
+test('a command for another plan is not rendered', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'cli-only' },
+      plan,
+      planId: plan.id,
+      authorizationCommand: 'sudo zerodeckctl admin authorize --plan another-plan',
+    }),
+  );
+  assert.doesNotMatch(html, /zerodeck-authorization-command/);
+  assert.doesNotMatch(html, /Autorize no Desktop Mode/);
+});
+
+test('a pending plan locks plan creation but keeps apply and cancel available', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'cli-only' },
+      plan,
+      planId: plan.id,
+    }),
+  );
+  for (const label of [
+    'Atualizar canal',
+    'Stable',
+    'Beta',
+    'Instalar versão',
+    'Instalar preview',
+    'Desinstalar',
+  ]) {
+    assert.match(
+      html,
+      new RegExp(`<button[^>]*disabled[^>]*>${label}</button>`),
+      `${label} must be disabled while a plan is pending`,
+    );
+  }
+  for (const label of ['Aplicar plano', 'Cancelar plano']) {
+    assert.match(
+      html,
+      new RegExp(`<button(?![^>]*disabled)[^>]*>${label}</button>`),
+      `${label} must remain available`,
+    );
+  }
+});
+
+test('an out-of-range plan timestamp does not blank the panel', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'cli-only' },
+      plan: { ...plan, expires_at: Number.MAX_VALUE },
+    }),
+  );
+  assert.match(html, /data inválida/);
+  assert.match(html, /Detalhes do plano/);
+});
+
+test('the authorization hint is hidden until a real command exists', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'cli-only' },
+    }),
+  );
+  assert.doesNotMatch(html, /Autorize no Desktop Mode/);
+  assert.doesNotMatch(html, /zerodeck-authorization-command/);
 });

@@ -8,7 +8,13 @@ function owner(instance: string): OwnerMark {
 }
 
 test('an older ZeroDeck owner is stale while a foreign loader is not claimed', () => {
-  assert.equal(claimOwner({ __zerodeckOwner: owner('old') }, owner('new')), 'stale');
+  const scope: Record<string, unknown> = {
+    __zerodeckOwner: owner('old'),
+    DeckyPluginLoader: {},
+    deckyAuthToken: 'ours',
+  };
+  assert.equal(claimOwner(scope, owner('new')), 'stale');
+  assert.deepEqual(scope.__zerodeckOwner, owner('new'));
   assert.equal(claimOwner({ DeckyPluginLoader: {} }, owner('new')), 'foreign');
 });
 

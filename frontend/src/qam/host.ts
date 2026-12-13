@@ -39,8 +39,8 @@ export interface QamHostOptions {
 }
 
 /**
- * Mounts the ZeroDeck panel into the visible Steam document. The native surface is added by the
- * native adapter in a later task; until then this is the functional overlay and the fallback.
+ * Mounts the ZeroDeck panel into the visible Steam document. The native adapter patches Steam's QAM
+ * renderer; the overlay remains the fallback and the explicit `qam off` surface.
  *
  * Mounting is transactional: a missing document, a failed root or a failed render releases every
  * resource before reporting failure.
@@ -117,15 +117,17 @@ export class QamHost {
 
   private panelVisibility(surface: 'native' | 'overlay', open: boolean): void {
     if (this.surface !== null && this.surface !== surface) return;
+    const native = surface === 'native';
     this.setStatus({
       ...this.statusValue,
       surface,
-      phase: 'ready',
-      registered: true,
+      // The overlay is the fallback surface, not a registered Steam tab.
+      phase: native ? 'ready' : 'degraded',
+      registered: native,
       // A native tab stays committed when its panel closes to the reopen landing; the adapter's
-      // visibility callback owns `mounted` from that point on.
-      mounted: surface === 'overlay' ? true : this.statusValue.mounted,
-      visible: open,
+      // visibility callback owns `mounted` and Steam owns `visible` from that point on.
+      mounted: native ? this.statusValue.mounted : true,
+      visible: native ? this.statusValue.visible : open,
     });
   }
 
@@ -155,6 +157,14 @@ export class QamHost {
             visible: this.statusValue.visible,
           });
           this.options.onReady?.();
+        },
+        onUnmounted: () => {
+          this.adapter?.setMounted?.(false);
+          this.setStatus({
+            ...this.statusValue,
+            mounted: false,
+            visible: false,
+          });
         },
         surface,
         context: this.context,

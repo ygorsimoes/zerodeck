@@ -34,6 +34,24 @@ test('the packaged native tab mounts, closes to a landing and reopens', async ({
   await expect(page.locator('#zerodeck-qam-host')).toHaveCount(0);
   await expect(page.getByTestId('zerodeck-qam-toggle')).toHaveCount(0);
 
+  // Steam owns tab visibility: hiding the tab closes the panel to the landing, showing it again
+  // reopens the panel without remounting the host.
+  await page.evaluate(() => {
+    const setVisible = (
+      window as unknown as { __zerodeckE2eSetNativeVisible?: (visible: boolean) => void }
+    ).__zerodeckE2eSetNativeVisible;
+    setVisible?.(false);
+  });
+  await expect(page.getByTestId('zerodeck-qam-native-landing')).toBeVisible();
+  await expect(panel).toHaveCount(0);
+  await page.evaluate(() => {
+    const setVisible = (
+      window as unknown as { __zerodeckE2eSetNativeVisible?: (visible: boolean) => void }
+    ).__zerodeckE2eSetNativeVisible;
+    setVisible?.(true);
+  });
+  await expect(panel).toBeVisible();
+
   await panel.getByRole('button', { name: /Close/ }).click();
   await expect(page.getByTestId('zerodeck-qam-native-landing')).toBeVisible();
   await expect(panel).toHaveCount(0);

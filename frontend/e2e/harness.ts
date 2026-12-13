@@ -28,7 +28,9 @@ if (new URLSearchParams(window.location.search).get('native') === '1') {
   const modules: Record<string, { exports: unknown }> = {
     'zerodeck-e2e-qam': {
       exports: {
-        QuickAccessMenuBrowserView: (props: unknown) => props,
+        QuickAccessMenuBrowserView: (props: { tabs?: unknown[] }) => ({
+          props: { ...props, tabs: props.tabs ?? [] },
+        }),
       },
     },
   };

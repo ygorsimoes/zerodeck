@@ -274,8 +274,10 @@ impl AdminBackend for ControllerAdmin {
             let installed_digest = public
                 .as_ref()
                 .and_then(|value| value["installed_digest"].as_str())
-                .unwrap_or(&self.build_id)
-                .to_owned();
+                .map(str::to_owned);
+            let installed_build = installed_digest
+                .clone()
+                .unwrap_or_else(|| self.build_id.clone());
             let selected_channel = public
                 .as_ref()
                 .and_then(|value| value["selected_channel"].as_str())
@@ -312,9 +314,9 @@ impl AdminBackend for ControllerAdmin {
                 schema: ADMIN_SCHEMA,
                 installed: Some(InstalledIdentity {
                     version: installed_version,
-                    build_id: installed_digest.clone(),
+                    build_id: installed_build,
                     channel: selected_channel.clone(),
-                    digest: Some(installed_digest),
+                    digest: installed_digest,
                 }),
                 selected_channel,
                 available,

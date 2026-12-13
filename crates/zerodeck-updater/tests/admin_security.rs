@@ -84,3 +84,60 @@ fn an_unavailable_authorization_is_rejected() {
     assert!(prepare_apply(&root, plan.id, true).is_err());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_plan_without_external_authorization_is_rejected() {
+    let root = temp_root("unauthorized");
+    let current = now();
+    let plan = plan(current, current + 300, AdminAuthorization::CliOnly);
+    store(&root).write(&plan).expect("write");
+    assert!(prepare_apply(&root, plan.id, true).is_err());
+    // The plan stays unconsumed so the operator can authorize it and retry.
+    assert!(store(&root).read_valid(current).is_ok());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_changed_signed_target_is_rejected_before_consumption() {
+    use zerodeck_protocol::PlannedTarget;
+    use zerodeck_protocol::update::{
+        AvailableUpdate, UPDATE_STATUS_SCHEMA, UpdateOutcome, UpdateStatus,
+    };
+
+    let root = temp_root("target");
+    let current = now();
+    let update = UpdateStatus {
+        schema: UPDATE_STATUS_SCHEMA,
+        checked_at: current,
+        channel: "stable".to_owned(),
+        outcome: UpdateOutcome::Available,
+        available: Some(AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            digest: "a".repeat(64),
+            channel: "stable".to_owned(),
+        }),
+        valid_until: Some(current + 300),
+        failure: None,
+    };
+    std::fs::write(
+        root.join("state/update-check.json"),
+        serde_json::to_vec(&update).expect("json"),
+    )
+    .expect("check");
+    let mut plan = plan(current, current + 300, AdminAuthorization::CliOnly);
+    plan.action = AdminAction::Upgrade {
+        channel: Some("stable".to_owned()),
+    };
+    plan.target = Some(PlannedTarget {
+        version: "0.3.0".to_owned(),
+        channel: Some("stable".to_owned()),
+        digest: Some("b".repeat(64)),
+        host_digest: None,
+        preview: None,
+    });
+    plan.authorized_at = Some(current);
+    store(&root).write(&plan).expect("write");
+    assert!(prepare_apply(&root, plan.id, true).is_err());
+    assert!(store(&root).read_valid(current).is_ok());
+    let _ = std::fs::remove_dir_all(root);
+}

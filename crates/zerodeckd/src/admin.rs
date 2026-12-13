@@ -51,10 +51,18 @@ impl ControllerAdmin {
     }
 
     async fn run(&self, args: &[&str]) -> Result<serde_json::Value, AdminError> {
+        self.run_with_timeout(args, Duration::from_secs(60)).await
+    }
+
+    async fn run_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<serde_json::Value, AdminError> {
         let mut command = tokio::process::Command::new(&self.controller);
         command.args(args).arg("--root").arg(&self.root);
         command.kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        let output = tokio::time::timeout(timeout, command.output())
             .await
             .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
             .map_err(|error| AdminError::Rejected(error.to_string()))?;
@@ -103,6 +111,35 @@ impl ControllerAdmin {
             .filter(|operation| operation.id == id)
     }
 
+    /// Reads the committed transaction id written by the root updater after a journal commit.
+    ///
+    /// The daemon cannot depend on the updater crate, so it reads the same root-owned state file
+    /// that `AdminOperationStore::active` uses to make a committed transaction win over the lease.
+    fn committed_transaction(&self) -> Option<Uuid> {
+        if let Ok(bytes) = std::fs::read(self.state_path("update.json"))
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(id) = value["last_committed_transaction"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            return Some(id);
+        }
+        // A preview return reuses the operation id as the journal transaction id. The durable
+        // marker covers the window between the journal commit and the admin state write.
+        std::fs::read_to_string(self.state_path("last-committed"))
+            .ok()
+            .and_then(|value| Uuid::parse_str(value.trim()).ok())
+    }
+
+    /// Reads the transaction id that the updater still considers pending.
+    fn pending_transaction(&self) -> Option<Uuid> {
+        let bytes = std::fs::read(self.state_path("update.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value["pending"]["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    }
+
     fn public_status(&self) -> Option<serde_json::Value> {
         let bytes = std::fs::read(self.root.join("public-status.json")).ok()?;
         serde_json::from_slice(&bytes).ok()
@@ -136,9 +173,18 @@ impl ControllerAdmin {
     }
 
     async fn start_admin_unit(&self, plan_id: Uuid) -> Result<(), AdminError> {
+        // The packaged oneshot is bound to the stock root. A custom root must install a matching
+        // unit; starting the stock one would read another root's env file and apply the wrong plan.
+        if self.root != Path::new("/home/.zerodeck") {
+            return Err(AdminError::Rejected(
+                "the installed zerodeck-admin.service is bound to /home/.zerodeck; install a                  matching unit for this root or use `zerodeckctl admin apply`"
+                    .to_owned(),
+            ));
+        }
         self.run(&[
             "admin",
             "verify",
+            "--plan",
             &plan_id.to_string(),
             "--require-authorization",
             "--json",
@@ -212,6 +258,43 @@ fn pending_phase(public: &serde_json::Value) -> Option<AdminPhase> {
     }
 }
 
+/// Reconciles one persisted operation with the updater journal and the operation lease.
+///
+/// A committed transaction wins over an expired lease; a still-pending transaction keeps the
+/// operation live. When the public status names a later activation phase, it is used only for the
+/// operation that owns that pending transaction.
+fn reconcile_operation(
+    mut operation: Option<AdminOperation>,
+    committed: Option<Uuid>,
+    pending: Option<Uuid>,
+    public: Option<&serde_json::Value>,
+    now: u64,
+) -> Option<AdminOperation> {
+    if let Some(current) = &mut operation
+        && operation_active(current.phase)
+    {
+        if committed == Some(current.id) {
+            current.phase = AdminPhase::Succeeded;
+            current.finished_at = Some(now);
+            current.error = None;
+        } else if pending == Some(current.id) {
+            if current.phase == AdminPhase::Applying
+                && let Some(public) = public
+                && let Some(phase) = pending_phase(public)
+            {
+                current.phase = phase;
+            }
+        } else if current.started_at.saturating_add(OPERATION_LEASE_SECS) <= now {
+            current.phase = AdminPhase::Failed;
+            current.finished_at = Some(now);
+            current.error = Some(
+                "the administrative operation lease expired before a terminal result".to_owned(),
+            );
+        }
+    }
+    operation
+}
+
 fn operation_active(phase: AdminPhase) -> bool {
     matches!(
         phase,
@@ -229,22 +312,52 @@ fn operation_active(phase: AdminPhase) -> bool {
 /// Advertising `qam-admin-v1` without this probe would let the QAM offer commands the host cannot
 /// execute.
 fn probe_admin(controller: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(controller)
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let Ok(mut child) = std::process::Command::new(controller)
         .args(["admin", "capabilities", "--json"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
         return false;
     };
-    if !output.status.success() {
-        return false;
+    // The probe runs during daemon startup. A controller that never exits must not keep the daemon
+    // from serving the rest of the panel.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let Some(mut stdout) = child.stdout.take() else {
+                    return false;
+                };
+                let mut bytes = Vec::new();
+                if stdout.read_to_end(&mut bytes).is_err() {
+                    return false;
+                }
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    return false;
+                };
+                return value["admin"].as_bool() == Some(true)
+                    && value["commands"]
+                        .as_array()
+                        .is_some_and(|commands| commands.iter().any(|command| command == "apply"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return false;
-    };
-    value["admin"].as_bool() == Some(true)
-        && value["commands"]
-            .as_array()
-            .is_some_and(|commands| commands.iter().any(|command| command == "apply"))
 }
 
 fn unix_now() -> u64 {
@@ -253,18 +366,24 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn detect_authorization() -> AdminAuthorization {
+fn detect_authorization(root: &Path) -> AdminAuthorization {
     match std::env::var("ZERODECK_ADMIN_AUTH").as_deref() {
         Ok("polkit") if std::env::var("ZERODECK_POLKIT_CONFIRMED").as_deref() == Ok("1") => {
             // A policy file alone is not a working prompt. Report Polkit only when the narrow
             // wrapper, the policy and pkexec are all installed.
-            let wrapper = Path::new("/home/.zerodeck/bin/zerodeck-authorize");
+            let wrapper = root.join("bin/zerodeck-authorize");
+            // The policy must point at this exact wrapper. A policy left over from another root
+            // would make pkexec execute a different path than the one the daemon advertises.
+            let wrapper_path = wrapper.display().to_string();
             let policy = [
                 Path::new("/etc/polkit-1/actions/com.zerodeck.admin.policy"),
                 Path::new("/usr/share/polkit-1/actions/com.zerodeck.admin.policy"),
             ]
             .iter()
-            .any(|path| path.is_file());
+            .find(|path| path.is_file())
+            .is_some_and(|path| {
+                std::fs::read_to_string(path).is_ok_and(|contents| contents.contains(&wrapper_path))
+            });
             let pkexec =
                 Path::new("/usr/bin/pkexec").is_file() || Path::new("/bin/pkexec").is_file();
             if wrapper.is_file() && policy && pkexec {
@@ -346,24 +465,13 @@ impl AdminBackend for ControllerAdmin {
                 })
             });
             let now = unix_now();
-            let mut operation = self.read_operation_optional();
-            if let Some(current) = &mut operation
-                && operation_active(current.phase)
-                && current.started_at.saturating_add(OPERATION_LEASE_SECS) <= now
-            {
-                current.phase = AdminPhase::Failed;
-                current.finished_at = Some(now);
-                current.error = Some(
-                    "the administrative operation lease expired before a terminal result"
-                        .to_owned(),
-                );
-            } else if let Some(current) = &mut operation
-                && current.phase == AdminPhase::Applying
-                && let Some(public) = &public
-                && let Some(phase) = pending_phase(public)
-            {
-                current.phase = phase;
-            }
+            let operation = reconcile_operation(
+                self.read_operation_optional(),
+                self.committed_transaction(),
+                self.pending_transaction(),
+                public.as_ref(),
+                now,
+            );
             let preview = public.as_ref().and_then(|value| {
                 let preview = &value["preview"];
                 let pr = preview["pr"].as_u64()?;
@@ -394,10 +502,12 @@ impl AdminBackend for ControllerAdmin {
                     .unwrap_or(false),
                 preview,
                 operation,
-                pending_plan: self.read_plan_optional().filter(|plan| !plan.consumed),
+                pending_plan: self.read_plan_optional().filter(|plan| {
+                    !plan.consumed && zerodeck_protocol::validate_admin_plan(plan, now).is_ok()
+                }),
                 qam: QamStatus::default(),
                 admin_authorization: if self.admin_available {
-                    detect_authorization()
+                    detect_authorization(&self.root)
                 } else {
                     AdminAuthorization::Unavailable
                 },
@@ -428,7 +538,7 @@ impl AdminBackend for ControllerAdmin {
             let _guard = self.exclusive().await;
             self.rate_limit_plan()?;
             let mut args = plan_args(&action)?;
-            let authorization = match detect_authorization() {
+            let authorization = match detect_authorization(&self.root) {
                 AdminAuthorization::Polkit => "polkit",
                 AdminAuthorization::Unavailable => "unavailable",
                 AdminAuthorization::CliOnly => "cli-only",
@@ -436,7 +546,10 @@ impl AdminBackend for ControllerAdmin {
             args.push("--authorization".to_owned());
             args.push(authorization.to_owned());
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let value = self.run(&refs).await?;
+            // A plan may refresh the signed catalog and stage a release before binding the target.
+            let value = self
+                .run_with_timeout(&refs, Duration::from_secs(120))
+                .await?;
             serde_json::from_value(value).map_err(|error| AdminError::Rejected(error.to_string()))
         })
     }
@@ -486,6 +599,21 @@ impl AdminBackend for ControllerAdmin {
                     "the requested plan is no longer the stored plan".to_owned(),
                 ));
             }
+            zerodeck_protocol::validate_admin_plan(&plan, unix_now())
+                .map_err(|error| AdminError::Rejected(error.to_string()))?;
+            if plan.consumed {
+                return Err(AdminError::Rejected(
+                    "the plan was already consumed".to_owned(),
+                ));
+            }
+            if plan.authorization == AdminAuthorization::Unavailable {
+                return Err(AdminError::Unavailable);
+            }
+            if plan.authorized_at.is_none() {
+                return Err(AdminError::AuthorizationRequired {
+                    command: self.authorization_command(&plan),
+                });
+            }
             self.start_admin_unit(plan_id).await?;
             self.await_operation(plan_id).await
         })
@@ -493,19 +621,14 @@ impl AdminBackend for ControllerAdmin {
 
     fn operation(&self, id: Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
         Box::pin(async move {
-            let mut operation = self.read_operation(id);
-            if let Some(current) = &mut operation
-                && operation_active(current.phase)
-                && current.started_at.saturating_add(OPERATION_LEASE_SECS) <= unix_now()
-            {
-                current.phase = AdminPhase::Failed;
-                current.finished_at = Some(unix_now());
-                current.error = Some(
-                    "the administrative operation lease expired before a terminal result"
-                        .to_owned(),
-                );
-            }
-            Ok(operation)
+            let now = unix_now();
+            Ok(reconcile_operation(
+                self.read_operation(id),
+                self.committed_transaction(),
+                self.pending_transaction(),
+                None,
+                now,
+            ))
         })
     }
 

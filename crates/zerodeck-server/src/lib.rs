@@ -242,7 +242,7 @@ mod tests {
             .get("x-zerodeck-capabilities")
             .and_then(|value| value.to_str().ok())
             .expect("capabilities header");
-        for expected in ["full-sync-at-most-once", "qam-status-v2", "qam-admin-v1"] {
+        for expected in ["full-sync-at-most-once", "qam-status-v2"] {
             assert!(
                 capabilities.split(',').any(|item| item == expected),
                 "{capabilities}"

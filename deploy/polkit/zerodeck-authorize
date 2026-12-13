@@ -24,4 +24,6 @@ case "$4" in
 esac
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-exec "$root/bin/zerodeckctl" admin authorize --plan "$4" --root "$root"
+# The pkexec prompt is the consent surface, so the controller must not ask again on a stdin that
+# is not a terminal. It still prints the exact root-owned plan before recording the approval.
+exec "$root/bin/zerodeckctl" admin authorize --plan "$4" --yes --root "$root"

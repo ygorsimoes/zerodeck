@@ -36,7 +36,9 @@ pub(crate) const CAPABILITIES_HEADER: &str = "x-zerodeck-capabilities";
 
 /// Capability value meaning `FULL_SYNC` replays are answered without ever executing a potentially
 /// mutating call twice.
-const CAPABILITIES: &str = "full-sync-at-most-once,qam-status-v2,qam-admin-v1";
+// `qam-admin-v1` is intentionally absent: it is an effective controller capability reported by
+// `SystemStatus.capabilities` only after the daemon probes the installed controller.
+const CAPABILITIES: &str = "full-sync-at-most-once,qam-status-v2";
 
 /// Constructs the Axum [`Router`] with strict CORS, CSRF enforcement, and core endpoints.
 pub fn build_router(state: AppState) -> Router {

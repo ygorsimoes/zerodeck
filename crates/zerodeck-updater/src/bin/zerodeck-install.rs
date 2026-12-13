@@ -288,6 +288,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
                 check,
                 expected_version,
                 expected_build_id,
+                expected_generation: None,
             })?;
             println!(
                 "installed host transaction for {} (changed={})",

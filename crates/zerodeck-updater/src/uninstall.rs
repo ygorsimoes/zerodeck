@@ -163,9 +163,13 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
                 homebrew.display()
             )));
         }
+        // A QAM uninstall plan is stored under `<root>/state`; creating it may be the only thing
+        // left in a units/config-only installation. Such a root is still ours to remove.
         let managed = root.join("current").is_file()
             || root.join("state/update.json").is_file()
-            || root.join("generations").is_dir();
+            || root.join("generations").is_dir()
+            || root.join("state/admin-plan.json").is_file()
+            || root.join("state/admin-operation.json").is_file();
         if !managed {
             return Err(UpdateError::UninstallRefused(format!(
                 "{} is not a managed ZeroDeck update root; refusing to rename it",
@@ -787,6 +791,18 @@ mod tests {
         let error = plan_uninstall(&options(&dir.0, &root, &dir.0.join("homebrew")))
             .expect_err("an unmarked directory must be refused");
         assert!(matches!(error, UpdateError::UninstallRefused(_)));
+    }
+
+    #[test]
+    fn a_plan_only_root_can_be_uninstalled() {
+        let dir = TempDir::new("plan-only");
+        let root = dir.0.join("root");
+        fs::create_dir_all(root.join("state")).expect("state");
+        fs::write(root.join("state/admin-plan.json"), "{}").expect("plan");
+        let plan = plan_uninstall(&options(&dir.0, &root, &dir.0.join("homebrew")))
+            .expect("plan")
+            .expect("a plan-only installation is still managed");
+        assert!(plan.retain.is_some());
     }
 
     #[test]

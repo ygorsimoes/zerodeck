@@ -24,6 +24,15 @@ fn is_active(phase: AdminPhase) -> bool {
     )
 }
 
+/// Whether the durable recovery-journal marker names this operation.
+///
+/// Preview returns reuse the operation id as the journal transaction id. Reading the marker closes
+/// the window between `mark_committed` and the admin `last_committed_transaction` write.
+fn journal_marker_matches(root: &Path, operation_id: Uuid) -> bool {
+    std::fs::read_to_string(crate::journal::RecoveryJournal::marker_path(root))
+        .is_ok_and(|value| value.trim() == operation_id.to_string())
+}
+
 /// Root-owned operation file under `<root>/state/admin-operation.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOperationStore {
@@ -92,25 +101,26 @@ impl AdminOperationStore {
         // a still-pending transaction keeps the operation live even past the lease.
         if let Some(root) = self.path.parent().and_then(Path::parent) {
             let state = crate::state::StateStore::new(root.join("state/update.json"));
-            if let Ok(Some(persisted)) = state.read_optional() {
-                if persisted
+            let persisted = state.read_optional().ok().flatten();
+            let admin_committed = persisted.as_ref().is_some_and(|persisted| {
+                persisted
                     .last_committed_transaction
                     .as_ref()
                     .is_some_and(|id| id == &operation.id)
-                {
-                    operation.phase = AdminPhase::Succeeded;
-                    operation.finished_at = Some(now);
-                    operation.error = None;
-                    self.write(&operation)?;
-                    return Ok(None);
-                }
-                if persisted
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.id == operation.id)
-                {
-                    return Ok(Some(operation));
-                }
+            });
+            if admin_committed || journal_marker_matches(root, operation.id) {
+                operation.phase = AdminPhase::Succeeded;
+                operation.finished_at = Some(now);
+                operation.error = None;
+                self.write(&operation)?;
+                return Ok(None);
+            }
+            if persisted
+                .as_ref()
+                .and_then(|persisted| persisted.pending.as_ref())
+                .is_some_and(|pending| pending.id == operation.id)
+            {
+                return Ok(Some(operation));
             }
         }
         if operation.started_at.saturating_add(OPERATION_LEASE_SECS) <= now {
@@ -163,6 +173,33 @@ mod tests {
             finished_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn the_journal_commit_marker_also_wins_over_the_lease() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-op-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("state")).expect("dir");
+        let path = dir.join("state/admin-operation.json");
+        let mut operation = operation(AdminPhase::Applying, None);
+        operation.started_at = 1_000;
+        AdminOperationStore::new(&path)
+            .write(&operation)
+            .expect("write");
+        std::fs::write(
+            crate::journal::RecoveryJournal::marker_path(&dir),
+            format!("{}\n", operation.id),
+        )
+        .expect("marker");
+        let store = AdminOperationStore::new(&path);
+        assert!(
+            store
+                .active(1_000 + super::OPERATION_LEASE_SECS)
+                .expect("active")
+                .is_none()
+        );
+        let terminal = store.read(operation.id).expect("read").expect("operation");
+        assert_eq!(terminal.phase, AdminPhase::Succeeded);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

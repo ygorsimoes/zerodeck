@@ -268,6 +268,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_admin_route_is_registered_in_the_production_dispatcher() {
+        let id = "7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4";
+        for (route, args) in [
+            ("zerodeck/system/status", vec![]),
+            ("zerodeck/system/check", vec![]),
+            ("zerodeck/system/plan", vec![json!({"kind": "rollback"})]),
+            ("zerodeck/system/authorize", vec![json!(id)]),
+            ("zerodeck/system/apply", vec![json!(id)]),
+            ("zerodeck/system/operation", vec![json!(id)]),
+            ("zerodeck/system/cancel", vec![json!(id)]),
+        ] {
+            let call = zerodeck_protocol::WsCallPayload {
+                id: 10,
+                route: route.to_owned(),
+                args,
+            };
+            let reply = crate::ws::dispatch::dispatch_call(state(), call).await;
+            if let zerodeck_protocol::WsServerMessage::Error { error, .. } = &reply {
+                assert_ne!(
+                    error.name, "RouteNotFoundError",
+                    "{route} is missing from dispatch_call"
+                );
+            }
+        }
+        for route in ["zerodeck/system/status", "zerodeck/system/operation"] {
+            assert!(crate::ws::dispatch::is_replay_safe(route), "{route}");
+        }
+        for route in [
+            "zerodeck/system/check",
+            "zerodeck/system/plan",
+            "zerodeck/system/authorize",
+            "zerodeck/system/apply",
+            "zerodeck/system/cancel",
+        ] {
+            assert!(!crate::ws::dispatch::is_replay_safe(route), "{route}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_valid_plan_id_is_required_before_apply() {
         let call = zerodeck_protocol::WsCallPayload {
             id: 3,

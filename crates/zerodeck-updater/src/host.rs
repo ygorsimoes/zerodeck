@@ -53,6 +53,8 @@ pub struct HostInstallOptions {
     pub expected_version: Option<String>,
     /// Build identity from the signed installer/descriptor, when known.
     pub expected_build_id: Option<String>,
+    /// Generation that must still be current when the transaction lock is acquired.
+    pub expected_generation: Option<GenerationId>,
 }
 
 /// Result of a successful host transaction.
@@ -162,6 +164,15 @@ where
     }
 
     let guard = crate::acquire_maintenance_exclusive(&store)?;
+    if let Some(expected) = &options.expected_generation {
+        let current = store.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(crate::UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let state_path = store.root().join("state/update.json");
     let journal_paths = journal_paths(options, &store, &destination, destination_existed);
     let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
@@ -225,6 +236,10 @@ where
 #[allow(clippy::too_many_lines)]
 type StateMutation<'a> = Box<dyn FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError> + 'a>;
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one host transaction installs every packaged artifact in a fixed order"
+)]
 fn install_files(
     options: &HostInstallOptions,
     store: &GenerationStore,
@@ -284,16 +299,7 @@ fn install_files(
         )?;
     }
     write_update_env(options)?;
-    fs::create_dir_all(&options.keep_list_dir).map_err(|source| UpdateError::Io {
-        path: options.keep_list_dir.clone(),
-        source,
-    })?;
-    let keep_list = options.keep_list_dir.join("zerodeck.conf");
-    atomic_write_mode(
-        &keep_list,
-        format!("{}/**\n", store.root().display()).as_bytes(),
-        0o644,
-    )?;
+    write_keep_list(options, store.root())?;
     create_data_dir(options)?;
     let bin_link = store.root().join("bin/zerodeckctl");
     if let Some(parent) = bin_link.parent() {
@@ -675,6 +681,43 @@ fn systemctl(options: &HostInstallOptions, args: &[&str]) -> Result<(), UpdateEr
 fn data_dir_from_env() -> PathBuf {
     std::env::var_os("ZERODECK_DATA_DIR")
         .map_or_else(|| PathBuf::from("/home/deck/homebrew"), PathBuf::from)
+}
+
+/// Lists every host artifact `SteamOS` must preserve across an atomic update.
+///
+/// The update root is persistent, but the units, their enablement symlinks, the Polkit action and
+/// `/etc/zerodeck` live under `/etc` and are replaced unless this allow-list names them.
+fn write_keep_list(options: &HostInstallOptions, root: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(&options.keep_list_dir).map_err(|source| UpdateError::Io {
+        path: options.keep_list_dir.clone(),
+        source,
+    })?;
+    let mut entries = vec![format!("{}/**", root.display())];
+    for unit in UNITS {
+        entries.push(options.systemd_dir.join(unit).display().to_string());
+    }
+    for link in [
+        "multi-user.target.wants/zerodeck.service",
+        "multi-user.target.wants/zerodeck-recovery.service",
+        "timers.target.wants/zerodeck-check.timer",
+    ] {
+        entries.push(options.systemd_dir.join(link).display().to_string());
+    }
+    entries.push(format!("{}/**", options.config_dir.display()));
+    let polkit = options
+        .config_dir
+        .parent()
+        .unwrap_or(&options.config_dir)
+        .join("polkit-1/actions/com.zerodeck.admin.policy");
+    entries.push(polkit.display().to_string());
+    let mut contents = entries.join("\n");
+    contents.push('\n');
+    atomic_write_mode(
+        &options.keep_list_dir.join("zerodeck.conf"),
+        contents.as_bytes(),
+        0o644,
+    )?;
+    Ok(())
 }
 
 fn write_update_env(options: &HostInstallOptions) -> Result<(), UpdateError> {
@@ -1083,6 +1126,8 @@ mod tests {
         repair_data_dir_owner, verify_file, verify_identities, write_update_env,
     };
     use crate::{HostInstallOptions, UpdateError};
+
+    use super::write_keep_list;
     use semver::Version;
     use std::io::Write as _;
     use std::path::PathBuf;
@@ -1106,6 +1151,7 @@ mod tests {
             check: true,
             expected_version: version.map(str::to_owned),
             expected_build_id: build.map(str::to_owned),
+            expected_generation: None,
         }
     }
 
@@ -1202,6 +1248,34 @@ mod tests {
             contents.contains("https://custom.test/releases"),
             "{contents}"
         );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn the_atomic_update_keep_list_covers_units_config_and_polkit() {
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-keep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("dir");
+        let mut options = options(None, None);
+        options.root = directory.join("root");
+        options.systemd_dir = PathBuf::from("/etc/systemd/system");
+        options.config_dir = PathBuf::from("/etc/zerodeck");
+        options.keep_list_dir = directory.join("keep");
+        write_keep_list(&options, &options.root).expect("write");
+        let contents = std::fs::read_to_string(directory.join("keep/zerodeck.conf")).expect("read");
+        for expected in [
+            "/etc/systemd/system/zerodeck-admin.service",
+            "/etc/systemd/system/multi-user.target.wants/zerodeck.service",
+            "/etc/systemd/system/timers.target.wants/zerodeck-check.timer",
+            "/etc/zerodeck/**",
+            "/etc/polkit-1/actions/com.zerodeck.admin.policy",
+        ] {
+            assert!(
+                contents.contains(expected),
+                "missing {expected}: {contents}"
+            );
+        }
+        assert!(contents.contains(&format!("{}/**", options.root.display())));
         let _ = std::fs::remove_dir_all(directory);
     }
 

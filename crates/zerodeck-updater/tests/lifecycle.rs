@@ -812,6 +812,7 @@ fn host_check_rejects_mixed_archives_without_creating_the_root() {
         check: true,
         expected_version: None,
         expected_build_id: None,
+        expected_generation: None,
     })
     .expect_err("mixed archives must be rejected");
     assert!(

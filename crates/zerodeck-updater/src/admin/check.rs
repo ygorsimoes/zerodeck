@@ -260,6 +260,23 @@ fn persist_plan(
             "another administrative operation is still running; wait for it to finish",
         ));
     }
+    // `resolve_explicit_plan` bypasses `resolve_admin_plan`; enforce the preview boundary here so
+    // an exact-version plan cannot install over a preview and leave its session stale.
+    if state.preview.is_some()
+        && matches!(
+            &action,
+            AdminAction::Upgrade { .. }
+                | AdminAction::Switch {
+                    target: ReleaseTarget::Stable
+                        | ReleaseTarget::Beta
+                        | ReleaseTarget::ExactVersion { .. }
+                }
+        )
+    {
+        return Err(rejected(
+            "a development preview is active; leave it before planning a channel action",
+        ));
+    }
     let from = if matches!(&action, AdminAction::Uninstall) {
         // Uninstall must work even when the generation store is already damaged or partially
         // removed; it does not need a runtime source identity.

@@ -127,3 +127,133 @@ pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> Ws
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use zerodeck_protocol::{
+        ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminCheckResult, AdminOperation, AdminPlan,
+        InstalledIdentity, QamStatus, SystemStatus,
+    };
+
+    use super::dispatch_admin;
+    use crate::admin::{AdminBackend, AdminError, AdminFuture};
+    use crate::{AppState, ServerConfig};
+
+    #[derive(Debug)]
+    struct FakeAdmin;
+
+    impl AdminBackend for FakeAdmin {
+        fn status(&self) -> AdminFuture<'_, SystemStatus> {
+            Box::pin(async move {
+                Ok(SystemStatus {
+                    schema: ADMIN_SCHEMA,
+                    installed: Some(InstalledIdentity {
+                        version: "0.1.7".to_owned(),
+                        build_id: "dev".to_owned(),
+                        channel: Some("stable".to_owned()),
+                        digest: None,
+                    }),
+                    selected_channel: Some("stable".to_owned()),
+                    available: None,
+                    pinned: false,
+                    preview: None,
+                    operation: None,
+                    qam: QamStatus::default(),
+                    admin_authorization: AdminAuthorization::CliOnly,
+                    capabilities: vec!["qam-status-v2".to_owned()],
+                })
+            })
+        }
+
+        fn check(&self) -> AdminFuture<'_, AdminCheckResult> {
+            Box::pin(async move { Err(AdminError::Rejected("not used".to_owned())) })
+        }
+
+        fn plan(&self, _action: AdminAction) -> AdminFuture<'_, AdminPlan> {
+            Box::pin(async move { Err(AdminError::Rejected("not used".to_owned())) })
+        }
+
+        fn authorize(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, AdminPlan> {
+            Box::pin(async move {
+                Err(AdminError::AuthorizationRequired {
+                    command: "pkexec zerodeck-authorize".to_owned(),
+                })
+            })
+        }
+
+        fn apply(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, AdminOperation> {
+            Box::pin(async move {
+                Err(AdminError::AuthorizationRequired {
+                    command: "pkexec zerodeck-authorize".to_owned(),
+                })
+            })
+        }
+
+        fn operation(&self, _id: uuid::Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn uninstall(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, AdminOperation> {
+            Box::pin(async move {
+                Err(AdminError::AuthorizationRequired {
+                    command: "pkexec zerodeck-authorize".to_owned(),
+                })
+            })
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::builder(ServerConfig::default())
+            .admin_backend(Arc::new(FakeAdmin))
+            .build()
+            .expect("state")
+    }
+
+    #[tokio::test]
+    async fn status_is_typed_and_available() {
+        let call = zerodeck_protocol::WsCallPayload {
+            id: 1,
+            route: "zerodeck/system/status".to_owned(),
+            args: vec![],
+        };
+        let reply = dispatch_admin(&state(), &call).await;
+        assert!(matches!(
+            reply,
+            zerodeck_protocol::WsServerMessage::Reply { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_without_authorization_is_rejected_with_the_command() {
+        let call = zerodeck_protocol::WsCallPayload {
+            id: 2,
+            route: "zerodeck/system/apply".to_owned(),
+            args: vec![json!("7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4")],
+        };
+        let reply = dispatch_admin(&state(), &call).await;
+        match reply {
+            zerodeck_protocol::WsServerMessage::Error { error, .. } => {
+                assert_eq!(error.name, "AdminAuthorizationRequired");
+                assert!(error.error.contains("pkexec"));
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_plan_id_is_required_before_apply() {
+        let call = zerodeck_protocol::WsCallPayload {
+            id: 3,
+            route: "zerodeck/system/apply".to_owned(),
+            args: vec![json!("not-a-uuid")],
+        };
+        let reply = dispatch_admin(&state(), &call).await;
+        assert!(matches!(
+            reply,
+            zerodeck_protocol::WsServerMessage::Error { .. }
+        ));
+    }
+}

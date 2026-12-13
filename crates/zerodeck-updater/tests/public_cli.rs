@@ -171,7 +171,7 @@ fn upgrade_check_is_unprivileged_and_read_only() {
         "{args}"
     );
     assert!(!args.contains("--apply"), "{args}");
-    assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
+    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
 }
 
 #[test]

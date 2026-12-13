@@ -237,8 +237,8 @@ fn needs_privilege(cli: &Cli) -> bool {
         | CommandKind::Switch { .. }
         | CommandKind::Rollback
         | CommandKind::Restore { .. }
-        | CommandKind::Uninstall => true,
-        CommandKind::Qam { .. } => true,
+        | CommandKind::Uninstall
+        | CommandKind::Qam { .. } => true,
         CommandKind::Upgrade { .. } => !cli.check,
         CommandKind::Repair
         | CommandKind::Status

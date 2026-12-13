@@ -58,7 +58,7 @@ fn an_expired_plan_is_rejected_before_consumption() {
         AdminAuthorization::CliOnly,
     );
     store(&root).write(&plan).expect("write");
-    assert!(prepare_apply(&root, plan.id).is_err());
+    assert!(prepare_apply(&root, plan.id, true).is_err());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -66,10 +66,11 @@ fn an_expired_plan_is_rejected_before_consumption() {
 fn a_plan_cannot_be_consumed_twice() {
     let root = temp_root("twice");
     let current = now();
-    let plan = plan(current, current + 300, AdminAuthorization::CliOnly);
+    let mut plan = plan(current, current + 300, AdminAuthorization::Polkit);
+    plan.authorized_at = Some(current);
     store(&root).write(&plan).expect("write");
-    assert!(prepare_apply(&root, plan.id).is_ok());
-    assert!(prepare_apply(&root, plan.id).is_err());
+    assert!(prepare_apply(&root, plan.id, true).is_ok());
+    assert!(prepare_apply(&root, plan.id, true).is_err());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -79,6 +80,6 @@ fn an_unavailable_authorization_is_rejected() {
     let current = now();
     let plan = plan(current, current + 300, AdminAuthorization::Unavailable);
     store(&root).write(&plan).expect("write");
-    assert!(prepare_apply(&root, plan.id).is_err());
+    assert!(prepare_apply(&root, plan.id, true).is_err());
     let _ = std::fs::remove_dir_all(root);
 }

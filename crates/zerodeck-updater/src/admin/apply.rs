@@ -21,7 +21,14 @@ fn unix_now() -> u64 {
 }
 
 /// Validates and consumes one plan. A second call cannot execute the same plan again.
-pub fn prepare_apply(root: &Path, plan_id: Uuid) -> Result<AdminPlan, UpdateError> {
+///
+/// `require_authorization` is true for the daemon-triggered root service. It requires an external
+/// authorizer to have recorded `authorized_at`; the operator-run CLI may pass false.
+pub fn prepare_apply(
+    root: &Path,
+    plan_id: Uuid,
+    require_authorization: bool,
+) -> Result<AdminPlan, UpdateError> {
     let state = state_store(root);
     let plans = AdminPlanStore::for_state(&state);
     let plan = plans.read_valid(unix_now())?;
@@ -31,6 +38,11 @@ pub fn prepare_apply(root: &Path, plan_id: Uuid) -> Result<AdminPlan, UpdateErro
     if plan.authorization == AdminAuthorization::Unavailable {
         return Err(UpdateError::InvalidApplyRequest(
             "the plan has no usable authorization mechanism".to_owned(),
+        ));
+    }
+    if require_authorization && plan.authorized_at.is_none() {
+        return Err(UpdateError::InvalidApplyRequest(
+            "the plan has not been authorized outside the Steam page".to_owned(),
         ));
     }
     if !plans.consume(plan_id)? {
@@ -98,7 +110,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zd-admin-apply-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let plan = write_plan(&dir, AdminAuthorization::Unavailable);
-        assert!(prepare_apply(&dir, plan.id).is_err());
+        assert!(prepare_apply(&dir, plan.id, true).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -107,8 +119,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zd-admin-apply-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let plan = write_plan(&dir, AdminAuthorization::CliOnly);
-        assert!(prepare_apply(&dir, plan.id).is_ok());
-        assert!(prepare_apply(&dir, plan.id).is_err());
+        assert!(prepare_apply(&dir, plan.id, true).is_err());
+        assert!(prepare_apply(&dir, plan.id, false).is_ok());
+        assert!(prepare_apply(&dir, plan.id, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

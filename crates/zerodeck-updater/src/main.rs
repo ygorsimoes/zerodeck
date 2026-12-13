@@ -324,6 +324,8 @@ enum AdminCommand {
         target: Vec<String>,
         #[arg(long)]
         full: bool,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["polkit", "cli-only", "unavailable"]))]
+        authorization: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2839,8 +2841,13 @@ async fn execute_admin_action(
     }
 }
 
-async fn apply_admin_plan(root: &Path, plan_id: Uuid, json: bool) -> Result<(), UpdateError> {
-    let plan = prepare_apply(root, plan_id)?;
+async fn apply_admin_plan(
+    root: &Path,
+    plan_id: Uuid,
+    json: bool,
+    require_authorization: bool,
+) -> Result<(), UpdateError> {
+    let plan = prepare_apply(root, plan_id, require_authorization)?;
     let mut operation = operation_for(&plan, AdminPhase::Applying, None);
     record_operation(root, &operation)?;
     let result = execute_admin_action(root, &plan).await;
@@ -2865,8 +2872,6 @@ async fn apply_admin_plan(root: &Path, plan_id: Uuid, json: bool) -> Result<(), 
 async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError> {
     match command {
         AdminCommand::Check { json } => {
-            // A QAM check is a real signed-catalog check, not a read of the previous snapshot.
-            run_update(root, None, true, false, false, false, false, false).await?;
             let result = check_updates(root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
@@ -2882,13 +2887,19 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             action,
             target,
             full,
+            authorization,
             json,
         } => {
             let action = parse_admin_action(&action, &target, full)?;
+            let authorization = match authorization.as_deref() {
+                Some("polkit") => AdminAuthorization::Polkit,
+                Some("unavailable") => AdminAuthorization::Unavailable,
+                _ => AdminAuthorization::CliOnly,
+            };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs());
-            let plan = resolve_admin_plan(root, action, AdminAuthorization::CliOnly, now)?;
+            let plan = resolve_admin_plan(root, action, authorization, now)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -2896,13 +2907,13 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             }
             Ok(())
         }
-        AdminCommand::Apply { plan, json } => apply_admin_plan(root, plan, json).await,
+        AdminCommand::Apply { plan, json } => apply_admin_plan(root, plan, json, false).await,
         AdminCommand::ApplyCurrent { json } => {
             let state = StateStore::new(root.join("state/update.json"));
             let plan = AdminPlanStore::for_state(&state)
                 .read_optional()?
                 .ok_or(UpdateError::MissingApplyRequest)?;
-            apply_admin_plan(root, plan.id, json).await
+            apply_admin_plan(root, plan.id, json, true).await
         }
         AdminCommand::Authorize { plan, json } => {
             let now = std::time::SystemTime::now()

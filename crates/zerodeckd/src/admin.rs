@@ -51,6 +51,27 @@ impl ControllerAdmin {
             .map_err(|error| AdminError::Rejected(error.to_string()))
     }
 
+    async fn run_ignoring_stdout(&self, args: &[&str]) -> Result<(), AdminError> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(120),
+            tokio::process::Command::new(&self.controller)
+                .args(args)
+                .arg("--root")
+                .arg(&self.root)
+                .output(),
+        )
+        .await
+        .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
+        .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AdminError::Rejected(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ))
+        }
+    }
+
     async fn current_operation(&self) -> Result<Option<AdminOperation>, AdminError> {
         let value = self.run(&["admin", "status", "--json"]).await?;
         let Some(operation) = value.get("operation") else {
@@ -130,6 +151,9 @@ impl AdminBackend for ControllerAdmin {
 
     fn check(&self) -> AdminFuture<'_, AdminCheckResult> {
         Box::pin(async move {
+            // Run the signed-catalog check first; its human output is deliberately discarded.
+            self.run_ignoring_stdout(&["update", "--check-only"])
+                .await?;
             let value = self.run(&["admin", "check", "--json"]).await?;
             serde_json::from_value(value).map_err(|error| AdminError::Rejected(error.to_string()))
         })

@@ -513,6 +513,7 @@ mod tests {
         assert!(script.contains("zerodeck:cef-attempt"));
         assert!(script.contains("zerodeck:bootstrap-retry"));
         assert!(script.contains("attempt-1"));
+        assert!(script.contains("__zerodeckQamMode"));
         assert!(script.contains("bootstrap.js?"));
         assert!(script.contains("http://127.0.0.1:1337/frontend/"));
     }

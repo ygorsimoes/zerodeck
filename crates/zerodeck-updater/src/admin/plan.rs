@@ -123,6 +123,7 @@ mod tests {
             authorization: AdminAuthorization::CliOnly,
             created_at: 1_000,
             expires_at,
+            authorized_at: None,
             consumed: false,
         }
     }

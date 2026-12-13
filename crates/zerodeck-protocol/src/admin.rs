@@ -163,6 +163,9 @@ pub struct AdminPlan {
     pub created_at: u64,
     /// Unix seconds after which the plan must not be used.
     pub expires_at: u64,
+    /// Unix seconds at which an external authorizer approved the plan.
+    #[serde(default)]
+    pub authorized_at: Option<u64>,
     /// Whether the plan was consumed by an apply attempt.
     #[serde(default)]
     pub consumed: bool,
@@ -348,6 +351,7 @@ mod tests {
             authorization: AdminAuthorization::CliOnly,
             created_at,
             expires_at,
+            authorized_at: None,
             consumed: false,
         }
     }

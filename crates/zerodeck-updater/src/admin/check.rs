@@ -139,6 +139,7 @@ pub fn resolve_admin_plan(
         authorization,
         created_at: now,
         expires_at: now.saturating_add(PLAN_LIFETIME_SECS),
+        authorized_at: None,
         consumed: false,
     };
     AdminPlanStore::for_state(&store).write(&plan)?;

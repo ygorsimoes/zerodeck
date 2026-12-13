@@ -84,6 +84,7 @@ mod tests {
             authorization,
             created_at: now,
             expires_at: now + 300,
+            authorized_at: None,
             consumed: false,
         };
         AdminPlanStore::for_state(&state_store(root))

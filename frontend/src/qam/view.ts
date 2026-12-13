@@ -111,6 +111,10 @@ export interface QamViewProps {
   onBack?: () => void;
   onTogglePlugin: (plugin: QamPluginEntry) => void;
   onReload: (name: string) => void;
+  /** Opens the local package picker. */
+  onInstallLocal?: () => void;
+  /** Removes a plugin after confirmation. */
+  onUninstall?: (name: string) => void;
   /** Moves a plugin in `pluginOrder`; omitted when ordering is unavailable. */
   onMove?: (name: string, direction: -1 | 1) => void;
 }

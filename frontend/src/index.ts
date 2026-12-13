@@ -160,6 +160,8 @@ function start(): void {
     loader,
     origin,
     getToken: () => window.zerodeckAuthToken,
+    openPicker,
+    home: '/home/deck',
     onReady: () => {
       qamReady = true;
       // Mark only the attempt this instance owns: a late module must not confirm a newer one.

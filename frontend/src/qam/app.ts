@@ -2,7 +2,9 @@ import { createElement, useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
+import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
 import type { QamSurface } from './native.ts';
+import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
 import {
   type QamHealthEntry,
   type QamInstalledInfo,
@@ -22,6 +24,12 @@ export interface QamAppProps {
   onReady?: () => void;
   /** Surface the host mounted into: Steam's Quick Access Menu or the page overlay. */
   surface?: QamSurface;
+  /** Opens a local ZIP through the QAM picker. */
+  openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
+  /** Confirms a destructive plugin action; tests inject it. */
+  confirm?: (message: string) => boolean | Promise<boolean>;
+  /** Directory the local package picker starts in. */
+  home?: string;
 }
 
 interface CefSnapshot {
@@ -266,6 +274,51 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
+  const installLocal = async () => {
+    if (!props.openPicker) return;
+    setBusy('__install__');
+    setActionError(null);
+    try {
+      const picked = await props.openPicker({
+        select: FILE_SELECTION,
+        startPath: props.home ?? '/home/deck',
+        includeFiles: true,
+        includeFolders: false,
+        extensions: ['.zip'],
+      });
+      await installLocalPlugin({ path: picked.realpath, router: props.router });
+    } catch (err: unknown) {
+      console.error('[ZeroDeck] failed to install a local plugin', err);
+      setActionError({ name: 'install', message: describeActionError(err) });
+    } finally {
+      setBusy(undefined);
+      props.loader.markInventoryStale();
+    }
+  };
+
+  const uninstall = async (name: string) => {
+    const message = `Remover o plugin ${name}?`;
+    const confirm = props.confirm ?? ((text: string) => globalThis.confirm(text));
+    let approved = false;
+    try {
+      approved = await confirm(message);
+    } catch {
+      approved = false;
+    }
+    if (!approved) return;
+    setBusy(name);
+    setActionError(null);
+    try {
+      await uninstallPlugin(name, { router: props.router, confirmed: true });
+    } catch (err: unknown) {
+      console.error(`[ZeroDeck] failed to uninstall ${name}`, err);
+      setActionError({ name, message: describeActionError(err) });
+    } finally {
+      setBusy(undefined);
+      props.loader.markInventoryStale();
+    }
+  };
+
   return createElement(QamView, {
     open,
     variant,
@@ -297,6 +350,12 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     },
     onReload: (name) => {
       void reload(name);
+    },
+    onInstallLocal: () => {
+      void installLocal();
+    },
+    onUninstall: (name) => {
+      void uninstall(name);
     },
     onMove: (name, direction) => {
       void move(name, direction);

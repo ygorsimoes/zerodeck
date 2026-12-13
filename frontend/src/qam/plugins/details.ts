@@ -95,6 +95,18 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
           },
           props.busy === selected.name ? 'Working…' : 'Reload',
         ),
+        props.onUninstall
+          ? createElement(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'zerodeck-uninstall-plugin',
+                disabled: props.busy === selected.name,
+                onClick: () => props.onUninstall?.(selected.name),
+              },
+              'Desinstalar',
+            )
+          : null,
       ),
     ),
     props.actionError

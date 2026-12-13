@@ -4,6 +4,7 @@ import type { PluginLoader } from '../decky/plugin-loader.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
 import { discoverVisibleContext, type QamContext } from './context.ts';
+import type { FilePickerRequest, FilePickerResult } from './file-picker.ts';
 import { createOverlaySurface } from './overlay.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
 
@@ -18,6 +19,12 @@ export interface QamHostOptions {
   resolveContext?: () => QamContext | null;
   /** Test/DI seam; production uses `globalThis.SP_REACTDOM`. */
   reactDom?: SteamReactDom;
+  /** Opens a local package through the same picker as `@decky/api`. */
+  openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
+  /** Confirms destructive plugin actions; tests inject it. */
+  confirm?: (message: string) => boolean | Promise<boolean>;
+  /** Home directory used as the picker start path. */
+  home?: string;
 }
 
 /**
@@ -57,6 +64,9 @@ export class QamHost {
           getToken: this.options.getToken,
           onReady: this.options.onReady,
           surface: 'overlay',
+          openPicker: this.options.openPicker,
+          confirm: this.options.confirm,
+          home: this.options.home,
         }),
     });
     if (!adapter.mount()) return false;

@@ -33,6 +33,17 @@ function renderPluginList(props: QamViewProps): ReactNode {
           ),
         )
       : createElement('p', null, 'No plugins installed.'),
+    props.onInstallLocal
+      ? createElement(
+          'button',
+          {
+            type: 'button',
+            'data-testid': 'zerodeck-install-local',
+            onClick: () => props.onInstallLocal?.(),
+          },
+          'Instalar plugin local',
+        )
+      : null,
   );
 }
 

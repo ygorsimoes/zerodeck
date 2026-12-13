@@ -5,7 +5,8 @@ SteamOS on a Steam Deck. Other Linux systems work for development, but they are 
 device path.
 
 > [!IMPORTANT]
-> ZeroDeck is pre-alpha. The panel is a page overlay, not the native Steam QAM tab yet. Read
+> ZeroDeck is pre-alpha. The native QAM adapter is implemented but not yet verified on a physical
+> Steam client; the visible-document overlay is the fallback. Read
 > [Compatibility](#compatibility-and-known-limits) before installing, and keep Decky Loader if you
 > need its tab today.
 
@@ -144,7 +145,8 @@ you created yourself is left alone, and the absolute path
 2. Press **STEAM** and look for the **ZeroDeck** button.
 3. Open **Plugins** to manage plugins, or **ZeroDeck** for updates and diagnostics.
 
-The panel is a page overlay. It is intentionally usable before the native Steam QAM tab exists.
+The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
+page overlay. Physical native-QAM verification is still pending.
 Escape or the close button returns focus to Steam.
 
 ### Steam CEF debugging
@@ -340,8 +342,8 @@ is the source of truth. In short:
   panel works. The Steam client is the layer that changes the UI.
 - **Plugins:** ESM and legacy plugin bundles are supported. Plugins that require the official
   `@decky/ui` module/scope search or Steam's internal router receive a diagnostic.
-- **Native QAM tab:** partial. The panel portals into a container Steam offers; until a client build
-  exposes one, the page overlay is the supported surface.
+- **Native QAM tab:** partial. The renderer adapter, tab, readiness and fallback are implemented;
+  physical Steam QAM verification is still pending. The visible overlay is the supported surface.
 
 The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
 your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.

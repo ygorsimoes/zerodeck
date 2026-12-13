@@ -167,6 +167,24 @@ structured `qam` object only when `qam-status-v2` is present; older daemons keep
   three unexpected failures inside 60 s enter `safe_mode`, which is persisted in
   `settings/cef-safe-mode.json` until `POST /cef/reset` or an operator removes the marker.
 
+### QAM administration
+
+Typed routes are available only when the daemon was built with an admin backend. They never accept a
+shell command, executable path, release URL or arbitrary `zerodeckctl` string.
+
+- `zerodeck/system/status` (read-only) returns `SystemStatus` with installed/available identity,
+  selection, operation, structured QAM status, effective `admin_authorization` and capabilities.
+- `zerodeck/system/check` performs or reports the signed update check and returns `AdminCheckResult`.
+- `zerodeck/system/plan` accepts one `AdminAction` object and returns a single-use `AdminPlan` bound
+  to the exact target, digest, preview, creation time and expiry.
+- `zerodeck/system/authorize` accepts a plan id. The daemon must use an OS-mediated authorizer
+  outside the Steam page; a page token or React confirmation is never authorization.
+- `zerodeck/system/apply` and `zerodeck/system/uninstall` accept a plan id and return the persisted
+  `AdminOperation`. Without an external authorizer they answer `AdminAuthorizationRequired` with the
+  exact safe CLI command.
+- `zerodeck/system/operation` (read-only) returns the current operation or `null`.
+- `status` and `operation` are replay-safe; plan/apply/authorize/uninstall never are.
+
 ## 2. Plugin Backend IPC (JSON Lines over Unix Domain Socket / Inherited FD)
 
 Each line is a UTF-8 JSON object terminated by `\n` (up to 4 MiB per frame):

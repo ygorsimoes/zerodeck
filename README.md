@@ -22,9 +22,9 @@
 
 > [!IMPORTANT]
 > **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, but the panel is
-> a page overlay until Steam offers a native QAM container: the native Steam QAM surface is still
-> being verified. If you need that tab today, keep Decky
-> Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
+> the native QAM adapter is implemented, but physical Steam client verification is still pending;
+> the visible document overlay remains the fallback. If you need a verified native tab today, keep
+> Decky Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
 > is tested.
 
 ## Install on Steam Deck
@@ -81,9 +81,9 @@ upgrades do not move a pinned selection.
 After returning to Gaming Mode, press **STEAM** and look for the **ZeroDeck** button. It opens the
 panel with two areas: **Plugins** and **ZeroDeck** (updates and diagnostics).
 
-The panel is an in-page overlay today, not a tab inside Steam's own Quick Access Menu. That is why
-you look for the **ZeroDeck** button rather than a tab next to the performance overlay. The native
-tab adapter is the main remaining integration milestone.
+The panel resolves the native QAM renderer when the Steam bridge finds one and otherwise mounts into
+the visible document as an overlay. The native tab adapter is implemented; physical QAM verification
+remains the main integration milestone, so the overlay is the supported fallback.
 
 **The panel did not appear?**
 
@@ -117,7 +117,7 @@ Other guarantees:
 | Private plugin IPC, supervised workers and bounded RPC calls | ✅ |
 | Plugin install, enable/disable, reload and ordering | ✅ |
 | Panel with Plugins and ZeroDeck areas, updates and diagnostics | ✅ |
-| Native Steam QAM tab | 🚧 portal adapter, overlay fallback |
+| Native Steam QAM tab | 🚧 renderer adapter implemented; physical verification pending; overlay fallback |
 | Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
@@ -244,6 +244,8 @@ rules. AI coding agents should read [AGENTS.md](AGENTS.md).
 - [x] **Steam integration:** CEF injection, recovery, panel and managed updates.
 - [ ] **Next:** verify the native QAM surface and the Steam ESM bridge on a physical client, then
       the plugin store.
+- [x] **QAM lifecycle:** typed plans, update/channel/version/preview/rollback/uninstall routes,
+      CLI-only authorization fallback and the diagnostics panel.
 
 ## FAQ
 

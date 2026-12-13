@@ -64,3 +64,28 @@ export function resolveVisibleContext(
   }
   return best ? { window: best.window, document: best.document } : null;
 }
+
+export interface SurfaceGlobalScope extends SurfaceScope {
+  parent?: Window | null;
+  frames?: ArrayLike<Window>;
+}
+
+/**
+ * Discovers the visible context from the browser globals. It never opens or navigates a window;
+ * inaccessible cross-origin windows are ignored by `resolveVisibleContext`.
+ */
+export function discoverVisibleContext(
+  scope: SurfaceGlobalScope = globalThis as unknown as SurfaceGlobalScope,
+): QamContext | null {
+  const windows: Array<Window | null> = [];
+  if (scope.document?.defaultView) windows.push(scope.document.defaultView);
+  if (scope.top) windows.push(scope.top);
+  if (scope.parent) windows.push(scope.parent);
+  if (scope.frames) {
+    for (let index = 0; index < scope.frames.length; index += 1) {
+      windows.push(scope.frames[index] ?? null);
+    }
+  }
+  windows.push(globalThis as unknown as Window);
+  return resolveVisibleContext({ document: scope.document, top: scope.top, windows });
+}

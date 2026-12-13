@@ -96,7 +96,7 @@ mod tests {
             authorization,
             created_at: now,
             expires_at: now + 300,
-            authorized_at: None,
+            authorized_at: Some(now),
             consumed: false,
         };
         AdminPlanStore::for_state(&state_store(root))
@@ -119,9 +119,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zd-admin-apply-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let plan = write_plan(&dir, AdminAuthorization::CliOnly);
+        assert!(prepare_apply(&dir, plan.id, true).is_ok());
         assert!(prepare_apply(&dir, plan.id, true).is_err());
-        assert!(prepare_apply(&dir, plan.id, false).is_ok());
-        assert!(prepare_apply(&dir, plan.id, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

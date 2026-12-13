@@ -181,7 +181,24 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
         setUpdate(status?.update ?? null);
         setInstalled(status?.installed ?? null);
-        setSystemStatus(system);
+        setSystemStatus(
+          system
+            ? {
+                ...system,
+                installed:
+                  system.installed ??
+                  (status?.installed
+                    ? {
+                        version: status.installed.version,
+                        build_id: status.installed.build_id,
+                        channel: status.update.channel,
+                      }
+                    : null),
+                selected_channel: system.selected_channel ?? status?.update.channel ?? null,
+                available: system.available ?? status?.update.available ?? null,
+              }
+            : null,
+        );
         setSystemOperation(system?.operation ?? null);
       } finally {
         inFlight = false;

@@ -1,0 +1,132 @@
+import { createElement, type ReactNode } from 'react';
+
+import { PanelBoundary } from '../boundary.ts';
+import type { QamHealthEntry, QamPluginEntry, QamViewProps } from '../view.ts';
+
+/** Formats a worker sample for the panel; `null` when the platform exposes no metrics. */
+export function formatHealth(entry: QamHealthEntry | undefined): string | null {
+  if (!entry) return null;
+  const parts: string[] = [];
+  if (typeof entry.rss_bytes === 'number') {
+    parts.push(`${Math.round(entry.rss_bytes / (1024 * 1024))} MB`);
+  }
+  if (typeof entry.cpu_seconds === 'number') {
+    parts.push(`${entry.cpu_seconds.toFixed(1)}s CPU`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntry): ReactNode {
+  const health = formatHealth(props.health?.[selected.name]);
+  const index = props.plugins.findIndex((plugin) => plugin.name === selected.name);
+  const atStart = index <= 0;
+  const atEnd = index < 0 || index === props.plugins.length - 1;
+  return createElement(
+    'article',
+    { 'data-testid': 'zerodeck-qam-plugin' },
+    createElement(
+      'div',
+      { className: 'zerodeck-qam-actions' },
+      createElement(
+        'button',
+        { type: 'button', 'aria-label': 'Back to plugins', onClick: () => props.onBack?.() },
+        '←',
+      ),
+      createElement('strong', null, selected.name),
+      createElement(
+        'span',
+        { style: { opacity: 0.7 } },
+        `${selected.version ?? 'unknown'} · ${selected.state}`,
+      ),
+      health
+        ? createElement(
+            'span',
+            { 'data-testid': 'zerodeck-plugin-health', style: { opacity: 0.7 } },
+            ` · ${health}`,
+          )
+        : null,
+    ),
+    createElement(
+      'details',
+      { className: 'zerodeck-qam-manage' },
+      createElement('summary', null, 'Gerenciar'),
+      createElement(
+        'div',
+        { className: 'zerodeck-qam-manage-controls' },
+        props.onMove
+          ? createElement(
+              'button',
+              {
+                type: 'button',
+                'aria-label': `Move ${selected.name} up`,
+                disabled: props.busy === selected.name || atStart,
+                onClick: () => props.onMove?.(selected.name, -1),
+              },
+              '↑',
+            )
+          : null,
+        props.onMove
+          ? createElement(
+              'button',
+              {
+                type: 'button',
+                'aria-label': `Move ${selected.name} down`,
+                disabled: props.busy === selected.name || atEnd,
+                onClick: () => props.onMove?.(selected.name, 1),
+              },
+              '↓',
+            )
+          : null,
+        createElement(
+          'button',
+          {
+            type: 'button',
+            disabled: props.busy === selected.name,
+            onClick: () => props.onTogglePlugin(selected),
+          },
+          selected.disabled ? 'Enable' : 'Disable',
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            disabled: props.busy === selected.name,
+            onClick: () => props.onReload(selected.name),
+          },
+          props.busy === selected.name ? 'Working…' : 'Reload',
+        ),
+      ),
+    ),
+    props.actionError
+      ? createElement(
+          'p',
+          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-action-error' },
+          `${props.actionError.name}: ${props.actionError.message}`,
+        )
+      : null,
+    selected.failureReason
+      ? createElement(
+          'p',
+          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-backend-error' },
+          `Backend failed: ${selected.failureReason}`,
+        )
+      : null,
+    selected.error
+      ? createElement(
+          'p',
+          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-error' },
+          `Frontend failed: ${selected.error}`,
+        )
+      : selected.disabled
+        ? createElement('p', null, 'This plugin is disabled.')
+        : createElement(
+            PanelBoundary,
+            {
+              resetKey: `${selected.name}:${selected.version}:${selected.state}`,
+              label: 'Frontend failed',
+              testId: 'zerodeck-plugin-render-error',
+            },
+            selected.content ?? createElement('p', null, 'This plugin has no panel.'),
+          ),
+  );
+}

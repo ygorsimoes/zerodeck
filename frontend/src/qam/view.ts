@@ -1,6 +1,8 @@
-import { Component, createElement, type ReactNode } from 'react';
+import { createElement, type ReactNode } from 'react';
 
+import { PanelBoundary } from './boundary.ts';
 import type { QamSurface } from './native.ts';
+import { renderPlugins } from './plugins/panel.ts';
 
 /** Render variant: the native tab has no page overlay positioning or floating toggle. */
 export type QamVariant = 'native' | 'overlay';
@@ -111,19 +113,6 @@ export interface QamViewProps {
   onReload: (name: string) => void;
   /** Moves a plugin in `pluginOrder`; omitted when ordering is unavailable. */
   onMove?: (name: string, direction: -1 | 1) => void;
-}
-
-/** Formats a worker sample for the panel; `null` when the platform exposes no metrics. */
-export function formatHealth(entry: QamHealthEntry | undefined): string | null {
-  if (!entry) return null;
-  const parts: string[] = [];
-  if (typeof entry.rss_bytes === 'number') {
-    parts.push(`${Math.round(entry.rss_bytes / (1024 * 1024))} MB`);
-  }
-  if (typeof entry.cpu_seconds === 'number') {
-    parts.push(`${entry.cpu_seconds.toFixed(1)}s CPU`);
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 /** Stable UTC rendering: the panel never guesses the Deck's timezone. */
@@ -250,39 +239,6 @@ export function describeUpdate(
   }
 }
 
-interface BoundaryState {
-  error: Error | null;
-}
-
-/** Isolates a subtree that throws while rendering so the rest of the panel stays alive. */
-class PanelBoundary extends Component<
-  { resetKey: string; label: string; testId: string; children?: ReactNode },
-  BoundaryState
-> {
-  state: BoundaryState = { error: null };
-
-  static getDerivedStateFromError(error: Error): BoundaryState {
-    return { error };
-  }
-
-  componentDidUpdate(previous: { resetKey: string }): void {
-    if (previous.resetKey !== this.props.resetKey && this.state.error) {
-      this.setState({ error: null });
-    }
-  }
-
-  render(): ReactNode {
-    if (this.state.error) {
-      return createElement(
-        'p',
-        { className: 'zerodeck-qam-error', 'data-testid': this.props.testId },
-        `${this.props.label}: ${this.state.error.message}`,
-      );
-    }
-    return this.props.children;
-  }
-}
-
 const QAM_CSS = `
 .zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;background:#1a9fff;color:#fff;border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
 .zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:360px;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
@@ -347,154 +303,6 @@ function describeSteamClient(environment: QamSteamEnvironment | null | undefined
   const channel = environment.client_channel ?? 'canal desconhecido';
   const running = environment.client_running ? 'em execução' : 'parado';
   return `${channel} · ${running}`;
-}
-
-function renderPlugins(props: QamViewProps, selected: QamPluginEntry | undefined): ReactNode {
-  if (!selected) {
-    return createElement(
-      'div',
-      { className: 'zerodeck-qam-plugins' },
-      props.plugins.length > 0
-        ? createElement(
-            'ul',
-            { className: 'zerodeck-qam-plugin-list', 'data-testid': 'zerodeck-plugin-list' },
-            props.plugins.map((plugin) =>
-              createElement(
-                'li',
-                { key: plugin.name },
-                createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => props.onSelect(plugin.name),
-                    'aria-label': `Open ${plugin.name}, ${plugin.disabled ? 'Desativado' : plugin.state}`,
-                  },
-                  createElement('span', null, plugin.name),
-                  createElement(
-                    'span',
-                    { className: 'zerodeck-qam-plugin-state' },
-                    plugin.disabled ? 'Desativado' : plugin.state,
-                  ),
-                ),
-              ),
-            ),
-          )
-        : createElement('p', null, 'No plugins installed.'),
-    );
-  }
-
-  const health = formatHealth(props.health?.[selected.name]);
-  const index = props.plugins.findIndex((plugin) => plugin.name === selected.name);
-  const atStart = index <= 0;
-  const atEnd = index < 0 || index === props.plugins.length - 1;
-  return createElement(
-    'article',
-    { 'data-testid': 'zerodeck-qam-plugin' },
-    createElement(
-      'div',
-      { className: 'zerodeck-qam-actions' },
-      createElement(
-        'button',
-        { type: 'button', 'aria-label': 'Back to plugins', onClick: () => props.onBack?.() },
-        '←',
-      ),
-      createElement('strong', null, selected.name),
-      createElement(
-        'span',
-        { style: { opacity: 0.7 } },
-        `${selected.version ?? 'unknown'} · ${selected.state}`,
-      ),
-      health
-        ? createElement(
-            'span',
-            { 'data-testid': 'zerodeck-plugin-health', style: { opacity: 0.7 } },
-            ` · ${health}`,
-          )
-        : null,
-    ),
-    createElement(
-      'details',
-      { className: 'zerodeck-qam-manage' },
-      createElement('summary', null, 'Gerenciar'),
-      createElement(
-        'div',
-        { className: 'zerodeck-qam-manage-controls' },
-        props.onMove
-          ? createElement(
-              'button',
-              {
-                type: 'button',
-                'aria-label': `Move ${selected.name} up`,
-                disabled: props.busy === selected.name || atStart,
-                onClick: () => props.onMove?.(selected.name, -1),
-              },
-              '↑',
-            )
-          : null,
-        props.onMove
-          ? createElement(
-              'button',
-              {
-                type: 'button',
-                'aria-label': `Move ${selected.name} down`,
-                disabled: props.busy === selected.name || atEnd,
-                onClick: () => props.onMove?.(selected.name, 1),
-              },
-              '↓',
-            )
-          : null,
-        createElement(
-          'button',
-          {
-            type: 'button',
-            disabled: props.busy === selected.name,
-            onClick: () => props.onTogglePlugin(selected),
-          },
-          selected.disabled ? 'Enable' : 'Disable',
-        ),
-        createElement(
-          'button',
-          {
-            type: 'button',
-            disabled: props.busy === selected.name,
-            onClick: () => props.onReload(selected.name),
-          },
-          props.busy === selected.name ? 'Working…' : 'Reload',
-        ),
-      ),
-    ),
-    props.actionError
-      ? createElement(
-          'p',
-          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-action-error' },
-          `${props.actionError.name}: ${props.actionError.message}`,
-        )
-      : null,
-    selected.failureReason
-      ? createElement(
-          'p',
-          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-backend-error' },
-          `Backend failed: ${selected.failureReason}`,
-        )
-      : null,
-    selected.error
-      ? createElement(
-          'p',
-          { className: 'zerodeck-qam-error', 'data-testid': 'zerodeck-plugin-error' },
-          `Frontend failed: ${selected.error}`,
-        )
-      : selected.disabled
-        ? createElement('p', null, 'This plugin is disabled.')
-        : createElement(
-            PanelBoundary,
-            {
-              resetKey: `${selected.name}:${selected.version}:${selected.state}`,
-              label: 'Frontend failed',
-              testId: 'zerodeck-plugin-render-error',
-            },
-            selected.content ?? createElement('p', null, 'This plugin has no panel.'),
-          ),
-  );
 }
 
 function renderSystem(props: QamViewProps): ReactNode {

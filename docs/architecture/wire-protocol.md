@@ -120,10 +120,21 @@ Connection limits:
 
 Steam integration has its own lifecycle and never gates daemon liveness or the updater readiness contract.
 
+`/auth/token` advertises the daemon protocol as `full-sync-at-most-once,qam-status-v2`. Clients must
+use the structured `qam` object only when `qam-status-v2` is present; older daemons keep the legacy
+`qam_ready` boolean. `qam-admin-v1` is an *effective controller* capability: it appears only in
+`SystemStatus.capabilities` after the daemon probes the installed controller, and privileged controls
+must also require a non-`unavailable` `admin_authorization`. The auth header never promises admin
+support on its own.
+
 - `GET /cef/status` requires `X-Decky-Auth` and returns
-  `{state, reason, reason_code, attempt, context, qam_ready, consecutive_failures, retry_in_ms, environment}`.
-  `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
-  `safe_mode`, or `disabled`. `reason_code` is the stable category for `reason`
+  `{state, reason, reason_code, attempt, context, qam_ready, qam, consecutive_failures, retry_in_ms, environment}`.
+  `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,
+  `backoff`, `safe_mode`, or `disabled`. `qam_ready` remains the compatibility boolean; `qam` carries
+  `{surface, phase, registered, mounted, visible, reason?}` with `surface` in
+  `none|native|overlay` and `phase` in `waiting|prepared|ready|degraded|failed`. A native tab that is
+  registered while the QAM is closed is `ready` with `mounted=false`, `visible=false`; closing the
+  QAM is never a failure. `reason_code` is the stable category for `reason`
   (`debugger_unavailable`, `debugger_timeout`, `no_eligible_context`, `context_gone`,
   `bootstrap_failed`, `confirmation_timeout`, `waiting_for_qam_mount`, `heartbeat_lost`,
   `runtime_incompatible`, `safe_mode`); clients branch on the code and only display the message.
@@ -138,10 +149,12 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
 - `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
 - The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument
-  `{instance, context, attempt, qam_ready?}`. Only the current daemon instance, CEF target and
-  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. A confirmation
-  with `qam_ready: false` records liveness but keeps `bootstrapping`; only `qam_ready: true` after
-  the panel host commits enters `active`.
+  `{instance, context, attempt, qam_ready?, qam?}`. Only the current daemon instance, CEF target and
+  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. `qam` is the
+  structured lifecycle; `qam_ready` is the legacy shorthand. A confirmation with no mounted panel and
+  no registered tab records liveness but keeps `bootstrapping`; a prepared native patch is `active`
+  with `qam_ready=false`, so it does not time out into backoff. A mounted panel, a registered tab or
+  a prepared native patch enters `active`; `qam_ready` is only true once the panel content mounts.
 - Active pages send `zerodeck/cef/heartbeat` with the same object every 10 s. A missing heartbeat
   for 30 s returns the supervisor to discovery, which creates a fresh attempt after a page reload
   or navigation. Heartbeats from a replaced attempt are rejected as stale.
@@ -156,6 +169,64 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
 - `bootstrapping` has a 10 s confirmation deadline. Failures use 1 s to 30 s exponential backoff;
   three unexpected failures inside 60 s enter `safe_mode`, which is persisted in
   `settings/cef-safe-mode.json` until `POST /cef/reset` or an operator removes the marker.
+
+### QAM administration
+
+Typed routes are available only when the daemon was built with an admin backend. They never accept a
+shell command, executable path, release URL or arbitrary `zerodeckctl` string.
+
+- `zerodeck/system/status` (read-only) returns `SystemStatus` with the confirmed runtime
+  generation identity, selected/available release, `rollback_available`, `pinned`, active preview,
+  operation, resumable `pending_plan`, structured QAM status, effective `admin_authorization` and
+  capabilities. The identity is the confirmed generation, not `HostIdentity`; a managed update can
+  replace it while the controller bundle stays unchanged.
+- `zerodeck/system/check` performs or reports the signed update check and returns `AdminCheckResult`.
+- `zerodeck/system/plan` accepts one `AdminAction` object and returns a single-use `AdminPlan` bound
+  to the exact target, digest, preview, creation time and expiry. `ReleaseTarget::ExactVersion` is
+  the internally tagged object `{"kind":"exact_version","version":"0.1.8"}`; the version may carry
+  a leading `v`. `Switch` is an explicit channel change and may select a lower version from the
+  requested channel, subject to data-schema, controller, quarantine and signature checks; automatic
+  upgrades never downgrade.
+- `zerodeck/system/authorize` accepts a plan id. It returns the plan when the external authorizer
+  already recorded `authorized_at`; otherwise it answers `AdminAuthorizationRequired` with the
+  exact `pkexec`/`sudo` command. A page token or React confirmation is never authorization.
+- `zerodeck/system/apply` accepts any plan id and returns the persisted `AdminOperation`; the
+  root-owned plan is the authority for the action, so upgrade, switch, preview, rollback and
+  uninstall share one execution path. Without an external authorizer it answers
+  `AdminAuthorizationRequired` with the exact safe CLI command.
+- `zerodeck/system/operation` (read-only) returns the operation with the requested id or `null`,
+  applying the same lease reconciliation as `status`.
+- `zerodeck/system/cancel` accepts a plan id and removes only that unconsumed plan, so an expired or
+  abandoned plan cannot wedge the single slot.
+- `status` and `operation` are replay-safe; plan/apply/authorize/cancel never are.
+- Plans live in `<root>/state/admin-plan.json`; progress lives in
+  `<root>/state/admin-operation.json`; both are `0600` root-owned and atomic. A plan is single-slot,
+  exact-target, expiring and contains `authorized_at` only after the external authorizer approves it.
+  `source_generation` binds rollback and preview-source plans to the observed generation;
+  `source_anchor` binds a full-preview return; `PlannedTarget.host_digest` binds the privileged host
+  archive for exact/full-preview targets. Plan creation and the claim/operation reservation share a
+  cross-process execution lock; the operation is reserved before the plan is consumed. Plans are
+  refused while another operation lease is live, and consumed/expired plans are not exposed.
+  The operation id is reused as the pending transaction id, so a committed journal result wins over
+  an expired lease; a still-pending transaction keeps the operation live.
+- The daemon validates the exact plan id, writes `<root>/state/admin-apply.env` atomically and starts
+  `zerodeck-admin.service`. The unit reads `ZERODECK_ADMIN_PLAN` from that root-owned file and runs
+  `zerodeckctl admin apply-env`, which consumes that exact id under the plan lock. It never re-reads
+  whichever plan happens to occupy the slot. The daemon also verifies the plan and the absence of a
+  live operation lease before starting the unit; the service revalidates expiry, single use and
+  `authorized_at`. An operation that never reaches a terminal phase expires after 15 minutes and is
+  recorded as failed instead of blocking the QAM forever.
+- The daemon probes the installed controller's `admin capabilities` before advertising
+  `qam-admin-v1`. A managed update that leaves an old controller hides the administrative controls
+  instead of offering commands the host cannot execute.
+- The external authorization CLI prints the root-owned plan and requires an explicit confirmation
+  (interactive `yes`, or `--yes` in non-interactive use) before recording approval. Polkit is
+  advertised only after the physical prompt/confirmation surface is marked verified with
+  `ZERODECK_POLKIT_CONFIRMED=1`; the default remains `cli-only`.
+- Without an authorizer the default is `ZERODECK_ADMIN_AUTH=cli-only`; the UI shows the exact
+  `sudo ... admin authorize --plan <id>` or `pkexec .../zerodeck-authorize admin authorize --plan
+  <id>` command instead of executing it. Polkit is advertised only when the wrapper, policy,
+  `pkexec` and the physical confirmation marker are present.
 
 ## 2. Plugin Backend IPC (JSON Lines over Unix Domain Socket / Inherited FD)
 

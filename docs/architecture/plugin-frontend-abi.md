@@ -25,6 +25,7 @@ documentation, not from copied loader code.
 | `__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit` | `connect(version, pluginName)` hook read by `@decky/api` at module evaluation. |
 | `DeckyPluginLoader` | Loader instance exposing `plugins()` for the Quick Access Menu. |
 | `__zerodeckFrontendBase` | Daemon frontend base URL set by the injected bootstrap before it loads `index.js`. |
+| `__zerodeckQamMode` | Effective native QAM mode `off`, `auto` or `on`, injected before `index.js`. |
 
 The injected `frontend/bootstrap.js` installs `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from the
 preinstalled globals or `webpackChunksteamui` before the loader is imported. On a native ES module
@@ -131,27 +132,56 @@ included in a ZeroDeck release archive. Per-contract coverage and known gaps are
 
 ## Quick Access Menu host
 
-The QAM host keeps one React tree and chooses its surface at mount time. When Steam offers a
-container through `__zerodeckQamContainer` or a `[data-zerodeck-qam-container]` element, the panel is
-rendered into it with `createPortal`; otherwise the host appends `#zerodeck-qam-host` as a page
-overlay. The panel is identical in both surfaces, so a client without native integration never
-loses the menu, and the diagnostics report which surface is active. The panel uses two areas:
-**Plugins** lists enabled and disabled plugins vertically, shows each state, and opens a detail with
-the plugin's `content` inside an error boundary; enable/disable, reload and order controls sit in a
-collapsed **Gerenciar** section, so opening a plugin and managing it are separate actions. **ZeroDeck**
-works with no plugins installed and holds **Atualizações** (running version, last signed check,
-eligible release and whether the authorization is still valid, from `zerodeck/update_status`) and
-**Diagnóstico** (daemon identity, Steam integration and runtime, active surface, safe mode,
-Python-host readiness and plugin failure count). Opening the panel sets `useQuickAccessVisible` to
-true; Escape and the toggle button close it, and closing returns focus to the element that opened
-it. A floating `ZeroDeck` button and `Ctrl+Shift+Z` toggle the panel.
+The QAM host keeps one React panel and selects the surface at mount time. It first resolves a visible
+Steam document; the shared `SharedJSContext` document is not used for the panel when a visible
+Big Picture or QAM window exists.
 
-The host calls `zerodeck/cef/confirm` with `qam_ready: true` only after React commits the panel
-tree. If Steam's ReactDOM is unavailable, the host does not confirm and CEF remains in its
-bootstrap/backoff path. Active pages also send `zerodeck/cef/heartbeat` every 10 s; a missing
-heartbeat for 30 s returns the supervisor to discovery.
+When the Steam bridge finds a QAM renderer (`QuickAccessMenuBrowserView` or `QuickAccessMenu`), the
+host installs a transactional property patch and appends exactly one `zerodeck-qam` tab. Steam calls
+the patched renderer itself; the loader never calls a React component manually. If the renderer is
+missing, frozen, ambiguous or structurally incompatible, or if it fails after mount, the host
+mounts the same panel as a visible page overlay.
 
-**Known limitation:** the native surface is a portal into a container Steam must expose. A client
-build that does not offer one keeps the overlay. Native QAM on a physical device remains a
-verification milestone; it does not gate merges or releases. The overlay is the functional QAM
-surface today.
+Readiness is reported as `{surface, phase, registered, mounted, visible, reason?}`:
+
+- `prepared`: patch installed, tab not yet observed.
+- `ready`: tab observed; `mounted` becomes true when its content commits.
+- `degraded`: the visible overlay is serving the panel after a native failure.
+- `failed`: no usable surface.
+
+Plugin CSS, modals, the file picker and panel focus/listeners resolve the visible `QamContext`
+instead of the `SharedJSContext` document. A native tab reports `mounted` only after its React tree
+commits; Steam visibility alone never claims a mount. Steam visibility is authoritative for the
+native variant: hiding the tab closes the panel and stops polling, and showing it reopens the panel.
+Key handling is scoped to the focused ZeroDeck panel, so Steam inputs are untouched while it is
+closed. A patched renderer that has not produced a tab stays `prepared` with a pending-integration
+diagnosis rather than claiming a registered QAM. Closing the native panel renders a reopen landing
+so the tab never becomes an empty surface.
+
+`qam_ready` remains the legacy compatibility boolean and follows `mounted`. The supervisor does not
+treat a closed QAM, an unopened menu, Steam startup or a planned loader restart as a failure.
+
+The QAM panel has two tabs, **Plugins** and **ZeroDeck**, with the diagnostics section rendered
+inside ZeroDeck. Plugins lists enabled and disabled plugins and opens a detail containing the
+plugin's `content` inside an error boundary;
+enable/disable, reload, local install, uninstall and ordering sit in the managed detail. ZeroDeck
+shows the installed identity, selected channel, available release, typed operation progress and
+authorization state. The panel exposes Stable/Beta, exact-version, managed/full-preview and
+rollback controls; plan details are collapsed by default. When the daemon advertises `cli-only`,
+the panel can prepare or cancel a plan and shows the exact `admin authorize --plan <id>` handoff;
+the external command prints the plan and requires explicit confirmation before approval. After that
+approval the panel applies the same id through the single `apply` route, including uninstall.
+`unavailable` hides the privileged actions entirely. An active preview is presented as **Sair do
+preview**, distinct from an offline generation rollback.
+Diagnostics reports daemon, Steam
+environment, CEF runtime, surface, safe mode, Python-host readiness and plugin failures.
+
+Native mode is read from `ZERODECK_QAM_NATIVE` or `<root>/state/qam-mode.json` and injected as
+`window.__zerodeckQamMode` (`off`, `auto` or `on`). `off` keeps the visible overlay; `auto` attempts
+the native surface and falls back; `on` is the QA mode and still validates every structural
+precondition. Opening the panel sets `useQuickAccessVisible`; Escape and the close control return
+focus to the opener. The overlay retains the floating `ZeroDeck` button and `Ctrl+Shift+Z`; the
+native tab has no floating toggle.
+
+**Known limitation:** native QAM rendering and the physical Steam client remain a verification
+milestone. The overlay is the functional surface until the probe and hardware QA are recorded.

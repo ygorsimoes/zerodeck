@@ -20,8 +20,9 @@ already active still opened a privileged bootstrap transaction and a new backup.
   or `~/.zshrc`/`~/.zprofile` for Zsh. Blocks are idempotent and remain opt-in. Fish is reported as
   unsupported instead of writing a POSIX snippet it would not read.
 - User-level cleanup is a separate command (`zerodeckctl uninstall --user-integration`) run as the
-  desktop user. The privileged uninstall re-executes that command with the `sudo` user's UID/GID and
-  then removes only host artifacts; it never reads the record or removes anything under the home.
+  desktop user. The privileged uninstall re-executes that command with the `sudo` user's UID/GID,
+  or with the owner resolved from `/home/deck` and `/etc/passwd` when a root systemd oneshot has no
+  `SUDO_*` environment. It never reads the record or removes anything under the home as root.
   With a valid record, only artifacts marked as created and still matching their target or digest are
   removed. Paths outside the target home, unknown shell files, symlinked files, malformed records,
   unsupported schemas and edited blocks are preserved with their record. A missing record removes

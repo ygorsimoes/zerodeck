@@ -305,3 +305,27 @@ fn unsupported_json_is_rejected() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn qam_status_is_read_only_and_forwards_json() {
+    let fixture = Fixture::new("qam-status");
+    let output = fixture.output(&["--json", "qam", "status"]);
+    assert_success(&output);
+    let args = fixture.controller_args();
+    assert!(args.contains("qam\nstatus\n"), "{args}");
+    assert!(args.contains("--json\n"), "{args}");
+    assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
+}
+
+#[test]
+fn qam_mode_change_uses_the_privileged_controller_path() {
+    let fixture = Fixture::new("qam-off");
+    let output = fixture.output(&["qam", "off"]);
+    assert_success(&output);
+    assert!(
+        fixture.controller_args().contains("qam\noff\n"),
+        "{}",
+        fixture.controller_args()
+    );
+    assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
+}

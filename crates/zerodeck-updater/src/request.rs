@@ -136,6 +136,15 @@ impl ApplyRequest {
         }
     }
 
+    /// Reuses an administrative operation id as the transaction id.
+    #[must_use]
+    pub fn with_operation_id(mut self, id: Option<Uuid>) -> Self {
+        if let Some(id) = id {
+            self.id = id;
+        }
+        self
+    }
+
     /// Validates the document shape independently of current disk state.
     pub fn validate(&self) -> Result<(), UpdateError> {
         if self.schema != APPLY_REQUEST_SCHEMA {

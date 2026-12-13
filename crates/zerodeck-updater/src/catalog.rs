@@ -96,6 +96,8 @@ pub struct SelectionPolicy {
     pub updater_version: Version,
     /// Digests rejected by a failed trial; never selected until an operator releases them.
     pub quarantined: BTreeSet<GenerationId>,
+    /// Explicit channel switches may select a lower version; automatic upgrades never do.
+    pub allow_downgrade: bool,
 }
 
 impl SelectionPolicy {
@@ -108,7 +110,15 @@ impl SelectionPolicy {
             installed: None,
             updater_version,
             quarantined: BTreeSet::new(),
+            allow_downgrade: false,
         }
+    }
+
+    /// Allows an explicit switch to a lower version from the requested channel.
+    #[must_use]
+    pub fn with_downgrade(mut self, allow: bool) -> Self {
+        self.allow_downgrade = allow;
+        self
     }
 
     /// Skips these digests, so the next eligible release is selected instead.
@@ -664,7 +674,7 @@ impl Catalog {
             return Ok(None);
         }
         if let Some(installed) = &policy.installed {
-            if release.version < installed.version {
+            if release.version < installed.version && !policy.allow_downgrade {
                 return Ok(None);
             }
             if release.version == installed.version {
@@ -820,7 +830,11 @@ fn unix_seconds(time: SystemTime) -> Result<u64, UpdateError> {
 mod tests {
     use url::Url;
 
-    use super::{Channel, directory_url};
+    use super::{
+        AuthorizedRelease, Catalog, CatalogStateStore, Channel, GenerationId, SelectionPolicy,
+        directory_url,
+    };
+    use uuid::Uuid;
 
     #[test]
     fn channel_parses_only_the_signed_loader_channels() {
@@ -829,6 +843,41 @@ mod tests {
         assert_eq!(Channel::parse("testing"), Some(Channel::Testing));
         assert_eq!(Channel::parse("Stable"), None);
         assert_eq!(Channel::parse("nightly"), None);
+    }
+
+    #[test]
+    fn an_explicit_switch_can_select_a_lower_channel_release() {
+        use semver::Version;
+
+        let release = AuthorizedRelease {
+            channel: Channel::Stable,
+            version: Version::parse("0.2.0").expect("version"),
+            digest: GenerationId::new("a".repeat(64)).expect("digest"),
+            size: 10,
+            build_id: "stable".to_owned(),
+            min_updater: Version::parse("0.1.0").expect("min"),
+            target: "v0.2.0/archive".to_owned(),
+            url: None,
+        };
+        let catalog = Catalog {
+            release: Some(release),
+            state: CatalogStateStore::new(
+                std::env::temp_dir().join(format!("zd-catalog-{}", Uuid::new_v4())),
+            ),
+            verified_at: 0,
+            expires_at: 0,
+        };
+        let installed = Version::parse("0.3.0-beta.1").expect("installed");
+        let digest = GenerationId::new("b".repeat(64)).expect("installed digest");
+        let automatic = SelectionPolicy::new(Version::parse("0.1.7").expect("updater"))
+            .with_channel(Channel::Stable)
+            .with_installed(installed.clone(), digest.clone());
+        assert!(catalog.select(&automatic).expect("select").is_none());
+        let explicit = automatic.with_downgrade(true);
+        assert!(
+            catalog.select(&explicit).expect("select").is_some(),
+            "an explicit switch must be able to return to a lower stable release"
+        );
     }
 
     #[test]

@@ -15,6 +15,10 @@ export type MessageType = (typeof MessageType)[keyof typeof MessageType];
  * potentially mutating calls.
  */
 export const FULL_SYNC_AT_MOST_ONCE = 'full-sync-at-most-once';
+/** Structured QAM lifecycle fields are available in status and confirmations. */
+export const QAM_STATUS_V2 = 'qam-status-v2';
+/** Typed QAM administration routes are available. */
+export const QAM_ADMIN_V1 = 'qam-admin-v1';
 
 /** Auth token plus the daemon capabilities announced alongside it. */
 export interface AuthInfo {
@@ -32,6 +36,11 @@ export function parseAuthResponse(token: string, capabilitiesHeader: string | nu
           .map((capability) => capability.trim())
           .filter((capability) => capability.length > 0);
   return { token, capabilities };
+}
+
+/** Returns true when the daemon advertised `capability`. */
+export function supportsCapability(info: AuthInfo, capability: string): boolean {
+  return info.capabilities.includes(capability);
 }
 
 /**
@@ -231,6 +240,14 @@ export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'loader/uninstall_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'zerodeck/cef/confirm': 15_000,
   'zerodeck/cef/heartbeat': 10_000,
+  // The controller may run a signed check, fetch a preview descriptor or wait for the root
+  // oneshot to record its operation. Keep the page deadline above those budgets.
+  'zerodeck/system/status': 15_000,
+  'zerodeck/system/check': 180_000,
+  'zerodeck/system/plan': 120_000,
+  'zerodeck/system/apply': 30_000,
+  'zerodeck/system/cancel': 30_000,
+  'zerodeck/system/operation': 15_000,
 };
 
 export class WSRouter {

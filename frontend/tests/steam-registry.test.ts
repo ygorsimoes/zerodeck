@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createEsmRegistry, createWebpackRegistry } from '../src/steam/registry.ts';
+
+const LIMIT = 5_000;
+
+test('the Webpack registry stops after the module cap, not after the export cap', () => {
+  const cache: Record<string, { exports?: unknown }> = {};
+  for (let index = 0; index < LIMIT; index += 1) cache[`empty-${index}`] = {};
+  cache['late-export'] = { exports: { renderer: () => null } };
+  const chunks: unknown[] = [];
+  chunks.push = ((entry: unknown[]) => {
+    const callback = entry[2] as (require: { c: Record<string, { exports?: unknown }> }) => void;
+    callback({ c: cache });
+    return chunks.length;
+  }) as typeof chunks.push;
+  const registry = createWebpackRegistry({ webpackChunksteamui: chunks });
+  assert.ok(registry);
+  assert.deepEqual(registry.modules(), []);
+});
+
+test('the ESM registry stops after the module cap', () => {
+  const modules: Array<{ id: string; exports?: unknown }> = Array.from(
+    { length: LIMIT },
+    (_, index) => ({ id: `empty-${index}` }),
+  );
+  modules.push({ id: 'late-export', exports: { renderer: () => null } });
+  const registry = createEsmRegistry({ __steamEsm: { modules } });
+  assert.ok(registry);
+  assert.deepEqual(registry.modules(), []);
+});

@@ -52,6 +52,9 @@ flowchart LR
     Daemon <-->|"JSON lines<br/>socketpair"| Worker["Plugin worker<br/>(unprivileged uid)"]
     Worker --> PluginFS[("plugins/, settings/, data/")]
     Daemon --> Jail[("SafePath jail")]
+    Daemon --> AdminPlan[("state/admin-plan.json<br/>0600 root")]
+    AdminPlan --> AdminUnit["zerodeck-admin.service<br/>(root oneshot)"]
+    Authorizer["OS authorizer / Polkit wrapper<br/>(outside the Steam page)"] --> AdminPlan
     Updater["zerodeckctl<br/>(root, offline)"] --> Signed[("signed channels<br/>+ trusted root")]
     Updater --> PluginRoot[("root-owned plugin store")]
     ReleaseCI["Release CI<br/>(signing env)"] --> Signed
@@ -66,6 +69,9 @@ The important consequences:
 - Crossing from a plugin frontend into the page is not a boundary at all: plugin JavaScript shares
   the page with the loader and Steam's globals.
 - The root-owned plugin store and the signed update channel form the boundary for privileged code.
+- QAM administration is not authorized by the page token or by a React confirmation. A plan is a
+  typed, expiring, single-use document; the root service requires `authorized_at` from an
+  OS-mediated authorizer outside the Steam page. The default is `cli-only`.
 
 ## Threats and mitigations
 
@@ -86,6 +92,7 @@ The important consequences:
 | 13 | The token leaks through logs | Request spans redact the `auth` query value; tokens are never logged | Log files are readable by the service owner |
 | 14 | An update fails or is interrupted, leaving the plugin store broken | Durable `.zerodeck-install-<dir>.json` journal written before the swap with `prepared`, `published` and `confirmed` states; startup trusts the journal rather than target existence, rolls an unconfirmed candidate back to the parked tree or removes a first install, cleans up only a confirmed journal, preserves an unjournaled parked tree beside a target, and fails closed on ambiguity; reconciliation failure stops startup unless `--check-config` | Data migrations run by the new version are not rolled back with the code; an ambiguous store needs operator action |
 | 15 | A native backend escapes its plugin tree or gains root | Discovery rejects absolute/traversing/symlinked/non-executable backends; `root` + `backend` is refused; the executable runs with the host uid/gid and a `0600` socket in a root-owned `0711` directory (or the plugin's `0700` data directory when the daemon is unprivileged) | A native backend is still untrusted code running as the device user, with the same filesystem/network access as a Python backend |
+| 16 | A plugin or page requests a privileged QAM action | Typed closed enums; no shell/path/URL input; single-slot expiring plan; confirmed-generation/source-anchor/host-digest binding; external authorization outside the page with explicit plan confirmation; the daemon verifies the exact id, refuses a live operation lease, reserves the operation before consuming the plan and writes a root-owned apply env file; the service revalidates expiry, single use and `authorized_at`; `cli-only` default returns a handoff command; Polkit action restricted to `zerodeck-authorize admin authorize --plan <uuid>` | A plugin can consume a plan the user already authorized for its exact target; it cannot create or change authorization. This is accepted and recorded in [ADR 0022](adr/0022-qam-admin-authorization.md) |
 
 ## Guarantees by boundary
 
@@ -99,8 +106,8 @@ The important consequences:
   fully validated staging tree, journals the replacement and records its artifact digest.
 - **Plugin execution:** a non-`"root"` plugin never starts as root; its environment is rebuilt from
   an explicit `DECKY_*` map rather than inherited.
-- **Privileged code:** only a root-controlled plugin store and the root-only `adopt-plugin` path
-  change what runs as root.
+- **Privileged code:** only a root-controlled plugin store, the root-only `adopt-plugin` path and
+  the QAM admin service (after external authorization) change what runs as root.
 - **Updates:** a generation is activated only from an immutable release whose archive matches the
   signed channel, and rollback never needs the network.
 
@@ -157,6 +164,7 @@ Update this document when a change:
 - changes the install journal, reconciliation or startup failure policy;
 - changes RPC deadlines, admission limits or IPC byte budgets;
 - changes CEF discovery, injection or confirmation;
+- changes QAM administration, plan storage, authorization or `zerodeck-admin.service`;
 - changes channel signing, trust roots or the updater's authorization model;
 - introduces a sandbox, a privileged helper or a new process identity.
 

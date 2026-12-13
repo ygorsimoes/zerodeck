@@ -7,9 +7,16 @@ import {
 import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
+import { renderFallback } from './fallback-banner.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { discoverVisibleContext } from './qam/context.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
+import { discoverNativeQamRenderer } from './qam/native/discovery.ts';
+import { defaultQamStatus, type QamStatus } from './qam/status.ts';
+import { claimOwner, releaseOwner } from './steam/ownership.ts';
+import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
+import { detectRuntime } from './steam/runtime.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
 declare global {
@@ -28,6 +35,7 @@ declare global {
     };
     __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
+    __zerodeckQamMode?: string;
   }
 }
 
@@ -45,8 +53,18 @@ function isSuperseded(): boolean {
 
 function start(): void {
   document.getElementById('zerodeck-fallback')?.remove();
+  const claim = claimOwner(window, owner);
+  if (claim === 'foreign') {
+    const message =
+      'ZeroDeck detected another Decky loader on this page and will not overwrite it. Remove one of the loaders and restart Steam.';
+    console.error(`[ZeroDeck] ${message}`);
+    renderFallback(discoverVisibleContext(), message);
+    return;
+  }
+  // Teardown removes only the marker this attempt installed, never a newer instance's marker.
+  const claimedMark = { ...owner };
   let stopped = false;
-  let qamReady = false;
+  let qamStatus: QamStatus = defaultQamStatus;
 
   async function fetchAuthToken(): Promise<AuthInfo> {
     const res = await fetch(`${origin}/auth/token`);
@@ -71,7 +89,11 @@ function start(): void {
   async function confirmCef(router: WSRouter): Promise<void> {
     if (!owner.attempt || stopped) return;
     try {
-      await router.call('zerodeck/cef/confirm', { ...owner, qam_ready: qamReady });
+      await router.call('zerodeck/cef/confirm', {
+        ...owner,
+        qam_ready: qamStatus.mounted,
+        qam: qamStatus,
+      });
     } catch (err: unknown) {
       console.warn('[ZeroDeck] CEF confirmation failed', err);
     }
@@ -82,7 +104,11 @@ function start(): void {
     if (!owner.attempt || stopped || heartbeatInFlight) return;
     heartbeatInFlight = true;
     try {
-      await router.call('zerodeck/cef/heartbeat', { ...owner, qam_ready: qamReady });
+      await router.call('zerodeck/cef/heartbeat', {
+        ...owner,
+        qam_ready: qamStatus.mounted,
+        qam: qamStatus,
+      });
     } catch (err: unknown) {
       console.warn('[ZeroDeck] CEF heartbeat failed', err);
     } finally {
@@ -108,7 +134,7 @@ function start(): void {
     if (adopted) {
       owner = adopted;
       const state = window.__zerodeckBootstrap;
-      if (state && qamReady) {
+      if (state && qamStatus.mounted) {
         state.status = 'active';
         state.attempt = owner.attempt;
         state.instance = owner.instance;
@@ -155,13 +181,29 @@ function start(): void {
   });
   window.DeckyPluginLoader = loader;
 
+  const runtime = detectRuntime();
+  const registry =
+    runtime.kind === 'webpack'
+      ? createWebpackRegistry(globalThis as never)
+      : runtime.kind === 'esm' || runtime.kind === 'vite'
+        ? createEsmRegistry(globalThis as never)
+        : undefined;
+  const nativeRenderer = registry ? discoverNativeQamRenderer(registry) : undefined;
+
   const qam = new QamHost({
     router,
     loader,
     origin,
     getToken: () => window.zerodeckAuthToken,
+    openPicker,
+    home: '/home/deck',
+    nativeRenderer,
+    nativeMode: window.__zerodeckQamMode !== 'off',
+    onStatusChange: (status) => {
+      qamStatus = status;
+      void confirmCef(router);
+    },
     onReady: () => {
-      qamReady = true;
       // Mark only the attempt this instance owns: a late module must not confirm a newer one.
       const state = window.__zerodeckBootstrap;
       if (state && (!owner.attempt || state.attempt === owner.attempt)) {
@@ -196,6 +238,7 @@ function start(): void {
     qam.unmount();
     cancelActivePickers();
     loader.dispose();
+    releaseOwner(window, claimedMark);
     delete window.__zerodeckTeardown;
   };
 

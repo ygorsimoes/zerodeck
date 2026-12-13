@@ -192,6 +192,7 @@ fn write_systemd_units(dir: &Path) {
     for unit in [
         "zerodeck.service",
         "zerodeck-apply.service",
+        "zerodeck-admin.service",
         "zerodeck-recovery.service",
         "zerodeck-check.service",
         "zerodeck-check.timer",
@@ -767,6 +768,7 @@ fn host_check_rejects_mixed_archives_without_creating_the_root() {
     for unit in [
         "zerodeck.service",
         "zerodeck-apply.service",
+        "zerodeck-admin.service",
         "zerodeck-recovery.service",
         "zerodeck-check.service",
         "zerodeck-check.timer",
@@ -810,6 +812,7 @@ fn host_check_rejects_mixed_archives_without_creating_the_root() {
         check: true,
         expected_version: None,
         expected_build_id: None,
+        expected_generation: None,
     })
     .expect_err("mixed archives must be rejected");
     assert!(

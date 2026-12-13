@@ -5,7 +5,8 @@ SteamOS on a Steam Deck. Other Linux systems work for development, but they are 
 device path.
 
 > [!IMPORTANT]
-> ZeroDeck is pre-alpha. The panel is a page overlay, not the native Steam QAM tab yet. Read
+> ZeroDeck is pre-alpha. The native QAM adapter is implemented but not yet verified on a physical
+> Steam client; the visible-document overlay is the fallback. Read
 > [Compatibility](#compatibility-and-known-limits) before installing, and keep Decky Loader if you
 > need its tab today.
 
@@ -129,6 +130,13 @@ The link is a convenience, not a privilege grant:
 | `zerodeck update --offline` | Authorized (sudo) | Reports the persisted authorization without any network access. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
 | `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
+| `zerodeck qam status` | Authorized (sudo) | Reads the root-owned native QAM mode and reports `off`, `auto` or `on`. |
+| `zerodeck qam auto\|off\|on` | Yes | Changes the native QAM mode. `off` keeps the visible overlay; `auto` attempts the native tab and falls back. |
+| `zerodeckctl admin plan ...` | Yes | Resolves a typed action against the signed catalog or preview index into a single-use plan. |
+| `zerodeckctl admin authorize --plan <id>` | Yes | Prints the exact plan and requires an interactive `yes` (or `--yes`) before recording approval; it is idempotent. |
+| `zerodeckctl admin capabilities --json` | Yes | Reports whether the installed controller implements the admin contract. |
+| `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan (including uninstall); the root service uses `admin apply-env` with the daemon-written id. |
+| `zerodeckctl admin cancel --plan <id>` | Yes | Removes an unconsumed plan so a fresh one can be prepared. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
 | `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
@@ -141,11 +149,22 @@ you created yourself is left alone, and the absolute path
 ## Open it in Gaming Mode
 
 1. Return to Gaming Mode.
-2. Press **STEAM** and look for the **ZeroDeck** button.
+2. Press **STEAM** and look for the **ZeroDeck** tab or, when the native tab is unavailable, the
+   **ZeroDeck** overlay button.
 3. Open **Plugins** to manage plugins, or **ZeroDeck** for updates and diagnostics.
 
-The panel is a page overlay. It is intentionally usable before the native Steam QAM tab exists.
-Escape or the close button returns focus to Steam.
+The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
+page overlay. Physical native-QAM verification is still pending. The panel has **Plugins** and
+**ZeroDeck** areas; the latter includes signed update status, channel/version/preview/rollback
+controls, a collapsed plan-details section and diagnostics. A preview shows **Sair do preview**;
+a retained generation shows **Rollback offline**. The exact-version field accepts `0.1.8` or
+`v0.1.8`. Privileged actions show the exact `admin authorize --plan
+<id>` command while the daemon is in `cli-only` mode; after the external approval, **Aplicar plano**
+applies that exact id. The plan summary shows the confirmed source generation, destination, managed
+and host digests, preview scope and expiry. The external command prints the same plan and requires
+an explicit confirmation before recording approval. Closing the native panel keeps a ZeroDeck reopen landing
+in the tab instead of leaving an empty surface; hiding the tab stops panel polling. Escape or the
+close button returns focus to Steam, and ZeroDeck does not intercept Steam keys while closed.
 
 ### Steam CEF debugging
 
@@ -170,9 +189,11 @@ Run the read-only diagnosis first. On current controllers this is:
 sudo /home/.zerodeck/bin/zerodeckctl doctor
 ```
 
-Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. A controller that
-predates `doctor` (0.1.1) can still be diagnosed with the manual checks below, which print the
-service state, a bounded recent log and the daemon's `/readyz` and `/cef/status` responses.
+Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. Also check
+`sudo /home/.zerodeck/bin/zerodeck qam status` to confirm whether the native attempt is `off`,
+`auto` or `on`. A controller that predates `doctor` (0.1.1) can still be diagnosed with the manual
+checks below, which print the service state, a bounded recent log and the daemon's `/readyz` and
+`/cef/status` responses.
 
 ```bash
 systemctl status zerodeck --no-pager -l
@@ -340,8 +361,8 @@ is the source of truth. In short:
   panel works. The Steam client is the layer that changes the UI.
 - **Plugins:** ESM and legacy plugin bundles are supported. Plugins that require the official
   `@decky/ui` module/scope search or Steam's internal router receive a diagnostic.
-- **Native QAM tab:** partial. The panel portals into a container Steam offers; until a client build
-  exposes one, the page overlay is the supported surface.
+- **Native QAM tab:** partial. The renderer adapter, tab, readiness and fallback are implemented;
+  physical Steam QAM verification is still pending. The visible overlay is the supported surface.
 
 The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
 your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.

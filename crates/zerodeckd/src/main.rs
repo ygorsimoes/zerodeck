@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admin;
 mod install;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -354,6 +355,29 @@ fn warn_about_writable_ancestors(paths: &PlatformPaths) {
     );
 }
 
+/// Effective native QAM mode: explicit environment first, then the root-owned controller state.
+fn qam_mode() -> String {
+    if let Ok(value) = std::env::var("ZERODECK_QAM_NATIVE")
+        && matches!(value.as_str(), "off" | "auto" | "on")
+    {
+        return value;
+    }
+    let root = std::env::var_os("ZERODECK_UPDATE_ROOT")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/home/.zerodeck"), PathBuf::from);
+    let path = root.join("state/qam-mode.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return "auto".to_owned();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return "auto".to_owned();
+    };
+    match value.as_str() {
+        Some("off" | "auto" | "on") => value.as_str().unwrap_or("auto").to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
+
 /// Snapshot the controller writes when `zerodeckctl update --check-only` verifies the catalog.
 ///
 /// The daemon only reads it (or reports `never`); `/home/.zerodeck` is the stock controller root.
@@ -448,6 +472,7 @@ fn start_cef(
         frontend_base_url,
         timing: CefTiming::default(),
         enabled: true,
+        qam_mode: qam_mode(),
     }) {
         Ok(supervisor) => Arc::new(supervisor),
         Err(err) => {
@@ -541,8 +566,10 @@ fn build_app_state(
     manager: &Arc<PluginManager>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
 ) -> Result<AppState> {
+    let admin = admin::ControllerAdmin::from_env(config.version.clone(), config.build_id.clone());
     let mut builder = AppState::builder(config)
         .manager(Arc::clone(manager))
+        .admin_backend(Arc::new(admin))
         .http_client(manager.http_client().clone());
     if let Some(supervisor) = cef_supervisor {
         builder = builder.cef_supervisor(supervisor);
@@ -941,6 +968,7 @@ mod tests {
             attempt: None,
             context: None,
             qam_ready: false,
+            qam: zerodeck_protocol::QamStatus::default(),
             consecutive_failures: 0,
             retry_in_ms: None,
             client: zerodeck_cef::CefClientStatus::default(),
@@ -987,6 +1015,7 @@ mod tests {
             attempt: None,
             context: None,
             qam_ready: false,
+            qam: zerodeck_protocol::QamStatus::default(),
             consecutive_failures: failures,
             retry_in_ms: None,
             client: zerodeck_cef::CefClientStatus::default(),

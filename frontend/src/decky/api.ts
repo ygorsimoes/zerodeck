@@ -5,6 +5,7 @@ import {
   type FilePickerResult,
   FOLDER_SELECTION,
 } from '../qam/file-picker.ts';
+import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
 
 /** Minimal router surface the loader API needs; tests inject a fake. */
@@ -205,6 +206,7 @@ function injectCss(pluginName: string, style: string): string {
   const next = cssIds.get(pluginName) ?? 0;
   cssIds.set(pluginName, next + 1);
   const id = `zerodeck-css-${pluginName}-${next}`;
+  const document = surfaceDocument();
   const element = document.createElement('style');
   element.id = id;
   element.textContent = style;
@@ -213,7 +215,7 @@ function injectCss(pluginName: string, style: string): string {
 }
 
 function removeCss(id: string): void {
-  document.getElementById(id)?.remove();
+  surfaceDocument().getElementById(id)?.remove();
 }
 
 function externalResourceUrl(url: string, options: LoaderApiOptions): string {

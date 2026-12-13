@@ -263,6 +263,10 @@ pub(crate) fn call_timeout(config: &crate::state::ServerConfig, route: &str) -> 
         "loader/install_plugin" | "utilities/install_plugin" | "loader/uninstall_plugin" => {
             config.install_timeout
         }
+        // The controller check runs a signed catalog refresh (120 s) and the typed resolver (60 s);
+        // a plan may stage a release before it can bind the exact target.
+        "zerodeck/system/check" => config.rpc_timeout.max(Duration::from_secs(180)),
+        "zerodeck/system/plan" => config.rpc_timeout.max(Duration::from_secs(120)),
         _ => config.rpc_timeout,
     }
 }

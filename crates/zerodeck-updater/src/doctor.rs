@@ -22,6 +22,7 @@ const TOKEN_PATH: &str = "/auth/token";
 pub const EXPECTED_UNITS: &[&str] = &[
     "zerodeck.service",
     "zerodeck-apply.service",
+    "zerodeck-admin.service",
     "zerodeck-recovery.service",
     "zerodeck-check.timer",
 ];
@@ -775,6 +776,16 @@ async fn check_steam(client: &Client, base: &str, token: &str) -> Check {
             {
                 detail = format!("{detail} · {reason}");
             }
+            if let Some(qam) = body.get("qam") {
+                let surface = qam["surface"].as_str().unwrap_or("unknown");
+                let phase = qam["phase"].as_str().unwrap_or("unknown");
+                let registered = qam["registered"].as_bool().unwrap_or(false);
+                let mounted = qam["mounted"].as_bool().unwrap_or(false);
+                let visible = qam["visible"].as_bool().unwrap_or(false);
+                detail = format!(
+                    "{detail} · qam {surface}/{phase} registered={registered} mounted={mounted} visible={visible}"
+                );
+            }
             if let Some(action) = code.as_deref().and_then(cef_next_action) {
                 detail = format!("{detail} · next: {action}");
             }
@@ -1107,6 +1118,47 @@ mod tests {
             .find(|check| check["name"] == "steam integration")
             .expect("json steam");
         assert_eq!(json_steam["code"].as_str(), Some("debugger_unavailable"));
+    }
+
+    #[test]
+    fn prepared_qam_is_reported_without_claiming_the_panel_is_ready() {
+        let dir = TempDir::new("steam-qam-prepared");
+        write_generation(&dir.0);
+        let plugins = dir.0.join("plugins");
+        std::fs::create_dir_all(&plugins).expect("plugins");
+        let units = dir.0.join("units");
+        std::fs::create_dir_all(&units).expect("units");
+        for unit in EXPECTED_UNITS {
+            std::fs::write(units.join(unit), "").expect("unit");
+        }
+
+        let report = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_doctor(DoctorOptions {
+                root: dir.0.clone(),
+                ready_url: fake_daemon_with_cef(
+                    "200 OK",
+                    "q",
+                    "200 OK",
+                    r#"{"state":"active","qam":{"surface":"native","phase":"prepared","registered":false,"mounted":false,"visible":false},"client":{"runtime":"ready"}}"#,
+                ),
+                systemd_dir: units,
+                plugins_dir: plugins,
+                steam_home: dir.0.join("steam-home"),
+                timeout: Duration::from_secs(2),
+            }));
+
+        let steam = report
+            .checks
+            .iter()
+            .find(|check| check.name == "steam integration")
+            .expect("steam check");
+        assert!(
+            steam.detail.contains("qam native/prepared"),
+            "{}",
+            steam.detail
+        );
+        assert!(!steam.detail.contains("qam_ready=true"), "{}", steam.detail);
     }
 
     #[test]

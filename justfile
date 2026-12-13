@@ -59,6 +59,11 @@ lint:
 test:
     {{ dev }} just _cargo-test _py-test _fe-test
 
+# QAM unit and contract tests
+[group('checks')]
+test-qam:
+    {{ dev }} just _test-qam
+
 # Packaged lifecycle: real bootstrap/controller install in a disposable redirected root
 [group('checks')]
 test-lifecycle:
@@ -78,6 +83,11 @@ test-recovery:
 [group('dev')]
 dev:
     {{ if native == "true" { "UNPRIVILEGED_PATH=\"$PWD/.dev-homebrew\" PYTHONPATH=hosts/python cargo run --bin zerodeckd" } else { "docker compose run --rm --service-ports daemon" } }}
+
+# Probe Steam's loopback CEF targets (development only; not part of the release)
+[group('dev')]
+qam-probe *args:
+    {{ dev }} just _qam-probe {{args}}
 
 # Open a shell in the dev container (`just` works inside it, natively)
 [group('dev')]
@@ -567,6 +577,10 @@ _cargo-test:
     cargo test --workspace --locked
 
 [private]
+_test-qam:
+    node --test frontend/tests/qam-*.test.ts frontend/tests/steam-*.test.ts
+
+[private]
 _test-lifecycle:
     ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
     ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1 ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
@@ -770,6 +784,10 @@ _browser-smoke base:
 [private]
 _fe-test:
     node --test frontend/tests/
+
+[private]
+_qam-probe *args:
+    pnpm --dir frontend exec node scripts/qam-probe.ts {{args}}
 
 [private]
 _fuzz target seconds:

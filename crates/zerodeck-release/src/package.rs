@@ -197,7 +197,14 @@ fn stage_manual_tree(
     work: &Path,
     tag: &str,
 ) -> Result<(), Error> {
-    for directory in ["bin", "python", "frontend", "systemd", "docs/guides"] {
+    for directory in [
+        "bin",
+        "python",
+        "frontend",
+        "systemd",
+        "polkit",
+        "docs/guides",
+    ] {
         make_dir(&stage.join(directory))?;
     }
     let container = docker_create(image)?;
@@ -238,6 +245,13 @@ fn stage_manual_tree(
         let name = name.to_string_lossy();
         if name.ends_with(".service") || name.ends_with(".timer") {
             copy_file(&entry.path(), &stage.join("systemd").join(name.as_ref()))?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root.join("deploy/polkit")) {
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            copy_file(&entry.path(), &stage.join("polkit").join(&name))?;
         }
     }
     copy_file(

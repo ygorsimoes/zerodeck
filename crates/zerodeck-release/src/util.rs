@@ -308,6 +308,10 @@ pub(crate) fn write_executable(path: &Path, contents: &str) {
     std::fs::write(&temporary, contents).expect("fake executable");
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).expect("mode");
     std::fs::rename(&temporary, path).expect("publish fake executable");
+    // Some overlay filesystems briefly report ETXTBSY when a just-renamed script is executed
+    // under instrumentation. A short settle keeps the fixture deterministic without touching
+    // production command execution.
+    std::thread::sleep(std::time::Duration::from_millis(10));
 }
 
 #[cfg(test)]

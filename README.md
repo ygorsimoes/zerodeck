@@ -21,10 +21,10 @@
 </div>
 
 > [!IMPORTANT]
-> **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, but the panel is
-> a page overlay until Steam offers a native QAM container: the native Steam QAM surface is still
-> being verified. If you need that tab today, keep Decky
-> Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
+> **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, and the native
+> QAM adapter is implemented, but physical Steam client verification is still pending; the visible
+> document overlay remains the fallback. If you need a verified native tab today, keep
+> Decky Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
 > is tested.
 
 ## Install on Steam Deck
@@ -81,9 +81,9 @@ upgrades do not move a pinned selection.
 After returning to Gaming Mode, press **STEAM** and look for the **ZeroDeck** button. It opens the
 panel with two areas: **Plugins** and **ZeroDeck** (updates and diagnostics).
 
-The panel is an in-page overlay today, not a tab inside Steam's own Quick Access Menu. That is why
-you look for the **ZeroDeck** button rather than a tab next to the performance overlay. The native
-tab adapter is the main remaining integration milestone.
+The panel resolves the native QAM renderer when the Steam bridge finds one and otherwise mounts into
+the visible document as an overlay. The native tab adapter is implemented; physical QAM verification
+remains the main integration milestone, so the overlay is the supported fallback.
 
 **The panel did not appear?**
 
@@ -117,13 +117,35 @@ Other guarantees:
 | Private plugin IPC, supervised workers and bounded RPC calls | ✅ |
 | Plugin install, enable/disable, reload and ordering | ✅ |
 | Panel with Plugins and ZeroDeck areas, updates and diagnostics | ✅ |
-| Native Steam QAM tab | 🚧 portal adapter, overlay fallback |
+| Native Steam QAM tab | 🚧 renderer adapter implemented; physical verification pending; overlay fallback |
+| QAM lifecycle and typed administration | ✅ plans, check, channel/version/preview, rollback, uninstall; privileged actions default to `cli-only` until Polkit is verified |
 | Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
 **Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. Stop Decky
 before installing; the daemon refuses to bind while another process owns the port. The installer
 does not inspect or modify Decky's files.
+
+### QAM mode and privileged actions
+
+The native QAM tab is attempted in `auto` mode and falls back to the visible overlay. Control the
+mode from Konsole:
+
+```bash
+zerodeck qam status
+zerodeck qam auto   # native attempt, overlay fallback
+zerodeck qam off    # force the visible overlay
+zerodeck qam on     # QA mode; structural checks still apply
+```
+
+Privileged actions (upgrade, Stable/Beta switch, exact version, managed/full preview, rollback,
+uninstall) require an OS-mediated authorizer outside the Steam page. The safe default is
+`cli-only`: the QAM prepares the plan, shows its confirmed source, target, digests, preview scope and
+expiry, and displays the exact `admin authorize --plan <id>` handoff; the external command prints
+the plan and requires an explicit confirmation before recording approval. After that approval the
+panel applies the same id through the single `apply` route. The Polkit action is restricted to the
+root-owned `zerodeck-authorize` wrapper and is advertised only after the physical confirmation
+surface is marked verified; a page token or React confirmation is never authorization.
 
 ## Everyday commands
 
@@ -136,6 +158,8 @@ zerodeck update --check
 zerodeck update
 zerodeck upgrade
 zerodeck switch stable|beta|back
+zerodeck qam status
+zerodeck qam auto|off|on
 zerodeck doctor
 zerodeck rollback
 zerodeck backup --output ~/zerodeck-settings.tar.gz
@@ -244,6 +268,8 @@ rules. AI coding agents should read [AGENTS.md](AGENTS.md).
 - [x] **Steam integration:** CEF injection, recovery, panel and managed updates.
 - [ ] **Next:** verify the native QAM surface and the Steam ESM bridge on a physical client, then
       the plugin store.
+- [x] **QAM lifecycle:** typed plans, update/channel/version/preview/rollback/uninstall routes,
+      CLI-only authorization fallback and the diagnostics panel.
 
 ## FAQ
 

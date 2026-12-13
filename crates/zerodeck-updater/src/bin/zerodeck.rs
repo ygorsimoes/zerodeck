@@ -49,6 +49,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CommandKind {
+    /// Inspect or change the native QAM mode.
+    Qam {
+        /// `status`, `off`, `auto` or `on`.
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(["status", "off", "auto", "on"]))]
+        action: String,
+    },
     /// Print the installed, staged and pending state.
     Status,
     /// Verify the signed catalog and stage an available update.
@@ -191,7 +197,10 @@ fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 fn supports_json(command: &CommandKind) -> bool {
     matches!(
         command,
-        CommandKind::Status | CommandKind::Doctor | CommandKind::Update { .. }
+        CommandKind::Status
+            | CommandKind::Doctor
+            | CommandKind::Update { .. }
+            | CommandKind::Qam { .. }
     ) || matches!(command, CommandKind::Upgrade { .. })
 }
 
@@ -228,7 +237,8 @@ fn needs_privilege(cli: &Cli) -> bool {
         | CommandKind::Switch { .. }
         | CommandKind::Rollback
         | CommandKind::Restore { .. }
-        | CommandKind::Uninstall => true,
+        | CommandKind::Uninstall
+        | CommandKind::Qam { .. } => true,
         CommandKind::Upgrade { .. } => !cli.check,
         CommandKind::Repair
         | CommandKind::Status
@@ -270,6 +280,13 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut command = Cli::command().name("zerodeck");
             clap_complete::generate(*shell, &mut command, "zerodeck", &mut std::io::stdout());
             return Ok(());
+        }
+        CommandKind::Qam { action } => {
+            args.push("qam".to_owned());
+            args.push(action.clone());
+            if cli.json {
+                args.push("--json".to_owned());
+            }
         }
         CommandKind::Status => {
             args.push("status".to_owned());

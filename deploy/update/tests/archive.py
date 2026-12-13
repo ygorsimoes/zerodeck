@@ -23,6 +23,7 @@ MANAGED_SUFFIX = ".managed.tar.gz"
 REQUIRED_UNITS = (
     "zerodeck.service",
     "zerodeck-apply.service",
+    "zerodeck-admin.service",
     "zerodeck-recovery.service",
     "zerodeck-check.service",
     "zerodeck-check.timer",

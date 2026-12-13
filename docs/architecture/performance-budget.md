@@ -15,8 +15,18 @@ never gate a merge or a channel.
 | CEF context change to confirmed QAM, p95 | **≤ 2 s** | controlled simulated CDP, not Steam startup time |
 | First interactive panel with an active integration, p95 | **≤ 250 ms** | simulated host |
 | 100 CEF reinjections | **no unbounded attempts, connections, listeners or memory growth** | supervisor soak test |
+| QAM renderer discovery | **once per injection/context**, never per render | bridge budget and tests |
+| QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
+| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, `ControllerAdmin` status path |
+| QAM open | the plugin tab polls CEF + system status; health/update are only fetched on the system tab | `QamApp` poll effect |
+| Admin call deadlines | check 180 s, plan 120 s, apply 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
+| Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `AdminOperationStore::active` |
+| Admin transaction | plan creation and claim/operation reservation share one execution lock; no second controller subprocess is spawned by status polling | `lock_admin_execution` |
+| QAM reinjections | **no duplicate roots, tabs, listeners or patches** | regression/adapter tests |
 
 Steam startup, plugin import time and the device's thermal state are external to these budgets.
+The QAM discovery/patch/reinjection rows are structural budgets enforced by tests; physical QAM
+latency is recorded only by the hardware QA in `qam-qa.md`.
 
 ## Concurrency budgets
 

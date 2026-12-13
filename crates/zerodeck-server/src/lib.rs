@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admin;
 mod auth;
 mod error;
 mod fetch;
@@ -11,6 +12,7 @@ mod update_status;
 mod ws;
 mod ws_sync;
 
+pub use admin::{AdminBackend, AdminError, AdminFuture};
 pub use error::ServerError;
 pub use routes::{build_router, serve};
 pub use state::{AppState, AppStateBuilder, ServerConfig, build_id};
@@ -39,6 +41,7 @@ mod tests {
                 frontend_base_url: "http://127.0.0.1:1337".to_owned(),
                 timing: CefTiming::default(),
                 enabled: true,
+                qam_mode: "auto".to_owned(),
             })
             .expect("build CEF supervisor"),
         )
@@ -234,13 +237,17 @@ mod tests {
             .expect("call /auth/token");
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-zerodeck-capabilities")
-                .and_then(|value| value.to_str().ok()),
-            Some("full-sync-at-most-once")
-        );
+        let capabilities = response
+            .headers()
+            .get("x-zerodeck-capabilities")
+            .and_then(|value| value.to_str().ok())
+            .expect("capabilities header");
+        for expected in ["full-sync-at-most-once", "qam-status-v2"] {
+            assert!(
+                capabilities.split(',').any(|item| item == expected),
+                "{capabilities}"
+            );
+        }
         let exposed = response
             .headers()
             .get("access-control-expose-headers")

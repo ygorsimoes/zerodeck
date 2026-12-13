@@ -36,7 +36,9 @@ pub(crate) const CAPABILITIES_HEADER: &str = "x-zerodeck-capabilities";
 
 /// Capability value meaning `FULL_SYNC` replays are answered without ever executing a potentially
 /// mutating call twice.
-pub(crate) const FULL_SYNC_AT_MOST_ONCE_CAPABILITY: &str = "full-sync-at-most-once";
+// `qam-admin-v1` is intentionally absent: it is an effective controller capability reported by
+// `SystemStatus.capabilities` only after the daemon probes the installed controller.
+const CAPABILITIES: &str = "full-sync-at-most-once,qam-status-v2";
 
 /// Constructs the Axum [`Router`] with strict CORS, CSRF enforcement, and core endpoints.
 pub fn build_router(state: AppState) -> Router {
@@ -232,7 +234,7 @@ async fn handle_auth_token(State(state): State<AppState>) -> (HeaderMap, String)
     let mut headers = HeaderMap::new();
     headers.insert(
         HeaderName::from_static(CAPABILITIES_HEADER),
-        HeaderValue::from_static(FULL_SYNC_AT_MOST_ONCE_CAPABILITY),
+        HeaderValue::from_static(CAPABILITIES),
     );
     // Only this endpoint needs the capability header to be readable from the Steam origin; keeping
     // the CORS exposure local leaves `/fetch`'s upstream-header stripping untouched.

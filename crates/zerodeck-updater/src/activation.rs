@@ -165,6 +165,25 @@ pub async fn enqueue_upgrade_with_channel(
     start: bool,
     channel: Channel,
 ) -> Result<UpgradeOutcome, UpdateError> {
+    enqueue_upgrade_with_channel_policy(store, state, service, start, channel, false, None, None)
+        .await
+}
+
+/// Enqueues a channel activation, optionally allowing an explicit downgrade for a switch.
+///
+/// The signature, `min_updater`, quarantine, data-schema backup and activation checks remain in
+/// force; only the automatic "never downgrade" selection rule is relaxed.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub async fn enqueue_upgrade_with_channel_policy(
+    store: &GenerationStore,
+    state: &StateStore,
+    service: &SystemdService,
+    start: bool,
+    channel: Channel,
+    allow_downgrade: bool,
+    expected_active: Option<GenerationId>,
+    operation_id: Option<uuid::Uuid>,
+) -> Result<UpgradeOutcome, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
     let _guard = acquire_maintenance_exclusive(store)?;
@@ -226,6 +245,14 @@ pub async fn enqueue_upgrade_with_channel(
     }
 
     let current = store.current_reference()?;
+    if let Some(expected) = &expected_active
+        && current.as_ref() != Some(expected)
+    {
+        return Err(UpdateError::StaleRequest {
+            expected: Some(expected.clone()),
+            found: current,
+        });
+    }
     let current_schema = persisted
         .confirmed
         .as_ref()
@@ -240,7 +267,7 @@ pub async fn enqueue_upgrade_with_channel(
     )?;
     if let Some(current) = &current {
         let installed = store.verify_generation(current)?;
-        if release.version < *installed.release().version() {
+        if !allow_downgrade && release.version < *installed.release().version() {
             return Err(UpdateError::DowngradeRejected {
                 installed: installed.release().version().clone(),
                 candidate: release.version.clone(),
@@ -264,7 +291,8 @@ pub async fn enqueue_upgrade_with_channel(
         });
     }
 
-    let request = ApplyRequest::upgrade(release, current, start);
+    let request = ApplyRequest::upgrade(release, expected_active.or(current), start)
+        .with_operation_id(operation_id);
     requests.enqueue(&request)?;
     Ok(UpgradeOutcome::Requested {
         request: Box::new(request),
@@ -345,6 +373,28 @@ pub fn enqueue_rollback(
     store: &GenerationStore,
     state: &StateStore,
 ) -> Result<ApplyRequest, UpdateError> {
+    enqueue_rollback_expected(store, state, None)
+}
+
+/// Enqueues a rollback and, when supplied, requires the retained target to still be `expected`.
+///
+/// The check and the request write happen under the same maintenance lock, so an update cannot
+/// move the rollback target between the authorization check and the activation request.
+pub fn enqueue_rollback_expected(
+    store: &GenerationStore,
+    state: &StateStore,
+    expected: Option<&crate::GenerationId>,
+) -> Result<ApplyRequest, UpdateError> {
+    enqueue_rollback_operation(store, state, expected, None)
+}
+
+/// Enqueues a rollback and links it to an administrative operation id.
+pub fn enqueue_rollback_operation(
+    store: &GenerationStore,
+    state: &StateStore,
+    expected: Option<&crate::GenerationId>,
+    operation_id: Option<uuid::Uuid>,
+) -> Result<ApplyRequest, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
     let _guard = acquire_maintenance_exclusive(store)?;
@@ -363,6 +413,13 @@ pub fn enqueue_rollback(
         .rollback_target
         .clone()
         .ok_or(UpdateError::NoRollbackTarget)?;
+    if let Some(expected) = expected
+        && &target != expected
+    {
+        return Err(UpdateError::InvalidApplyRequest(
+            "the rollback generation changed after the plan was created".to_owned(),
+        ));
+    }
     if persisted.quarantined.contains(&target) {
         return Err(UpdateError::Quarantined(target));
     }
@@ -378,7 +435,7 @@ pub fn enqueue_rollback(
     if current.as_ref() == Some(&target) {
         return Err(UpdateError::AlreadyActive(target));
     }
-    let request = ApplyRequest::rollback(target, current);
+    let request = ApplyRequest::rollback(target, current).with_operation_id(operation_id);
     requests.enqueue(&request)?;
     Ok(request)
 }

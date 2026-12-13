@@ -1,5 +1,6 @@
 //! WebSocket endpoint: upgrade, connection loop, call dispatch, and argument parsing.
 
+pub(crate) mod admin;
 pub(crate) mod args;
 pub(crate) mod dispatch;
 pub(crate) mod errors;

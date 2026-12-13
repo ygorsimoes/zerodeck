@@ -3335,7 +3335,9 @@ async fn run_switch_channel_expected(
         println!("zerodeckctl: the planned target is already active; nothing to change");
         return Ok(());
     }
-    if noop_when_selected && already_selected {
+    // Only a bare `switch stable|beta` without a plan may no-op. An authorized plan names an exact
+    // target and must install it even when the channel is already selected.
+    if noop_when_selected && already_selected && expected.is_none() {
         println!(
             "zerodeckctl: already following {}; nothing to change",
             channel_name(channel)

@@ -146,9 +146,13 @@ impl AdminBackend for ControllerAdmin {
 
     fn authorize(&self, plan_id: Uuid) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
-            let id = plan_id.to_string();
-            let value = self.run(&["admin", "authorize", &id, "--json"]).await?;
-            serde_json::from_value(value).map_err(|error| AdminError::Rejected(error.to_string()))
+            // Never run the root-owned authorizer directly from the root daemon: that would
+            // bypass the OS prompt. The page receives the exact command for a user-level helper.
+            Err(AdminError::AuthorizationRequired {
+                command: format!(
+                    "pkexec /home/.zerodeck/bin/zerodeckctl admin authorize --plan {plan_id}"
+                ),
+            })
         })
     }
 

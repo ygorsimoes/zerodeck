@@ -2814,9 +2814,25 @@ async fn execute_admin_action(
             }
         },
         AdminAction::Rollback => run_switch(root, "back", true, false).await,
-        AdminAction::Uninstall => Err(UpdateError::UninstallRefused(
-            "uninstall is handled by the independent admin uninstall path".to_owned(),
-        )),
+        AdminAction::Uninstall => {
+            let home = std::env::var_os("DECKY_USER_HOME")
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from("/home/deck"), PathBuf::from);
+            run_uninstall(
+                root,
+                &home,
+                &UninstallOptions {
+                    root: root.to_path_buf(),
+                    retain: None,
+                    systemd_dir: PathBuf::from("/etc/systemd/system"),
+                    config_dir: PathBuf::from("/etc/zerodeck"),
+                    keep_list: PathBuf::from("/etc/atomic-update.conf.d"),
+                    homebrew: home.join("homebrew"),
+                    systemctl: PathBuf::from("systemctl"),
+                },
+                true,
+            )
+        }
         AdminAction::CheckUpdates { .. } => Err(UpdateError::InvalidApplyRequest(
             "check_updates is not an apply action".to_owned(),
         )),

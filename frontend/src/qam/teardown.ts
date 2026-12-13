@@ -29,3 +29,12 @@ export function runCleanup(): void {
     }
   }
 }
+
+/** Releases local ZeroDeck state before the daemon/unit is removed. It never touches Decky globals. */
+export function teardownForUninstall(scope: object = globalThis): void {
+  runCleanup();
+  const target = scope as Record<string, unknown>;
+  delete target.__zerodeckOwner;
+  delete target.__zerodeckQamTab;
+  delete target.__zerodeckQamContainer;
+}

@@ -175,11 +175,24 @@ impl AdminBackend for ControllerAdmin {
         Box::pin(async move { self.current_operation().await })
     }
 
-    fn uninstall(&self, _plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
+    fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
-            Err(AdminError::Rejected(
-                "uninstall is handled by the independent admin path".to_owned(),
-            ))
+            let status = tokio::process::Command::new("systemctl")
+                .args(["start", "zerodeck-admin.service"])
+                .status()
+                .await
+                .map_err(|error| AdminError::Rejected(error.to_string()))?;
+            if !status.success() {
+                return Err(AdminError::Rejected(
+                    "zerodeck-admin.service could not start".to_owned(),
+                ));
+            }
+            let operation = self.current_operation().await?;
+            operation.ok_or_else(|| {
+                AdminError::Rejected(format!(
+                    "no uninstall operation recorded for plan {plan_id}"
+                ))
+            })
         })
     }
 }

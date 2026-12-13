@@ -238,11 +238,13 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         // fetched for plugin health/update summaries, but it must not overwrite selection or
         // availability: its channel is the last checked channel, not the selected one.
         setSystemStatus(system);
-        setSystemOperation(system?.operation ?? null);
-        // The daemon filters consumed and expired plans; a valid snapshot with no pending plan
-        // means the local reference is stale.
-        setSystemPlan(system?.pending_plan ?? null);
-        if (!system?.pending_plan) setSystemAuthorization(null);
+        if (system) {
+          setSystemOperation(system.operation ?? null);
+          // The daemon filters consumed and expired plans; only a valid snapshot may clear the
+          // local plan. A transient RPC failure must not discard an authorized plan.
+          setSystemPlan(system.pending_plan ?? null);
+          if (!system.pending_plan) setSystemAuthorization(null);
+        }
       } finally {
         inFlight = false;
       }

@@ -1984,6 +1984,19 @@ fn mark_preview_selection(root: &Path, descriptor: &PreviewDescriptor) -> Result
     state.write(&persisted)
 }
 
+fn mark_admin_operation_committed(
+    root: &Path,
+    operation_id: Option<Uuid>,
+) -> Result<(), UpdateError> {
+    let Some(operation_id) = operation_id else {
+        return Ok(());
+    };
+    let state = state_store(root);
+    let mut persisted = state.read()?;
+    persisted.last_committed_transaction = Some(operation_id);
+    state.write(&persisted)
+}
+
 async fn run_switch_back(root: &Path, start: bool) -> Result<(), UpdateError> {
     run_switch_back_expected(root, start, None, None, None).await
 }
@@ -2028,10 +2041,18 @@ async fn run_switch_back_expected(
         return run_rollback_expected(root, expected, operation_id).await;
     };
     if session.anchor_host_backup.is_some() {
-        return restore_full_preview_anchor(root, &session, start).await;
+        let result = restore_full_preview_anchor(root, &session, start).await;
+        if result.is_ok() {
+            mark_admin_operation_committed(root, operation_id)?;
+        }
+        return result;
     }
     drop((store, state, service));
-    restore_preview_runtime(root, &session, start).await
+    let result = restore_preview_runtime(root, &session, start).await;
+    if result.is_ok() {
+        mark_admin_operation_committed(root, operation_id)?;
+    }
+    result
 }
 
 /// Restores a managed preview's anchor generation and selection as one locked transaction.

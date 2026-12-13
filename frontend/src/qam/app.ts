@@ -59,7 +59,8 @@ interface UpdateStatusReply {
 }
 
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
-  const [open, setOpen] = useState(false);
+  const variant = props.surface === 'native' ? 'native' : 'overlay';
+  const [open, setOpen] = useState(variant === 'native');
   const [selected, setSelected] = useState<string | undefined>();
   const [tab, setTab] = useState<QamTab>('plugins');
   const [cefState, setCefState] = useState('unknown');
@@ -267,6 +268,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   return createElement(QamView, {
     open,
+    variant,
     plugins,
     selected,
     errors,

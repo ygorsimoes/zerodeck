@@ -2,6 +2,9 @@ import { Component, createElement, type ReactNode } from 'react';
 
 import type { QamSurface } from './native.ts';
 
+/** Render variant: the native tab has no page overlay positioning or floating toggle. */
+export type QamVariant = 'native' | 'overlay';
+
 export interface QamPluginEntry {
   name: string;
   version?: string | null;
@@ -95,6 +98,8 @@ export interface QamViewProps {
   steamBootstrapError?: string;
   /** Surface the panel mounted into: Steam's Quick Access Menu or the page overlay. */
   surface?: QamSurface;
+  /** Render variant; native removes fixed positioning and the floating toggle. */
+  variant?: QamVariant;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
   onToggleOpen: () => void;
@@ -281,6 +286,7 @@ class PanelBoundary extends Component<
 const QAM_CSS = `
 .zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;background:#1a9fff;color:#fff;border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
 .zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:360px;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
+.zerodeck-qam-native .zerodeck-qam-panel{position:static;width:100%;height:100%;box-shadow:none}
 .zerodeck-qam-panel :focus-visible{outline:2px solid #66c0f4;outline-offset:2px}
 .zerodeck-qam-header{display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #2a475e}
@@ -575,9 +581,15 @@ export function QamView(props: QamViewProps): ReactNode {
     ? props.plugins.find((plugin) => plugin.name === props.selected)
     : undefined;
   const tab: QamTab = props.tab ?? 'plugins';
+  const variant: QamVariant = props.variant ?? (props.surface === 'native' ? 'native' : 'overlay');
+  const rootClass =
+    variant === 'native' ? 'zerodeck-qam-root zerodeck-qam-native' : 'zerodeck-qam-root';
+  if (!props.open && variant === 'native') {
+    return createElement('div', { className: rootClass }, createElement('style', null, QAM_CSS));
+  }
   return createElement(
     'div',
-    { className: 'zerodeck-qam-root' },
+    { className: rootClass },
     createElement('style', null, QAM_CSS),
     props.open
       ? createElement(

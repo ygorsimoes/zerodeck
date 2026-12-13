@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+import { QamView } from '../src/qam/view.ts';
+
+const baseProps = {
+  selected: undefined,
+  errors: [],
+  cefState: 'active',
+  plugins: [],
+  onToggleOpen: () => {},
+  onSelect: () => {},
+  onTogglePlugin: () => {},
+  onReload: () => {},
+};
+
+test('native variant renders the panel without a floating toggle', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, { ...baseProps, open: true, variant: 'native' }),
+  );
+  assert.match(html, /class="zerodeck-qam-root zerodeck-qam-native"/);
+  assert.doesNotMatch(html, /class="zerodeck-qam-toggle"/);
+});
+
+test('overlay variant keeps the floating toggle when closed', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, { ...baseProps, open: false, variant: 'overlay' }),
+  );
+  assert.match(html, /class="zerodeck-qam-toggle"/);
+  assert.doesNotMatch(html, /class="zerodeck-qam-root zerodeck-qam-native"/);
+});

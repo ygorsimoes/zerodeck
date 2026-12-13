@@ -6,7 +6,10 @@ ConditionPathExists=/home/.zerodeck
 [Service]
 Type=oneshot
 User=root
+# Written atomically by zerodeckd with the exact plan id it validated. The service never re-reads
+# whichever plan happens to be in the single slot.
+EnvironmentFile=/home/.zerodeck/state/admin-apply.env
 # Upgrades may stop, start and reverify the daemon; keep more than one apply budget.
 TimeoutStartSec=600
 TimeoutStopSec=240
-ExecStart=/home/.zerodeck/bin/zerodeckctl admin apply-current --root /home/.zerodeck
+ExecStart=/home/.zerodeck/bin/zerodeckctl admin apply-env --root /home/.zerodeck

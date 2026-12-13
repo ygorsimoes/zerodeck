@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
 
 /**
- * Initial packaged QAM contract. The native fake-Steam surface is exercised by the unit adapter
- * tests; this gate keeps the packaged bundle from regressing the single-host and fallback path.
+ * Packaged QAM contract. The first test keeps the overlay fallback honest; the second installs a
+ * fake Webpack QAM renderer in the harness and exercises the real native tab lifecycle.
  */
 test('the packaged QAM keeps one host and opens exactly one panel', async ({ page }) => {
   await page.goto('/frontend/e2e.html');
@@ -16,4 +16,29 @@ test('the packaged QAM keeps one host and opens exactly one panel', async ({ pag
   await expect(page.getByTestId('zerodeck-qam-panel')).toHaveCount(0);
   await toggle.click();
   await expect(page.getByTestId('zerodeck-qam-panel')).toHaveCount(1);
+});
+
+test('the packaged native tab mounts, closes to a landing and reopens', async ({ page }) => {
+  await page.goto('/frontend/e2e.html?native=1');
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const mount = (window as unknown as { __zerodeckE2eMountNative?: () => boolean })
+          .__zerodeckE2eMountNative;
+        return mount?.() ?? false;
+      }),
+    )
+    .toBe(true);
+  const panel = page.getByTestId('zerodeck-qam-panel');
+  await expect(panel).toBeVisible();
+  await expect(page.locator('#zerodeck-qam-host')).toHaveCount(0);
+  await expect(page.getByTestId('zerodeck-qam-toggle')).toHaveCount(0);
+
+  await panel.getByRole('button', { name: /Close/ }).click();
+  await expect(page.getByTestId('zerodeck-qam-native-landing')).toBeVisible();
+  await expect(panel).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Open ZeroDeck' }).click();
+  await expect(panel).toBeVisible();
+  await expect(page.getByTestId('zerodeck-qam-native-landing')).toHaveCount(0);
 });

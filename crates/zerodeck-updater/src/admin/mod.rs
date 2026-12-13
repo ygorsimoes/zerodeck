@@ -8,6 +8,6 @@ pub mod plan;
 
 pub use apply::{operation_for, prepare_apply, record_operation};
 pub use authorize::{detect_authorization, mark_authorized};
-pub use check::{check_updates, resolve_admin_plan};
+pub use check::{check_updates, resolve_admin_plan, resolve_explicit_plan};
 pub use operation::AdminOperationStore;
 pub use plan::AdminPlanStore;

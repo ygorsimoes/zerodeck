@@ -7,7 +7,9 @@ import { discoverVisibleContext, type QamContext } from './context.ts';
 import type { FilePickerRequest, FilePickerResult } from './file-picker.ts';
 import { createNativeQamAdapter, type NativeQamRenderer } from './native/adapter.ts';
 import { createOverlaySurface } from './overlay.ts';
+import { defaultQamStatus, type QamStatus } from './status.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
+import { setSurfaceContext } from './surface-context.ts';
 
 export interface QamHostOptions {
   router: WSRouter;
@@ -30,6 +32,8 @@ export interface QamHostOptions {
   nativeRenderer?: NativeQamRenderer;
   /** Set to false for the explicit `qam off` recovery mode. */
   nativeMode?: boolean;
+  /** Receives every structured lifecycle change for CEF confirmation/heartbeat. */
+  onStatusChange?: (status: QamStatus) => void;
 }
 
 /**
@@ -46,6 +50,7 @@ export class QamHost {
   private adapter?: QamSurfaceAdapter;
   /** Active surface after `mount()`; `null` before mounting or after `unmount()`. */
   surface: QamSurfaceAdapter['surface'] | null = null;
+  private statusValue: QamStatus = defaultQamStatus;
 
   constructor(options: QamHostOptions) {
     this.options = options;
@@ -58,12 +63,15 @@ export class QamHost {
       console.warn('[ZeroDeck] no visible Steam document; QAM host not mounted');
       return false;
     }
+    this.context = context;
+    setSurfaceContext(context);
     let adapter: QamSurfaceAdapter;
     let alreadyMounted = false;
     if (this.options.nativeRenderer && this.options.nativeMode !== false) {
       const native = createNativeQamAdapter({
         renderer: this.options.nativeRenderer,
         panel: this.panel('native'),
+        onTransition: (status) => this.setStatus(status),
         onFailure: () => {
           if (this.adapter === native) this.showOverlay(context);
         },
@@ -83,14 +91,46 @@ export class QamHost {
         panel: this.panel('overlay'),
       });
     }
-    if (!alreadyMounted && !adapter.mount()) return false;
+    if (!alreadyMounted && !adapter.mount()) {
+      this.context = undefined;
+      setSurfaceContext(null);
+      return false;
+    }
 
     context.window.addEventListener('keydown', this.onKeyDown);
-    this.context = context;
     this.adapter = adapter;
     this.surface = adapter.surface;
     this.mounted = true;
     return true;
+  }
+
+  /** Visible context used by plugin CSS, modals and the file picker. */
+  currentContext(): QamContext | null {
+    return this.context ?? null;
+  }
+
+  private panelVisibility(surface: 'native' | 'overlay', open: boolean): void {
+    if (this.surface !== null && this.surface !== surface) return;
+    this.setStatus({
+      ...this.statusValue,
+      surface,
+      phase: 'ready',
+      registered: true,
+      // A native tab stays committed when its panel closes to the reopen landing; the adapter's
+      // visibility callback owns `mounted` from that point on.
+      mounted: surface === 'overlay' ? true : this.statusValue.mounted,
+      visible: open,
+    });
+  }
+
+  private setStatus(status: QamStatus): void {
+    this.statusValue = status;
+    this.options.onStatusChange?.(status);
+  }
+
+  /** Current structured lifecycle for CEF confirmation/heartbeat. */
+  status(): QamStatus {
+    return this.statusValue;
   }
 
   private panel(surface: 'native' | 'overlay'): () => unknown {
@@ -100,8 +140,19 @@ export class QamHost {
         loader: this.options.loader,
         origin: this.options.origin,
         getToken: this.options.getToken,
-        onReady: this.options.onReady,
+        onReady: () => {
+          this.adapter?.setMounted?.(true);
+          this.setStatus({
+            ...this.statusValue,
+            phase: 'ready',
+            mounted: true,
+            visible: this.statusValue.visible,
+          });
+          this.options.onReady?.();
+        },
         surface,
+        context: this.context,
+        onVisibilityChange: (open) => this.panelVisibility(surface, open),
         openPicker: this.options.openPicker,
         confirm: this.options.confirm,
         home: this.options.home,
@@ -124,6 +175,13 @@ export class QamHost {
     previous?.unmount();
     this.adapter = overlay;
     this.surface = 'overlay';
+    this.setStatus({
+      surface: 'overlay',
+      phase: 'degraded',
+      registered: false,
+      mounted: false,
+      visible: false,
+    });
   }
 
   /** Releases the root, listener and DOM so a retried mount starts clean. */
@@ -132,15 +190,21 @@ export class QamHost {
     this.context?.window.removeEventListener('keydown', this.onKeyDown);
     this.adapter?.unmount();
     this.context = undefined;
+    setSurfaceContext(null);
     this.adapter = undefined;
     this.surface = null;
     this.mounted = false;
+    this.setStatus(defaultQamStatus);
   }
 
   private readonly onKeyDown = (event: KeyboardEvent) => {
     if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'z') {
       event.preventDefault();
-      this.context?.window.dispatchEvent(new CustomEvent('zerodeck:qam-toggle'));
+      const window = this.context?.window;
+      if (!window) return;
+      const CustomEventCtor =
+        (window as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent ?? CustomEvent;
+      window.dispatchEvent(new CustomEventCtor('zerodeck:qam-toggle'));
     }
   };
 }

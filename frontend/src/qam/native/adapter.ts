@@ -49,14 +49,26 @@ function withTabs(output: unknown, tabs: unknown[]): unknown {
  * only failures in the ZeroDeck injection path are reported and turned into the overlay fallback.
  */
 export function createNativeQamAdapter(options: NativeQamAdapterOptions): NativeQamAdapter {
-  const tab = createZeroDeckTab({ content: options.panel() });
   const guard = options.guard ?? new QamGuard();
   let patch: PatchHandle | undefined;
   let registered = false;
+  let mounted = false;
 
   const transition = (status: QamStatus): void => {
     options.onTransition?.(status);
   };
+  const tab = createZeroDeckTab({
+    content: options.panel(),
+    onVisibility: (visible) => {
+      transition({
+        surface: 'native',
+        phase: 'ready',
+        registered,
+        mounted,
+        visible,
+      });
+    },
+  });
   const fail = (reason: string): void => {
     guard.recordFailure(options.steamBuild);
     patch?.restore();
@@ -107,7 +119,7 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
                 surface: 'native',
                 phase: 'ready',
                 registered: true,
-                mounted: true,
+                mounted: false,
                 visible: false,
               });
             }
@@ -121,10 +133,14 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
       transition(prepared());
       return true;
     },
+    setMounted(value: boolean): void {
+      mounted = value;
+    },
     unmount(): void {
       patch?.restore();
       patch = undefined;
       registered = false;
+      mounted = false;
     },
   };
   return adapter;

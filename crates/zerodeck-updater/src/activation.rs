@@ -345,6 +345,18 @@ pub fn enqueue_rollback(
     store: &GenerationStore,
     state: &StateStore,
 ) -> Result<ApplyRequest, UpdateError> {
+    enqueue_rollback_expected(store, state, None)
+}
+
+/// Enqueues a rollback and, when supplied, requires the retained target to still be `expected`.
+///
+/// The check and the request write happen under the same maintenance lock, so an update cannot
+/// move the rollback target between the authorization check and the activation request.
+pub fn enqueue_rollback_expected(
+    store: &GenerationStore,
+    state: &StateStore,
+    expected: Option<&crate::GenerationId>,
+) -> Result<ApplyRequest, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
     let _guard = acquire_maintenance_exclusive(store)?;
@@ -363,6 +375,13 @@ pub fn enqueue_rollback(
         .rollback_target
         .clone()
         .ok_or(UpdateError::NoRollbackTarget)?;
+    if let Some(expected) = expected
+        && &target != expected
+    {
+        return Err(UpdateError::InvalidApplyRequest(
+            "the rollback generation changed after the plan was created".to_owned(),
+        ));
+    }
     if persisted.quarantined.contains(&target) {
         return Err(UpdateError::Quarantined(target));
     }

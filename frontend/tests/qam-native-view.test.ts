@@ -25,6 +25,15 @@ test('native variant renders the panel without a floating toggle', () => {
   assert.doesNotMatch(html, /class="zerodeck-qam-toggle"/);
 });
 
+test('native variant keeps a reopen landing when the panel is closed', () => {
+  const html = renderToStaticMarkup(
+    createElement(QamView, { ...baseProps, open: false, variant: 'native' }),
+  );
+  assert.match(html, /data-testid="zerodeck-qam-native-landing"/);
+  assert.match(html, /Open ZeroDeck/);
+  assert.doesNotMatch(html, /class="zerodeck-qam-toggle"/);
+});
+
 test('overlay variant keeps the floating toggle when closed', () => {
   const html = renderToStaticMarkup(
     createElement(QamView, { ...baseProps, open: false, variant: 'overlay' }),

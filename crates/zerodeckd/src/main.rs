@@ -566,9 +566,10 @@ fn build_app_state(
     manager: &Arc<PluginManager>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
 ) -> Result<AppState> {
+    let admin = admin::ControllerAdmin::from_env(config.version.clone(), config.build_id.clone());
     let mut builder = AppState::builder(config)
         .manager(Arc::clone(manager))
-        .admin_backend(Arc::new(admin::ControllerAdmin::from_env()))
+        .admin_backend(Arc::new(admin))
         .http_client(manager.http_client().clone());
     if let Some(supervisor) = cef_supervisor {
         builder = builder.cef_supervisor(supervisor);

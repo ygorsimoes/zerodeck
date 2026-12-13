@@ -11,6 +11,7 @@ import { daemonOrigin, webSocketBase } from './origin.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
 import { discoverNativeQamRenderer } from './qam/native/discovery.ts';
+import { defaultQamStatus, type QamStatus } from './qam/status.ts';
 import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
 import { detectRuntime } from './steam/runtime.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
@@ -50,7 +51,7 @@ function isSuperseded(): boolean {
 function start(): void {
   document.getElementById('zerodeck-fallback')?.remove();
   let stopped = false;
-  let qamReady = false;
+  let qamStatus: QamStatus = defaultQamStatus;
 
   async function fetchAuthToken(): Promise<AuthInfo> {
     const res = await fetch(`${origin}/auth/token`);
@@ -75,7 +76,11 @@ function start(): void {
   async function confirmCef(router: WSRouter): Promise<void> {
     if (!owner.attempt || stopped) return;
     try {
-      await router.call('zerodeck/cef/confirm', { ...owner, qam_ready: qamReady });
+      await router.call('zerodeck/cef/confirm', {
+        ...owner,
+        qam_ready: qamStatus.mounted,
+        qam: qamStatus,
+      });
     } catch (err: unknown) {
       console.warn('[ZeroDeck] CEF confirmation failed', err);
     }
@@ -86,7 +91,11 @@ function start(): void {
     if (!owner.attempt || stopped || heartbeatInFlight) return;
     heartbeatInFlight = true;
     try {
-      await router.call('zerodeck/cef/heartbeat', { ...owner, qam_ready: qamReady });
+      await router.call('zerodeck/cef/heartbeat', {
+        ...owner,
+        qam_ready: qamStatus.mounted,
+        qam: qamStatus,
+      });
     } catch (err: unknown) {
       console.warn('[ZeroDeck] CEF heartbeat failed', err);
     } finally {
@@ -112,7 +121,7 @@ function start(): void {
     if (adopted) {
       owner = adopted;
       const state = window.__zerodeckBootstrap;
-      if (state && qamReady) {
+      if (state && qamStatus.mounted) {
         state.status = 'active';
         state.attempt = owner.attempt;
         state.instance = owner.instance;
@@ -177,8 +186,11 @@ function start(): void {
     home: '/home/deck',
     nativeRenderer,
     nativeMode: window.__zerodeckQamMode !== 'off',
+    onStatusChange: (status) => {
+      qamStatus = status;
+      void confirmCef(router);
+    },
     onReady: () => {
-      qamReady = true;
       // Mark only the attempt this instance owns: a late module must not confirm a newer one.
       const state = window.__zerodeckBootstrap;
       if (state && (!owner.attempt || state.attempt === owner.attempt)) {

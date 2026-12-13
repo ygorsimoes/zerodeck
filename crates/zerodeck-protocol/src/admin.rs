@@ -157,6 +157,9 @@ pub struct AdminPlan {
     /// Exact destination, when the action needs one.
     #[serde(default)]
     pub target: Option<PlannedTarget>,
+    /// Generation observed as the rollback/preview source when the plan was created.
+    #[serde(default)]
+    pub source_generation: Option<String>,
     /// Effective authorization mechanism.
     pub authorization: AdminAuthorization,
     /// Unix seconds at which the plan was created.
@@ -224,6 +227,9 @@ pub struct SystemStatus {
     /// Eligible target from the last check.
     #[serde(default)]
     pub available: Option<PlannedTarget>,
+    /// Whether a retained rollback generation is available.
+    #[serde(default)]
+    pub rollback_available: bool,
     /// Whether an exact version is pinned.
     #[serde(default)]
     pub pinned: bool,
@@ -266,6 +272,9 @@ pub enum AdminValidationError {
     /// An action must not carry a target.
     #[error("admin action must not carry a target")]
     UnexpectedTarget,
+    /// A rollback plan has no bound source generation.
+    #[error("admin rollback plan has no source generation")]
+    MissingSource,
     /// A channel is not part of the closed set.
     #[error("unsupported channel: {0}")]
     Channel(String),
@@ -322,7 +331,13 @@ pub fn validate_admin_plan(plan: &AdminPlan, now: u64) -> Result<(), AdminValida
         AdminAction::Upgrade { .. } | AdminAction::Switch { .. } if plan.target.is_none() => {
             Err(AdminValidationError::MissingTarget)
         }
-        AdminAction::Rollback | AdminAction::Uninstall if plan.target.is_some() => {
+        AdminAction::Rollback if plan.target.is_some() => {
+            Err(AdminValidationError::UnexpectedTarget)
+        }
+        AdminAction::Rollback if plan.source_generation.is_none() => {
+            Err(AdminValidationError::MissingSource)
+        }
+        AdminAction::Uninstall if plan.target.is_some() || plan.source_generation.is_some() => {
             Err(AdminValidationError::UnexpectedTarget)
         }
         _ => Ok(()),
@@ -348,6 +363,7 @@ mod tests {
                 digest: Some("a".repeat(64)),
                 preview: None,
             }),
+            source_generation: None,
             authorization: AdminAuthorization::CliOnly,
             created_at,
             expires_at,
@@ -394,6 +410,10 @@ mod tests {
         plan.action = AdminAction::Uninstall;
         assert!(validate_admin_plan(&plan, 1_050).is_err());
         plan.target = None;
+        assert!(validate_admin_plan(&plan, 1_050).is_ok());
+        plan.action = AdminAction::Rollback;
+        assert!(validate_admin_plan(&plan, 1_050).is_err());
+        plan.source_generation = Some("b".repeat(64));
         assert!(validate_admin_plan(&plan, 1_050).is_ok());
     }
 

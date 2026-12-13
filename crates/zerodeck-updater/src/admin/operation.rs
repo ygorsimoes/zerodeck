@@ -90,6 +90,21 @@ mod tests {
     }
 
     #[test]
+    fn an_operation_is_only_returned_for_its_own_id() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-op-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("admin-operation.json");
+        let operation = operation(AdminPhase::Applying, None);
+        AdminOperationStore::new(&path)
+            .write(&operation)
+            .expect("write");
+        let store = AdminOperationStore::new(&path);
+        assert_eq!(store.read(operation.id).expect("read"), Some(operation));
+        assert_eq!(store.read(Uuid::new_v4()).expect("wrong id"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn operation_status_survives_restart() {
         let dir = std::env::temp_dir().join(format!("zd-admin-op-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");

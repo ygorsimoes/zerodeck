@@ -35,5 +35,6 @@ pub trait AdminBackend: Send + Sync + std::fmt::Debug {
     fn authorize(&self, plan_id: Uuid) -> AdminFuture<'_, AdminPlan>;
     fn apply(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation>;
     fn operation(&self, id: Uuid) -> AdminFuture<'_, Option<AdminOperation>>;
+    fn cancel(&self, plan_id: Uuid) -> AdminFuture<'_, bool>;
     fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation>;
 }

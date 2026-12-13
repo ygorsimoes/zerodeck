@@ -113,6 +113,7 @@ export interface QamViewProps {
   onSystemCheck?: () => void;
   onSystemPlanUpgrade?: () => void;
   onSystemApply?: () => void;
+  onSystemCancel?: () => void;
   onSystemUninstall?: () => void;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
@@ -259,6 +260,8 @@ const QAM_CSS = `
 .zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;background:#1a9fff;color:#fff;border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
 .zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:360px;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
 .zerodeck-qam-native .zerodeck-qam-panel{position:static;width:100%;height:100%;box-shadow:none}
+.zerodeck-qam-native-landing{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;color:#c6d4df}
+.zerodeck-qam-native-landing button{background:#1a9fff;color:#fff;border:0;border-radius:4px;padding:6px 10px;cursor:pointer}
 .zerodeck-qam-panel :focus-visible{outline:2px solid #66c0f4;outline-offset:2px}
 .zerodeck-qam-header{display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #2a475e}
@@ -306,6 +309,7 @@ function renderSystem(props: QamViewProps): ReactNode {
       onCheck: props.onSystemCheck,
       onPlanUpgrade: props.onSystemPlanUpgrade,
       onApply: props.onSystemApply,
+      onCancel: props.onSystemCancel,
       onUninstall: props.onSystemUninstall,
     }),
     createElement(
@@ -342,7 +346,21 @@ export function QamView(props: QamViewProps): ReactNode {
   const rootClass =
     variant === 'native' ? 'zerodeck-qam-root zerodeck-qam-native' : 'zerodeck-qam-root';
   if (!props.open && variant === 'native') {
-    return createElement('div', { className: rootClass }, createElement('style', null, QAM_CSS));
+    return createElement(
+      'div',
+      { className: rootClass },
+      createElement('style', null, QAM_CSS),
+      createElement(
+        'section',
+        {
+          className: 'zerodeck-qam-native-landing',
+          'data-testid': 'zerodeck-qam-native-landing',
+          'aria-label': 'ZeroDeck',
+        },
+        createElement('strong', null, 'ZeroDeck'),
+        createElement('button', { type: 'button', onClick: props.onToggleOpen }, 'Open ZeroDeck'),
+      ),
+    );
   }
   return createElement(
     'div',

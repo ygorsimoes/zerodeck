@@ -6,6 +6,8 @@
  * listing, never from caller input.
  */
 
+import { surfaceDocument, surfaceWindow } from './surface-context.ts';
+
 /** `@decky/api` `FileSelectionType`: 0 selects a file, 1 a folder. */
 export const FILE_SELECTION = 0;
 export const FOLDER_SELECTION = 1;
@@ -124,8 +126,8 @@ export function openFilePicker(
   request: FilePickerRequest,
   deps: FilePickerDeps,
 ): Promise<FilePickerResult> {
-  const document = deps.document ?? globalThis.document;
-  const window = deps.window ?? globalThis.window;
+  const document = deps.document ?? surfaceDocument();
+  const window = deps.window ?? surfaceWindow();
 
   return new Promise<FilePickerResult>((resolve, reject) => {
     let settled = false;

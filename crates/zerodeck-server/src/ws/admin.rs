@@ -62,7 +62,12 @@ pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> Ws
     };
     match call.route.as_str() {
         "zerodeck/system/status" => match backend.status().await {
-            Ok(status) => reply(call.id, status),
+            Ok(mut status) => {
+                if let Some(supervisor) = state.cef_supervisor() {
+                    status.qam = supervisor.status().qam;
+                }
+                reply(call.id, status)
+            }
             Err(error) => admin_error(call.id, error),
         },
         "zerodeck/system/check" => match backend.check().await {
@@ -106,6 +111,16 @@ pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> Ws
             };
             match result {
                 Ok(operation) => reply(call.id, operation),
+                Err(error) => admin_error(call.id, error),
+            }
+        }
+        "zerodeck/system/cancel" => {
+            let id = match plan_id(call.id, &call.args) {
+                Ok(id) => id,
+                Err(error) => return error,
+            };
+            match backend.cancel(id).await {
+                Ok(cancelled) => reply(call.id, serde_json::json!({ "cancelled": cancelled })),
                 Err(error) => admin_error(call.id, error),
             }
         }
@@ -158,6 +173,7 @@ mod tests {
                     }),
                     selected_channel: Some("stable".to_owned()),
                     available: None,
+                    rollback_available: false,
                     pinned: false,
                     preview: None,
                     operation: None,
@@ -194,6 +210,10 @@ mod tests {
 
         fn operation(&self, _id: uuid::Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
             Box::pin(async move { Ok(None) })
+        }
+
+        fn cancel(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, bool> {
+            Box::pin(async move { Ok(true) })
         }
 
         fn uninstall(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, AdminOperation> {
@@ -240,6 +260,22 @@ mod tests {
                 assert!(error.error.contains("pkexec"));
             }
             other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_is_a_typed_route() {
+        let call = zerodeck_protocol::WsCallPayload {
+            id: 4,
+            route: "zerodeck/system/cancel".to_owned(),
+            args: vec![json!("7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4")],
+        };
+        let reply = dispatch_admin(&state(), &call).await;
+        match reply {
+            zerodeck_protocol::WsServerMessage::Reply { result, .. } => {
+                assert_eq!(result["cancelled"], true);
+            }
+            other => panic!("expected reply, got {other:?}"),
         }
     }
 

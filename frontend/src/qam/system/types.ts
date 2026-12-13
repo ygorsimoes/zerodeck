@@ -71,6 +71,7 @@ export interface AdminPlan {
   action: AdminAction;
   from?: InstalledIdentity | null;
   target?: PlannedTarget | null;
+  source_generation?: string | null;
   authorization: AdminAuthorization;
   created_at: number;
   expires_at: number;
@@ -95,6 +96,7 @@ export interface SystemStatus {
   installed?: InstalledIdentity | null;
   selected_channel?: string | null;
   available?: PlannedTarget | null;
+  rollback_available: boolean;
   pinned: boolean;
   preview?: PreviewIdentity | null;
   operation?: AdminOperation | null;

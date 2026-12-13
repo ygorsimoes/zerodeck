@@ -27,29 +27,19 @@ pub fn detect_authorization() -> AdminAuthorization {
 pub fn mark_authorized(root: &Path, plan_id: Uuid, now: u64) -> Result<AdminPlan, UpdateError> {
     let state = state_store(root);
     let store = AdminPlanStore::for_state(&state);
-    let mut plan = store
-        .read_optional()?
-        .ok_or(UpdateError::MissingApplyRequest)?;
-    if plan.id != plan_id {
-        return Err(UpdateError::MissingApplyRequest);
-    }
-    if plan.authorization == AdminAuthorization::Unavailable {
-        return Err(UpdateError::InvalidApplyRequest(
-            "no administrative authorization mechanism is available".to_owned(),
-        ));
-    }
-    if plan.consumed {
-        return Err(UpdateError::RequestPending);
-    }
-    plan.authorized_at = Some(now);
-    store.write(&plan)?;
-    Ok(plan)
+    store.authorize(plan_id, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zerodeck_protocol::{ADMIN_SCHEMA, AdminAction, AdminPlan, PlannedTarget};
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    }
 
     fn plan(authorization: AdminAuthorization) -> AdminPlan {
         AdminPlan {
@@ -64,9 +54,10 @@ mod tests {
                 digest: Some("a".repeat(64)),
                 preview: None,
             }),
+            source_generation: None,
             authorization,
-            created_at: 1_000,
-            expires_at: 1_300,
+            created_at: now(),
+            expires_at: now() + 300,
             authorized_at: None,
             consumed: false,
         }
@@ -79,8 +70,9 @@ mod tests {
         let store = AdminPlanStore::new(dir.join("state/admin-plan.json"));
         let plan = plan(AdminAuthorization::Polkit);
         store.write(&plan).expect("write");
-        let authorized = mark_authorized(&dir, plan.id, 1_100).expect("authorize");
-        assert_eq!(authorized.authorized_at, Some(1_100));
+        let authorized_at = now();
+        let authorized = mark_authorized(&dir, plan.id, authorized_at).expect("authorize");
+        assert_eq!(authorized.authorized_at, Some(authorized_at));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -91,7 +83,7 @@ mod tests {
         let store = AdminPlanStore::new(dir.join("state/admin-plan.json"));
         let plan = plan(AdminAuthorization::Unavailable);
         store.write(&plan).expect("write");
-        assert!(mark_authorized(&dir, plan.id, 1_100).is_err());
+        assert!(mark_authorized(&dir, plan.id, now()).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -22,5 +22,52 @@ scope.SP_JSX = {
 scope.__zerodeckFrontendBase = new URL('/frontend/', window.location.href).href;
 scope.__zerodeckCef = {};
 
+// `?native=1` installs a fake Webpack QAM renderer so the packaged bundle exercises the native
+// tab lifecycle instead of silently falling back to the overlay.
+if (new URLSearchParams(window.location.search).get('native') === '1') {
+  const modules: Record<string, { exports: unknown }> = {
+    'zerodeck-e2e-qam': {
+      exports: {
+        QuickAccessMenuBrowserView: (props: unknown) => props,
+      },
+    },
+  };
+  const requireStub = { c: modules };
+  const chunks: unknown[] = [];
+  chunks.push = (...items: unknown[]) => {
+    for (const item of items) {
+      const tuple = item as [unknown, unknown, (request: unknown) => void];
+      tuple[2]?.(requireStub);
+    }
+    return chunks.length;
+  };
+  scope.webpackChunksteamui = chunks;
+
+  const root = document.createElement('div');
+  root.id = 'native-qam-root';
+  root.style.cssText = 'width:360px;height:720px;background:#1b2838';
+  document.body.append(root);
+  let mounted = false;
+  const tab = () => {
+    const exports = modules['zerodeck-e2e-qam']?.exports as Record<string, unknown>;
+    const renderer = exports.QuickAccessMenuBrowserView as (value: unknown) => unknown;
+    const output = renderer({}) as { props?: { tabs?: Array<Record<string, unknown>> } };
+    return output.props?.tabs?.find((entry) => entry.id === 'zerodeck-qam');
+  };
+  scope.__zerodeckE2eMountNative = () => {
+    if (mounted) return true;
+    const entry = tab();
+    if (!entry) return false;
+    createRoot(root).render(entry.content as React.ReactNode);
+    mounted = true;
+    return true;
+  };
+  scope.__zerodeckE2eSetNativeVisible = (visible: boolean) => {
+    const entry = tab();
+    const setter = entry?.qAMVisibilitySetter;
+    if (typeof setter === 'function') setter(visible);
+  };
+}
+
 const bootstrapUrl = new URL('bootstrap.js', scope.__zerodeckFrontendBase as string).href;
 await import(/* @vite-ignore */ bootstrapUrl);

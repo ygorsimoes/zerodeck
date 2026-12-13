@@ -11,6 +11,7 @@ const baseStatus = {
   installed: { version: '0.1.7', build_id: 'build' },
   selected_channel: 'stable',
   available: { version: '0.1.8', channel: 'stable' },
+  rollback_available: true,
   pinned: false,
   capabilities: ['qam-status-v2', 'qam-admin-v1'],
   qam: {
@@ -22,15 +23,16 @@ const baseStatus = {
   },
 };
 
-test('cli-only hides privileged actions and shows the Desktop Mode command', () => {
+test('cli-only prepares a plan but requires an external Desktop Mode approval', () => {
   const html = renderToStaticMarkup(
     createElement(SystemPanel, {
       status: { ...baseStatus, admin_authorization: 'cli-only' },
     }),
   );
   assert.match(html, /Desktop Mode/);
-  assert.match(html, /zerodeckctl admin apply --plan/);
-  assert.doesNotMatch(html, /Preparar atualização/);
+  assert.match(html, /admin authorize --plan/);
+  assert.match(html, /Preparar atualização/);
+  assert.doesNotMatch(html, /Aplicar plano/);
 });
 
 test('polkit exposes the privileged actions', () => {
@@ -41,6 +43,18 @@ test('polkit exposes the privileged actions', () => {
   );
   assert.match(html, /Preparar atualização/);
   assert.doesNotMatch(html, /Desktop Mode/);
+});
+
+test('a stored plan exposes apply and cancel controls', () => {
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: { ...baseStatus, admin_authorization: 'polkit' },
+      planId: 'plan-123',
+    }),
+  );
+  assert.match(html, /Aplicar plano/);
+  assert.match(html, /Cancelar plano/);
+  assert.match(html, /plan-123/);
 });
 
 test('an operation with known progress is rendered as a bounded percentage', () => {

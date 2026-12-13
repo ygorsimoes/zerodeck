@@ -1,4 +1,5 @@
 import { Component, type ComponentType, createElement, type ReactNode } from 'react';
+import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
 
 type Props = Record<string, unknown> & { children?: ReactNode };
@@ -389,6 +390,7 @@ export function showModal(element: ReactNode): ModalRef {
   if (!reactDom?.createRoot) {
     throw new Error('[ZeroDeck] Steam ReactDOM is not available for showModal');
   }
+  const document = surfaceDocument();
   const container = document.createElement('div');
   container.className = 'zerodeck-modal-host';
   document.body.appendChild(container);

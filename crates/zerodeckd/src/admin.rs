@@ -1,12 +1,14 @@
 //! Controller-backed implementation of the typed QAM administration seam.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
+use zerodeck_platform::atomic_write_mode;
 use zerodeck_protocol::{
-    ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminCheckResult, AdminOperation, AdminPlan,
-    InstalledIdentity, QamStatus, ReleaseTarget, SystemStatus,
+    ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminCheckResult, AdminOperation, AdminPhase,
+    AdminPlan, InstalledIdentity, PlannedTarget, QamStatus, ReleaseTarget, SystemStatus,
 };
 use zerodeck_server::{AdminBackend, AdminError, AdminFuture};
 
@@ -15,33 +17,40 @@ use zerodeck_server::{AdminBackend, AdminError, AdminFuture};
 pub struct ControllerAdmin {
     controller: PathBuf,
     root: PathBuf,
+    version: String,
+    build_id: String,
+    mutation: Arc<tokio::sync::Mutex<()>>,
+    last_plan: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ControllerAdmin {
     /// Builds the adapter from the daemon's root-owned controller configuration.
     #[must_use]
-    pub fn from_env() -> Self {
+    pub fn from_env(version: String, build_id: String) -> Self {
         let root = std::env::var_os("ZERODECK_UPDATE_ROOT")
             .filter(|value| !value.is_empty())
             .map_or_else(|| PathBuf::from("/home/.zerodeck"), PathBuf::from);
         let controller = std::env::var_os("ZERODECK_CONTROLLER")
             .filter(|value| !value.is_empty())
             .map_or_else(|| root.join("bin/zerodeckctl"), PathBuf::from);
-        Self { controller, root }
+        Self {
+            controller,
+            root,
+            version,
+            build_id,
+            mutation: Arc::new(tokio::sync::Mutex::new(())),
+            last_plan: Arc::new(Mutex::new(None)),
+        }
     }
 
     async fn run(&self, args: &[&str]) -> Result<serde_json::Value, AdminError> {
-        let output = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new(&self.controller)
-                .args(args)
-                .arg("--root")
-                .arg(&self.root)
-                .output(),
-        )
-        .await
-        .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
-        .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        let mut command = tokio::process::Command::new(&self.controller);
+        command.args(args).arg("--root").arg(&self.root);
+        command.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+            .await
+            .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
+            .map_err(|error| AdminError::Rejected(error.to_string()))?;
         if !output.status.success() {
             return Err(AdminError::Rejected(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -52,17 +61,13 @@ impl ControllerAdmin {
     }
 
     async fn run_ignoring_stdout(&self, args: &[&str]) -> Result<(), AdminError> {
-        let output = tokio::time::timeout(
-            Duration::from_secs(120),
-            tokio::process::Command::new(&self.controller)
-                .args(args)
-                .arg("--root")
-                .arg(&self.root)
-                .output(),
-        )
-        .await
-        .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
-        .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        let mut command = tokio::process::Command::new(&self.controller);
+        command.args(args).arg("--root").arg(&self.root);
+        command.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), command.output())
+            .await
+            .map_err(|_| AdminError::Rejected("controller timed out".to_owned()))?
+            .map_err(|error| AdminError::Rejected(error.to_string()))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -72,32 +77,150 @@ impl ControllerAdmin {
         }
     }
 
-    fn plan_authorized(&self, plan_id: Uuid) -> Result<bool, AdminError> {
-        let path = self.root.join("state/admin-plan.json");
-        let bytes = std::fs::read(path).map_err(|error| AdminError::Rejected(error.to_string()))?;
-        let plan: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|error| AdminError::Rejected(error.to_string()))?;
-        Ok(plan["id"].as_str() == Some(plan_id.to_string().as_str())
-            && plan["authorized_at"].as_u64().is_some())
+    fn state_path(&self, name: &str) -> PathBuf {
+        self.root.join("state").join(name)
     }
 
-    async fn current_operation(&self) -> Result<Option<AdminOperation>, AdminError> {
-        let value = self.run(&["admin", "status", "--json"]).await?;
-        let Some(operation) = value.get("operation") else {
-            return Ok(None);
-        };
-        if operation.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(operation.clone())
-            .map(Some)
-            .map_err(|error| AdminError::Rejected(error.to_string()))
+    fn read_plan_optional(&self) -> Option<AdminPlan> {
+        let bytes = std::fs::read(self.state_path("admin-plan.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
+
+    fn read_operation_optional(&self) -> Option<AdminOperation> {
+        let bytes = std::fs::read(self.state_path("admin-operation.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn read_operation(&self, id: Uuid) -> Option<AdminOperation> {
+        self.read_operation_optional()
+            .filter(|operation| operation.id == id)
+    }
+
+    fn public_status(&self) -> Option<serde_json::Value> {
+        let bytes = std::fs::read(self.root.join("public-status.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn exclusive(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutation.lock().await
+    }
+
+    fn rate_limit_plan(&self) -> Result<(), AdminError> {
+        let mut last = self
+            .last_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(1)) {
+            return Err(AdminError::Rejected(
+                "a plan was created less than a second ago; wait before trying again".to_owned(),
+            ));
+        }
+        *last = Some(now);
+        Ok(())
+    }
+
+    async fn start_admin_unit(&self, plan_id: Uuid) -> Result<(), AdminError> {
+        self.run(&[
+            "admin",
+            "verify",
+            &plan_id.to_string(),
+            "--require-authorization",
+            "--json",
+        ])
+        .await?;
+        let request = self.state_path("admin-apply.env");
+        let bytes = format!("ZERODECK_ADMIN_PLAN={plan_id}\n");
+        atomic_write_mode(&request, bytes.as_bytes(), 0o600)
+            .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        let mut command = tokio::process::Command::new("systemctl");
+        command
+            // A oneshot start would otherwise block this request for the whole apply budget.
+            .args(["start", "--no-block", "zerodeck-admin.service"])
+            .kill_on_drop(true);
+        let status = command
+            .status()
+            .await
+            .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        if !status.success() {
+            return Err(AdminError::Rejected(
+                "zerodeck-admin.service could not start".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn await_operation(&self, plan_id: Uuid) -> Result<AdminOperation, AdminError> {
+        for _ in 0..50 {
+            if let Some(operation) = self
+                .read_operation_optional()
+                .filter(|operation| operation.plan_id == plan_id)
+            {
+                return Ok(operation);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Err(AdminError::Rejected(format!(
+            "no operation was recorded for plan {plan_id}"
+        )))
+    }
+
+    fn authorization_command(&self, plan: &AdminPlan) -> String {
+        match plan.authorization {
+            AdminAuthorization::Polkit => format!(
+                "pkexec {} admin authorize --plan {}",
+                self.root.join("bin/zerodeck-authorize").display(),
+                plan.id
+            ),
+            AdminAuthorization::CliOnly => format!(
+                "sudo {} admin authorize --plan {} --root {}",
+                self.controller.display(),
+                plan.id,
+                self.root.display()
+            ),
+            AdminAuthorization::Unavailable => String::new(),
+        }
+    }
+}
+
+fn pending_phase(public: &serde_json::Value) -> Option<AdminPhase> {
+    match public["pending"]["phase"].as_str()? {
+        "prepared" => Some(AdminPhase::Downloading),
+        "journaled" | "committing" | "stopped" | "switched" => Some(AdminPhase::Applying),
+        "verifying" => Some(AdminPhase::Reconnecting),
+        "confirmed" => Some(AdminPhase::Succeeded),
+        "reverting" => Some(AdminPhase::RolledBack),
+        "failed" => Some(AdminPhase::Failed),
+        _ => None,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 fn detect_authorization() -> AdminAuthorization {
     match std::env::var("ZERODECK_ADMIN_AUTH").as_deref() {
-        Ok("polkit") => AdminAuthorization::Polkit,
+        Ok("polkit") => {
+            // A policy file alone is not a working prompt. Report Polkit only when the narrow
+            // wrapper, the policy and pkexec are all installed.
+            let wrapper = Path::new("/home/.zerodeck/bin/zerodeck-authorize");
+            let policy = [
+                Path::new("/etc/polkit-1/actions/com.zerodeck.admin.policy"),
+                Path::new("/usr/share/polkit-1/actions/com.zerodeck.admin.policy"),
+            ]
+            .iter()
+            .any(|path| path.is_file());
+            let pkexec =
+                Path::new("/usr/bin/pkexec").is_file() || Path::new("/bin/pkexec").is_file();
+            if wrapper.is_file() && policy && pkexec {
+                AdminAuthorization::Polkit
+            } else {
+                AdminAuthorization::Unavailable
+            }
+        }
         Ok("unavailable") => AdminAuthorization::Unavailable,
         _ => AdminAuthorization::CliOnly,
     }
@@ -142,14 +265,67 @@ fn plan_args(action: &AdminAction) -> Result<Vec<String>, AdminError> {
 impl AdminBackend for ControllerAdmin {
     fn status(&self) -> AdminFuture<'_, SystemStatus> {
         Box::pin(async move {
-            let operation = self.current_operation().await?;
+            let public = self.public_status();
+            let installed_version = public
+                .as_ref()
+                .and_then(|value| value["installed_version"].as_str())
+                .unwrap_or(&self.version)
+                .to_owned();
+            let installed_digest = public
+                .as_ref()
+                .and_then(|value| value["installed_digest"].as_str())
+                .unwrap_or(&self.build_id)
+                .to_owned();
+            let selected_channel = public
+                .as_ref()
+                .and_then(|value| value["selected_channel"].as_str())
+                .map(str::to_owned);
+            let available = public.as_ref().and_then(|value| {
+                let update = &value["update"];
+                Some(PlannedTarget {
+                    version: update["available_version"].as_str()?.to_owned(),
+                    channel: update["channel"].as_str().map(str::to_owned),
+                    digest: update["available_digest"].as_str().map(str::to_owned),
+                    preview: None,
+                })
+            });
+            let mut operation = self.read_operation_optional();
+            if let Some(current) = &mut operation
+                && current.phase == AdminPhase::Applying
+                && let Some(public) = &public
+                && let Some(phase) = pending_phase(public)
+            {
+                current.phase = phase;
+            }
+            let preview = public.as_ref().and_then(|value| {
+                let preview = &value["preview"];
+                let pr = preview["pr"].as_u64()?;
+                let commit = preview["tested_sha"].as_str()?.to_owned();
+                let scope = if preview["scope"].as_str() == Some("full") {
+                    zerodeck_protocol::PreviewScope::Full
+                } else {
+                    zerodeck_protocol::PreviewScope::Managed
+                };
+                Some(zerodeck_protocol::PreviewIdentity { pr, commit, scope })
+            });
             Ok(SystemStatus {
                 schema: ADMIN_SCHEMA,
-                installed: None::<InstalledIdentity>,
-                selected_channel: None,
-                available: None,
-                pinned: false,
-                preview: None,
+                installed: Some(InstalledIdentity {
+                    version: installed_version,
+                    build_id: installed_digest.clone(),
+                    channel: selected_channel.clone(),
+                    digest: Some(installed_digest),
+                }),
+                selected_channel,
+                available,
+                rollback_available: public
+                    .as_ref()
+                    .is_some_and(|value| !value["rollback"].is_null()),
+                pinned: public
+                    .as_ref()
+                    .and_then(|value| value["pinned"].as_bool())
+                    .unwrap_or(false),
+                preview,
                 operation,
                 qam: QamStatus::default(),
                 admin_authorization: detect_authorization(),
@@ -160,6 +336,7 @@ impl AdminBackend for ControllerAdmin {
 
     fn check(&self) -> AdminFuture<'_, AdminCheckResult> {
         Box::pin(async move {
+            let _guard = self.exclusive().await;
             // Run the signed-catalog check first; its human output is deliberately discarded.
             self.run_ignoring_stdout(&["update", "--check-only"])
                 .await?;
@@ -170,6 +347,8 @@ impl AdminBackend for ControllerAdmin {
 
     fn plan(&self, action: AdminAction) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
+            let _guard = self.exclusive().await;
+            self.rate_limit_plan()?;
             let mut args = plan_args(&action)?;
             let authorization = match detect_authorization() {
                 AdminAuthorization::Polkit => "polkit",
@@ -186,71 +365,91 @@ impl AdminBackend for ControllerAdmin {
 
     fn authorize(&self, plan_id: Uuid) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
-            // Never run the root-owned authorizer directly from the root daemon: that would
-            // bypass the OS prompt. The page receives the exact command for a user-level helper.
+            let plan = self
+                .read_plan_optional()
+                .ok_or_else(|| AdminError::Rejected("no admin plan is stored".to_owned()))?;
+            if plan.id != plan_id {
+                return Err(AdminError::Rejected(
+                    "the requested plan is no longer the stored plan".to_owned(),
+                ));
+            }
+            zerodeck_protocol::validate_admin_plan(&plan, unix_now())
+                .map_err(|error| AdminError::Rejected(error.to_string()))?;
+            if plan.consumed {
+                return Err(AdminError::Rejected(
+                    "the plan was already consumed".to_owned(),
+                ));
+            }
+            if plan.authorized_at.is_some() {
+                return Ok(plan);
+            }
+            if plan.authorization == AdminAuthorization::Unavailable {
+                return Err(AdminError::Rejected(
+                    "no administrative authorization mechanism is available".to_owned(),
+                ));
+            }
+            // Never run the authorizer as root from the daemon: that would bypass the OS prompt.
             Err(AdminError::AuthorizationRequired {
-                command: format!(
-                    "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
-                ),
+                command: self.authorization_command(&plan),
             })
         })
     }
 
     fn apply(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
-            if !self.plan_authorized(plan_id)? {
-                return Err(AdminError::AuthorizationRequired {
-                    command: format!(
-                        "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
-                    ),
-                });
-            }
-            let status = tokio::process::Command::new("systemctl")
-                .args(["start", "zerodeck-admin.service"])
-                .status()
-                .await
-                .map_err(|error| AdminError::Rejected(error.to_string()))?;
-            if !status.success() {
+            let _guard = self.exclusive().await;
+            let plan = self
+                .read_plan_optional()
+                .ok_or_else(|| AdminError::Rejected("no admin plan is stored".to_owned()))?;
+            if plan.id != plan_id {
                 return Err(AdminError::Rejected(
-                    "zerodeck-admin.service could not start".to_owned(),
+                    "the requested plan is no longer the stored plan".to_owned(),
                 ));
             }
-            let operation = self.current_operation().await?;
-            operation.ok_or_else(|| {
-                AdminError::Rejected(format!("no operation recorded for plan {plan_id}"))
+            if plan.action == AdminAction::Uninstall {
+                return Err(AdminError::Rejected(
+                    "use the uninstall route for an uninstall plan".to_owned(),
+                ));
+            }
+            self.start_admin_unit(plan_id).await?;
+            self.await_operation(plan_id).await
+        })
+    }
+
+    fn operation(&self, id: Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
+        Box::pin(async move { Ok(self.read_operation(id)) })
+    }
+
+    fn cancel(&self, plan_id: Uuid) -> AdminFuture<'_, bool> {
+        Box::pin(async move {
+            let _guard = self.exclusive().await;
+            let value = self
+                .run(&["admin", "cancel", &plan_id.to_string(), "--json"])
+                .await?;
+            value["cancelled"].as_bool().ok_or_else(|| {
+                AdminError::Rejected("controller returned no cancel result".to_owned())
             })
         })
     }
 
-    fn operation(&self, _id: Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
-        Box::pin(async move { self.current_operation().await })
-    }
-
     fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
-            if !self.plan_authorized(plan_id)? {
-                return Err(AdminError::AuthorizationRequired {
-                    command: format!(
-                        "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
-                    ),
-                });
-            }
-            let status = tokio::process::Command::new("systemctl")
-                .args(["start", "zerodeck-admin.service"])
-                .status()
-                .await
-                .map_err(|error| AdminError::Rejected(error.to_string()))?;
-            if !status.success() {
+            let _guard = self.exclusive().await;
+            let plan = self
+                .read_plan_optional()
+                .ok_or_else(|| AdminError::Rejected("no admin plan is stored".to_owned()))?;
+            if plan.id != plan_id {
                 return Err(AdminError::Rejected(
-                    "zerodeck-admin.service could not start".to_owned(),
+                    "the requested plan is no longer the stored plan".to_owned(),
                 ));
             }
-            let operation = self.current_operation().await?;
-            operation.ok_or_else(|| {
-                AdminError::Rejected(format!(
-                    "no uninstall operation recorded for plan {plan_id}"
-                ))
-            })
+            if plan.action != AdminAction::Uninstall {
+                return Err(AdminError::Rejected(
+                    "the stored plan is not an uninstall plan".to_owned(),
+                ));
+            }
+            self.start_admin_unit(plan_id).await?;
+            self.await_operation(plan_id).await
         })
     }
 }

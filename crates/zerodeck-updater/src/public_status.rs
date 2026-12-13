@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zerodeck_platform::atomic_write_mode;
 use zerodeck_protocol::update::{UpdateCheckFailure, UpdateOutcome};
 
-use crate::state::{PendingTransaction, TransactionPhase, UpdateState};
+use crate::state::{PendingTransaction, Selection, TransactionPhase, UpdateState};
 use crate::{GenerationId, PreviewSession, UpdateError};
 
 /// Schema of the public status sidecar.
@@ -45,6 +45,11 @@ pub struct PublicPreview {
     pub version: String,
     pub build_id: String,
     pub digest: GenerationId,
+    #[serde(default)]
+    pub tested_sha: Option<String>,
+    /// `managed` or `full`.
+    #[serde(default)]
+    pub scope: Option<String>,
     pub anchor: Option<GenerationId>,
     #[serde(default)]
     pub previous_preview: Option<GenerationId>,
@@ -62,6 +67,18 @@ pub struct PublicStatus {
     /// The last durable state confirmation.
     pub last_confirmed: Option<GenerationId>,
     pub rollback: Option<GenerationId>,
+    /// Installed host version, when the state records a host identity.
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    /// Installed host digest, when the state records a host identity.
+    #[serde(default)]
+    pub installed_digest: Option<String>,
+    /// Persisted follow channel, when the confirmed selection is not pinned or unknown.
+    #[serde(default)]
+    pub selected_channel: Option<String>,
+    /// Whether the confirmed selection is pinned to one exact release.
+    #[serde(default)]
+    pub pinned: bool,
     pub pending: Option<PublicPending>,
     pub preview: Option<PublicPreview>,
     /// Result of the most recent signed update check.
@@ -93,6 +110,18 @@ impl PublicStatus {
             current: None,
             last_confirmed: state.confirmed_generation().cloned(),
             rollback: state.rollback_target.clone(),
+            installed_version: state.host.as_ref().map(|host| host.version.to_string()),
+            installed_digest: state.host.as_ref().map(|host| host.digest.to_string()),
+            selected_channel: state.confirmed.as_ref().and_then(|confirmed| {
+                match &confirmed.selection {
+                    Selection::Follow(channel) => Some(channel.as_str().to_owned()),
+                    _ => None,
+                }
+            }),
+            pinned: state
+                .confirmed
+                .as_ref()
+                .is_some_and(|confirmed| matches!(confirmed.selection, Selection::Pinned(_))),
             pending: state.pending.as_ref().map(public_pending),
             preview: state.preview.as_ref().map(public_preview),
             update: None,
@@ -117,6 +146,8 @@ fn public_preview(session: &PreviewSession) -> PublicPreview {
         version: session.version.clone(),
         build_id: session.build_id.clone(),
         digest: session.digest.clone(),
+        tested_sha: Some(session.tested_sha.clone()),
+        scope: Some(session.scope.as_str().to_owned()),
         anchor: session
             .anchor
             .as_ref()

@@ -2,7 +2,9 @@ import { createElement, useCallback, useEffect, useMemo, useRef, useState } from
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
+import type { QamContext } from './context.ts';
 import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
+import { focusFirst, handleGamepadKey, restoreFocus } from './focus.ts';
 import type { QamSurface } from './native.ts';
 import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
 import { SystemApi } from './system/api.ts';
@@ -32,6 +34,10 @@ export interface QamAppProps {
   confirm?: (message: string) => boolean | Promise<boolean>;
   /** Directory the local package picker starts in. */
   home?: string;
+  /** Visible Steam document that owns listeners, focus and plugin UI. */
+  context?: QamContext;
+  /** Reports whether the panel content is open; the host turns this into structured readiness. */
+  onVisibilityChange?: (open: boolean) => void;
 }
 
 interface CefSnapshot {
@@ -63,6 +69,10 @@ function describeActionError(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }
 
+function authorizationRequired(err: unknown): boolean {
+  return err instanceof Error && err.name.includes('AdminAuthorizationRequired');
+}
+
 interface UpdateStatusReply {
   installed: QamInstalledInfo;
   update: QamUpdateStatus;
@@ -70,6 +80,9 @@ interface UpdateStatusReply {
 
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const variant = props.surface === 'native' ? 'native' : 'overlay';
+  const context = props.context;
+  const viewWindow = context?.window ?? globalThis.window;
+  const viewDocument = context?.document ?? globalThis.document;
   const [open, setOpen] = useState(variant === 'native');
   const [selected, setSelected] = useState<string | undefined>();
   const [tab, setTab] = useState<QamTab>('plugins');
@@ -99,9 +112,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, [props.onReady]);
 
   const captureOpener = useCallback(() => {
-    const active = document.activeElement;
+    const active = viewDocument.activeElement;
     opener.current = active instanceof HTMLElement ? active : null;
-  }, []);
+  }, [viewDocument]);
 
   const openPanel = useCallback(() => {
     captureOpener();
@@ -125,21 +138,26 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   useEffect(() => {
     const onToggle = () => togglePanel();
+    const onBack = () => closePanel();
     const onKeyDown = (event: KeyboardEvent) => {
+      if (context && handleGamepadKey(event, context)) return;
       if (event.key === 'Escape' && open) closePanel();
     };
-    window.addEventListener('zerodeck:qam-toggle', onToggle);
-    window.addEventListener('keydown', onKeyDown);
+    viewWindow.addEventListener('zerodeck:qam-toggle', onToggle);
+    viewWindow.addEventListener('zerodeck:qam-back', onBack);
+    viewWindow.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('zerodeck:qam-toggle', onToggle);
-      window.removeEventListener('keydown', onKeyDown);
+      viewWindow.removeEventListener('zerodeck:qam-toggle', onToggle);
+      viewWindow.removeEventListener('zerodeck:qam-back', onBack);
+      viewWindow.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, togglePanel, closePanel]);
+  }, [open, togglePanel, closePanel, context, viewWindow]);
 
   useEffect(() => {
     if (open) {
       wasOpen.current = true;
-      document.getElementById('zerodeck-qam-panel')?.focus?.();
+      const panel = viewDocument.getElementById('zerodeck-qam-panel');
+      if (panel) focusFirst(panel);
       return;
     }
     if (!wasOpen.current) return;
@@ -148,17 +166,22 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     // already unmounted it, so fall back to the freshly mounted toggle.
     const previous = opener.current;
     opener.current = null;
+    if (context) {
+      restoreFocus(previous, context);
+      return;
+    }
     if (previous?.isConnected) {
       previous.focus();
       return;
     }
-    document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
-  }, [open]);
+    viewDocument.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
+  }, [open, context, viewDocument]);
 
   useEffect(() => {
     // The loader in `index.ts` owns the inventory read; the panel renders whatever it publishes.
     setQuickAccessVisible(open);
-  }, [open]);
+    props.onVisibilityChange?.(open);
+  }, [open, props.onVisibilityChange]);
 
   useEffect(() => {
     if (!open) return;
@@ -324,17 +347,29 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
+  const authorizePlan = async (planId: string): Promise<boolean> => {
+    try {
+      await systemApi.authorize(planId);
+      return true;
+    } catch (err: unknown) {
+      if (!authorizationRequired(err)) throw err;
+      // The page can never approve its own privileged action. Show the exact external command
+      // and leave the plan ready for a retry after the operator runs it.
+      setActionError({ name: 'system', message: describeActionError(err) });
+      return false;
+    }
+  };
+
   const systemPlanUpgrade = async () => {
     setSystemBusy(true);
     setActionError(null);
     try {
       const plan = await systemApi.plan({ kind: 'upgrade' });
       setSystemPlanId(plan.id);
-      if (systemStatus?.admin_authorization === 'polkit') {
-        await systemApi.authorize(plan.id);
-        const operation = await systemApi.apply(plan.id);
-        setSystemOperation(operation);
-      }
+      setSystemOperation(null);
+      if (!(await authorizePlan(plan.id))) return;
+      const operation = await systemApi.apply(plan.id);
+      setSystemOperation(operation);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
@@ -347,8 +382,26 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     setSystemBusy(true);
     setActionError(null);
     try {
+      if (!(await authorizePlan(systemPlanId))) return;
       const operation = await systemApi.apply(systemPlanId);
       setSystemOperation(operation);
+    } catch (err: unknown) {
+      setActionError({ name: 'system', message: describeActionError(err) });
+    } finally {
+      setSystemBusy(false);
+    }
+  };
+
+  const systemCancel = async () => {
+    if (!systemPlanId) return;
+    setSystemBusy(true);
+    setActionError(null);
+    try {
+      const result = await systemApi.cancel(systemPlanId);
+      if (result.cancelled) {
+        setSystemPlanId(undefined);
+        setSystemOperation(null);
+      }
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
@@ -362,11 +415,10 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     try {
       const plan = await systemApi.plan({ kind: 'uninstall' });
       setSystemPlanId(plan.id);
-      if (systemStatus?.admin_authorization === 'polkit') {
-        await systemApi.authorize(plan.id);
-        const operation = await systemApi.uninstall(plan.id);
-        setSystemOperation(operation);
-      }
+      setSystemOperation(null);
+      if (!(await authorizePlan(plan.id))) return;
+      const operation = await systemApi.uninstall(plan.id);
+      setSystemOperation(operation);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
@@ -447,6 +499,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     },
     onSystemApply: () => {
       void systemApply();
+    },
+    onSystemCancel: () => {
+      void systemCancel();
     },
     onSystemUninstall: () => {
       void systemUninstall();

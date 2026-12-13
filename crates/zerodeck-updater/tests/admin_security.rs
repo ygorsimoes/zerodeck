@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
-use zerodeck_protocol::{ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminPlan, PlannedTarget};
+use zerodeck_protocol::{ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminPlan};
 use zerodeck_updater::{AdminPlanStore, StateStore, prepare_apply};
 
 fn now() -> u64 {
@@ -26,14 +26,10 @@ fn plan(created_at: u64, expires_at: u64, authorization: AdminAuthorization) -> 
         schema: ADMIN_SCHEMA,
         id: Uuid::new_v4(),
         operation_id: Uuid::new_v4(),
-        action: AdminAction::Upgrade { channel: None },
+        action: AdminAction::Uninstall,
         from: None,
-        target: Some(PlannedTarget {
-            version: "0.2.0".to_owned(),
-            channel: Some("stable".to_owned()),
-            digest: Some("a".repeat(64)),
-            preview: None,
-        }),
+        target: None,
+        source_generation: None,
         authorization,
         created_at,
         expires_at,
@@ -57,7 +53,11 @@ fn an_expired_plan_is_rejected_before_consumption() {
         current.saturating_sub(1),
         AdminAuthorization::CliOnly,
     );
-    store(&root).write(&plan).expect("write");
+    std::fs::write(
+        root.join("state/admin-plan.json"),
+        serde_json::to_vec(&plan).expect("json"),
+    )
+    .expect("write");
     assert!(prepare_apply(&root, plan.id, true).is_err());
     let _ = std::fs::remove_dir_all(root);
 }

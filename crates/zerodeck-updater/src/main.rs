@@ -2865,6 +2865,8 @@ async fn apply_admin_plan(root: &Path, plan_id: Uuid, json: bool) -> Result<(), 
 async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError> {
     match command {
         AdminCommand::Check { json } => {
+            // A QAM check is a real signed-catalog check, not a read of the previous snapshot.
+            run_update(root, None, true, false, false, false, false, false).await?;
             let result = check_updates(root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);

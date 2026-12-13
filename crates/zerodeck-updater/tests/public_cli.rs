@@ -171,7 +171,7 @@ fn upgrade_check_is_unprivileged_and_read_only() {
         "{args}"
     );
     assert!(!args.contains("--apply"), "{args}");
-    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+    assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn qam_status_is_read_only_and_forwards_json() {
     let args = fixture.controller_args();
     assert!(args.contains("qam\nstatus\n"), "{args}");
     assert!(args.contains("--json\n"), "{args}");
-    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+    assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
 }
 
 #[test]

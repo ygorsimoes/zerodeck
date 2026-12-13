@@ -6,13 +6,19 @@ satisfy a row that names a physical Steam Deck.
 
 ## Authorization gate
 
-Run `bash scripts/qam-auth-probe.sh` as the desktop user. Record exactly one result:
+Run `bash scripts/qam-auth-probe.sh` as the desktop user and
+`zerodeck qam status` for the effective native mode. Record exactly one authorization result:
 
 | Result | Consequence |
 |---|---|
 | `polkit` | Phase 4B may be enabled after the controlled authorization test passes. |
 | `cli-only` | QAM read-only/plugin management only; privileged actions show the CLI command. |
 | `unavailable` | Same as `cli-only`; `doctor` must explain the missing mechanism. |
+
+The secure default is `ZERODECK_ADMIN_AUTH=cli-only`. A `polkit` result is not enabled merely by the
+probe: `pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan <uuid>` must display a
+prompt outside the Steam page, and `zerodeck-admin.service` must then accept the plan only because
+`authorized_at` was recorded.
 
 A session bus alone is not proof. Before enabling Phase 4B, perform one controlled, harmless
 authorization with the QAM helper and confirm that the prompt appears outside the Steam page.
@@ -24,6 +30,8 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | # | Scenario | Expected | Evidence |
 |---|---|---|---|
 | 1 | Fresh Gaming Mode entry | ZeroDeck tab appears without Desktop Mode | screenshot / log |
+| 1a | `zerodeck qam off` then restart | native attempt disabled; visible overlay remains | `zerodeck qam status` |
+| 1b | `zerodeck qam auto` then restart | native attempt resumes with overlay fallback | status |
 | 2 | Open and close QAM 5 times | exactly one tab, no duplicate icons | count |
 | 3 | D-pad, A, B, scroll, tab switch | full navigation without mouse/touch | video / notes |
 | 4 | Restart Steam | one tab, no stale root or listener | log |

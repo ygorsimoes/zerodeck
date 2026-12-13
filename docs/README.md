@@ -20,7 +20,10 @@ other documents link here instead of repeating commands.
 | [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | The browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
 | [Threat model](architecture/threat-model.md) | Assets, trust boundaries, mitigations and residual risks. |
 | [Preview descriptors](architecture/preview-descriptors.md) | Descriptor, signed index, bundle import, activation and offline return. |
-| [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader. |
+| [QAM probe](architecture/qam-probe.md) | Development-only CDP capture, sanitization and fixtures. |
+| [Steam UI bridge](architecture/steam-ui-bridge.md) | Runtime discovery, QAM renderer contract, patch ownership and fallback. |
+| [QAM physical QA](architecture/qam-qa.md) | The acceptance matrix for a real Steam Deck and Polkit prompt. |
+| [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader, including ADRs 0021 and 0022. |
 
 ## Operating and releasing
 

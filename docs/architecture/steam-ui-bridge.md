@@ -30,11 +30,17 @@ responsibilities:
 | Class | Behavior |
 |---|---|
 | `renderer_missing` | Keep overlay; report diagnostic |
+| `renderer_invalid` | Do not call a non-function; keep overlay |
 | `patch_not_writable` | Do not mutate; keep overlay |
 | `shape_unknown` | Return the original renderer output; keep overlay |
 | `injection_failed` | Dispose the wrapper; keep overlay |
 | `surface_lost` | Dispose native surface; mount overlay in the visible document |
+| `guard_open` | Stop retrying this incompatible build; keep overlay |
 | `conflict` | Do not overwrite; report which globals/patches are foreign |
+
+The root-owned mode from `ZERODECK_QAM_NATIVE` or `<root>/state/qam-mode.json` is injected as
+`window.__zerodeckQamMode`. `off` skips the native attempt; `auto` tries it and falls back; `on`
+forces the attempt for QA without weakening any structural check.
 
 ## Readiness mapping
 

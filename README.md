@@ -118,12 +118,30 @@ Other guarantees:
 | Plugin install, enable/disable, reload and ordering | ✅ |
 | Panel with Plugins and ZeroDeck areas, updates and diagnostics | ✅ |
 | Native Steam QAM tab | 🚧 renderer adapter implemented; physical verification pending; overlay fallback |
+| QAM lifecycle and typed administration | ✅ plans, check, channel/version/preview, rollback, uninstall; privileged actions default to `cli-only` until Polkit is verified |
 | Steam client native ES modules | 🚧 module bridge, hardware verification pending |
 | Every published Decky plugin | Not promised; see the [matrix](docs/architecture/compatibility-matrix.md) |
 
 **Do not run ZeroDeck and Decky Loader at the same time.** Both use `127.0.0.1:1337`. Stop Decky
 before installing; the daemon refuses to bind while another process owns the port. The installer
 does not inspect or modify Decky's files.
+
+### QAM mode and privileged actions
+
+The native QAM tab is attempted in `auto` mode and falls back to the visible overlay. Control the
+mode from Konsole:
+
+```bash
+zerodeck qam status
+zerodeck qam auto   # native attempt, overlay fallback
+zerodeck qam off    # force the visible overlay
+zerodeck qam on     # QA mode; structural checks still apply
+```
+
+Privileged actions (upgrade, channel/version switch, preview, rollback, uninstall) require an
+OS-mediated authorizer outside the Steam page. The safe default is `cli-only`: the QAM prepares the
+plan and shows `zerodeckctl admin apply --plan <id>`. The Polkit action is restricted to the
+root-owned `zerodeck-authorize` wrapper; a page token or React confirmation is never authorization.
 
 ## Everyday commands
 
@@ -136,6 +154,8 @@ zerodeck update --check
 zerodeck update
 zerodeck upgrade
 zerodeck switch stable|beta|back
+zerodeck qam status
+zerodeck qam auto|off|on
 zerodeck doctor
 zerodeck rollback
 zerodeck backup --output ~/zerodeck-settings.tar.gz

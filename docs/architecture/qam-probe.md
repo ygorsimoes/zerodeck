@@ -39,8 +39,12 @@ The Steam Deck uses port `8081` in some client builds; pass `--port 8081` when n
 3. Whether the shared document is 1×1 and which document is visible.
 4. The QAM structural ids (`#QuickAccess-Menu`, `#QuickAccess-NA`) and tab keys.
 5. React roots and the QAM renderer candidate.
-6. Webpack or ESM registry evidence.
+6. Webpack or ESM registry evidence and the effective `window.__zerodeckQamMode`.
 7. The effective authorization capability (`polkit`, `cli-only`, `unavailable`) from
-   `scripts/qam-auth-probe.sh`.
+   `scripts/qam-auth-probe.sh` and `zerodeck qam status`.
+
+The production bridge consumes the same observations through `detectRuntime`, the Webpack/ESM
+registry and `discoverNativeQamRenderer`; it never calls a component during discovery. The probe
+remains development-only and is not part of the archive.
 
 Store only sanitized fixtures under `frontend/tests/fixtures/qam/`. Never commit a raw CDP dump.

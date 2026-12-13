@@ -150,8 +150,8 @@ structured `qam` object only when `qam-status-v2` is present; older daemons keep
   attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. `qam` is the
   structured lifecycle; `qam_ready` is the legacy shorthand. A confirmation with no mounted panel and
   no registered tab records liveness but keeps `bootstrapping`; a prepared native patch is `active`
-  with `qam_ready=false`, so it does not time out into backoff. Only a mounted panel or a registered
-  native tab enters `active`.
+  with `qam_ready=false`, so it does not time out into backoff. A mounted panel, a registered tab or
+  a prepared native patch enters `active`; `qam_ready` is only true once the panel content mounts.
 - Active pages send `zerodeck/cef/heartbeat` with the same object every 10 s. A missing heartbeat
   for 30 s returns the supervisor to discovery, which creates a fresh attempt after a page reload
   or navigation. Heartbeats from a replaced attempt are rejected as stale.
@@ -184,6 +184,13 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
   exact safe CLI command.
 - `zerodeck/system/operation` (read-only) returns the current operation or `null`.
 - `status` and `operation` are replay-safe; plan/apply/authorize/uninstall never are.
+- Plans live in `<root>/state/admin-plan.json`; progress lives in
+  `<root>/state/admin-operation.json`; both are `0600` root-owned and atomic. A plan is single-slot,
+  exact-target, expiring and contains `authorized_at` only after the external authorizer approves it.
+- The daemon-triggered `zerodeck-admin.service` runs `zerodeckctl admin apply-current` with the
+  authorization requirement enabled. It rejects a plan without `authorized_at`, and the daemon also
+  checks before starting the unit. Without an authorizer the default is `ZERODECK_ADMIN_AUTH=cli-only`
+  and the UI shows the exact command instead of executing it.
 
 ## 2. Plugin Backend IPC (JSON Lines over Unix Domain Socket / Inherited FD)
 

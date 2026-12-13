@@ -27,7 +27,11 @@ overlay) would duplicate plugin, update and diagnostics behavior and let them di
 - Model readiness as surface + phase + registered + mounted + visible. Closing the QAM, never
   opening it, or starting Steam is not a failure.
 - Fall back to a visible overlay when the native surface is unavailable, is removed, or becomes
-  structurally incompatible. The fallback uses the same panel.
+  structurally incompatible. The fallback uses the same panel. A late renderer failure disposes
+  the native patch and mounts the overlay.
+- Read the effective mode from `ZERODECK_QAM_NATIVE` or `<root>/state/qam-mode.json` and inject it as
+  `window.__zerodeckQamMode`; `off` keeps the overlay, `auto` attempts native with fallback, and `on`
+  is QA without weakening structural checks.
 
 ## Alternatives rejected
 

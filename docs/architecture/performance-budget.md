@@ -21,6 +21,8 @@ never gate a merge or a channel.
 | QAM reinjections | **no duplicate roots, tabs, listeners or patches** | regression/adapter tests |
 
 Steam startup, plugin import time and the device's thermal state are external to these budgets.
+The QAM discovery/patch/reinjection rows are structural budgets enforced by tests; physical QAM
+latency is recorded only by the hardware QA in `qam-qa.md`.
 
 ## Concurrency budgets
 

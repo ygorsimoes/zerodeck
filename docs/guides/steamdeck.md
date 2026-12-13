@@ -130,6 +130,8 @@ The link is a convenience, not a privilege grant:
 | `zerodeck update --offline` | Authorized (sudo) | Reports the persisted authorization without any network access. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
 | `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
+| `zerodeck qam status` | Authorized (sudo) | Reads the root-owned native QAM mode and reports `off`, `auto` or `on`. |
+| `zerodeck qam auto\|off\|on` | Yes | Changes the native QAM mode. `off` keeps the visible overlay; `auto` attempts the native tab and falls back. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
 | `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
@@ -142,11 +144,14 @@ you created yourself is left alone, and the absolute path
 ## Open it in Gaming Mode
 
 1. Return to Gaming Mode.
-2. Press **STEAM** and look for the **ZeroDeck** button.
+2. Press **STEAM** and look for the **ZeroDeck** tab or, when the native tab is unavailable, the
+   **ZeroDeck** overlay button.
 3. Open **Plugins** to manage plugins, or **ZeroDeck** for updates and diagnostics.
 
 The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
-page overlay. Physical native-QAM verification is still pending.
+page overlay. Physical native-QAM verification is still pending. The panel has **Plugins** and
+**ZeroDeck** areas; the latter includes signed update status and diagnostics. Privileged actions
+show the exact `zerodeckctl admin apply --plan <id>` handoff while the daemon is in `cli-only` mode.
 Escape or the close button returns focus to Steam.
 
 ### Steam CEF debugging
@@ -172,9 +177,11 @@ Run the read-only diagnosis first. On current controllers this is:
 sudo /home/.zerodeck/bin/zerodeckctl doctor
 ```
 
-Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. A controller that
-predates `doctor` (0.1.1) can still be diagnosed with the manual checks below, which print the
-service state, a bounded recent log and the daemon's `/readyz` and `/cef/status` responses.
+Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. Also check
+`sudo /home/.zerodeck/bin/zerodeck qam status` to confirm whether the native attempt is `off`,
+`auto` or `on`. A controller that predates `doctor` (0.1.1) can still be diagnosed with the manual
+checks below, which print the service state, a bounded recent log and the daemon's `/readyz` and
+`/cef/status` responses.
 
 ```bash
 systemctl status zerodeck --no-pager -l

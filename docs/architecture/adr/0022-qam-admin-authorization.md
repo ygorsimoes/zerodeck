@@ -26,14 +26,18 @@ every operation.
   digest, preview identity, creation time and expiry.
 - Require OS-mediated authorization outside the Steam page for `apply`, `uninstall`, channel change,
   exact-version selection, preview install, rollback and `qam` mode changes.
-- Use a narrowly scoped Polkit action when a working agent exists in Gaming Mode. The authorizer is
-  invoked outside the page as the desktop user; the daemon never treats its own root identity as
-  user consent.
+- Use a narrowly scoped Polkit action when a working agent exists in Gaming Mode. The action points
+  at the root-owned `zerodeck-authorize` wrapper, which accepts only
+  `admin authorize --plan <uuid>` and delegates to the installed controller. The authorizer is
+  invoked outside the page; the daemon never treats its own root identity as user consent.
 - When Polkit is unavailable, advertise `cli-only`: the QAM shows the exact safe command and does
   not execute the privileged action. Read-only status, plugin management and signed update checks
   remain available in the QAM.
 - Persist operation state before each phase. A daemon restart must not duplicate an operation; the
   QAM reconnects and reads the persisted result.
+- `prepare_apply` distinguishes the operator-run CLI from the daemon-triggered root service. The
+  latter requires `authorized_at`; the daemon rejects an unapproved plan before starting any root
+  unit. The secure default is `ZERODECK_ADMIN_AUTH=cli-only`.
 - Uninstall uses an executor independent of the daemon, preserves `~/homebrew` and removes only
   ZeroDeck-owned units, links, policies and files.
 
@@ -57,8 +61,9 @@ residual risk, not a claim that the page is a security boundary.
 
 - The complete QAM experience is conditional on the Polkit proof in Gaming Mode; the CLI fallback
   is a supported, explicit product state.
-- The installer must install and remove the Polkit action and systemd unit ownership-aware, and the
-  SteamOS atomic-update allowlist must include them.
+- The installer must install and remove the Polkit action, the narrow `zerodeck-authorize` wrapper
+  and the `zerodeck-admin.service` unit ownership-aware, and the SteamOS atomic-update allowlist must
+  include them.
 - `doctor` and `zerodeck/system/status` must report the effective authorization capability.
 - The threat model gains a new administrative boundary and must be updated with this ADR.
 

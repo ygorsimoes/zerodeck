@@ -120,10 +120,18 @@ Connection limits:
 
 Steam integration has its own lifecycle and never gates daemon liveness or the updater readiness contract.
 
+`/auth/token` advertises `full-sync-at-most-once,qam-status-v2,qam-admin-v1`. Clients must use the
+structured `qam` object only when `qam-status-v2` is present; older daemons keep the legacy
+`qam_ready` boolean.
+
 - `GET /cef/status` requires `X-Decky-Auth` and returns
-  `{state, reason, reason_code, attempt, context, qam_ready, consecutive_failures, retry_in_ms, environment}`.
+  `{state, reason, reason_code, attempt, context, qam_ready, qam, consecutive_failures, retry_in_ms, environment}`.
   `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
-  `safe_mode`, or `disabled`. `reason_code` is the stable category for `reason`
+  `safe_mode`, or `disabled`. `qam_ready` remains the compatibility boolean; `qam` carries
+  `{surface, phase, registered, mounted, visible, reason?}` with `surface` in
+  `none|native|overlay` and `phase` in `waiting|prepared|ready|degraded|failed`. A native tab that is
+  registered while the QAM is closed is `ready` with `mounted=false`, `visible=false`; closing the
+  QAM is never a failure. `reason_code` is the stable category for `reason`
   (`debugger_unavailable`, `debugger_timeout`, `no_eligible_context`, `context_gone`,
   `bootstrap_failed`, `confirmation_timeout`, `waiting_for_qam_mount`, `heartbeat_lost`,
   `runtime_incompatible`, `safe_mode`); clients branch on the code and only display the message.
@@ -138,10 +146,12 @@ Steam integration has its own lifecycle and never gates daemon liveness or the u
 - `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
 - The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument
-  `{instance, context, attempt, qam_ready?}`. Only the current daemon instance, CEF target and
-  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. A confirmation
-  with `qam_ready: false` records liveness but keeps `bootstrapping`; only `qam_ready: true` after
-  the panel host commits enters `active`.
+  `{instance, context, attempt, qam_ready?, qam?}`. Only the current daemon instance, CEF target and
+  attempt id are accepted; any other confirmation returns `StaleCefConfirmation`. `qam` is the
+  structured lifecycle; `qam_ready` is the legacy shorthand. A confirmation with no mounted panel and
+  no registered tab records liveness but keeps `bootstrapping`; a prepared native patch is `active`
+  with `qam_ready=false`, so it does not time out into backoff. Only a mounted panel or a registered
+  native tab enters `active`.
 - Active pages send `zerodeck/cef/heartbeat` with the same object every 10 s. A missing heartbeat
   for 30 s returns the supervisor to discovery, which creates a fresh attempt after a page reload
   or navigation. Heartbeats from a replaced attempt are rejected as stale.

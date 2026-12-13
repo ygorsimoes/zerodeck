@@ -7,6 +7,12 @@ import {
   isAdminPhase,
   isReleaseTarget,
 } from '../src/qam/system/types.ts';
+import {
+  parseAuthResponse,
+  QAM_ADMIN_V1,
+  QAM_STATUS_V2,
+  supportsCapability,
+} from '../src/wsrouter.ts';
 
 test('admin action types are the closed set the daemon accepts', () => {
   assert.equal(isAdminAction({ kind: 'upgrade', channel: 'stable' }), true);
@@ -32,4 +38,11 @@ test('authorization and phase are closed string unions', () => {
   assert.equal(isAdminPhase('applying'), true);
   assert.equal(isAdminPhase('downloading'), true);
   assert.equal(isAdminPhase('running'), false);
+});
+
+test('QAM capabilities are negotiated from the auth header', () => {
+  const info = parseAuthResponse('token', 'full-sync-at-most-once,qam-status-v2,qam-admin-v1');
+  assert.equal(supportsCapability(info, QAM_STATUS_V2), true);
+  assert.equal(supportsCapability(info, QAM_ADMIN_V1), true);
+  assert.equal(supportsCapability(info, 'qam-unknown'), false);
 });

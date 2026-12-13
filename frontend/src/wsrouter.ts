@@ -15,6 +15,10 @@ export type MessageType = (typeof MessageType)[keyof typeof MessageType];
  * potentially mutating calls.
  */
 export const FULL_SYNC_AT_MOST_ONCE = 'full-sync-at-most-once';
+/** Structured QAM lifecycle fields are available in status and confirmations. */
+export const QAM_STATUS_V2 = 'qam-status-v2';
+/** Typed QAM administration routes are available. */
+export const QAM_ADMIN_V1 = 'qam-admin-v1';
 
 /** Auth token plus the daemon capabilities announced alongside it. */
 export interface AuthInfo {
@@ -32,6 +36,11 @@ export function parseAuthResponse(token: string, capabilitiesHeader: string | nu
           .map((capability) => capability.trim())
           .filter((capability) => capability.length > 0);
   return { token, capabilities };
+}
+
+/** Returns true when the daemon advertised `capability`. */
+export function supportsCapability(info: AuthInfo, capability: string): boolean {
+  return info.capabilities.includes(capability);
 }
 
 /**

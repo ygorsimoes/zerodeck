@@ -234,13 +234,17 @@ mod tests {
             .expect("call /auth/token");
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-zerodeck-capabilities")
-                .and_then(|value| value.to_str().ok()),
-            Some("full-sync-at-most-once")
-        );
+        let capabilities = response
+            .headers()
+            .get("x-zerodeck-capabilities")
+            .and_then(|value| value.to_str().ok())
+            .expect("capabilities header");
+        for expected in ["full-sync-at-most-once", "qam-status-v2", "qam-admin-v1"] {
+            assert!(
+                capabilities.split(',').any(|item| item == expected),
+                "{capabilities}"
+            );
+        }
         let exposed = response
             .headers()
             .get("access-control-expose-headers")

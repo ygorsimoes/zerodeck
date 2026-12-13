@@ -175,6 +175,30 @@ test('a resolved native renderer is mounted as the native surface', () => {
   h.host.unmount();
 });
 
+test('a late native structural failure switches to the visible overlay', () => {
+  const target: Record<string, unknown> = { quickAccess: () => null };
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'quickAccess');
+  assert.ok(descriptor);
+  const h = harness({
+    nativeRenderer: {
+      candidate: {
+        owner: target,
+        key: 'quickAccess',
+        descriptor,
+        evidence: [],
+        confidence: 'high',
+      },
+      render: () => null,
+    },
+  });
+  assert.equal(h.host.mount(), true);
+  assert.equal(h.host.surface, 'native');
+  (target.quickAccess as (value: unknown) => unknown)({ props: { tabs: 'broken' } });
+  assert.equal(h.host.surface, 'overlay');
+  assert.equal(h.appended.length, 1);
+  h.host.unmount();
+});
+
 test('unmount releases the listener and the host', () => {
   const h = harness({});
   assert.equal(h.host.mount(), true);

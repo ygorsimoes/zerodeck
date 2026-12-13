@@ -58,7 +58,43 @@ export class QamHost {
       console.warn('[ZeroDeck] no visible Steam document; QAM host not mounted');
       return false;
     }
-    const panel = (surface: 'native' | 'overlay') => () =>
+    let adapter: QamSurfaceAdapter;
+    let alreadyMounted = false;
+    if (this.options.nativeRenderer && this.options.nativeMode !== false) {
+      const native = createNativeQamAdapter({
+        renderer: this.options.nativeRenderer,
+        panel: this.panel('native'),
+        onFailure: () => {
+          if (this.adapter === native) this.showOverlay(context);
+        },
+      });
+      alreadyMounted = native.mount();
+      adapter = alreadyMounted
+        ? native
+        : createOverlaySurface({
+            context,
+            reactDom: this.options.reactDom,
+            panel: this.panel('overlay'),
+          });
+    } else {
+      adapter = createOverlaySurface({
+        context,
+        reactDom: this.options.reactDom,
+        panel: this.panel('overlay'),
+      });
+    }
+    if (!alreadyMounted && !adapter.mount()) return false;
+
+    context.window.addEventListener('keydown', this.onKeyDown);
+    this.context = context;
+    this.adapter = adapter;
+    this.surface = adapter.surface;
+    this.mounted = true;
+    return true;
+  }
+
+  private panel(surface: 'native' | 'overlay'): () => unknown {
+    return () =>
       createElement(QamApp, {
         router: this.options.router,
         loader: this.options.loader,
@@ -70,37 +106,24 @@ export class QamHost {
         confirm: this.options.confirm,
         home: this.options.home,
       });
+  }
 
-    let adapter: QamSurfaceAdapter;
-    let alreadyMounted = false;
-    if (this.options.nativeRenderer && this.options.nativeMode !== false) {
-      const native = createNativeQamAdapter({
-        renderer: this.options.nativeRenderer,
-        panel: panel('native'),
-      });
-      alreadyMounted = native.mount();
-      adapter = alreadyMounted
-        ? native
-        : createOverlaySurface({
-            context,
-            reactDom: this.options.reactDom,
-            panel: panel('overlay'),
-          });
-    } else {
-      adapter = createOverlaySurface({
-        context,
-        reactDom: this.options.reactDom,
-        panel: panel('overlay'),
-      });
+  /** Replaces a late-failing native surface with the visible overlay. */
+  private showOverlay(context: QamContext): void {
+    if (!this.mounted) return;
+    const previous = this.adapter;
+    const overlay = createOverlaySurface({
+      context,
+      reactDom: this.options.reactDom,
+      panel: this.panel('overlay'),
+    });
+    if (!overlay.mount()) {
+      this.unmount();
+      return;
     }
-    if (!alreadyMounted && !adapter.mount()) return false;
-
-    context.window.addEventListener('keydown', this.onKeyDown);
-    this.context = context;
-    this.adapter = adapter;
-    this.surface = adapter.surface;
-    this.mounted = true;
-    return true;
+    previous?.unmount();
+    this.adapter = overlay;
+    this.surface = 'overlay';
   }
 
   /** Releases the root, listener and DOM so a retried mount starts clean. */

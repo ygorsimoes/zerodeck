@@ -94,7 +94,7 @@ replace any physical row above.
 
 ## Exit criteria
 
-- All 33 rows recorded with pass/fail.
+- All 35 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

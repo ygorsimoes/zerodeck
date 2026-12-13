@@ -4,10 +4,25 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 use zerodeck_platform::atomic_write_mode;
-use zerodeck_protocol::AdminOperation;
+use zerodeck_protocol::{AdminOperation, AdminPhase};
 
 use crate::UpdateError;
 use crate::state::StateStore;
+
+/// An operation that has not reached a terminal phase is considered live for this long. It bounds
+/// the case where the root oneshot is killed after recording `Applying` and cannot write a result.
+pub const OPERATION_LEASE_SECS: u64 = 900;
+
+fn is_active(phase: AdminPhase) -> bool {
+    matches!(
+        phase,
+        AdminPhase::Checking
+            | AdminPhase::Downloading
+            | AdminPhase::Verifying
+            | AdminPhase::Applying
+            | AdminPhase::Reconnecting
+    )
+}
 
 /// Root-owned operation file under `<root>/state/admin-operation.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +76,29 @@ impl AdminOperationStore {
         Ok(self.read_optional()?.filter(|operation| operation.id == id))
     }
 
+    /// Returns the live operation, converting an expired lease into a terminal failure.
+    ///
+    /// The lease is the fallback for a killed root oneshot: without it the QAM would show
+    /// `Applying` forever and every later mutation would be blocked.
+    pub fn active(&self, now: u64) -> Result<Option<AdminOperation>, UpdateError> {
+        let Some(mut operation) = self.read_optional()? else {
+            return Ok(None);
+        };
+        if !is_active(operation.phase) {
+            return Ok(None);
+        }
+        if operation.started_at.saturating_add(OPERATION_LEASE_SECS) <= now {
+            operation.phase = AdminPhase::Failed;
+            operation.finished_at = Some(now);
+            operation.error = Some(
+                "the administrative operation lease expired before a terminal result".to_owned(),
+            );
+            self.write(&operation)?;
+            return Ok(None);
+        }
+        Ok(Some(operation))
+    }
+
     /// Writes the operation atomically with root-only permissions.
     pub fn write(&self, operation: &AdminOperation) -> Result<(), UpdateError> {
         let bytes = serde_json::to_vec_pretty(operation)?;
@@ -87,6 +125,29 @@ mod tests {
             finished_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn an_expired_lease_becomes_a_terminal_failure() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-op-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("admin-operation.json");
+        let mut operation = operation(AdminPhase::Applying, None);
+        operation.started_at = 1_000;
+        AdminOperationStore::new(&path)
+            .write(&operation)
+            .expect("write");
+        let store = AdminOperationStore::new(&path);
+        assert!(
+            store
+                .active(1_000 + super::OPERATION_LEASE_SECS)
+                .expect("active")
+                .is_none()
+        );
+        let terminal = store.read(operation.id).expect("read").expect("operation");
+        assert_eq!(terminal.phase, AdminPhase::Failed);
+        assert!(terminal.error.is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

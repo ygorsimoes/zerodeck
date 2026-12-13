@@ -6,6 +6,7 @@ import { QamApp } from './app.ts';
 import { discoverVisibleContext, type QamContext } from './context.ts';
 import type { FilePickerRequest, FilePickerResult } from './file-picker.ts';
 import { createNativeQamAdapter, type NativeQamRenderer } from './native/adapter.ts';
+import { createQamVisibilityStore, type QamVisibilityStore } from './native/visibility-store.ts';
 import { createOverlaySurface } from './overlay.ts';
 import { defaultQamStatus, type QamStatus } from './status.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
@@ -51,6 +52,7 @@ export class QamHost {
   /** Active surface after `mount()`; `null` before mounting or after `unmount()`. */
   surface: QamSurfaceAdapter['surface'] | null = null;
   private statusValue: QamStatus = defaultQamStatus;
+  private nativeVisibility?: QamVisibilityStore;
 
   constructor(options: QamHostOptions) {
     this.options = options;
@@ -68,10 +70,13 @@ export class QamHost {
     let adapter: QamSurfaceAdapter;
     let alreadyMounted = false;
     if (this.options.nativeRenderer && this.options.nativeMode !== false) {
+      const visibility = createQamVisibilityStore();
+      this.nativeVisibility = visibility;
       const native = createNativeQamAdapter({
         renderer: this.options.nativeRenderer,
         panel: this.panel('native'),
         onTransition: (status) => this.setStatus(status),
+        onVisibility: (visible) => visibility.set(visible),
         onFailure: () => {
           if (this.adapter === native) this.showOverlay(context);
         },
@@ -152,6 +157,7 @@ export class QamHost {
         },
         surface,
         context: this.context,
+        nativeVisibility: surface === 'native' ? this.nativeVisibility : undefined,
         onVisibilityChange: (open) => this.panelVisibility(surface, open),
         openPicker: this.options.openPicker,
         confirm: this.options.confirm,
@@ -175,6 +181,7 @@ export class QamHost {
     previous?.unmount();
     this.adapter = overlay;
     this.surface = 'overlay';
+    this.nativeVisibility = undefined;
     this.setStatus({
       surface: 'overlay',
       phase: 'degraded',
@@ -193,6 +200,7 @@ export class QamHost {
     setSurfaceContext(null);
     this.adapter = undefined;
     this.surface = null;
+    this.nativeVisibility = undefined;
     this.mounted = false;
     this.setStatus(defaultQamStatus);
   }

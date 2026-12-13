@@ -70,7 +70,10 @@ pub struct PublicStatus {
     /// Installed host version, when the state records a host identity.
     #[serde(default)]
     pub installed_version: Option<String>,
-    /// Installed host digest, when the state records a host identity.
+    /// Build identity of the confirmed runtime generation.
+    #[serde(default)]
+    pub installed_build_id: Option<String>,
+    /// Confirmed runtime generation digest.
     #[serde(default)]
     pub installed_digest: Option<String>,
     /// Persisted follow channel, when the confirmed selection is not pinned or unknown.
@@ -110,8 +113,9 @@ impl PublicStatus {
             current: None,
             last_confirmed: state.confirmed_generation().cloned(),
             rollback: state.rollback_target.clone(),
-            installed_version: state.host.as_ref().map(|host| host.version.to_string()),
-            installed_digest: state.host.as_ref().map(|host| host.digest.to_string()),
+            installed_version: None,
+            installed_build_id: None,
+            installed_digest: None,
             selected_channel: state.confirmed.as_ref().and_then(|confirmed| {
                 match &confirmed.selection {
                     Selection::Follow(channel) => Some(channel.as_str().to_owned()),
@@ -203,6 +207,11 @@ pub fn write_best_effort(state_path: &Path, state: &UpdateState) {
     if let Some(root) = state_path.parent().and_then(Path::parent) {
         status.current = read_current(root);
         status.update = read_public_update(root);
+        if let Some(identity) = read_installed_identity(root, state) {
+            status.installed_version = Some(identity.0);
+            status.installed_build_id = Some(identity.1);
+            status.installed_digest = Some(identity.2);
+        }
     }
     if let Err(error) = write_status(&status, &public_path(state_path)) {
         eprintln!("zerodeckctl: warning: public status could not be written: {error}");
@@ -220,6 +229,21 @@ pub fn refresh_from_root(root: &Path) {
     {
         write_best_effort(&state_path, &state);
     }
+}
+
+/// Reads the confirmed generation's version, build id and digest.
+///
+/// The host transaction identity is intentionally not used here: a managed update can replace the
+/// runtime generation while the controller/host bundle stays unchanged.
+fn read_installed_identity(root: &Path, state: &UpdateState) -> Option<(String, String, String)> {
+    let confirmed = state.confirmed.as_ref()?;
+    let store = crate::GenerationStore::open_existing(root).ok()?;
+    let layout = store.verify_generation(&confirmed.generation).ok()?;
+    Some((
+        layout.release().version().to_string(),
+        layout.release().build_id().to_owned(),
+        confirmed.generation.to_string(),
+    ))
 }
 
 /// Reads the active reference without exposing any other private state.
@@ -364,6 +388,50 @@ mod tests {
             zerodeck_protocol::update::UpdateOutcome::UpToDate
         );
         assert_eq!(update.available_version, None);
+    }
+
+    #[test]
+    fn the_public_snapshot_reports_the_confirmed_generation_not_the_host() {
+        let root = TempRoot::new();
+        let generation = crate::GenerationId::new("a".repeat(64)).expect("generation");
+        let store = crate::GenerationStore::new(&root.0).expect("store");
+        let generation_root = root.0.join("generations").join(generation.to_string());
+        std::fs::create_dir_all(generation_root.join("bin")).expect("bin");
+        std::fs::create_dir_all(generation_root.join("python")).expect("python");
+        std::fs::create_dir_all(generation_root.join("frontend")).expect("frontend");
+        let binary = generation_root.join("bin/zerodeckd");
+        std::fs::write(&binary, b"#!/bin/sh\n").expect("binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+        }
+        std::fs::write(
+            generation_root.join("release.json"),
+            br#"{"schema":1,"build_id":"generation-build","version":"0.1.9"}"#,
+        )
+        .expect("release");
+        drop(store);
+        let mut state = UpdateState::new();
+        state.set_confirmed(generation.clone(), crate::Selection::Unknown, 1);
+        state.host = Some(crate::HostIdentity {
+            version: semver::Version::new(0, 1, 8),
+            digest: crate::GenerationId::new("b".repeat(64)).expect("host digest"),
+            units_digest: "units".to_owned(),
+            min_controller: semver::Version::new(0, 1, 0),
+        });
+        write_best_effort(&root.0.join("state").join("update.json"), &state);
+        let status = read_status(&root.0).expect("read").expect("status");
+        assert_eq!(status.installed_version.as_deref(), Some("0.1.9"));
+        assert_eq!(
+            status.installed_build_id.as_deref(),
+            Some("generation-build")
+        );
+        assert_eq!(
+            status.installed_digest.as_deref(),
+            Some(generation.as_str())
+        );
     }
 
     #[test]

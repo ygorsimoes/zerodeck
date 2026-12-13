@@ -5,7 +5,7 @@ import { DiagnosticsPanel } from './diagnostics/panel.ts';
 import type { QamSurface } from './native.ts';
 import { renderPlugins } from './plugins/panel.ts';
 import { SystemPanel } from './system/panel.ts';
-import type { AdminOperation, SystemStatus } from './system/types.ts';
+import type { AdminOperation, AdminPlan, ReleaseTarget, SystemStatus } from './system/types.ts';
 
 /** Render variant: the native tab has no page overlay positioning or floating toggle. */
 export type QamVariant = 'native' | 'overlay';
@@ -108,12 +108,16 @@ export interface QamViewProps {
   /** Typed administration status for the ZeroDeck area. */
   systemStatus?: SystemStatus | null;
   systemOperation?: AdminOperation | null;
+  systemPlan?: AdminPlan | null;
   systemPlanId?: string | null;
+  systemAuthorization?: string | null;
   systemBusy?: boolean;
   onSystemCheck?: () => void;
   onSystemPlanUpgrade?: () => void;
   onSystemApply?: () => void;
   onSystemCancel?: () => void;
+  onSystemSwitch?: (target: ReleaseTarget) => void;
+  onSystemRollback?: () => void;
   onSystemUninstall?: () => void;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
@@ -304,12 +308,17 @@ function renderSystem(props: QamViewProps): ReactNode {
     createElement(SystemPanel, {
       status: props.systemStatus,
       operation: props.systemOperation,
+      plan: props.systemPlan,
       planId: props.systemPlanId,
+      authorizationCommand: props.systemAuthorization,
+      error: props.actionError,
       busy: props.systemBusy,
       onCheck: props.onSystemCheck,
       onPlanUpgrade: props.onSystemPlanUpgrade,
       onApply: props.onSystemApply,
       onCancel: props.onSystemCancel,
+      onSwitch: props.onSystemSwitch,
+      onRollback: props.onSystemRollback,
       onUninstall: props.onSystemUninstall,
     }),
     createElement(

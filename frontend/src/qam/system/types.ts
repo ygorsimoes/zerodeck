@@ -61,6 +61,7 @@ export interface PlannedTarget {
   version: string;
   channel?: string | null;
   digest?: string | null;
+  host_digest?: string | null;
   preview?: PreviewIdentity | null;
 }
 
@@ -72,9 +73,11 @@ export interface AdminPlan {
   from?: InstalledIdentity | null;
   target?: PlannedTarget | null;
   source_generation?: string | null;
+  source_anchor?: string | null;
   authorization: AdminAuthorization;
   created_at: number;
   expires_at: number;
+  authorized_at?: number | null;
   consumed: boolean;
 }
 
@@ -100,6 +103,7 @@ export interface SystemStatus {
   pinned: boolean;
   preview?: PreviewIdentity | null;
   operation?: AdminOperation | null;
+  pending_plan?: AdminPlan | null;
   qam: QamStatus;
   admin_authorization: AdminAuthorization;
   capabilities: string[];

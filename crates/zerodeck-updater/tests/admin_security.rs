@@ -30,6 +30,7 @@ fn plan(created_at: u64, expires_at: u64, authorization: AdminAuthorization) -> 
         from: None,
         target: None,
         source_generation: None,
+        source_anchor: None,
         authorization,
         created_at,
         expires_at,

@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zerodeck_protocol::{AdminAuthorization, AdminOperation, AdminPhase, AdminPlan};
 
 use crate::UpdateError;
-use crate::admin::check::check_updates;
+use crate::admin::check::{check_updates, installed_identity};
 use crate::admin::{AdminOperationStore, AdminPlanStore};
 use crate::state::StateStore;
 
@@ -31,8 +31,15 @@ pub fn prepare_apply(
     require_authorization: bool,
 ) -> Result<AdminPlan, UpdateError> {
     let state = state_store(root);
+    let now = unix_now();
+    if AdminOperationStore::for_state(&state)
+        .active(now)?
+        .is_some()
+    {
+        return Err(UpdateError::RequestPending);
+    }
     let plans = AdminPlanStore::for_state(&state);
-    plans.claim(plan_id, unix_now(), require_authorization, |plan| {
+    plans.claim(plan_id, now, require_authorization, |plan| {
         validate_plan_target(root, plan)
     })
 }
@@ -45,19 +52,17 @@ fn validate_plan_target(root: &Path, plan: &AdminPlan) -> Result<(), UpdateError
     }
     let state = state_store(root).read_optional()?.unwrap_or_default();
     if let Some(from) = &plan.from {
-        let Some(host) = &state.host else {
-            return Err(UpdateError::InvalidApplyRequest(
-                "the installed identity changed after the plan was created".to_owned(),
-            ));
-        };
-        if host.version.to_string() != from.version
-            || from
-                .digest
-                .as_deref()
-                .is_some_and(|digest| digest != host.digest.as_str())
+        let active = installed_identity(root, &state)?.ok_or_else(|| {
+            UpdateError::InvalidApplyRequest(
+                "the confirmed generation disappeared after the plan was created".to_owned(),
+            )
+        })?;
+        if active.version != from.version
+            || active.build_id != from.build_id
+            || active.digest != from.digest
         {
             return Err(UpdateError::InvalidApplyRequest(
-                "the installed identity changed after the plan was created".to_owned(),
+                "the confirmed generation changed after the plan was created".to_owned(),
             ));
         }
     }
@@ -73,6 +78,18 @@ fn validate_plan_target(root: &Path, plan: &AdminPlan) -> Result<(), UpdateError
         if actual.as_deref() != Some(source.as_str()) {
             return Err(UpdateError::InvalidApplyRequest(
                 "the rollback source changed after the plan was created".to_owned(),
+            ));
+        }
+    }
+    if let Some(anchor) = &plan.source_anchor {
+        let actual = state
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.anchor.as_ref())
+            .map(|anchor| anchor.generation.to_string());
+        if actual.as_deref() != Some(anchor.as_str()) {
+            return Err(UpdateError::InvalidApplyRequest(
+                "the preview anchor changed after the plan was created".to_owned(),
             ));
         }
     }
@@ -100,6 +117,31 @@ fn validate_plan_target(root: &Path, plan: &AdminPlan) -> Result<(), UpdateError
         }
     }
     Ok(())
+}
+
+/// Chooses where a terminal operation record belongs.
+///
+/// An uninstall moves the root; writing to the old path would recreate the installation directory
+/// through `atomic_write_mode`. The retained tree is the only safe audit location, and a no-op
+/// uninstall has no directory left to write to.
+#[must_use]
+pub fn terminal_operation_path(
+    root: &Path,
+    plan: &AdminPlan,
+    retained: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    if plan.action == zerodeck_protocol::AdminAction::Uninstall {
+        if let Some(retained) = retained {
+            return Some(retained.join("state/admin-operation.json"));
+        }
+        // A failed uninstall that never reached the move can still record its result. A successful
+        // one has no state directory left, so this never recreates the installation root.
+        return root
+            .join("state")
+            .is_dir()
+            .then(|| root.join("state/admin-operation.json"));
+    }
+    Some(root.join("state/admin-operation.json"))
 }
 
 /// Creates the persisted operation record for a plan.
@@ -140,6 +182,7 @@ mod tests {
             from: None,
             target: None,
             source_generation: None,
+            source_anchor: None,
             authorization,
             created_at: now,
             expires_at: now + 300,
@@ -198,9 +241,11 @@ mod tests {
                 version: "0.3.0".to_owned(),
                 channel: Some("stable".to_owned()),
                 digest: Some("b".repeat(64)),
+                host_digest: None,
                 preview: None,
             }),
             source_generation: None,
+            source_anchor: None,
             authorization: AdminAuthorization::CliOnly,
             created_at: now,
             expires_at: now + 300,
@@ -211,6 +256,21 @@ mod tests {
         store.write(&plan).expect("write");
         assert!(prepare_apply(&dir, plan.id, true).is_err());
         assert!(store.read_valid(now).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_uninstall_never_writes_into_the_removed_root() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-apply-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("state")).expect("state");
+        let plan = write_plan(&dir, AdminAuthorization::CliOnly);
+        let retained = dir.join("retained");
+        assert_eq!(
+            terminal_operation_path(&dir, &plan, Some(&retained)),
+            Some(retained.join("state/admin-operation.json"))
+        );
+        std::fs::remove_dir_all(dir.join("state")).expect("remove state");
+        assert_eq!(terminal_operation_path(&dir, &plan, None), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

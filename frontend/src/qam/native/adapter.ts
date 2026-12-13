@@ -16,6 +16,7 @@ export interface NativeQamAdapterOptions {
   guard?: QamGuard;
   onFailure?: (reason: string) => void;
   onTransition?: (status: QamStatus) => void;
+  onVisibility?: (visible: boolean) => void;
 }
 
 export interface NativeQamAdapter extends QamSurfaceAdapter {
@@ -60,6 +61,7 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
   const tab = createZeroDeckTab({
     content: options.panel(),
     onVisibility: (visible) => {
+      options.onVisibility?.(visible);
       transition({
         surface: 'native',
         phase: 'ready',

@@ -391,8 +391,16 @@ impl CefMachine {
         if healthy {
             self.phase = Phase::Active;
             self.qam_ready = self.qam.mounted || confirmation.qam_ready;
-            self.reason = None;
-            self.reason_code = None;
+            let waiting_for_native =
+                self.qam.phase == QamPhase::Prepared && !self.qam.registered && !self.qam.mounted;
+            if waiting_for_native {
+                self.reason =
+                    Some("native patch installed; waiting for Steam to render the tab".to_owned());
+                self.reason_code = Some(CefReasonCode::WaitingForQamMount);
+            } else {
+                self.reason = None;
+                self.reason_code = None;
+            }
             self.confirm_deadline = None;
             if self.client.runtime != "ready" {
                 "ready".clone_into(&mut self.client.runtime);
@@ -1456,6 +1464,7 @@ mod tests {
         assert_eq!(status.state, Phase::Active.as_str());
         assert_eq!(status.qam.phase, QamPhase::Prepared);
         assert!(!status.qam_ready);
+        assert_eq!(status.reason_code.as_deref(), Some("waiting_for_qam_mount"));
         assert_ne!(status.state, Phase::SafeMode.as_str());
     }
 

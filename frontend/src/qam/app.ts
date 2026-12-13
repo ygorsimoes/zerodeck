@@ -5,10 +5,17 @@ import type { WSRouter } from '../wsrouter.ts';
 import type { QamContext } from './context.ts';
 import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
 import { focusFirst, handleGamepadKey, restoreFocus } from './focus.ts';
+import type { QamVisibilityStore } from './native/visibility-store.ts';
 import type { QamSurface } from './native.ts';
 import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
 import { SystemApi } from './system/api.ts';
-import type { AdminOperation, SystemStatus } from './system/types.ts';
+import type {
+  AdminAction,
+  AdminOperation,
+  AdminPlan,
+  ReleaseTarget,
+  SystemStatus,
+} from './system/types.ts';
 import {
   type QamHealthEntry,
   type QamInstalledInfo,
@@ -38,6 +45,8 @@ export interface QamAppProps {
   context?: QamContext;
   /** Reports whether the panel content is open; the host turns this into structured readiness. */
   onVisibilityChange?: (open: boolean) => void;
+  /** Steam-owned native tab visibility. Absent for the overlay. */
+  nativeVisibility?: QamVisibilityStore;
 }
 
 interface CefSnapshot {
@@ -94,7 +103,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [busy, setBusy] = useState<string | undefined>();
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [systemOperation, setSystemOperation] = useState<AdminOperation | null>(null);
+  const [systemPlan, setSystemPlan] = useState<AdminPlan | null>(null);
   const [systemPlanId, setSystemPlanId] = useState<string | undefined>();
+  const [systemAuthorization, setSystemAuthorization] = useState<string | null>(null);
   const [systemBusy, setSystemBusy] = useState(false);
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
@@ -110,6 +121,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   useEffect(() => {
     props.onReady?.();
   }, [props.onReady]);
+
+  useEffect(() => {
+    const visibility = props.nativeVisibility;
+    if (!visibility) return;
+    const apply = (visible: boolean) => setOpen(visible);
+    apply(visibility.get());
+    return visibility.subscribe(apply);
+  }, [props.nativeVisibility]);
 
   const captureOpener = useCallback(() => {
     const active = viewDocument.activeElement;
@@ -138,9 +157,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   useEffect(() => {
     const onToggle = () => togglePanel();
-    const onBack = () => closePanel();
+    const onBack = () => {
+      if (open) closePanel();
+    };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (context && handleGamepadKey(event, context)) return;
+      if (context && handleGamepadKey(event, context, open)) return;
       if (event.key === 'Escape' && open) closePanel();
     };
     viewWindow.addEventListener('zerodeck:qam-toggle', onToggle);
@@ -223,6 +244,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
             : null,
         );
         setSystemOperation(system?.operation ?? null);
+        if (system?.pending_plan) {
+          setSystemPlan(system.pending_plan);
+          setSystemPlanId(system.pending_plan.id);
+        } else if (system?.operation) {
+          setSystemPlan(null);
+          setSystemPlanId(undefined);
+          setSystemAuthorization(null);
+        }
       } finally {
         inFlight = false;
       }
@@ -350,31 +379,51 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const authorizePlan = async (planId: string): Promise<boolean> => {
     try {
       await systemApi.authorize(planId);
+      setSystemAuthorization(null);
       return true;
     } catch (err: unknown) {
       if (!authorizationRequired(err)) throw err;
       // The page can never approve its own privileged action. Show the exact external command
       // and leave the plan ready for a retry after the operator runs it.
-      setActionError({ name: 'system', message: describeActionError(err) });
+      const message = describeActionError(err);
+      setSystemAuthorization(message);
+      setActionError({ name: 'system', message });
       return false;
     }
   };
 
-  const systemPlanUpgrade = async () => {
+  const prepareSystemPlan = async (action: AdminAction) => {
     setSystemBusy(true);
     setActionError(null);
+    setSystemAuthorization(null);
     try {
-      const plan = await systemApi.plan({ kind: 'upgrade' });
+      const plan = await systemApi.plan(action);
+      setSystemPlan(plan);
       setSystemPlanId(plan.id);
       setSystemOperation(null);
       if (!(await authorizePlan(plan.id))) return;
       const operation = await systemApi.apply(plan.id);
       setSystemOperation(operation);
+      setSystemPlan(null);
+      setSystemPlanId(undefined);
+      setSystemAuthorization(null);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
       setSystemBusy(false);
     }
+  };
+
+  const systemPlanUpgrade = async () => {
+    await prepareSystemPlan({ kind: 'upgrade' });
+  };
+
+  const systemSwitch = async (target: ReleaseTarget) => {
+    await prepareSystemPlan({ kind: 'switch', target });
+  };
+
+  const systemRollback = async () => {
+    await prepareSystemPlan({ kind: 'rollback' });
   };
 
   const systemApply = async () => {
@@ -385,6 +434,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (!(await authorizePlan(systemPlanId))) return;
       const operation = await systemApi.apply(systemPlanId);
       setSystemOperation(operation);
+      setSystemPlan(null);
+      setSystemPlanId(undefined);
+      setSystemAuthorization(null);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
     } finally {
@@ -399,7 +451,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     try {
       const result = await systemApi.cancel(systemPlanId);
       if (result.cancelled) {
+        setSystemPlan(null);
         setSystemPlanId(undefined);
+        setSystemAuthorization(null);
         setSystemOperation(null);
       }
     } catch (err: unknown) {
@@ -410,20 +464,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   };
 
   const systemUninstall = async () => {
-    setSystemBusy(true);
-    setActionError(null);
-    try {
-      const plan = await systemApi.plan({ kind: 'uninstall' });
-      setSystemPlanId(plan.id);
-      setSystemOperation(null);
-      if (!(await authorizePlan(plan.id))) return;
-      const operation = await systemApi.uninstall(plan.id);
-      setSystemOperation(operation);
-    } catch (err: unknown) {
-      setActionError({ name: 'system', message: describeActionError(err) });
-    } finally {
-      setSystemBusy(false);
-    }
+    await prepareSystemPlan({ kind: 'uninstall' });
   };
 
   const installLocal = async () => {
@@ -489,7 +530,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     installed,
     systemStatus,
     systemOperation,
+    systemPlan,
     systemPlanId,
+    systemAuthorization,
     systemBusy,
     onSystemCheck: () => {
       void systemCheck();
@@ -499,6 +542,12 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     },
     onSystemApply: () => {
       void systemApply();
+    },
+    onSystemSwitch: (target) => {
+      void systemSwitch(target);
+    },
+    onSystemRollback: () => {
+      void systemRollback();
     },
     onSystemCancel: () => {
       void systemCancel();

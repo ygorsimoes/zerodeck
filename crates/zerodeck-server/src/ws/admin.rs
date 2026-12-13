@@ -177,6 +177,7 @@ mod tests {
                     pinned: false,
                     preview: None,
                     operation: None,
+                    pending_plan: None,
                     qam: QamStatus::default(),
                     admin_authorization: AdminAuthorization::CliOnly,
                     capabilities: vec!["qam-status-v2".to_owned()],

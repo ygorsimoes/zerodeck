@@ -21,7 +21,17 @@ export function restoreFocus(previous: HTMLElement | null, context: QamContext):
  * Handles the keys Steam routes to the page. Spatial navigation remains Steam's responsibility;
  * this only implements activation and the back action.
  */
-export function handleGamepadKey(event: KeyboardEvent, context: QamContext): boolean {
+export function handleGamepadKey(
+  event: KeyboardEvent,
+  context: QamContext,
+  active = true,
+): boolean {
+  if (!active) return false;
+  const panel = context.document.getElementById('zerodeck-qam-panel');
+  const focused = context.document.activeElement as HTMLElement | null;
+  // Never intercept Steam's own navigation while the ZeroDeck panel is closed, unfocused or the
+  // event belongs to a sibling document region.
+  if (!panel || !focused || !panel.contains(focused)) return false;
   if (event.key === 'Escape') {
     event.preventDefault();
     const CustomEventCtor =
@@ -31,12 +41,11 @@ export function handleGamepadKey(event: KeyboardEvent, context: QamContext): boo
     return true;
   }
   if (event.key === 'Enter' || event.key === ' ') {
-    const active = context.document.activeElement as HTMLElement | null;
-    if (active && active !== context.document.body) {
-      event.preventDefault();
-      active.click();
-      return true;
-    }
+    const tag = focused.tagName?.toLowerCase() ?? '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return false;
+    event.preventDefault();
+    focused.click();
+    return true;
   }
   return false;
 }

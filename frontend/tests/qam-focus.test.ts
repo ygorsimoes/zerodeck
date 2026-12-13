@@ -9,10 +9,17 @@ function fakeContext(): {
   dispatched: string[];
   focused: () => HTMLElement | null;
 } {
-  const active: HTMLElement | null = null;
+  const active = {
+    tagName: 'BUTTON',
+    click: () => {},
+  } as unknown as HTMLElement;
+  const panel = {
+    contains: (node: unknown) => node === document.activeElement,
+  };
   const document = {
-    activeElement: null as HTMLElement | null,
+    activeElement: active as HTMLElement | null,
     querySelector: (_selector: string) => null,
+    getElementById: (_id: string) => panel,
     body: {},
   };
   const window = {
@@ -76,6 +83,7 @@ test('Escape dispatches the native back event and prevents default', () => {
 test('Enter activates the focused control', () => {
   let clicked = false;
   const active = {
+    tagName: 'BUTTON',
     click: () => {
       clicked = true;
     },
@@ -95,4 +103,46 @@ test('Enter activates the focused control', () => {
   assert.equal(handled, true);
   assert.equal(prevented, true);
   assert.equal(clicked, true);
+});
+
+test('a closed or unfocused QAM does not intercept keys', () => {
+  const { context } = fakeContext();
+  let prevented = false;
+  assert.equal(
+    handleGamepadKey(
+      {
+        key: 'Escape',
+        preventDefault: () => {
+          prevented = true;
+        },
+      } as KeyboardEvent,
+      context,
+      false,
+    ),
+    false,
+  );
+  assert.equal(prevented, false);
+  (context.document as unknown as { activeElement: HTMLElement | null }).activeElement = null;
+  assert.equal(
+    handleGamepadKey(
+      {
+        key: 'Escape',
+        preventDefault: () => {
+          prevented = true;
+        },
+      } as KeyboardEvent,
+      context,
+    ),
+    false,
+  );
+});
+
+test('Enter is not stolen from a focused input', () => {
+  const { context } = fakeContext();
+  const input = { tagName: 'INPUT', click: () => {} } as unknown as HTMLElement;
+  (context.document as unknown as { activeElement: HTMLElement }).activeElement = input;
+  assert.equal(
+    handleGamepadKey({ key: 'Enter', preventDefault: () => {} } as KeyboardEvent, context),
+    false,
+  );
 });

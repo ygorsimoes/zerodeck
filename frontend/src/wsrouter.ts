@@ -240,6 +240,15 @@ export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'loader/uninstall_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'zerodeck/cef/confirm': 15_000,
   'zerodeck/cef/heartbeat': 10_000,
+  // The controller may run a signed check, fetch a preview descriptor or wait for the root
+  // oneshot to record its operation. Keep the page deadline above those budgets.
+  'zerodeck/system/status': 15_000,
+  'zerodeck/system/check': 180_000,
+  'zerodeck/system/plan': 120_000,
+  'zerodeck/system/apply': 30_000,
+  'zerodeck/system/cancel': 30_000,
+  'zerodeck/system/operation': 15_000,
+  'zerodeck/system/uninstall': 30_000,
 };
 
 export class WSRouter {

@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { createZeroDeckTab } from '../src/qam/native/tab.ts';
 import { reportVisibility } from '../src/qam/native/visibility.ts';
+import { createQamVisibilityStore } from '../src/qam/native/visibility-store.ts';
 
 test('reportVisibility calls the tab setter and the callback once', () => {
   const seen: boolean[] = [];
@@ -15,4 +16,18 @@ test('reportVisibility calls the tab setter and the callback once', () => {
 test('a tab without a setter is harmless', () => {
   const tab = createZeroDeckTab({});
   assert.doesNotThrow(() => reportVisibility(tab, true));
+});
+
+test('the visibility store publishes only real changes', () => {
+  const store = createQamVisibilityStore();
+  const seen: boolean[] = [];
+  const unsubscribe = store.subscribe((visible) => seen.push(visible));
+  store.set(true);
+  store.set(false);
+  store.set(false);
+  assert.deepEqual(seen, [false]);
+  assert.equal(store.get(), false);
+  unsubscribe();
+  store.set(true);
+  assert.deepEqual(seen, [false]);
 });

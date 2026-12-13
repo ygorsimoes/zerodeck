@@ -12,6 +12,10 @@ use zerodeck_protocol::{
 };
 use zerodeck_server::{AdminBackend, AdminError, AdminFuture};
 
+/// Must match `zerodeck_updater::admin::operation::OPERATION_LEASE_SECS`; the daemon cannot depend
+/// on the updater crate, so the persisted lease is the shared contract.
+const OPERATION_LEASE_SECS: u64 = 900;
+
 /// Root-owned controller invoked with fixed, typed subcommands. It never receives shell text.
 #[derive(Debug, Clone)]
 pub struct ControllerAdmin {
@@ -186,13 +190,26 @@ impl ControllerAdmin {
 fn pending_phase(public: &serde_json::Value) -> Option<AdminPhase> {
     match public["pending"]["phase"].as_str()? {
         "prepared" => Some(AdminPhase::Downloading),
-        "journaled" | "committing" | "stopped" | "switched" => Some(AdminPhase::Applying),
+        // A revert is still work in progress; success is only `confirmed` or the terminal store.
+        "journaled" | "committing" | "stopped" | "switched" | "reverting" => {
+            Some(AdminPhase::Applying)
+        }
         "verifying" => Some(AdminPhase::Reconnecting),
         "confirmed" => Some(AdminPhase::Succeeded),
-        "reverting" => Some(AdminPhase::RolledBack),
         "failed" => Some(AdminPhase::Failed),
         _ => None,
     }
+}
+
+fn operation_active(phase: AdminPhase) -> bool {
+    matches!(
+        phase,
+        AdminPhase::Checking
+            | AdminPhase::Downloading
+            | AdminPhase::Verifying
+            | AdminPhase::Applying
+            | AdminPhase::Reconnecting
+    )
 }
 
 fn unix_now() -> u64 {
@@ -275,9 +292,10 @@ impl AdminBackend for ControllerAdmin {
                 .as_ref()
                 .and_then(|value| value["installed_digest"].as_str())
                 .map(str::to_owned);
-            let installed_build = installed_digest
-                .clone()
-                .unwrap_or_else(|| self.build_id.clone());
+            let installed_build = public
+                .as_ref()
+                .and_then(|value| value["installed_build_id"].as_str())
+                .map_or_else(|| self.build_id.clone(), str::to_owned);
             let selected_channel = public
                 .as_ref()
                 .and_then(|value| value["selected_channel"].as_str())
@@ -288,11 +306,23 @@ impl AdminBackend for ControllerAdmin {
                     version: update["available_version"].as_str()?.to_owned(),
                     channel: update["channel"].as_str().map(str::to_owned),
                     digest: update["available_digest"].as_str().map(str::to_owned),
+                    host_digest: None,
                     preview: None,
                 })
             });
+            let now = unix_now();
             let mut operation = self.read_operation_optional();
             if let Some(current) = &mut operation
+                && operation_active(current.phase)
+                && current.started_at.saturating_add(OPERATION_LEASE_SECS) <= now
+            {
+                current.phase = AdminPhase::Failed;
+                current.finished_at = Some(now);
+                current.error = Some(
+                    "the administrative operation lease expired before a terminal result"
+                        .to_owned(),
+                );
+            } else if let Some(current) = &mut operation
                 && current.phase == AdminPhase::Applying
                 && let Some(public) = &public
                 && let Some(phase) = pending_phase(public)
@@ -329,6 +359,7 @@ impl AdminBackend for ControllerAdmin {
                     .unwrap_or(false),
                 preview,
                 operation,
+                pending_plan: self.read_plan_optional().filter(|plan| !plan.consumed),
                 qam: QamStatus::default(),
                 admin_authorization: detect_authorization(),
                 capabilities: vec!["qam-status-v2".to_owned(), "qam-admin-v1".to_owned()],
@@ -408,11 +439,6 @@ impl AdminBackend for ControllerAdmin {
                     "the requested plan is no longer the stored plan".to_owned(),
                 ));
             }
-            if plan.action == AdminAction::Uninstall {
-                return Err(AdminError::Rejected(
-                    "use the uninstall route for an uninstall plan".to_owned(),
-                ));
-            }
             self.start_admin_unit(plan_id).await?;
             self.await_operation(plan_id).await
         })
@@ -435,23 +461,7 @@ impl AdminBackend for ControllerAdmin {
     }
 
     fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
-        Box::pin(async move {
-            let _guard = self.exclusive().await;
-            let plan = self
-                .read_plan_optional()
-                .ok_or_else(|| AdminError::Rejected("no admin plan is stored".to_owned()))?;
-            if plan.id != plan_id {
-                return Err(AdminError::Rejected(
-                    "the requested plan is no longer the stored plan".to_owned(),
-                ));
-            }
-            if plan.action != AdminAction::Uninstall {
-                return Err(AdminError::Rejected(
-                    "the stored plan is not an uninstall plan".to_owned(),
-                ));
-            }
-            self.start_admin_unit(plan_id).await?;
-            self.await_operation(plan_id).await
-        })
+        // Compatibility alias. The plan itself is the authority for the action.
+        self.apply(plan_id)
     }
 }

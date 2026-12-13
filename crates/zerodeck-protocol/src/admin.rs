@@ -124,6 +124,9 @@ pub struct PlannedTarget {
     /// Managed archive digest.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Privileged host/controller archive digest, when the target replaces it.
+    #[serde(default)]
+    pub host_digest: Option<String>,
     /// Preview identity, when the target is a preview.
     #[serde(default)]
     pub preview: Option<PreviewIdentity>,
@@ -160,6 +163,9 @@ pub struct AdminPlan {
     /// Generation observed as the rollback/preview source when the plan was created.
     #[serde(default)]
     pub source_generation: Option<String>,
+    /// Anchor generation restored when leaving a full preview.
+    #[serde(default)]
+    pub source_anchor: Option<String>,
     /// Effective authorization mechanism.
     pub authorization: AdminAuthorization,
     /// Unix seconds at which the plan was created.
@@ -239,6 +245,9 @@ pub struct SystemStatus {
     /// Last or current operation.
     #[serde(default)]
     pub operation: Option<AdminOperation>,
+    /// Unconsumed plan that can be resumed after a frontend reinjection.
+    #[serde(default)]
+    pub pending_plan: Option<AdminPlan>,
     /// Effective QAM lifecycle.
     pub qam: QamStatus,
     /// Effective administrative authorization.
@@ -275,6 +284,9 @@ pub enum AdminValidationError {
     /// A rollback plan has no bound source generation.
     #[error("admin rollback plan has no source generation")]
     MissingSource,
+    /// An action carries a source anchor it cannot use.
+    #[error("admin action must not carry a source anchor")]
+    UnexpectedSource,
     /// A channel is not part of the closed set.
     #[error("unsupported channel: {0}")]
     Channel(String),
@@ -337,8 +349,16 @@ pub fn validate_admin_plan(plan: &AdminPlan, now: u64) -> Result<(), AdminValida
         AdminAction::Rollback if plan.source_generation.is_none() => {
             Err(AdminValidationError::MissingSource)
         }
-        AdminAction::Uninstall if plan.target.is_some() || plan.source_generation.is_some() => {
+        AdminAction::Uninstall
+            if plan.target.is_some()
+                || plan.source_generation.is_some()
+                || plan.source_anchor.is_some() =>
+        {
             Err(AdminValidationError::UnexpectedTarget)
+        }
+        AdminAction::Rollback | AdminAction::Uninstall => Ok(()),
+        _ if plan.source_generation.is_some() || plan.source_anchor.is_some() => {
+            Err(AdminValidationError::UnexpectedSource)
         }
         _ => Ok(()),
     }
@@ -361,9 +381,11 @@ mod tests {
                 version: "0.2.0".to_owned(),
                 channel: Some("stable".to_owned()),
                 digest: Some("a".repeat(64)),
+                host_digest: None,
                 preview: None,
             }),
             source_generation: None,
+            source_anchor: None,
             authorization: AdminAuthorization::CliOnly,
             created_at,
             expires_at,

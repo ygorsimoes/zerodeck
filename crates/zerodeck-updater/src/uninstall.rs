@@ -50,6 +50,7 @@ pub struct UninstallPlan {
     pub sidecar: PathBuf,
     pub systemd_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub polkit_policy: PathBuf,
     pub keep_list: PathBuf,
     pub homebrew: PathBuf,
     pub systemctl: PathBuf,
@@ -189,9 +190,14 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         }
     }
 
+    let polkit_policy = config_dir
+        .parent()
+        .unwrap_or(&config_dir)
+        .join("polkit-1/actions/com.zerodeck.admin.policy");
     for (label, path) in [
         ("configuration directory", &config_dir),
         ("atomic-update keep-list", &keep_list),
+        ("Polkit policy", &polkit_policy),
         ("systemd directory", &systemd_dir),
     ] {
         if overlaps(path, &homebrew) {
@@ -221,7 +227,7 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         .map(|unit| systemd_dir.join(format!("{unit}.d")))
         .collect();
     let has_units = units.iter().any(|unit| unit.exists());
-    let has_config = config_dir.exists() || keep_list.exists();
+    let has_config = config_dir.exists() || keep_list.exists() || polkit_policy.exists();
     let sidecar = sidecar_path(&options.root);
     if !root_exists && !has_units && !has_config {
         if sidecar.exists() {
@@ -251,6 +257,7 @@ pub fn plan_uninstall(options: &UninstallOptions) -> Result<Option<UninstallPlan
         sidecar,
         systemd_dir,
         config_dir,
+        polkit_policy,
         keep_list,
         homebrew,
         systemctl: options.systemctl.clone(),
@@ -432,6 +439,9 @@ fn execute_uninstall_with(
         remove_tree(directory)?;
     }
     let config_removed = remove_tree(&plan.config_dir)?;
+    // The Polkit action is host state, not QAM-only state. Remove it in the shared executor so the
+    // CLI and the QAM uninstall paths cannot diverge.
+    remove_file(&plan.polkit_policy)?;
     // A daemon-reload failure must not leave the units half-removed without telling the operator.
     runner.run(&plan.systemctl, &["daemon-reload"])?;
 
@@ -635,6 +645,12 @@ mod tests {
             fs::create_dir_all(dir.0.join("systemd").join(format!("{unit}.d"))).expect("drop-in");
         }
         fs::write(dir.0.join("config/trusted-root.json"), "{}").expect("config file");
+        fs::create_dir_all(dir.0.join("polkit-1/actions")).expect("polkit dir");
+        fs::write(
+            dir.0.join("polkit-1/actions/com.zerodeck.admin.policy"),
+            "<policyconfig/>",
+        )
+        .expect("polkit policy");
         fs::write(dir.0.join("keep-list.conf"), "").expect("keep list");
         fs::write(homebrew.join("plugin.py"), "print('keep')\n").expect("homebrew file");
         let options = options(&dir.0, &root, &homebrew);
@@ -700,6 +716,7 @@ mod tests {
         }
         assert!(!plan.config_dir.exists());
         assert!(!plan.keep_list.exists());
+        assert!(!plan.polkit_policy.exists(), "polkit policy remains");
         assert!(!plan.sidecar.exists());
         for directory in &plan.dropin_dirs {
             assert!(
@@ -803,6 +820,14 @@ mod tests {
         fs::remove_dir_all(&options.systemd_dir).expect("remove units");
         fs::remove_dir_all(&options.config_dir).expect("remove config");
         fs::remove_file(&options.keep_list).expect("remove keep list");
+        fs::remove_file(
+            options
+                .config_dir
+                .parent()
+                .expect("config parent")
+                .join("polkit-1/actions/com.zerodeck.admin.policy"),
+        )
+        .expect("remove polkit policy");
         let plan = plan_uninstall(&options).expect("plan");
         assert!(plan.is_none());
         assert!(!sidecar.exists());

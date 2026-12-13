@@ -21,17 +21,17 @@ use zerodeck_updater::{
     DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, HostInstallOptions,
     PreviewDescriptor, PreviewDescriptorExt, PreviewScope, QamMode, QamModeStore, RecoveryJournal,
     RecoveryMode, ReleaseIdentity, SelectionPolicy, StateStore, SystemCommandRunner,
-    SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions, UpdateError, UpgradeOutcome,
-    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
-    check_updates, confirm_bootstrap, create_backup, disable_marker, enable_marker,
-    enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
-    execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
-    mark_authorized, operation_for, plan_exact_install, plan_uninstall, plan_user_integration,
-    prepare_apply, prepare_bootstrap, record_failure_best_effort, record_operation,
-    record_selection_best_effort, recover, recover_before_boot, resolve_admin_plan,
-    resolve_explicit_plan, restore_backup, run_doctor, select_preview, stage_local_archive,
-    stage_release, verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
-    verify_preview_index, verify_ready,
+    SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions, UninstallOutcome,
+    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
+    bootstrap_generation, check_updates, confirm_bootstrap, create_backup, disable_marker,
+    enable_marker, enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel,
+    execute_uninstall, execute_user_integration, inspect_steam_prerequisite, install_host_with,
+    lock_for_uninstall, mark_authorized, operation_for, plan_exact_install, plan_uninstall,
+    plan_user_integration, prepare_apply, prepare_bootstrap, record_failure_best_effort,
+    record_operation, record_selection_best_effort, recover, recover_before_boot,
+    resolve_admin_plan, resolve_explicit_plan, restore_backup, run_doctor, select_preview,
+    stage_local_archive, stage_release, terminal_operation_path, verify_exact_descriptor_files,
+    verify_preview_archive, verify_preview_files, verify_preview_index, verify_ready,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -1363,7 +1363,11 @@ async fn run_switch_exact_inner(
     )?;
     if let Some(expected) = expected
         && (expected.version.trim_start_matches('v') != plan.version.to_string()
-            || expected.digest.as_deref() != Some(plan.managed.digest.as_str()))
+            || expected.digest.as_deref() != Some(plan.managed.digest.as_str())
+            || expected
+                .host_digest
+                .as_deref()
+                .is_some_and(|digest| digest != plan.manual.digest))
     {
         return Err(UpdateError::InvalidApplyRequest(
             "the signed exact release changed after the plan was created".to_owned(),
@@ -1536,6 +1540,72 @@ async fn fetch_preview_entry(
     Ok(entry)
 }
 
+async fn fetch_preview_target(
+    root: &Path,
+    pr: u64,
+    full: bool,
+    now: u64,
+) -> Result<zerodeck_protocol::PlannedTarget, UpdateError> {
+    let entry = fetch_preview_entry(root, pr, now).await?;
+    let mut host_digest = None;
+    if full || entry.scope == zerodeck_protocol::PreviewScope::Full {
+        let keys = preview_keys_path();
+        let target_base = zerodeck_updater::PreviewEnvironment::targets_url();
+        let base = format!("{}/{}/", target_base.trim_end_matches('/'), entry.tag);
+        let work = std::env::temp_dir().join(format!("zerodeck-preview-plan-{}", Uuid::new_v4()));
+        fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
+            path: work.clone(),
+            source,
+        })?;
+        let descriptor_path = work.join(&entry.descriptor);
+        let signature_path = work.join(&entry.descriptor_signature);
+        let result: Result<(), UpdateError> = async {
+            download_file(
+                &format!("{base}{}", entry.descriptor),
+                &descriptor_path,
+                1024 * 1024,
+            )
+            .await?;
+            download_file(
+                &format!("{base}{}", entry.descriptor_signature),
+                &signature_path,
+                64 * 1024,
+            )
+            .await?;
+            let descriptor = verify_preview_files(&descriptor_path, &signature_path, &keys, now)?;
+            if descriptor.pr != entry.pr
+                || descriptor.tested_sha != entry.tested_sha
+                || descriptor.digest != entry.digest
+                || descriptor.size != entry.size
+                || descriptor.scope != entry.scope
+            {
+                return Err(UpdateError::PreviewRejected(
+                    "signed index entry disagrees with the descriptor".to_owned(),
+                ));
+            }
+            let assets = descriptor.assets.as_ref().ok_or_else(|| {
+                UpdateError::PreviewRejected("full preview has no host asset set".to_owned())
+            })?;
+            host_digest = Some(assets.manual.digest.clone());
+            Ok(())
+        }
+        .await;
+        let _ = fs::remove_dir_all(&work);
+        result?;
+    }
+    Ok(zerodeck_protocol::PlannedTarget {
+        version: entry.tag,
+        channel: None,
+        digest: Some(entry.digest),
+        host_digest,
+        preview: Some(zerodeck_protocol::PreviewIdentity {
+            pr: entry.pr,
+            commit: entry.tested_sha,
+            scope: entry.scope,
+        }),
+    })
+}
+
 async fn run_switch_preview(
     root: &Path,
     pr: u64,
@@ -1574,11 +1644,15 @@ async fn run_switch_preview_expected(
         path: work.clone(),
         source,
     })?;
-    let result = switch_preview_inner(root, &entry, &keys, &work, start, full, now).await;
+    let result = switch_preview_inner(root, &entry, &keys, &work, start, full, now, expected).await;
     let _ = fs::remove_dir_all(&work);
     result
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one preview transaction needs the signed entry, keys, work dir, scope and expected target"
+)]
 async fn switch_preview_inner(
     root: &Path,
     entry: &zerodeck_protocol::PreviewIndexEntry,
@@ -1587,6 +1661,7 @@ async fn switch_preview_inner(
     start: bool,
     full: bool,
     now: u64,
+    expected: Option<&zerodeck_protocol::PlannedTarget>,
 ) -> Result<(), UpdateError> {
     let target_base = zerodeck_updater::PreviewEnvironment::targets_url();
     let base = format!("{}/{}/", target_base.trim_end_matches('/'), entry.tag);
@@ -1613,6 +1688,18 @@ async fn switch_preview_inner(
     {
         return Err(UpdateError::PreviewRejected(
             "signed index entry disagrees with the descriptor".to_owned(),
+        ));
+    }
+    if let Some(expected) = expected
+        && expected.host_digest.as_deref().is_some_and(|digest| {
+            descriptor
+                .assets
+                .as_ref()
+                .is_none_or(|assets| assets.manual.digest != digest)
+        })
+    {
+        return Err(UpdateError::InvalidApplyRequest(
+            "the preview host archive changed after the plan was created".to_owned(),
         ));
     }
     let managed = work.join(&entry.managed);
@@ -1859,13 +1946,14 @@ fn mark_preview_selection(root: &Path, descriptor: &PreviewDescriptor) -> Result
 }
 
 async fn run_switch_back(root: &Path, start: bool) -> Result<(), UpdateError> {
-    run_switch_back_expected(root, start, None).await
+    run_switch_back_expected(root, start, None, None).await
 }
 
 async fn run_switch_back_expected(
     root: &Path,
     start: bool,
     expected: Option<&str>,
+    expected_anchor: Option<&str>,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
     let persisted = state.read()?;
@@ -1881,6 +1969,18 @@ async fn run_switch_back_expected(
         if actual.as_deref() != Some(expected) {
             return Err(UpdateError::InvalidApplyRequest(
                 "the rollback source changed after the plan was created".to_owned(),
+            ));
+        }
+    }
+    if let Some(anchor) = expected_anchor {
+        let actual = persisted
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.anchor.as_ref())
+            .map(|anchor| anchor.generation.to_string());
+        if actual.as_deref() != Some(anchor) {
+            return Err(UpdateError::InvalidApplyRequest(
+                "the preview return anchor changed after the plan was created".to_owned(),
             ));
         }
     }
@@ -2529,6 +2629,15 @@ fn run_uninstall(
     options: &UninstallOptions,
     yes: bool,
 ) -> Result<(), UpdateError> {
+    run_uninstall_outcome(root, user_home, options, yes).map(|_| ())
+}
+
+fn run_uninstall_outcome(
+    root: &Path,
+    user_home: &Path,
+    options: &UninstallOptions,
+    yes: bool,
+) -> Result<Option<UninstallOutcome>, UpdateError> {
     if zerodeck_platform::current_process_identity().euid != 0 {
         return Err(UpdateError::UninstallRefused(
             "uninstall must run as root (use sudo)".to_owned(),
@@ -2538,7 +2647,7 @@ fn run_uninstall(
     let _guard = lock_for_uninstall(root)?;
     let Some(plan) = plan_uninstall(options)? else {
         println!("zerodeckctl: no managed ZeroDeck installation was found");
-        return Ok(());
+        return Ok(None);
     };
 
     println!("zerodeckctl: uninstall plan");
@@ -2594,7 +2703,7 @@ fn run_uninstall(
         "zerodeckctl: preserved plugins, settings and data at {}",
         plan.homebrew.display()
     );
-    Ok(())
+    Ok(Some(outcome))
 }
 
 #[allow(
@@ -2978,8 +3087,8 @@ async fn run_switch_channel_expected(
 async fn execute_admin_action(
     root: &Path,
     plan: &zerodeck_protocol::AdminPlan,
-) -> Result<(), UpdateError> {
-    match &plan.action {
+) -> Result<Option<std::path::PathBuf>, UpdateError> {
+    let retained = match &plan.action {
         AdminAction::Upgrade { channel } => {
             let target = plan.target.as_ref().ok_or_else(|| {
                 UpdateError::InvalidApplyRequest("the plan has no exact target".to_owned())
@@ -2991,30 +3100,43 @@ async fn execute_admin_action(
                 .unwrap_or("stable");
             let channel =
                 Channel::parse(name).ok_or_else(|| UpdateError::InvalidChannel(name.to_owned()))?;
-            run_switch_channel_expected(root, channel, Some(target)).await
+            run_switch_channel_expected(root, channel, Some(target)).await?;
+            None
         }
-        AdminAction::Switch { target } => match target {
-            ReleaseTarget::Stable => {
-                run_switch_channel_expected(root, Channel::Stable, plan.target.as_ref()).await
+        AdminAction::Switch { target } => {
+            match target {
+                ReleaseTarget::Stable => {
+                    run_switch_channel_expected(root, Channel::Stable, plan.target.as_ref())
+                        .await?;
+                }
+                ReleaseTarget::Beta => {
+                    run_switch_channel_expected(root, Channel::Beta, plan.target.as_ref()).await?;
+                }
+                ReleaseTarget::ExactVersion(version) => {
+                    run_switch_exact_expected(root, version, plan.target.as_ref()).await?;
+                }
+                ReleaseTarget::Preview { pr, full } => {
+                    run_switch_preview_expected(root, *pr, true, *full, plan.target.as_ref())
+                        .await?;
+                }
             }
-            ReleaseTarget::Beta => {
-                run_switch_channel_expected(root, Channel::Beta, plan.target.as_ref()).await
-            }
-            ReleaseTarget::ExactVersion(version) => {
-                run_switch_exact_expected(root, version, plan.target.as_ref()).await
-            }
-            ReleaseTarget::Preview { pr, full } => {
-                run_switch_preview_expected(root, *pr, true, *full, plan.target.as_ref()).await
-            }
-        },
+            None
+        }
         AdminAction::Rollback => {
-            run_switch_back_expected(root, true, plan.source_generation.as_deref()).await
+            run_switch_back_expected(
+                root,
+                true,
+                plan.source_generation.as_deref(),
+                plan.source_anchor.as_deref(),
+            )
+            .await?;
+            None
         }
         AdminAction::Uninstall => {
             let home = std::env::var_os("DECKY_USER_HOME")
                 .filter(|value| !value.is_empty())
                 .map_or_else(|| PathBuf::from("/home/deck"), PathBuf::from);
-            let result = run_uninstall(
+            let outcome = run_uninstall_outcome(
                 root,
                 &home,
                 &UninstallOptions {
@@ -3027,16 +3149,16 @@ async fn execute_admin_action(
                     systemctl: PathBuf::from("systemctl"),
                 },
                 true,
-            );
-            if result.is_ok() {
-                let _ = std::fs::remove_file("/etc/polkit-1/actions/com.zerodeck.admin.policy");
-            }
-            result
+            )?;
+            outcome.and_then(|outcome| outcome.retained)
         }
-        AdminAction::CheckUpdates { .. } => Err(UpdateError::InvalidApplyRequest(
-            "check_updates is not an apply action".to_owned(),
-        )),
-    }
+        AdminAction::CheckUpdates { .. } => {
+            return Err(UpdateError::InvalidApplyRequest(
+                "check_updates is not an apply action".to_owned(),
+            ));
+        }
+    };
+    Ok(retained)
 }
 
 async fn apply_admin_plan(
@@ -3060,11 +3182,17 @@ async fn apply_admin_plan(
             .map_or(0, |elapsed| elapsed.as_secs()),
     );
     operation.error = result.as_ref().err().map(ToString::to_string);
-    record_operation(root, &operation)?;
+    let retained = match &result {
+        Ok(retained) => retained.as_deref(),
+        Err(_) => None,
+    };
+    if let Some(path) = terminal_operation_path(root, &plan, retained) {
+        let _ = AdminOperationStore::new(path).write(&operation);
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&operation)?);
     }
-    result
+    result.map(|_| ())
 }
 
 async fn fetch_exact_target(
@@ -3129,6 +3257,7 @@ async fn fetch_exact_target(
             version: descriptor.version,
             channel: None,
             digest: Some(descriptor.managed.digest),
+            host_digest: Some(descriptor.manual.digest),
             preview: None,
         })
     }
@@ -3143,8 +3272,16 @@ async fn resolve_admin_plan_for_cli(
     authorization: AdminAuthorization,
     now: u64,
 ) -> Result<zerodeck_protocol::AdminPlan, UpdateError> {
+    let state = StateStore::new(root.join("state/update.json"));
+    if AdminOperationStore::for_state(&state)
+        .active(now)?
+        .is_some()
+    {
+        return Err(UpdateError::InvalidApplyRequest(
+            "another administrative operation is still running".to_owned(),
+        ));
+    }
     let mut update = None;
-    let mut preview = None;
     match &action {
         AdminAction::Upgrade { channel } => {
             run_update(
@@ -3186,20 +3323,14 @@ async fn resolve_admin_plan_for_cli(
                 let target = fetch_exact_target(version, now).await?;
                 return resolve_explicit_plan(root, action, authorization, now, target);
             }
-            ReleaseTarget::Preview { pr, .. } => {
-                preview = Some(fetch_preview_entry(root, *pr, now).await?);
+            ReleaseTarget::Preview { pr, full } => {
+                let target = fetch_preview_target(root, *pr, *full, now).await?;
+                return resolve_explicit_plan(root, action, authorization, now, target);
             }
         },
         AdminAction::CheckUpdates { .. } | AdminAction::Rollback | AdminAction::Uninstall => {}
     }
-    resolve_admin_plan(
-        root,
-        action,
-        authorization,
-        now,
-        update.as_ref(),
-        preview.as_ref(),
-    )
+    resolve_admin_plan(root, action, authorization, now, update.as_ref(), None)
 }
 
 #[allow(
@@ -3276,6 +3407,12 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             if stored.consumed {
                 return Err(UpdateError::RequestPending);
             }
+            if AdminOperationStore::for_state(&state)
+                .active(now)?
+                .is_some()
+            {
+                return Err(UpdateError::RequestPending);
+            }
             if stored.authorization == AdminAuthorization::Unavailable {
                 return Err(UpdateError::InvalidApplyRequest(
                     "no administrative authorization mechanism is available".to_owned(),
@@ -3328,6 +3465,16 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             Ok(())
         }
         AdminCommand::Authorize { plan, json } => {
+            let state = StateStore::new(root.join("state/update.json"));
+            let pending = AdminPlanStore::for_state(&state)
+                .read_optional()?
+                .ok_or(UpdateError::MissingApplyRequest)?;
+            if pending.id != plan {
+                return Err(UpdateError::MissingApplyRequest);
+            }
+            // The external authorizer is the consent surface. Print the exact root-owned plan
+            // before recording approval so the operator sees what will be executed.
+            eprintln!("{}", serde_json::to_string_pretty(&pending)?);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs());

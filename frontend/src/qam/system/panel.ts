@@ -69,9 +69,9 @@ function planDetails(plan: AdminPlan): ReactNode {
   const from = plan.from;
   const preview = target?.preview;
   return createElement(
-    'section',
+    'details',
     { className: 'zerodeck-qam-manage', 'data-testid': 'zerodeck-plan-details' },
-    createElement('h3', null, 'Plano autorizado'),
+    createElement('summary', null, 'Detalhes do plano'),
     fact('Ação', actionText(plan.action)),
     fact('Origem', from ? `${from.version} (${from.build_id})` : 'sem geração confirmada'),
     fact('Destino', target?.version ?? 'rollback / remoção'),
@@ -102,6 +102,11 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
   const [exactVersion, setExactVersion] = useState('');
   const [previewPr, setPreviewPr] = useState('');
   const [previewFull, setPreviewFull] = useState(false);
+  const operationActive =
+    operation !== null &&
+    operation !== undefined &&
+    ['checking', 'downloading', 'verifying', 'applying', 'reconnecting'].includes(operation.phase);
+  const disabled = props.busy || operationActive;
 
   const switchTarget = (target: ReleaseTarget) => props.onSwitch?.(target);
   const exactTarget = (): void => {
@@ -110,7 +115,9 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
     switchTarget({ kind: 'exact_version', version });
   };
   const previewTarget = (): void => {
-    const pr = Number.parseInt(previewPr.trim(), 10);
+    const raw = previewPr.trim();
+    if (!/^[0-9]+$/.test(raw)) return;
+    const pr = Number(raw);
     if (!Number.isSafeInteger(pr) || pr <= 0) return;
     switchTarget({ kind: 'preview', pr, full: previewFull });
   };
@@ -124,6 +131,9 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
     fact('Canal selecionado', status?.selected_channel ?? 'desconhecido'),
     fact('Versão disponível', status?.available?.version ?? 'nenhuma'),
     fact('Rollback disponível', status?.rollback_available ? 'sim' : 'não'),
+    status?.preview
+      ? fact('Preview ativo', `PR #${status.preview.pr} · ${status.preview.scope}`)
+      : null,
     fact(
       'Autorização',
       status?.admin_authorization === 'polkit'
@@ -168,7 +178,11 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       available
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => props.onPlanUpgrade?.() },
+            {
+              type: 'button',
+              disabled: disabled || status?.pinned,
+              onClick: () => props.onPlanUpgrade?.(),
+            },
             'Atualizar canal',
           )
         : null,
@@ -186,35 +200,35 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       available
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => switchTarget({ kind: 'beta' }) },
+            { type: 'button', disabled, onClick: () => switchTarget({ kind: 'beta' }) },
             'Beta',
           )
         : null,
-      available && status?.rollback_available
+      available && (status?.rollback_available || status?.preview)
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => props.onRollback?.() },
-            'Rollback offline',
+            { type: 'button', disabled, onClick: () => props.onRollback?.() },
+            status.preview ? 'Sair do preview' : 'Rollback offline',
           )
         : null,
       planId
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => props.onApply?.() },
+            { type: 'button', disabled, onClick: () => props.onApply?.() },
             'Aplicar plano',
           )
         : null,
       planId
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => props.onCancel?.() },
+            { type: 'button', disabled, onClick: () => props.onCancel?.() },
             'Cancelar plano',
           )
         : null,
       available
         ? createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: () => props.onUninstall?.() },
+            { type: 'button', disabled, onClick: () => props.onUninstall?.() },
             'Desinstalar',
           )
         : null,
@@ -231,7 +245,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           }),
           createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: exactTarget },
+            { type: 'button', disabled, onClick: exactTarget },
             'Instalar versão',
           ),
           createElement('input', {
@@ -254,7 +268,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           ),
           createElement(
             'button',
-            { type: 'button', disabled: props.busy, onClick: previewTarget },
+            { type: 'button', disabled, onClick: previewTarget },
             'Instalar preview',
           ),
         )

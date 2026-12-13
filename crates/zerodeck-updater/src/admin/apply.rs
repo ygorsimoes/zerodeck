@@ -8,7 +8,7 @@ use zerodeck_protocol::{AdminAuthorization, AdminOperation, AdminPhase, AdminPla
 
 use crate::UpdateError;
 use crate::admin::check::{check_updates, installed_identity};
-use crate::admin::{AdminOperationStore, AdminPlanStore};
+use crate::admin::{AdminOperationStore, AdminPlanStore, lock_admin_execution};
 use crate::state::StateStore;
 
 fn state_store(root: &Path) -> StateStore {
@@ -31,17 +31,32 @@ pub fn prepare_apply(
     require_authorization: bool,
 ) -> Result<AdminPlan, UpdateError> {
     let state = state_store(root);
+    let _execution = lock_admin_execution(&state)?;
     let now = unix_now();
-    if AdminOperationStore::for_state(&state)
-        .active(now)?
-        .is_some()
-    {
+    let operations = AdminOperationStore::for_state(&state);
+    if operations.active(now)?.is_some() {
         return Err(UpdateError::RequestPending);
     }
     let plans = AdminPlanStore::for_state(&state);
-    plans.claim(plan_id, now, require_authorization, |plan| {
+    let candidate = plans.read_valid(now)?;
+    if candidate.id != plan_id {
+        return Err(UpdateError::MissingApplyRequest);
+    }
+    validate_plan_target(root, &candidate)?;
+    // Reserve the operation before consuming the plan. If the process dies after this write, the
+    // lease expires and the still-unconsumed plan can be retried; the inverse order left a window
+    // with a consumed plan and no live operation.
+    let operation = operation_for(&candidate, AdminPhase::Applying, None);
+    operations.write(&operation)?;
+    match plans.claim(plan_id, now, require_authorization, |plan| {
         validate_plan_target(root, plan)
-    })
+    }) {
+        Ok(plan) => Ok(plan),
+        Err(error) => {
+            let _ = operations.remove();
+            Err(error)
+        }
+    }
 }
 
 fn validate_plan_target(root: &Path, plan: &AdminPlan) -> Result<(), UpdateError> {
@@ -99,7 +114,7 @@ fn validate_plan_target(root: &Path, plan: &AdminPlan) -> Result<(), UpdateError
         let exact = matches!(
             &plan.action,
             zerodeck_protocol::AdminAction::Switch {
-                target: zerodeck_protocol::ReleaseTarget::ExactVersion(_)
+                target: zerodeck_protocol::ReleaseTarget::ExactVersion { .. }
             }
         );
         if target.preview.is_none() && !exact {
@@ -271,6 +286,21 @@ mod tests {
         );
         std::fs::remove_dir_all(dir.join("state")).expect("remove state");
         assert_eq!(terminal_operation_path(&dir, &plan, None), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prepare_apply_reserves_the_operation_before_execution() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-apply-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("state")).expect("state");
+        let plan = write_plan(&dir, AdminAuthorization::CliOnly);
+        prepare_apply(&dir, plan.id, true).expect("prepare");
+        let operation = AdminOperationStore::for_state(&state_store(&dir))
+            .read_optional()
+            .expect("read")
+            .expect("reserved operation");
+        assert_eq!(operation.plan_id, plan.id);
+        assert_eq!(operation.phase, AdminPhase::Applying);
         let _ = std::fs::remove_dir_all(dir);
     }
 

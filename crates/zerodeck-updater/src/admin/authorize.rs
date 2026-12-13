@@ -17,8 +17,10 @@ fn state_store(root: &Path) -> StateStore {
 #[must_use]
 pub fn detect_authorization() -> AdminAuthorization {
     match std::env::var("ZERODECK_ADMIN_AUTH").as_deref() {
-        Ok("polkit") => AdminAuthorization::Polkit,
-        Ok("unavailable") => AdminAuthorization::Unavailable,
+        Ok("polkit") if std::env::var("ZERODECK_POLKIT_CONFIRMED").as_deref() == Ok("1") => {
+            AdminAuthorization::Polkit
+        }
+        Ok("polkit" | "unavailable") => AdminAuthorization::Unavailable,
         _ => AdminAuthorization::CliOnly,
     }
 }

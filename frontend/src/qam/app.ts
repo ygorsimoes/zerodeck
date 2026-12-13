@@ -104,7 +104,6 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [systemOperation, setSystemOperation] = useState<AdminOperation | null>(null);
   const [systemPlan, setSystemPlan] = useState<AdminPlan | null>(null);
-  const [systemPlanId, setSystemPlanId] = useState<string | undefined>();
   const [systemAuthorization, setSystemAuthorization] = useState<string | null>(null);
   const [systemBusy, setSystemBusy] = useState(false);
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
@@ -122,11 +121,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     props.onReady?.();
   }, [props.onReady]);
 
+  useEffect(() => () => setQuickAccessVisible(false), []);
+
   useEffect(() => {
     const visibility = props.nativeVisibility;
     if (!visibility) return;
     const apply = (visible: boolean) => setOpen(visible);
-    apply(visibility.get());
+    const current = visibility.get();
+    if (current !== null) apply(current);
     return visibility.subscribe(apply);
   }, [props.nativeVisibility]);
 
@@ -225,33 +227,15 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
         setUpdate(status?.update ?? null);
         setInstalled(status?.installed ?? null);
-        setSystemStatus(
-          system
-            ? {
-                ...system,
-                installed:
-                  system.installed ??
-                  (status?.installed
-                    ? {
-                        version: status.installed.version,
-                        build_id: status.installed.build_id,
-                        channel: status.update.channel,
-                      }
-                    : null),
-                selected_channel: system.selected_channel ?? status?.update.channel ?? null,
-                available: system.available ?? status?.update.available ?? null,
-              }
-            : null,
-        );
+        // The typed system snapshot is authoritative. The legacy update_status route is still
+        // fetched for plugin health/update summaries, but it must not overwrite selection or
+        // availability: its channel is the last checked channel, not the selected one.
+        setSystemStatus(system);
         setSystemOperation(system?.operation ?? null);
-        if (system?.pending_plan) {
-          setSystemPlan(system.pending_plan);
-          setSystemPlanId(system.pending_plan.id);
-        } else if (system?.operation) {
-          setSystemPlan(null);
-          setSystemPlanId(undefined);
-          setSystemAuthorization(null);
-        }
+        // The daemon filters consumed and expired plans; a valid snapshot with no pending plan
+        // means the local reference is stale.
+        setSystemPlan(system?.pending_plan ?? null);
+        if (!system?.pending_plan) setSystemAuthorization(null);
       } finally {
         inFlight = false;
       }
@@ -399,13 +383,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     try {
       const plan = await systemApi.plan(action);
       setSystemPlan(plan);
-      setSystemPlanId(plan.id);
       setSystemOperation(null);
       if (!(await authorizePlan(plan.id))) return;
       const operation = await systemApi.apply(plan.id);
       setSystemOperation(operation);
       setSystemPlan(null);
-      setSystemPlanId(undefined);
       setSystemAuthorization(null);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
@@ -427,15 +409,15 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   };
 
   const systemApply = async () => {
-    if (!systemPlanId) return;
+    const planId = systemPlan?.id;
+    if (!planId) return;
     setSystemBusy(true);
     setActionError(null);
     try {
-      if (!(await authorizePlan(systemPlanId))) return;
-      const operation = await systemApi.apply(systemPlanId);
+      if (!(await authorizePlan(planId))) return;
+      const operation = await systemApi.apply(planId);
       setSystemOperation(operation);
       setSystemPlan(null);
-      setSystemPlanId(undefined);
       setSystemAuthorization(null);
     } catch (err: unknown) {
       setActionError({ name: 'system', message: describeActionError(err) });
@@ -445,14 +427,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   };
 
   const systemCancel = async () => {
-    if (!systemPlanId) return;
+    const planId = systemPlan?.id;
+    if (!planId) return;
     setSystemBusy(true);
     setActionError(null);
     try {
-      const result = await systemApi.cancel(systemPlanId);
+      const result = await systemApi.cancel(planId);
       if (result.cancelled) {
         setSystemPlan(null);
-        setSystemPlanId(undefined);
         setSystemAuthorization(null);
         setSystemOperation(null);
       }
@@ -531,7 +513,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     systemStatus,
     systemOperation,
     systemPlan,
-    systemPlanId,
+    systemPlanId: systemPlan?.id,
     systemAuthorization,
     systemBusy,
     onSystemCheck: () => {

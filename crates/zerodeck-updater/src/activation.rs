@@ -165,6 +165,23 @@ pub async fn enqueue_upgrade_with_channel(
     start: bool,
     channel: Channel,
 ) -> Result<UpgradeOutcome, UpdateError> {
+    enqueue_upgrade_with_channel_policy(store, state, service, start, channel, false, None).await
+}
+
+/// Enqueues a channel activation, optionally allowing an explicit downgrade for a switch.
+///
+/// The signature, `min_updater`, quarantine, data-schema backup and activation checks remain in
+/// force; only the automatic "never downgrade" selection rule is relaxed.
+#[allow(clippy::too_many_lines)]
+pub async fn enqueue_upgrade_with_channel_policy(
+    store: &GenerationStore,
+    state: &StateStore,
+    service: &SystemdService,
+    start: bool,
+    channel: Channel,
+    allow_downgrade: bool,
+    expected_active: Option<GenerationId>,
+) -> Result<UpgradeOutcome, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
     let _guard = acquire_maintenance_exclusive(store)?;
@@ -226,6 +243,14 @@ pub async fn enqueue_upgrade_with_channel(
     }
 
     let current = store.current_reference()?;
+    if let Some(expected) = &expected_active
+        && current.as_ref() != Some(expected)
+    {
+        return Err(UpdateError::StaleRequest {
+            expected: Some(expected.clone()),
+            found: current,
+        });
+    }
     let current_schema = persisted
         .confirmed
         .as_ref()
@@ -240,7 +265,7 @@ pub async fn enqueue_upgrade_with_channel(
     )?;
     if let Some(current) = &current {
         let installed = store.verify_generation(current)?;
-        if release.version < *installed.release().version() {
+        if !allow_downgrade && release.version < *installed.release().version() {
             return Err(UpdateError::DowngradeRejected {
                 installed: installed.release().version().clone(),
                 candidate: release.version.clone(),
@@ -264,7 +289,7 @@ pub async fn enqueue_upgrade_with_channel(
         });
     }
 
-    let request = ApplyRequest::upgrade(release, current, start);
+    let request = ApplyRequest::upgrade(release, expected_active.or(current), start);
     requests.enqueue(&request)?;
     Ok(UpgradeOutcome::Requested {
         request: Box::new(request),

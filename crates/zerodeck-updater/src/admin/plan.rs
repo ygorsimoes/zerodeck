@@ -21,6 +21,17 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Cross-process lock that makes plan creation and the claim/operation reservation one decision.
+///
+/// `admin-plan.lock` only protects the plan file; `admin-operation.json` is a second file. Every
+/// writer that can move the single administrative slot takes this lock first.
+pub fn lock_admin_execution(state: &StateStore) -> Result<MaintenanceLock, UpdateError> {
+    let path = AdminPlanStore::for_state(state)
+        .path()
+        .with_extension("execution.lock");
+    MaintenanceLock::try_exclusive(&path).map_err(|source| UpdateError::Io { path, source })
+}
+
 impl AdminPlanStore {
     /// Creates a store at an explicit path.
     #[must_use]

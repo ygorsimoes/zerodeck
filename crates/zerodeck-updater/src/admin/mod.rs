@@ -10,4 +10,4 @@ pub use apply::{operation_for, prepare_apply, record_operation, terminal_operati
 pub use authorize::{detect_authorization, mark_authorized};
 pub use check::{check_updates, resolve_admin_plan, resolve_explicit_plan};
 pub use operation::AdminOperationStore;
-pub use plan::AdminPlanStore;
+pub use plan::{AdminPlanStore, lock_admin_execution};

@@ -23,6 +23,7 @@ pub struct ControllerAdmin {
     root: PathBuf,
     version: String,
     build_id: String,
+    admin_available: bool,
     mutation: Arc<tokio::sync::Mutex<()>>,
     last_plan: Arc<Mutex<Option<Instant>>>,
 }
@@ -37,11 +38,13 @@ impl ControllerAdmin {
         let controller = std::env::var_os("ZERODECK_CONTROLLER")
             .filter(|value| !value.is_empty())
             .map_or_else(|| root.join("bin/zerodeckctl"), PathBuf::from);
+        let admin_available = probe_admin(&controller);
         Self {
             controller,
             root,
             version,
             build_id,
+            admin_available,
             mutation: Arc::new(tokio::sync::Mutex::new(())),
             last_plan: Arc::new(Mutex::new(None)),
         }
@@ -107,6 +110,14 @@ impl ControllerAdmin {
 
     async fn exclusive(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mutation.lock().await
+    }
+
+    fn require_admin(&self) -> Result<(), AdminError> {
+        if self.admin_available {
+            Ok(())
+        } else {
+            Err(AdminError::Unavailable)
+        }
     }
 
     fn rate_limit_plan(&self) -> Result<(), AdminError> {
@@ -212,6 +223,30 @@ fn operation_active(phase: AdminPhase) -> bool {
     )
 }
 
+/// Checks the installed controller, not just the daemon/frontend, for the admin contract.
+///
+/// A managed update can replace the daemon and frontend without replacing the host controller.
+/// Advertising `qam-admin-v1` without this probe would let the QAM offer commands the host cannot
+/// execute.
+fn probe_admin(controller: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(controller)
+        .args(["admin", "capabilities", "--json"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return false;
+    };
+    value["admin"].as_bool() == Some(true)
+        && value["commands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command == "apply"))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -220,7 +255,7 @@ fn unix_now() -> u64 {
 
 fn detect_authorization() -> AdminAuthorization {
     match std::env::var("ZERODECK_ADMIN_AUTH").as_deref() {
-        Ok("polkit") => {
+        Ok("polkit") if std::env::var("ZERODECK_POLKIT_CONFIRMED").as_deref() == Ok("1") => {
             // A policy file alone is not a working prompt. Report Polkit only when the narrow
             // wrapper, the policy and pkexec are all installed.
             let wrapper = Path::new("/home/.zerodeck/bin/zerodeck-authorize");
@@ -238,7 +273,7 @@ fn detect_authorization() -> AdminAuthorization {
                 AdminAuthorization::Unavailable
             }
         }
-        Ok("unavailable") => AdminAuthorization::Unavailable,
+        Ok("unavailable" | "polkit") => AdminAuthorization::Unavailable,
         _ => AdminAuthorization::CliOnly,
     }
 }
@@ -257,7 +292,7 @@ fn plan_args(action: &AdminAction) -> Result<Vec<String>, AdminError> {
             match target {
                 ReleaseTarget::Stable => args.push("stable".to_owned()),
                 ReleaseTarget::Beta => args.push("beta".to_owned()),
-                ReleaseTarget::ExactVersion(version) => args.push(version.clone()),
+                ReleaseTarget::ExactVersion { version } => args.push(version.clone()),
                 ReleaseTarget::Preview { pr, full } => {
                     args.push("pr".to_owned());
                     args.push(pr.to_string());
@@ -361,14 +396,23 @@ impl AdminBackend for ControllerAdmin {
                 operation,
                 pending_plan: self.read_plan_optional().filter(|plan| !plan.consumed),
                 qam: QamStatus::default(),
-                admin_authorization: detect_authorization(),
-                capabilities: vec!["qam-status-v2".to_owned(), "qam-admin-v1".to_owned()],
+                admin_authorization: if self.admin_available {
+                    detect_authorization()
+                } else {
+                    AdminAuthorization::Unavailable
+                },
+                capabilities: if self.admin_available {
+                    vec!["qam-status-v2".to_owned(), "qam-admin-v1".to_owned()]
+                } else {
+                    vec!["qam-status-v2".to_owned()]
+                },
             })
         })
     }
 
     fn check(&self) -> AdminFuture<'_, AdminCheckResult> {
         Box::pin(async move {
+            self.require_admin()?;
             let _guard = self.exclusive().await;
             // Run the signed-catalog check first; its human output is deliberately discarded.
             self.run_ignoring_stdout(&["update", "--check-only"])
@@ -380,6 +424,7 @@ impl AdminBackend for ControllerAdmin {
 
     fn plan(&self, action: AdminAction) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
+            self.require_admin()?;
             let _guard = self.exclusive().await;
             self.rate_limit_plan()?;
             let mut args = plan_args(&action)?;
@@ -398,6 +443,7 @@ impl AdminBackend for ControllerAdmin {
 
     fn authorize(&self, plan_id: Uuid) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
+            self.require_admin()?;
             let plan = self
                 .read_plan_optional()
                 .ok_or_else(|| AdminError::Rejected("no admin plan is stored".to_owned()))?;
@@ -430,6 +476,7 @@ impl AdminBackend for ControllerAdmin {
 
     fn apply(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
+            self.require_admin()?;
             let _guard = self.exclusive().await;
             let plan = self
                 .read_plan_optional()
@@ -445,11 +492,26 @@ impl AdminBackend for ControllerAdmin {
     }
 
     fn operation(&self, id: Uuid) -> AdminFuture<'_, Option<AdminOperation>> {
-        Box::pin(async move { Ok(self.read_operation(id)) })
+        Box::pin(async move {
+            let mut operation = self.read_operation(id);
+            if let Some(current) = &mut operation
+                && operation_active(current.phase)
+                && current.started_at.saturating_add(OPERATION_LEASE_SECS) <= unix_now()
+            {
+                current.phase = AdminPhase::Failed;
+                current.finished_at = Some(unix_now());
+                current.error = Some(
+                    "the administrative operation lease expired before a terminal result"
+                        .to_owned(),
+                );
+            }
+            Ok(operation)
+        })
     }
 
     fn cancel(&self, plan_id: Uuid) -> AdminFuture<'_, bool> {
         Box::pin(async move {
+            self.require_admin()?;
             let _guard = self.exclusive().await;
             let value = self
                 .run(&["admin", "cancel", &plan_id.to_string(), "--json"])
@@ -463,5 +525,30 @@ impl AdminBackend for ControllerAdmin {
     fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         // Compatibility alias. The plan itself is the authority for the action.
         self.apply(plan_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_admin;
+
+    #[test]
+    fn an_old_controller_without_capabilities_is_not_advertised() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zd-admin-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let controller = dir.join("zerodeckctl");
+        std::fs::write(
+            &controller,
+            "#!/bin/sh\nprintf '%s' '{\"admin\":true,\"commands\":[\"apply\"]}'\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o755))
+            .expect("mode");
+        assert!(probe_admin(&controller));
+        std::fs::write(&controller, "#!/bin/sh\nexit 1\n").expect("old script");
+        assert!(!probe_admin(&controller));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

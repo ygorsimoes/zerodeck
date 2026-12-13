@@ -41,12 +41,12 @@ pub use activation::{
     APPLY_UNIT, ActivationCheckpoint, ActivationFault, DAEMON_UNIT, RecoveryMode, UpgradeOutcome,
     acquire_maintenance_exclusive, acquire_maintenance_shared, apply_pending, apply_pending_with,
     enqueue_rollback, enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel,
-    recover, recover_before_boot, recover_with,
+    enqueue_upgrade_with_channel_policy, recover, recover_before_boot, recover_with,
 };
 pub use admin::{
-    AdminOperationStore, AdminPlanStore, check_updates, detect_authorization, mark_authorized,
-    operation_for, prepare_apply, record_operation, resolve_admin_plan, resolve_explicit_plan,
-    terminal_operation_path,
+    AdminOperationStore, AdminPlanStore, check_updates, detect_authorization, lock_admin_execution,
+    mark_authorized, operation_for, prepare_apply, record_operation, resolve_admin_plan,
+    resolve_explicit_plan, terminal_operation_path,
 };
 pub use backup::{BackupManifest, BackupOutcome, RestoreOutcome, create_backup, restore_backup};
 pub use boot::BootRecoveryMarker;

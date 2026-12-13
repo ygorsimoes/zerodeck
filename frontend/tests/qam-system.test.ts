@@ -75,7 +75,7 @@ test('a pending plan is restored from SystemStatus after a frontend reinjection'
       },
     }),
   );
-  assert.match(html, /Plano autorizado/);
+  assert.match(html, /Detalhes do plano/);
   assert.match(html, /plan-123/);
   assert.match(html, /Digest do host/);
 });

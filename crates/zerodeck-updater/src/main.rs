@@ -25,13 +25,14 @@ use zerodeck_updater::{
     UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
     bootstrap_generation, check_updates, confirm_bootstrap, create_backup, disable_marker,
     enable_marker, enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel,
-    execute_uninstall, execute_user_integration, inspect_steam_prerequisite, install_host_with,
-    lock_for_uninstall, mark_authorized, operation_for, plan_exact_install, plan_uninstall,
-    plan_user_integration, prepare_apply, prepare_bootstrap, record_failure_best_effort,
-    record_operation, record_selection_best_effort, recover, recover_before_boot,
-    resolve_admin_plan, resolve_explicit_plan, restore_backup, run_doctor, select_preview,
-    stage_local_archive, stage_release, terminal_operation_path, verify_exact_descriptor_files,
-    verify_preview_archive, verify_preview_files, verify_preview_index, verify_ready,
+    enqueue_upgrade_with_channel_policy, execute_uninstall, execute_user_integration,
+    inspect_steam_prerequisite, install_host_with, lock_for_uninstall, mark_authorized,
+    operation_for, plan_exact_install, plan_uninstall, plan_user_integration, prepare_apply,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, resolve_admin_plan, resolve_explicit_plan, restore_backup, run_doctor,
+    select_preview, stage_local_archive, stage_release, terminal_operation_path,
+    verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
+    verify_preview_index, verify_ready,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -361,9 +362,17 @@ enum AdminCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Advertise the administrative contract implemented by this controller.
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
     /// Mark one plan authorized after the OS-mediated prompt.
     Authorize {
         plan: Uuid,
+        /// Confirm after reviewing the printed plan; required when stdin is not a terminal.
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         json: bool,
     },
@@ -595,6 +604,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 apply,
                 start,
                 false,
+                false,
             )
             .await
             .map(|_| ());
@@ -711,6 +721,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         yes,
                         replace,
                         start,
+                        None,
                     )
                     .await
                 } else {
@@ -733,6 +744,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         yes,
                         replace,
                         start,
+                        None,
                     )
                     .await
                 }
@@ -868,6 +880,7 @@ async fn run_update(
     apply: bool,
     start: bool,
     quiet: bool,
+    allow_downgrade: bool,
 ) -> Result<Option<GenerationId>, UpdateError> {
     if !read_only {
         fs::create_dir_all(root).map_err(|source| UpdateError::Io {
@@ -997,7 +1010,8 @@ async fn run_update(
     };
     let mut policy = SelectionPolicy::new(crate_version())
         .with_channel(channel)
-        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing));
+        .with_prereleases(matches!(channel, Channel::Beta | Channel::Testing))
+        .with_downgrade(allow_downgrade);
     if let Some((version, generation)) = installed {
         policy = policy.with_installed(version, generation);
     }
@@ -1062,7 +1076,7 @@ async fn run_update(
     }
     drop(guard);
     if apply {
-        activate_staged_release(root, channel, &digest, start).await?;
+        activate_staged_release(root, channel, &digest, start, false, None).await?;
     }
     Ok(Some(digest))
 }
@@ -1077,12 +1091,23 @@ async fn activate_staged_release(
     channel: Channel,
     expected: &GenerationId,
     start: bool,
+    allow_downgrade: bool,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
-    let outcome = if channel == Channel::Stable {
+    let outcome = if channel == Channel::Stable && !allow_downgrade {
         enqueue_upgrade(&store, &state, &service, start).await?
     } else {
-        enqueue_upgrade_with_channel(&store, &state, &service, start, channel).await?
+        enqueue_upgrade_with_channel_policy(
+            &store,
+            &state,
+            &service,
+            start,
+            channel,
+            allow_downgrade,
+            expected_source.cloned(),
+        )
+        .await?
     };
     match outcome {
         UpgradeOutcome::RequiresStart { candidate } => {
@@ -1180,74 +1205,7 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
         "stable" | "beta" => {
             let channel = Channel::parse(target)
                 .ok_or_else(|| UpdateError::InvalidChannel(target.to_owned()))?;
-            let (store, state, _service) = open_runtime(root)?;
-            store
-                .current_reference()?
-                .ok_or(UpdateError::NoActiveGeneration)?;
-            let previous = state.read()?;
-            let already_selected = previous.preview.is_none()
-                && previous.confirmed.as_ref().is_some_and(|confirmed| {
-                    confirmed.selection == zerodeck_updater::Selection::Follow(channel)
-                });
-            if already_selected {
-                println!(
-                    "zerodeckctl: already following {}; nothing to change",
-                    channel_name(channel)
-                );
-                return Ok(());
-            }
-            // Persist the freshly verified catalog authorization; a read-only check would leave
-            // `run_upgrade` without anything to authorize.
-            let staged = run_update(
-                root,
-                Some(channel.as_str()),
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-            )
-            .await?;
-            if staged.is_none() {
-                return if already_selected {
-                    println!(
-                        "zerodeckctl: already following {}; no newer release",
-                        channel_name(channel)
-                    );
-                    Ok(())
-                } else {
-                    Err(UpdateError::NoStagedRelease)
-                };
-            }
-            let result = run_upgrade(root, start, Some(channel.as_str())).await;
-            match result {
-                Ok(()) | Err(UpdateError::AlreadyActive(_)) => {
-                    // Commit the selection only after activation (or an idempotent already-active
-                    // result), under the same exclusive lock every other state transition uses.
-                    let (store, state, _service) = open_runtime(root)?;
-                    let _guard = acquire_maintenance_exclusive(&store)?;
-                    let mut updated = state.read()?;
-                    let current = store
-                        .current_reference()?
-                        .ok_or(UpdateError::NoActiveGeneration)?;
-                    let data_schema = updated
-                        .confirmed
-                        .as_ref()
-                        .map_or(zerodeck_updater::CURRENT_DATA_SCHEMA, |confirmed| {
-                            confirmed.data_schema
-                        });
-                    updated.set_confirmed(
-                        current,
-                        zerodeck_updater::Selection::Follow(channel),
-                        data_schema,
-                    );
-                    state.write(&updated)?;
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+            run_switch_channel_expected(root, channel, None, true, None).await
         }
         _ if target.starts_with('v') => run_switch_exact(root, target).await,
         _ if target.starts_with("pr ") => {
@@ -1265,14 +1223,24 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
 }
 
 async fn run_switch_exact(root: &Path, tag: &str) -> Result<(), UpdateError> {
-    run_switch_exact_expected(root, tag, None).await
+    run_switch_exact_expected(root, tag, None, None).await
 }
 
 async fn run_switch_exact_expected(
     root: &Path,
     tag: &str,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
+    if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let target = if tag.starts_with('v') {
         tag.to_owned()
     } else {
@@ -1287,13 +1255,22 @@ async fn run_switch_exact_expected(
         path: work.clone(),
         source,
     })?;
-    let result =
-        run_switch_exact_inner(root, &target, metadata, targets, &keys, &work, expected).await;
+    let result = run_switch_exact_inner(
+        root,
+        &target,
+        metadata,
+        targets,
+        &keys,
+        &work,
+        expected,
+        expected_source,
+    )
+    .await;
     let _ = fs::remove_dir_all(&work);
     result
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_switch_exact_inner(
     root: &Path,
     tag: &str,
@@ -1302,6 +1279,7 @@ async fn run_switch_exact_inner(
     keys: &Path,
     work: &Path,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let metadata = ensure_directory_url(metadata);
     let targets = ensure_directory_url(targets);
@@ -1406,6 +1384,15 @@ async fn run_switch_exact_inner(
         plan.managed.size,
     )
     .await?;
+    if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let identity =
         zerodeck_updater::ReleaseIdentity::new(plan.version.clone(), plan.build_id.clone());
     let tag = plan.tag.clone();
@@ -1612,7 +1599,7 @@ async fn run_switch_preview(
     start: bool,
     full: bool,
 ) -> Result<(), UpdateError> {
-    run_switch_preview_expected(root, pr, start, full, None).await
+    run_switch_preview_expected(root, pr, start, full, None, None).await
 }
 
 async fn run_switch_preview_expected(
@@ -1621,6 +1608,7 @@ async fn run_switch_preview_expected(
     start: bool,
     full: bool,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let now = unix_now();
     let keys = preview_keys_path();
@@ -1644,7 +1632,18 @@ async fn run_switch_preview_expected(
         path: work.clone(),
         source,
     })?;
-    let result = switch_preview_inner(root, &entry, &keys, &work, start, full, now, expected).await;
+    let result = switch_preview_inner(
+        root,
+        &entry,
+        &keys,
+        &work,
+        start,
+        full,
+        now,
+        expected,
+        expected_source,
+    )
+    .await;
     let _ = fs::remove_dir_all(&work);
     result
 }
@@ -1662,7 +1661,17 @@ async fn switch_preview_inner(
     full: bool,
     now: u64,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
+    if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let target_base = zerodeck_updater::PreviewEnvironment::targets_url();
     let base = format!("{}/{}/", target_base.trim_end_matches('/'), entry.tag);
     let descriptor_path = work.join(&entry.descriptor);
@@ -1727,6 +1736,7 @@ async fn switch_preview_inner(
             true,
             true,
             start,
+            expected_source,
         )
         .await?;
         mark_preview_selection(root, &descriptor)?;
@@ -1742,12 +1752,12 @@ async fn switch_preview_inner(
         &managed,
         start,
         now,
+        expected_source,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn full_preview_install(
     root: &Path,
     entry: &zerodeck_protocol::PreviewIndexEntry,
@@ -1758,6 +1768,7 @@ async fn full_preview_install(
     managed: &Path,
     start: bool,
     now: u64,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let assets = descriptor
         .assets
@@ -1874,6 +1885,15 @@ async fn full_preview_install(
         .preview
         .as_ref()
         .is_some_and(|session| session.anchor_host_backup.is_some());
+    if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let outcome = install_host_with(
         &HostInstallOptions {
             package: manual,
@@ -2527,25 +2547,72 @@ fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), Updat
     Ok(())
 }
 
+/// Resolves the desktop owner of `home` from its metadata and `/etc/passwd`.
+fn desktop_identity_for_home(home: &Path) -> Result<(u32, u32, String), UpdateError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::metadata(home).map_err(|source| UpdateError::Io {
+        path: home.to_path_buf(),
+        source,
+    })?;
+    let uid = metadata.uid();
+    if uid == 0 {
+        return Err(UpdateError::UninstallRefused(
+            "refusing to run user integration cleanup as root".to_owned(),
+        ));
+    }
+    let passwd = fs::read_to_string("/etc/passwd").map_err(|source| UpdateError::Io {
+        path: PathBuf::from("/etc/passwd"),
+        source,
+    })?;
+    let user = passwd
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let _password = fields.next()?;
+            let entry_uid = fields.next()?.parse::<u32>().ok()?;
+            let group_id = fields.next()?.parse::<u32>().ok()?;
+            (entry_uid == uid).then(|| (name.to_owned(), group_id))
+        })
+        .ok_or_else(|| {
+            UpdateError::UninstallRefused(format!(
+                "no passwd entry matches the owner of {}",
+                home.display()
+            ))
+        })?;
+    Ok((uid, user.1, user.0))
+}
+
 fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let (Ok(uid), Ok(gid), Ok(user)) = (
+    let (uid, gid, user) = match (
         std::env::var("SUDO_UID"),
         std::env::var("SUDO_GID"),
         std::env::var("SUDO_USER"),
-    ) else {
-        println!(
-            "zerodeckctl: run `zerodeckctl uninstall --user-integration` as the desktop user to remove the link, PATH blocks and Desktop entries"
-        );
-        return Ok(());
+    ) {
+        (Ok(uid), Ok(gid), Ok(user)) => (
+            uid.parse::<u32>().map_err(|_| {
+                UpdateError::UninstallRefused("SUDO_UID is not a numeric uid".to_owned())
+            })?,
+            gid.parse::<u32>().map_err(|_| {
+                UpdateError::UninstallRefused("SUDO_GID is not a numeric gid".to_owned())
+            })?,
+            user,
+        ),
+        // A root systemd oneshot has no SUDO_* environment. Resolve the owner of the managed
+        // desktop home instead of silently leaving the user integration behind.
+        _ => match desktop_identity_for_home(user_home) {
+            Ok(identity) => identity,
+            Err(error) => {
+                println!(
+                    "zerodeckctl: could not resolve the desktop owner ({error}); run `zerodeckctl uninstall --user-integration` as the desktop user"
+                );
+                return Ok(());
+            }
+        },
     };
-    let uid: u32 = uid
-        .parse()
-        .map_err(|_| UpdateError::UninstallRefused("SUDO_UID is not a numeric uid".to_owned()))?;
-    let gid: u32 = gid
-        .parse()
-        .map_err(|_| UpdateError::UninstallRefused("SUDO_GID is not a numeric gid".to_owned()))?;
     if uid == 0 {
         return Err(UpdateError::UninstallRefused(
             "refusing to run user integration cleanup as root".to_owned(),
@@ -2999,8 +3066,13 @@ fn parse_admin_action(
                         })?;
                     ReleaseTarget::Preview { pr, full }
                 }
-                version if version.starts_with('v') => {
-                    ReleaseTarget::ExactVersion(version.to_owned())
+                version
+                    if semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
+                        .is_ok() =>
+                {
+                    ReleaseTarget::ExactVersion {
+                        version: version.to_owned(),
+                    }
                 }
                 other => {
                     return Err(UpdateError::InvalidApplyRequest(format!(
@@ -3063,7 +3135,23 @@ async fn run_switch_channel_expected(
     root: &Path,
     channel: Channel,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
+    allow_downgrade: bool,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
+    let (store, state, _service) = open_runtime(root)?;
+    let previous = state.read()?;
+    let already_selected = previous.preview.is_none()
+        && previous.confirmed.as_ref().is_some_and(|confirmed| {
+            confirmed.selection == zerodeck_updater::Selection::Follow(channel)
+        });
+    if already_selected {
+        println!(
+            "zerodeckctl: already following {}; nothing to change",
+            channel_name(channel)
+        );
+        return Ok(());
+    }
+    drop((store, state));
     let staged = run_update(
         root,
         Some(channel.as_str()),
@@ -3074,20 +3162,36 @@ async fn run_switch_channel_expected(
         false,
         false,
         true,
+        allow_downgrade,
     )
     .await?;
     let digest = staged.ok_or(UpdateError::NoStagedRelease)?;
     if let Some(expected) = expected {
         ensure_staged_target(root, expected)?;
     }
-    activate_staged_release(root, channel, &digest, true).await?;
+    activate_staged_release(
+        root,
+        channel,
+        &digest,
+        true,
+        allow_downgrade,
+        expected_source,
+    )
+    .await?;
     commit_channel_selection(root, channel)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_admin_action(
     root: &Path,
     plan: &zerodeck_protocol::AdminPlan,
 ) -> Result<Option<std::path::PathBuf>, UpdateError> {
+    let expected_source = plan
+        .from
+        .as_ref()
+        .and_then(|from| from.digest.as_deref())
+        .map(GenerationId::new)
+        .transpose()?;
     let retained = match &plan.action {
         AdminAction::Upgrade { channel } => {
             let target = plan.target.as_ref().ok_or_else(|| {
@@ -3100,24 +3204,57 @@ async fn execute_admin_action(
                 .unwrap_or("stable");
             let channel =
                 Channel::parse(name).ok_or_else(|| UpdateError::InvalidChannel(name.to_owned()))?;
-            run_switch_channel_expected(root, channel, Some(target)).await?;
+            run_switch_channel_expected(
+                root,
+                channel,
+                Some(target),
+                false,
+                expected_source.as_ref(),
+            )
+            .await?;
             None
         }
         AdminAction::Switch { target } => {
             match target {
                 ReleaseTarget::Stable => {
-                    run_switch_channel_expected(root, Channel::Stable, plan.target.as_ref())
-                        .await?;
+                    run_switch_channel_expected(
+                        root,
+                        Channel::Stable,
+                        plan.target.as_ref(),
+                        true,
+                        expected_source.as_ref(),
+                    )
+                    .await?;
                 }
                 ReleaseTarget::Beta => {
-                    run_switch_channel_expected(root, Channel::Beta, plan.target.as_ref()).await?;
+                    run_switch_channel_expected(
+                        root,
+                        Channel::Beta,
+                        plan.target.as_ref(),
+                        true,
+                        expected_source.as_ref(),
+                    )
+                    .await?;
                 }
-                ReleaseTarget::ExactVersion(version) => {
-                    run_switch_exact_expected(root, version, plan.target.as_ref()).await?;
+                ReleaseTarget::ExactVersion { version } => {
+                    run_switch_exact_expected(
+                        root,
+                        version,
+                        plan.target.as_ref(),
+                        expected_source.as_ref(),
+                    )
+                    .await?;
                 }
                 ReleaseTarget::Preview { pr, full } => {
-                    run_switch_preview_expected(root, *pr, true, *full, plan.target.as_ref())
-                        .await?;
+                    run_switch_preview_expected(
+                        root,
+                        *pr,
+                        true,
+                        *full,
+                        plan.target.as_ref(),
+                        expected_source.as_ref(),
+                    )
+                    .await?;
                 }
             }
             None
@@ -3169,7 +3306,6 @@ async fn apply_admin_plan(
 ) -> Result<(), UpdateError> {
     let plan = prepare_apply(root, plan_id, require_authorization)?;
     let mut operation = operation_for(&plan, AdminPhase::Applying, None);
-    record_operation(root, &operation)?;
     let result = execute_admin_action(root, &plan).await;
     operation.phase = if result.is_ok() {
         AdminPhase::Succeeded
@@ -3186,8 +3322,10 @@ async fn apply_admin_plan(
         Ok(retained) => retained.as_deref(),
         Err(_) => None,
     };
-    if let Some(path) = terminal_operation_path(root, &plan, retained) {
-        let _ = AdminOperationStore::new(path).write(&operation);
+    if let Some(path) = terminal_operation_path(root, &plan, retained)
+        && let Err(error) = AdminOperationStore::new(path).write(&operation)
+    {
+        eprintln!("zerodeckctl: warning: terminal operation record was not persisted: {error}");
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&operation)?);
@@ -3266,6 +3404,20 @@ async fn fetch_exact_target(
     result
 }
 
+fn refreshed_check(
+    root: &Path,
+    not_before: u64,
+) -> Result<zerodeck_protocol::update::UpdateStatus, UpdateError> {
+    let update = check_updates(root)?.update;
+    if update.checked_at < not_before {
+        return Err(UpdateError::InvalidApplyRequest(
+            "the signed check was not refreshed for this plan; leave a pinned selection or preview and retry"
+                .to_owned(),
+        ));
+    }
+    Ok(update)
+}
+
 async fn resolve_admin_plan_for_cli(
     root: &Path,
     action: AdminAction,
@@ -3294,9 +3446,10 @@ async fn resolve_admin_plan_for_cli(
                 false,
                 false,
                 true,
+                false,
             )
             .await?;
-            update = Some(check_updates(root)?.update);
+            update = Some(refreshed_check(root, now)?);
         }
         AdminAction::Switch { target } => match target {
             ReleaseTarget::Stable | ReleaseTarget::Beta => {
@@ -3315,11 +3468,12 @@ async fn resolve_admin_plan_for_cli(
                     false,
                     false,
                     true,
+                    true,
                 )
                 .await?;
-                update = Some(check_updates(root)?.update);
+                update = Some(refreshed_check(root, now)?);
             }
-            ReleaseTarget::ExactVersion(version) => {
+            ReleaseTarget::ExactVersion { version } => {
                 let target = fetch_exact_target(version, now).await?;
                 return resolve_explicit_plan(root, action, authorization, now, target);
             }
@@ -3464,7 +3618,23 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             }
             Ok(())
         }
-        AdminCommand::Authorize { plan, json } => {
+        AdminCommand::Capabilities { json } => {
+            let capabilities = serde_json::json!({
+                "schema": 1,
+                "admin": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "commands": [
+                    "plan", "authorize", "apply", "apply-env", "verify", "operation", "cancel"
+                ],
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capabilities)?);
+            } else {
+                println!("admin capabilities: {}", capabilities["commands"]);
+            }
+            Ok(())
+        }
+        AdminCommand::Authorize { plan, yes, json } => {
             let state = StateStore::new(root.join("state/update.json"));
             let pending = AdminPlanStore::for_state(&state)
                 .read_optional()?
@@ -3475,6 +3645,34 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
             // The external authorizer is the consent surface. Print the exact root-owned plan
             // before recording approval so the operator sees what will be executed.
             eprintln!("{}", serde_json::to_string_pretty(&pending)?);
+            if !yes {
+                if std::io::stdin().is_terminal() {
+                    eprint!("Type 'yes' to authorize this exact plan: ");
+                    std::io::Write::flush(&mut std::io::stderr()).map_err(|source| {
+                        UpdateError::Io {
+                            path: PathBuf::from("<stderr>"),
+                            source,
+                        }
+                    })?;
+                    let mut answer = String::new();
+                    std::io::stdin()
+                        .read_line(&mut answer)
+                        .map_err(|source| UpdateError::Io {
+                            path: PathBuf::from("<stdin>"),
+                            source,
+                        })?;
+                    if answer.trim() != "yes" {
+                        return Err(UpdateError::InvalidApplyRequest(
+                            "authorization cancelled".to_owned(),
+                        ));
+                    }
+                } else {
+                    return Err(UpdateError::InvalidApplyRequest(
+                        "authorization requires an interactive confirmation after reviewing the plan; run the command in a terminal or pass --yes explicitly"
+                            .to_owned(),
+                    ));
+                }
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs());
@@ -3946,6 +4144,7 @@ async fn run_preview_install(
     yes: bool,
     replace: bool,
     start: bool,
+    expected_source: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4018,6 +4217,14 @@ async fn run_preview_install(
             return Err(UpdateError::StartRequired);
         }
         let current = store.current_reference()?;
+        if let Some(expected) = expected_source
+            && current.as_ref() != Some(expected)
+        {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
         let existing = persisted.preview.clone();
         let anchor = existing
             .as_ref()
@@ -4050,7 +4257,12 @@ async fn run_preview_install(
             .and_then(|session| session.anchor_host_backup.clone());
         let mut session = preview.session(anchor, anchor_host, previous_preview, now);
         session.anchor_host_backup = anchor_host_backup;
-        let request = ApplyRequest::preview(release, session, current, start);
+        let request = ApplyRequest::preview(
+            release,
+            session,
+            expected_source.cloned().or(current),
+            start,
+        );
         requests.enqueue(&request)?;
         request
     };
@@ -4940,6 +5152,25 @@ mod tests {
         );
         assert_eq!(super::env_file_value(contents, "EMPTY"), None);
         assert_eq!(super::env_file_value(contents, "MISSING"), None);
+    }
+
+    #[test]
+    fn exact_switch_accepts_plain_and_v_prefixed_semver() {
+        use zerodeck_protocol::{AdminAction, ReleaseTarget};
+
+        for version in ["0.1.8", "v0.1.8"] {
+            let action = super::parse_admin_action("switch", &[version.to_owned()], false)
+                .expect("exact version");
+            assert_eq!(
+                action,
+                AdminAction::Switch {
+                    target: ReleaseTarget::ExactVersion {
+                        version: version.to_owned()
+                    }
+                }
+            );
+        }
+        assert!(super::parse_admin_action("switch", &["not-a-version".to_owned()], false).is_err());
     }
 
     use std::time::Duration;

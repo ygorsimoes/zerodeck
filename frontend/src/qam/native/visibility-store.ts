@@ -1,11 +1,11 @@
 /** Shared native-tab visibility signal owned by Steam, not by the React panel. */
 export interface QamVisibilityStore {
-  get(): boolean;
+  get(): boolean | null;
   set(visible: boolean): void;
   subscribe(listener: (visible: boolean) => void): () => void;
 }
 
-export function createQamVisibilityStore(initial = true): QamVisibilityStore {
+export function createQamVisibilityStore(initial: boolean | null = null): QamVisibilityStore {
   let visible = initial;
   const listeners = new Set<(visible: boolean) => void>();
   return {

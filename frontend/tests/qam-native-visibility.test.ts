@@ -22,12 +22,13 @@ test('the visibility store publishes only real changes', () => {
   const store = createQamVisibilityStore();
   const seen: boolean[] = [];
   const unsubscribe = store.subscribe((visible) => seen.push(visible));
+  assert.equal(store.get(), null);
   store.set(true);
   store.set(false);
   store.set(false);
-  assert.deepEqual(seen, [false]);
+  assert.deepEqual(seen, [true, false]);
   assert.equal(store.get(), false);
   unsubscribe();
   store.set(true);
-  assert.deepEqual(seen, [false]);
+  assert.deepEqual(seen, [true, false]);
 });

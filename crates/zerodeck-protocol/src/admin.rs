@@ -36,7 +36,10 @@ pub enum ReleaseTarget {
     /// Follow the beta channel.
     Beta,
     /// Install and pin one exact signed version.
-    ExactVersion(String),
+    ExactVersion {
+        /// Exact version, with or without a leading `v`.
+        version: String,
+    },
     /// Install one approved preview.
     Preview {
         /// Pull request number.
@@ -314,7 +317,7 @@ pub fn validate_admin_action(action: &AdminAction) -> Result<(), AdminValidation
         }
         AdminAction::Switch { target } => match target {
             ReleaseTarget::Stable | ReleaseTarget::Beta => Ok(()),
-            ReleaseTarget::ExactVersion(value) => validate_exact_version(value),
+            ReleaseTarget::ExactVersion { version } => validate_exact_version(version),
             ReleaseTarget::Preview { pr, .. } => {
                 if *pr == 0 {
                     Err(AdminValidationError::PreviewNumber)
@@ -398,13 +401,17 @@ mod tests {
     fn exact_version_requires_semver_and_no_preview_scope() {
         assert!(
             validate_admin_action(&AdminAction::Switch {
-                target: ReleaseTarget::ExactVersion("v0.1.8".to_owned()),
+                target: ReleaseTarget::ExactVersion {
+                    version: "v0.1.8".to_owned(),
+                },
             })
             .is_ok()
         );
         assert!(
             validate_admin_action(&AdminAction::Switch {
-                target: ReleaseTarget::ExactVersion("../main".to_owned()),
+                target: ReleaseTarget::ExactVersion {
+                    version: "../main".to_owned(),
+                },
             })
             .is_err()
         );
@@ -414,6 +421,19 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn exact_version_uses_the_frontend_object_shape() {
+        let raw = serde_json::json!({"kind": "exact_version", "version": "0.1.8"});
+        let target: ReleaseTarget = serde_json::from_value(raw.clone()).expect("deserialize");
+        assert_eq!(
+            target,
+            ReleaseTarget::ExactVersion {
+                version: "0.1.8".to_owned()
+            }
+        );
+        assert_eq!(serde_json::to_value(&target).expect("serialize"), raw);
     }
 
     #[test]

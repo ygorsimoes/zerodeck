@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 
 import type { PluginLoader } from '../decky/plugin-loader.ts';
+import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
 import { discoverVisibleContext, type QamContext } from './context.ts';
@@ -195,6 +196,7 @@ export class QamHost {
   unmount(): void {
     if (!this.mounted) return;
     this.context?.window.removeEventListener('keydown', this.onKeyDown);
+    setQuickAccessVisible(false);
     this.adapter?.unmount();
     this.context = undefined;
     setSurfaceContext(null);

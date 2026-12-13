@@ -9,7 +9,7 @@ use zerodeck_protocol::{
 };
 
 use crate::UpdateError;
-use crate::admin::{AdminOperationStore, AdminPlanStore};
+use crate::admin::{AdminOperationStore, AdminPlanStore, lock_admin_execution};
 use crate::generation::GenerationStore;
 use crate::state::StateStore;
 use crate::update_check::check_store;
@@ -149,7 +149,7 @@ pub fn resolve_admin_plan(
                 | AdminAction::Switch {
                     target: ReleaseTarget::Stable
                         | ReleaseTarget::Beta
-                        | ReleaseTarget::ExactVersion(_)
+                        | ReleaseTarget::ExactVersion { .. }
                 }
         )
     {
@@ -179,7 +179,7 @@ pub fn resolve_admin_plan(
                 require_channel(&target, "beta")?;
                 Some(target)
             }
-            ReleaseTarget::ExactVersion(version) => {
+            ReleaseTarget::ExactVersion { version } => {
                 let target = available_target(update)?;
                 if normalize_version(&target.version) != normalize_version(version) {
                     return Err(rejected(format!(
@@ -250,6 +250,7 @@ fn persist_plan(
     source_anchor: Option<String>,
 ) -> Result<AdminPlan, UpdateError> {
     let store = state_store(root);
+    let _execution = lock_admin_execution(&store)?;
     let state = store.read_optional()?.unwrap_or_default();
     if AdminOperationStore::for_state(&store)
         .active(now)?
@@ -373,7 +374,9 @@ mod tests {
         write_check(&dir, "0.2.0");
         let update = check_updates(&dir).expect("check").update;
         let action = AdminAction::Switch {
-            target: ReleaseTarget::ExactVersion("v9.9.9".to_owned()),
+            target: ReleaseTarget::ExactVersion {
+                version: "v9.9.9".to_owned(),
+            },
         };
         assert!(
             resolve_admin_plan(

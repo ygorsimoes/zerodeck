@@ -99,6 +99,18 @@ impl AdminOperationStore {
         Ok(Some(operation))
     }
 
+    /// Removes the operation file after a failed reservation.
+    pub fn remove(&self) -> Result<(), UpdateError> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(UpdateError::Io {
+                path: self.path.clone(),
+                source,
+            }),
+        }
+    }
+
     /// Writes the operation atomically with root-only permissions.
     pub fn write(&self, operation: &AdminOperation) -> Result<(), UpdateError> {
         let bytes = serde_json::to_vec_pretty(operation)?;

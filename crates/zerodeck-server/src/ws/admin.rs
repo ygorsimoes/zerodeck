@@ -271,7 +271,7 @@ mod tests {
             route: "zerodeck/system/cancel".to_owned(),
             args: vec![json!("7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4")],
         };
-        let reply = dispatch_admin(&state(), &call).await;
+        let reply = crate::ws::dispatch::dispatch_call(state(), call).await;
         match reply {
             zerodeck_protocol::WsServerMessage::Reply { result, .. } => {
                 assert_eq!(result["cancelled"], true);

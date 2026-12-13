@@ -59,6 +59,11 @@ lint:
 test:
     {{ dev }} just _cargo-test _py-test _fe-test
 
+# QAM unit and contract tests
+[group('checks')]
+test-qam:
+    {{ dev }} just _test-qam
+
 # Packaged lifecycle: real bootstrap/controller install in a disposable redirected root
 [group('checks')]
 test-lifecycle:
@@ -570,6 +575,10 @@ _doc:
 [private]
 _cargo-test:
     cargo test --workspace --locked
+
+[private]
+_test-qam:
+    node --test frontend/tests/qam-*.test.ts frontend/tests/steam-*.test.ts
 
 [private]
 _test-lifecycle:

@@ -17,6 +17,7 @@ mod plugin_adoption;
 mod preview;
 mod preview_bundle;
 pub mod public_status;
+mod qam_mode;
 mod request;
 mod schema;
 pub mod service;
@@ -73,6 +74,7 @@ pub use preview_bundle::{
 pub use public_status::{
     PUBLIC_STATUS_SCHEMA, PublicPending, PublicPreview, PublicRelease, PublicStatus, PublicUpdate,
 };
+pub use qam_mode::{QamMode, QamModeStore};
 pub use request::{APPLY_REQUEST_SCHEMA, ApplyKind, ApplyRequest, ApplyRequestStore};
 pub use schema::{Schema, SchemaFile};
 pub use service::{

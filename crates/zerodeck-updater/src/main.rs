@@ -10,23 +10,23 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use semver::Version;
 use url::Url;
 use zerodeck_updater::{
     ACTIVATION_DEADLINE, APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore,
     AuthorizedRelease, BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions,
     GenerationId, GenerationStore, HostInstallOptions, PreviewDescriptor, PreviewDescriptorExt,
-    PreviewScope, RecoveryJournal, RecoveryMode, ReleaseIdentity, SelectionPolicy, StateStore,
-    SystemCommandRunner, SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions,
-    UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
-    bootstrap_generation, confirm_bootstrap, create_backup, disable_marker, enable_marker,
-    enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
-    execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
-    plan_exact_install, plan_uninstall, plan_user_integration, prepare_bootstrap,
-    record_failure_best_effort, record_selection_best_effort, recover, recover_before_boot,
-    restore_backup, run_doctor, select_preview, stage_local_archive, stage_release,
-    verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
+    PreviewScope, QamMode, QamModeStore, RecoveryJournal, RecoveryMode, ReleaseIdentity,
+    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, TokioSystemctl,
+    TrustStateStore, UninstallOptions, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive,
+    adopt_plugin, apply_pending, bootstrap_generation, confirm_bootstrap, create_backup,
+    disable_marker, enable_marker, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel,
+    execute_uninstall, execute_user_integration, inspect_steam_prerequisite, install_host_with,
+    lock_for_uninstall, plan_exact_install, plan_uninstall, plan_user_integration,
+    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
+    recover_before_boot, restore_backup, run_doctor, select_preview, stage_local_archive,
+    stage_release, verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
     verify_preview_index, verify_ready,
 };
 
@@ -110,6 +110,15 @@ enum Command {
         /// Require the PR preview to have full scope.
         #[arg(long)]
         full: bool,
+    },
+    /// Inspect or change the native QAM mode.
+    Qam {
+        /// `status`, `off`, `auto` or `on`.
+        #[arg(value_enum)]
+        action: QamAction,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the redacted installed, staged, pending, and last-result summary.
     Status {
@@ -289,6 +298,15 @@ enum Command {
     /// Internal: exec the selected generation's daemon as systemd's main process.
     #[command(hide = true)]
     ExecCurrent,
+}
+
+/// Closed native QAM actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum QamAction {
+    Status,
+    Off,
+    Auto,
+    On,
 }
 
 #[derive(Debug, Subcommand)]
@@ -526,6 +544,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             start,
             full,
         } => run_switch(&cli.root, &target.join(" "), start, full).await,
+        Command::Qam { action, json } => run_qam(&cli.root, action, json),
         Command::Status { json } => run_status(&cli.root, json),
         Command::SteamPreflight {
             home,
@@ -2666,6 +2685,44 @@ fn update_failure_name(failure: zerodeck_protocol::update::UpdateCheckFailure) -
         UpdateCheckFailure::Expired => "expired",
         UpdateCheckFailure::Invalid => "invalid",
     }
+}
+
+fn run_qam(root: &Path, action: QamAction, json: bool) -> Result<(), UpdateError> {
+    let store = QamModeStore::for_root(root);
+    match action {
+        QamAction::Status => {
+            let (mode, source) = store.read()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": mode.as_str(),
+                        "source": source,
+                    }))?
+                );
+            } else {
+                println!("qam mode: {} ({source})", mode.as_str());
+            }
+        }
+        QamAction::Off | QamAction::Auto | QamAction::On => {
+            let mode = match action {
+                QamAction::Off => QamMode::Off,
+                QamAction::Auto => QamMode::Auto,
+                QamAction::On => QamMode::On,
+                QamAction::Status => unreachable!(),
+            };
+            store.write(mode)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "mode": mode.as_str() }))?
+                );
+            } else {
+                println!("qam mode set to {}", mode.as_str());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_status(root: &Path, json: bool) -> Result<(), UpdateError> {

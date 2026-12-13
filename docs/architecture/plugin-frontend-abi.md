@@ -149,6 +149,11 @@ Readiness is reported as `{surface, phase, registered, mounted, visible, reason?
 - `degraded`: the visible overlay is serving the panel after a native failure.
 - `failed`: no usable surface.
 
+Plugin CSS, modals, the file picker and panel focus/listeners resolve the visible `QamContext`
+instead of the `SharedJSContext` document. A native tab reports `mounted` only after its React tree
+commits; Steam visibility alone never claims a mount. Closing the native panel renders a reopen
+landing so the tab never becomes an empty surface.
+
 `qam_ready` remains the legacy compatibility boolean and follows `mounted`. The supervisor does not
 treat a closed QAM, an unopened menu, Steam startup or a planned loader restart as a failure.
 
@@ -156,8 +161,10 @@ The QAM panel uses areas for **Plugins**, **ZeroDeck** and **Diagnóstico**. Plu
 disabled plugins and opens a detail containing the plugin's `content` inside an error boundary;
 enable/disable, reload, local install, uninstall and ordering sit in the managed detail. ZeroDeck
 shows the installed identity, selected channel, available release, typed operation progress and
-authorization state. When the daemon advertises `cli-only`, privileged actions are hidden and the
-exact `zerodeckctl admin apply --plan <id>` handoff is shown. Diagnostics reports daemon, Steam
+authorization state. When the daemon advertises `cli-only`, the panel can prepare a plan and shows
+the exact `admin authorize --plan <id>` handoff; after that external approval the panel applies the
+same id. `unavailable` hides the privileged actions entirely.
+Diagnostics reports daemon, Steam
 environment, CEF runtime, surface, safe mode, Python-host readiness and plugin failures.
 
 Native mode is read from `ZERODECK_QAM_NATIVE` or `<root>/state/qam-mode.json` and injected as

@@ -17,8 +17,11 @@ Run `bash scripts/qam-auth-probe.sh` as the desktop user and
 
 The secure default is `ZERODECK_ADMIN_AUTH=cli-only`. A `polkit` result is not enabled merely by the
 probe: `pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan <uuid>` must display a
-prompt outside the Steam page, and `zerodeck-admin.service` must then accept the plan only because
-`authorized_at` was recorded.
+prompt outside the Steam page, and `zerodeck-admin.service` must then accept the exact plan only
+because `authorized_at` was recorded. The service reads the plan id from the root-owned
+`state/admin-apply.env` written by the daemon; it never re-reads the single slot. In `cli-only`, run
+`sudo /home/.zerodeck/bin/zerodeckctl admin authorize --plan <uuid> --root /home/.zerodeck`, then
+retry Apply in the panel.
 
 A session bus alone is not proof. Before enabling Phase 4B, perform one controlled, harmless
 authorization with the QAM helper and confirm that the prompt appears outside the Steam page.
@@ -58,7 +61,7 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 
 | # | Scenario | Expected | Evidence |
 |---|---|---|---|
-| 18 | Plugin calls `system/apply` | `AdminAuthorizationRequired` | test/log |
+| 18 | Plugin calls `system/apply` without external approval | `AdminAuthorizationRequired` with the exact command; plan remains unconsumed | test/log |
 | 19 | Invalid signature/digest | install blocked before mutation | log |
 | 20 | Revoked/expired preview | not installable | status |
 | 21 | CLI, QAM, timer concurrency | one operation, others refused | log |
@@ -66,19 +69,32 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | 23 | Failed activation | rollback/recovery path | log |
 | 24 | Restart during apply | no duplicate operation | operation log |
 | 25 | Teardown | third-party patches preserved | inspection |
+| 26 | Native close/reopen | reopen landing appears; no empty tab; one tab only | screenshot/log |
+| 27 | Expired/abandoned plan | replaced or cancelled; next plan is accepted | operation log |
+| 28 | Changed signed target | apply rejected before activation; plan not consumed | log |
+| 29 | Structured heartbeat | `qam` reports `surface`, `phase`, `registered`, `mounted`, `visible`; `qam_ready` matches `mounted` | `/cef/status` |
 
 ### Performance
 
 | # | Scenario | Target | Evidence |
 |---|---|---|---|
-| 26 | Steam discovery | once per context; no per-render scan | instrumented marks |
-| 27 | QAM closed | no visual polling; heartbeat only | CPU/metrics |
-| 28 | 10 reinjections | no listener/root growth | counts |
-| 29 | Existing budgets | no unjustified regression | `performance-budget.md` |
+| 30 | Steam discovery | once per context; no per-render scan | instrumented marks |
+| 31 | QAM closed | no visual polling; heartbeat only; status reads state without spawning a controller | CPU/metrics |
+| 32 | 10 reinjections | no listener/root growth | counts |
+| 33 | Existing budgets | no unjustified regression | `performance-budget.md` |
+
+## Automated gates
+
+Run `pnpm --dir frontend test` for the panel, focus, native adapter, readiness and admin contract.
+Run the packaged Playwright suite against a daemon for `frontend/e2e/specs/qam-native.spec.ts`; the
+`?native=1` harness installs a fake Webpack QAM renderer and exercises the real tab lifecycle, close
+landing and reopen path. `cargo test -p zerodeck-updater --test admin_security` covers expiry,
+single-use consumption, external authorization and target changes. These automated gates do not
+replace any physical row above.
 
 ## Exit criteria
 
-- All 29 rows recorded with pass/fail.
+- All 33 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

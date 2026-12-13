@@ -140,7 +140,8 @@ zerodeck qam on     # QA mode; structural checks still apply
 
 Privileged actions (upgrade, channel/version switch, preview, rollback, uninstall) require an
 OS-mediated authorizer outside the Steam page. The safe default is `cli-only`: the QAM prepares the
-plan and shows `zerodeckctl admin apply --plan <id>`. The Polkit action is restricted to the
+plan and shows the exact `admin authorize --plan <id>` handoff; after that approval the panel
+applies the same id. The Polkit action is restricted to the
 root-owned `zerodeck-authorize` wrapper; a page token or React confirmation is never authorization.
 
 ## Everyday commands

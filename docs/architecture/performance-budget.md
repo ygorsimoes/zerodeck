@@ -17,7 +17,7 @@ never gate a merge or a channel.
 | 100 CEF reinjections | **no unbounded attempts, connections, listeners or memory growth** | supervisor soak test |
 | QAM renderer discovery | **once per injection/context**, never per render | bridge budget and tests |
 | QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
-| QAM closed | **no visual polling**; heartbeat and inventory events only | app/panel tests |
+| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, `ControllerAdmin` status path |
 | QAM reinjections | **no duplicate roots, tabs, listeners or patches** | regression/adapter tests |
 
 Steam startup, plugin import time and the device's thermal state are external to these budgets.

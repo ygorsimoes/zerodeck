@@ -26,11 +26,11 @@ use zerodeck_updater::{
     check_updates, confirm_bootstrap, create_backup, disable_marker, enable_marker,
     enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
     execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
-    operation_for, plan_exact_install, plan_uninstall, plan_user_integration, prepare_apply,
-    prepare_bootstrap, record_failure_best_effort, record_operation, record_selection_best_effort,
-    recover, recover_before_boot, resolve_admin_plan, restore_backup, run_doctor, select_preview,
-    stage_local_archive, stage_release, verify_exact_descriptor_files, verify_preview_archive,
-    verify_preview_files, verify_preview_index, verify_ready,
+    mark_authorized, operation_for, plan_exact_install, plan_uninstall, plan_user_integration,
+    prepare_apply, prepare_bootstrap, record_failure_best_effort, record_operation,
+    record_selection_best_effort, recover, recover_before_boot, resolve_admin_plan, restore_backup,
+    run_doctor, select_preview, stage_local_archive, stage_release, verify_exact_descriptor_files,
+    verify_preview_archive, verify_preview_files, verify_preview_index, verify_ready,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -335,6 +335,12 @@ enum AdminCommand {
     },
     /// Apply the current single-slot plan (used by the root oneshot service).
     ApplyCurrent {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark one plan authorized after the OS-mediated prompt.
+    Authorize {
+        plan: Uuid,
         #[arg(long)]
         json: bool,
     },
@@ -2879,6 +2885,18 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
                 .read_optional()?
                 .ok_or(UpdateError::MissingApplyRequest)?;
             apply_admin_plan(root, plan.id, json).await
+        }
+        AdminCommand::Authorize { plan, json } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let authorized = mark_authorized(root, plan, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&authorized)?);
+            } else {
+                println!("plan {} authorized", authorized.id);
+            }
+            Ok(())
         }
         AdminCommand::Status { json } => {
             let state = StateStore::new(root.join("state/update.json"));

@@ -15,6 +15,7 @@ use zerodeck_core::{
 use zerodeck_plugin_host::{PluginEvent, PythonHostConfig};
 
 use crate::ServerError;
+use crate::admin::AdminBackend;
 use crate::ws_sync::WsSyncCache;
 
 /// Build identity compiled into this binary (`ZERODECK_BUILD_ID`, or `dev` for local builds).
@@ -176,6 +177,7 @@ struct AppStateInner {
     ws_sync_cache: Arc<WsSyncCache>,
     global_call_slots: Arc<Semaphore>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
+    admin_backend: Option<Arc<dyn AdminBackend>>,
     shutdown_tx: watch::Sender<bool>,
     active_tasks: Arc<ActiveTasks>,
 }
@@ -187,6 +189,7 @@ pub struct AppStateBuilder {
     backend: PluginBackend,
     http_client: Option<CheckedHttpClient>,
     cef_supervisor: Option<Arc<CefSupervisor>>,
+    admin_backend: Option<Arc<dyn AdminBackend>>,
 }
 
 impl AppStateBuilder {
@@ -212,6 +215,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// Exposes the typed QAM administration backend.
+    #[must_use]
+    pub fn admin_backend(mut self, backend: Arc<dyn AdminBackend>) -> Self {
+        self.admin_backend = Some(backend);
+        self
+    }
+
     /// Creates the state with a fresh ephemeral auth token.
     pub fn build(self) -> Result<AppState, ServerError> {
         let http_client = match self.http_client {
@@ -228,6 +238,7 @@ impl AppStateBuilder {
             self.backend,
             http_client,
             self.cef_supervisor,
+            self.admin_backend,
         ))
     }
 }
@@ -242,6 +253,7 @@ impl AppState {
             backend: PluginBackend::Static(Vec::new()),
             http_client: None,
             cef_supervisor: None,
+            admin_backend: None,
         }
     }
 
@@ -250,6 +262,7 @@ impl AppState {
         backend: PluginBackend,
         http_client: CheckedHttpClient,
         cef_supervisor: Option<Arc<CefSupervisor>>,
+        admin_backend: Option<Arc<dyn AdminBackend>>,
     ) -> Self {
         let ws_sync_cache = Arc::new(WsSyncCache::new(
             config.ws_sync_cache_capacity,
@@ -268,6 +281,7 @@ impl AppState {
                 ws_sync_cache,
                 global_call_slots,
                 cef_supervisor,
+                admin_backend,
                 shutdown_tx,
                 active_tasks,
             }),
@@ -306,6 +320,11 @@ impl AppState {
     /// Steam CEF supervisor when the daemon started one.
     pub(crate) fn cef_supervisor(&self) -> Option<&Arc<CefSupervisor>> {
         self.inner.cef_supervisor.as_ref()
+    }
+
+    /// Typed QAM administration backend, when one was installed.
+    pub(crate) fn admin_backend(&self) -> Option<&Arc<dyn AdminBackend>> {
+        self.inner.admin_backend.as_ref()
     }
 
     /// Signal open WebSocket sessions and server background tasks to shut down gracefully.

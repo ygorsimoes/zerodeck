@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admin;
 mod install;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -543,6 +544,7 @@ fn build_app_state(
 ) -> Result<AppState> {
     let mut builder = AppState::builder(config)
         .manager(Arc::clone(manager))
+        .admin_backend(Arc::new(admin::ControllerAdmin::from_env()))
         .http_client(manager.http_client().clone());
     if let Some(supervisor) = cef_supervisor {
         builder = builder.cef_supervisor(supervisor);

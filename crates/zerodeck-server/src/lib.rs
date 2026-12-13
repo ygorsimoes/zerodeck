@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admin;
 mod auth;
 mod error;
 mod fetch;
@@ -11,6 +12,7 @@ mod update_status;
 mod ws;
 mod ws_sync;
 
+pub use admin::{AdminBackend, AdminError, AdminFuture};
 pub use error::ServerError;
 pub use routes::{build_router, serve};
 pub use state::{AppState, AppStateBuilder, ServerConfig, build_id};

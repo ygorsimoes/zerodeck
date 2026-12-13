@@ -44,8 +44,8 @@ pub use activation::{
     recover_with,
 };
 pub use admin::{
-    AdminOperationStore, AdminPlanStore, check_updates, operation_for, prepare_apply,
-    record_operation, resolve_admin_plan,
+    AdminOperationStore, AdminPlanStore, check_updates, detect_authorization, mark_authorized,
+    operation_for, prepare_apply, record_operation, resolve_admin_plan,
 };
 pub use backup::{BackupManifest, BackupOutcome, RestoreOutcome, create_backup, restore_backup};
 pub use boot::BootRecoveryMarker;

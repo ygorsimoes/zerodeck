@@ -3,6 +3,8 @@ import { createElement, type ReactNode } from 'react';
 import { PanelBoundary } from './boundary.ts';
 import type { QamSurface } from './native.ts';
 import { renderPlugins } from './plugins/panel.ts';
+import { SystemPanel } from './system/panel.ts';
+import type { AdminOperation, SystemStatus } from './system/types.ts';
 
 /** Render variant: the native tab has no page overlay positioning or floating toggle. */
 export type QamVariant = 'native' | 'overlay';
@@ -102,6 +104,14 @@ export interface QamViewProps {
   surface?: QamSurface;
   /** Render variant; native removes fixed positioning and the floating toggle. */
   variant?: QamVariant;
+  /** Typed administration status for the ZeroDeck area. */
+  systemStatus?: SystemStatus | null;
+  systemOperation?: AdminOperation | null;
+  systemBusy?: boolean;
+  onSystemCheck?: () => void;
+  onSystemPlanUpgrade?: () => void;
+  onSystemApply?: () => void;
+  onSystemUninstall?: () => void;
   /** Milliseconds used to judge whether a check expired; tests pin it, the app passes `Date.now()`. */
   now?: number;
   onToggleOpen: () => void;
@@ -323,6 +333,15 @@ function renderSystem(props: QamViewProps): ReactNode {
   return createElement(
     'div',
     { className: 'zerodeck-qam-system' },
+    createElement(SystemPanel, {
+      status: props.systemStatus,
+      operation: props.systemOperation,
+      busy: props.systemBusy,
+      onCheck: props.onSystemCheck,
+      onPlanUpgrade: props.onSystemPlanUpgrade,
+      onApply: props.onSystemApply,
+      onUninstall: props.onSystemUninstall,
+    }),
     createElement(
       'section',
       { 'data-testid': 'zerodeck-updates', 'aria-label': 'Atualizações' },

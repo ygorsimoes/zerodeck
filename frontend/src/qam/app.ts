@@ -1,10 +1,12 @@
-import { createElement, useCallback, useEffect, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PluginLoader } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
 import type { QamSurface } from './native.ts';
 import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
+import { SystemApi } from './system/api.ts';
+import type { AdminOperation, SystemStatus } from './system/types.ts';
 import {
   type QamHealthEntry,
   type QamInstalledInfo,
@@ -77,8 +79,13 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [update, setUpdate] = useState<QamUpdateStatus | null>(null);
   const [installed, setInstalled] = useState<QamInstalledInfo | null>(null);
   const [busy, setBusy] = useState<string | undefined>();
+  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
+  const [systemOperation, setSystemOperation] = useState<AdminOperation | null>(null);
+  const [systemPlanId, setSystemPlanId] = useState<string | undefined>();
+  const [systemBusy, setSystemBusy] = useState(false);
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
   const [, setRevision] = useState(0);
+  const systemApi = useMemo(() => new SystemApi(props.router), [props.router]);
   const opener = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
@@ -162,10 +169,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (inFlight) return;
       inFlight = true;
       try {
-        const [cef, entries, status] = await Promise.all([
+        const [cef, entries, status, system] = await Promise.all([
           fetchCefState(props.origin, props.getToken()),
           props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
           props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
+          systemApi.status().catch(() => null),
         ]);
         if (cancelled) return;
         setCefState(cef.state);
@@ -173,6 +181,8 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
         setUpdate(status?.update ?? null);
         setInstalled(status?.installed ?? null);
+        setSystemStatus(system);
+        setSystemOperation(system?.operation ?? null);
       } finally {
         inFlight = false;
       }
@@ -185,7 +195,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, props.origin, props.getToken, props.router.call]);
+  }, [open, props.origin, props.getToken, props.router.call, systemApi.status]);
 
   const summaries = props.loader.pluginSummaries();
   // A plugin can disappear after an uninstall or a reconnect: fall back to the list instead of
@@ -274,6 +284,79 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
+  const refreshSystem = async () => {
+    try {
+      const status = await systemApi.status();
+      setSystemStatus(status);
+      setSystemOperation(status.operation ?? null);
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] system status refresh failed', err);
+    }
+  };
+
+  const systemCheck = async () => {
+    setSystemBusy(true);
+    setActionError(null);
+    try {
+      await systemApi.check();
+      await refreshSystem();
+    } catch (err: unknown) {
+      setActionError({ name: 'system', message: describeActionError(err) });
+    } finally {
+      setSystemBusy(false);
+    }
+  };
+
+  const systemPlanUpgrade = async () => {
+    setSystemBusy(true);
+    setActionError(null);
+    try {
+      const plan = await systemApi.plan({ kind: 'upgrade' });
+      setSystemPlanId(plan.id);
+      if (systemStatus?.admin_authorization === 'polkit') {
+        await systemApi.authorize(plan.id);
+        const operation = await systemApi.apply(plan.id);
+        setSystemOperation(operation);
+      }
+    } catch (err: unknown) {
+      setActionError({ name: 'system', message: describeActionError(err) });
+    } finally {
+      setSystemBusy(false);
+    }
+  };
+
+  const systemApply = async () => {
+    if (!systemPlanId) return;
+    setSystemBusy(true);
+    setActionError(null);
+    try {
+      const operation = await systemApi.apply(systemPlanId);
+      setSystemOperation(operation);
+    } catch (err: unknown) {
+      setActionError({ name: 'system', message: describeActionError(err) });
+    } finally {
+      setSystemBusy(false);
+    }
+  };
+
+  const systemUninstall = async () => {
+    setSystemBusy(true);
+    setActionError(null);
+    try {
+      const plan = await systemApi.plan({ kind: 'uninstall' });
+      setSystemPlanId(plan.id);
+      if (systemStatus?.admin_authorization === 'polkit') {
+        await systemApi.authorize(plan.id);
+        const operation = await systemApi.uninstall(plan.id);
+        setSystemOperation(operation);
+      }
+    } catch (err: unknown) {
+      setActionError({ name: 'system', message: describeActionError(err) });
+    } finally {
+      setSystemBusy(false);
+    }
+  };
+
   const installLocal = async () => {
     if (!props.openPicker) return;
     setBusy('__install__');
@@ -335,6 +418,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     health,
     update,
     installed,
+    systemStatus,
+    systemOperation,
+    systemBusy,
+    onSystemCheck: () => {
+      void systemCheck();
+    },
+    onSystemPlanUpgrade: () => {
+      void systemPlanUpgrade();
+    },
+    onSystemApply: () => {
+      void systemApply();
+    },
+    onSystemUninstall: () => {
+      void systemUninstall();
+    },
     onToggleOpen: togglePanel,
     onOpenTab: setTab,
     onSelect: (name) => {

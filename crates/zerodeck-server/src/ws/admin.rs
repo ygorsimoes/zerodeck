@@ -8,10 +8,13 @@ use crate::admin::{AdminBackend, AdminError};
 use crate::state::AppState;
 use crate::ws::errors::ws_error;
 
-fn backend(state: &AppState) -> Result<&std::sync::Arc<dyn AdminBackend>, WsServerMessage> {
+fn backend(
+    state: &AppState,
+    id: u64,
+) -> Result<&std::sync::Arc<dyn AdminBackend>, WsServerMessage> {
     state.admin_backend().ok_or_else(|| {
         ws_error(
-            0,
+            id,
             "AdminUnavailableError",
             "QAM administration is unavailable",
             None,
@@ -53,14 +56,9 @@ fn plan_id(id: u64, args: &[Value]) -> Result<Uuid, WsServerMessage> {
 }
 
 pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
-    let backend = match backend(state) {
+    let backend = match backend(state, call.id) {
         Ok(backend) => backend,
-        Err(mut error) => {
-            if let WsServerMessage::Error { id, .. } = &mut error {
-                *id = call.id;
-            }
-            return error;
-        }
+        Err(error) => return error,
     };
     match call.route.as_str() {
         "zerodeck/system/status" => match backend.status().await {

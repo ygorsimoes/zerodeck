@@ -407,6 +407,7 @@ mod tests {
             context: status.context.clone().expect("context"),
             attempt: status.attempt.clone().expect("attempt"),
             qam_ready,
+            qam: None,
         }
     }
 

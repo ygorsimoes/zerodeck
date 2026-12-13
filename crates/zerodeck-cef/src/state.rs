@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{CdpTabDescriptor, CefError, is_gamepadui_tab, is_loopback_ws_url};
+use zerodeck_protocol::{QamPhase, QamStatus, QamSurface};
 
 /// Public snapshot of the Steam integration, independent from daemon health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -27,6 +28,9 @@ pub struct CefStatus {
     pub context: Option<String>,
     /// Whether the injected frontend confirmed that the Quick Access Menu is mounted.
     pub qam_ready: bool,
+    /// Structured lifecycle reported by the injected frontend.
+    #[serde(default)]
+    pub qam: QamStatus,
     /// Failures still inside the rolling failure window.
     pub consecutive_failures: usize,
     /// Milliseconds until the next automatic attempt while in `backoff`.
@@ -131,6 +135,11 @@ fn bounded(value: Option<String>) -> Option<String> {
     value.map(|value| value.chars().take(200).collect())
 }
 
+fn normalize_qam(mut qam: QamStatus) -> QamStatus {
+    qam.reason = bounded(qam.reason);
+    qam
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,6 +158,9 @@ pub struct CefConfirmation {
     /// True once the Quick Access Menu is mounted, not merely when the bundle connected.
     #[serde(default)]
     pub qam_ready: bool,
+    /// Structured lifecycle for new clients; absent on legacy confirmations.
+    #[serde(default)]
+    pub qam: Option<QamStatus>,
 }
 
 /// One injection attempt, bound to a daemon instance, CEF target and attempt id.
@@ -283,6 +295,7 @@ pub(crate) struct CefMachine {
     reason_code: Option<CefReasonCode>,
     attempt: Option<InjectionAttempt>,
     qam_ready: bool,
+    qam: QamStatus,
     client: CefClientStatus,
     next_probe_at: Option<Instant>,
     failures: VecDeque<Instant>,
@@ -308,6 +321,7 @@ impl CefMachine {
             reason_code: None,
             attempt: None,
             qam_ready: false,
+            qam: QamStatus::default(),
             client: CefClientStatus::default(),
             next_probe_at: None,
             failures: VecDeque::new(),
@@ -328,6 +342,7 @@ impl CefMachine {
             attempt: self.attempt.as_ref().map(|a| a.attempt.clone()),
             context: self.attempt.as_ref().map(|a| a.context.clone()),
             qam_ready: self.qam_ready,
+            qam: self.qam.clone(),
             consecutive_failures: self.failures.len(),
             retry_in_ms: self.next_retry_at.map(|retry| {
                 u64::try_from(retry.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
@@ -353,9 +368,29 @@ impl CefMachine {
             return Err(CefError::StaleConfirmation);
         }
         self.last_heartbeat = Some(now);
-        if confirmation.qam_ready {
+        let qam = confirmation.qam.clone().map(normalize_qam).or_else(|| {
+            confirmation.qam_ready.then_some(QamStatus {
+                surface: QamSurface::Overlay,
+                phase: QamPhase::Ready,
+                registered: true,
+                mounted: true,
+                visible: false,
+                reason: None,
+            })
+        });
+        if let Some(qam) = qam {
+            self.qam = qam;
+        }
+        let healthy = confirmation.qam_ready
+            || matches!(
+                self.qam.phase,
+                QamPhase::Prepared | QamPhase::Ready | QamPhase::Degraded
+            )
+            || self.qam.registered
+            || self.qam.mounted;
+        if healthy {
             self.phase = Phase::Active;
-            self.qam_ready = true;
+            self.qam_ready = self.qam.mounted || confirmation.qam_ready;
             self.reason = None;
             self.reason_code = None;
             self.confirm_deadline = None;
@@ -421,6 +456,7 @@ impl CefMachine {
                 self.reason = None;
                 self.reason_code = Some(CefReasonCode::RuntimeIncompatible);
                 self.qam_ready = false;
+                self.qam = QamStatus::default();
                 self.confirm_deadline = None;
                 self.last_heartbeat = None;
                 self.injection_in_flight = false;
@@ -457,6 +493,10 @@ impl CefMachine {
             return Err(CefError::StaleConfirmation);
         }
         self.last_heartbeat = Some(now);
+        if let Some(qam) = confirmation.qam.clone() {
+            self.qam = normalize_qam(qam);
+            self.qam_ready = self.qam.mounted;
+        }
         Ok(())
     }
 
@@ -477,6 +517,7 @@ impl CefMachine {
         self.reason_code = Some(CefReasonCode::SafeMode);
         self.attempt = None;
         self.qam_ready = false;
+        self.qam = QamStatus::default();
         self.client = CefClientStatus::default();
         self.next_probe_at = None;
         self.confirm_deadline = None;
@@ -494,6 +535,7 @@ impl CefMachine {
             self.failures.clear();
             self.attempt = None;
             self.qam_ready = false;
+            self.qam = QamStatus::default();
             self.client = CefClientStatus::default();
             self.last_failure = None;
             self.next_probe_at = None;
@@ -562,6 +604,7 @@ impl CefMachine {
                 self.reason_code = Some(CefReasonCode::ContextGone);
                 self.attempt = None;
                 self.qam_ready = false;
+                self.qam = QamStatus::default();
                 self.client = CefClientStatus::default();
                 self.next_probe_at = None;
                 self.confirm_deadline = None;
@@ -626,6 +669,7 @@ impl CefMachine {
         self.reason = None;
         self.reason_code = None;
         self.qam_ready = false;
+        self.qam = QamStatus::default();
         self.confirm_deadline = None;
         self.injection_in_flight = false;
         self.next_discovery_at = now;
@@ -660,6 +704,7 @@ impl CefMachine {
             self.reason_code = Some(CefReasonCode::HeartbeatLost);
             self.attempt = None;
             self.qam_ready = false;
+            self.qam = QamStatus::default();
             self.last_heartbeat = None;
             self.next_discovery_at = now;
         }
@@ -750,6 +795,7 @@ impl CefMachine {
 
         self.attempt = None;
         self.qam_ready = false;
+        self.qam = QamStatus::default();
         self.confirm_deadline = None;
         self.last_heartbeat = None;
         self.injection_in_flight = false;
@@ -797,6 +843,7 @@ mod tests {
         CefMachine, CefTiming, Decision, InjectionAttempt, Phase,
     };
     use crate::{CdpTabDescriptor, CefError};
+    use zerodeck_protocol::{QamPhase, QamStatus, QamSurface};
 
     fn tab(id: &str) -> CdpTabDescriptor {
         CdpTabDescriptor {
@@ -833,6 +880,7 @@ mod tests {
             context: attempt.context.clone(),
             attempt: attempt.attempt.clone(),
             qam_ready: true,
+            qam: None,
         }
     }
 
@@ -1360,6 +1408,98 @@ mod tests {
         assert_eq!(status.state, Phase::Backoff.as_str());
         assert_eq!(status.consecutive_failures, 1);
         assert_eq!(status.client.reason.as_deref(), Some("React missing"));
+    }
+
+    fn qam_status(
+        surface: QamSurface,
+        phase: QamPhase,
+        registered: bool,
+        mounted: bool,
+        visible: bool,
+    ) -> QamStatus {
+        QamStatus {
+            surface,
+            phase,
+            registered,
+            mounted,
+            visible,
+            reason: None,
+        }
+    }
+
+    fn confirmation_with_qam(attempt: &InjectionAttempt, qam: QamStatus) -> CefConfirmation {
+        CefConfirmation {
+            instance: attempt.instance.clone(),
+            context: attempt.context.clone(),
+            attempt: attempt.attempt.clone(),
+            qam_ready: qam.mounted,
+            qam: Some(qam),
+        }
+    }
+
+    #[test]
+    fn a_prepared_patch_is_active_without_claiming_the_panel_is_mounted() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(
+                &confirmation_with_qam(
+                    &attempt,
+                    qam_status(QamSurface::Native, QamPhase::Prepared, false, false, false),
+                ),
+                now,
+            )
+            .expect("confirm prepared");
+
+        let status = machine.status(now + Duration::from_secs(30));
+        assert_eq!(status.state, Phase::Active.as_str());
+        assert_eq!(status.qam.phase, QamPhase::Prepared);
+        assert!(!status.qam_ready);
+        assert_ne!(status.state, Phase::SafeMode.as_str());
+    }
+
+    #[test]
+    fn closing_the_qam_is_not_a_heartbeat_failure() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(
+                &confirmation_with_qam(
+                    &attempt,
+                    qam_status(QamSurface::Native, QamPhase::Ready, true, true, true),
+                ),
+                now,
+            )
+            .expect("confirm");
+
+        let heartbeat = confirmation_with_qam(
+            &attempt,
+            qam_status(QamSurface::Native, QamPhase::Ready, true, true, false),
+        );
+        machine
+            .heartbeat(&heartbeat, now + Duration::from_secs(1))
+            .expect("heartbeat");
+        let status = machine.status(now + Duration::from_secs(1));
+        assert_eq!(status.state, Phase::Active.as_str());
+        assert!(!status.qam.visible);
+        assert!(status.qam_ready);
+    }
+
+    #[test]
+    fn legacy_qam_ready_confirmation_maps_to_a_mounted_overlay() {
+        let now = Instant::now();
+        let mut machine = machine();
+        let attempt = drive_to_bootstrapping(&mut machine, now);
+        machine
+            .confirm(&confirmation(&attempt), now)
+            .expect("legacy confirm");
+        let status = machine.status(now);
+        assert_eq!(status.qam.surface, QamSurface::Overlay);
+        assert_eq!(status.qam.phase, QamPhase::Ready);
+        assert!(status.qam.mounted);
+        assert!(status.qam_ready);
     }
 
     #[test]

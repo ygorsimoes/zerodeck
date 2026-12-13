@@ -24,7 +24,7 @@ use zerodeck_updater::{
     SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions, UninstallOutcome,
     UpdateError, UpgradeOutcome, acquire_maintenance_exclusive, adopt_plugin, apply_pending,
     bootstrap_generation, check_updates, confirm_bootstrap, create_backup, disable_marker,
-    enable_marker, enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel,
+    enable_marker, enqueue_rollback_operation, enqueue_upgrade, enqueue_upgrade_with_channel,
     enqueue_upgrade_with_channel_policy, execute_uninstall, execute_user_integration,
     inspect_steam_prerequisite, install_host_with, lock_for_uninstall, mark_authorized,
     operation_for, plan_exact_install, plan_uninstall, plan_user_integration, prepare_apply,
@@ -722,6 +722,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         replace,
                         start,
                         None,
+                        None,
                     )
                     .await
                 } else {
@@ -744,6 +745,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         yes,
                         replace,
                         start,
+                        None,
                         None,
                     )
                     .await
@@ -1076,7 +1078,7 @@ async fn run_update(
     }
     drop(guard);
     if apply {
-        activate_staged_release(root, channel, &digest, start, false, None).await?;
+        activate_staged_release(root, channel, &digest, start, false, None, None).await?;
     }
     Ok(Some(digest))
 }
@@ -1093,6 +1095,7 @@ async fn activate_staged_release(
     start: bool,
     allow_downgrade: bool,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
     let outcome = if channel == Channel::Stable && !allow_downgrade {
@@ -1106,6 +1109,7 @@ async fn activate_staged_release(
             channel,
             allow_downgrade,
             expected_source.cloned(),
+            operation_id,
         )
         .await?
     };
@@ -1205,7 +1209,7 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
         "stable" | "beta" => {
             let channel = Channel::parse(target)
                 .ok_or_else(|| UpdateError::InvalidChannel(target.to_owned()))?;
-            run_switch_channel_expected(root, channel, None, true, None).await
+            run_switch_channel_expected(root, channel, None, true, None, None).await
         }
         _ if target.starts_with('v') => run_switch_exact(root, target).await,
         _ if target.starts_with("pr ") => {
@@ -1223,7 +1227,7 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
 }
 
 async fn run_switch_exact(root: &Path, tag: &str) -> Result<(), UpdateError> {
-    run_switch_exact_expected(root, tag, None, None).await
+    run_switch_exact_expected(root, tag, None, None, None).await
 }
 
 async fn run_switch_exact_expected(
@@ -1231,6 +1235,7 @@ async fn run_switch_exact_expected(
     tag: &str,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     if let Some(expected) = expected_source {
         let current = GenerationStore::open_existing(root)?.current_reference()?;
@@ -1264,6 +1269,7 @@ async fn run_switch_exact_expected(
         &work,
         expected,
         expected_source,
+        operation_id,
     )
     .await;
     let _ = fs::remove_dir_all(&work);
@@ -1280,6 +1286,7 @@ async fn run_switch_exact_inner(
     work: &Path,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let metadata = ensure_directory_url(metadata);
     let targets = ensure_directory_url(targets);
@@ -1431,6 +1438,9 @@ async fn run_switch_exact_inner(
                     "the exact install did not leave a pending transaction".to_owned(),
                 )
             })?;
+            if let Some(operation_id) = operation_id {
+                pending.id = operation_id;
+            }
             pending.selection = zerodeck_updater::Selection::Pinned(identity);
             pending.data_schema = zerodeck_updater::CURRENT_DATA_SCHEMA;
             state.last_result = Some(format!("pinned exact release {tag}"));
@@ -1599,7 +1609,7 @@ async fn run_switch_preview(
     start: bool,
     full: bool,
 ) -> Result<(), UpdateError> {
-    run_switch_preview_expected(root, pr, start, full, None, None).await
+    run_switch_preview_expected(root, pr, start, full, None, None, None).await
 }
 
 async fn run_switch_preview_expected(
@@ -1609,6 +1619,7 @@ async fn run_switch_preview_expected(
     full: bool,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let now = unix_now();
     let keys = preview_keys_path();
@@ -1642,6 +1653,7 @@ async fn run_switch_preview_expected(
         now,
         expected,
         expected_source,
+        operation_id,
     )
     .await;
     let _ = fs::remove_dir_all(&work);
@@ -1662,6 +1674,7 @@ async fn switch_preview_inner(
     now: u64,
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     if let Some(expected) = expected_source {
         let current = GenerationStore::open_existing(root)?.current_reference()?;
@@ -1737,6 +1750,7 @@ async fn switch_preview_inner(
             true,
             start,
             expected_source,
+            operation_id,
         )
         .await?;
         mark_preview_selection(root, &descriptor)?;
@@ -1753,6 +1767,7 @@ async fn switch_preview_inner(
         start,
         now,
         expected_source,
+        operation_id,
     )
     .await
 }
@@ -1769,6 +1784,7 @@ async fn full_preview_install(
     start: bool,
     now: u64,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let assets = descriptor
         .assets
@@ -1920,6 +1936,9 @@ async fn full_preview_install(
                     "the host transaction did not leave a pending runtime transaction".to_owned(),
                 )
             })?;
+            if let Some(operation_id) = operation_id {
+                pending.id = operation_id;
+            }
             pending.selection = zerodeck_updater::Selection::Pinned(identity);
             pending.data_schema = anchor_schema;
             pending.preview = Some(session);
@@ -1966,7 +1985,7 @@ fn mark_preview_selection(root: &Path, descriptor: &PreviewDescriptor) -> Result
 }
 
 async fn run_switch_back(root: &Path, start: bool) -> Result<(), UpdateError> {
-    run_switch_back_expected(root, start, None, None).await
+    run_switch_back_expected(root, start, None, None, None).await
 }
 
 async fn run_switch_back_expected(
@@ -1974,6 +1993,7 @@ async fn run_switch_back_expected(
     start: bool,
     expected: Option<&str>,
     expected_anchor: Option<&str>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let (store, state, service) = open_runtime(root)?;
     let persisted = state.read()?;
@@ -2005,7 +2025,7 @@ async fn run_switch_back_expected(
         }
     }
     let Some(session) = persisted.preview.clone() else {
-        return run_rollback_expected(root, expected).await;
+        return run_rollback_expected(root, expected, operation_id).await;
     };
     if session.anchor_host_backup.is_some() {
         return restore_full_preview_anchor(root, &session, start).await;
@@ -2427,15 +2447,19 @@ fn restore_preview_host(root: &Path, backup: &Path) -> Result<(), UpdateError> {
 }
 
 async fn run_rollback(root: &Path) -> Result<(), UpdateError> {
-    run_rollback_expected(root, None).await
+    run_rollback_expected(root, None, None).await
 }
 
-async fn run_rollback_expected(root: &Path, expected: Option<&str>) -> Result<(), UpdateError> {
+async fn run_rollback_expected(
+    root: &Path,
+    expected: Option<&str>,
+    operation_id: Option<Uuid>,
+) -> Result<(), UpdateError> {
     let (store, state, _service) = open_runtime(root)?;
     let expected = expected
         .map(zerodeck_updater::GenerationId::new)
         .transpose()?;
-    let request = enqueue_rollback_expected(&store, &state, expected.as_ref())?;
+    let request = enqueue_rollback_operation(&store, &state, expected.as_ref(), operation_id)?;
     start_apply_and_report(&state, &request.generation).await
 }
 
@@ -3137,6 +3161,7 @@ async fn run_switch_channel_expected(
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     allow_downgrade: bool,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let (store, state, _service) = open_runtime(root)?;
     let previous = state.read()?;
@@ -3176,6 +3201,7 @@ async fn run_switch_channel_expected(
         true,
         allow_downgrade,
         expected_source,
+        operation_id,
     )
     .await?;
     commit_channel_selection(root, channel)
@@ -3210,6 +3236,7 @@ async fn execute_admin_action(
                 Some(target),
                 false,
                 expected_source.as_ref(),
+                Some(plan.operation_id),
             )
             .await?;
             None
@@ -3223,6 +3250,7 @@ async fn execute_admin_action(
                         plan.target.as_ref(),
                         true,
                         expected_source.as_ref(),
+                        Some(plan.operation_id),
                     )
                     .await?;
                 }
@@ -3233,6 +3261,7 @@ async fn execute_admin_action(
                         plan.target.as_ref(),
                         true,
                         expected_source.as_ref(),
+                        Some(plan.operation_id),
                     )
                     .await?;
                 }
@@ -3242,6 +3271,7 @@ async fn execute_admin_action(
                         version,
                         plan.target.as_ref(),
                         expected_source.as_ref(),
+                        Some(plan.operation_id),
                     )
                     .await?;
                 }
@@ -3253,6 +3283,7 @@ async fn execute_admin_action(
                         *full,
                         plan.target.as_ref(),
                         expected_source.as_ref(),
+                        Some(plan.operation_id),
                     )
                     .await?;
                 }
@@ -3265,6 +3296,7 @@ async fn execute_admin_action(
                 true,
                 plan.source_generation.as_deref(),
                 plan.source_anchor.as_deref(),
+                Some(plan.operation_id),
             )
             .await?;
             None
@@ -4145,6 +4177,7 @@ async fn run_preview_install(
     replace: bool,
     start: bool,
     expected_source: Option<&GenerationId>,
+    operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4262,7 +4295,8 @@ async fn run_preview_install(
             session,
             expected_source.cloned().or(current),
             start,
-        );
+        )
+        .with_operation_id(operation_id);
         requests.enqueue(&request)?;
         request
     };

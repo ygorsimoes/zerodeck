@@ -87,6 +87,32 @@ impl AdminOperationStore {
         if !is_active(operation.phase) {
             return Ok(None);
         }
+        // The updater journal is authoritative when it names this operation. A committed
+        // transaction is a success even if the oneshot was killed before writing the admin record;
+        // a still-pending transaction keeps the operation live even past the lease.
+        if let Some(root) = self.path.parent().and_then(Path::parent) {
+            let state = crate::state::StateStore::new(root.join("state/update.json"));
+            if let Ok(Some(persisted)) = state.read_optional() {
+                if persisted
+                    .last_committed_transaction
+                    .as_ref()
+                    .is_some_and(|id| id == &operation.id)
+                {
+                    operation.phase = AdminPhase::Succeeded;
+                    operation.finished_at = Some(now);
+                    operation.error = None;
+                    self.write(&operation)?;
+                    return Ok(None);
+                }
+                if persisted
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == operation.id)
+                {
+                    return Ok(Some(operation));
+                }
+            }
+        }
         if operation.started_at.saturating_add(OPERATION_LEASE_SECS) <= now {
             operation.phase = AdminPhase::Failed;
             operation.finished_at = Some(now);
@@ -137,6 +163,32 @@ mod tests {
             finished_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn a_committed_transaction_wins_over_the_lease() {
+        let dir = std::env::temp_dir().join(format!("zd-admin-op-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("state")).expect("dir");
+        let path = dir.join("state/admin-operation.json");
+        let mut operation = operation(AdminPhase::Applying, None);
+        operation.started_at = 1_000;
+        AdminOperationStore::new(&path)
+            .write(&operation)
+            .expect("write");
+        let state = crate::state::StateStore::new(dir.join("state/update.json"));
+        let mut persisted = crate::state::UpdateState::new();
+        persisted.last_committed_transaction = Some(operation.id);
+        state.write(&persisted).expect("state");
+        let store = AdminOperationStore::new(&path);
+        assert!(
+            store
+                .active(1_000 + super::OPERATION_LEASE_SECS)
+                .expect("active")
+                .is_none()
+        );
+        let terminal = store.read(operation.id).expect("read").expect("operation");
+        assert_eq!(terminal.phase, AdminPhase::Succeeded);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

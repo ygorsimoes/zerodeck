@@ -215,18 +215,25 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (inFlight) return;
       inFlight = true;
       try {
+        const systemTab = tab === 'system';
         const [cef, entries, status, system] = await Promise.all([
           fetchCefState(props.origin, props.getToken()),
-          props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => []),
-          props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null),
+          systemTab
+            ? props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => [])
+            : Promise.resolve([]),
+          systemTab
+            ? props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null)
+            : Promise.resolve(null),
           systemApi.status().catch(() => null),
         ]);
         if (cancelled) return;
         setCefState(cef.state);
         setSteamEnvironment(cef.environment);
-        setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
-        setUpdate(status?.update ?? null);
-        setInstalled(status?.installed ?? null);
+        if (systemTab) {
+          setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
+          setUpdate(status?.update ?? null);
+          setInstalled(status?.installed ?? null);
+        }
         // The typed system snapshot is authoritative. The legacy update_status route is still
         // fetched for plugin health/update summaries, but it must not overwrite selection or
         // availability: its channel is the last checked channel, not the selected one.
@@ -248,7 +255,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, props.origin, props.getToken, props.router.call, systemApi.status]);
+  }, [open, tab, props.origin, props.getToken, props.router.call, systemApi.status]);
 
   const summaries = props.loader.pluginSummaries();
   // A plugin can disappear after an uninstall or a reconnect: fall back to the list instead of

@@ -70,8 +70,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         | "zerodeck/system/authorize"
         | "zerodeck/system/apply"
         | "zerodeck/system/operation"
-        | "zerodeck/system/cancel"
-        | "zerodeck/system/uninstall" => crate::ws::admin::dispatch_admin(&state, &call).await,
+        | "zerodeck/system/cancel" => crate::ws::admin::dispatch_admin(&state, &call).await,
         "zerodeck/cef/confirm" => dispatch_cef_confirm(&state, &call),
         "zerodeck/cef/heartbeat" => dispatch_cef_heartbeat(&state, &call),
         other => ws_error(

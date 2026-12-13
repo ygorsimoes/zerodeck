@@ -189,14 +189,13 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
   exact `pkexec`/`sudo` command. A page token or React confirmation is never authorization.
 - `zerodeck/system/apply` accepts any plan id and returns the persisted `AdminOperation`; the
   root-owned plan is the authority for the action, so upgrade, switch, preview, rollback and
-  uninstall share one execution path. `zerodeck/system/uninstall` remains a compatibility alias.
-  Without an external authorizer both answer `AdminAuthorizationRequired` with the exact safe CLI
-  command.
+  uninstall share one execution path. Without an external authorizer it answers
+  `AdminAuthorizationRequired` with the exact safe CLI command.
 - `zerodeck/system/operation` (read-only) returns the operation with the requested id or `null`,
   applying the same lease reconciliation as `status`.
 - `zerodeck/system/cancel` accepts a plan id and removes only that unconsumed plan, so an expired or
   abandoned plan cannot wedge the single slot.
-- `status` and `operation` are replay-safe; plan/apply/authorize/uninstall never are.
+- `status` and `operation` are replay-safe; plan/apply/authorize/cancel never are.
 - Plans live in `<root>/state/admin-plan.json`; progress lives in
   `<root>/state/admin-operation.json`; both are `0600` root-owned and atomic. A plan is single-slot,
   exact-target, expiring and contains `authorized_at` only after the external authorizer approves it.
@@ -205,6 +204,8 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
   archive for exact/full-preview targets. Plan creation and the claim/operation reservation share a
   cross-process execution lock; the operation is reserved before the plan is consumed. Plans are
   refused while another operation lease is live, and consumed/expired plans are not exposed.
+  The operation id is reused as the pending transaction id, so a committed journal result wins over
+  an expired lease; a still-pending transaction keeps the operation live.
 - The daemon validates the exact plan id, writes `<root>/state/admin-apply.env` atomically and starts
   `zerodeck-admin.service`. The unit reads `ZERODECK_ADMIN_PLAN` from that root-owned file and runs
   `zerodeckctl admin apply-env`, which consumes that exact id under the plan lock. It never re-reads

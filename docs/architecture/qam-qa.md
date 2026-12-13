@@ -107,6 +107,8 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | 54 | Check during pin/preview | stale check is rejected with a clear message instead of reusing an old snapshot | status |
 | 55 | Uninstall from systemd | desktop owner is resolved from `/home/deck` and user integration is cleaned | filesystem |
 | 56 | Authorization confirmation | CLI prints the plan and requires explicit confirmation; Polkit stays gated | terminal/log |
+| 57 | Journal reconciliation | committed transaction wins over an expired lease; operation id matches the pending/last-committed id | operation log |
+| 58 | Polling scope | plugin tab avoids health/update calls; system tab uses the consolidated snapshot | metrics |
 
 ## Automated gates
 
@@ -119,7 +121,7 @@ replace any physical row above.
 
 ## Exit criteria
 
-- All 56 rows recorded with pass/fail.
+- All 58 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

@@ -40,8 +40,9 @@ use zerodeck_platform::PlatformError;
 pub use activation::{
     APPLY_UNIT, ActivationCheckpoint, ActivationFault, DAEMON_UNIT, RecoveryMode, UpgradeOutcome,
     acquire_maintenance_exclusive, acquire_maintenance_shared, apply_pending, apply_pending_with,
-    enqueue_rollback, enqueue_rollback_expected, enqueue_upgrade, enqueue_upgrade_with_channel,
-    enqueue_upgrade_with_channel_policy, recover, recover_before_boot, recover_with,
+    enqueue_rollback, enqueue_rollback_expected, enqueue_rollback_operation, enqueue_upgrade,
+    enqueue_upgrade_with_channel, enqueue_upgrade_with_channel_policy, recover,
+    recover_before_boot, recover_with,
 };
 pub use admin::{
     AdminOperationStore, AdminPlanStore, check_updates, detect_authorization, lock_admin_execution,

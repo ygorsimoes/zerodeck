@@ -25,7 +25,6 @@ test('system API uses the typed administration route names', async () => {
   await api.apply('plan-id');
   await api.operation('operation-id');
   await api.cancel('plan-id');
-  await api.uninstall('plan-id');
   assert.deepEqual(
     router.calls.map((call) => call.route),
     [
@@ -36,7 +35,6 @@ test('system API uses the typed administration route names', async () => {
       'zerodeck/system/apply',
       'zerodeck/system/operation',
       'zerodeck/system/cancel',
-      'zerodeck/system/uninstall',
     ],
   );
 });

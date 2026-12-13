@@ -99,17 +99,12 @@ pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> Ws
                 Err(error) => admin_error(call.id, error),
             }
         }
-        "zerodeck/system/apply" | "zerodeck/system/uninstall" => {
+        "zerodeck/system/apply" => {
             let id = match plan_id(call.id, &call.args) {
                 Ok(id) => id,
                 Err(error) => return error,
             };
-            let result = if call.route.ends_with("uninstall") {
-                backend.uninstall(id).await
-            } else {
-                backend.apply(id).await
-            };
-            match result {
+            match backend.apply(id).await {
                 Ok(operation) => reply(call.id, operation),
                 Err(error) => admin_error(call.id, error),
             }
@@ -215,14 +210,6 @@ mod tests {
 
         fn cancel(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, bool> {
             Box::pin(async move { Ok(true) })
-        }
-
-        fn uninstall(&self, _plan_id: uuid::Uuid) -> AdminFuture<'_, AdminOperation> {
-            Box::pin(async move {
-                Err(AdminError::AuthorizationRequired {
-                    command: "pkexec zerodeck-authorize".to_owned(),
-                })
-            })
         }
     }
 

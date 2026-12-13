@@ -165,14 +165,15 @@ pub async fn enqueue_upgrade_with_channel(
     start: bool,
     channel: Channel,
 ) -> Result<UpgradeOutcome, UpdateError> {
-    enqueue_upgrade_with_channel_policy(store, state, service, start, channel, false, None).await
+    enqueue_upgrade_with_channel_policy(store, state, service, start, channel, false, None, None)
+        .await
 }
 
 /// Enqueues a channel activation, optionally allowing an explicit downgrade for a switch.
 ///
 /// The signature, `min_updater`, quarantine, data-schema backup and activation checks remain in
 /// force; only the automatic "never downgrade" selection rule is relaxed.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn enqueue_upgrade_with_channel_policy(
     store: &GenerationStore,
     state: &StateStore,
@@ -181,6 +182,7 @@ pub async fn enqueue_upgrade_with_channel_policy(
     channel: Channel,
     allow_downgrade: bool,
     expected_active: Option<GenerationId>,
+    operation_id: Option<uuid::Uuid>,
 ) -> Result<UpgradeOutcome, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
@@ -289,7 +291,8 @@ pub async fn enqueue_upgrade_with_channel_policy(
         });
     }
 
-    let request = ApplyRequest::upgrade(release, expected_active.or(current), start);
+    let request = ApplyRequest::upgrade(release, expected_active.or(current), start)
+        .with_operation_id(operation_id);
     requests.enqueue(&request)?;
     Ok(UpgradeOutcome::Requested {
         request: Box::new(request),
@@ -382,6 +385,16 @@ pub fn enqueue_rollback_expected(
     state: &StateStore,
     expected: Option<&crate::GenerationId>,
 ) -> Result<ApplyRequest, UpdateError> {
+    enqueue_rollback_operation(store, state, expected, None)
+}
+
+/// Enqueues a rollback and links it to an administrative operation id.
+pub fn enqueue_rollback_operation(
+    store: &GenerationStore,
+    state: &StateStore,
+    expected: Option<&crate::GenerationId>,
+    operation_id: Option<uuid::Uuid>,
+) -> Result<ApplyRequest, UpdateError> {
     // Slot mutation is exclusive: two shared holders must never pass the check-then-write
     // sequence and replace each other's request.
     let _guard = acquire_maintenance_exclusive(store)?;
@@ -422,7 +435,7 @@ pub fn enqueue_rollback_expected(
     if current.as_ref() == Some(&target) {
         return Err(UpdateError::AlreadyActive(target));
     }
-    let request = ApplyRequest::rollback(target, current);
+    let request = ApplyRequest::rollback(target, current).with_operation_id(operation_id);
     requests.enqueue(&request)?;
     Ok(request)
 }

@@ -521,11 +521,6 @@ impl AdminBackend for ControllerAdmin {
             })
         })
     }
-
-    fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
-        // Compatibility alias. The plan itself is the authority for the action.
-        self.apply(plan_id)
-    }
 }
 
 #[cfg(test)]

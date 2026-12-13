@@ -44,8 +44,4 @@ export class SystemApi {
   cancel(planId: string): Promise<{ cancelled: boolean }> {
     return this.router.call<[string], { cancelled: boolean }>('zerodeck/system/cancel', planId);
   }
-
-  uninstall(planId: string): Promise<AdminOperation> {
-    return this.router.call<[string], AdminOperation>('zerodeck/system/uninstall', planId);
-  }
 }

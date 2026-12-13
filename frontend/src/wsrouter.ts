@@ -248,7 +248,6 @@ export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'zerodeck/system/apply': 30_000,
   'zerodeck/system/cancel': 30_000,
   'zerodeck/system/operation': 15_000,
-  'zerodeck/system/uninstall': 30_000,
 };
 
 export class WSRouter {

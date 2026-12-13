@@ -22,6 +22,7 @@ const TOKEN_PATH: &str = "/auth/token";
 pub const EXPECTED_UNITS: &[&str] = &[
     "zerodeck.service",
     "zerodeck-apply.service",
+    "zerodeck-admin.service",
     "zerodeck-recovery.service",
     "zerodeck-check.timer",
 ];

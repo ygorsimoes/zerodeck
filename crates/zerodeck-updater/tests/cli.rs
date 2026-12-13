@@ -282,6 +282,7 @@ fn logs_queries_daemon_apply_and_recovery_units() {
     for unit in [
         "zerodeck.service",
         "zerodeck-apply.service",
+        "zerodeck-admin.service",
         "zerodeck-recovery.service",
     ] {
         assert!(

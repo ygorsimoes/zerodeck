@@ -1,0 +1,12 @@
+[Unit]
+Description=ZeroDeck QAM administration
+After=local-fs.target
+ConditionPathExists=/home/.zerodeck
+
+[Service]
+Type=oneshot
+User=root
+# Upgrades may stop, start and reverify the daemon; keep more than one apply budget.
+TimeoutStartSec=600
+TimeoutStopSec=240
+ExecStart=/home/.zerodeck/bin/zerodeckctl admin apply-current --root /home/.zerodeck

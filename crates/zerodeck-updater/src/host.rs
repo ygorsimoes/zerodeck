@@ -62,9 +62,10 @@ pub struct HostInstallOutcome {
     pub changed: bool,
 }
 
-const UNITS: [&str; 5] = [
+const UNITS: [&str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
+    "zerodeck-admin.service",
     "zerodeck-recovery.service",
     "zerodeck-check.service",
     "zerodeck-check.timer",

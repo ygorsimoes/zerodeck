@@ -13,21 +13,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use semver::Version;
 use url::Url;
+use uuid::Uuid;
+use zerodeck_protocol::{AdminAction, AdminAuthorization, AdminPhase, ReleaseTarget};
 use zerodeck_updater::{
-    ACTIVATION_DEADLINE, APPLY_UNIT, AdoptPluginRequest, ApplyRequest, ApplyRequestStore,
-    AuthorizedRelease, BootRecoveryMarker, Catalog, Channel, DAEMON_UNIT, DoctorOptions,
-    GenerationId, GenerationStore, HostInstallOptions, PreviewDescriptor, PreviewDescriptorExt,
-    PreviewScope, QamMode, QamModeStore, RecoveryJournal, RecoveryMode, ReleaseIdentity,
-    SelectionPolicy, StateStore, SystemCommandRunner, SystemdService, TokioSystemctl,
-    TrustStateStore, UninstallOptions, UpdateError, UpgradeOutcome, acquire_maintenance_exclusive,
-    adopt_plugin, apply_pending, bootstrap_generation, confirm_bootstrap, create_backup,
-    disable_marker, enable_marker, enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel,
-    execute_uninstall, execute_user_integration, inspect_steam_prerequisite, install_host_with,
-    lock_for_uninstall, plan_exact_install, plan_uninstall, plan_user_integration,
-    prepare_bootstrap, record_failure_best_effort, record_selection_best_effort, recover,
-    recover_before_boot, restore_backup, run_doctor, select_preview, stage_local_archive,
-    stage_release, verify_exact_descriptor_files, verify_preview_archive, verify_preview_files,
-    verify_preview_index, verify_ready,
+    ACTIVATION_DEADLINE, APPLY_UNIT, AdminOperationStore, AdminPlanStore, AdoptPluginRequest,
+    ApplyRequest, ApplyRequestStore, AuthorizedRelease, BootRecoveryMarker, Catalog, Channel,
+    DAEMON_UNIT, DoctorOptions, GenerationId, GenerationStore, HostInstallOptions,
+    PreviewDescriptor, PreviewDescriptorExt, PreviewScope, QamMode, QamModeStore, RecoveryJournal,
+    RecoveryMode, ReleaseIdentity, SelectionPolicy, StateStore, SystemCommandRunner,
+    SystemdService, TokioSystemctl, TrustStateStore, UninstallOptions, UpdateError, UpgradeOutcome,
+    acquire_maintenance_exclusive, adopt_plugin, apply_pending, bootstrap_generation,
+    check_updates, confirm_bootstrap, create_backup, disable_marker, enable_marker,
+    enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, execute_uninstall,
+    execute_user_integration, inspect_steam_prerequisite, install_host_with, lock_for_uninstall,
+    operation_for, plan_exact_install, plan_uninstall, plan_user_integration, prepare_apply,
+    prepare_bootstrap, record_failure_best_effort, record_operation, record_selection_best_effort,
+    recover, recover_before_boot, resolve_admin_plan, restore_backup, run_doctor, select_preview,
+    stage_local_archive, stage_release, verify_exact_descriptor_files, verify_preview_archive,
+    verify_preview_files, verify_preview_index, verify_ready,
 };
 
 /// Root-owned update root. `/home` persists across `SteamOS` updates; `/usr` and most of `/var` do not.
@@ -110,6 +113,11 @@ enum Command {
         /// Require the PR preview to have full scope.
         #[arg(long)]
         full: bool,
+    },
+    /// Typed QAM administration commands.
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
     },
     /// Inspect or change the native QAM mode.
     Qam {
@@ -298,6 +306,43 @@ enum Command {
     /// Internal: exec the selected generation's daemon as systemd's main process.
     #[command(hide = true)]
     ExecCurrent,
+}
+
+/// Typed QAM administration subcommands.
+#[derive(Debug, Subcommand)]
+enum AdminCommand {
+    /// Read the last signed update check.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve an action into a single-use plan.
+    Plan {
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(["upgrade", "switch", "rollback", "uninstall"]))]
+        action: String,
+        #[arg(num_args = 0..)]
+        target: Vec<String>,
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply one authorized plan.
+    Apply {
+        plan: Uuid,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply the current single-slot plan (used by the root oneshot service).
+    ApplyCurrent {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read the persisted plan and operation state.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Closed native QAM actions.
@@ -544,6 +589,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             start,
             full,
         } => run_switch(&cli.root, &target.join(" "), start, full).await,
+        Command::Admin { command } => run_admin(&cli.root, command).await,
         Command::Qam { action, json } => run_qam(&cli.root, action, json),
         Command::Status { json } => run_status(&cli.root, json),
         Command::SteamPreflight {
@@ -1921,6 +1967,7 @@ fn preview_host_paths(root: &Path) -> Vec<PathBuf> {
         [
             "zerodeck.service",
             "zerodeck-apply.service",
+            "zerodeck-admin.service",
             "zerodeck-recovery.service",
             "zerodeck-check.service",
             "zerodeck-check.timer",
@@ -2060,6 +2107,7 @@ fn backup_preview_host(root: &Path) -> Result<PathBuf, UpdateError> {
     for unit in [
         "zerodeck.service",
         "zerodeck-apply.service",
+        "zerodeck-admin.service",
         "zerodeck-recovery.service",
         "zerodeck-check.service",
         "zerodeck-check.timer",
@@ -2684,6 +2732,182 @@ fn update_failure_name(failure: zerodeck_protocol::update::UpdateCheckFailure) -
         UpdateCheckFailure::Rejected => "rejected",
         UpdateCheckFailure::Expired => "expired",
         UpdateCheckFailure::Invalid => "invalid",
+    }
+}
+
+fn parse_admin_action(
+    action: &str,
+    target: &[String],
+    full: bool,
+) -> Result<AdminAction, UpdateError> {
+    match action {
+        "upgrade" => Ok(AdminAction::Upgrade {
+            channel: target.first().cloned(),
+        }),
+        "switch" => {
+            let first = target.first().ok_or_else(|| {
+                UpdateError::InvalidApplyRequest("switch requires a target".to_owned())
+            })?;
+            let target = match first.as_str() {
+                "stable" => ReleaseTarget::Stable,
+                "beta" => ReleaseTarget::Beta,
+                "pr" => {
+                    let pr = target
+                        .get(1)
+                        .ok_or_else(|| {
+                            UpdateError::InvalidApplyRequest("pr requires a number".to_owned())
+                        })?
+                        .parse::<u64>()
+                        .map_err(|_| {
+                            UpdateError::InvalidApplyRequest("invalid PR number".to_owned())
+                        })?;
+                    ReleaseTarget::Preview { pr, full }
+                }
+                version if version.starts_with('v') => {
+                    ReleaseTarget::ExactVersion(version.to_owned())
+                }
+                other => {
+                    return Err(UpdateError::InvalidApplyRequest(format!(
+                        "unsupported switch target: {other}"
+                    )));
+                }
+            };
+            Ok(AdminAction::Switch { target })
+        }
+        "rollback" => Ok(AdminAction::Rollback),
+        "uninstall" => Ok(AdminAction::Uninstall),
+        other => Err(UpdateError::InvalidApplyRequest(format!(
+            "unsupported admin action: {other}"
+        ))),
+    }
+}
+
+async fn execute_admin_action(
+    root: &Path,
+    plan: &zerodeck_protocol::AdminPlan,
+) -> Result<(), UpdateError> {
+    match &plan.action {
+        AdminAction::Upgrade { channel } => run_update(
+            root,
+            channel.as_deref(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        )
+        .await
+        .map(|_| ()),
+        AdminAction::Switch { target } => match target {
+            ReleaseTarget::Stable => run_switch(root, "stable", true, false).await,
+            ReleaseTarget::Beta => run_switch(root, "beta", true, false).await,
+            ReleaseTarget::ExactVersion(version) => run_switch(root, version, true, false).await,
+            ReleaseTarget::Preview { pr, full } => {
+                run_switch(root, &format!("pr {pr}"), true, *full).await
+            }
+        },
+        AdminAction::Rollback => run_switch(root, "back", true, false).await,
+        AdminAction::Uninstall => Err(UpdateError::UninstallRefused(
+            "uninstall is handled by the independent admin uninstall path".to_owned(),
+        )),
+        AdminAction::CheckUpdates { .. } => Err(UpdateError::InvalidApplyRequest(
+            "check_updates is not an apply action".to_owned(),
+        )),
+    }
+}
+
+async fn apply_admin_plan(root: &Path, plan_id: Uuid, json: bool) -> Result<(), UpdateError> {
+    let plan = prepare_apply(root, plan_id)?;
+    let mut operation = operation_for(&plan, AdminPhase::Applying, None);
+    record_operation(root, &operation)?;
+    let result = execute_admin_action(root, &plan).await;
+    operation.phase = if result.is_ok() {
+        AdminPhase::Succeeded
+    } else {
+        AdminPhase::Failed
+    };
+    operation.finished_at = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs()),
+    );
+    operation.error = result.as_ref().err().map(ToString::to_string);
+    record_operation(root, &operation)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&operation)?);
+    }
+    result
+}
+
+async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError> {
+    match command {
+        AdminCommand::Check { json } => {
+            let result = check_updates(root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "update check: {:?} (channel {})",
+                    result.update.outcome, result.update.channel
+                );
+            }
+            Ok(())
+        }
+        AdminCommand::Plan {
+            action,
+            target,
+            full,
+            json,
+        } => {
+            let action = parse_admin_action(&action, &target, full)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let plan = resolve_admin_plan(root, action, AdminAuthorization::CliOnly, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!("plan {} created; expires at {}", plan.id, plan.expires_at);
+            }
+            Ok(())
+        }
+        AdminCommand::Apply { plan, json } => apply_admin_plan(root, plan, json).await,
+        AdminCommand::ApplyCurrent { json } => {
+            let state = StateStore::new(root.join("state/update.json"));
+            let plan = AdminPlanStore::for_state(&state)
+                .read_optional()?
+                .ok_or(UpdateError::MissingApplyRequest)?;
+            apply_admin_plan(root, plan.id, json).await
+        }
+        AdminCommand::Status { json } => {
+            let state = StateStore::new(root.join("state/update.json"));
+            let plan = AdminPlanStore::for_state(&state).read_optional()?;
+            let operation = AdminOperationStore::for_state(&state).read_optional()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "plan": plan,
+                        "operation": operation,
+                    }))?
+                );
+            } else {
+                println!(
+                    "plan: {}",
+                    plan.as_ref()
+                        .map_or_else(|| "none".to_owned(), |plan| plan.id.to_string())
+                );
+                println!(
+                    "operation: {}",
+                    operation.as_ref().map_or_else(
+                        || "none".to_owned(),
+                        |operation| format!("{:?}", operation.phase)
+                    )
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4268,6 +4492,7 @@ mod tests {
                 "zerodeck.service",
                 "--unit",
                 "zerodeck-apply.service",
+                "zerodeck-admin.service",
                 "--unit",
                 "zerodeck-recovery.service",
                 "--no-pager",

@@ -43,7 +43,10 @@ pub use activation::{
     enqueue_rollback, enqueue_upgrade, enqueue_upgrade_with_channel, recover, recover_before_boot,
     recover_with,
 };
-pub use admin::{AdminOperationStore, AdminPlanStore};
+pub use admin::{
+    AdminOperationStore, AdminPlanStore, check_updates, operation_for, prepare_apply,
+    record_operation, resolve_admin_plan,
+};
 pub use backup::{BackupManifest, BackupOutcome, RestoreOutcome, create_backup, restore_backup};
 pub use boot::BootRecoveryMarker;
 pub use bootstrap::{BootstrapOutcome, bootstrap_generation, confirm_bootstrap, prepare_bootstrap};

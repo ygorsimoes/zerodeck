@@ -21,6 +21,7 @@ use crate::{
 pub const MANAGED_UNITS: &[&str] = &[
     "zerodeck.service",
     "zerodeck-apply.service",
+    "zerodeck-admin.service",
     "zerodeck-recovery.service",
     "zerodeck-check.service",
     "zerodeck-check.timer",

@@ -161,7 +161,14 @@ impl AdminBackend for ControllerAdmin {
 
     fn plan(&self, action: AdminAction) -> AdminFuture<'_, AdminPlan> {
         Box::pin(async move {
-            let args = plan_args(&action)?;
+            let mut args = plan_args(&action)?;
+            let authorization = match detect_authorization() {
+                AdminAuthorization::Polkit => "polkit",
+                AdminAuthorization::Unavailable => "unavailable",
+                AdminAuthorization::CliOnly => "cli-only",
+            };
+            args.push("--authorization".to_owned());
+            args.push(authorization.to_owned());
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let value = self.run(&refs).await?;
             serde_json::from_value(value).map_err(|error| AdminError::Rejected(error.to_string()))

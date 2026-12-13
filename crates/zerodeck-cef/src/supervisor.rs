@@ -24,6 +24,8 @@ pub struct CefSupervisorConfig {
     pub timing: CefTiming,
     /// Operator switch; when false the supervisor stays `disabled` and touches nothing.
     pub enabled: bool,
+    /// Native QAM mode injected into the page bootstrap (`off`, `auto` or `on`).
+    pub qam_mode: String,
 }
 
 /// Shared supervisor state plus a watch channel for authenticated status consumers.
@@ -33,6 +35,7 @@ pub struct CefSupervisor {
     status_tx: watch::Sender<CefStatus>,
     changed: Notify,
     frontend_base_url: String,
+    qam_mode: String,
 }
 
 impl CefSupervisor {
@@ -60,6 +63,7 @@ impl CefSupervisor {
             status_tx,
             changed: Notify::new(),
             frontend_base_url: config.frontend_base_url.trim_end_matches('/').to_owned(),
+            qam_mode: config.qam_mode,
         })
     }
 
@@ -196,6 +200,8 @@ impl CefSupervisor {
     fn bootstrap_script(&self, attempt: &InjectionAttempt) -> String {
         let base = serde_json::to_string(&format!("{}/frontend/", self.frontend_base_url))
             .unwrap_or_else(|_| "\"/frontend/\"".to_owned());
+        let qam_mode =
+            serde_json::to_string(&self.qam_mode).unwrap_or_else(|_| "\"auto\"".to_owned());
         let info = serde_json::json!({
             "instance": attempt.instance,
             "context": attempt.context,
@@ -208,6 +214,7 @@ impl CefSupervisor {
         format!(
             r"(() => {{
   window.__zerodeckFrontendBase = {base};
+  window.__zerodeckQamMode = {qam_mode};
   window.__zerodeckCef = {info};
 {page}
   zerodeckBootstrap(window);
@@ -366,6 +373,7 @@ mod tests {
                 frontend_base_url: "http://127.0.0.1:1337".to_owned(),
                 timing,
                 enabled: true,
+                qam_mode: "auto".to_owned(),
             })
             .expect("supervisor"),
         )
@@ -516,6 +524,7 @@ mod tests {
             frontend_base_url: "http://127.0.0.1:1337".to_owned(),
             timing: CefTiming::default(),
             enabled: true,
+            qam_mode: "auto".to_owned(),
         };
         assert!(CefSupervisor::new(base.clone()).is_ok());
         assert!(

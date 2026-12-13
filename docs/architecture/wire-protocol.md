@@ -172,18 +172,22 @@ structured `qam` object only when `qam-status-v2` is present; older daemons keep
 Typed routes are available only when the daemon was built with an admin backend. They never accept a
 shell command, executable path, release URL or arbitrary `zerodeckctl` string.
 
-- `zerodeck/system/status` (read-only) returns `SystemStatus` with installed/available identity,
-  selection, `rollback_available`, `pinned`, active preview, operation, structured QAM status,
-  effective `admin_authorization` and capabilities.
+- `zerodeck/system/status` (read-only) returns `SystemStatus` with the confirmed runtime
+  generation identity, selected/available release, `rollback_available`, `pinned`, active preview,
+  operation, resumable `pending_plan`, structured QAM status, effective `admin_authorization` and
+  capabilities. The identity is the confirmed generation, not `HostIdentity`; a managed update can
+  replace it while the controller bundle stays unchanged.
 - `zerodeck/system/check` performs or reports the signed update check and returns `AdminCheckResult`.
 - `zerodeck/system/plan` accepts one `AdminAction` object and returns a single-use `AdminPlan` bound
   to the exact target, digest, preview, creation time and expiry.
 - `zerodeck/system/authorize` accepts a plan id. It returns the plan when the external authorizer
   already recorded `authorized_at`; otherwise it answers `AdminAuthorizationRequired` with the
   exact `pkexec`/`sudo` command. A page token or React confirmation is never authorization.
-- `zerodeck/system/apply` and `zerodeck/system/uninstall` accept a plan id and return the persisted
-  `AdminOperation`. Without an external authorizer they answer `AdminAuthorizationRequired` with the
-  exact safe CLI command.
+- `zerodeck/system/apply` accepts any plan id and returns the persisted `AdminOperation`; the
+  root-owned plan is the authority for the action, so upgrade, switch, preview, rollback and
+  uninstall share one execution path. `zerodeck/system/uninstall` remains a compatibility alias.
+  Without an external authorizer both answer `AdminAuthorizationRequired` with the exact safe CLI
+  command.
 - `zerodeck/system/operation` (read-only) returns the operation with the requested id or `null`.
 - `zerodeck/system/cancel` accepts a plan id and removes only that unconsumed plan, so an expired or
   abandoned plan cannot wedge the single slot.
@@ -191,12 +195,16 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
 - Plans live in `<root>/state/admin-plan.json`; progress lives in
   `<root>/state/admin-operation.json`; both are `0600` root-owned and atomic. A plan is single-slot,
   exact-target, expiring and contains `authorized_at` only after the external authorizer approves it.
-  `source_generation` binds rollback and preview-source plans to the observed generation.
+  `source_generation` binds rollback and preview-source plans to the observed generation;
+  `source_anchor` binds a full-preview return; `PlannedTarget.host_digest` binds the privileged host
+  archive for exact/full-preview targets. Plans are refused while another operation lease is live.
 - The daemon validates the exact plan id, writes `<root>/state/admin-apply.env` atomically and starts
   `zerodeck-admin.service`. The unit reads `ZERODECK_ADMIN_PLAN` from that root-owned file and runs
   `zerodeckctl admin apply-env`, which consumes that exact id under the plan lock. It never re-reads
-  whichever plan happens to occupy the slot. The daemon also verifies the plan before starting the
-  unit; the service revalidates expiry, single use and `authorized_at`.
+  whichever plan happens to occupy the slot. The daemon also verifies the plan and the absence of a
+  live operation lease before starting the unit; the service revalidates expiry, single use and
+  `authorized_at`. An operation that never reaches a terminal phase expires after 15 minutes and is
+  recorded as failed instead of blocking the QAM forever.
 - Without an authorizer the default is `ZERODECK_ADMIN_AUTH=cli-only`; the UI shows the exact
   `sudo ... admin authorize --plan <id>` or `pkexec .../zerodeck-authorize admin authorize --plan
   <id>` command instead of executing it. Polkit is advertised only when the wrapper, policy and

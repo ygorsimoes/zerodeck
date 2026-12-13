@@ -82,6 +82,20 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | 31 | QAM closed | no visual polling; heartbeat only; status reads state without spawning a controller | CPU/metrics |
 | 32 | 10 reinjections | no listener/root growth | counts |
 | 33 | Existing budgets | no unjustified regression | `performance-budget.md` |
+| 34 | Managed update changes generation, host unchanged | QAM reports the new confirmed generation; old plan is rejected | status/log |
+| 35 | Concurrent plan consumption | exactly one apply wins; the other is refused | log |
+| 36 | Second plan while an operation is live | refused; no second service start | log |
+| 37 | Exact/full target consent | plan shows managed and host digests; execution rejects a changed host archive | plan/log |
+| 38 | Uninstall success | `/home/.zerodeck` is not recreated; audit record is in the retained tree | filesystem |
+| 39 | CLI and QAM uninstall | both remove the Polkit policy through the shared executor | filesystem |
+| 40 | Interrupted operation | lease expiry records a terminal failure; QAM stops showing Applying forever | operation log |
+| 41 | External approval then uninstall | `Aplicar plano` completes the uninstall through the single apply route | operation log |
+| 42 | Frontend reinjection | `pending_plan` restores the plan id and details from root state | status |
+| 43 | Channel/version/preview controls | Stable, Beta, exact version and managed/full preview are selectable | screenshot/log |
+| 44 | Rollback control | offline rollback is reachable from the QAM and returns the expected generation | status |
+| 45 | Closed QAM input isolation | Steam keys/Enter/Escape are not intercepted while ZeroDeck is closed | manual |
+| 46 | Hidden native tab | Steam visibility stops panel polling; showing it resumes | metrics |
+| 47 | Full Preview return | anchor identity is restored offline | status |
 
 ## Automated gates
 
@@ -94,7 +108,7 @@ replace any physical row above.
 
 ## Exit criteria
 
-- All 35 rows recorded with pass/fail.
+- All 47 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

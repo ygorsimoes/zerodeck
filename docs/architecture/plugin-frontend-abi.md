@@ -151,8 +151,12 @@ Readiness is reported as `{surface, phase, registered, mounted, visible, reason?
 
 Plugin CSS, modals, the file picker and panel focus/listeners resolve the visible `QamContext`
 instead of the `SharedJSContext` document. A native tab reports `mounted` only after its React tree
-commits; Steam visibility alone never claims a mount. Closing the native panel renders a reopen
-landing so the tab never becomes an empty surface.
+commits; Steam visibility alone never claims a mount. Steam visibility is authoritative for the
+native variant: hiding the tab closes the panel and stops polling, and showing it reopens the panel.
+Key handling is scoped to the focused ZeroDeck panel, so Steam inputs are untouched while it is
+closed. A patched renderer that has not produced a tab stays `prepared` with a pending-integration
+diagnosis rather than claiming a registered QAM. Closing the native panel renders a reopen landing
+so the tab never becomes an empty surface.
 
 `qam_ready` remains the legacy compatibility boolean and follows `mounted`. The supervisor does not
 treat a closed QAM, an unopened menu, Steam startup or a planned loader restart as a failure.

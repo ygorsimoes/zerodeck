@@ -23,7 +23,9 @@ every operation.
 - Accept only closed enums and exact targets. No route accepts a command, executable path, release
   URL, shell argument or free-form `zerodeckctl` string.
 - Bind every privileged action to a single-use plan containing the exact source, target, channel,
-  digest, preview identity, rollback source generation, creation time and expiry.
+  managed and host digests, preview identity, rollback source generation, preview return anchor,
+  creation time and expiry. The source is the confirmed runtime generation, never `HostIdentity`:
+  a managed update can replace the generation while the controller bundle stays unchanged.
 - Require OS-mediated authorization outside the Steam page for `apply`, `uninstall`, channel change,
   exact-version selection, preview install, rollback and `qam` mode changes.
 - Use a narrowly scoped Polkit action when a working agent exists in Gaming Mode. The action points
@@ -42,6 +44,11 @@ every operation.
   re-reading the single slot. The secure default is `ZERODECK_ADMIN_AUTH=cli-only`.
 - `authorize` is idempotent: once the external command recorded `authorized_at`, the route returns
   the plan and the QAM can apply it. Before that it returns the exact `pkexec` or `sudo` command.
+  The external CLI prints the root-owned plan (action, source, target, digests, preview and expiry)
+  before recording approval, so the consent surface names the exact operation.
+- One execution route (`apply`) handles every plan; the plan's `AdminAction` selects the operation.
+  A live operation lease blocks new plans and a second service start. The lease is a bounded fallback
+  for a killed oneshot, not a second state machine.
 - Uninstall uses an executor independent of the daemon, preserves `~/homebrew` and removes only
   ZeroDeck-owned units, links, policies and files.
 

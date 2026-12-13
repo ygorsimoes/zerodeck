@@ -134,7 +134,7 @@ The link is a convenience, not a privilege grant:
 | `zerodeck qam auto\|off\|on` | Yes | Changes the native QAM mode. `off` keeps the visible overlay; `auto` attempts the native tab and falls back. |
 | `zerodeckctl admin plan ...` | Yes | Resolves a typed action against the signed catalog or preview index into a single-use plan. |
 | `zerodeckctl admin authorize --plan <id>` | Yes | Records the external approval after the Desktop Mode or Polkit prompt; it is idempotent. |
-| `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan; the root service uses `admin apply-env` with the daemon-written id. |
+| `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan (including uninstall); the root service uses `admin apply-env` with the daemon-written id. |
 | `zerodeckctl admin cancel --plan <id>` | Yes | Removes an unconsumed plan so a fresh one can be prepared. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
 | `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
@@ -154,11 +154,13 @@ you created yourself is left alone, and the absolute path
 
 The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
 page overlay. Physical native-QAM verification is still pending. The panel has **Plugins** and
-**ZeroDeck** areas; the latter includes signed update status and diagnostics. Privileged actions
-show the exact `admin authorize --plan <id>` command while the daemon is in `cli-only` mode; after
-the external approval, **Aplicar plano** applies that exact id. Closing the native panel keeps a
-ZeroDeck reopen landing in the tab instead of leaving an empty surface. Escape or the close button
-returns focus to Steam.
+**ZeroDeck** areas; the latter includes signed update status, channel/version/preview/rollback
+controls, plan details and diagnostics. Privileged actions show the exact `admin authorize --plan
+<id>` command while the daemon is in `cli-only` mode; after the external approval, **Aplicar plano**
+applies that exact id. The plan summary shows the confirmed source generation, destination, managed
+and host digests, preview scope and expiry. Closing the native panel keeps a ZeroDeck reopen landing
+in the tab instead of leaving an empty surface; hiding the tab stops panel polling. Escape or the
+close button returns focus to Steam, and ZeroDeck does not intercept Steam keys while closed.
 
 ### Steam CEF debugging
 

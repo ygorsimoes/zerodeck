@@ -72,6 +72,15 @@ impl ControllerAdmin {
         }
     }
 
+    fn plan_authorized(&self, plan_id: Uuid) -> Result<bool, AdminError> {
+        let path = self.root.join("state/admin-plan.json");
+        let bytes = std::fs::read(path).map_err(|error| AdminError::Rejected(error.to_string()))?;
+        let plan: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| AdminError::Rejected(error.to_string()))?;
+        Ok(plan["id"].as_str() == Some(plan_id.to_string().as_str())
+            && plan["authorized_at"].as_u64().is_some())
+    }
+
     async fn current_operation(&self) -> Result<Option<AdminOperation>, AdminError> {
         let value = self.run(&["admin", "status", "--json"]).await?;
         let Some(operation) = value.get("operation") else {
@@ -189,6 +198,13 @@ impl AdminBackend for ControllerAdmin {
 
     fn apply(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
+            if !self.plan_authorized(plan_id)? {
+                return Err(AdminError::AuthorizationRequired {
+                    command: format!(
+                        "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
+                    ),
+                });
+            }
             let status = tokio::process::Command::new("systemctl")
                 .args(["start", "zerodeck-admin.service"])
                 .status()
@@ -212,6 +228,13 @@ impl AdminBackend for ControllerAdmin {
 
     fn uninstall(&self, plan_id: Uuid) -> AdminFuture<'_, AdminOperation> {
         Box::pin(async move {
+            if !self.plan_authorized(plan_id)? {
+                return Err(AdminError::AuthorizationRequired {
+                    command: format!(
+                        "pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan {plan_id}"
+                    ),
+                });
+            }
             let status = tokio::process::Command::new("systemctl")
                 .args(["start", "zerodeck-admin.service"])
                 .status()

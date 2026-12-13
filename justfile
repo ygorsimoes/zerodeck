@@ -79,6 +79,11 @@ test-recovery:
 dev:
     {{ if native == "true" { "UNPRIVILEGED_PATH=\"$PWD/.dev-homebrew\" PYTHONPATH=hosts/python cargo run --bin zerodeckd" } else { "docker compose run --rm --service-ports daemon" } }}
 
+# Probe Steam's loopback CEF targets (development only; not part of the release)
+[group('dev')]
+qam-probe *args:
+    {{ dev }} just _qam-probe {{args}}
+
 # Open a shell in the dev container (`just` works inside it, natively)
 [group('dev')]
 shell:
@@ -770,6 +775,10 @@ _browser-smoke base:
 [private]
 _fe-test:
     node --test frontend/tests/
+
+[private]
+_qam-probe *args:
+    pnpm --dir frontend exec node scripts/qam-probe.ts {{args}}
 
 [private]
 _fuzz target seconds:

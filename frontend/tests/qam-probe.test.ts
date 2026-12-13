@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { buildCdpRequest, type ProbeSocket, runProbe } from '../scripts/qam-probe.ts';
 import {
   classifyTarget,
   PROBE_SCHEMA_VERSION,
@@ -64,4 +65,98 @@ test('sanitizeProbeReport enforces a global output budget', () => {
 
 test('sanitizeProbeReport rejects an unknown schema', () => {
   assert.throws(() => sanitizeProbeReport({ schema: 2 }), /schema/);
+});
+
+test('buildCdpRequest uses Runtime.evaluate with returnByValue', () => {
+  const request = buildCdpRequest('1 + 1');
+  assert.equal(request.method, 'Runtime.evaluate');
+  assert.equal(request.params.expression, '1 + 1');
+  assert.equal(request.params.returnByValue, true);
+  assert.equal(request.params.awaitPromise, true);
+});
+
+test('runProbe skips targets without a websocket debugger url', async () => {
+  const sockets: ProbeSocket[] = [];
+  const report = await runProbe({
+    host: '127.0.0.1',
+    port: 8080,
+    mode: 'passive',
+    fetch: (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: '1',
+            title: 'SharedJSContext',
+            url: 'https://steamloopback.host/index.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:8080/devtools/page/1',
+          },
+          {
+            id: '2',
+            title: 'Store',
+            url: 'https://store.steampowered.com/',
+          },
+        ],
+      }) as Response) as typeof fetch,
+    connect: (url) => {
+      assert.equal(url, 'ws://127.0.0.1:8080/devtools/page/1');
+      const socket: ProbeSocket = {
+        sent: [],
+        onmessage: null,
+        onerror: null,
+        close: () => {},
+        send(data) {
+          socket.sent?.push(data);
+          const request = JSON.parse(data) as { id: number };
+          queueMicrotask(() => {
+            socket.onmessage?.({
+              data: JSON.stringify({
+                id: request.id,
+                result: {
+                  result: {
+                    value: {
+                      title: 'SharedJSContext',
+                      steam: { react: '19.3.1' },
+                      globals: { SP_REACT: true },
+                      scripts: [],
+                      qam: { classes: ['Panel'], ids: [], tabs: { keys: [] } },
+                      react: { roots: [], fibers: [] },
+                      modules: { candidates: [] },
+                    },
+                  },
+                },
+              }),
+            });
+          });
+        },
+      };
+      sockets.push(socket);
+      return socket;
+    },
+  });
+
+  assert.deepEqual(
+    report.targets.map((target) => target.kind),
+    ['gamepadui'],
+  );
+  assert.equal(report.steam.react, '19.3.1');
+  assert.equal(sockets.length, 1);
+});
+
+test('runProbe rejects a non-loopback host before any request', async () => {
+  let called = false;
+  await assert.rejects(
+    runProbe({
+      host: '10.0.0.5',
+      port: 8080,
+      mode: 'passive',
+      fetch: (async () => {
+        called = true;
+        return {} as Response;
+      }) as typeof fetch,
+    }),
+    /loopback/,
+  );
+  assert.equal(called, false);
 });

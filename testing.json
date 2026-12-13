@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "channel": "testing",
-  "sequence": 1796835581,
-  "expires": 1804611614,
-  "version": "0.1.8",
-  "digest": "d335642de8444c6d227bd7378a14d2105db0bcfe0abaf6d7f6110a0cc91a0977",
-  "size": 4862819,
-  "build_id": "v0.1.8-f9b35391c9f9e8ed49eec5f6d44b7af426f91af8",
+  "sequence": 1797192550,
+  "expires": 1804968590,
+  "version": "0.1.9",
+  "digest": "d622d85e31b0a58c412c6344c904adb992a3b76239b3a81aa914b100ff39fa61",
+  "size": 5170814,
+  "build_id": "v0.1.9-a206db3e8176c3614f18926ffd55f2445187f9fd",
   "min_updater": "0.1.0",
-  "target": "v0.1.8/zerodeck-v0.1.8-linux-x86_64.managed.tar.gz"
+  "target": "v0.1.9/zerodeck-v0.1.9-linux-x86_64.managed.tar.gz"
 }

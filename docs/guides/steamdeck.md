@@ -155,10 +155,13 @@ you created yourself is left alone, and the absolute path
 The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
 page overlay. Physical native-QAM verification is still pending. The panel has **Plugins** and
 **ZeroDeck** areas; the latter includes signed update status, channel/version/preview/rollback
-controls, plan details and diagnostics. Privileged actions show the exact `admin authorize --plan
+controls, a collapsed plan-details section and diagnostics. A preview shows **Sair do preview**;
+a retained generation shows **Rollback offline**. The exact-version field accepts `0.1.8` or
+`v0.1.8`. Privileged actions show the exact `admin authorize --plan
 <id>` command while the daemon is in `cli-only` mode; after the external approval, **Aplicar plano**
 applies that exact id. The plan summary shows the confirmed source generation, destination, managed
-and host digests, preview scope and expiry. Closing the native panel keeps a ZeroDeck reopen landing
+and host digests, preview scope and expiry. The external command prints the same plan and requires
+an explicit confirmation before recording approval. Closing the native panel keeps a ZeroDeck reopen landing
 in the tab instead of leaving an empty surface; hiding the tab stops panel polling. Escape or the
 close button returns focus to Steam, and ZeroDeck does not intercept Steam keys while closed.
 

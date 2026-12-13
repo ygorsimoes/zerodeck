@@ -45,10 +45,16 @@ every operation.
 - `authorize` is idempotent: once the external command recorded `authorized_at`, the route returns
   the plan and the QAM can apply it. Before that it returns the exact `pkexec` or `sudo` command.
   The external CLI prints the root-owned plan (action, source, target, digests, preview and expiry)
-  before recording approval, so the consent surface names the exact operation.
+  before recording approval, and requires an explicit confirmation (interactive `yes` or `--yes`)
+  before recording approval, so authentication alone is not consent. Polkit is advertised only when
+  the operator has marked the physical prompt as verified (`ZERODECK_POLKIT_CONFIRMED=1`); the
+  default remains `cli-only`.
 - One execution route (`apply`) handles every plan; the plan's `AdminAction` selects the operation.
-  A live operation lease blocks new plans and a second service start. The lease is a bounded fallback
-  for a killed oneshot, not a second state machine.
+  Plan creation and the claim/operation reservation take one cross-process execution lock; the
+  operation is reserved before the plan is consumed. A live operation lease blocks new plans and a
+  second service start. The lease is a bounded fallback for a killed oneshot, not a second state
+  machine. The authorized source generation is carried into the activation request, so a managed
+  update between authorization and commit is rejected by the existing `expected_active` check.
 - Uninstall uses an executor independent of the daemon, preserves `~/homebrew` and removes only
   ZeroDeck-owned units, links, policies and files.
 

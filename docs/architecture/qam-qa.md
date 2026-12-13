@@ -17,8 +17,10 @@ Run `bash scripts/qam-auth-probe.sh` as the desktop user and
 
 The secure default is `ZERODECK_ADMIN_AUTH=cli-only`. A `polkit` result is not enabled merely by the
 probe: `pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan <uuid>` must display a
-prompt outside the Steam page, and `zerodeck-admin.service` must then accept the exact plan only
-because `authorized_at` was recorded. The service reads the plan id from the root-owned
+prompt outside the Steam page, the operator must review and explicitly confirm the printed plan, and
+`zerodeck-admin.service` must then accept the exact plan only because `authorized_at` was recorded.
+Polkit is advertised only when the operator has marked the physical confirmation surface verified
+with `ZERODECK_POLKIT_CONFIRMED=1`. The service reads the plan id from the root-owned
 `state/admin-apply.env` written by the daemon; it never re-reads the single slot. In `cli-only`, run
 `sudo /home/.zerodeck/bin/zerodeckctl admin authorize --plan <uuid> --root /home/.zerodeck`, then
 retry Apply in the panel.
@@ -96,6 +98,15 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | 45 | Closed QAM input isolation | Steam keys/Enter/Escape are not intercepted while ZeroDeck is closed | manual |
 | 46 | Hidden native tab | Steam visibility stops panel polling; showing it resumes | metrics |
 | 47 | Full Preview return | anchor identity is restored offline | status |
+| 48 | Exact version contract | QAM plan serializes `{kind:"exact_version",version}` and accepts `0.1.8`/`v0.1.8` | plan/log |
+| 49 | Cancel over the real dispatcher | `zerodeck/system/cancel` reaches the handler and removes the plan | WebSocket test |
+| 50 | Beta → lower Stable | explicit switch selects the lower stable release; automatic upgrade still refuses it | plan/log |
+| 51 | Old controller capability | daemon hides admin controls instead of offering unsupported commands | status/log |
+| 52 | Claim/reservation interruption | operation reserved before consumption; lease recovers a killed executor | operation log |
+| 53 | Source changed during staging | activation rejects the stale `expected_active` before commit | log |
+| 54 | Check during pin/preview | stale check is rejected with a clear message instead of reusing an old snapshot | status |
+| 55 | Uninstall from systemd | desktop owner is resolved from `/home/deck` and user integration is cleaned | filesystem |
+| 56 | Authorization confirmation | CLI prints the plan and requires explicit confirmation; Polkit stays gated | terminal/log |
 
 ## Automated gates
 
@@ -108,7 +119,7 @@ replace any physical row above.
 
 ## Exit criteria
 
-- All 47 rows recorded with pass/fail.
+- All 56 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

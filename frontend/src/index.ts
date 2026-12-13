@@ -10,6 +10,9 @@ import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
+import { discoverNativeQamRenderer } from './qam/native/discovery.ts';
+import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
+import { detectRuntime } from './steam/runtime.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
 
 declare global {
@@ -28,6 +31,7 @@ declare global {
     };
     __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
+    __zerodeckQamMode?: string;
   }
 }
 
@@ -155,6 +159,15 @@ function start(): void {
   });
   window.DeckyPluginLoader = loader;
 
+  const runtime = detectRuntime();
+  const registry =
+    runtime.kind === 'webpack'
+      ? createWebpackRegistry(globalThis as never)
+      : runtime.kind === 'esm' || runtime.kind === 'vite'
+        ? createEsmRegistry(globalThis as never)
+        : undefined;
+  const nativeRenderer = registry ? discoverNativeQamRenderer(registry) : undefined;
+
   const qam = new QamHost({
     router,
     loader,
@@ -162,6 +175,8 @@ function start(): void {
     getToken: () => window.zerodeckAuthToken,
     openPicker,
     home: '/home/deck',
+    nativeRenderer,
+    nativeMode: window.__zerodeckQamMode !== 'off',
     onReady: () => {
       qamReady = true;
       // Mark only the attempt this instance owns: a late module must not confirm a newer one.

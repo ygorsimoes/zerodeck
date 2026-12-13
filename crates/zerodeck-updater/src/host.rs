@@ -249,6 +249,19 @@ fn install_files(
             0o644,
         )?;
     }
+    let polkit_file = wrapper.join("polkit/com.zerodeck.admin.policy");
+    if polkit_file.is_file() {
+        let actions = options
+            .config_dir
+            .parent()
+            .unwrap_or(&options.config_dir)
+            .join("polkit-1/actions");
+        install_file(
+            &polkit_file,
+            &actions.join("com.zerodeck.admin.policy"),
+            0o644,
+        )?;
+    }
     install_file(
         trusted_root,
         &options.config_dir.join("trusted-root.json"),
@@ -417,6 +430,13 @@ fn journal_paths(
         paths.push(options.data_dir.clone());
     }
     paths.extend(UNITS.iter().map(|unit| options.systemd_dir.join(unit)));
+    paths.push(
+        options
+            .config_dir
+            .parent()
+            .unwrap_or(&options.config_dir)
+            .join("polkit-1/actions/com.zerodeck.admin.policy"),
+    );
     let bin_link = store.root().join("bin/zerodeckctl");
     if bin_link != options.controller_root.join("bin/zerodeckctl") {
         paths.push(bin_link);

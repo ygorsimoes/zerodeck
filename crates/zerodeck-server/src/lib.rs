@@ -41,6 +41,7 @@ mod tests {
                 frontend_base_url: "http://127.0.0.1:1337".to_owned(),
                 timing: CefTiming::default(),
                 enabled: true,
+                qam_mode: "auto".to_owned(),
             })
             .expect("build CEF supervisor"),
         )

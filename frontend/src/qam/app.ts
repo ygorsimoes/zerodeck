@@ -437,6 +437,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     installed,
     systemStatus,
     systemOperation,
+    systemPlanId,
     systemBusy,
     onSystemCheck: () => {
       void systemCheck();

@@ -108,6 +108,7 @@ export interface QamViewProps {
   /** Typed administration status for the ZeroDeck area. */
   systemStatus?: SystemStatus | null;
   systemOperation?: AdminOperation | null;
+  systemPlanId?: string | null;
   systemBusy?: boolean;
   onSystemCheck?: () => void;
   onSystemPlanUpgrade?: () => void;
@@ -300,6 +301,7 @@ function renderSystem(props: QamViewProps): ReactNode {
     createElement(SystemPanel, {
       status: props.systemStatus,
       operation: props.systemOperation,
+      planId: props.systemPlanId,
       busy: props.systemBusy,
       onCheck: props.onSystemCheck,
       onPlanUpgrade: props.onSystemPlanUpgrade,

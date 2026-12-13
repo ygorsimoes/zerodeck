@@ -5,6 +5,7 @@ import type { AdminOperation, SystemStatus } from './types.ts';
 export interface SystemPanelProps {
   status?: SystemStatus | null;
   operation?: AdminOperation | null;
+  planId?: string | null;
   busy?: boolean;
   onCheck?: () => void;
   onPlanUpgrade?: () => void;
@@ -85,7 +86,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       ? createElement(
           'p',
           { className: 'zerodeck-qam-hint' },
-          'Operações privilegiadas estão disponíveis no Desktop Mode. Use `zerodeckctl admin apply --plan <id>` após autorizar o plano.',
+          `Operações privilegiadas estão disponíveis no Desktop Mode. Use \`zerodeckctl admin apply --plan ${props.planId ?? '<id>'}\` após autorizar o plano.`,
         )
       : null,
   );

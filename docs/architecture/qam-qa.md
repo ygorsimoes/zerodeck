@@ -1,0 +1,76 @@
+# QAM physical QA
+
+This checklist is evidence for the release gate. Record the SteamOS build, Steam client build and
+channel, ZeroDeck version, device, date and result for every row. A headless browser or a VM does not
+satisfy a row that names a physical Steam Deck.
+
+## Authorization gate
+
+Run `bash scripts/qam-auth-probe.sh` as the desktop user. Record exactly one result:
+
+| Result | Consequence |
+|---|---|
+| `polkit` | Phase 4B may be enabled after the controlled authorization test passes. |
+| `cli-only` | QAM read-only/plugin management only; privileged actions show the CLI command. |
+| `unavailable` | Same as `cli-only`; `doctor` must explain the missing mechanism. |
+
+A session bus alone is not proof. Before enabling Phase 4B, perform one controlled, harmless
+authorization with the QAM helper and confirm that the prompt appears outside the Steam page.
+
+## Matrix
+
+### Steam integration
+
+| # | Scenario | Expected | Evidence |
+|---|---|---|---|
+| 1 | Fresh Gaming Mode entry | ZeroDeck tab appears without Desktop Mode | screenshot / log |
+| 2 | Open and close QAM 5 times | exactly one tab, no duplicate icons | count |
+| 3 | D-pad, A, B, scroll, tab switch | full navigation without mouse/touch | video / notes |
+| 4 | Restart Steam | one tab, no stale root or listener | log |
+| 5 | Sleep/resume | panel still opens, no duplicate | log |
+| 6 | Incompatible/renamed renderer | visible overlay fallback, no crash loop | log |
+| 7 | Decky installed | no global/patch overwrite; conflict reported | log |
+| 8 | QAM closed for 10 minutes | no visual polling, heartbeat remains healthy | metrics |
+
+### ZeroDeck lifecycle
+
+| # | Scenario | Expected | Evidence |
+|---|---|---|---|
+| 9 | Check updates | signed result persisted with validity | status |
+| 10 | Upgrade | reconnect, new version, no duplicate request | operation log |
+| 11 | Stable → Beta | channel changes independently of SteamOS/Steam | status |
+| 12 | Beta → Stable | returns without touching other channels | status |
+| 13 | Exact version + pin | pinned version survives channel upgrades | status |
+| 14 | Managed Preview | activates and returns | status |
+| 15 | Full Preview | host transaction activates and returns | status |
+| 16 | Rollback offline | previous generation starts without network | status |
+| 17 | Uninstall | plugins/settings/data preserved; tab and patches gone | filesystem/status |
+
+### Security and reliability
+
+| # | Scenario | Expected | Evidence |
+|---|---|---|---|
+| 18 | Plugin calls `system/apply` | `AdminAuthorizationRequired` | test/log |
+| 19 | Invalid signature/digest | install blocked before mutation | log |
+| 20 | Revoked/expired preview | not installable | status |
+| 21 | CLI, QAM, timer concurrency | one operation, others refused | log |
+| 22 | Network failure mid-download | no corrupted installation | status |
+| 23 | Failed activation | rollback/recovery path | log |
+| 24 | Restart during apply | no duplicate operation | operation log |
+| 25 | Teardown | third-party patches preserved | inspection |
+
+### Performance
+
+| # | Scenario | Target | Evidence |
+|---|---|---|---|
+| 26 | Steam discovery | once per context; no per-render scan | instrumented marks |
+| 27 | QAM closed | no visual polling; heartbeat only | CPU/metrics |
+| 28 | 10 reinjections | no listener/root growth | counts |
+| 29 | Existing budgets | no unjustified regression | `performance-budget.md` |
+
+## Exit criteria
+
+- All 29 rows recorded with pass/fail.
+- Any failure has an issue, a workaround or a documented accepted limitation.
+- `just check` and `just ci` pass on the tested commit.
+- The Full Preview is tested on the device and returned with `zerodeck switch back`.

@@ -5,6 +5,7 @@ import type { WSRouter } from '../wsrouter.ts';
 import { QamApp } from './app.ts';
 import { discoverVisibleContext, type QamContext } from './context.ts';
 import type { FilePickerRequest, FilePickerResult } from './file-picker.ts';
+import { createNativeQamAdapter, type NativeQamRenderer } from './native/adapter.ts';
 import { createOverlaySurface } from './overlay.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
 
@@ -25,6 +26,10 @@ export interface QamHostOptions {
   confirm?: (message: string) => boolean | Promise<boolean>;
   /** Home directory used as the picker start path. */
   home?: string;
+  /** Renderer resolved by the Steam bridge; absent means overlay-only. */
+  nativeRenderer?: NativeQamRenderer;
+  /** Set to false for the explicit `qam off` recovery mode. */
+  nativeMode?: boolean;
 }
 
 /**
@@ -53,22 +58,41 @@ export class QamHost {
       console.warn('[ZeroDeck] no visible Steam document; QAM host not mounted');
       return false;
     }
-    const adapter = createOverlaySurface({
-      context,
-      reactDom: this.options.reactDom,
-      panel: () =>
-        createElement(QamApp, {
-          router: this.options.router,
-          loader: this.options.loader,
-          origin: this.options.origin,
-          getToken: this.options.getToken,
-          onReady: this.options.onReady,
-          surface: 'overlay',
-          openPicker: this.options.openPicker,
-          confirm: this.options.confirm,
-          home: this.options.home,
-        }),
-    });
+    const panel = (surface: 'native' | 'overlay') => () =>
+      createElement(QamApp, {
+        router: this.options.router,
+        loader: this.options.loader,
+        origin: this.options.origin,
+        getToken: this.options.getToken,
+        onReady: this.options.onReady,
+        surface,
+        openPicker: this.options.openPicker,
+        confirm: this.options.confirm,
+        home: this.options.home,
+      });
+
+    let adapter: QamSurfaceAdapter;
+    if (this.options.nativeRenderer && this.options.nativeMode !== false) {
+      const native = createNativeQamAdapter({
+        renderer: this.options.nativeRenderer,
+        panel: panel('native'),
+      });
+      if (native.mount()) {
+        adapter = native;
+      } else {
+        adapter = createOverlaySurface({
+          context,
+          reactDom: this.options.reactDom,
+          panel: panel('overlay'),
+        });
+      }
+    } else {
+      adapter = createOverlaySurface({
+        context,
+        reactDom: this.options.reactDom,
+        panel: panel('overlay'),
+      });
+    }
     if (!adapter.mount()) return false;
 
     context.window.addEventListener('keydown', this.onKeyDown);

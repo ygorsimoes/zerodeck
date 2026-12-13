@@ -438,6 +438,7 @@ fn journal_paths(
         paths.push(options.data_dir.clone());
     }
     paths.extend(UNITS.iter().map(|unit| options.systemd_dir.join(unit)));
+    paths.push(options.controller_root.join("bin/zerodeck-authorize"));
     paths.push(
         options
             .config_dir

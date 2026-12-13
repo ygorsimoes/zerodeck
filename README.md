@@ -21,9 +21,9 @@
 </div>
 
 > [!IMPORTANT]
-> **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, but the panel is
-> the native QAM adapter is implemented, but physical Steam client verification is still pending;
-> the visible document overlay remains the fallback. If you need a verified native tab today, keep
+> **ZeroDeck is pre-alpha.** The daemon, plugin host and panel run on real releases, and the native
+> QAM adapter is implemented, but physical Steam client verification is still pending; the visible
+> document overlay remains the fallback. If you need a verified native tab today, keep
 > Decky Loader. The [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what
 > is tested.
 

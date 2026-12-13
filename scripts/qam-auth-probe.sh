@@ -25,7 +25,14 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
     exit 0
 fi
 
-# A session bus is necessary but not sufficient: the actual prompt must be observed with a
-# controlled, harmless action before Phase 4B is enabled. This probe intentionally does not ask
-# for or exercise that authorization.
+# The daemon requires the narrow wrapper and the Polkit action before it advertises Polkit.
+if [[ ! -x /home/.zerodeck/bin/zerodeck-authorize ]] || [[ ! -f /etc/polkit-1/actions/com.zerodeck.admin.policy ]]; then
+    echo "cli-only"
+    exit 0
+fi
+
+# A session bus and installed files are necessary but not sufficient: the actual prompt must be
+# observed with a controlled, harmless action before Phase 4B is enabled, and the daemon still
+# requires ZERODECK_POLKIT_CONFIRMED=1. This probe intentionally does not ask for or exercise that
+# authorization.
 echo "polkit"

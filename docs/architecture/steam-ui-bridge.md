@@ -15,8 +15,9 @@ responsibilities:
 - **Bounded work:** module, fiber and candidate walks have hard limits and never run per render.
 - **Closed candidates:** a candidate is patchable only when the property descriptor allows it and
   the expected shape validates. Ambiguity returns no candidate.
-- **Ownership:** the wrapper records the ZeroDeck instance, context and attempt. A disposed wrapper
-  is inert and cannot re-enable insertion.
+- **Ownership:** the `__zerodeckOwner` marker records the ZeroDeck instance, context and attempt; a
+  stale marker is replaceable and a foreign loader is never overwritten. A disposed wrapper is inert
+  and cannot re-enable insertion.
 - **Error transparency:** the original renderer's errors propagate. Only ZeroDeck injection errors
   are caught and reported.
 - **Fiber is read-only:** Fiber helps locate an already mounted tree and validate the renderer;

@@ -45,10 +45,11 @@ every operation.
 - `authorize` is idempotent: once the external command recorded `authorized_at`, the route returns
   the plan and the QAM can apply it. Before that it returns the exact `pkexec` or `sudo` command.
   The external CLI prints the root-owned plan (action, source, target, digests, preview and expiry)
-  before recording approval, and requires an explicit confirmation (interactive `yes` or `--yes`)
-  before recording approval, so authentication alone is not consent. Polkit is advertised only when
-  the operator has marked the physical prompt as verified (`ZERODECK_POLKIT_CONFIRMED=1`); the
-  default remains `cli-only`.
+  before recording approval. In the `cli-only` path it requires an explicit interactive `yes` (or
+  `--yes` when non-interactive); in the Polkit path the OS prompt is the consent surface and the
+  narrow wrapper passes `--yes` only after `pkexec` authenticated the operator, while the QAM has
+  already displayed the same exact plan. Polkit is advertised only when the operator has marked the
+  physical prompt as verified (`ZERODECK_POLKIT_CONFIRMED=1`); the default remains `cli-only`.
 - One execution route (`apply`) handles every plan; the plan's `AdminAction` selects the operation.
   Plan creation and the claim/operation reservation take one cross-process execution lock; the
   operation is reserved before the plan is consumed. A live operation lease blocks new plans and a

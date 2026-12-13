@@ -120,14 +120,17 @@ Connection limits:
 
 Steam integration has its own lifecycle and never gates daemon liveness or the updater readiness contract.
 
-`/auth/token` advertises `full-sync-at-most-once,qam-status-v2,qam-admin-v1`. Clients must use the
-structured `qam` object only when `qam-status-v2` is present; older daemons keep the legacy
-`qam_ready` boolean.
+`/auth/token` advertises the daemon protocol as `full-sync-at-most-once,qam-status-v2`. Clients must
+use the structured `qam` object only when `qam-status-v2` is present; older daemons keep the legacy
+`qam_ready` boolean. `qam-admin-v1` is an *effective controller* capability: it appears only in
+`SystemStatus.capabilities` after the daemon probes the installed controller, and privileged controls
+must also require a non-`unavailable` `admin_authorization`. The auth header never promises admin
+support on its own.
 
 - `GET /cef/status` requires `X-Decky-Auth` and returns
   `{state, reason, reason_code, attempt, context, qam_ready, qam, consecutive_failures, retry_in_ms, environment}`.
-  `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `backoff`,
-  `safe_mode`, or `disabled`. `qam_ready` remains the compatibility boolean; `qam` carries
+  `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,
+  `backoff`, `safe_mode`, or `disabled`. `qam_ready` remains the compatibility boolean; `qam` carries
   `{surface, phase, registered, mounted, visible, reason?}` with `surface` in
   `none|native|overlay` and `phase` in `waiting|prepared|ready|degraded|failed`. A native tab that is
   registered while the QAM is closed is `ready` with `mounted=false`, `visible=false`; closing the

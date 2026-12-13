@@ -13,12 +13,14 @@ Run `bash scripts/qam-auth-probe.sh` as the desktop user and
 |---|---|
 | `polkit` | Phase 4B may be enabled after the controlled authorization test passes. |
 | `cli-only` | QAM read-only/plugin management only; privileged actions show the CLI command. |
-| `unavailable` | Same as `cli-only`; `doctor` must explain the missing mechanism. |
+| `unavailable` | Same as `cli-only`; `zerodeck qam status` and the QAM authorization line must explain the missing mechanism. |
 
 The secure default is `ZERODECK_ADMIN_AUTH=cli-only`. A `polkit` result is not enabled merely by the
 probe: `pkexec /home/.zerodeck/bin/zerodeck-authorize admin authorize --plan <uuid>` must display a
-prompt outside the Steam page, the operator must review and explicitly confirm the printed plan, and
-`zerodeck-admin.service` must then accept the exact plan only because `authorized_at` was recorded.
+prompt outside the Steam page, the QAM must display the same exact plan before the operator invokes
+it, and `zerodeck-admin.service` must then accept the exact plan only because `authorized_at` was
+recorded. The wrapper passes `--yes` after the `pkexec` prompt authenticated the operator; the
+`cli-only` command keeps the interactive plan confirmation.
 Polkit is advertised only when the operator has marked the physical confirmation surface verified
 with `ZERODECK_POLKIT_CONFIRMED=1`. The service reads the plan id from the root-owned
 `state/admin-apply.env` written by the daemon; it never re-reads the single slot. In `cli-only`, run
@@ -113,15 +115,16 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 ## Automated gates
 
 Run `pnpm --dir frontend test` for the panel, focus, native adapter, readiness and admin contract.
-Run the packaged Playwright suite against a daemon for `frontend/e2e/specs/qam-native.spec.ts`; the
-`?native=1` harness installs a fake Webpack QAM renderer and exercises the real tab lifecycle, close
-landing and reopen path. `cargo test -p zerodeck-updater --test admin_security` covers expiry,
-single-use consumption, external authorization and target changes. These automated gates do not
-replace any physical row above.
+Run the packaged Playwright suite manually against a daemon with `just browser-e2e` for
+`frontend/e2e/specs/qam-native.spec.ts`; the `?native=1` harness installs a fake Webpack QAM renderer
+and exercises the real tab lifecycle, Steam visibility, close landing and reopen path. This suite is
+not part of the required CI checks. `cargo test -p zerodeck-updater --test admin_security` covers
+expiry, single-use consumption, external authorization and target changes. These automated gates do
+not replace any physical row above.
 
 ## Exit criteria
 
-- All 58 rows recorded with pass/fail.
+- All 60 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
 - `just check` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

@@ -161,8 +161,9 @@ so the tab never becomes an empty surface.
 `qam_ready` remains the legacy compatibility boolean and follows `mounted`. The supervisor does not
 treat a closed QAM, an unopened menu, Steam startup or a planned loader restart as a failure.
 
-The QAM panel uses areas for **Plugins**, **ZeroDeck** and **Diagnóstico**. Plugins lists enabled and
-disabled plugins and opens a detail containing the plugin's `content` inside an error boundary;
+The QAM panel has two tabs, **Plugins** and **ZeroDeck**, with the diagnostics section rendered
+inside ZeroDeck. Plugins lists enabled and disabled plugins and opens a detail containing the
+plugin's `content` inside an error boundary;
 enable/disable, reload, local install, uninstall and ordering sit in the managed detail. ZeroDeck
 shows the installed identity, selected channel, available release, typed operation progress and
 authorization state. The panel exposes Stable/Beta, exact-version, managed/full-preview and

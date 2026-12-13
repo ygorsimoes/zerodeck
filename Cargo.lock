@@ -2639,6 +2639,7 @@ dependencies = [
 name = "zerodeck-protocol"
 version = "0.1.7"
 dependencies = [
+ "semver",
  "serde",
  "serde_json",
  "sha2",

@@ -133,7 +133,8 @@ The link is a convenience, not a privilege grant:
 | `zerodeck qam status` | Authorized (sudo) | Reads the root-owned native QAM mode and reports `off`, `auto` or `on`. |
 | `zerodeck qam auto\|off\|on` | Yes | Changes the native QAM mode. `off` keeps the visible overlay; `auto` attempts the native tab and falls back. |
 | `zerodeckctl admin plan ...` | Yes | Resolves a typed action against the signed catalog or preview index into a single-use plan. |
-| `zerodeckctl admin authorize --plan <id>` | Yes | Records the external approval after the Desktop Mode or Polkit prompt; it is idempotent. |
+| `zerodeckctl admin authorize --plan <id>` | Yes | Prints the exact plan and requires an interactive `yes` (or `--yes`) before recording approval; it is idempotent. |
+| `zerodeckctl admin capabilities --json` | Yes | Reports whether the installed controller implements the admin contract. |
 | `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan (including uninstall); the root service uses `admin apply-env` with the daemon-written id. |
 | `zerodeckctl admin cancel --plan <id>` | Yes | Removes an unconsumed plan so a fresh one can be prepared. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |

@@ -165,9 +165,13 @@ The QAM panel uses areas for **Plugins**, **ZeroDeck** and **Diagnóstico**. Plu
 disabled plugins and opens a detail containing the plugin's `content` inside an error boundary;
 enable/disable, reload, local install, uninstall and ordering sit in the managed detail. ZeroDeck
 shows the installed identity, selected channel, available release, typed operation progress and
-authorization state. When the daemon advertises `cli-only`, the panel can prepare a plan and shows
-the exact `admin authorize --plan <id>` handoff; after that external approval the panel applies the
-same id. `unavailable` hides the privileged actions entirely.
+authorization state. The panel exposes Stable/Beta, exact-version, managed/full-preview and
+rollback controls; plan details are collapsed by default. When the daemon advertises `cli-only`,
+the panel can prepare or cancel a plan and shows the exact `admin authorize --plan <id>` handoff;
+the external command prints the plan and requires explicit confirmation before approval. After that
+approval the panel applies the same id through the single `apply` route, including uninstall.
+`unavailable` hides the privileged actions entirely. An active preview is presented as **Sair do
+preview**, distinct from an offline generation rollback.
 Diagnostics reports daemon, Steam
 environment, CEF runtime, surface, safe mode, Python-host readiness and plugin failures.
 

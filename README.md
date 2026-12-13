@@ -144,7 +144,8 @@ uninstall) require an OS-mediated authorizer outside the Steam page. The safe de
 expiry, and displays the exact `admin authorize --plan <id>` handoff; the external command prints
 the plan and requires an explicit confirmation before recording approval. After that approval the
 panel applies the same id through the single `apply` route. The Polkit action is restricted to the
-root-owned `zerodeck-authorize` wrapper; a page token or React confirmation is never authorization.
+root-owned `zerodeck-authorize` wrapper and is advertised only after the physical confirmation
+surface is marked verified; a page token or React confirmation is never authorization.
 
 ## Everyday commands
 

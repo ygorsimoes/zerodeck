@@ -48,6 +48,7 @@ forces the attempt for QA without weakening any structural check.
 |---|---|---|---|---|
 | No renderer yet | prepared | false | false | false |
 | Patch installed, QAM not rendered | prepared | false | false | false |
+| Patch installed, waiting for Steam | prepared (pending integration) | false | false | false |
 | Tab observed in the tab list | ready | true | false | false |
 | Panel content committed | ready | true | true | false |
 | QAM opened on the ZeroDeck tab | ready | true | true | true |

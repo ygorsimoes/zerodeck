@@ -24,7 +24,9 @@ overlay) would duplicate plugin, update and diagnostics behavior and let them di
   `alternate` to force a render.
 - Track ownership with a namespaced marker. A disposed wrapper is inert; teardown restores only
   references owned by the ending ZeroDeck instance and preserves third-party patches.
-- Model readiness as surface + phase + registered + mounted + visible. Closing the QAM, never
+- Model readiness as surface + phase + registered + mounted + visible. Steam visibility is
+  authoritative for the native surface and stops polling when the tab is hidden; a patch that has
+  not produced a tab stays `prepared` with a pending-integration diagnosis. Closing the QAM, never
   opening it, or starting Steam is not a failure.
 - Fall back to a visible overlay when the native surface is unavailable, is removed, or becomes
   structurally incompatible. The fallback uses the same panel. A late renderer failure disposes

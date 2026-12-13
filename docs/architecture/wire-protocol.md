@@ -222,8 +222,8 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
   `ZERODECK_POLKIT_CONFIRMED=1`; the default remains `cli-only`.
 - Without an authorizer the default is `ZERODECK_ADMIN_AUTH=cli-only`; the UI shows the exact
   `sudo ... admin authorize --plan <id>` or `pkexec .../zerodeck-authorize admin authorize --plan
-  <id>` command instead of executing it. Polkit is advertised only when the wrapper, policy and
-  `pkexec` are installed.
+  <id>` command instead of executing it. Polkit is advertised only when the wrapper, policy,
+  `pkexec` and the physical confirmation marker are present.
 
 ## 2. Plugin Backend IPC (JSON Lines over Unix Domain Socket / Inherited FD)
 

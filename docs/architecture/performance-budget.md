@@ -19,7 +19,7 @@ never gate a merge or a channel.
 | QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
 | QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, `ControllerAdmin` status path |
 | QAM open | the plugin tab polls CEF + system status; health/update are only fetched on the system tab | `QamApp` poll effect |
-| Admin call deadlines | check 180 s, plan 120 s, apply/uninstall 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
+| Admin call deadlines | check 180 s, plan 120 s, apply 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
 | Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `AdminOperationStore::active` |
 | Admin transaction | plan creation and claim/operation reservation share one execution lock; no second controller subprocess is spawned by status polling | `lock_admin_execution` |
 | QAM reinjections | **no duplicate roots, tabs, listeners or patches** | regression/adapter tests |

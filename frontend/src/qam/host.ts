@@ -72,20 +72,20 @@ export class QamHost {
       });
 
     let adapter: QamSurfaceAdapter;
+    let alreadyMounted = false;
     if (this.options.nativeRenderer && this.options.nativeMode !== false) {
       const native = createNativeQamAdapter({
         renderer: this.options.nativeRenderer,
         panel: panel('native'),
       });
-      if (native.mount()) {
-        adapter = native;
-      } else {
-        adapter = createOverlaySurface({
-          context,
-          reactDom: this.options.reactDom,
-          panel: panel('overlay'),
-        });
-      }
+      alreadyMounted = native.mount();
+      adapter = alreadyMounted
+        ? native
+        : createOverlaySurface({
+            context,
+            reactDom: this.options.reactDom,
+            panel: panel('overlay'),
+          });
     } else {
       adapter = createOverlaySurface({
         context,
@@ -93,7 +93,7 @@ export class QamHost {
         panel: panel('overlay'),
       });
     }
-    if (!adapter.mount()) return false;
+    if (!alreadyMounted && !adapter.mount()) return false;
 
     context.window.addEventListener('keydown', this.onKeyDown);
     this.context = context;

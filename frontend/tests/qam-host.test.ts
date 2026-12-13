@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import type { QamContext } from '../src/qam/context.ts';
 import { QamHost } from '../src/qam/host.ts';
+import type { ComponentCandidate } from '../src/steam/patch.ts';
 
 interface FakeElement {
   id: string;
@@ -39,6 +40,7 @@ function harness(options: {
   createRootThrows?: boolean;
   renderThrows?: boolean;
   context?: QamContext | null;
+  nativeRenderer?: { candidate: ComponentCandidate; render: () => unknown };
 }): Harness {
   const appended: FakeElement[] = [];
   const listeners = new Map<string, () => void>();
@@ -90,6 +92,7 @@ function harness(options: {
     getToken: () => undefined,
     resolveContext: () => context,
     reactDom,
+    nativeRenderer: options.nativeRenderer,
   });
   return {
     host,
@@ -148,6 +151,28 @@ test('mount appends the host to the resolved document and adds one key listener'
   assert.equal(h.appended[0]?.id, 'zerodeck-qam-host');
   assert.equal(h.listeners.size, 1);
   assert.equal(h.renders.length, 1);
+});
+
+test('a resolved native renderer is mounted as the native surface', () => {
+  const target: Record<string, unknown> = { quickAccess: () => null };
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'quickAccess');
+  assert.ok(descriptor);
+  const h = harness({
+    nativeRenderer: {
+      candidate: {
+        owner: target,
+        key: 'quickAccess',
+        descriptor,
+        evidence: [],
+        confidence: 'high',
+      },
+      render: () => null,
+    },
+  });
+  assert.equal(h.host.mount(), true);
+  assert.equal(h.host.surface, 'native');
+  assert.equal(h.appended.length, 0);
+  h.host.unmount();
 });
 
 test('unmount releases the listener and the host', () => {

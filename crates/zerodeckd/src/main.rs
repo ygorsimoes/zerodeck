@@ -480,8 +480,11 @@ fn start_cef(
             return None;
         }
     };
-    if let Ok(raw) = std::fs::read(&marker) {
-        let document = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+    if let Ok(raw) = std::fs::read(&marker)
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw)
+        && value["build_id"].as_str() == Some(zerodeck_server::build_id())
+    {
+        let document = Some(value);
         let reason = document
             .as_ref()
             .and_then(|value| value.get("reason"))
@@ -517,6 +520,7 @@ fn spawn_cef_persistence(
             let current = status.borrow().clone();
             if current.state == "safe_mode" {
                 let payload = serde_json::json!({
+                    "build_id":zerodeck_server::build_id(),
                     "reason": current.reason,
                     "state": current.state,
                     "last_failure": current.last_failure,

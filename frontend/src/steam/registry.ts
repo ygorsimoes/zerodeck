@@ -16,6 +16,8 @@ interface WebpackModule {
 }
 
 interface WebpackRequire {
+  (id: string): unknown;
+  m?: Record<string, unknown>;
   c?: Record<string, WebpackModule>;
 }
 
@@ -36,7 +38,7 @@ export function createWebpackRegistry(scope: WebpackScope): ModuleRegistry | und
   let require: WebpackRequire | undefined;
   try {
     chunks.push([
-      ['zerodeck-registry'],
+      [Symbol('zerodeck-registry')],
       {},
       (webpackRequire: WebpackRequire) => {
         require = webpackRequire;
@@ -46,7 +48,25 @@ export function createWebpackRegistry(scope: WebpackScope): ModuleRegistry | und
     return undefined;
   }
   const cache = require?.c;
-  if (!cache) return undefined;
+  if (!cache) {
+    if (typeof require !== 'function' || !require.m) return undefined;
+    const factories = Object.entries(require.m)
+      .slice(0, MODULE_LIMIT)
+      .filter(
+        ([, factory]) =>
+          typeof factory === 'function' &&
+          Function.prototype.toString.call(factory).includes('QuickAccessMenuBrowserView'),
+      );
+    const match = factories[0];
+    if (factories.length !== 1 || !match) return undefined;
+    try {
+      const id = match[0];
+      const exports = require(id);
+      return { modules: () => [{ id, exports }] };
+    } catch {
+      return undefined;
+    }
+  }
   return {
     modules(): ModuleEntry[] {
       const entries: ModuleEntry[] = [];

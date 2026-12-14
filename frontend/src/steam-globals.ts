@@ -23,6 +23,8 @@ interface WebpackModule {
 }
 
 interface WebpackRequire {
+  (id: string): unknown;
+  m?: Record<string, unknown>;
   c?: Record<string, WebpackModule>;
 }
 
@@ -52,40 +54,83 @@ function createJsxFallback(react: ModuleExports): ModuleExports {
 /** Selects the React, ReactDOM and JSX runtimes from a module export set. */
 export function selectSteamGlobals(modules: Iterable<unknown>): SteamGlobals | undefined {
   let react: ModuleExports | undefined;
-  let reactDom: ModuleExports | undefined;
+  let dom: ModuleExports | undefined;
+  let client: ModuleExports | undefined;
   let jsx: ModuleExports | undefined;
   for (const value of modules) {
-    const exports = asExports(value);
-    if (!exports) continue;
-    if (!react && exports.Component && exports.PureComponent && exports.useLayoutEffect) {
-      react = exports;
-    }
-    if (
-      !reactDom &&
-      (exports.createRoot ||
-        exports.__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE) &&
-      exports.createPortal
-    ) {
-      reactDom = exports;
-    }
-    if (!jsx && (exports.jsx || exports.jsxs)) {
-      jsx = exports;
+    try {
+      for (const candidate of [value, asExports(value)?.default]) {
+        const item = asExports(candidate);
+        if (!item) continue;
+        if (
+          typeof item.createElement === 'function' &&
+          typeof item.useLayoutEffect === 'function' &&
+          item.Component
+        )
+          react ??= item;
+        if (typeof item.createPortal === 'function') dom ??= item;
+        if (typeof item.createRoot === 'function') client ??= item;
+        if (typeof item.jsx === 'function' && typeof item.jsxs === 'function') jsx ??= item;
+      }
+    } catch {
+      // A lazy export can throw before its own chunk has initialized.
     }
   }
-  if (!react || !reactDom) return undefined;
+  if (!react || !dom || !client) return undefined;
+  const reactDom =
+    dom === client ? dom : Object.assign(Object.create(dom), { createRoot: client.createRoot });
   return { react, reactDom, jsx: jsx ?? createJsxFallback(react) };
 }
 
+// Steam React 19 exposes factories but hides the module cache. Only load unique
+// runtime signatures. Application modules often mention one or two of these APIs.
+function runtimeModules(require: WebpackRequire): unknown[] {
+  if (require.c)
+    return Object.values(require.c)
+      .slice(0, 5000)
+      .map((m) => m.exports);
+  if (!require.m || typeof require !== 'function') return [];
+  const signatures = [
+    ['react.transitional.element', 'PureComponent', 'useLayoutEffect', 'createElement'],
+    ['react.portal', 'flushSync', 'createPortal'],
+    ['react.transitional.element', 'react.portal', 'createRoot', 'useLayoutEffect'],
+  ];
+  const candidates = signatures.map(() => new Set<string>());
+  for (const [id, factory] of Object.entries(require.m).slice(0, 5000)) {
+    if (typeof factory !== 'function') continue;
+    const source = Function.prototype.toString.call(factory);
+    signatures.forEach((terms, index) => {
+      if (terms.every((term) => source.includes(term))) candidates[index]?.add(id);
+    });
+  }
+  const modules: unknown[] = [];
+  for (const ids of candidates) {
+    if (ids.size !== 1) continue;
+    for (const id of ids) {
+      try {
+        modules.push(require(id));
+      } catch {
+        /* incomplete chunk */
+      }
+    }
+  }
+  return modules;
+}
+
+const runtimes = new WeakMap<unknown[], WebpackRequire>();
 function findWebpackRequire(scope: GlobalScope): WebpackRequire | undefined {
   const chunks = scope.webpackChunksteamui;
   if (!Array.isArray(chunks)) return undefined;
+  const existing = runtimes.get(chunks);
+  if (existing) return existing;
   let webpackRequire: WebpackRequire | undefined;
   try {
     chunks.push([
-      ['zerodeck-bootstrap'],
+      [Symbol('zerodeck-bootstrap')],
       {},
       (require: WebpackRequire) => {
         webpackRequire = require;
+        runtimes.set(chunks, require);
       },
     ]);
   } catch {
@@ -118,9 +163,8 @@ export function installSteamGlobalsDetailed(
   }
   if (strategy === 'webpack') {
     const require = findWebpackRequire(scope);
-    const modules = Object.values(require?.c ?? {})
-      .map((module) => module.exports)
-      .filter((exports) => exports !== undefined);
+    if (!require) return { ok: false, strategy, reason: 'webpack_require_unavailable' };
+    const modules = runtimeModules(require);
     const selected = selectSteamGlobals(modules);
     if (selected) {
       scope.SP_REACT = selected.react;
@@ -131,7 +175,11 @@ export function installSteamGlobalsDetailed(
     return {
       ok: false,
       strategy,
-      reason: 'Steam webpack is present but no React/ReactDOM module was found',
+      reason: modules.length
+        ? 'runtime_incompatible'
+        : require.c
+          ? 'runtime_not_ready'
+          : 'webpack_cache_unavailable',
     };
   }
   if (strategy === 'esm') {
@@ -248,7 +296,7 @@ export async function installSteamGlobalsFromEsm(
 }
 
 /**
- * Resolves Steam globals for the detected client: preinstalled globals and Webpack stay synchronous,
+ * Resolves Steam globals immediately when ready and retries a late Webpack runtime,
  * while a native ES module client imports Steam's own module scripts and adopts their runtime. The
  * bridge never loads React from a third party and never mutates Steam's module registry.
  */
@@ -259,7 +307,15 @@ export async function installSteamGlobalsWithEsm(
   const environment = detectSteamEnvironment(scope);
   const strategy = selectBootstrapStrategy(environment);
   if (strategy === 'globals' || strategy === 'webpack') {
-    const direct = installSteamGlobalsDetailed(scope);
+    const chunks = scope.webpackChunksteamui;
+    let direct = installSteamGlobalsDetailed(scope);
+    for (const delay of [150, 450, 1000]) {
+      if (direct.ok || direct.strategy !== 'webpack') break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (chunks !== scope.webpackChunksteamui)
+        return { ok: false, strategy, reason: 'context_changed' };
+      direct = installSteamGlobalsDetailed(scope);
+    }
     if (direct.ok || !environment.hasEsmLibrary) return direct;
     return installSteamGlobalsFromEsm(scope, deps);
   }

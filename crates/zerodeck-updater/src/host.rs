@@ -9,6 +9,8 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -64,7 +66,7 @@ pub struct HostInstallOutcome {
     pub changed: bool,
 }
 
-const UNITS: [&str; 6] = [
+pub(crate) const UNITS: [&str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
     "zerodeck-admin.service",
@@ -90,6 +92,17 @@ pub fn install_host_with<F>(
 where
     F: FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError>,
 {
+    install_host_checked(options, false, |_, _| Ok(()), mutate)
+}
+
+/// Revalidates a signed plan under the maintenance lock before managed staging.
+#[allow(clippy::too_many_lines)]
+pub fn install_host_checked(
+    options: &HostInstallOptions,
+    replace: bool,
+    validate: impl FnOnce(&GenerationStore, &Path) -> Result<(), UpdateError>,
+    mutate: impl FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError>,
+) -> Result<HostInstallOutcome, UpdateError> {
     let work = WorkDir::new()?;
     // Copy both archives into the private work directory while hashing the same descriptor. The
     // verified bytes, not a user-writable path, are what the transaction extracts.
@@ -150,19 +163,6 @@ where
     })?;
     let store = GenerationStore::new(&options.root)?;
     let generation = GenerationId::new(options.generation_sha256.clone())?;
-    let destination = store.generation_dir(&generation);
-    let destination_existed = destination.exists();
-    if destination_existed {
-        store.verify_generation(&generation)?;
-    }
-    let staging = store
-        .root()
-        .join("generations")
-        .join(format!(".staging-{}", Uuid::new_v4()));
-    if !destination_existed {
-        copy_tree(&managed_root, &staging)?;
-    }
-
     let guard = crate::acquire_maintenance_exclusive(&store)?;
     if let Some(expected) = &options.expected_generation {
         let current = store.current_reference()?;
@@ -173,42 +173,97 @@ where
             });
         }
     }
-    let state_path = store.root().join("state/update.json");
-    let journal_paths = journal_paths(options, &store, &destination, destination_existed);
-    let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
-    if !destination_existed {
-        fs::rename(&staging, &destination).map_err(|source| UpdateError::Io {
-            path: destination.clone(),
-            source,
-        })?;
-        sync_directory(&store.root().join("generations"))?;
+    validate(&store, &trusted_root)?;
+    let destination = store.generation_dir(&generation);
+    let destination_existed = destination.exists();
+    if destination_existed && !replace {
+        let existing = store.verify_generation(&generation)?;
+        if existing.identity() != managed_identity {
+            return Err(refused(
+                "existing generation identity differs from the verified package",
+            ));
+        }
     }
-    let layout = store.verify_generation(&generation)?;
-    debug_assert_eq!(layout.identity(), managed_identity);
-    let persisted = StateStore::new(&state_path).read()?;
-    let current_schema = persisted
-        .confirmed
-        .as_ref()
-        .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
-            confirmed.data_schema
-        });
-    crate::activation::backup_data_before_downgrade(
-        &store,
-        current_schema,
-        layout.release().data_schema(),
-        &data_dir_from_env(),
-    )?;
+    if replace
+        && destination_existed
+        && !destination
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(refused("cannot replace an unsafe generation directory"));
+    }
+    let staging = store
+        .root()
+        .join("generations")
+        .join(format!(".staging-{}", Uuid::new_v4()));
+    let stage = WorkDir(staging);
+    if !destination_existed || replace {
+        copy_tree(&managed_root, stage.path())?;
+    }
 
-    let service = ServiceBefore::capture(options);
-    let result = install_files(
+    let state_path = store.root().join("state/update.json");
+    let journal_paths = journal_paths(
         options,
         &store,
-        &wrapper,
-        &trusted_root,
-        &generation,
-        &state_path,
-        Some(Box::new(mutate)),
+        &destination,
+        destination_existed && !replace,
     );
+    let service = ServiceBefore::capture(options)?;
+    let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
+    let result = (|| {
+        if destination_existed && replace {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                stage.path(),
+                rustix::fs::CWD,
+                &destination,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .map_err(|source| UpdateError::Io {
+                path: destination.clone(),
+                source: source.into(),
+            })?;
+            sync_directory(&store.root().join("generations"))?;
+        } else if !destination_existed {
+            fs::rename(stage.path(), &destination).map_err(|source| UpdateError::Io {
+                path: destination.clone(),
+                source,
+            })?;
+            sync_directory(&store.root().join("generations"))?;
+        }
+        let layout = store.verify_generation(&generation)?;
+        debug_assert_eq!(layout.identity(), managed_identity);
+        let persisted = StateStore::new(&state_path).read()?;
+        let current_schema = persisted
+            .confirmed
+            .as_ref()
+            .map_or(crate::CURRENT_DATA_SCHEMA, |confirmed| {
+                confirmed.data_schema
+            });
+        crate::activation::backup_data_before_downgrade(
+            &store,
+            current_schema,
+            layout.release().data_schema(),
+            &data_dir_from_env(),
+        )?;
+
+        install_files(
+            options,
+            &store,
+            &wrapper,
+            &trusted_root,
+            &generation,
+            &state_path,
+            Some(Box::new(mutate)),
+        )?;
+        // A same-generation bootstrap has no pending transaction to finish our journal.
+        if !journal.is_committed(store.root()) {
+            let committing = journal.clone().committing(store.root())?;
+            committing.mark_committed(store.root())?;
+            committing.finish(store.root())?;
+        }
+        Ok::<(), UpdateError>(())
+    })();
     match result {
         Ok(()) => {
             drop(guard);
@@ -224,10 +279,26 @@ where
             if journal.is_committed(store.root()) {
                 return Err(error);
             }
-            service.restore(options);
-            let _ = journal.restore(store.root());
-            let _ = systemctl(options, &["daemon-reload"]);
-            service.restart_if_was_active(options);
+            let mut failures = Vec::new();
+            let stopped = service.restore(options);
+            let restored = journal.restore(store.root());
+            let reloaded = systemctl(options, &["daemon-reload"]);
+            let restarted = if restored.is_ok() && reloaded.is_ok() {
+                service.restart_if_was_active(options, &store)
+            } else {
+                Ok(())
+            };
+            for attempt in [stopped, restored, reloaded, restarted] {
+                if let Err(cause) = attempt {
+                    failures.push(cause.to_string());
+                }
+            }
+            if !failures.is_empty() {
+                return Err(refused(format!(
+                    "{error}; recovery required: {}",
+                    failures.join(", ")
+                )));
+            }
             Err(error)
         }
     }
@@ -440,9 +511,8 @@ fn journal_paths(
     if !destination_existed {
         paths.push(destination.to_path_buf());
     }
-    if !options.data_dir.exists() {
-        paths.push(options.data_dir.clone());
-    }
+    // The desktop data directory can receive personal files during activation.
+    // Never journal it as a recursively removable installation artifact.
     paths.extend(UNITS.iter().map(|unit| options.systemd_dir.join(unit)));
     paths.push(options.controller_root.join("bin/zerodeck-authorize"));
     paths.push(
@@ -464,32 +534,56 @@ fn journal_paths(
 struct ServiceBefore {
     active: bool,
     enabled: bool,
+    recovery_enabled: bool,
 }
 
 impl ServiceBefore {
-    fn capture(options: &HostInstallOptions) -> Self {
-        Self {
-            active: service_active(options).unwrap_or(false),
-            enabled: service_enabled(options).unwrap_or(false),
+    fn capture(options: &HostInstallOptions) -> Result<Self, UpdateError> {
+        Ok(Self {
+            active: service_active(options)?,
+            enabled: service_enabled(options, "zerodeck.service")?,
+            recovery_enabled: service_enabled(options, "zerodeck-recovery.service")?,
+        })
+    }
+
+    fn restore(&self, options: &HostInstallOptions) -> Result<(), UpdateError> {
+        let mut failures = Vec::new();
+        if service_active(options)?
+            && let Err(error) = systemctl(options, &["stop", "zerodeck.service"])
+        {
+            failures.push(error.to_string());
+        }
+        for (unit, enabled) in [
+            ("zerodeck.service", self.enabled),
+            ("zerodeck-recovery.service", self.recovery_enabled),
+        ] {
+            if !enabled
+                && service_enabled(options, unit)?
+                && let Err(error) = systemctl(options, &["disable", unit])
+            {
+                failures.push(error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(refused(failures.join(", ")))
         }
     }
 
-    fn restore(&self, options: &HostInstallOptions) {
-        // Stop whatever the failed transaction started, even on a fresh install where there was
-        // no previous active unit.
-        let _ = systemctl(options, &["stop", "zerodeck.service"]);
-        if !self.enabled {
-            let _ = systemctl(
-                options,
-                &["disable", "zerodeck-recovery.service", "zerodeck.service"],
-            );
-        }
-    }
-
-    fn restart_if_was_active(&self, options: &HostInstallOptions) {
+    fn restart_if_was_active(
+        &self,
+        options: &HostInstallOptions,
+        store: &GenerationStore,
+    ) -> Result<(), UpdateError> {
         if self.active {
-            let _ = systemctl(options, &["start", "zerodeck.service"]);
+            let previous = store
+                .current_reference()?
+                .ok_or_else(|| refused("previous generation cannot be identified"))?;
+            let identity = store.verify_generation(&previous)?.identity();
+            start_and_verify(options, &identity)?;
         }
+        Ok(())
     }
 }
 
@@ -498,43 +592,53 @@ fn install_public_command(options: &HostInstallOptions) -> Result<(), UpdateErro
     let Some((directory, uid, gid)) = public_link_directory() else {
         return Ok(());
     };
+    if zerodeck_platform::current_process_identity().euid == 0 {
+        if uid == 0 || gid == 0 {
+            return Err(refused("missing desktop identity"));
+        }
+        // Drop privileges before touching any part of the desktop user's home.
+        let status = Command::new("/bin/sh")
+            .uid(uid)
+            .gid(gid)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "-ec",
+                r#"mkdir -p -- "$1"
+link="$1/zerodeck"
+[ "$(readlink -- "$link")" = "$2" ] || ln -sT -- "$2" "$link""#,
+                "zerodeck-link",
+            ])
+            .arg(&directory)
+            .arg(&public)
+            .status()
+            .map_err(|source| UpdateError::Io {
+                path: directory.clone(),
+                source,
+            })?;
+        if !status.success() {
+            return Err(refused(
+                "cannot create CLI link; check for an existing command",
+            ));
+        }
+        eprintln!(
+            "CLI: {}/zerodeck (add {} to PATH if needed)",
+            directory.display(),
+            directory.display()
+        );
+        return Ok(());
+    }
     ensure_link_directory(&directory)?;
     fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
         path: directory.clone(),
         source,
     })?;
-    #[cfg(unix)]
-    if zerodeck_platform::current_process_identity().euid == 0 {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = fs::symlink_metadata(&directory).map_err(|source| UpdateError::Io {
-            path: directory.clone(),
-            source,
-        })?;
-        if meta.uid() == 0 && (uid != 0 || gid != 0) {
-            let _ = rustix::fs::chown(
-                &directory,
-                Some(rustix::fs::Uid::from_raw(uid)),
-                Some(rustix::fs::Gid::from_raw(gid)),
-            );
-        }
-    }
     let link = directory.join("zerodeck");
-    if let Ok(metadata) = fs::symlink_metadata(&link)
-        && !metadata.file_type().is_symlink()
-    {
+    if fs::read_link(&link).is_ok_and(|target| target == public) {
         return Ok(());
     }
-    let _ = fs::remove_file(&link);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&public, &link).map_err(|source| UpdateError::Io {
-        path: link.clone(),
-        source,
-    })?;
-    #[cfg(unix)]
-    if zerodeck_platform::current_process_identity().euid == 0 && (uid != 0 || gid != 0) {
-        let _ = std::os::unix::fs::lchown(&link, Some(uid), Some(gid));
-    }
-    Ok(())
+    std::os::unix::fs::symlink(public, &link)
+        .map_err(|source| UpdateError::Io { path: link, source })
 }
 
 fn ensure_link_directory(directory: &Path) -> Result<(), UpdateError> {
@@ -591,21 +695,42 @@ fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
             )));
         }
     }
-    fs::create_dir_all(&options.data_dir).map_err(|source| UpdateError::Io {
-        path: options.data_dir.clone(),
-        source,
-    })?;
-    #[cfg(unix)]
     if zerodeck_platform::current_process_identity().euid == 0 {
         let uid = std::env::var("SUDO_UID")
             .ok()
-            .and_then(|value| value.parse().ok());
+            .and_then(|value| value.parse::<u32>().ok());
         let gid = std::env::var("SUDO_GID")
             .ok()
-            .and_then(|value| value.parse().ok());
-        if let (Some(uid), Some(gid)) = (uid, gid) {
-            repair_data_dir_owner(&options.data_dir, uid, gid)?;
+            .and_then(|value| value.parse::<u32>().ok());
+        if let (Some(uid), Some(gid)) = (uid, gid)
+            && uid != 0
+            && gid != 0
+        {
+            if existed {
+                repair_data_dir_owner(&options.data_dir, uid, gid)?;
+            }
+            let status = Command::new("/usr/bin/mkdir")
+                .uid(uid)
+                .gid(gid)
+                .env_clear()
+                .args(["-p", "--"])
+                .arg(options.data_dir.join("plugins"))
+                .status()
+                .map_err(|source| UpdateError::Io {
+                    path: options.data_dir.clone(),
+                    source,
+                })?;
+            if !status.success() {
+                return Err(refused("cannot initialize desktop plugin store"));
+            }
+        } else if !existed {
+            return Err(refused("cannot initialize homebrew without a desktop user"));
         }
+    } else {
+        fs::create_dir_all(options.data_dir.join("plugins")).map_err(|source| UpdateError::Io {
+            path: options.data_dir.clone(),
+            source,
+        })?;
     }
     Ok(())
 }
@@ -613,16 +738,29 @@ fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
 #[cfg(unix)]
 fn repair_data_dir_owner(path: &Path, uid: u32, gid: u32) -> Result<(), UpdateError> {
     use std::os::unix::fs::MetadataExt as _;
-    let metadata = fs::metadata(path).map_err(|source| UpdateError::Io {
-        path: path.to_path_buf(),
+    let directory = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::RDONLY,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|source| UpdateError::Io {
+        path: path.to_owned(),
+        source: source.into(),
+    })?;
+    let directory = File::from(directory);
+    let metadata = directory.metadata().map_err(|source| UpdateError::Io {
+        path: path.to_owned(),
         source,
     })?;
     // Repair a root-owned plugin directory left by an older install, but never change ownership
     // of a directory the user already owns.
     if metadata.uid() == 0
         && (uid != 0 || gid != 0)
-        && let Err(error) = rustix::fs::chown(
-            path,
+        && let Err(error) = rustix::fs::fchown(
+            &directory,
             Some(rustix::fs::Uid::from_raw(uid)),
             Some(rustix::fs::Gid::from_raw(gid)),
         )
@@ -643,12 +781,12 @@ fn service_active(options: &HostInstallOptions) -> Result<bool, UpdateError> {
             program: options.systemctl.display().to_string(),
             status: source.to_string(),
         })?;
-    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "active")
+    Ok(output.status.success())
 }
 
-fn service_enabled(options: &HostInstallOptions) -> Result<bool, UpdateError> {
+fn service_enabled(options: &HostInstallOptions, unit: &str) -> Result<bool, UpdateError> {
     let output = Command::new(&options.systemctl)
-        .args(["is-enabled", "zerodeck.service"])
+        .args(["is-enabled", unit])
         .output()
         .map_err(|source| UpdateError::ExternalCommand {
             program: options.systemctl.display().to_string(),
@@ -985,6 +1123,8 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
         source,
     })?;
     let mut archive = tar::Archive::new(GzDecoder::new(file));
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
     for entry in archive
         .entries()
         .map_err(|source| UpdateError::InvalidArchive {
@@ -1022,6 +1162,17 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
                 reason: "archive path escapes its root".to_owned(),
             });
         }
+        total = total.saturating_add(entry.size());
+        if entry.size() > 512 * 1024 * 1024
+            || total > 2 * 1024 * 1024 * 1024
+            || path.components().count() > 32
+            || seen.len() >= 50_000
+            || !seen.insert(path.clone())
+        {
+            return Err(refused(
+                "duplicate entry or archive resource limit exceeded",
+            ));
+        }
         let target = destination.join(&path);
         if kind.is_dir() {
             fs::create_dir_all(&target).map_err(|source| UpdateError::Io {
@@ -1035,7 +1186,11 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
                     source,
                 })?;
             }
-            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            let mode = if entry.header().mode().unwrap_or(0o644) & 0o111 == 0 {
+                0o644
+            } else {
+                0o755
+            };
             entry
                 .unpack(&target)
                 .map_err(|source| UpdateError::InvalidArchive {
@@ -1091,20 +1246,13 @@ struct WorkDir(PathBuf);
 impl WorkDir {
     fn new() -> Result<Self, UpdateError> {
         let path = std::env::temp_dir().join(format!("zerodeck-host-{}", Uuid::new_v4()));
-        fs::create_dir_all(&path).map_err(|source| UpdateError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                UpdateError::Io {
-                    path: path.clone(),
-                    source,
-                }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|source| UpdateError::Io {
+                path: path.clone(),
+                source,
             })?;
-        }
         Ok(Self(path))
     }
 
@@ -1157,6 +1305,30 @@ mod tests {
 
     fn identity(version: &str, build: &str) -> ReleaseIdentity {
         ReleaseIdentity::new(Version::parse(version).expect("version"), build)
+    }
+
+    #[test]
+    fn duplicate_archive_paths_are_rejected_before_overwrite() {
+        let work = super::WorkDir::new().expect("work");
+        let path = work.path().join("duplicate.tar.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&path).expect("file"),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        for bytes in [b"a", b"b"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(1);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "file", bytes.as_slice())
+                .expect("entry");
+        }
+        builder.into_inner().expect("tar").finish().expect("gzip");
+        let out = work.path().join("out");
+        assert!(extract(&path, &out, false).is_err());
+        assert_eq!(std::fs::read(out.join("file")).expect("first"), b"a");
     }
 
     #[test]

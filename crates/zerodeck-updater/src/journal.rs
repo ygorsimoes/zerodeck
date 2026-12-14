@@ -353,7 +353,16 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
             source,
         })?;
         let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
+        let kind = entry.file_type().map_err(|source| UpdateError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(UpdateError::BackupInvalid(
+                "links and special files cannot be journaled".into(),
+            ));
+        }
+        if kind.is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target).map_err(|source| UpdateError::Io {

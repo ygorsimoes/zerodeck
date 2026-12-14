@@ -979,9 +979,6 @@ fn refresh_descriptors(
                 document.tag
             )));
         }
-        if document.expires.saturating_sub(now) > DESCRIPTOR_RENEW {
-            continue;
-        }
         let Some(release) = gh.release_by_tag(&tag)? else {
             eprintln!(
                 "update-channels: release {tag} is unavailable; leaving its descriptor alone"
@@ -989,6 +986,10 @@ fn refresh_descriptors(
             continue;
         };
         if release.draft || !release.immutable {
+            eprintln!("update-channels: {tag} is draft or mutable; refusing renewal");
+            continue;
+        }
+        if document.expires.saturating_sub(now) > DESCRIPTOR_RENEW {
             continue;
         }
         let release_tag = ReleaseTag::parse(&tag)?;

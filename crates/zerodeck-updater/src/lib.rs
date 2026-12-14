@@ -12,6 +12,7 @@ mod catalog;
 pub mod doctor;
 mod generation;
 mod host;
+pub mod install_log;
 mod install_manifest;
 mod journal;
 mod plugin_adoption;
@@ -56,9 +57,11 @@ pub use catalog::{
     AuthorizedRelease, Catalog, Channel, ChannelSource, HttpChannelSource, InstalledRelease,
     SelectionPolicy,
 };
-pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
+pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, EXPECTED_UNITS, run_doctor};
 pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
-pub use host::{HostInstallOptions, HostInstallOutcome, install_host, install_host_with};
+pub use host::{
+    HostInstallOptions, HostInstallOutcome, install_host, install_host_checked, install_host_with,
+};
 pub use install_manifest::{
     EXACT_INSTALL_DESCRIPTOR_SCHEMA, ExactInstallDescriptor, INSTALL_MANIFEST_SCHEMA, InstallAsset,
     InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES, MAX_INSTALL_MANIFEST_BYTES,

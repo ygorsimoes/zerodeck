@@ -1,16 +1,21 @@
 //! Bounded install-manifest verification for the Steam Deck installer.
 //!
 //! This binary is shipped as an immutable release asset and verified by `install.sh` before it is
-//! executed. It never downloads, extracts or mutates.
+//! executed. It owns the verified plan through host activation.
 
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use std::fs;
+use std::io::IsTerminal as _;
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zerodeck_updater::{
+    GenerationId, GenerationStore, ReleaseIdentity, Selection, TrustStateStore,
+};
 
 use clap::{Parser, Subcommand};
 use semver::Version;
@@ -90,8 +95,19 @@ enum Command {
         /// Require the PR preview to be full scope.
         #[arg(long)]
         full: bool,
-        #[arg(long)]
+        #[arg(long, alias = "dry-run")]
         check: bool,
+        #[arg(long, requires = "check", conflicts_with = "pr")]
+        json: bool,
+        #[arg(long, conflicts_with = "channel")]
+        beta: bool,
+        #[arg(long,requires="yes",conflicts_with_all=["verbose","check"])]
+        quiet: bool,
+        #[arg(long)]
+        verbose: bool,
+        /// Output is plain text by default.
+        #[arg(long)]
+        no_color: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -210,6 +226,10 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
         }
         Command::Install {
             channel,
+            beta,
+            quiet,
+            verbose,
+            no_color: _,
             metadata_url,
             targets_url,
             keys,
@@ -217,6 +237,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             pr,
             full,
             check,
+            json,
             yes,
             force_reinstall,
             root,
@@ -230,7 +251,9 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             allow_http,
             no_sudo,
         } => install(&InstallOptions {
-            channel,
+            quiet,
+            verbose,
+            channel: if beta { "beta".into() } else { channel },
             metadata_url,
             targets_url,
             keys,
@@ -238,6 +261,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             pr,
             full,
             check,
+            json,
             yes,
             force_reinstall,
             root,
@@ -303,6 +327,8 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
 #[allow(clippy::struct_excessive_bools)]
 struct InstallOptions {
     channel: String,
+    quiet: bool,
+    verbose: bool,
     metadata_url: String,
     targets_url: String,
     keys: PathBuf,
@@ -310,6 +336,7 @@ struct InstallOptions {
     pr: Option<u64>,
     full: bool,
     check: bool,
+    json: bool,
     yes: bool,
     force_reinstall: bool,
     root: PathBuf,
@@ -348,13 +375,81 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
             "HTTPS is required unless --allow-http is passed for a local test".to_owned(),
         ));
     }
+    for endpoint in [metadata, &options.targets_url] {
+        let parsed = url::Url::parse(endpoint).map_err(|_| reject("invalid repository URL"))?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || endpoint.chars().any(char::is_whitespace)
+            || !matches!(parsed.scheme(), "http" | "https")
+        {
+            return Err(reject("invalid repository URL"));
+        }
+    }
+    if !options.allow_http && !options.targets_url.starts_with("https://") {
+        return Err(reject("HTTPS required for assets"));
+    }
+    if options.pr == Some(0) || (options.pr.is_some() && options.force_reinstall) {
+        return Err(reject("invalid preview request"));
+    }
+    if !options.no_sudo
+        && zerodeck_platform::current_process_identity().euid != 0
+        && (!options.check || options.root.try_exists().unwrap_or(true))
+    {
+        let start = std::time::Instant::now();
+        let result = authorize(options);
+        if !options.check {
+            let operation = if options.pr.is_some() {
+                "preview"
+            } else if options.force_reinstall {
+                "repair"
+            } else if options.version.is_some() {
+                "pin"
+            } else {
+                "install"
+            };
+            match zerodeck_updater::install_log::record(operation, result.is_ok(), start.elapsed())
+            {
+                Ok(_) if options.quiet => (),
+                Ok(path) => eprintln!("Installation report: {}", path.display()),
+                Err(error) => eprintln!("Could not save installation report: {error}"),
+            }
+            if result.is_ok() {
+                desktop_path_hint(options);
+            }
+        }
+        return result;
+    }
     let work = std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&work).map_err(|source| UpdateError::Io {
-        path: work.clone(),
-        source,
-    })?;
-    let result = install_inner(options, channel, metadata, &work);
-    let _ = fs::remove_dir_all(&work);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .map_err(|source| UpdateError::Io {
+            path: work.clone(),
+            source,
+        })?;
+    let source_keys = std::env::var_os("ZERODECK_PROTECTED_INSTALL_KEYS")
+        .map_or_else(|| options.keys.clone(), PathBuf::from);
+    if options.verbose {
+        eprintln!(
+            "Verifying {} metadata for {} on {}",
+            channel.as_str(),
+            options.root.display(),
+            std::env::consts::ARCH
+        );
+    }
+    let mut pinned = options.clone();
+    pinned.keys = work.join("keys.json");
+    let result = fs::copy(&source_keys, &pinned.keys)
+        .map_err(|source| UpdateError::Io {
+            path: options.keys.clone(),
+            source,
+        })
+        .and_then(|_| install_inner(&pinned, channel, metadata, &work));
+    if let Err(cause) = fs::remove_dir_all(&work) {
+        eprintln!("Installer temporary cleanup failed: {cause}");
+    }
     result
 }
 
@@ -369,7 +464,7 @@ fn install_inner(
         return install_exact(options, channel, metadata, work, version);
     }
     if options.force_reinstall
-        && let Some(installed) = installed_version(&options.root, &options.controller_root)
+        && let Some(installed) = installed_version(&options.root)?
     {
         // Repair is same-build: reinstall the exact signed descriptor for the installed version
         // instead of silently following the channel to a newer release.
@@ -378,10 +473,12 @@ fn install_inner(
         return install_exact(&exact, channel, metadata, work, &format!("v{installed}"));
     }
     if let Some(pr) = options.pr {
+        let descriptor_digest = preview_plan(options, pr, work)?;
         let mut baseline = options.clone();
         baseline.version = None;
         baseline.pr = None;
         baseline.full = false;
+        eprintln!("Requested PR #{pr}: the official baseline is a separate transaction");
         install_channel(&baseline, channel, metadata, work)?;
         if options.check {
             println!(
@@ -394,9 +491,32 @@ fn install_inner(
             );
             return Ok(());
         }
-        return switch_preview(options, pr);
+        return switch_preview(options, pr, &descriptor_digest);
     }
     install_channel(options, channel, metadata, work)
+}
+
+// Publication can advance between requests. Retry the complete pair once and
+// require the same signature and policy checks for both attempts.
+fn fetch_signed_pair<T>(
+    url: &str,
+    document: &Path,
+    signature: &Path,
+    verify: impl Fn() -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
+    let fetch = || {
+        download(url, document, 1024 * 1024)?;
+        download(&format!("{url}.sig"), signature, 1024)?;
+        verify()
+    };
+    match fetch() {
+        Err(UpdateError::InstallRejected(message))
+            if message.ends_with("signature is not trusted") =>
+        {
+            fetch()
+        }
+        result => result,
+    }
 }
 
 fn install_channel(
@@ -408,51 +528,165 @@ fn install_channel(
     let manifest_name = format!("{}-install.json", channel.as_str());
     let manifest_path = work.join(&manifest_name);
     let signature_path = work.join(format!("{manifest_name}.sig"));
-    download(
+    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel)?;
+    let manifest = fetch_signed_pair(
         &format!("{metadata}/{manifest_name}"),
         &manifest_path,
-        1024 * 1024,
-    )?;
-    download(
-        &format!("{metadata}/{manifest_name}.sig"),
         &signature_path,
-        1024 * 64,
+        || {
+            verify_install_manifest_files(
+                &manifest_path,
+                &signature_path,
+                &options.keys,
+                channel,
+                now(),
+                sequence_floor,
+            )
+        },
     )?;
-    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel)?;
-    let manifest = verify_install_manifest_files(
-        &manifest_path,
-        &signature_path,
-        &options.keys,
-        channel,
-        now(),
-        sequence_floor,
-    )?;
-    let installed = installed_version(&options.root, &options.controller_root);
+    let observed = installed(&options.root, options.force_reinstall)?;
+    let installed = observed.as_ref().map(|(_, i)| &i.version);
     let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
-    let plan = plan_install(&manifest, installed.as_ref(), free, sequence_floor, now())?;
-    if options.check {
-        print_install_plan(&plan);
-        return Ok(());
-    }
-    if !options.yes {
-        return Err(UpdateError::InstallRejected(
-            "rerun with --yes after reviewing the plan".to_owned(),
-        ));
-    }
-    if installed.as_ref() == Some(&plan.version) && !options.force_reinstall {
-        println!("zerodeck-install: {} is already installed", plan.version);
-        return Ok(());
-    }
-    install_plan_assets(options, &plan, work)
+    let plan = plan_install(&manifest, installed, free, sequence_floor, now())?;
+    apply_plan(
+        options,
+        &plan,
+        work,
+        manifest.sequence,
+        manifest.expires,
+        observed.as_ref(),
+    )
 }
 
-fn install_plan_assets(
+fn reject(message: &str) -> UpdateError {
+    UpdateError::InstallRejected(message.to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_plan(
     options: &InstallOptions,
     plan: &InstallPlan,
     work: &Path,
+    sequence: u64,
+    expires: u64,
+    observed: Option<&(GenerationId, ReleaseIdentity)>,
 ) -> Result<(), UpdateError> {
+    let trust_store = TrustStateStore::new(options.root.join("state/trust.json"));
+    let mut trust = installer_trust(trust_store.path())?;
+    if (if options.version.is_some() {
+        trust.descriptor_sequences.get(&plan.tag)
+    } else {
+        trust.channel_sequences.get(plan.channel.as_str())
+    })
+    .is_some_and(|floor| sequence < *floor)
+    {
+        return Err(reject("metadata sequence regressed"));
+    }
+    if free_bytes(work)? < plan.download_bytes.saturating_mul(2) {
+        return Err(reject(
+            "insufficient temporary space for downloads and protected copies",
+        ));
+    }
+    let time = now();
+    if trust.trusted_time.is_some_and(|floor| time < floor) {
+        return Err(reject("clock precedes trusted time"));
+    }
+    let keys = read_json(&options.keys)?;
+    if let Some(digest) = &trust.trusted_root {
+        let pinned = options.config_dir.join("trusted-root.json");
+        // First-install recovery can remove config while the monotonic trust record survives.
+        let pinned = match pinned.try_exists() {
+            Ok(false) if observed.is_none() => options.keys.clone(),
+            Ok(_) => pinned,
+            Err(source) => {
+                return Err(UpdateError::Io {
+                    path: pinned,
+                    source,
+                });
+            }
+        };
+        if &sha256_file(&pinned)? != digest || read_json(&pinned)? != keys {
+            return Err(reject("pinned root changed"));
+        }
+    }
+    let same = observed.is_some_and(|(id, identity)| {
+        id.as_str() == plan.managed.digest
+            && identity.version == plan.version
+            && identity.build_id == plan.build_id
+    });
+    if options.force_reinstall && !same {
+        return Err(reject(
+            "repair requires the exact installed build and digest",
+        ));
+    }
+    if options.json {
+        println!(
+            "{}",
+            serde_json::json!({"plan":plan,"sequence":sequence,"expires":expires,"current":observed.map(|v|v.0.as_str())})
+        );
+        return Ok(());
+    }
+    if !options.quiet {
+        if let Some((id, identity)) = observed {
+            println!("current: {} {} ({id})", identity.version, identity.build_id);
+        }
+        print_install_plan(plan);
+        println!(
+            "build {} sequence {sequence} expires {expires}",
+            plan.build_id
+        );
+    }
+    if options.check {
+        return Ok(());
+    }
+    if same
+        && !options.force_reinstall
+        && options.version.is_none()
+        && trust.trusted_root.is_some()
+        && let Some((id, identity)) = observed
+        && already_running(options, plan, id, identity)?
+    {
+        let store = GenerationStore::open_existing(&options.root)?;
+        let _lock = zerodeck_updater::acquire_maintenance_exclusive(&store)?;
+        let accepted = now();
+        if installed(&options.root, false)?.as_ref() != observed
+            || installer_trust(trust_store.path())? != trust
+            || accepted < time
+            || accepted >= expires
+        {
+            return Err(reject("state changed; review the plan again"));
+        }
+        trust
+            .channel_sequences
+            .insert(plan.channel.as_str().to_owned(), sequence);
+        trust.trusted_time = Some(accepted);
+        trust_store.write(&trust)?;
+        if !options.quiet {
+            println!("Already installed and ready: {}", plan.version);
+        }
+        return Ok(());
+    }
+    if !options.yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(reject("rerun with --yes in a noninteractive environment"));
+        }
+        eprintln!("Install this verified plan? [y/N]");
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|_| reject("confirmation unavailable"))?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            return Err(reject("cancelled"));
+        }
+    }
+    if !options.quiet {
+        eprintln!("Downloading signed release assets");
+    }
     let manual_path = work.join(&plan.manual.name);
     let managed_path = work.join(&plan.managed.name);
+    if options.verbose {
+        eprintln!("Downloading {}", plan.manual.name);
+    }
     download_asset(
         &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
         &plan.manual.name,
@@ -460,6 +694,9 @@ fn install_plan_assets(
         &plan.manual.digest,
         plan.manual.size,
     )?;
+    if options.verbose {
+        eprintln!("Downloading {}", plan.managed.name);
+    }
     download_asset(
         &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
         &plan.managed.name,
@@ -467,73 +704,141 @@ fn install_plan_assets(
         &plan.managed.digest,
         plan.managed.size,
     )?;
-    let manual_digest = sha256_file(&manual_path)?;
-    let managed_digest = sha256_file(&managed_path)?;
-    let wrapper = extract_manual(&manual_path, work)?;
-    let helper = wrapper.join("bin/zerodeck-install");
-    if !helper.is_file() {
-        return Err(UpdateError::InstallRejected(
-            "the verified manual archive has no bin/zerodeck-install".to_owned(),
-        ));
+    let host = HostInstallOptions {
+        package: manual_path,
+        package_sha256: plan.manual.digest.clone(),
+        generation: managed_path,
+        generation_sha256: plan.managed.digest.clone(),
+        root: options.root.clone(),
+        controller_root: options.controller_root.clone(),
+        systemd_dir: options.systemd_dir.clone(),
+        config_dir: options.config_dir.clone(),
+        keep_list_dir: options.keep_list_dir.clone(),
+        data_dir: options.data_dir.clone(),
+        ready_url: options.ready_url.clone(),
+        systemctl: options.systemctl.clone(),
+        start: true,
+        convert: observed.is_some(),
+        check: false,
+        expected_version: Some(plan.version.to_string()),
+        expected_build_id: Some(plan.build_id.clone()),
+        expected_generation: observed.map(|v| v.0.clone()),
+    };
+    if !options.quiet {
+        eprintln!("Verifying packages and activating generation");
     }
-    let helper_digest = sha256_file(&helper)?;
-    let mut args = vec![
-        "host".to_owned(),
-        "--package".to_owned(),
-        manual_path.display().to_string(),
-        "--sha256".to_owned(),
-        manual_digest.clone(),
-        "--generation".to_owned(),
-        managed_path.display().to_string(),
-        "--generation-sha256".to_owned(),
-        managed_digest.clone(),
-        "--root".to_owned(),
-        options.root.display().to_string(),
-        "--controller-root".to_owned(),
-        options.controller_root.display().to_string(),
-        "--systemd-dir".to_owned(),
-        options.systemd_dir.display().to_string(),
-        "--config-dir".to_owned(),
-        options.config_dir.display().to_string(),
-        "--keep-list-dir".to_owned(),
-        options.keep_list_dir.display().to_string(),
-        "--data-dir".to_owned(),
-        options.data_dir.display().to_string(),
-        "--ready-url".to_owned(),
-        options.ready_url.clone(),
-        "--systemctl".to_owned(),
-        options.systemctl.display().to_string(),
-        "--start".to_owned(),
-        "--expected-version".to_owned(),
-        plan.version.to_string(),
-        "--expected-build-id".to_owned(),
-        plan.build_id.clone(),
-    ];
-    if options.force_reinstall || installed_existing(options) {
-        args.push("--convert-existing-zerodeck".to_owned());
+    zerodeck_updater::install_host_checked(
+        &host,
+        options.force_reinstall,
+        |store, root| {
+            let accepted = now();
+            if accepted >= expires
+                || accepted < time
+                || installed(store.root(), options.force_reinstall)?.as_ref() != observed
+                || installer_trust(trust_store.path())? != trust
+            {
+                return Err(reject("plan expired or state changed; review a new plan"));
+            }
+            if read_json(root)? != keys {
+                return Err(reject("package keyring differs from the verified root"));
+            }
+            if options.version.is_some() {
+                trust
+                    .descriptor_sequences
+                    .insert(plan.tag.clone(), sequence);
+            } else {
+                trust
+                    .channel_sequences
+                    .insert(plan.channel.as_str().to_owned(), sequence);
+            }
+            trust.trusted_time = Some(accepted);
+            trust.trusted_root = Some(sha256_file(root)?);
+            trust_store.write(&trust)
+        },
+        |state| {
+            let selection = if options.force_reinstall {
+                state
+                    .confirmed
+                    .as_ref()
+                    .map_or_default(|c| c.selection.clone())
+            } else if options.version.is_some() {
+                Selection::Pinned(ReleaseIdentity::new(
+                    plan.version.clone(),
+                    plan.build_id.clone(),
+                ))
+            } else {
+                Selection::Follow(plan.channel)
+            };
+            if let Some(pending) = state.pending.as_mut() {
+                pending.selection = selection;
+            } else if let Some(confirmed) = state.confirmed.as_mut() {
+                confirmed.selection = selection;
+            }
+            Ok(())
+        },
+    )?;
+    if !options.quiet {
+        println!(
+            "Installed {} (daemon confirmed; Steam integration pending validation)",
+            plan.version
+        );
     }
-    let command = privileged_helper(&helper, &helper_digest, options, &args)?;
-    let output = command;
-    if !output.status.success() {
-        return Err(UpdateError::InstallRejected(format!(
-            "host transaction failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    println!(
-        "zerodeck-install: installed {} {} (manual {}, managed {})",
-        plan.channel.as_str(),
-        plan.version,
-        &manual_digest[..12],
-        &managed_digest[..12]
-    );
     Ok(())
+}
+
+fn already_running(
+    options: &InstallOptions,
+    plan: &InstallPlan,
+    id: &GenerationId,
+    identity: &ReleaseIdentity,
+) -> Result<bool, UpdateError> {
+    let state = zerodeck_updater::StateStore::new(options.root.join("state/update.json"))
+        .inspect()?
+        .unwrap_or_default();
+    if state.preview.is_some()
+        || !state
+            .confirmed
+            .is_some_and(|c| c.generation == *id && c.selection == Selection::Follow(plan.channel))
+        || !options.controller_root.join("bin/zerodeckctl").is_file()
+        || !zerodeck_updater::EXPECTED_UNITS
+            .iter()
+            .all(|unit| options.systemd_dir.join(unit).is_file())
+    {
+        return Ok(false);
+    }
+    let endpoint =
+        url::Url::parse(&options.ready_url).map_err(|_| reject("invalid readiness URL"))?;
+    let service = zerodeck_updater::SystemdService::with_systemctl(
+        "zerodeck.service",
+        endpoint,
+        std::sync::Arc::new(zerodeck_updater::TokioSystemctl::with_binary(
+            options.systemctl.clone(),
+        )),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| reject("cannot start readiness probe"))?;
+    Ok(runtime.block_on(async {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), service.check_running(identity)).await,
+            Ok(Ok(()))
+        )
+    }))
+}
+
+fn read_json(path: &Path) -> Result<serde_json::Value, UpdateError> {
+    let bytes = fs::read(path).map_err(|source| UpdateError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[allow(clippy::too_many_lines)]
 fn install_exact(
     options: &InstallOptions,
-    channel: Channel,
+    _channel: Channel,
     metadata: &str,
     work: &Path,
     version: &str,
@@ -543,56 +848,133 @@ fn install_exact(
     } else {
         format!("v{version}")
     };
+    Version::parse(&tag[1..]).map_err(|_| reject("invalid exact release tag"))?;
     let base = format!("{metadata}/releases/{tag}");
     let descriptor_path = work.join("install-release.json");
     let signature_path = work.join("install-release.json.sig");
-    download(
+    let sequence_floor = installer_trust(&options.root.join("state/trust.json"))?
+        .descriptor_sequences
+        .get(&tag)
+        .copied();
+    let descriptor = fetch_signed_pair(
         &format!("{base}/install-release.json"),
         &descriptor_path,
-        1024 * 1024,
-    )?;
-    download(
-        &format!("{base}/install-release.json.sig"),
         &signature_path,
+        || {
+            verify_exact_descriptor_files(
+                &descriptor_path,
+                &signature_path,
+                &options.keys,
+                &tag,
+                now(),
+                sequence_floor,
+            )
+        },
+    )?;
+    let observed = installed(&options.root, options.force_reinstall)?;
+    let installed = observed.as_ref().map(|(_, i)| &i.version);
+    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
+    let plan = plan_exact_install(&descriptor, installed, free, now(), sequence_floor, false)?;
+    if options.check || !options.yes {
+        check_release_assets(options, &plan)?;
+    }
+    apply_plan(
+        options,
+        &plan,
+        work,
+        descriptor.sequence,
+        descriptor.expires,
+        observed.as_ref(),
+    )
+}
+
+fn preview_plan(options: &InstallOptions, pr: u64, work: &Path) -> Result<String, UpdateError> {
+    use zerodeck_updater::{
+        PreviewEnvironment, select_preview, verify_preview_files, verify_preview_index,
+    };
+    let keys = PreviewEnvironment::root();
+    let keyring = fs::read(&keys).map_err(|_| {
+        reject("PR preview requires a provisioned preview-root.json; baseline unchanged")
+    })?;
+    let trust = TrustStateStore::new(options.root.join("state/trust.json")).read()?;
+    let key_digest = sha256_file(&keys)?;
+    if trust
+        .preview_root
+        .as_ref()
+        .is_some_and(|root| root != &key_digest)
+    {
+        return Err(reject("preview root changed"));
+    }
+    let url = PreviewEnvironment::index_url();
+    let doc = work.join("preview-index");
+    let sig = work.join("preview-index.sig");
+    download(&url, &doc, 1024 * 1024)?;
+    download(&format!("{url}.sig"), &sig, 64 * 1024)?;
+    let read = |path: &Path| {
+        fs::read(path).map_err(|source| UpdateError::Io {
+            path: path.to_owned(),
+            source,
+        })
+    };
+    let index = verify_preview_index(
+        &read(&doc)?,
+        &read(&sig)?,
+        &keyring,
+        trust.preview_sequence,
+        now(),
+    )?;
+    if !trust
+        .preview_revocations
+        .iter()
+        .all(|rev| index.revocations.contains(rev))
+    {
+        return Err(reject("preview revocation history regressed"));
+    }
+    let entry = select_preview(&index, pr, now())
+        .ok_or_else(|| reject("no authorized, unexpired preview"))?;
+    let base = format!(
+        "{}/{}",
+        PreviewEnvironment::targets_url().trim_end_matches('/'),
+        entry.tag
+    );
+    let digest = download(&format!("{base}/{}", entry.descriptor), &doc, 1024 * 1024)?;
+    download(
+        &format!("{base}/{}", entry.descriptor_signature),
+        &sig,
         64 * 1024,
     )?;
-    let sequence_floor = read_sequence_floor(&options.root.join("state/trust.json"), channel)?;
-    let descriptor = verify_exact_descriptor_files(
-        &descriptor_path,
-        &signature_path,
-        &options.keys,
-        &tag,
-        now(),
-        sequence_floor,
-    )?;
-    let installed = installed_version(&options.root, &options.controller_root);
-    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
-    let plan = plan_exact_install(
-        &descriptor,
-        installed.as_ref(),
-        free,
-        now(),
-        sequence_floor,
-        false,
-    )?;
-    if options.check {
-        print_install_plan(&plan);
-        return Ok(());
+    let descriptor = verify_preview_files(&doc, &sig, &keys, now())?;
+    if descriptor.pr != pr
+        || descriptor.tested_sha != entry.tested_sha
+        || descriptor.digest != entry.digest
+        || descriptor.size != entry.size
+        || descriptor.scope != entry.scope
+        || (options.full && entry.scope != zerodeck_protocol::PreviewScope::Full)
+    {
+        return Err(reject("preview identity or scope mismatch"));
     }
-    if !options.yes {
-        return Err(UpdateError::InstallRejected(
-            "rerun with --yes after reviewing the plan".to_owned(),
-        ));
+    println!(
+        "PR #{pr} {} commit {} build {} expires {} managed {} descriptor {digest}",
+        entry.scope.as_str(),
+        entry.tested_sha,
+        descriptor.build_id,
+        descriptor.expires.min(entry.expires),
+        entry.digest
+    );
+    if let Some(assets) = descriptor.assets {
+        println!(
+            "manual {} installer {} recovery {}",
+            assets.manual.digest, assets.installer.digest, assets.recover.digest
+        );
     }
-    install_plan_assets(options, &plan, work)
+    Ok(digest)
 }
 
-fn installed_existing(options: &InstallOptions) -> bool {
-    options.root.join("current").exists()
-        || options.controller_root.join("bin/zerodeckctl").exists()
-}
-
-fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> {
+fn switch_preview(
+    options: &InstallOptions,
+    pr: u64,
+    descriptor_digest: &str,
+) -> Result<(), UpdateError> {
     let controller = options.controller_root.join("bin/zerodeck");
     if !controller.is_file() {
         return Err(UpdateError::InstallRejected(
@@ -609,6 +991,7 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         command
     };
     command
+        .env("ZERODECK_EXPECTED_PREVIEW_DESCRIPTOR", descriptor_digest)
         .arg("--root")
         .arg(&options.root)
         .arg("--controller")
@@ -625,101 +1008,72 @@ fn switch_preview(options: &InstallOptions, pr: u64) -> Result<(), UpdateError> 
         })?;
     if !output.status.success() {
         return Err(UpdateError::InstallRejected(format!(
-            "preview switch failed: {}",
+            "official baseline installed, preview switch failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-fn privileged_helper(
-    helper: &Path,
-    expected_digest: &str,
-    options: &InstallOptions,
-    args: &[String],
-) -> Result<std::process::Output, UpdateError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let privileged = !options.no_sudo && zerodeck_platform::current_process_identity().euid != 0;
-    if privileged {
-        // The helper is copied into a root-only directory and re-hashed there before it runs.
-        // A user-writable temp path can be swapped between verification and execution; a path
-        // owned by root with mode 0700 cannot.
-        let script = r#"
+fn desktop_path_hint(options: &InstallOptions) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    let bin = home.join(".local/bin");
+    if !fs::read_link(bin.join("zerodeck"))
+        .is_ok_and(|target| target == options.controller_root.join("bin/zerodeck"))
+    {
+        return;
+    }
+    if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|path| path == bin)
+    {
+        if let Ok(shell) = std::env::var("SHELL")
+            && let Some(name) = Path::new(&shell).file_name().and_then(|n| n.to_str())
+        {
+            match zerodeck_updater::user_integration::integrate_shell(&home, name) {
+                Ok(true) => eprintln!("Added ~/.local/bin for new {name} sessions"),
+                Ok(false) => eprintln!("Existing shell configuration preserved"),
+                Err(error) => eprintln!("Could not configure PATH: {error}"),
+            }
+        }
+        eprintln!(r#"To use zerodeck in this shell, run: export PATH="$HOME/.local/bin:$PATH""#);
+    }
+}
+
+fn authorize(options: &InstallOptions) -> Result<(), UpdateError> {
+    let script = r#"
 set -eu
 dir=$(mktemp -d /run/zerodeck-install.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
-cp -- "$1" "$dir/zerodeck-install"
-chmod 700 "$dir/zerodeck-install"
-echo "$2  $dir/zerodeck-install" | sha256sum -c - >/dev/null
-shift 2
-set +e
-"$dir/zerodeck-install" "$@"
-status=$?
-rm -rf "$dir"
-exit $status
+cp -- "$1" "$dir/helper"
+chmod 700 "$dir/helper"
+echo "$2  $dir/helper" | sha256sum -c - >/dev/null
+export ZERODECK_UPDATE_METADATA_URL="$3" ZERODECK_UPDATE_TARGETS_URL="$4"
+cp -- "$5" "$dir/keys"
+echo "$6  $dir/keys" | sha256sum -c - >/dev/null
+export ZERODECK_PROTECTED_INSTALL_KEYS="$dir/keys"
+shift 6
+"$dir/helper" "$@"
 "#;
-        let mut command = ProcessCommand::new("sudo");
-        command
-            .arg("--preserve-env=ZERODECK_UPDATE_METADATA_URL,ZERODECK_UPDATE_TARGETS_URL")
-            .arg("sh")
-            .arg("-c")
-            .arg(script)
-            .arg("sh")
-            .arg(helper)
-            .arg(expected_digest)
-            .args(args)
-            .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
-            .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
-            .output()
-            .map_err(|source| UpdateError::ExternalCommand {
-                program: "sudo".to_owned(),
-                status: source.to_string(),
-            })
-    } else {
-        let directory =
-            std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
-            path: directory.clone(),
-            source,
+    let status = ProcessCommand::new("sudo")
+        .args(["--", "/bin/sh", "-c", script, "zerodeck"])
+        .arg(format!("/proc/{}/exe", std::process::id()))
+        .arg(sha256_file(Path::new("/proc/self/exe"))?)
+        .arg(&options.metadata_url)
+        .arg(&options.targets_url)
+        .arg(&options.keys)
+        .arg(sha256_file(&options.keys)?)
+        .args(std::env::args_os().skip(1))
+        .status()
+        .map_err(|source| UpdateError::ExternalCommand {
+            program: "sudo".into(),
+            status: source.to_string(),
         })?;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|source| {
-            UpdateError::Io {
-                path: directory.clone(),
-                source,
-            }
-        })?;
-        let staged = directory.join("zerodeck-install");
-        let result = (|| {
-            fs::copy(helper, &staged).map_err(|source| UpdateError::Io {
-                path: staged.clone(),
-                source,
-            })?;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                UpdateError::Io {
-                    path: staged.clone(),
-                    source,
-                }
-            })?;
-            let actual = sha256_file(&staged)?;
-            if actual != expected_digest {
-                return Err(UpdateError::InstallRejected(
-                    "the verified installer helper changed before root execution".to_owned(),
-                ));
-            }
-            ProcessCommand::new(&staged)
-                .env("ZERODECK_UPDATE_METADATA_URL", &options.metadata_url)
-                .env("ZERODECK_UPDATE_TARGETS_URL", &options.targets_url)
-                .args(args)
-                .output()
-                .map_err(|source| UpdateError::ExternalCommand {
-                    program: staged.display().to_string(),
-                    status: source.to_string(),
-                })
-        })();
-        let _ = fs::remove_dir_all(&directory);
-        result
+    if !status.success() {
+        return Err(reject("authorized installation did not complete"));
     }
+    Ok(())
 }
 
 fn print_install_plan(plan: &InstallPlan) {
@@ -735,27 +1089,141 @@ fn print_install_plan(plan: &InstallPlan) {
     println!("managed: {} ({})", plan.managed.name, plan.managed.digest);
 }
 
-fn download(url: &str, destination: &Path, limit: u64) -> Result<(), UpdateError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|source| UpdateError::Download {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
-    let mut response = client
-        .get(url)
-        .send()
-        .map_err(|source| UpdateError::Download {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
-    if !response.status().is_success() {
-        return Err(UpdateError::DownloadStatus {
-            url: url.to_owned(),
-            status: response.status().as_u16(),
-        });
+fn http_client(url: &str) -> Result<&'static reqwest::blocking::Client, UpdateError> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if CLIENT.get().is_none() {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10
+                    || (attempt.url().scheme() != "https"
+                        && attempt.previous().iter().any(|u| u.scheme() == "https"))
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|source| UpdateError::Download {
+                url: url.into(),
+                source: Box::new(source.without_url()),
+            })?;
+        let _ = CLIENT.set(client);
     }
+    CLIENT
+        .get()
+        .ok_or_else(|| reject("HTTP client unavailable"))
+}
+
+fn check_release_assets(options: &InstallOptions, plan: &InstallPlan) -> Result<(), UpdateError> {
+    for asset in [&plan.manual, &plan.managed] {
+        let url = format!(
+            "{}/{}/{}",
+            options.targets_url.trim_end_matches('/'),
+            plan.tag,
+            asset.name
+        );
+        let response = http_client(&url)?
+            .head(&url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .map_err(|source| UpdateError::Download {
+                url: url.clone(),
+                source: Box::new(source.without_url()),
+            })?;
+        let status = response.status().as_u16();
+        if status == 404 {
+            return Err(UpdateError::InstallRejected(format!(
+                "{} has a signed descriptor but {} is unavailable; no fallback was selected",
+                plan.tag, asset.name
+            )));
+        }
+        if !response.status().is_success() && status != 405 {
+            return Err(UpdateError::DownloadStatus { url, status });
+        }
+    }
+    Ok(())
+}
+
+fn download(url: &str, destination: &Path, limit: u64) -> Result<String, UpdateError> {
+    let client = http_client(url)?;
+    let label = url.split(['?', '#']).next().unwrap_or_default();
+    for attempt in 0..3 {
+        let mut delay = 1u64 << attempt;
+        let result = client
+            .get(url)
+            .timeout(Duration::from_secs(60 + limit / 65536))
+            .send();
+        let error = match result {
+            Ok(response) if response.status().is_success() => {
+                match stream(response, destination, limit) {
+                    Err(UpdateError::Io { source, .. })
+                        if matches!(
+                            source.kind(),
+                            std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        UpdateError::Io {
+                            path: destination.to_owned(),
+                            source,
+                        }
+                    }
+                    other => return other,
+                }
+            }
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let error = UpdateError::DownloadStatus {
+                    url: label.into(),
+                    status,
+                };
+                if !matches!(status, 429 | 502..=504) {
+                    return Err(error);
+                }
+                if let Some(seconds) = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if seconds > 8 {
+                        return Err(error);
+                    }
+                    delay = seconds;
+                }
+                error
+            }
+            Err(source) => {
+                let transient = source.is_timeout() || source.is_connect() || source.is_request();
+                let error = UpdateError::Download {
+                    url: label.into(),
+                    source: Box::new(source.without_url()),
+                };
+                if !transient {
+                    return Err(error);
+                }
+                error
+            }
+        };
+        if attempt == 2 {
+            return Err(error);
+        }
+        eprintln!("Transient download failure; retrying in {delay}s");
+        std::thread::sleep(Duration::from_secs(delay));
+    }
+    Err(reject("download retry budget exhausted"))
+}
+
+fn stream(
+    mut response: reqwest::blocking::Response,
+    destination: &Path,
+    limit: u64,
+) -> Result<String, UpdateError> {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
     let mut file = fs::File::create(destination).map_err(|source| UpdateError::Io {
         path: destination.to_path_buf(),
         source,
@@ -776,13 +1244,14 @@ fn download(url: &str, destination: &Path, limit: u64) -> Result<(), UpdateError
         if total > limit {
             return Err(UpdateError::DownloadTooLarge { limit });
         }
+        hash.update(&buffer[..read]);
         file.write_all(&buffer[..read])
             .map_err(|source| UpdateError::Io {
                 path: destination.to_path_buf(),
                 source,
             })?;
     }
-    Ok(())
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn download_asset(
@@ -793,7 +1262,7 @@ fn download_asset(
     expected_size: u64,
 ) -> Result<(), UpdateError> {
     let url = format!("{base}/{name}");
-    download(&url, destination, expected_size)?;
+    let actual = download(&url, destination, expected_size)?;
     let size = fs::metadata(destination)
         .map_err(|source| UpdateError::Io {
             path: destination.to_path_buf(),
@@ -807,7 +1276,7 @@ fn download_asset(
             actual: size,
         });
     }
-    let actual = sha256_file(destination)?;
+
     if actual != expected_digest {
         return Err(UpdateError::DigestMismatch {
             expected: zerodeck_updater::GenerationId::new(expected_digest.to_owned())?,
@@ -817,77 +1286,96 @@ fn download_asset(
     Ok(())
 }
 
-fn extract_manual(archive: &Path, work: &Path) -> Result<PathBuf, UpdateError> {
-    let extract = work.join("manual");
-    fs::create_dir_all(&extract).map_err(|source| UpdateError::Io {
-        path: extract.clone(),
-        source,
-    })?;
-    let file = fs::File::open(archive).map_err(|source| UpdateError::Io {
-        path: archive.to_path_buf(),
-        source,
-    })?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    archive
-        .unpack(&extract)
-        .map_err(|source| UpdateError::InvalidArchive {
-            path: archive_path(archive),
-            reason: source.to_string(),
-        })?;
-    let wrappers: Vec<_> = fs::read_dir(&extract)
-        .map_err(|source| UpdateError::Io {
-            path: extract.clone(),
-            source,
-        })?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .collect();
-    if wrappers.len() != 1 {
-        return Err(UpdateError::InstallRejected(
-            "the manual archive must contain exactly one wrapper directory".to_owned(),
-        ));
-    }
-    Ok(wrappers[0].path())
-}
-
-fn archive_path<R: std::io::Read>(_archive: tar::Archive<R>) -> PathBuf {
-    // The archive's source path is not exposed by tar; callers already carry it in the message
-    // context. This placeholder exists only for the error variant's path field.
-    PathBuf::from("<release archive>")
-}
-
-fn read_sequence_floor(path: &Path, channel: Channel) -> Result<Option<u64>, UpdateError> {
-    let bytes = match fs::read(path) {
+fn installer_trust(path: &Path) -> Result<zerodeck_updater::TrustState, UpdateError> {
+    let mut trust = TrustStateStore::new(path).read()?;
+    // Merge pre-v2 floors in memory. A dry run must not rewrite the catalog.
+    let catalog = path.with_file_name("catalog.json");
+    let bytes = match fs::read(&catalog) {
         Ok(bytes) => bytes,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(trust),
         Err(source) => {
             return Err(UpdateError::Io {
-                path: path.to_path_buf(),
+                path: catalog,
                 source,
             });
         }
     };
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    Ok(value
-        .get("channel_sequences")
-        .and_then(|sequences| sequences.get(channel.as_str()))
-        .and_then(serde_json::Value::as_u64))
+    if let Some(legacy) = value.get("channel_sequences") {
+        let floors: std::collections::BTreeMap<String, u64> =
+            serde_json::from_value(legacy.clone())?;
+        for (channel, sequence) in floors {
+            let floor = trust.channel_sequences.entry(channel).or_default();
+            *floor = (*floor).max(sequence);
+        }
+    }
+    if let Some(time) = value["last_verified_at"].as_u64() {
+        trust.trusted_time = Some(trust.trusted_time.unwrap_or_default().max(time));
+    }
+    Ok(trust)
 }
 
-fn installed_version(root: &Path, controller_root: &Path) -> Option<semver::Version> {
-    let _ = controller_root;
-    let store = zerodeck_updater::GenerationStore::open_existing(root).ok();
-    let confirmed = zerodeck_updater::StateStore::new(root.join("state/update.json"))
-        .read()
-        .ok()
-        .and_then(|persisted| persisted.confirmed.map(|confirmed| confirmed.generation));
-    let generation = confirmed.or_else(|| {
-        store
+fn read_sequence_floor(path: &Path, channel: Channel) -> Result<Option<u64>, UpdateError> {
+    Ok(installer_trust(path)?
+        .channel_sequences
+        .get(channel.as_str())
+        .copied())
+}
+
+fn installed(
+    root: &Path,
+    repair: bool,
+) -> Result<Option<(GenerationId, ReleaseIdentity)>, UpdateError> {
+    if !root.try_exists().map_err(|source| UpdateError::Io {
+        path: root.to_owned(),
+        source,
+    })? {
+        return Ok(None);
+    }
+    let store = GenerationStore::open_existing(root)?;
+    let state = zerodeck_updater::StateStore::new(root.join("state/update.json"))
+        .inspect()?
+        .unwrap_or_default();
+    if zerodeck_updater::RecoveryJournal::read(root)?.is_some() {
+        return Err(reject("unfinished journal; run zerodeck-recover first"));
+    }
+    let current = store.current_reference()?;
+    if state.pending.is_some()
+        || state
+            .confirmed
             .as_ref()
-            .and_then(|store| store.current_reference().ok().flatten())
-    })?;
-    let layout = store?.verify_generation(&generation).ok()?;
-    Some(layout.release().version().clone())
+            .is_some_and(|c| Some(&c.generation) != current.as_ref())
+    {
+        return Err(reject(
+            "inconsistent or pending installation; run recovery first",
+        ));
+    }
+    current
+        .map(|id| {
+            let identity = match store.verify_generation(&id) {
+                Ok(layout) => layout.identity(),
+                Err(error) if repair && state.is_confirmed(&id) => {
+                    // A missing binary or asset directory must not prevent same-digest repair.
+                    let directory = store.generation_dir(&id);
+                    let manifest = directory.join("release.json");
+                    if !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        || !manifest
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+                    {
+                        return Err(error);
+                    }
+                    serde_json::from_value(read_json(&manifest)?)?
+                }
+                Err(error) => return Err(error),
+            };
+            Ok((id, identity))
+        })
+        .transpose()
+}
+
+fn installed_version(root: &Path) -> Result<Option<Version>, UpdateError> {
+    Ok(installed(root, true)?.map(|(_, identity)| identity.version))
 }
 
 fn free_bytes(path: &Path) -> Result<u64, UpdateError> {
@@ -979,6 +1467,22 @@ fn print_plan(plan: &InstallPlan, json: bool) -> Result<(), UpdateError> {
 mod tests {
     use super::read_sequence_floor;
     use zerodeck_updater::Channel;
+
+    #[test]
+    fn legacy_floor_is_observed_without_writing_trust() {
+        let directory = std::env::temp_dir().join(format!("legacy-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("directory");
+        let catalog = directory.join("catalog.json");
+        std::fs::write(&catalog, br#"{"channel_sequences":{"stable":42}}"#).expect("catalog");
+        let path = directory.join("trust.json");
+        assert_eq!(
+            read_sequence_floor(&path, Channel::Stable).expect("floor"),
+            Some(42)
+        );
+        assert!(!path.exists());
+        std::fs::remove_file(catalog).expect("cleanup");
+        std::fs::remove_dir(directory).expect("cleanup");
+    }
 
     #[test]
     fn malformed_sequence_state_is_not_treated_as_absent() {

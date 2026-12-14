@@ -19,13 +19,7 @@ const CEF_PATH: &str = "/cef/status";
 const TOKEN_PATH: &str = "/auth/token";
 
 /// Packaged systemd units a managed installation is expected to ship.
-pub const EXPECTED_UNITS: &[&str] = &[
-    "zerodeck.service",
-    "zerodeck-apply.service",
-    "zerodeck-admin.service",
-    "zerodeck-recovery.service",
-    "zerodeck-check.timer",
-];
+pub const EXPECTED_UNITS: &[&str] = &crate::host::UNITS;
 
 /// Inputs for one read-only doctor run.
 #[derive(Debug, Clone)]
@@ -312,7 +306,6 @@ fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Chec
     let dir = root.join("generations").join(generation.as_str());
     let required = [
         "release.json",
-        "bin/zerodeckctl",
         "bin/zerodeckd",
         "frontend/index.js",
         "python/zerodeck_py_host/__init__.py",
@@ -322,7 +315,7 @@ fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Chec
         .copied()
         .filter(|relative| !dir.join(relative).is_file())
         .collect();
-    let not_executable: Vec<&str> = ["bin/zerodeckctl", "bin/zerodeckd"]
+    let not_executable: Vec<&str> = ["bin/zerodeckd"]
         .iter()
         .copied()
         .filter(|binary| {
@@ -746,7 +739,7 @@ fn cef_next_action(code: &str) -> Option<&'static str> {
         "runtime_incompatible" => Some(
             "this Steam client cannot bootstrap the loader; restart Steam or use a supported client",
         ),
-        "safe_mode" => Some("fix the reported cause, then restart zerodeck or POST /cef/reset"),
+        "safe_mode" => Some("fix the reported cause, then run zerodeck reset-cef"),
         _ => None,
     }
 }
@@ -916,7 +909,8 @@ mod tests {
             r#"{"version":"0.1.1","build_id":"b"}"#,
         )
         .expect("release.json");
-        for binary in ["bin/zerodeckctl", "bin/zerodeckd"] {
+        {
+            let binary = "bin/zerodeckd";
             std::fs::write(dir.join(binary), "").expect("binary");
             std::fs::set_permissions(dir.join(binary), std::fs::Permissions::from_mode(0o755))
                 .expect("chmod binary");

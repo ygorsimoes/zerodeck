@@ -102,6 +102,15 @@ impl<T: Schema> SchemaFile<T> {
     ///
     /// Fails on I/O errors, malformed JSON or an unknown schema.
     pub fn read_optional(&self) -> Result<Option<T>, UpdateError> {
+        self.read_inner(true)
+    }
+
+    /// Resolve migrations in memory for planning without changing the source or writing backups.
+    pub fn inspect(&self) -> Result<Option<T>, UpdateError> {
+        self.read_inner(false)
+    }
+
+    fn read_inner(&self, persist: bool) -> Result<Option<T>, UpdateError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -123,6 +132,9 @@ impl<T: Schema> SchemaFile<T> {
                 return Err(UpdateError::UnsupportedSchema(from));
             };
             let migrated = migrated?;
+            if !persist {
+                return Ok(Some(migrated));
+            }
             let backup = self.path.with_extension(format!("v{from}.bak"));
             if !backup.exists() {
                 fs::copy(&self.path, &backup).map_err(|source| UpdateError::Io {

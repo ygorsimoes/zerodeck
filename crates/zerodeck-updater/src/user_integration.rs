@@ -327,6 +327,54 @@ fn plan_legacy(plan: &mut UserIntegrationPlan) {
     }
 }
 
+/// Add a reversible PATH block only to an existing, regular desktop shell file.
+/// Preserve all previous integration records and user-edited blocks.
+pub fn integrate_shell(home: &Path, shell: &str) -> Result<bool, UpdateError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = match shell {
+        "bash" => ".bashrc",
+        "zsh" => ".zshrc",
+        _ => return Ok(false),
+    };
+    let path = home.join(file);
+    let Ok(mut contents) = read_regular_file(&path, home) else {
+        return Ok(false);
+    };
+    if !matches!(inspect_record(home), RecordState::Missing)
+        || contents.contains(PATH_BLOCK_BEGIN)
+        || contents.contains(PATH_BLOCK_END)
+        || (!contents.is_empty() && !contents.ends_with('\n'))
+    {
+        return Ok(false);
+    }
+    let mode = fs::symlink_metadata(&path)
+        .map_err(|source| UpdateError::Io {
+            path: path.clone(),
+            source,
+        })?
+        .permissions()
+        .mode()
+        & 0o777;
+    let block = legacy_block(Path::new("$HOME/.local/bin"));
+    let record = serde_json::json!({"schema":INTEGRATION_SCHEMA,"user":current_user(),"home":home,
+        "links":[],"desktop_entries":[],"shell_files":[{"path":path,"created":true,"sha256":sha256_hex(block.as_bytes())}]});
+    let record_path = home.join(INTEGRATION_RELATIVE);
+    if let Some(parent) = record_path.parent() {
+        fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
+            path: parent.to_owned(),
+            source,
+        })?;
+    }
+    zerodeck_platform::atomic_write_mode(
+        &record_path,
+        &serde_json::to_vec_pretty(&record)?,
+        0o600,
+    )?;
+    contents.push_str(&block);
+    zerodeck_platform::atomic_write_mode(&path, contents.as_bytes(), mode)?;
+    Ok(true)
+}
+
 fn legacy_block(directory: &Path) -> String {
     format!(
         "{PATH_BLOCK_BEGIN}\ncase \":$PATH:\" in *\":{directory}:\"*) ;; *) export PATH=\"{directory}:$PATH\";; esac\n{PATH_BLOCK_END}\n",
@@ -443,7 +491,15 @@ fn remove_shell_block(path: &Path, expected: &str) -> Result<bool, UpdateError> 
             output.push_str(line);
         }
     }
-    zerodeck_platform::atomic_write(path, output.as_bytes())?;
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &fs::metadata(path)
+            .map_err(|source| UpdateError::Io {
+                path: path.to_owned(),
+                source,
+            })?
+            .permissions(),
+    ) & 0o777;
+    zerodeck_platform::atomic_write_mode(path, output.as_bytes(), mode)?;
     Ok(true)
 }
 
@@ -666,6 +722,19 @@ mod tests {
         let home = dir.0.join("home");
         fs::create_dir_all(&home).expect("home");
         fs::canonicalize(home).expect("canonical home")
+    }
+
+    #[test]
+    fn desktop_path_block_is_reversible_and_idempotent() {
+        let temp = TempDir::new("path");
+        let home = home(&temp);
+        let rc = home.join(".bashrc");
+        fs::write(&rc, "# existing config\n").expect("rc");
+        assert!(super::integrate_shell(&home, "bash").expect("integrate"));
+        assert!(!super::integrate_shell(&home, "bash").expect("repeat"));
+        let plan = plan_user_integration(&home).expect("plan");
+        execute_user_integration(&plan).expect("cleanup");
+        assert_eq!(fs::read_to_string(rc).expect("rc"), "# existing config\n");
     }
 
     fn block(directory: &str) -> String {

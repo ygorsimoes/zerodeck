@@ -1613,6 +1613,21 @@ async fn fetch_preview_target(
     })
 }
 
+fn check_preview_digest(descriptor_path: &Path) -> Result<(), UpdateError> {
+    if let Ok(expected) = std::env::var("ZERODECK_EXPECTED_PREVIEW_DESCRIPTOR") {
+        let bytes = fs::read(descriptor_path).map_err(|source| UpdateError::Io {
+            path: descriptor_path.to_owned(),
+            source,
+        })?;
+        if digest_bytes(&bytes) != expected {
+            return Err(UpdateError::PreviewRejected(
+                "preview descriptor changed after confirmation".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn run_switch_preview(
     root: &Path,
     pr: u64,
@@ -1712,6 +1727,7 @@ async fn switch_preview_inner(
     )
     .await?;
     let descriptor = verify_preview_files(&descriptor_path, &signature_path, keys, now)?;
+    check_preview_digest(&descriptor_path)?;
     if descriptor.pr != entry.pr
         || descriptor.tested_sha != entry.tested_sha
         || descriptor.digest != entry.digest
@@ -2700,19 +2716,36 @@ fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), Updat
     {
         let _ = fs::remove_file(legacy);
     }
-    let link = user_home.join(".local/bin/zerodeck");
-    let Ok(metadata) = fs::symlink_metadata(&link) else {
-        return Ok(());
-    };
-    if !metadata.file_type().is_symlink() {
-        return Ok(());
+    remove_desktop_link(user_home, root)
+}
+
+fn remove_desktop_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::process::CommandExt as _;
+    let (uid, gid, _) = desktop_identity_for_home(user_home)?;
+    if uid == 0 || gid == 0 {
+        return Err(UpdateError::UninstallRefused(
+            "missing desktop identity".into(),
+        ));
     }
-    let target = fs::read_link(&link).map_err(|source| UpdateError::Io {
-        path: link.clone(),
-        source,
-    })?;
-    if target == root.join("bin/zerodeck") {
-        fs::remove_file(&link).map_err(|source| UpdateError::Io { path: link, source })?;
+    let link = user_home.join(".local/bin/zerodeck");
+    let status = std::process::Command::new("/bin/sh")
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-ec",
+            r#"if [ "$(readlink -- "$1")" = "$2" ]; then rm -- "$1"; fi"#,
+            "zerodeck-unlink",
+        ])
+        .arg(&link)
+        .arg(root.join("bin/zerodeck"))
+        .status()
+        .map_err(|source| UpdateError::Io { path: link, source })?;
+    if !status.success() {
+        return Err(UpdateError::UninstallRefused(
+            "desktop CLI cleanup failed".into(),
+        ));
     }
     Ok(())
 }
@@ -3124,6 +3157,19 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
+    println!(
+        "runtime: {} ({})",
+        status.installed_version.as_deref().unwrap_or("unknown"),
+        status.installed_build_id.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "selection: {}",
+        if status.pinned {
+            "pinned"
+        } else {
+            status.selected_channel.as_deref().unwrap_or("unknown")
+        }
+    );
     println!(
         "current: {}",
         status

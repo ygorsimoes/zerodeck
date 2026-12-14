@@ -696,6 +696,9 @@ pub struct TrustState {
     /// Highest verified channel sequence per channel.
     #[serde(default)]
     pub channel_sequences: BTreeMap<String, u64>,
+    /// Highest accepted sequence for each independently renewed exact-release descriptor.
+    #[serde(default)]
+    pub descriptor_sequences: BTreeMap<String, u64>,
     /// Highest verified preview index sequence.
     #[serde(default)]
     pub preview_sequence: u64,
@@ -720,6 +723,7 @@ impl TrustState {
         Self {
             schema: TRUST_STATE_SCHEMA,
             channel_sequences: BTreeMap::new(),
+            descriptor_sequences: BTreeMap::new(),
             preview_sequence: 0,
             preview_revocations: Vec::new(),
             trusted_time: None,

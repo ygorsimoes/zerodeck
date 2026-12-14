@@ -21,6 +21,13 @@ impl Temp {
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&path).expect("temp");
+        let systemctl = path.join("systemctl");
+        fs::write(
+            &systemctl,
+            b"#!/bin/sh\ncase $1 in is-active) exit 3;; daemon-reload) exit 0;; *) exit 1;; esac\n",
+        )
+        .expect("fake systemctl");
+        fs::set_permissions(systemctl, fs::Permissions::from_mode(0o755)).expect("mode");
         Self(path)
     }
 }
@@ -91,6 +98,8 @@ fn switch_back_restores_the_managed_anchor_and_selection_offline() {
     write_state(&temp.0, &state);
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
         .args(["--root", temp.0.to_str().expect("root"), "switch", "back"])
         .output()
         .expect("switch back");
@@ -130,6 +139,8 @@ fn switch_stable_is_idempotent_without_network_when_already_selected() {
     write_state(&temp.0, &state);
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
         .args(["--root", temp.0.to_str().expect("root"), "switch", "stable"])
         .env(
             "ZERODECK_UPDATE_METADATA_URL",
@@ -169,6 +180,8 @@ fn switch_stable_keeps_the_selection_when_the_catalog_fails() {
     fs::write(&keys, br#"{"schema":1,"keys":[]}"#).expect("keys");
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
         .args(["--root", temp.0.to_str().expect("root"), "switch", "stable"])
         .env(
             "ZERODECK_UPDATE_METADATA_URL",
@@ -206,6 +219,8 @@ fn upgrade_refuses_a_pinned_selection() {
     write_state(&temp.0, &state);
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
         .args(["--root", temp.0.to_str().expect("root"), "upgrade"])
         .output()
         .expect("upgrade");
@@ -256,6 +271,8 @@ fn switch_back_restores_a_full_preview_anchor_host_files() {
     write_state(&temp.0, &state);
 
     let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
         .args(["--root", temp.0.to_str().expect("root"), "switch", "back"])
         .env("ZERODECK_CONTROLLER_ROOT", &controller_root)
         .env("ZERODECK_SYSTEMD_DIR", temp.0.join("units"))

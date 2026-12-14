@@ -15,7 +15,7 @@ name = "zerodeck-release"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 clap.workspace = true
 ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true

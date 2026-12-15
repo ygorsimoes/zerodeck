@@ -124,6 +124,64 @@ impl Fixture {
     }
 }
 
+fn reset_cef_fixture(reset: bool) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let handle = std::thread::spawn(move || {
+        for (expected_path, method, body) in [
+            ("/auth/token", "GET", "test-token".to_owned()),
+            ("/cef/reset", "POST", format!(r#"{{"reset":{reset}}}"#)),
+        ] {
+            let (mut stream, _) = listener.accept().expect("connection");
+            let mut buf = [0; 2048];
+            let n = stream.read(&mut buf).expect("request");
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                request.starts_with(&format!("{method} {expected_path} ")),
+                "unexpected request: {request}"
+            );
+            if expected_path == "/cef/reset" {
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("x-decky-auth: test-token")
+                );
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("response");
+        }
+    });
+    (endpoint, handle)
+}
+
+#[test]
+fn reset_cef_requires_a_semantic_reset_from_the_configured_endpoint() {
+    let (endpoint, server) = reset_cef_fixture(true);
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeck"))
+        .args(["reset-cef"])
+        .env("ZERODECK_READY_URL", &endpoint)
+        .output()
+        .expect("reset-cef");
+    assert_success(&output);
+    server.join().expect("server");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("true"));
+
+    let (endpoint, server) = reset_cef_fixture(false);
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeck"))
+        .args(["reset-cef"])
+        .env("ZERODECK_READY_URL", &endpoint)
+        .output()
+        .expect("reset-cef");
+    assert!(!output.status.success());
+    server.join().expect("server");
+}
+
 fn assert_success(output: &Output) {
     assert!(
         output.status.success(),

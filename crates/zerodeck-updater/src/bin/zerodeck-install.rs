@@ -13,6 +13,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zerodeck_updater::install_log::{InstallResult, ReportDetails};
 use zerodeck_updater::{
     GenerationId, GenerationStore, IntegrityState, ReleaseIdentity, Selection, TrustStateStore,
 };
@@ -400,17 +401,26 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
         let start = std::time::Instant::now();
         let result = authorize(options);
         if !options.check {
-            let operation = if options.pr.is_some() {
-                "preview"
-            } else if options.force_reinstall {
-                "repair"
-            } else if options.version.is_some() {
-                "pin"
-            } else {
-                "install"
+            let (result_kind, stage, error_code) = match &result {
+                Ok(()) => (InstallResult::Success, "complete", None),
+                Err(error) => {
+                    let (stage, code) = classify_install_error(error);
+                    (InstallResult::Failure, stage, Some(code))
+                }
             };
-            match zerodeck_updater::install_log::record(operation, result.is_ok(), start.elapsed())
-            {
+            let details = ReportDetails {
+                stage: Some(stage),
+                error_code,
+                version: options.version.as_deref(),
+                warnings: Vec::new(),
+                ..ReportDetails::default()
+            };
+            match zerodeck_updater::install_log::record(
+                install_operation(options),
+                result_kind,
+                start.elapsed(),
+                details,
+            ) {
                 Ok(_) if options.quiet => (),
                 Ok(path) => eprintln!("Installation report: {}", path.display()),
                 Err(error) => eprintln!("Could not save installation report: {error}"),
@@ -441,16 +451,85 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
     }
     let mut pinned = options.clone();
     pinned.keys = work.join("keys.json");
+    let started = std::time::Instant::now();
     let result = fs::copy(&source_keys, &pinned.keys)
+        .map(|_| ())
         .map_err(|source| UpdateError::Io {
             path: options.keys.clone(),
             source,
         })
-        .and_then(|_| install_inner(&pinned, channel, metadata, &work));
+        .and_then(|()| install_inner(&pinned, channel, metadata, &work));
+    let mut warnings = Vec::new();
     if let Err(cause) = fs::remove_dir_all(&work) {
-        eprintln!("Installer temporary cleanup failed: {cause}");
+        let warning = format!("installer temporary cleanup failed: {cause}");
+        eprintln!("{warning}");
+        warnings.push(warning);
     }
-    result
+    if !options.check && zerodeck_platform::current_process_identity().euid != 0 {
+        let (result_kind, stage, error_code) = match &result {
+            Ok(true) => (InstallResult::Noop, "complete", None),
+            Ok(false) => (InstallResult::Success, "complete", None),
+            Err(error) => {
+                let (stage, code) = classify_install_error(error);
+                (InstallResult::Failure, stage, Some(code))
+            }
+        };
+        let details = ReportDetails {
+            stage: Some(stage),
+            error_code,
+            version: options.version.as_deref(),
+            warnings,
+            ..ReportDetails::default()
+        };
+        match zerodeck_updater::install_log::record(
+            install_operation(options),
+            result_kind,
+            started.elapsed(),
+            details,
+        ) {
+            Ok(_) if options.quiet => (),
+            Ok(path) => eprintln!("Installation report: {}", path.display()),
+            Err(error) => eprintln!("Could not save installation report: {error}"),
+        }
+    }
+    result.map(|_| ())
+}
+
+fn install_operation(options: &InstallOptions) -> &'static str {
+    if options.pr.is_some() {
+        "preview"
+    } else if options.force_reinstall {
+        "repair"
+    } else if options.version.is_some() {
+        "pin"
+    } else {
+        "install"
+    }
+}
+
+fn classify_install_error(error: &UpdateError) -> (&'static str, &'static str) {
+    let message = error.to_string();
+    if message.to_ascii_lowercase().contains("cancelled") {
+        ("confirmation", "CANCELLED")
+    } else if message.contains("authorized installation") {
+        ("authorization", "AUTHORIZATION_FAILED")
+    } else if message.contains("not enough free space")
+        || message.contains("insufficient temporary space")
+    {
+        ("space", "INSUFFICIENT_SPACE")
+    } else if message.contains("signature")
+        || message.contains("metadata")
+        || message.contains("trust")
+        || message.contains("plan expired")
+    {
+        ("plan", "PLAN_REJECTED")
+    } else if message.contains("integrity") {
+        ("integrity", "INTEGRITY_MISMATCH")
+    } else if message.contains("readiness") || message.contains("daemon") {
+        ("daemon_readiness", "DAEMON_READINESS_FAILED")
+    } else {
+        ("install", "INSTALL_FAILED")
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -459,7 +538,7 @@ fn install_inner(
     channel: Channel,
     metadata: &str,
     work: &Path,
-) -> Result<(), UpdateError> {
+) -> Result<bool, UpdateError> {
     if let Some(version) = &options.version {
         return install_exact(options, channel, metadata, work, version);
     }
@@ -478,7 +557,7 @@ fn install_inner(
         baseline.pr = None;
         baseline.full = false;
         eprintln!("Requested PR #{pr}: the official baseline is a separate transaction");
-        install_channel(&baseline, channel, metadata, work)?;
+        let _ = install_channel(&baseline, channel, metadata, work)?;
         if options.check {
             let preview = preview_plan(options, pr, work)?;
             println!(
@@ -491,19 +570,20 @@ fn install_inner(
                 },
                 preview.descriptor_digest
             );
-            return Ok(());
+            return Ok(false);
         }
         let baseline_generation = installed(&options.root, false)?
             .map(|(id, _)| id)
             .ok_or_else(|| reject("official baseline did not leave an installed generation"))?;
         let preview = preview_plan(options, pr, work)?;
         confirm_preview(options, pr, &baseline_generation, &preview)?;
-        return switch_preview(
+        switch_preview(
             options,
             pr,
             &preview.descriptor_digest,
             &baseline_generation,
-        );
+        )?;
+        return Ok(false);
     }
     install_channel(options, channel, metadata, work)
 }
@@ -536,7 +616,7 @@ fn install_channel(
     channel: Channel,
     metadata: &str,
     work: &Path,
-) -> Result<(), UpdateError> {
+) -> Result<bool, UpdateError> {
     let manifest_name = format!("{}-install.json", channel.as_str());
     let manifest_path = work.join(&manifest_name);
     let signature_path = work.join(format!("{manifest_name}.sig"));
@@ -583,7 +663,7 @@ fn apply_plan(
     sequence: u64,
     expires: u64,
     observed: Option<&(GenerationId, ReleaseIdentity)>,
-) -> Result<(), UpdateError> {
+) -> Result<bool, UpdateError> {
     let trust_store = TrustStateStore::new(options.root.join("state/trust.json"));
     let mut trust = installer_trust(trust_store.path())?;
     if (if options.version.is_some() {
@@ -659,7 +739,7 @@ fn apply_plan(
         if !options.quiet {
             println!("Already installed and ready: {}", plan.version);
         }
-        return Ok(());
+        return Ok(true);
     }
     let root_filesystem = options.root.parent().unwrap_or_else(|| Path::new("/"));
     let free = free_bytes(root_filesystem)?;
@@ -679,7 +759,7 @@ fn apply_plan(
             "{}",
             serde_json::json!({"plan":plan,"sequence":sequence,"expires":expires,"current":observed.map(|v|v.0.as_str())})
         );
-        return Ok(());
+        return Ok(false);
     }
     if !options.quiet {
         if let Some((id, identity)) = observed {
@@ -692,7 +772,7 @@ fn apply_plan(
         );
     }
     if options.check {
-        return Ok(());
+        return Ok(false);
     }
     if !options.yes {
         if !std::io::stdin().is_terminal() {
@@ -811,7 +891,7 @@ fn apply_plan(
             plan.version
         );
     }
-    Ok(())
+    Ok(false)
 }
 
 fn already_running(
@@ -870,7 +950,7 @@ fn install_exact(
     metadata: &str,
     work: &Path,
     version: &str,
-) -> Result<(), UpdateError> {
+) -> Result<bool, UpdateError> {
     let tag = if version.starts_with('v') {
         version.to_owned()
     } else {

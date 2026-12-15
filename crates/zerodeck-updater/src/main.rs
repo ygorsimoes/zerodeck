@@ -2793,13 +2793,21 @@ fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), Updat
 
 fn remove_desktop_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
     use std::os::unix::process::CommandExt as _;
+    let link = user_home.join(".local/bin/zerodeck");
+    match fs::symlink_metadata(&link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(UpdateError::Io { path: link, source });
+        }
+    }
     let (uid, gid, _) = desktop_identity_for_home(user_home)?;
     if uid == 0 || gid == 0 {
         return Err(UpdateError::UninstallRefused(
             "missing desktop identity".into(),
         ));
     }
-    let link = user_home.join(".local/bin/zerodeck");
     let status = std::process::Command::new("/bin/sh")
         .uid(uid)
         .gid(gid)
@@ -5807,6 +5815,15 @@ mod tests {
         let staged = GenerationId::new("c".repeat(64)).expect("staged");
         let request = ApplyRequest::rollback(staged.clone(), None);
         super::ensure_request_matches(&request, &staged).expect("matching generation");
+    }
+
+    #[test]
+    fn removing_a_desktop_link_is_idempotent_when_the_home_is_already_gone() {
+        let home =
+            std::env::temp_dir().join(format!("zerodeck-missing-home-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("zerodeck-missing-root-{}", uuid::Uuid::new_v4()));
+        super::remove_desktop_link(&home, &root).expect("missing home is a no-op");
     }
 
     #[test]

@@ -315,24 +315,28 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         CommandKind::ResetCef => {
+            let endpoint = std::env::var("ZERODECK_READY_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:1337".to_owned());
+            let base = url::Url::parse(&endpoint)?;
+            let token_url = base.join("/auth/token")?;
+            let reset_url = base.join("/cef/reset")?;
             let client = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(5))
                 .build()?;
-            let token = client
-                .get("http://127.0.0.1:1337/auth/token")
-                .send()?
-                .error_for_status()?
-                .text()?;
+            let token = client.get(token_url).send()?.error_for_status()?.text()?;
             let response = client
-                .post("http://127.0.0.1:1337/cef/reset")
+                .post(reset_url)
                 .header("X-Decky-Auth", token.trim())
                 .send()?
                 .error_for_status()?;
             let result: serde_json::Value = serde_json::from_str(&response.text()?)?;
+            if result.get("reset").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err("CEF safe mode reset was not accepted by the daemon".into());
+            }
             if !cli.quiet {
-                println!("CEF safe mode reset: {}", result["reset"]);
+                println!("CEF safe mode reset: true");
             }
             return Ok(());
         }

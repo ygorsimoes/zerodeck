@@ -340,8 +340,8 @@ pub fn integrate_shell(home: &Path, shell: &str) -> Result<bool, UpdateError> {
     let Ok(mut contents) = read_regular_file(&path, home) else {
         return Ok(false);
     };
-    if !matches!(inspect_record(home), RecordState::Missing)
-        || contents.contains(PATH_BLOCK_BEGIN)
+    let state = inspect_record(home);
+    if contents.contains(PATH_BLOCK_BEGIN)
         || contents.contains(PATH_BLOCK_END)
         || (!contents.is_empty() && !contents.ends_with('\n'))
     {
@@ -356,8 +356,48 @@ pub fn integrate_shell(home: &Path, shell: &str) -> Result<bool, UpdateError> {
         .mode()
         & 0o777;
     let block = legacy_block(Path::new("$HOME/.local/bin"));
-    let record = serde_json::json!({"schema":INTEGRATION_SCHEMA,"user":current_user(),"home":home,
-        "links":[],"desktop_entries":[],"shell_files":[{"path":path,"created":true,"sha256":sha256_hex(block.as_bytes())}]});
+    let entry = serde_json::json!({
+        "path": path,
+        "created": true,
+        "sha256": sha256_hex(block.as_bytes()),
+    });
+    let mut record = match state {
+        RecordState::Missing => serde_json::json!({
+            "schema": INTEGRATION_SCHEMA,
+            "user": current_user(),
+            "home": home,
+            "links": [],
+            "desktop_entries": [],
+            "shell_files": [],
+        }),
+        RecordState::Valid(record) => serde_json::json!({
+            "schema": INTEGRATION_SCHEMA,
+            "user": record.user,
+            "home": record.home,
+            "links": record.links.iter().map(|link| serde_json::json!({
+                "path": link.path,
+                "target": link.target,
+                "created": link.created,
+            })).collect::<Vec<_>>(),
+            "desktop_entries": record.desktop_entries.iter().map(|file| serde_json::json!({
+                "path": file.path,
+                "created": file.created,
+                "sha256": file.sha256,
+            })).collect::<Vec<_>>(),
+            "shell_files": record.shell_files.iter().filter(|file| file.path != path)
+                .map(|file| serde_json::json!({
+                    "path": file.path,
+                    "created": file.created,
+                    "sha256": file.sha256,
+                })).collect::<Vec<_>>(),
+        }),
+        RecordState::Invalid(_)
+        | RecordState::UnsupportedSchema(_)
+        | RecordState::Unreadable(_) => return Ok(false),
+    };
+    if let Some(shell_files) = record["shell_files"].as_array_mut() {
+        shell_files.push(entry);
+    }
     let record_path = home.join(INTEGRATION_RELATIVE);
     if let Some(parent) = record_path.parent() {
         fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
@@ -693,8 +733,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        INTEGRATION_RELATIVE, RecordState, execute_user_integration, inspect_record, legacy_block,
-        plan_user_integration, sha256_hex,
+        INTEGRATION_RELATIVE, INTEGRATION_SCHEMA, PATH_BLOCK_BEGIN, RecordState,
+        execute_user_integration, inspect_record, legacy_block, plan_user_integration, sha256_hex,
     };
 
     struct TempDir(PathBuf);
@@ -722,6 +762,38 @@ mod tests {
         let home = dir.0.join("home");
         fs::create_dir_all(&home).expect("home");
         fs::canonicalize(home).expect("canonical home")
+    }
+
+    #[test]
+    fn desktop_path_block_repairs_an_existing_record_without_clobbering_it() {
+        let temp = TempDir::new("path-record");
+        let home = home(&temp);
+        let rc = home.join(".bashrc");
+        fs::write(&rc, "# existing config\n").expect("rc");
+        let record_path = home.join(INTEGRATION_RELATIVE);
+        fs::create_dir_all(record_path.parent().expect("record parent")).expect("record dir");
+        fs::write(
+            &record_path,
+            serde_json::json!({
+                "schema": INTEGRATION_SCHEMA,
+                "user": "desk",
+                "home": home,
+                "links": [],
+                "desktop_entries": [],
+                "shell_files": []
+            })
+            .to_string(),
+        )
+        .expect("record");
+        assert!(super::integrate_shell(&home, "bash").expect("integrate"));
+        assert!(
+            fs::read_to_string(&rc)
+                .expect("rc")
+                .contains(PATH_BLOCK_BEGIN)
+        );
+        let plan = plan_user_integration(&home).expect("plan");
+        execute_user_integration(&plan).expect("cleanup");
+        assert_eq!(fs::read_to_string(rc).expect("rc"), "# existing config\n");
     }
 
     #[test]

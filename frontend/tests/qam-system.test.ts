@@ -122,6 +122,27 @@ test('an active operation disables every mutating control', () => {
   }
 });
 
+test('an active operation restored from SystemStatus survives a frontend reinjection', () => {
+    const html = renderToStaticMarkup(
+        createElement(SystemPanel, {
+            status: {
+                ...baseStatus,
+                admin_authorization: 'polkit',
+                operation: {
+                    schema: 1,
+                    id: 'op',
+                    plan_id: 'plan',
+                    action: { kind: 'upgrade' },
+                    phase: 'reconnecting',
+                    started_at: 1,
+                },
+            },
+        }),
+    );
+    assert.match(html, /Operação: reconnecting/);
+    assert.match(html, /<button[^>]*disabled[^>]*>Atualizar canal<\/button>/);
+});
+
 test('an operation with known progress is rendered as a bounded percentage', () => {
   const html = renderToStaticMarkup(
     createElement(SystemPanel, {

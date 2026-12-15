@@ -174,6 +174,7 @@ pub fn install_host_checked(
         }
     }
     validate(&store, &trusted_root)?;
+    let integrity = GenerationStore::prepare_integrity(&generation, &managed_root)?;
     let destination = store.generation_dir(&generation);
     let destination_existed = destination.exists();
     if destination_existed && !replace {
@@ -183,6 +184,8 @@ pub fn install_host_checked(
                 "existing generation identity differs from the verified package",
             ));
         }
+        GenerationStore::verify_tree_matches(&generation, &destination, &integrity)?;
+        store.write_integrity(&generation, &integrity)?;
     }
     if replace
         && destination_existed
@@ -233,6 +236,10 @@ pub fn install_host_checked(
         }
         let layout = store.verify_generation(&generation)?;
         debug_assert_eq!(layout.identity(), managed_identity);
+        if !destination_existed || replace {
+            GenerationStore::verify_tree_matches(&generation, &destination, &integrity)?;
+            store.write_integrity(&generation, &integrity)?;
+        }
         let persisted = StateStore::new(&state_path).read()?;
         let current_schema = persisted
             .confirmed

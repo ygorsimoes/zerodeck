@@ -235,7 +235,7 @@ pub async fn enqueue_upgrade_with_channel_policy(
         return Err(UpdateError::Quarantined(release.digest));
     }
     catalog.authorize_staged(&release, SystemTime::now())?;
-    let layout = store.verify_generation(&release.digest)?;
+    let layout = store.verify_integrity_required(&release.digest)?;
     if layout.release().version() != &release.version
         || layout.release().build_id() != release.build_id
     {
@@ -423,7 +423,8 @@ pub fn enqueue_rollback_operation(
     if persisted.quarantined.contains(&target) {
         return Err(UpdateError::Quarantined(target));
     }
-    let target_schema = store.verify_generation(&target)?.release().data_schema();
+    let (target_layout, _target_integrity) = store.verify_integrity(&target)?;
+    let target_schema = target_layout.release().data_schema();
     let current_schema = persisted
         .confirmed
         .as_ref()
@@ -612,7 +613,14 @@ async fn prepare_apply(
         return Err(UpdateError::AlreadyActive(request.generation.clone()));
     }
 
-    let candidate = store.verify_generation(&request.generation)?;
+    let candidate = match request.kind {
+        // Rollback may recover a previously confirmed legacy generation whose integrity is
+        // structurally valid but predates the authenticated inventory.
+        ApplyKind::Rollback => store.verify_integrity(&request.generation)?.0,
+        ApplyKind::Upgrade | ApplyKind::Preview => {
+            store.verify_integrity_required(&request.generation)?
+        }
+    };
     let candidate_identity = candidate.identity();
     match request.kind {
         ApplyKind::Upgrade => {
@@ -710,6 +718,8 @@ fn discard_terminal_pre_intent_request(error: &UpdateError) -> bool {
             | UpdateError::RequestKindMismatch
             | UpdateError::MissingGeneration(_)
             | UpdateError::CorruptGeneration(_)
+            | UpdateError::IntegrityMismatch { .. }
+            | UpdateError::IntegrityUnverified(_)
             | UpdateError::InvalidApplyRequest(_)
             | UpdateError::ReleaseNotAuthorized { .. }
             | UpdateError::ReleaseSuperseded { .. }

@@ -206,14 +206,19 @@ fn promote_staging(
     generations: &Path,
 ) -> Result<GenerationId, UpdateError> {
     let tree = staging.join(TREE_DIR);
+    let integrity = GenerationStore::prepare_integrity(&release.digest, &tree)?;
     match fs::rename(&tree, final_dir) {
         Ok(()) => {}
         Err(error) if final_dir.is_dir() => {
+            // Compare the authenticated staged tree with the existing generation. A matching
+            // legacy generation can be certified and reused; a different one must not be replaced
+            // silently while it could be active.
+            let result =
+                GenerationStore::verify_tree_matches(&release.digest, final_dir, &integrity);
             let _ = fs::remove_dir_all(staging);
-            if cached_generation(release, store)?.is_some() {
-                return Ok(release.digest.clone());
-            }
-            return Err(UpdateError::Io {
+            result?;
+            store.write_integrity(&release.digest, &integrity)?;
+            return cached_generation(release, store)?.ok_or(UpdateError::Io {
                 path: final_dir.to_path_buf(),
                 source: error,
             });
@@ -227,6 +232,7 @@ fn promote_staging(
         }
     }
 
+    store.write_integrity(&release.digest, &integrity)?;
     let _ = fs::remove_dir_all(staging);
     sync_directory(generations)?;
     Ok(release.digest.clone())
@@ -756,8 +762,8 @@ fn cached_generation(
             });
         }
     }
-    match store.verify_generation(&release.digest) {
-        Ok(layout) => {
+    match store.verify_integrity(&release.digest) {
+        Ok((layout, crate::IntegrityState::Verified)) => {
             verify_manifest(
                 &ReleaseManifest {
                     schema: zerodeck_protocol::release::RELEASE_MANIFEST_SCHEMA,
@@ -769,8 +775,13 @@ fn cached_generation(
             )?;
             Ok(Some(release.digest.clone()))
         }
+        // A legacy generation without an inventory must be compared with a freshly
+        // authenticated archive before it can be trusted as staged content.
+        Ok((_, crate::IntegrityState::LegacyUnverified)) => Ok(None),
         Err(
-            error @ (UpdateError::CorruptGeneration(_) | UpdateError::InvalidReleaseManifest(_)),
+            error @ (UpdateError::CorruptGeneration(_)
+            | UpdateError::InvalidReleaseManifest(_)
+            | UpdateError::IntegrityMismatch { .. }),
         ) => {
             if store.current_reference()?.as_ref() == Some(&release.digest) {
                 return Err(error);

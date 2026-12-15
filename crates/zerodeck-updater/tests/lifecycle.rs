@@ -878,7 +878,27 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
             .expect("state json");
     assert_eq!(state["confirmed"]["generation"], managed_digest);
     assert!(state["pending"].is_null());
-    assert!(root.join("generations").join(&managed_digest).is_dir());
+    let generation_dir = root.join("generations").join(&managed_digest);
+    assert!(generation_dir.is_dir());
+    let store = zerodeck_updater::GenerationStore::open_existing(&root).expect("open store");
+    let generation_id = zerodeck_updater::GenerationId::new(managed_digest.clone()).expect("id");
+    assert_eq!(
+        store
+            .verify_integrity(&generation_id)
+            .expect("verify inventory")
+            .1,
+        zerodeck_updater::IntegrityState::Verified
+    );
+    fs::write(generation_dir.join("frontend/index.js"), b"tampered").expect("tamper asset");
+    assert!(
+        store.verify_integrity(&generation_id).is_err(),
+        "a modified generation asset must fail integrity verification"
+    );
+    fs::write(
+        generation_dir.join("frontend/index.js"),
+        b"console.log('zerodeck lifecycle fixture');\n",
+    )
+    .expect("restore asset");
     assert!(
         temp.0
             .join("install/usr/local/lib/zerodeck/bin/zerodeckctl")

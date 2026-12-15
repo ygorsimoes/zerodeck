@@ -476,6 +476,9 @@ impl Harness {
             format!(r#"{{"schema":1,"build_id":"{build_id}","version":"{version}"}}"#),
         )
         .expect("write release manifest");
+        self.store
+            .record_authenticated_tree(&id, &generation)
+            .expect("record fixture integrity");
         (id.clone(), release_for(&id, version, build_id))
     }
 

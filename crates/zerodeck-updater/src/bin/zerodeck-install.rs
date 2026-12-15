@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zerodeck_updater::{
-    GenerationId, GenerationStore, ReleaseIdentity, Selection, TrustStateStore,
+    GenerationId, GenerationStore, IntegrityState, ReleaseIdentity, Selection, TrustStateStore,
 };
 
 use clap::{Parser, Subcommand};
@@ -546,8 +546,9 @@ fn install_channel(
     )?;
     let observed = installed(&options.root, options.force_reinstall)?;
     let installed = observed.as_ref().map(|(_, i)| &i.version);
-    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
-    let plan = plan_install(&manifest, installed, free, sequence_floor, now())?;
+    // Space is checked after the no-op decision in `apply_plan`, so a healthy installation is
+    // never rejected for space needed by downloads that will not happen.
+    let plan = plan_install(&manifest, installed, u64::MAX, sequence_floor, now())?;
     apply_plan(
         options,
         &plan,
@@ -582,11 +583,6 @@ fn apply_plan(
     {
         return Err(reject("metadata sequence regressed"));
     }
-    if free_bytes(work)? < plan.download_bytes.saturating_mul(2) {
-        return Err(reject(
-            "insufficient temporary space for downloads and protected copies",
-        ));
-    }
     let time = now();
     if trust.trusted_time.is_some_and(|floor| time < floor) {
         return Err(reject("clock precedes trusted time"));
@@ -619,6 +615,53 @@ fn apply_plan(
             "repair requires the exact installed build and digest",
         ));
     }
+    if !options.check
+        && same
+        && !options.force_reinstall
+        && options.version.is_none()
+        && trust.trusted_root.is_some()
+        && let Some((id, identity)) = observed
+        && matches!(
+            GenerationStore::open_existing(&options.root)?.verify_integrity(id)?,
+            (_, IntegrityState::Verified)
+        )
+        && already_running(options, plan, id, identity)?
+    {
+        let store = GenerationStore::open_existing(&options.root)?;
+        let _lock = zerodeck_updater::acquire_maintenance_exclusive(&store)?;
+        let accepted = now();
+        let (_, integrity) = store.verify_integrity(id)?;
+        if integrity != IntegrityState::Verified
+            || installed(&options.root, false)?.as_ref() != observed
+            || installer_trust(trust_store.path())? != trust
+            || accepted < time
+            || accepted >= expires
+        {
+            return Err(reject("state changed; review the plan again"));
+        }
+        trust
+            .channel_sequences
+            .insert(plan.channel.as_str().to_owned(), sequence);
+        trust.trusted_time = Some(accepted);
+        trust_store.write(&trust)?;
+        if !options.quiet {
+            println!("Already installed and ready: {}", plan.version);
+        }
+        return Ok(());
+    }
+    let root_filesystem = options.root.parent().unwrap_or_else(|| Path::new("/"));
+    let free = free_bytes(root_filesystem)?;
+    if free < plan.required_disk_bytes {
+        return Err(UpdateError::InstallRejected(format!(
+            "not enough free space: need {} bytes, have {free}",
+            plan.required_disk_bytes
+        )));
+    }
+    if free_bytes(work)? < plan.download_bytes.saturating_mul(2) {
+        return Err(reject(
+            "insufficient temporary space for downloads and protected copies",
+        ));
+    }
     if options.json {
         println!(
             "{}",
@@ -637,33 +680,6 @@ fn apply_plan(
         );
     }
     if options.check {
-        return Ok(());
-    }
-    if same
-        && !options.force_reinstall
-        && options.version.is_none()
-        && trust.trusted_root.is_some()
-        && let Some((id, identity)) = observed
-        && already_running(options, plan, id, identity)?
-    {
-        let store = GenerationStore::open_existing(&options.root)?;
-        let _lock = zerodeck_updater::acquire_maintenance_exclusive(&store)?;
-        let accepted = now();
-        if installed(&options.root, false)?.as_ref() != observed
-            || installer_trust(trust_store.path())? != trust
-            || accepted < time
-            || accepted >= expires
-        {
-            return Err(reject("state changed; review the plan again"));
-        }
-        trust
-            .channel_sequences
-            .insert(plan.channel.as_str().to_owned(), sequence);
-        trust.trusted_time = Some(accepted);
-        trust_store.write(&trust)?;
-        if !options.quiet {
-            println!("Already installed and ready: {}", plan.version);
-        }
         return Ok(());
     }
     if !options.yes {
@@ -873,11 +889,14 @@ fn install_exact(
     )?;
     let observed = installed(&options.root, options.force_reinstall)?;
     let installed = observed.as_ref().map(|(_, i)| &i.version);
-    let free = free_bytes(options.root.parent().unwrap_or_else(|| Path::new("/")))?;
-    let plan = plan_exact_install(&descriptor, installed, free, now(), sequence_floor, false)?;
-    if options.check || !options.yes {
-        check_release_assets(options, &plan)?;
-    }
+    let plan = plan_exact_install(
+        &descriptor,
+        installed,
+        u64::MAX,
+        now(),
+        sequence_floor,
+        false,
+    )?;
     apply_plan(
         options,
         &plan,
@@ -1114,36 +1133,6 @@ fn http_client(url: &str) -> Result<&'static reqwest::blocking::Client, UpdateEr
     CLIENT
         .get()
         .ok_or_else(|| reject("HTTP client unavailable"))
-}
-
-fn check_release_assets(options: &InstallOptions, plan: &InstallPlan) -> Result<(), UpdateError> {
-    for asset in [&plan.manual, &plan.managed] {
-        let url = format!(
-            "{}/{}/{}",
-            options.targets_url.trim_end_matches('/'),
-            plan.tag,
-            asset.name
-        );
-        let response = http_client(&url)?
-            .head(&url)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .map_err(|source| UpdateError::Download {
-                url: url.clone(),
-                source: Box::new(source.without_url()),
-            })?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            return Err(UpdateError::InstallRejected(format!(
-                "{} has a signed descriptor but {} is unavailable; no fallback was selected",
-                plan.tag, asset.name
-            )));
-        }
-        if !response.status().is_success() && status != 405 {
-            return Err(UpdateError::DownloadStatus { url, status });
-        }
-    }
-    Ok(())
 }
 
 fn download(url: &str, destination: &Path, limit: u64) -> Result<String, UpdateError> {

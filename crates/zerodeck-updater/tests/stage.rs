@@ -387,8 +387,6 @@ async fn stage_keeps_current_on_truncation_limit_or_bad_digest() {
         0o755
     );
 
-    let marker = generation.join("cache-hit-marker");
-    fs::write(&marker, b"keep").expect("write cache marker");
     let metadata = fs::metadata(&generation).expect("generation metadata");
     let hits_before = valid_server.hits();
     let reused = stage_release_with(
@@ -411,11 +409,6 @@ async fn stage_keeps_current_on_truncation_limit_or_bad_digest() {
         after.ino(),
         metadata.ino(),
         "cache hit must not rewrite the generation"
-    );
-    assert_eq!(
-        fs::read(&marker).expect("read cache marker"),
-        b"keep",
-        "cache hit must not replace generation contents"
     );
     assert!(
         !valid_dir.0.join("release.json").exists(),

@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use zerodeck_platform::LayoutError;
 
@@ -15,6 +16,174 @@ use crate::{ReleaseIdentity, UpdateError, UpdateState};
 const GENERATIONS_DIR: &str = "generations";
 const CURRENT_FILE: &str = "current";
 const MAINTENANCE_LOCK_FILE: &str = "maintenance.lock";
+const INTEGRITY_SCHEMA: u32 = 1;
+
+/// Result of comparing a generation's content with its authenticated inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityState {
+    /// Content matches an inventory generated from an authenticated archive.
+    Verified,
+    /// The generation predates inventories; its layout/identity is valid but content is unproven.
+    LegacyUnverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IntegrityKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IntegrityEntry {
+    path: String,
+    kind: IntegrityKind,
+    size: u64,
+    #[serde(default)]
+    mode: u32,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GenerationIntegrity {
+    schema: u32,
+    generation: GenerationId,
+    version: String,
+    build_id: String,
+    entries: Vec<IntegrityEntry>,
+}
+
+impl GenerationIntegrity {
+    pub(crate) fn from_tree(generation: &GenerationId, tree: &Path) -> Result<Self, UpdateError> {
+        let manifest = tree.join("release.json");
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).map_err(|source| UpdateError::Io {
+                path: manifest.clone(),
+                source,
+            })?)?;
+        let version = document
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                UpdateError::InvalidReleaseManifest("release.json has no version".to_owned())
+            })?
+            .to_owned();
+        let build_id = document
+            .get("build_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                UpdateError::InvalidReleaseManifest("release.json has no build_id".to_owned())
+            })?
+            .to_owned();
+        let mut entries = Vec::new();
+        collect_integrity_entries(tree, Path::new(""), &mut entries).map_err(|reason| {
+            UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason,
+            }
+        })?;
+        Ok(Self {
+            schema: INTEGRITY_SCHEMA,
+            generation: generation.clone(),
+            version,
+            build_id,
+            entries,
+        })
+    }
+
+    fn verify_tree(&self, tree: &Path) -> Result<(), String> {
+        let mut actual = Vec::new();
+        collect_integrity_entries(tree, Path::new(""), &mut actual)?;
+        if actual.len() != self.entries.len() {
+            return Err(format!(
+                "entry count differs: expected {}, found {}",
+                self.entries.len(),
+                actual.len()
+            ));
+        }
+        for (expected, found) in self.entries.iter().zip(&actual) {
+            if expected.path != found.path || expected.kind != found.kind {
+                return Err(format!(
+                    "entry mismatch: expected {} {:?}, found {} {:?}",
+                    expected.path, expected.kind, found.path, found.kind
+                ));
+            }
+            if expected.size != found.size
+                || (expected.kind == IntegrityKind::File
+                    && (expected.mode != found.mode || expected.sha256 != found.sha256))
+            {
+                return Err(format!(
+                    "content or permissions changed for `{}`",
+                    expected.path
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect_integrity_entries(
+    tree: &Path,
+    relative: &Path,
+    entries: &mut Vec<IntegrityEntry>,
+) -> Result<(), String> {
+    let directory = tree.join(relative);
+    let mut children: Vec<_> = fs::read_dir(&directory)
+        .map_err(|error| format!("cannot read `{}`: {error}", directory.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("cannot read `{}`: {error}", directory.display()))?;
+    children.sort();
+    for path in children {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("non-UTF-8 entry under `{}`", directory.display()))?;
+        let child_relative = relative.join(name);
+        let display = child_relative.to_string_lossy().replace('\\', "/");
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("cannot inspect `{}`: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("generation contains symlink `{display}`"));
+        }
+        if metadata.is_dir() {
+            entries.push(IntegrityEntry {
+                path: display,
+                kind: IntegrityKind::Directory,
+                size: 0,
+                mode: 0,
+                sha256: None,
+            });
+            collect_integrity_entries(tree, &child_relative, entries)?;
+        } else if metadata.is_file() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut file =
+                File::open(&path).map_err(|error| format!("cannot open `{display}`: {error}"))?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0_u8; 64 * 1024];
+            loop {
+                let read = file
+                    .read(&mut buffer)
+                    .map_err(|error| format!("cannot hash `{display}`: {error}"))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            entries.push(IntegrityEntry {
+                path: display,
+                kind: IntegrityKind::File,
+                size: metadata.len(),
+                mode: metadata.permissions().mode() & 0o777,
+                sha256: Some(hex::encode(hasher.finalize())),
+            });
+        } else {
+            return Err(format!("generation contains special file `{display}`"));
+        }
+    }
+    Ok(())
+}
 
 /// A validated lowercase SHA-256 generation digest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -318,6 +487,142 @@ impl GenerationStore {
         })
     }
 
+    /// Returns the root-owned integrity inventory path for `generation`.
+    #[must_use]
+    pub fn integrity_path(&self, generation: &GenerationId) -> PathBuf {
+        self.root
+            .join("state")
+            .join("integrity")
+            .join(format!("{}.json", generation.as_str()))
+    }
+
+    /// Compares a generation with its authenticated inventory.
+    ///
+    /// A missing inventory is reported as [`IntegrityState::LegacyUnverified`] instead of
+    /// treating current files as authoritative. Corrupt inventories and content mismatches fail.
+    pub fn verify_integrity(
+        &self,
+        generation: &GenerationId,
+    ) -> Result<(GenerationLayout, IntegrityState), UpdateError> {
+        let layout = self.verify_generation(generation)?;
+        let path = self.integrity_path(generation);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok((layout, IntegrityState::LegacyUnverified));
+            }
+            Err(source) => return Err(UpdateError::Io { path, source }),
+        };
+        let integrity: GenerationIntegrity =
+            serde_json::from_slice(&bytes).map_err(|error| UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason: format!("invalid inventory: {error}"),
+            })?;
+        if integrity.schema != INTEGRITY_SCHEMA || integrity.generation != *generation {
+            return Err(UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason: "inventory schema or generation binding is invalid".to_owned(),
+            });
+        }
+        if integrity.version != layout.release().version().to_string()
+            || integrity.build_id != layout.release().build_id()
+        {
+            return Err(UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason: "inventory identity differs from release.json".to_owned(),
+            });
+        }
+        integrity
+            .verify_tree(layout.root())
+            .map_err(|reason| UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason,
+            })?;
+        Ok((layout, IntegrityState::Verified))
+    }
+
+    /// Requires an authenticated inventory and verifies the complete generation content.
+    pub fn verify_integrity_required(
+        &self,
+        generation: &GenerationId,
+    ) -> Result<GenerationLayout, UpdateError> {
+        let (layout, state) = self.verify_integrity(generation)?;
+        if state != IntegrityState::Verified {
+            return Err(UpdateError::IntegrityUnverified(generation.clone()));
+        }
+        Ok(layout)
+    }
+
+    pub(crate) fn prepare_integrity(
+        generation: &GenerationId,
+        tree: &Path,
+    ) -> Result<GenerationIntegrity, UpdateError> {
+        GenerationIntegrity::from_tree(generation, tree)
+    }
+
+    /// Records an inventory for a tree the caller has already authenticated.
+    ///
+    /// Production installers call this only with extracted verified archives. It is hidden to keep
+    /// that trust boundary explicit while lifecycle integration tests can certify fixtures.
+    #[doc(hidden)]
+    pub fn record_authenticated_tree(
+        &self,
+        generation: &GenerationId,
+        tree: &Path,
+    ) -> Result<(), UpdateError> {
+        let integrity = Self::prepare_integrity(generation, tree)?;
+        self.write_integrity(generation, &integrity)
+    }
+
+    pub(crate) fn write_integrity(
+        &self,
+        generation: &GenerationId,
+        integrity: &GenerationIntegrity,
+    ) -> Result<(), UpdateError> {
+        if integrity.generation != *generation {
+            return Err(UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason: "inventory was generated for another generation".to_owned(),
+            });
+        }
+        let path = self.integrity_path(generation);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(integrity)?;
+        bytes.push(b'\n');
+        zerodeck_platform::atomic_write_mode(&path, &bytes, 0o600)?;
+        if let Some(parent) = path.parent() {
+            sync_directory(parent).map_err(|source| UpdateError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_tree_matches(
+        generation: &GenerationId,
+        tree: &Path,
+        integrity: &GenerationIntegrity,
+    ) -> Result<(), UpdateError> {
+        if integrity.generation != *generation {
+            return Err(UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason: "inventory was generated for another generation".to_owned(),
+            });
+        }
+        integrity
+            .verify_tree(tree)
+            .map_err(|reason| UpdateError::IntegrityMismatch {
+                generation: generation.clone(),
+                reason,
+            })
+    }
+
     /// Removes a generation directory without ever leaving a half-deleted tree under its name.
     ///
     /// The directory is renamed to `.trash-<uuid>` first (atomic), so a crash during the recursive
@@ -545,7 +850,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{GenerationId, GenerationStore};
+    use super::{GenerationId, GenerationStore, IntegrityState};
     use crate::{PendingTransaction, TransactionPhase, UpdateError, UpdateState};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -633,6 +938,77 @@ mod tests {
             .verify_generation(&generation)
             .expect_err("an incomplete layout must fail");
         assert!(matches!(error, UpdateError::CorruptGeneration(id) if id == generation));
+    }
+
+    fn write_valid_generation(root: &std::path::Path) {
+        fs::create_dir_all(root.join("bin")).expect("create bin");
+        fs::create_dir_all(root.join("python")).expect("create python");
+        fs::create_dir_all(root.join("frontend")).expect("create frontend");
+        let binary = root.join("bin/zerodeckd");
+        fs::write(&binary, b"#!/bin/sh\n").expect("write binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+                .expect("make binary executable");
+        }
+        fs::write(root.join("frontend/index.js"), b"console.log('ok');\n").expect("frontend");
+        fs::write(
+            root.join("release.json"),
+            br#"{"schema":1,"build_id":"build-a","version":"1.2.3"}"#,
+        )
+        .expect("write manifest");
+    }
+
+    #[test]
+    fn integrity_inventory_detects_changed_missing_and_unexpected_files() {
+        let dir = TestDir::new("integrity");
+        let store = GenerationStore::new(&dir.0).expect("open generation store");
+        let generation = generation_id('a');
+        let root = store.generation_dir(&generation);
+        write_valid_generation(&root);
+        let integrity = GenerationStore::prepare_integrity(&generation, &root).expect("inventory");
+        store
+            .write_integrity(&generation, &integrity)
+            .expect("write inventory");
+        assert_eq!(
+            store.verify_integrity(&generation).expect("verified").1,
+            IntegrityState::Verified
+        );
+
+        fs::write(root.join("frontend/index.js"), b"changed\n").expect("tamper");
+        let error = store
+            .verify_integrity(&generation)
+            .expect_err("modified content must fail");
+        assert!(matches!(error, UpdateError::IntegrityMismatch { .. }));
+        assert!(store.verify_integrity_required(&generation).is_err());
+
+        fs::write(root.join("frontend/index.js"), b"console.log('ok');\n").expect("restore");
+        fs::write(root.join("frontend/unexpected.js"), b"extra\n").expect("unexpected file");
+        assert!(store.verify_integrity(&generation).is_err());
+        fs::remove_file(root.join("frontend/unexpected.js")).expect("remove unexpected");
+        fs::remove_file(root.join("frontend/index.js")).expect("remove expected");
+        assert!(store.verify_integrity(&generation).is_err());
+        fs::write(root.join("frontend/index.js"), b"console.log('ok');\n").expect("restore");
+        fs::write(store.integrity_path(&generation), b"not json").expect("corrupt inventory");
+        assert!(store.verify_integrity(&generation).is_err());
+    }
+
+    #[test]
+    fn legacy_generation_without_inventory_is_explicitly_unverified() {
+        let dir = TestDir::new("legacy-integrity");
+        let store = GenerationStore::new(&dir.0).expect("open generation store");
+        let generation = generation_id('a');
+        let root = store.generation_dir(&generation);
+        write_valid_generation(&root);
+        let (_, state) = store
+            .verify_integrity(&generation)
+            .expect("structural legacy");
+        assert_eq!(state, IntegrityState::LegacyUnverified);
+        let error = store
+            .verify_integrity_required(&generation)
+            .expect_err("missing inventory cannot prove integrity");
+        assert!(matches!(error, UpdateError::IntegrityUnverified(id) if id == generation));
     }
 
     #[test]

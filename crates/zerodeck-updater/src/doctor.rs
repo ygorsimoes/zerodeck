@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use crate::{GenerationStore, StateStore};
+use crate::{GenerationStore, IntegrityState, StateStore};
 
 const HEALTH_PATH: &str = "/healthz";
 const READY_PATH: &str = "/readyz";
@@ -219,6 +219,9 @@ pub async fn run_doctor(options: DoctorOptions) -> DoctorReport {
 
     if let Some(generation) = &active {
         checks.push(check_generation_files(&options.root, generation));
+        if let Ok(store) = &store {
+            checks.push(check_generation_integrity(store, generation));
+        }
     }
     checks.extend(check_update_state(&options.root, active.as_ref()));
     checks.push(check_plugin_leftovers(&options.plugins_dir));
@@ -297,6 +300,24 @@ fn check_environment(home: &Path) -> Check {
         check.with_code("marker_invalid")
     } else {
         check
+    }
+}
+
+fn check_generation_integrity(store: &GenerationStore, generation: &crate::GenerationId) -> Check {
+    match store.verify_integrity(generation) {
+        Ok((_, IntegrityState::Verified)) => Check::new(
+            "generation integrity",
+            CheckStatus::Ok,
+            "content matches authenticated inventory",
+        ),
+        Ok((_, IntegrityState::LegacyUnverified)) => Check::new(
+            "generation integrity",
+            CheckStatus::Warn,
+            "legacy generation has no authenticated integrity inventory; content is not proven",
+        )
+        .with_code("integrity_unverified"),
+        Err(error) => Check::new("generation integrity", CheckStatus::Fail, error.to_string())
+            .with_code("integrity_mismatch"),
     }
 }
 
@@ -906,7 +927,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("python/zerodeck_py_host")).expect("python");
         std::fs::write(
             dir.join("release.json"),
-            r#"{"version":"0.1.1","build_id":"b"}"#,
+            r#"{"schema":1,"version":"0.1.1","build_id":"b"}"#,
         )
         .expect("release.json");
         {

@@ -1,12 +1,12 @@
 //! Bounded desktop installation reports. Never copy command lines, URLs or child output.
 use crate::UpdateError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Sanitized terminal result of one installation attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallResult {
     /// Installation completed or the verified no-op path succeeded.

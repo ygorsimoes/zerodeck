@@ -34,9 +34,10 @@ Open Konsole (Desktop Mode) as your normal desktop user and run:
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
 ```
 
-The script verifies and runs the pinned Rust installer from the release, shows the verified plan,
-asks for your confirmation and requests `sudo` only for the host transaction. Extra flags go after
-`bash -s --`:
+The script verifies and runs the pinned Rust installer from the release. The installer requests
+elevation once, then the elevated helper verifies the signed plan, downloads and checks the
+archives, shows the plan, asks for your confirmation and performs the host transaction with the
+recovery journal. Extra flags go after `bash -s --`:
 
 ```bash
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
@@ -55,10 +56,11 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/insta
    and a `~/.local/bin/zerodeck` link for the installing user; use it from Konsole for status,
    upgrades, channel changes and diagnostics.
 
-The installer verifies the signed install manifest and both archives before it changes anything. It
-downloads as your user and only calls `sudo` for the host transaction. A failed install keeps the
-previous generation selectable and restores every journaled controller/unit/config path before it
-returns the error.
+The elevated helper verifies the signed install manifest and both archives before it changes
+anything, and the host transaction preflights root and temporary peak storage first. A failed
+install keeps the previous generation selectable and restores every journaled
+controller/unit/config path before it returns the error; the desktop report records the stage,
+stable error code, target identity, warnings and recovery requirement when one is reported.
 
 ### Stable can lag the newest release
 

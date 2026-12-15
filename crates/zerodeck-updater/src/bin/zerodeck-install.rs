@@ -8,10 +8,11 @@
 
 use std::fs;
 use std::io::IsTerminal as _;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zerodeck_updater::install_log::{InstallResult, ReportDetails};
 use zerodeck_updater::{
@@ -20,6 +21,7 @@ use zerodeck_updater::{
 
 use clap::{Parser, Subcommand};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use zerodeck_updater::{
     Channel, HostInstallOptions, InstallManifest, InstallPlan, UpdateError, install_host,
     plan_exact_install, plan_install, verify_exact_descriptor_files, verify_install_manifest_files,
@@ -133,6 +135,8 @@ enum Command {
         allow_http: bool,
         #[arg(long, hide = true)]
         no_sudo: bool,
+        #[arg(long, hide = true)]
+        report_to_stderr: bool,
     },
     /// Install the host transaction (controller, units, recovery binary and one generation).
     Host {
@@ -176,17 +180,93 @@ enum Command {
 }
 
 fn main() {
-    if let Err(error) = run(Cli::parse()) {
-        let mapped = map_install_error(&error);
-        eprintln!(
-            "zerodeck-install: {} ({}, {})",
-            mapped.title, mapped.stage, mapped.code
-        );
-        if !mapped.detail.is_empty() && mapped.detail != mapped.title {
-            eprintln!("  detail: {}", mapped.detail);
+    if let Err(failure) = run(Cli::parse()) {
+        match failure {
+            InstallFailure::Error(error) => {
+                let mapped = map_install_error(&error);
+                print_mapped_error(&mapped);
+            }
+            // The child helper prints its mapped error and the parent forwards it.
+            InstallFailure::Reported => {}
         }
-        eprintln!("  next: {}", mapped.next_step);
         std::process::exit(1);
+    }
+}
+
+fn print_mapped_error(mapped: &MappedInstallError) {
+    eprintln!(
+        "zerodeck-install: {} ({}, {})",
+        mapped.title, mapped.stage, mapped.code
+    );
+    if !mapped.detail.is_empty() && mapped.detail != mapped.title {
+        eprintln!("  detail: {}", mapped.detail);
+    }
+    eprintln!("  next: {}", mapped.next_step);
+}
+
+enum InstallFailure {
+    Error(UpdateError),
+    Reported,
+}
+
+impl From<UpdateError> for InstallFailure {
+    fn from(error: UpdateError) -> Self {
+        Self::Error(error)
+    }
+}
+
+const REPORT_SENTINEL: &str = "ZERODECK_INSTALL_REPORT ";
+const MAX_REPORT_LINE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Default)]
+struct ReportState {
+    version: Option<String>,
+    build_id: Option<String>,
+    generation: Option<String>,
+    recovery_result: Option<String>,
+    previous_service_ready: Option<bool>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChildReport {
+    result: InstallResult,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    build_id: Option<String>,
+    #[serde(default)]
+    generation: Option<String>,
+    #[serde(default)]
+    recovery_result: Option<String>,
+    #[serde(default)]
+    previous_service_ready: Option<bool>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+impl ChildReport {
+    fn with_state(
+        result: InstallResult,
+        stage: &str,
+        error_code: Option<&str>,
+        details: &ReportState,
+    ) -> Self {
+        Self {
+            result,
+            stage: Some(stage.to_owned()),
+            error_code: error_code.map(str::to_owned),
+            version: details.version.clone(),
+            build_id: details.build_id.clone(),
+            generation: details.generation.clone(),
+            recovery_result: details.recovery_result.clone(),
+            previous_service_ready: details.previous_service_ready,
+            warnings: details.warnings.clone(),
+        }
     }
 }
 
@@ -259,22 +339,6 @@ fn map_install_error(error: &UpdateError) -> MappedInstallError {
             next_step: "Do not use the modified files; rerun install or run `zerodeck repair --check`.",
         };
     }
-    if matches!(
-        error,
-        UpdateError::ServiceNotRunning(_)
-            | UpdateError::ServiceNotRestarted(_)
-            | UpdateError::ActivationFailed(_)
-    ) || lower.contains("readiness")
-        || lower.contains("daemon")
-    {
-        return MappedInstallError {
-            stage: "daemon_readiness",
-            code: "DAEMON_READINESS_FAILED".into(),
-            title: "The daemon did not become ready with the expected build.".into(),
-            detail,
-            next_step: "Inspect `zerodeck logs` or `zerodeck doctor`, then retry or run `zerodeck repair`.",
-        };
-    }
     if lower.contains("cancelled") {
         return MappedInstallError {
             stage: "confirmation",
@@ -293,7 +357,11 @@ fn map_install_error(error: &UpdateError) -> MappedInstallError {
             next_step: "Free space on the target and temporary filesystems, then retry. Managed files were not changed.",
         };
     }
-    if lower.contains("preview") {
+    if matches!(
+        error,
+        UpdateError::PreviewRejected(_) | UpdateError::PreviewActive
+    ) || lower.contains("preview")
+    {
         return MappedInstallError {
             stage: "preview",
             code: "PREVIEW_REJECTED".into(),
@@ -302,7 +370,24 @@ fn map_install_error(error: &UpdateError) -> MappedInstallError {
             next_step: "Ensure the official baseline is installed with a provisioned preview keyring, then rerun with a current authorized preview.",
         };
     }
-    if lower.contains("signature")
+    if matches!(
+        error,
+        UpdateError::ServiceNotRunning(_)
+            | UpdateError::ServiceNotRestarted(_)
+            | UpdateError::ActivationFailed(_)
+    ) || lower.contains("readiness")
+        || lower.contains("daemon did not become ready")
+    {
+        return MappedInstallError {
+            stage: "daemon_readiness",
+            code: "DAEMON_READINESS_FAILED".into(),
+            title: "The daemon did not become ready with the expected build.".into(),
+            detail,
+            next_step: "Inspect `zerodeck logs` or `zerodeck doctor`, then retry or run `zerodeck repair`.",
+        };
+    }
+    if matches!(error, UpdateError::StaleRequest { .. })
+        || lower.contains("signature")
         || lower.contains("metadata")
         || lower.contains("trust")
         || lower.contains("plan expired")
@@ -362,7 +447,7 @@ fn mib(bytes: u64) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run(cli: Cli) -> Result<(), UpdateError> {
+fn run(cli: Cli) -> Result<(), InstallFailure> {
     match cli.command {
         Command::Verify {
             manifest,
@@ -374,7 +459,8 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
         } => {
             let channel = parse_channel(&channel)?;
             let manifest = verify(&manifest, &signature, &keys, channel, min_sequence)?;
-            print_manifest(&manifest, json)
+            print_manifest(&manifest, json)?;
+            Ok(())
         }
         Command::Plan {
             manifest,
@@ -402,7 +488,8 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
                 min_sequence,
                 now(),
             )?;
-            print_plan(&plan, json)
+            print_plan(&plan, json)?;
+            Ok(())
         }
         Command::Install {
             channel,
@@ -430,6 +517,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             systemctl,
             allow_http,
             no_sudo,
+            report_to_stderr,
         } => install(&InstallOptions {
             quiet,
             verbose,
@@ -454,6 +542,7 @@ fn run(cli: Cli) -> Result<(), UpdateError> {
             systemctl,
             allow_http,
             no_sudo,
+            report_to_stderr,
         }),
         Command::Host {
             package,
@@ -529,31 +618,29 @@ struct InstallOptions {
     systemctl: PathBuf,
     allow_http: bool,
     no_sudo: bool,
+    report_to_stderr: bool,
 }
 
 #[allow(clippy::too_many_lines)]
-fn install(options: &InstallOptions) -> Result<(), UpdateError> {
+fn install(options: &InstallOptions) -> Result<(), InstallFailure> {
     if options.version.is_some() && options.pr.is_some() {
-        return Err(UpdateError::InstallRejected(
-            "choose --version or --pr, not both".to_owned(),
-        ));
+        return Err(
+            UpdateError::InstallRejected("choose --version or --pr, not both".to_owned()).into(),
+        );
     }
     if options.full && options.pr.is_none() {
-        return Err(UpdateError::InstallRejected(
-            "--full requires --pr".to_owned(),
-        ));
+        return Err(UpdateError::InstallRejected("--full requires --pr".to_owned()).into());
     }
     let channel = parse_channel(&options.channel)?;
     let metadata = options.metadata_url.trim_end_matches('/');
     if !metadata.starts_with("https://") && !metadata.starts_with("http://") {
-        return Err(UpdateError::InstallRejected(
-            "metadata URL must be http(s)".to_owned(),
-        ));
+        return Err(UpdateError::InstallRejected("metadata URL must be http(s)".to_owned()).into());
     }
     if !options.allow_http && !metadata.starts_with("https://") {
         return Err(UpdateError::InstallRejected(
             "HTTPS is required unless --allow-http is passed for a local test".to_owned(),
-        ));
+        )
+        .into());
     }
     for endpoint in [metadata, &options.targets_url] {
         let parsed = url::Url::parse(endpoint).map_err(|_| reject("invalid repository URL"))?;
@@ -564,14 +651,14 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
             || endpoint.chars().any(char::is_whitespace)
             || !matches!(parsed.scheme(), "http" | "https")
         {
-            return Err(reject("invalid repository URL"));
+            return Err(reject("invalid repository URL").into());
         }
     }
     if !options.allow_http && !options.targets_url.starts_with("https://") {
-        return Err(reject("HTTPS required for assets"));
+        return Err(reject("HTTPS required for assets").into());
     }
     if options.pr == Some(0) || (options.pr.is_some() && options.force_reinstall) {
-        return Err(reject("invalid preview request"));
+        return Err(reject("invalid preview request").into());
     }
     if !options.no_sudo
         && zerodeck_platform::current_process_identity().euid != 0
@@ -584,41 +671,26 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
                 "Requesting elevation and continuing as administrator...",
             );
         }
-        let result = authorize(options);
+        let outcome = authorize(options);
+        let report = outcome
+            .report
+            .clone()
+            .unwrap_or_else(|| fallback_child_report(outcome.failed));
         if !options.check {
-            let mapped = result.as_ref().err().map(map_install_error);
-            let (result_kind, stage, error_code) = if let Ok(()) = &result {
-                (InstallResult::Success, "complete", None)
-            } else {
-                let mapped = mapped.as_ref().expect("error was mapped");
-                (
-                    InstallResult::Failure,
-                    mapped.stage,
-                    Some(mapped.code.as_str()),
-                )
-            };
-            let details = ReportDetails {
-                stage: Some(stage),
-                error_code,
-                version: options.version.as_deref(),
-                warnings: Vec::new(),
-                ..ReportDetails::default()
-            };
-            match zerodeck_updater::install_log::record(
-                install_operation(options),
-                result_kind,
-                start.elapsed(),
-                &details,
-            ) {
-                Ok(_) if options.quiet => (),
-                Ok(path) => eprintln!("Installation report: {}", path.display()),
-                Err(error) => eprintln!("Could not save installation report: {error}"),
-            }
-            if result.is_ok() {
+            record_child_report(options, &report, start.elapsed());
+            if !outcome.failed {
                 desktop_path_hint(options);
             }
         }
-        return result;
+        if outcome.failed {
+            if outcome.sentinel {
+                return Err(InstallFailure::Reported);
+            }
+            return Err(InstallFailure::Error(outcome.error.unwrap_or_else(|| {
+                reject("authorized installation did not complete")
+            })));
+        }
+        return Ok(());
     }
     let work = std::env::temp_dir().join(format!("zerodeck-install-{}", uuid::Uuid::new_v4()));
     fs::DirBuilder::new()
@@ -644,52 +716,109 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
     let mut pinned = options.clone();
     pinned.keys = work.join("keys.json");
     let started = std::time::Instant::now();
+    let mut details = ReportState::default();
     let result = fs::copy(&source_keys, &pinned.keys)
         .map(|_| ())
         .map_err(|source| UpdateError::Io {
             path: options.keys.clone(),
             source,
         })
-        .and_then(|()| install_inner(&pinned, channel, metadata, &work));
-    let mut warnings = Vec::new();
+        .and_then(|()| install_inner(&pinned, channel, metadata, &work, &mut details));
     if let Err(cause) = fs::remove_dir_all(&work) {
         let warning = format!("installer temporary cleanup failed: {cause}");
         eprintln!("{warning}");
-        warnings.push(warning);
+        details.warnings.push(warning);
     }
-    if !options.check && zerodeck_platform::current_process_identity().euid != 0 {
-        let mapped = result.as_ref().err().map(map_install_error);
-        let (result_kind, stage, error_code) = match &result {
-            Ok(true) => (InstallResult::Noop, "complete", None),
-            Ok(false) => (InstallResult::Success, "complete", None),
-            Err(_) => {
-                let mapped = mapped.as_ref().expect("error was mapped");
-                (
-                    InstallResult::Failure,
-                    mapped.stage,
-                    Some(mapped.code.as_str()),
-                )
-            }
-        };
-        let details = ReportDetails {
-            stage: Some(stage),
-            error_code,
-            version: options.version.as_deref(),
-            warnings,
-            ..ReportDetails::default()
-        };
-        match zerodeck_updater::install_log::record(
-            install_operation(options),
-            result_kind,
-            started.elapsed(),
-            &details,
-        ) {
-            Ok(_) if options.quiet => (),
-            Ok(path) => eprintln!("Installation report: {}", path.display()),
-            Err(error) => eprintln!("Could not save installation report: {error}"),
+    if let Err(error) = &result
+        && error.to_string().contains("recovery required")
+    {
+        details.recovery_result = Some("required".to_owned());
+    }
+    let (result_kind, failure_stage, failure_code) = classify_result(&result);
+    let report = ChildReport::with_state(
+        result_kind,
+        failure_stage,
+        failure_code.as_deref(),
+        &details,
+    );
+    if options.report_to_stderr {
+        emit_child_report(&report);
+    } else if !options.check && zerodeck_platform::current_process_identity().euid != 0 {
+        record_child_report(options, &report, started.elapsed());
+    }
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => Err(InstallFailure::Error(error)),
+    }
+}
+
+fn classify_result(
+    result: &Result<bool, UpdateError>,
+) -> (InstallResult, &'static str, Option<String>) {
+    match result {
+        Ok(true) => (InstallResult::Noop, "complete", None),
+        Ok(false) => (InstallResult::Success, "complete", None),
+        Err(error) => {
+            let mapped = map_install_error(error);
+            let kind = if mapped.code == "CANCELLED" {
+                InstallResult::Cancelled
+            } else {
+                InstallResult::Failure
+            };
+            (kind, mapped.stage, Some(mapped.code))
         }
     }
-    result.map(|_| ())
+}
+
+fn truncate_report_field(value: Option<&str>) -> Option<String> {
+    value.map(|value| value.chars().take(400).collect::<String>())
+}
+
+fn emit_child_report(report: &ChildReport) {
+    let bounded = ChildReport {
+        result: report.result,
+        stage: truncate_report_field(report.stage.as_deref()),
+        error_code: truncate_report_field(report.error_code.as_deref()),
+        version: truncate_report_field(report.version.as_deref()),
+        build_id: truncate_report_field(report.build_id.as_deref()),
+        generation: truncate_report_field(report.generation.as_deref()),
+        recovery_result: truncate_report_field(report.recovery_result.as_deref()),
+        previous_service_ready: report.previous_service_ready,
+        warnings: report
+            .warnings
+            .iter()
+            .take(10)
+            .map(|warning| warning.chars().take(400).collect())
+            .collect(),
+    };
+    if let Ok(json) = serde_json::to_string(&bounded)
+        && json.len() <= MAX_REPORT_LINE_BYTES
+    {
+        eprintln!("{REPORT_SENTINEL}{json}");
+    }
+}
+
+fn record_child_report(options: &InstallOptions, report: &ChildReport, elapsed: Duration) {
+    let details = ReportDetails {
+        stage: report.stage.as_deref(),
+        error_code: report.error_code.as_deref(),
+        version: report.version.as_deref().or(options.version.as_deref()),
+        build_id: report.build_id.as_deref(),
+        generation: report.generation.as_deref(),
+        recovery_result: report.recovery_result.as_deref(),
+        previous_service_ready: report.previous_service_ready,
+        warnings: report.warnings.clone(),
+    };
+    match zerodeck_updater::install_log::record(
+        install_operation(options),
+        report.result,
+        elapsed,
+        &details,
+    ) {
+        Ok(_) if options.quiet => (),
+        Ok(path) => eprintln!("Installation report: {}", path.display()),
+        Err(error) => eprintln!("Could not save installation report: {error}"),
+    }
 }
 
 fn install_operation(options: &InstallOptions) -> &'static str {
@@ -710,9 +839,10 @@ fn install_inner(
     channel: Channel,
     metadata: &str,
     work: &Path,
+    report: &mut ReportState,
 ) -> Result<bool, UpdateError> {
     if let Some(version) = &options.version {
-        return install_exact(options, channel, metadata, work, version);
+        return install_exact(options, channel, metadata, work, version, report);
     }
     if options.force_reinstall
         && let Some(installed) = installed_version(&options.root)?
@@ -721,7 +851,14 @@ fn install_inner(
         // instead of silently following the channel to a newer release.
         let mut exact = options.clone();
         exact.version = Some(format!("v{installed}"));
-        return install_exact(&exact, channel, metadata, work, &format!("v{installed}"));
+        return install_exact(
+            &exact,
+            channel,
+            metadata,
+            work,
+            &format!("v{installed}"),
+            report,
+        );
     }
     if let Some(pr) = options.pr {
         let mut baseline = options.clone();
@@ -729,9 +866,10 @@ fn install_inner(
         baseline.pr = None;
         baseline.full = false;
         eprintln!("Requested PR #{pr}: the official baseline is a separate transaction");
-        let _ = install_channel(&baseline, channel, metadata, work)?;
+        let _ = install_channel(&baseline, channel, metadata, work, report)?;
         if options.check {
             let preview = preview_plan(options, pr, work)?;
+            record_preview_target(report, &preview);
             println!(
                 "plan: after the official baseline ({}), switch to the approved preview for PR #{pr}{} ({})",
                 preview.version,
@@ -748,6 +886,7 @@ fn install_inner(
             .map(|(id, _)| id)
             .ok_or_else(|| reject("official baseline did not leave an installed generation"))?;
         let preview = preview_plan(options, pr, work)?;
+        record_preview_target(report, &preview);
         confirm_preview(options, pr, &baseline_generation, &preview)?;
         switch_preview(
             options,
@@ -757,7 +896,13 @@ fn install_inner(
         )?;
         return Ok(false);
     }
-    install_channel(options, channel, metadata, work)
+    install_channel(options, channel, metadata, work, report)
+}
+
+fn record_preview_target(report: &mut ReportState, preview: &PreviewPlan) {
+    report.version = Some(preview.version.clone());
+    report.build_id = Some(preview.build_id.clone());
+    report.generation = Some(preview.managed_digest.clone());
 }
 
 // Publication can advance between requests. Retry the complete pair once and
@@ -788,6 +933,7 @@ fn install_channel(
     channel: Channel,
     metadata: &str,
     work: &Path,
+    report: &mut ReportState,
 ) -> Result<bool, UpdateError> {
     let manifest_name = format!("{}-install.json", channel.as_str());
     let manifest_path = work.join(&manifest_name);
@@ -820,6 +966,7 @@ fn install_channel(
         manifest.sequence,
         manifest.expires,
         observed.as_ref(),
+        report,
     )
 }
 
@@ -835,7 +982,11 @@ fn apply_plan(
     sequence: u64,
     expires: u64,
     observed: Option<&(GenerationId, ReleaseIdentity)>,
+    report: &mut ReportState,
 ) -> Result<bool, UpdateError> {
+    report.version = Some(plan.version.to_string());
+    report.build_id = Some(plan.build_id.clone());
+    report.generation = Some(plan.managed.digest.clone());
     let trust_store = TrustStateStore::new(options.root.join("state/trust.json"));
     let mut trust = installer_trust(trust_store.path())?;
     if (if options.version.is_some() {
@@ -927,7 +1078,7 @@ fn apply_plan(
             plan.required_disk_bytes
         )));
     }
-    if free_bytes(work)? < plan.download_bytes.saturating_mul(2) {
+    if free_bytes(work)? < plan.download_bytes {
         return Err(reject(
             "insufficient temporary space for downloads and protected copies",
         ));
@@ -1026,7 +1177,7 @@ fn apply_plan(
         options,
         "Installing managed files and waiting for the daemon to become ready...",
     );
-    zerodeck_updater::install_host_checked(
+    let outcome = zerodeck_updater::install_host_checked(
         &host,
         options.force_reinstall,
         |store, root| {
@@ -1076,6 +1227,8 @@ fn apply_plan(
             Ok(())
         },
     )?;
+    report.generation = Some(outcome.generation.to_string());
+    report.warnings.extend(outcome.warnings);
     if !options.quiet {
         println!(
             "Installed {} (daemon confirmed; Steam integration pending validation)",
@@ -1141,6 +1294,7 @@ fn install_exact(
     metadata: &str,
     work: &Path,
     version: &str,
+    report: &mut ReportState,
 ) -> Result<bool, UpdateError> {
     let tag = if version.starts_with('v') {
         version.to_owned()
@@ -1187,6 +1341,7 @@ fn install_exact(
         descriptor.sequence,
         descriptor.expires,
         observed.as_ref(),
+        report,
     )
 }
 
@@ -1411,7 +1566,55 @@ fn desktop_path_hint(options: &InstallOptions) {
     }
 }
 
-fn authorize(options: &InstallOptions) -> Result<(), UpdateError> {
+struct AuthorizationOutcome {
+    report: Option<ChildReport>,
+    sentinel: bool,
+    failed: bool,
+    error: Option<UpdateError>,
+}
+
+fn capture_child_report(stderr: impl std::io::Read) -> Option<ChildReport> {
+    let mut reader = BufReader::new(stderr);
+    let mut report = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if let Some(payload) = trimmed.strip_prefix(REPORT_SENTINEL) {
+                    if let Ok(parsed) = serde_json::from_str::<ChildReport>(payload) {
+                        report = Some(parsed);
+                    }
+                } else {
+                    eprintln!("{trimmed}");
+                }
+            }
+        }
+    }
+    report
+}
+
+fn fallback_child_report(failed: bool) -> ChildReport {
+    ChildReport {
+        result: if failed {
+            InstallResult::Failure
+        } else {
+            InstallResult::Success
+        },
+        stage: Some(if failed { "authorization" } else { "complete" }.to_owned()),
+        error_code: failed.then(|| "AUTHORIZATION_FAILED".to_owned()),
+        version: None,
+        build_id: None,
+        generation: None,
+        recovery_result: None,
+        previous_service_ready: None,
+        warnings: Vec::new(),
+    }
+}
+
+fn authorize(options: &InstallOptions) -> AuthorizationOutcome {
     let script = r#"
 set -eu
 dir=$(mktemp -d /run/zerodeck-install.XXXXXX)
@@ -1426,27 +1629,90 @@ export ZERODECK_PROTECTED_INSTALL_KEYS="$dir/keys"
 shift 6
 "$dir/helper" "$@"
 "#;
-    let status = ProcessCommand::new("sudo")
+    let helper_digest = match sha256_file(Path::new("/proc/self/exe")) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return AuthorizationOutcome {
+                report: Some(fallback_child_report(true)),
+                sentinel: false,
+                failed: true,
+                error: Some(error),
+            };
+        }
+    };
+    let keys_digest = match sha256_file(&options.keys) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return AuthorizationOutcome {
+                report: Some(fallback_child_report(true)),
+                sentinel: false,
+                failed: true,
+                error: Some(error),
+            };
+        }
+    };
+    let mut command = ProcessCommand::new("sudo");
+    command
         .args(["--", "/bin/sh", "-c", script, "zerodeck"])
         .arg(format!("/proc/{}/exe", std::process::id()))
-        .arg(sha256_file(Path::new("/proc/self/exe"))?)
+        .arg(helper_digest)
         .arg(&options.metadata_url)
         .arg(&options.targets_url)
         .arg(&options.keys)
-        .arg(sha256_file(&options.keys)?)
+        .arg(keys_digest)
         .args(std::env::args_os().skip(1))
-        .status()
-        .map_err(|source| UpdateError::ExternalCommand {
-            program: "sudo".into(),
-            status: source.to_string(),
-        })?;
-    if !status.success() {
-        return Err(reject(&format!(
-            "authorized installation did not complete (exit {})",
-            status.code().unwrap_or(-1)
-        )));
+        .arg("--report-to-stderr")
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            return AuthorizationOutcome {
+                report: Some(fallback_child_report(true)),
+                sentinel: false,
+                failed: true,
+                error: Some(UpdateError::ExternalCommand {
+                    program: "sudo".into(),
+                    status: source.to_string(),
+                }),
+            };
+        }
+    };
+    let report = child.stderr.take().and_then(capture_child_report);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(source) => {
+            let sentinel = report.is_some();
+            return AuthorizationOutcome {
+                report: report.or_else(|| Some(fallback_child_report(true))),
+                sentinel,
+                failed: true,
+                error: Some(UpdateError::ExternalCommand {
+                    program: "zerodeck-install".into(),
+                    status: source.to_string(),
+                }),
+            };
+        }
+    };
+    let failed = !status.success();
+    let sentinel = report.is_some();
+    if failed && !sentinel {
+        return AuthorizationOutcome {
+            report: Some(fallback_child_report(true)),
+            sentinel: false,
+            failed: true,
+            error: Some(reject(&format!(
+                "authorized installation did not complete (exit {})",
+                status.code().unwrap_or(-1)
+            ))),
+        };
     }
-    Ok(())
+    let report = report.or_else(|| Some(fallback_child_report(false)));
+    AuthorizationOutcome {
+        report,
+        sentinel,
+        failed,
+        error: None,
+    }
 }
 
 fn print_install_plan(plan: &InstallPlan) {
@@ -1679,7 +1945,9 @@ fn installed(
     let state = zerodeck_updater::StateStore::new(root.join("state/update.json"))
         .inspect()?
         .unwrap_or_default();
-    if zerodeck_updater::RecoveryJournal::read(root)?.is_some() {
+    if let Some(journal) = zerodeck_updater::RecoveryJournal::read(root)?
+        && !journal.is_committed(root)
+    {
         return Err(reject("unfinished journal; run zerodeck-recover first"));
     }
     let current = store.current_reference()?;

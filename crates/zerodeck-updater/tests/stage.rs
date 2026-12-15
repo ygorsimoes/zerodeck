@@ -956,6 +956,60 @@ async fn stage_restages_a_partial_cached_generation() {
     assert!(generation.join("bin/zerodeckd").is_file());
 }
 
+#[tokio::test]
+async fn stage_discards_and_refetches_a_tampered_cached_generation() {
+    let manifest_bytes = manifest("0.1.2", "build-42");
+    let archive = build_archive(&[
+        ArchiveEntry::File {
+            path: "release.json",
+            data: &manifest_bytes,
+            mode: 0o644,
+        },
+        ArchiveEntry::Directory { path: "bin" },
+        ArchiveEntry::File {
+            path: "bin/zerodeckd",
+            data: b"#!/bin/sh\nexit 0\n",
+            mode: 0o755,
+        },
+        ArchiveEntry::File {
+            path: "python/host.py",
+            data: b"import sys\n",
+            mode: 0o644,
+        },
+        ArchiveEntry::File {
+            path: "frontend/index.js",
+            data: b"console.log('zerodeck');\n",
+            mode: 0o644,
+        },
+    ]);
+    let (_dir, store, _active) = setup_store("tampered-cache");
+    let server = MockServer::start(archive.clone(), false).await;
+    let client = client_for(&server);
+    let release = release_for(&archive, server.url());
+    let digest = stage_release_with(&release, &store, &client, StageLimits::default(), &NoFault)
+        .await
+        .expect("stage");
+    let generation = store.generation_dir(&digest);
+    fs::write(generation.join("frontend/index.js"), b"tampered\n").expect("tamper cached tree");
+    let hits_before = server.hits();
+
+    stage_release_with(&release, &store, &client, StageLimits::default(), &NoFault)
+        .await
+        .expect("tampered cached generation must be replaced");
+    assert!(
+        server.hits() > hits_before,
+        "the archive must be fetched again"
+    );
+    assert_eq!(
+        fs::read(generation.join("frontend/index.js")).expect("restored frontend"),
+        b"console.log('zerodeck');\n"
+    );
+    assert_eq!(
+        store.verify_integrity(&digest).expect("verified").1,
+        zerodeck_updater::IntegrityState::Verified
+    );
+}
+
 #[test]
 fn local_archive_stages_the_same_verified_generation() {
     let dir = TestDir::new("local-archive");

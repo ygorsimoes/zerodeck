@@ -67,6 +67,7 @@ impl PythonHostConfig {
     #[must_use]
     pub fn build_command(&self, spec: &PluginSpawnSpec, paths: &PlatformPaths) -> Command {
         let mut cmd = Command::new(&self.python_bin);
+        cmd.arg("-B");
         cmd.arg("-m").arg("zerodeck_py_host");
         cmd.arg("--entrypoint").arg(&spec.entrypoint);
         cmd.arg("--plugin-name").arg(&spec.manifest.name);
@@ -75,6 +76,9 @@ impl PythonHostConfig {
             .arg(spec.manifest.api_version.to_string());
 
         apply_base_env(&mut cmd, spec, paths);
+        // The Python worker is spawned from an immutable generation; bytecode caches would mutate
+        // that tree and invalidate the authenticated integrity inventory.
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
 
         let python_path = self
             .host_module_path

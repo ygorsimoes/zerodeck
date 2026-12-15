@@ -745,6 +745,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         start,
                         None,
                         None,
+                        None,
                     )
                     .await
                 } else {
@@ -767,6 +768,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         yes,
                         replace,
                         start,
+                        None,
                         None,
                         None,
                     )
@@ -1842,6 +1844,7 @@ async fn switch_preview_inner(
             true,
             start,
             expected_source,
+            expected_baseline,
             operation_id,
         )
         .await?;
@@ -1859,6 +1862,7 @@ async fn switch_preview_inner(
         start,
         now,
         expected_source,
+        expected_baseline,
         operation_id,
     )
     .await
@@ -1876,6 +1880,7 @@ async fn full_preview_install(
     start: bool,
     now: u64,
     expected_source: Option<&GenerationId>,
+    expected_baseline: Option<&GenerationId>,
     operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let assets = descriptor
@@ -1911,6 +1916,18 @@ async fn full_preview_install(
         verify_asset(path, asset)?;
     }
     let _ = keys;
+    let expected_generation = expected_baseline.or(expected_source);
+    if let Some(expected) = expected_generation {
+        let store = GenerationStore::new(root)?;
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let current = store.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let state = state_store(root);
     let persisted = state.read()?;
     if persisted.pending.is_some() {
@@ -1993,15 +2010,6 @@ async fn full_preview_install(
         .preview
         .as_ref()
         .is_some_and(|session| session.anchor_host_backup.is_some());
-    if let Some(expected) = expected_source {
-        let current = GenerationStore::open_existing(root)?.current_reference()?;
-        if current.as_ref() != Some(expected) {
-            return Err(UpdateError::StaleRequest {
-                expected: Some(expected.clone()),
-                found: current,
-            });
-        }
-    }
     let outcome = install_host_with(
         &HostInstallOptions {
             package: manual,
@@ -2021,7 +2029,7 @@ async fn full_preview_install(
             check: false,
             expected_version: Some(descriptor.version.clone()),
             expected_build_id: Some(descriptor.build_id.clone()),
-            expected_generation: expected_source.cloned(),
+            expected_generation: expected_generation.cloned(),
         },
         move |state| {
             let pending = state.pending.as_mut().ok_or_else(|| {
@@ -4487,6 +4495,7 @@ async fn run_preview_install(
     replace: bool,
     start: bool,
     expected_source: Option<&GenerationId>,
+    expected_baseline: Option<&GenerationId>,
     operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let now = SystemTime::now()
@@ -4536,6 +4545,15 @@ async fn run_preview_install(
     let store = GenerationStore::new(root)?;
     {
         let _guard = acquire_maintenance_exclusive(&store)?;
+        if let Some(expected) = expected_baseline {
+            let current = store.current_reference()?;
+            if current.as_ref() != Some(expected) {
+                return Err(UpdateError::StaleRequest {
+                    expected: Some(expected.clone()),
+                    found: current,
+                });
+            }
+        }
         stage_local_archive(&release, &store, archive)?;
     }
 
@@ -4560,6 +4578,14 @@ async fn run_preview_install(
             return Err(UpdateError::StartRequired);
         }
         let current = store.current_reference()?;
+        if let Some(expected) = expected_baseline
+            && current.as_ref() != Some(expected)
+        {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
         if let Some(expected) = expected_source
             && current.as_ref() != Some(expected)
         {
@@ -4603,7 +4629,7 @@ async fn run_preview_install(
         let request = ApplyRequest::preview(
             release,
             session,
-            expected_source.cloned().or(current),
+            expected_baseline.or(expected_source).cloned().or(current),
             start,
         )
         .with_operation_id(operation_id);

@@ -32,10 +32,12 @@ the packaged candidate and the real device. Promotion requires all three gates.
 - [x] Check the current generation, build, digest, expiry and trust under the maintenance lock.
   Store trust independently of recoverable files. Re-fetch both members of a mismatched
   signed pair once and fail closed.
-- [x] Run concurrent installers and advance trust, change the generation, revoke a preview
+- [x] Serialize managed maintenance transactions and revalidate signed plans, trust and the
+  expected active generation under the maintenance lock before mutation; cover concurrent
+  enqueue and preview baseline binding in the activation/preview tests.
+- [ ] Run concurrent installers and advance trust, change the generation, revoke a preview
   or expire the descriptor while the prompt is open. Assert unchanged managed files and
-  monotonic trust across failure, rollback and recovery (activation concurrency and fault
-  suites; lifecycle review gate).
+  monotonic trust across failure, rollback and recovery.
 - [ ] Validate migration with archived state from v0.1.4. Do not rely on its missing remote
   release for this fixture. Test a first-install failure after trust acceptance and before
   configuration is durable.
@@ -52,13 +54,16 @@ the packaged candidate and the real device. Promotion requires all three gates.
 - [x] Certify extracted authenticated package content with a protected local inventory and
   compare it before reusing an existing generation; upgrade, switch, preview, rollback, repair,
   no-op and explicit doctor paths distinguish layout, complete integrity and legacy-unverified
-  generations.
+  generations. Python workers run with bytecode writes disabled so a normal plugin run cannot
+  mutate a certified generation; activation tests cover tampered upgrades, legacy and tampered
+  rollbacks, stage cache replacement and doctor integrity codes.
 - [x] Preserve desktop data during rollback with an explicit test that creates a personal file
   during activation; restore service, recovery-service and check-timer enablement state.
 - [x] Report committed cleanup failures as success with a warning and retain a committed journal
   for recovery retry; keep restore/cleanup idempotent.
-- [x] Preflight actual peak storage on the update filesystem (managed tree, staging and repair
-  backup) before destructive mutations.
+- [x] Preflight actual peak storage on the update filesystem (managed tree, staging, repair
+  backup, installed manual files and journal backups) and temporary filesystem (archive
+  copies and extracted trees) before destructive mutations.
 - [ ] Inject failures before and after every durable boundary with a failing restore, missing
   release identity, power loss during repair and real low-space filesystems. Verify the prior
   service identity/readiness and retained rollback across those runs.
@@ -99,9 +104,11 @@ the packaged candidate and the real device. Promotion requires all three gates.
   snapshot identity, provide restart, authenticated CEF reset and desktop attempt reports.
   Exercise reversible shell configuration for a missing PATH entry.
 - [x] Expand desktop reports with schema, typed result (`success|noop|cancelled|failure`),
-  stage, error code, target identity, recovery result and warnings; preserve bounded retention
-  and private permissions. Reconcile PATH integration with an existing record and make desktop
-  link cleanup idempotent when the home is gone.
+  stage, error code, target identity, warnings and recovery state when reported; the
+  privileged helper returns its mapped stage/code, target and warnings through a bounded
+  sentinel so the desktop report does not misclassify child failures as authorization errors.
+  Preserve bounded retention and private permissions. Reconcile PATH integration with an
+  existing record and make desktop link cleanup idempotent when the home is gone.
 - [x] Show human-readable installation stages from verification through daemon readiness/commit,
   and map failures to a stage, stable error code, detail and next action in both CLI output and
   the structured report.

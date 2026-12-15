@@ -792,6 +792,15 @@ impl GenerationStore {
                 continue;
             }
             self.discard(&path)?;
+            match fs::remove_file(self.integrity_path(&generation)) {
+                Ok(()) => {}
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    eprintln!(
+                        "zerodeck: could not remove stale integrity inventory for {generation}: {source}"
+                    );
+                }
+            }
         }
         self.sweep()?;
 

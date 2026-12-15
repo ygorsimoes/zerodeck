@@ -13,8 +13,9 @@ usage() {
     cat >&2 <<EOF
 usage: ${PROGRAM} [--yes]
 
-  --yes   Skip the interactive uninstall confirmation
-  --help  Show this message
+  --yes               Skip the interactive uninstall confirmation
+  --help              Show this message
+  ZERODECK_CLI=PATH   Use this installed zerodeck binary when it is not in the default paths
 EOF
     exit 0
 }

@@ -979,6 +979,13 @@ fn refresh_descriptors(
                 document.tag
             )));
         }
+        let release_tag = ReleaseTag::parse(&tag)?;
+        if document.version != release_tag.version.to_string() {
+            return Err(Error::Channel(format!(
+                "descriptor for {tag} names version {}",
+                document.version
+            )));
+        }
         if document.expires.saturating_sub(now) > DESCRIPTOR_RENEW {
             continue;
         }
@@ -991,13 +998,6 @@ fn refresh_descriptors(
         if release.draft || !release.immutable {
             eprintln!("update-channels: {tag} is draft or mutable; refusing renewal");
             continue;
-        }
-        let release_tag = ReleaseTag::parse(&tag)?;
-        if document.version != release_tag.version.to_string() {
-            return Err(Error::Channel(format!(
-                "descriptor for {tag} names version {}",
-                document.version
-            )));
         }
         if document.source_sha != gh.commit_for_tag(&tag)? {
             return Err(Error::Channel(format!(

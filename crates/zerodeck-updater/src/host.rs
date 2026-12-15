@@ -64,6 +64,7 @@ pub struct HostInstallOptions {
 pub struct HostInstallOutcome {
     pub generation: GenerationId,
     pub changed: bool,
+    pub warnings: Vec<String>,
 }
 
 pub(crate) const UNITS: [&str; 6] = [
@@ -105,6 +106,31 @@ pub fn install_host_checked(
 ) -> Result<HostInstallOutcome, UpdateError> {
     eprintln!("zerodeck-install: verifying host packages...");
     let work = WorkDir::new()?;
+    let archive_bytes = fs::metadata(&options.package)
+        .map_err(|source| UpdateError::Io {
+            path: options.package.clone(),
+            source,
+        })?
+        .len()
+        .saturating_add(
+            fs::metadata(&options.generation)
+                .map_err(|source| UpdateError::Io {
+                    path: options.generation.clone(),
+                    source,
+                })?
+                .len(),
+        );
+    let extracted_bytes = archive_payload_bytes(&options.package)?
+        .saturating_add(archive_payload_bytes(&options.generation)?);
+    let required_temp = archive_bytes
+        .saturating_add(extracted_bytes)
+        .saturating_add(16 * 1024 * 1024);
+    let temp_free = free_bytes(work.path())?;
+    if temp_free < required_temp {
+        return Err(refused(format!(
+            "not enough free space in temporary filesystem: need about {required_temp} bytes, have {temp_free}"
+        )));
+    }
     // Copy both archives into the private work directory while hashing the same descriptor. The
     // verified bytes, not a user-writable path, are what the transaction extracts.
     let package = work.path().join("manual.tar.gz");
@@ -156,6 +182,7 @@ pub fn install_host_checked(
         return Ok(HostInstallOutcome {
             generation: GenerationId::new(options.generation_sha256.clone())?,
             changed: false,
+            warnings: Vec::new(),
         });
     }
     fs::create_dir_all(&options.root).map_err(|source| UpdateError::Io {
@@ -202,8 +229,26 @@ pub fn install_host_checked(
     } else {
         0
     };
+    let state_path = store.root().join("state/update.json");
+    let journal_paths = journal_paths(
+        options,
+        &store,
+        &destination,
+        destination_existed && !replace,
+    );
+    let manual_bytes = tree_bytes(&wrapper)?;
+    let mut journal_existing = 0u64;
+    for path in &journal_paths {
+        if path == &destination {
+            // `required_root_bytes` already accounts the old destination and its journal backup.
+            continue;
+        }
+        journal_existing = journal_existing.saturating_add(accounted_bytes(path)?);
+    }
     let required_root =
-        required_root_bytes(managed_bytes, existing_bytes, destination_existed, replace);
+        required_root_bytes(managed_bytes, existing_bytes, destination_existed, replace)
+            .saturating_add(manual_bytes)
+            .saturating_add(journal_existing);
     let root_free = free_bytes(store.root())?;
     if root_free < required_root.saturating_add(16 * 1024 * 1024) {
         return Err(refused(format!(
@@ -219,17 +264,10 @@ pub fn install_host_checked(
     if !destination_existed || replace {
         copy_tree(&managed_root, stage.path())?;
     }
-
-    let state_path = store.root().join("state/update.json");
-    let journal_paths = journal_paths(
-        options,
-        &store,
-        &destination,
-        destination_existed && !replace,
-    );
     let service = ServiceBefore::capture(options)?;
     eprintln!("zerodeck-install: preparing recovery journal...");
     let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
+    let mut warnings = Vec::new();
     let result = (|| {
         if destination_existed && replace {
             rustix::fs::renameat_with(
@@ -286,9 +324,9 @@ pub fn install_host_checked(
             let committing = journal.clone().committing(store.root())?;
             committing.mark_committed(store.root())?;
             if let Err(error) = committing.finish(store.root()) {
-                eprintln!(
-                    "zerodeck-install: transaction committed; recovery cleanup pending: {error}"
-                );
+                let warning = format!("transaction committed; recovery cleanup pending: {error}");
+                eprintln!("zerodeck-install: {warning}");
+                warnings.push(warning);
             }
         }
         Ok::<(), UpdateError>(())
@@ -297,11 +335,14 @@ pub fn install_host_checked(
         Ok(()) => {
             drop(guard);
             if let Err(error) = install_public_command(options) {
-                eprintln!("zerodeck-install: public command link was not installed: {error}");
+                let warning = format!("public command link was not installed: {error}");
+                eprintln!("zerodeck-install: {warning}");
+                warnings.push(warning);
             }
             Ok(HostInstallOutcome {
                 generation,
                 changed: true,
+                warnings,
             })
         }
         Err(error) => {
@@ -1213,6 +1254,7 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
     let mut entries = std::collections::HashMap::new();
     let mut required_dirs = std::collections::HashSet::new();
     let mut total = 0u64;
+    let mut seen_entries = 0usize;
     for entry in archive
         .entries()
         .map_err(|source| UpdateError::InvalidArchive {
@@ -1224,6 +1266,12 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
             path: archive_path.clone(),
             reason: source.to_string(),
         })?;
+        seen_entries = seen_entries.saturating_add(1);
+        if seen_entries > 50_000 {
+            return Err(refused(
+                "duplicate entry or archive resource limit exceeded",
+            ));
+        }
         let kind = entry.header().entry_type();
         if !(kind.is_file() || kind.is_dir()) {
             return Err(UpdateError::UnsafeArchiveEntry {
@@ -1380,6 +1428,80 @@ fn required_root_bytes(
     }
 }
 
+fn archive_payload_bytes(archive_path: &Path) -> Result<u64, UpdateError> {
+    let file = File::open(archive_path).map_err(|source| UpdateError::Io {
+        path: archive_path.to_path_buf(),
+        source,
+    })?;
+    let mut archive = tar::Archive::new(GzDecoder::new(file));
+    let mut total = 0u64;
+    let mut seen = 0usize;
+    for entry in archive
+        .entries()
+        .map_err(|source| UpdateError::InvalidArchive {
+            path: archive_path.to_path_buf(),
+            reason: source.to_string(),
+        })?
+    {
+        let entry = entry.map_err(|source| UpdateError::InvalidArchive {
+            path: archive_path.to_path_buf(),
+            reason: source.to_string(),
+        })?;
+        seen = seen.saturating_add(1);
+        if seen > 50_000 {
+            return Err(refused(
+                "duplicate entry or archive resource limit exceeded",
+            ));
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_file() {
+            if entry.size() > 512 * 1024 * 1024 {
+                return Err(refused(
+                    "duplicate entry or archive resource limit exceeded",
+                ));
+            }
+            total = total.saturating_add(entry.size());
+            if total > 2 * 1024 * 1024 * 1024 {
+                return Err(refused(
+                    "duplicate entry or archive resource limit exceeded",
+                ));
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn accounted_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        total = total.saturating_add(accounted_bytes(&entry.path())?);
+    }
+    Ok(total)
+}
+
 fn tree_bytes(path: &Path) -> Result<u64, UpdateError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| UpdateError::Io {
         path: path.to_path_buf(),
@@ -1421,6 +1543,10 @@ fn free_bytes(path: &Path) -> Result<u64, UpdateError> {
 
 fn desktop_command(program: impl AsRef<std::ffi::OsStr>, uid: u32, gid: u32) -> Command {
     let mut command = Command::new(program);
+    // Rust attempts `setgroups(0, NULL)` before dropping uid/gid and the privileged suite checks
+    // that a root child does not retain group 0. If the caller lacks CAP_SETGID Rust ignores that
+    // EPERM, so this helper assumes a normal privileged installer environment; uninstall also
+    // supports the explicit `runuser`/`setpriv` path for stricter group clearing.
     command
         .uid(uid)
         .gid(gid)

@@ -3,13 +3,21 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signer as _, SigningKey};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use zerodeck_updater::{
-    ConfirmedGeneration, GenerationId, HostIdentity, PreviewScope, PreviewSession, Selection,
-    StateStore, UpdateState,
+    ConfirmedGeneration, GenerationId, HostIdentity, PreviewDescriptor, PreviewIndex,
+    PreviewIndexEntry, PreviewScope, PreviewSession, Selection, StateStore, UpdateState,
 };
 
 struct Temp(PathBuf);
@@ -122,6 +130,187 @@ fn switch_back_restores_the_managed_anchor_and_selection_offline() {
             .expect("current")
             .trim(),
         anchor.as_str()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn preview_switch_rechecks_the_approved_baseline_before_staging() {
+    let temp = Temp::new("baseline-race");
+    let baseline = generation(&temp.0, 'a', "0.1.6");
+    let replacement = generation(&temp.0, 'f', "0.1.7");
+    fs::write(temp.0.join("current"), baseline.as_str()).expect("current");
+    let mut state = UpdateState::new();
+    state.set_confirmed(
+        baseline.clone(),
+        Selection::Follow(zerodeck_updater::Channel::Stable),
+        1,
+    );
+    write_state(&temp.0, &state);
+
+    let seed = 31u8;
+    let signing = SigningKey::from_bytes(&[seed; 32]);
+    let keys = temp.0.join("preview-root.json");
+    fs::write(
+        &keys,
+        json!({"keys": [hex::encode(signing.verifying_key().to_bytes())]}).to_string(),
+    )
+    .expect("keys");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let archive = b"managed preview archive bytes";
+    let digest = hex::encode(Sha256::digest(archive));
+    let entry = PreviewIndexEntry {
+        pr: 7,
+        tag: "preview-pr-7-run-1-attempt-1".to_owned(),
+        release_id: 1,
+        scope: PreviewScope::Managed,
+        tested_sha: "b".repeat(40),
+        digest: digest.clone(),
+        size: archive.len() as u64,
+        managed: "managed.tar.gz".to_owned(),
+        manual: None,
+        installer: None,
+        recover: None,
+        descriptor: "descriptor.json".to_owned(),
+        descriptor_signature: "descriptor.json.sig".to_owned(),
+        expires: now + 3600,
+    };
+    let index = PreviewIndex {
+        schema: 1,
+        sequence: 1,
+        expires: now + 3600,
+        revocations: Vec::new(),
+        entries: vec![entry.clone()],
+    };
+    let index_document = serde_json::to_vec_pretty(&index).expect("index json");
+    let index_signature = format!(
+        "{}\n",
+        hex::encode(signing.sign(&index_document).to_bytes())
+    );
+    let descriptor = PreviewDescriptor {
+        schema: 1,
+        pr: 7,
+        head_sha: "a".repeat(40),
+        tested_sha: "b".repeat(40),
+        base_sha: "c".repeat(40),
+        run_id: 1,
+        run_attempt: 1,
+        artifact_id: 1,
+        scope: PreviewScope::Managed,
+        version: "0.1.7".to_owned(),
+        build_id: "build-preview".to_owned(),
+        digest: digest.clone(),
+        size: archive.len() as u64,
+        assets: None,
+        qualification: None,
+        expires: now + 3600,
+    };
+    let descriptor_document = serde_json::to_vec_pretty(&descriptor).expect("descriptor json");
+    let descriptor_signature = format!(
+        "{}\n",
+        hex::encode(signing.sign(&descriptor_document).to_bytes())
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let root = temp.0.clone();
+    let replacement_current = replacement.to_string();
+    let base = format!("/targets/{}/", entry.tag);
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if server_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_owned();
+            let (status, body) = match path.as_str() {
+                "/previews.json" => ("200 OK", index_document.clone()),
+                "/previews.json.sig" => ("200 OK", index_signature.as_bytes().to_vec()),
+                p if p == format!("{base}descriptor.json") => {
+                    ("200 OK", descriptor_document.clone())
+                }
+                p if p == format!("{base}descriptor.json.sig") => {
+                    ("200 OK", descriptor_signature.as_bytes().to_vec())
+                }
+                p if p == format!("{base}managed.tar.gz") => {
+                    fs::write(root.join("current"), &replacement_current).expect("advance current");
+                    ("200 OK", archive.to_vec())
+                }
+                _ => ("404 Not Found", b"{}".to_vec()),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env("ZERODECK_SYSTEMCTL", temp.0.join("systemctl"))
+        .env("ZERODECK_READY_URL", "http://127.0.0.1:9")
+        .env(
+            "ZERODECK_PREVIEW_INDEX_URL",
+            format!("{base_url}/previews.json"),
+        )
+        .env(
+            "ZERODECK_PREVIEW_TARGETS_URL",
+            format!("{base_url}/targets"),
+        )
+        .env("ZERODECK_PREVIEW_ROOT", &keys)
+        .args([
+            "--root",
+            temp.0.to_str().expect("root"),
+            "switch",
+            "pr",
+            "7",
+            "--start",
+            "--expected-baseline-generation",
+            baseline.as_str(),
+        ])
+        .output()
+        .expect("switch preview");
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    server.join().expect("server");
+    assert!(
+        !output.status.success(),
+        "the stale preview must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("stale") || stderr.contains("expected"),
+        "unexpected error: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("current"))
+            .expect("current")
+            .trim(),
+        replacement.as_str()
+    );
+    assert!(
+        !temp
+            .0
+            .join("generations")
+            .join(&digest)
+            .join("release.json")
+            .exists(),
+        "the preview must not be staged after the baseline changed"
     );
 }
 

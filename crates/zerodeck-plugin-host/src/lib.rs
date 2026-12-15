@@ -161,6 +161,35 @@ mod tests {
     }
 
     #[test]
+    fn python_worker_never_writes_bytecode_into_the_generation() {
+        let dir = TestDir::new("bytecode");
+        let paths = test_paths(&dir.0);
+        let manifest = PluginManifest {
+            name: "Bytecode".to_owned(),
+            author: "test".to_owned(),
+            flags: Vec::new(),
+            api_version: 1,
+            backend: None,
+        };
+        let spec = write_plugin(&paths, "bytecode", &manifest, "class Plugin:\n    pass\n");
+        let command = fast_supervisor_config()
+            .python_host
+            .build_command(&spec, &paths);
+        let command = command.as_std();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("-B"));
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == "PYTHONDONTWRITEBYTECODE" && value.is_some_and(|value| value == "1")
+            }),
+            "the worker must inherit bytecode suppression even after env_clear"
+        );
+    }
+
+    #[test]
     fn build_plugin_env_sets_all_decky_vars_and_respects_root_flag() {
         let lookup = HashMap::from([
             ("UNPRIVILEGED_PATH", "/home/deck/homebrew"),

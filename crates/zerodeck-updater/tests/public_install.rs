@@ -82,6 +82,105 @@ fn bootstrap_checks_once_retries_transient_errors_and_cleans_up() {
 }
 
 #[test]
+fn escalated_reports_preserve_child_stage_code_and_cancelled_result() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (label, sentinel, expected_result, expected_stage, expected_code) in [
+        (
+            "failure",
+            r#"{"result":"failure","stage":"daemon_readiness","error_code":"DAEMON_READINESS_FAILED","version":"1.0.0","build_id":"build-a","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","warnings":["cleanup pending"]}"#,
+            "failure",
+            "daemon_readiness",
+            "DAEMON_READINESS_FAILED",
+        ),
+        (
+            "cancelled",
+            r#"{"result":"cancelled","stage":"confirmation","error_code":"CANCELLED","version":"1.0.0"}"#,
+            "cancelled",
+            "confirmation",
+            "CANCELLED",
+        ),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "public-install-report-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("bin");
+        let log = root.join("sudo.log");
+        let sudo = bin.join("sudo");
+        fs::write(
+            &sudo,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_SUDO_LOG\"\nprintf '%s\\n' 'zerodeck-install: child helper failure detail' >&2\nprintf '%s\\n' 'ZERODECK_INSTALL_REPORT {sentinel}' >&2\nexit 1\n"
+            ),
+        )
+        .expect("fake sudo");
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("chmod sudo");
+        let keys = root.join("keys.json");
+        fs::write(&keys, "{}").expect("keys");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_zerodeck-install"))
+            .args([
+                "install",
+                "--metadata-url",
+                "http://127.0.0.1:9",
+                "--targets-url",
+                "http://127.0.0.1:9",
+                "--allow-http",
+                "--keys",
+                keys.to_str().expect("keys path"),
+                "--root",
+                root.join("root").to_str().expect("root path"),
+                "--yes",
+            ])
+            .env("PATH", path)
+            .env("HOME", root.join("home"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("FAKE_SUDO_LOG", &log)
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("child helper failure detail"),
+            "child output must be forwarded:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("ZERODECK_INSTALL_REPORT"),
+            "the sentinel is internal and must not be shown:\n{stderr}"
+        );
+        let sudo_log = fs::read_to_string(&log).expect("sudo log");
+        assert!(
+            sudo_log.contains("--report-to-stderr"),
+            "the child must be asked for a structured report: {sudo_log}"
+        );
+        let reports = root.join("state/zerodeck/logs");
+        let report_paths: Vec<_> = fs::read_dir(&reports)
+            .expect("reports dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(report_paths.len(), 1);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_paths[0]).expect("report"))
+                .expect("report json");
+        assert_eq!(report["result"], expected_result);
+        assert_eq!(report["stage"], expected_stage);
+        assert_eq!(report["error_code"], expected_code);
+        assert_eq!(report["target"]["version"], "1.0.0");
+        if label == "failure" {
+            assert_eq!(report["target"]["build_id"], "build-a");
+            assert_eq!(report["warnings"][0], "cleanup pending");
+        }
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
 fn exact_check_does_not_probe_assets_with_head() {
     let root = std::env::temp_dir().join(format!("public-exact-check-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).expect("fixture");

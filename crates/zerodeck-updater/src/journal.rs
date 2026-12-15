@@ -133,10 +133,15 @@ impl RecoveryJournal {
         transaction_id: Uuid,
         paths: &[PathBuf],
     ) -> Result<Self, UpdateError> {
-        if Self::read(root)?.is_some() {
-            return Err(UpdateError::BackupInvalid(
-                "a recovery journal is already active".to_owned(),
-            ));
+        if let Some(existing) = Self::read(root)? {
+            if !existing.is_committed(root) {
+                return Err(UpdateError::BackupInvalid(
+                    "a recovery journal is already active".to_owned(),
+                ));
+            }
+            if let Err(error) = existing.finish(root) {
+                eprintln!("zerodeck: previous committed transaction cleanup pending: {error}");
+            }
         }
         let directory = root.join("state/recovery").join(transaction_id.to_string());
         fs::create_dir_all(&directory).map_err(|source| UpdateError::Io {
@@ -269,9 +274,15 @@ impl RecoveryJournal {
     }
 
     /// Restores every backup and removes the journal.
+    ///
+    /// Restored state is the result of this operation even when removing the retained backups or
+    /// the journal itself fails; a cleanup failure leaves the journal for a later retry.
     pub fn restore(&self, root: &Path) -> Result<(), UpdateError> {
         if self.is_committed(root) {
-            return self.clone().finish(root);
+            if let Err(error) = self.clone().finish(root) {
+                eprintln!("zerodeck: committed transaction cleanup pending: {error}");
+            }
+            return Ok(());
         }
         for entry in &self.backups {
             if !entry.backup.starts_with(root) {
@@ -329,7 +340,10 @@ impl RecoveryJournal {
                 )?;
             }
         }
-        self.clone().finish(root)
+        if let Err(error) = self.clone().finish(root) {
+            eprintln!("zerodeck: state restored; recovery cleanup pending: {error}");
+        }
+        Ok(())
     }
 }
 
@@ -432,6 +446,55 @@ mod tests {
                 .expect("read journal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restore_cleanup_failure_keeps_restored_state_and_reports_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let root = Temp::new("restore-cleanup");
+        let state = root.0.join("state/update.json");
+        std::fs::create_dir_all(state.parent().expect("state")).expect("state dir");
+        std::fs::write(&state, b"old").expect("old");
+        let journal = RecoveryJournal::begin(&root.0, Uuid::new_v4(), std::slice::from_ref(&state))
+            .expect("begin");
+        std::fs::write(&state, b"new").expect("new");
+        let recovery = root.0.join("state/recovery");
+        std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o555))
+            .expect("block cleanup");
+        journal
+            .restore(&root.0)
+            .expect("restored state must not be reported as a rollback failure");
+        assert_eq!(std::fs::read(&state).expect("state"), b"old");
+        assert!(
+            RecoveryJournal::read(&root.0).expect("journal").is_some(),
+            "the cleanup-pending journal remains for a later retry"
+        );
+        std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o755))
+            .expect("restore permissions");
+    }
+
+    #[test]
+    fn begin_replaces_a_committed_journal_with_pending_cleanup() {
+        let root = Temp::new("committed-replace");
+        let state = root.0.join("state/update.json");
+        std::fs::create_dir_all(state.parent().expect("state")).expect("state dir");
+        std::fs::write(&state, b"old").expect("old");
+        let journal = RecoveryJournal::begin(&root.0, Uuid::new_v4(), std::slice::from_ref(&state))
+            .expect("begin");
+        let transaction = journal.transaction_id;
+        let journal = journal.committing(&root.0).expect("committing");
+        journal.clone().mark_committed(&root.0).expect("marker");
+        let backup_dir = root.0.join("state/recovery").join(transaction.to_string());
+        std::fs::remove_dir_all(&backup_dir).expect("remove backup dir");
+        std::fs::write(&backup_dir, b"blocker").expect("blocker");
+
+        let next = RecoveryJournal::begin(&root.0, Uuid::new_v4(), std::slice::from_ref(&state))
+            .expect("a committed cleanup-pending journal must not block a new transaction");
+        assert_ne!(next.transaction_id, transaction);
+        std::fs::remove_file(&backup_dir).expect("remove blocker");
     }
 
     #[test]

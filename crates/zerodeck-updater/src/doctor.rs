@@ -949,6 +949,33 @@ mod tests {
     }
 
     #[test]
+    fn generation_integrity_distinguishes_verified_legacy_and_tampered() {
+        let dir = TempDir::new("integrity");
+        let generation = write_generation(&dir.0);
+        let store = GenerationStore::new(&dir.0).expect("open store");
+        let id = crate::GenerationId::new(generation).expect("generation id");
+
+        let legacy = super::check_generation_integrity(&store, &id);
+        assert_eq!(legacy.status, CheckStatus::Warn);
+        assert_eq!(legacy.code.as_deref(), Some("integrity_unverified"));
+
+        store
+            .record_authenticated_tree(&id, &store.generation_dir(&id))
+            .expect("record inventory");
+        let verified = super::check_generation_integrity(&store, &id);
+        assert_eq!(verified.status, CheckStatus::Ok);
+
+        std::fs::write(
+            store.generation_dir(&id).join("frontend/index.js"),
+            b"tampered",
+        )
+        .expect("tamper generation");
+        let tampered = super::check_generation_integrity(&store, &id);
+        assert_eq!(tampered.status, CheckStatus::Fail);
+        assert_eq!(tampered.code.as_deref(), Some("integrity_mismatch"));
+    }
+
+    #[test]
     fn healthy_installation_reports_ok() {
         let dir = TempDir::new("healthy");
         let generation = write_generation(&dir.0);

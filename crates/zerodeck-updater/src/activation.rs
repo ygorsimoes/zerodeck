@@ -1067,7 +1067,11 @@ async fn recover_inner(
     };
     if let Some(journal) = crate::RecoveryJournal::read(store.root())? {
         if journal.is_committed(store.root()) {
-            journal.finish(store.root())?;
+            if let Err(error) = journal.finish(store.root()) {
+                eprintln!(
+                    "zerodeckctl: committed transaction cleanup pending; recovery can retry: {error}"
+                );
+            }
         } else {
             journal.restore(store.root())?;
         }

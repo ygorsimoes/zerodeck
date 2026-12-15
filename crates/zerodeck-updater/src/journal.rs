@@ -230,11 +230,23 @@ impl RecoveryJournal {
     }
 
     /// Removes the journal and its retained backup directory.
+    ///
+    /// A cleanup failure leaves the committed journal in place so recovery can retry it; callers
+    /// must treat a committed transaction with pending cleanup as success plus a warning.
     pub fn finish(self, root: &Path) -> Result<(), UpdateError> {
         let directory = root
             .join("state/recovery")
             .join(self.transaction_id.to_string());
-        let _ = fs::remove_dir_all(directory);
+        match fs::remove_dir_all(&directory) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpdateError::Io {
+                    path: directory,
+                    source,
+                });
+            }
+        }
         match fs::remove_file(Self::path(root)) {
             Ok(()) => {}
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
@@ -420,6 +432,40 @@ mod tests {
                 .expect("read journal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_the_committed_journal_for_a_retry() {
+        let root = Temp::new("cleanup-failure");
+        let state = root.0.join("state/update.json");
+        std::fs::create_dir_all(state.parent().expect("state")).expect("state dir");
+        std::fs::write(&state, b"old").expect("old");
+        let journal = RecoveryJournal::begin(&root.0, Uuid::new_v4(), std::slice::from_ref(&state))
+            .expect("begin");
+        let transaction = journal.transaction_id;
+        let journal = journal.committing(&root.0).expect("committing");
+        journal.clone().mark_committed(&root.0).expect("marker");
+        std::fs::write(&state, b"new").expect("new");
+
+        let backup_dir = root.0.join("state/recovery").join(transaction.to_string());
+        std::fs::remove_dir_all(&backup_dir).expect("remove backup dir");
+        std::fs::write(&backup_dir, b"cleanup blocker").expect("blocker");
+        let error = journal
+            .clone()
+            .finish(&root.0)
+            .expect_err("cleanup failure must be reported");
+        assert!(matches!(error, super::UpdateError::Io { .. }));
+        assert!(
+            RecoveryJournal::read(&root.0)
+                .expect("journal")
+                .is_some_and(|journal| journal.is_committed(&root.0)),
+            "the committed journal must remain so recovery can retry cleanup"
+        );
+
+        std::fs::remove_file(&backup_dir).expect("remove blocker");
+        journal.finish(&root.0).expect("retry cleanup");
+        assert!(RecoveryJournal::read(&root.0).expect("journal").is_none());
+        assert_eq!(std::fs::read(&state).expect("state"), b"new");
     }
 
     #[test]

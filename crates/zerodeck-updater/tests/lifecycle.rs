@@ -977,6 +977,9 @@ fn bootstrap_failure_restores_managed_files_and_preserves_personal_data() {
     let port = free_port();
     let data_dir = temp.0.join("install/home/deck/homebrew");
     let systemctl = fake_systemctl(&temp, &install_root(&temp), port, &data_dir);
+    let enabled_state = temp.0.join("systemctl-state/enabled");
+    fs::create_dir_all(temp.0.join("systemctl-state")).expect("state");
+    fs::write(&enabled_state, "zerodeck-check.timer\n").expect("pre-enable timer");
     let personal_file = data_dir.join("plugins/personal.txt");
     // The unit starts but never becomes ready, forcing the transaction to roll back. Writing a
     // personal file from the activation hook proves rollback never treats the desktop data
@@ -1039,6 +1042,16 @@ fn bootstrap_failure_restores_managed_files_and_preserves_personal_data() {
     assert!(
         !enabled.lines().any(|line| line == "zerodeck.service"),
         "failed transaction left the service enabled"
+    );
+    assert!(
+        !enabled
+            .lines()
+            .any(|line| line == "zerodeck-recovery.service"),
+        "failed transaction left the recovery service enabled"
+    );
+    assert!(
+        enabled.lines().any(|line| line == "zerodeck-check.timer"),
+        "failed transaction disabled a pre-existing check timer"
     );
     let log = systemctl_log(&temp);
     assert!(

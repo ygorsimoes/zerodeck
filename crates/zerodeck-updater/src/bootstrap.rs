@@ -250,7 +250,9 @@ pub(crate) fn confirm_bootstrap_locked(
     state.write(&persisted)?;
     if let Some(journal) = journal {
         journal.mark_committed(root)?;
-        journal.finish(root)?;
+        if let Err(error) = journal.finish(root) {
+            eprintln!("zerodeckctl: bootstrap committed; recovery cleanup pending: {error}");
+        }
     }
     BootRecoveryMarker::record_best_effort(store);
     if let Err(error) = store.gc(&persisted, std::slice::from_ref(pending.candidate())) {

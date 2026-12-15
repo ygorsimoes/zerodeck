@@ -195,6 +195,21 @@ pub fn install_host_checked(
     {
         return Err(refused("cannot replace an unsafe generation directory"));
     }
+    let managed_bytes = tree_bytes(&managed_root)?;
+    let existing_bytes = if destination_existed {
+        tree_bytes(&destination)?
+    } else {
+        0
+    };
+    let required_root =
+        required_root_bytes(managed_bytes, existing_bytes, destination_existed, replace);
+    let root_free = free_bytes(store.root())?;
+    if root_free < required_root.saturating_add(16 * 1024 * 1024) {
+        return Err(refused(format!(
+            "not enough free space on the update filesystem: need about {} bytes, have {root_free}",
+            required_root.saturating_add(16 * 1024 * 1024)
+        )));
+    }
     let staging = store
         .root()
         .join("generations")
@@ -267,7 +282,11 @@ pub fn install_host_checked(
         if !journal.is_committed(store.root()) {
             let committing = journal.clone().committing(store.root())?;
             committing.mark_committed(store.root())?;
-            committing.finish(store.root())?;
+            if let Err(error) = committing.finish(store.root()) {
+                eprintln!(
+                    "zerodeck-install: transaction committed; recovery cleanup pending: {error}"
+                );
+            }
         }
         Ok::<(), UpdateError>(())
     })();
@@ -540,16 +559,22 @@ fn journal_paths(
 
 struct ServiceBefore {
     active: bool,
-    enabled: bool,
-    recovery_enabled: bool,
+    enabled: Vec<(&'static str, bool)>,
 }
 
 impl ServiceBefore {
     fn capture(options: &HostInstallOptions) -> Result<Self, UpdateError> {
+        let mut enabled = Vec::new();
+        for unit in [
+            "zerodeck.service",
+            "zerodeck-recovery.service",
+            "zerodeck-check.timer",
+        ] {
+            enabled.push((unit, service_enabled(options, unit)?));
+        }
         Ok(Self {
             active: service_active(options)?,
-            enabled: service_enabled(options, "zerodeck.service")?,
-            recovery_enabled: service_enabled(options, "zerodeck-recovery.service")?,
+            enabled,
         })
     }
 
@@ -560,11 +585,8 @@ impl ServiceBefore {
         {
             failures.push(error.to_string());
         }
-        for (unit, enabled) in [
-            ("zerodeck.service", self.enabled),
-            ("zerodeck-recovery.service", self.recovery_enabled),
-        ] {
-            if !enabled
+        for (unit, was_enabled) in &self.enabled {
+            if !was_enabled
                 && service_enabled(options, unit)?
                 && let Err(error) = systemctl(options, &["disable", unit])
             {
@@ -1331,6 +1353,65 @@ fn refused(message: impl Into<String>) -> UpdateError {
     UpdateError::BootstrapRefused(message.into())
 }
 
+fn required_root_bytes(
+    managed_bytes: u64,
+    existing_bytes: u64,
+    destination_existed: bool,
+    replace: bool,
+) -> u64 {
+    if !destination_existed || !replace {
+        if destination_existed {
+            0
+        } else {
+            managed_bytes
+        }
+    } else {
+        // Repair keeps the installed tree, its journal backup and the staged replacement at once.
+        existing_bytes
+            .saturating_mul(2)
+            .saturating_add(managed_bytes)
+    }
+}
+
+fn tree_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(refused(format!(
+            "refusing to account a symlinked path {}",
+            path.display()
+        )));
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        total = total.saturating_add(tree_bytes(&entry.path())?);
+    }
+    Ok(total)
+}
+
+fn free_bytes(path: &Path) -> Result<u64, UpdateError> {
+    let stat = rustix::fs::statvfs(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source: source.into(),
+    })?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 fn desktop_command(program: impl AsRef<std::ffi::OsStr>, uid: u32, gid: u32) -> Command {
     let mut command = Command::new(program);
     command
@@ -1371,8 +1452,8 @@ impl Drop for WorkDir {
 mod tests {
     use super::{
         ReleaseIdentity, create_data_dir, desktop_command, ensure_link_directory, extract,
-        read_release_identity, repair_data_dir_owner, verify_file, verify_identities,
-        write_update_env,
+        read_release_identity, repair_data_dir_owner, required_root_bytes, verify_file,
+        verify_identities, write_update_env,
     };
     use crate::{HostInstallOptions, UpdateError};
 
@@ -1708,6 +1789,14 @@ mod tests {
             "unexpected error: {error}"
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn root_space_plan_accounts_for_staging_and_repair_backup() {
+        assert_eq!(required_root_bytes(100, 0, false, false), 100);
+        assert_eq!(required_root_bytes(100, 0, false, true), 100);
+        assert_eq!(required_root_bytes(100, 80, true, false), 0);
+        assert_eq!(required_root_bytes(100, 80, true, true), 260);
     }
 
     #[test]

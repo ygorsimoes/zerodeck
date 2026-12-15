@@ -2215,7 +2215,11 @@ async fn restore_preview_runtime(
             {
                 eprintln!("zerodeckctl: could not record the committed preview return: {error}");
             }
-            journal.finish(store.root())?;
+            if let Err(error) = journal.finish(store.root()) {
+                eprintln!(
+                    "zerodeckctl: preview return committed; recovery cleanup pending: {error}"
+                );
+            }
             let next = state.read()?;
             store.gc(&next, &[])?;
             println!("left the preview and restored {}", anchor.generation);
@@ -2318,7 +2322,11 @@ async fn restore_full_preview_anchor(
             {
                 eprintln!("zerodeckctl: could not record the committed preview return: {error}");
             }
-            journal.finish(store.root())?;
+            if let Err(error) = journal.finish(store.root()) {
+                eprintln!(
+                    "zerodeckctl: preview return committed; recovery cleanup pending: {error}"
+                );
+            }
             let next = state.read()?;
             store.gc(&next, &[])?;
             let _ = fs::remove_dir_all(&backup);

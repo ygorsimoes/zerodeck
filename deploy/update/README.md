@@ -3,7 +3,8 @@
 This directory contains templates and pinned inputs for the Rust release train in
 `crates/zerodeck-release`. The user guide is
 [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md); the maintainer runbook is
-[`RELEASE.md`](RELEASE.md).
+[`RELEASE.md`](RELEASE.md); the complete documentation map is
+[`docs/README.md`](../../docs/README.md).
 
 | Path | Purpose |
 |---|---|
@@ -11,6 +12,7 @@ This directory contains templates and pinned inputs for the Rust release train i
 | `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`; `v0.1.8` is the current reviewed entry. |
 | `release-migration.json` | Version/changelog baseline used while `main` declares a version no tag has reserved. |
 | `install.sh` | Minimal release installer template; packaging injects the pinned keys, helper digest and launcher tag. |
+| `uninstall.sh` | Minimal removal entry point; delegates to the installed `zerodeck uninstall` command. |
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
@@ -39,9 +41,11 @@ as a read-only mount and never enters the workspace.
 
 ## Documentation ownership
 
+- Project overview: [`README.md`](../../README.md).
 - User procedures: [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md).
 - Documentation map: [`docs/README.md`](../../docs/README.md).
 - Maintainer publication and recovery: [`RELEASE.md`](RELEASE.md).
 - Security reports: [`SECURITY.md`](../../SECURITY.md).
 
-Do not duplicate a user procedure here. Link to it and keep only maintainer-specific details.
+Do not duplicate a user procedure here. Link to the canonical page and keep only maintainer-specific
+details.

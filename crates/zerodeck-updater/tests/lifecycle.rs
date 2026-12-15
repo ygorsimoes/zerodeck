@@ -878,7 +878,27 @@ fn bootstrap_installs_and_confirms_a_verified_generation() {
             .expect("state json");
     assert_eq!(state["confirmed"]["generation"], managed_digest);
     assert!(state["pending"].is_null());
-    assert!(root.join("generations").join(&managed_digest).is_dir());
+    let generation_dir = root.join("generations").join(&managed_digest);
+    assert!(generation_dir.is_dir());
+    let store = zerodeck_updater::GenerationStore::open_existing(&root).expect("open store");
+    let generation_id = zerodeck_updater::GenerationId::new(managed_digest.clone()).expect("id");
+    assert_eq!(
+        store
+            .verify_integrity(&generation_id)
+            .expect("verify inventory")
+            .1,
+        zerodeck_updater::IntegrityState::Verified
+    );
+    fs::write(generation_dir.join("frontend/index.js"), b"tampered").expect("tamper asset");
+    assert!(
+        store.verify_integrity(&generation_id).is_err(),
+        "a modified generation asset must fail integrity verification"
+    );
+    fs::write(
+        generation_dir.join("frontend/index.js"),
+        b"console.log('zerodeck lifecycle fixture');\n",
+    )
+    .expect("restore asset");
     assert!(
         temp.0
             .join("install/usr/local/lib/zerodeck/bin/zerodeckctl")
@@ -947,7 +967,7 @@ fn bootstrap_rejects_a_ready_identity_mismatch() {
 
 #[test]
 #[ignore = "packaged lifecycle test; run with just test-lifecycle"]
-fn bootstrap_failure_removes_every_new_file_and_unit() {
+fn bootstrap_failure_restores_managed_files_and_preserves_personal_data() {
     require_qualification_platform();
     let temp = Temp::new("failure-cleanup");
     let controller = Path::new(env!("CARGO_BIN_EXE_zerodeckctl"));
@@ -955,16 +975,22 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
     let (manual, manual_digest) = package_manual(&temp, controller, &daemon, VERSION, BUILD_ID);
     let (managed, managed_digest) = package_managed(&temp, &daemon, VERSION, BUILD_ID);
     let port = free_port();
-    let systemctl = fake_systemctl(
-        &temp,
-        &install_root(&temp),
-        port,
-        &temp.0.join("install/home/deck/homebrew"),
-    );
-    // The unit starts but never becomes ready, forcing the transaction to roll back.
+    let data_dir = temp.0.join("install/home/deck/homebrew");
+    let systemctl = fake_systemctl(&temp, &install_root(&temp), port, &data_dir);
+    let enabled_state = temp.0.join("systemctl-state/enabled");
+    fs::create_dir_all(temp.0.join("systemctl-state")).expect("state");
+    fs::write(&enabled_state, "zerodeck-check.timer\n").expect("pre-enable timer");
+    let personal_file = data_dir.join("plugins/personal.txt");
+    // The unit starts but never becomes ready, forcing the transaction to roll back. Writing a
+    // personal file from the activation hook proves rollback never treats the desktop data
+    // directory as a recursively removable installation artifact.
     write_file(
         &temp.0.join("start-hook"),
-        b"#!/usr/bin/env bash\nexit 0\n",
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'keep me\\n' > '{}'\nexit 0\n",
+            personal_file.display()
+        )
+        .as_bytes(),
         0o755,
     );
     let output = run_host(
@@ -997,11 +1023,15 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
             .join("install/etc/systemd/system/zerodeck-recovery.service"),
         temp.0.join("install/etc/zerodeck/trusted-root.json"),
         temp.0.join("install/etc/zerodeck/update.env"),
-        temp.0.join("install/home/deck/homebrew"),
         root.join("generations").join(&managed_digest),
     ] {
         assert!(!path.exists(), "failed transaction left {}", path.display());
     }
+    assert_eq!(
+        fs::read_to_string(&personal_file).expect("personal file survived rollback"),
+        "keep me\n",
+        "rollback deleted or rewrote desktop data"
+    );
     assert!(
         zerodeck_updater::RecoveryJournal::read(&root)
             .expect("journal")
@@ -1012,6 +1042,16 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
     assert!(
         !enabled.lines().any(|line| line == "zerodeck.service"),
         "failed transaction left the service enabled"
+    );
+    assert!(
+        !enabled
+            .lines()
+            .any(|line| line == "zerodeck-recovery.service"),
+        "failed transaction left the recovery service enabled"
+    );
+    assert!(
+        enabled.lines().any(|line| line == "zerodeck-check.timer"),
+        "failed transaction disabled a pre-existing check timer"
     );
     let log = systemctl_log(&temp);
     assert!(

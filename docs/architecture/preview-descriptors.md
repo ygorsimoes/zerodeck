@@ -2,8 +2,12 @@
 
 A preview lets a maintainer install one exact, CI-tested pull-request build on a development
 Steam Deck without publishing a Stable or Testing release. This document defines the descriptor,
-signed index, importable bundle and session lifecycle. Preview authorization is a separate signing domain; a
-preview never authorizes or mutates a Stable/Testing channel.
+signed index, importable bundle and session lifecycle. Preview authorization is a separate signing
+domain; a preview never authorizes or mutates a Stable/Testing channel.
+
+> **Quick path:** install the official baseline and switch to an approved preview with
+> `install.sh --pr <N>` (or `zerodeck switch pr <N>` once installed). Full previews require
+> `--full`; `zerodeck switch back` restores the retained anchor offline.
 
 ## Trust model
 
@@ -124,14 +128,13 @@ sandbox.
 An offline approval bundle is one directory with the signed descriptor, its signature, exactly one
 `payload/<managed>.tar.gz` and `qualification.json`. The online publisher verifies every uploaded
 archive against the signed descriptor digest and size, then uploads the descriptor and assets
-directly to the immutable preview release; the bundle import path remains for air-gapped
-review. Import verifies all four before copying them
-under `<root>/previews/<pr>/<digest>/` (`0700`); it never stages or activates and is idempotent for
-the same digest. The qualification evidence must name the signed identity exactly: `suite: "ci-v1"`, `run_id`,
-`run_attempt`, `tested_sha`, `artifact_id`, `digest`, `size` and exactly the required jobs `rust`,
-`deny`, `python`, `frontend` and `docker` (no VM or arbitrary job names). Evidence that
-does not match those bytes is rejected before anything is copied, and the copied bundle is verified
-again in its final layout.
+directly to the immutable preview release; the bundle import path remains for air-gapped review.
+Import verifies all four before copying them under `<root>/previews/<pr>/<digest>/` (`0700`); it
+never stages or activates and is idempotent for the same digest. The qualification evidence must name
+the signed identity exactly: `suite: "ci-v1"`, `run_id`, `run_attempt`, `tested_sha`, `artifact_id`,
+`digest`, `size` and exactly the required jobs `rust`, `deny`, `python`, `frontend` and `docker` (no
+VM or arbitrary job names). Evidence that does not match those bytes is rejected before anything is
+copied, and the copied bundle is verified again in its final layout.
 
 ```bash
 sudo zerodeckctl preview import --bundle ./approved-preview --check

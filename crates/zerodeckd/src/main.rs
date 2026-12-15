@@ -480,8 +480,10 @@ fn start_cef(
             return None;
         }
     };
-    if let Ok(raw) = std::fs::read(&marker) {
-        let document = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+    if let Ok(raw) = std::fs::read(&marker)
+        && let Some(value) = matching_safe_mode_marker(&raw)
+    {
+        let document = Some(value);
         let reason = document
             .as_ref()
             .and_then(|value| value.get("reason"))
@@ -505,6 +507,12 @@ fn start_cef(
     ))
 }
 
+/// Parses a persisted safe-mode marker only when it belongs to this daemon build.
+fn matching_safe_mode_marker(raw: &[u8]) -> Option<serde_json::Value> {
+    let value = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    (value["build_id"].as_str() == Some(zerodeck_server::build_id())).then_some(value)
+}
+
 /// Persists safe mode while it is active and clears the marker once the operator resets it.
 fn spawn_cef_persistence(
     mut status: watch::Receiver<CefStatus>,
@@ -517,6 +525,7 @@ fn spawn_cef_persistence(
             let current = status.borrow().clone();
             if current.state == "safe_mode" {
                 let payload = serde_json::json!({
+                    "build_id":zerodeck_server::build_id(),
                     "reason": current.reason,
                     "state": current.state,
                     "last_failure": current.last_failure,
@@ -988,6 +997,10 @@ mod tests {
         .expect("marker written");
         let raw = std::fs::read_to_string(&marker).expect("read marker");
         assert!(raw.contains("repeated failures"), "{raw}");
+        assert!(
+            raw.contains(zerodeck_server::build_id()),
+            "safe mode must be scoped to the daemon build: {raw}"
+        );
 
         tx.send(status("waiting_for_steam", None))
             .expect("send waiting");
@@ -1060,5 +1073,14 @@ mod tests {
 
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_marker_from_another_build_is_ignored() {
+        let current = serde_json::json!({"build_id": zerodeck_server::build_id(), "reason": "x"});
+        assert!(matching_safe_mode_marker(current.to_string().as_bytes()).is_some());
+        let other = serde_json::json!({"build_id": "other-build", "reason": "x"});
+        assert!(matching_safe_mode_marker(other.to_string().as_bytes()).is_none());
+        assert!(matching_safe_mode_marker(b"not json").is_none());
     }
 }

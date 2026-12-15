@@ -304,7 +304,11 @@ pub fn plan_exact_install(
         )));
     }
     Ok(InstallPlan {
-        channel: Channel::Stable,
+        channel: if version.pre.is_empty() {
+            Channel::Stable
+        } else {
+            Channel::Beta
+        },
         version,
         build_id: descriptor.build_id.clone(),
         tag: descriptor.tag.clone(),

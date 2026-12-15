@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use crate::{GenerationStore, StateStore};
+use crate::{GenerationStore, IntegrityState, StateStore};
 
 const HEALTH_PATH: &str = "/healthz";
 const READY_PATH: &str = "/readyz";
@@ -19,13 +19,7 @@ const CEF_PATH: &str = "/cef/status";
 const TOKEN_PATH: &str = "/auth/token";
 
 /// Packaged systemd units a managed installation is expected to ship.
-pub const EXPECTED_UNITS: &[&str] = &[
-    "zerodeck.service",
-    "zerodeck-apply.service",
-    "zerodeck-admin.service",
-    "zerodeck-recovery.service",
-    "zerodeck-check.timer",
-];
+pub const EXPECTED_UNITS: &[&str] = &crate::host::UNITS;
 
 /// Inputs for one read-only doctor run.
 #[derive(Debug, Clone)]
@@ -225,6 +219,9 @@ pub async fn run_doctor(options: DoctorOptions) -> DoctorReport {
 
     if let Some(generation) = &active {
         checks.push(check_generation_files(&options.root, generation));
+        if let Ok(store) = &store {
+            checks.push(check_generation_integrity(store, generation));
+        }
     }
     checks.extend(check_update_state(&options.root, active.as_ref()));
     checks.push(check_plugin_leftovers(&options.plugins_dir));
@@ -306,13 +303,30 @@ fn check_environment(home: &Path) -> Check {
     }
 }
 
+fn check_generation_integrity(store: &GenerationStore, generation: &crate::GenerationId) -> Check {
+    match store.verify_integrity(generation) {
+        Ok((_, IntegrityState::Verified)) => Check::new(
+            "generation integrity",
+            CheckStatus::Ok,
+            "content matches authenticated inventory",
+        ),
+        Ok((_, IntegrityState::LegacyUnverified)) => Check::new(
+            "generation integrity",
+            CheckStatus::Warn,
+            "legacy generation has no authenticated integrity inventory; content is not proven",
+        )
+        .with_code("integrity_unverified"),
+        Err(error) => Check::new("generation integrity", CheckStatus::Fail, error.to_string())
+            .with_code("integrity_mismatch"),
+    }
+}
+
 fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Check {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = root.join("generations").join(generation.as_str());
     let required = [
         "release.json",
-        "bin/zerodeckctl",
         "bin/zerodeckd",
         "frontend/index.js",
         "python/zerodeck_py_host/__init__.py",
@@ -322,7 +336,7 @@ fn check_generation_files(root: &Path, generation: &crate::GenerationId) -> Chec
         .copied()
         .filter(|relative| !dir.join(relative).is_file())
         .collect();
-    let not_executable: Vec<&str> = ["bin/zerodeckctl", "bin/zerodeckd"]
+    let not_executable: Vec<&str> = ["bin/zerodeckd"]
         .iter()
         .copied()
         .filter(|binary| {
@@ -746,7 +760,7 @@ fn cef_next_action(code: &str) -> Option<&'static str> {
         "runtime_incompatible" => Some(
             "this Steam client cannot bootstrap the loader; restart Steam or use a supported client",
         ),
-        "safe_mode" => Some("fix the reported cause, then restart zerodeck or POST /cef/reset"),
+        "safe_mode" => Some("fix the reported cause, then run zerodeck reset-cef"),
         _ => None,
     }
 }
@@ -913,10 +927,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("python/zerodeck_py_host")).expect("python");
         std::fs::write(
             dir.join("release.json"),
-            r#"{"version":"0.1.1","build_id":"b"}"#,
+            r#"{"schema":1,"version":"0.1.1","build_id":"b"}"#,
         )
         .expect("release.json");
-        for binary in ["bin/zerodeckctl", "bin/zerodeckd"] {
+        {
+            let binary = "bin/zerodeckd";
             std::fs::write(dir.join(binary), "").expect("binary");
             std::fs::set_permissions(dir.join(binary), std::fs::Permissions::from_mode(0o755))
                 .expect("chmod binary");
@@ -931,6 +946,33 @@ mod tests {
         )
         .expect("update state");
         generation
+    }
+
+    #[test]
+    fn generation_integrity_distinguishes_verified_legacy_and_tampered() {
+        let dir = TempDir::new("integrity");
+        let generation = write_generation(&dir.0);
+        let store = GenerationStore::new(&dir.0).expect("open store");
+        let id = crate::GenerationId::new(generation).expect("generation id");
+
+        let legacy = super::check_generation_integrity(&store, &id);
+        assert_eq!(legacy.status, CheckStatus::Warn);
+        assert_eq!(legacy.code.as_deref(), Some("integrity_unverified"));
+
+        store
+            .record_authenticated_tree(&id, &store.generation_dir(&id))
+            .expect("record inventory");
+        let verified = super::check_generation_integrity(&store, &id);
+        assert_eq!(verified.status, CheckStatus::Ok);
+
+        std::fs::write(
+            store.generation_dir(&id).join("frontend/index.js"),
+            b"tampered",
+        )
+        .expect("tamper generation");
+        let tampered = super::check_generation_integrity(&store, &id);
+        assert_eq!(tampered.status, CheckStatus::Fail);
+        assert_eq!(tampered.code.as_deref(), Some("integrity_mismatch"));
     }
 
     #[test]

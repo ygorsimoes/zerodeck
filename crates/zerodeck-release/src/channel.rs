@@ -979,6 +979,13 @@ fn refresh_descriptors(
                 document.tag
             )));
         }
+        let release_tag = ReleaseTag::parse(&tag)?;
+        if document.version != release_tag.version.to_string() {
+            return Err(Error::Channel(format!(
+                "descriptor for {tag} names version {}",
+                document.version
+            )));
+        }
         if document.expires.saturating_sub(now) > DESCRIPTOR_RENEW {
             continue;
         }
@@ -989,14 +996,8 @@ fn refresh_descriptors(
             continue;
         };
         if release.draft || !release.immutable {
+            eprintln!("update-channels: {tag} is draft or mutable; refusing renewal");
             continue;
-        }
-        let release_tag = ReleaseTag::parse(&tag)?;
-        if document.version != release_tag.version.to_string() {
-            return Err(Error::Channel(format!(
-                "descriptor for {tag} names version {}",
-                document.version
-            )));
         }
         if document.source_sha != gh.commit_for_tag(&tag)? {
             return Err(Error::Channel(format!(
@@ -1380,6 +1381,50 @@ mod tests {
         let renewed: InstallDescriptor = serde_json::from_slice(&document).expect("json");
         assert!(renewed.sequence > 10);
         assert!(renewed.expires > 1);
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn refresh_skips_the_github_lookup_when_the_descriptor_is_not_due() {
+        let temp = std::env::temp_dir().join(format!("zerodeck-not-due-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let key_path = temp.join("key.pem");
+        key(&key_path);
+        let (_, trusted) = trusted_keys();
+        let called = temp.join("gh-called");
+        let script = temp.join("gh");
+        crate::util::write_executable(
+            &script,
+            &format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\ntouch '{}'\nexit 1\n",
+                called.display()
+            ),
+        );
+        let gh = crate::github::Gh::new(script.display().to_string(), "o/r");
+        let channels = temp.join("channels");
+        let release_dir = channels.join("releases/v0.1.8");
+        std::fs::create_dir_all(&release_dir).expect("release dir");
+        let descriptor_path = release_dir.join("install-release.json");
+        let mut document = descriptor();
+        document.expires = 4_000_000_000;
+        std::fs::write(
+            &descriptor_path,
+            serde_json::to_vec(&document).expect("descriptor"),
+        )
+        .expect("descriptor");
+        sign_document(&descriptor_path, &key_path).expect("sign");
+        let options = UpdateChannelsOptions {
+            repository: "o/r".to_owned(),
+            directory: channels,
+            key: key_path,
+            allowlist: temp.join("allowlist.json"),
+            trusted_root: temp.join("trusted-root.json"),
+        };
+        assert!(!refresh_descriptors(&gh, &options, &trusted).expect("refresh"));
+        assert!(
+            !called.exists(),
+            "a descriptor far from expiry must not query GitHub"
+        );
         let _ = std::fs::remove_dir_all(temp);
     }
 

@@ -28,6 +28,8 @@ pub fn recover(arch: &str) -> String {
 pub const LAUNCHER: &str = "ZeroDeck-Install.desktop";
 /// Canonical install script name.
 pub const INSTALL: &str = "install.sh";
+/// Canonical uninstall script name.
+pub const UNINSTALL: &str = "uninstall.sh";
 /// Canonical install-script digest file.
 pub const INSTALL_CHECKSUM: &str = "install.sh.sha256";
 /// Canonical checksum manifest name.
@@ -42,6 +44,7 @@ pub fn release_assets(tag: &str, arch: &str) -> Vec<String> {
         manual(tag, arch),
         managed(tag, arch),
         INSTALL.to_owned(),
+        UNINSTALL.to_owned(),
         INSTALL_CHECKSUM.to_owned(),
         LAUNCHER.to_owned(),
         installer(arch),

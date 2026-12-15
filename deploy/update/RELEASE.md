@@ -10,11 +10,11 @@ a branch, and there is no release pull request.
 
 | Asset | Contents |
 |---|---|
-| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
+| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
 | `zerodeck-install-linux-x86_64` | the Rust installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
-| `install.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | user entry point and detached installer digest |
+| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; use `releases/latest/download/install.sh` or `uninstall.sh` |
 | `candidate.json` | attested candidate identity and asset table |
 | `SHA256SUMS.txt` | checksums for every asset except `candidate.json` and the manifest itself |
 
@@ -140,27 +140,43 @@ transaction and pins it; a later channel upgrade does not move it.
 
 ## Installer and host transaction
 
-`install.sh` is a minimal entry point. It verifies the pinned Rust installer digest, then
+Users can install and remove from Konsole without manually downloading an asset:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
+```
+
+`uninstall.sh` delegates to the installed `zerodeck uninstall` command and keeps the same interactive
+confirmation and data-preservation rules as the CLI.
+
+`install.sh` is a minimal entry point. It verifies the pinned Rust installer digest, then runs
 `zerodeck-install`. Channel installs use `--channel stable|beta|testing` (`--beta` is an alias);
 `--version vX.Y.Z` follows the signed `channels/releases/<tag>/install-release.json` descriptor; and
 `--pr N [--full]` installs the official baseline and then runs the approved preview switch with the
-requested scope. There is no manual two-step requirement. The installer reads the root-owned
-sequence floor before accepting a manifest; if an existing installation makes that file unreadable,
-it elevates the verifier instead of silently disabling replay protection.
+requested scope. There is no manual two-step requirement. The helper reports progress stages and
+maps failures to a stage, stable error code, detail and next action. Its bounded desktop reports use
+a private `0600` directory and record the mapped stage, target identity, warnings and recovery state
+when reported.
 
-1. verifies the signed `<channel>-install.json` and its detached signature;
-2. plans the download and free-space requirement without changing anything;
-3. downloads the exact archives with bounded size and SHA-256 verification;
-4. extracts the manual archive with path and entry-type checks;
-5. elevates only for `zerodeck-install host`, which copies the verified archives into a root-only
-   work directory, compares the manual and managed `release.json` identities, journals every
-   controller/unit/config/current path, switches `current` before stopping the old unit, starts the
-   new unit, verifies its full authenticated readiness identity, and only then commits
-   `UpdateState.host`. A failure stops/disables what the transaction started and restores every
-   journaled path. A marker failure after the commit is reported but does not turn the committed
-   transaction into an error. `update.env` keeps custom installed endpoints unless an explicit
-   environment override is supplied, and a lower `data_schema` copies plugin data under
-   `<root>/backups/` before activation.
+1. `zerodeck-install install` requests elevation once through `sudo`, then re-executes the helper as
+   root from a root-owned temporary directory after copying and hashing both the helper and the
+   keyring;
+2. the elevated helper verifies the signed channel descriptor and detached signature, enforces the
+   root-owned sequence floor and trusted clock, and checks the installed generation and integrity;
+3. it plans the download and free-space requirement without changing anything, then downloads the
+   exact archives with bounded size and SHA-256 verification;
+4. `install_host_checked` copies the verified archives into a root-only work directory, preflights
+   actual peak storage for the update and temporary filesystems, extracts and validates both archive
+   layouts and the shared build identity, and records the authenticated generation integrity
+   inventory;
+5. the host transaction journals every controller/unit/config/current path, switches `current`
+   before stopping the old unit, starts the new unit, verifies its full authenticated readiness
+   identity, and only then commits `UpdateState.host`. A failure stops/disables what the transaction
+   started and restores every journaled path. A marker or committed-cleanup failure is reported as a
+   warning but does not turn the committed transaction into an error. `update.env` keeps custom
+   installed endpoints unless an explicit environment override is supplied, and a lower `data_schema`
+   copies plugin data under `<root>/backups/` before activation.
 
 No Bash recovery shim exists. `zerodeck-recover` is a standalone binary that reads only the recovery
 journal and commit marker, restores controller/units/recover/state backups unless the transaction

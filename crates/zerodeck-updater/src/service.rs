@@ -378,6 +378,19 @@ impl SystemdService {
         let baseline = self
             .baseline()?
             .ok_or_else(|| UpdateError::InvocationBaselineMissing(self.unit.clone()))?;
+        self.probe_identity(expected, Some(&baseline)).await
+    }
+
+    /// Check an already running generation without claiming a new activation.
+    pub async fn check_running(&self, expected: &ReleaseIdentity) -> Result<(), UpdateError> {
+        self.probe_identity(expected, None).await
+    }
+
+    async fn probe_identity(
+        &self,
+        expected: &ReleaseIdentity,
+        baseline: Option<&str>,
+    ) -> Result<(), UpdateError> {
         if !self.systemctl.is_active(&self.unit).await? {
             return Err(UpdateError::ServiceNotRunning(self.unit.clone()));
         }
@@ -388,7 +401,7 @@ impl SystemdService {
         if invocation.is_empty() {
             return Err(UpdateError::ServiceNotRunning(self.unit.clone()));
         }
-        if invocation == baseline {
+        if Some(invocation.as_str()) == baseline {
             return Err(UpdateError::ServiceNotRestarted(self.unit.clone()));
         }
 

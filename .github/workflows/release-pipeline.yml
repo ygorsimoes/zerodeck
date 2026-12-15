@@ -276,6 +276,7 @@ jobs:
             dist/zerodeck-${{ inputs.tag }}-linux-x86_64.tar.gz
             dist/zerodeck-${{ inputs.tag }}-linux-x86_64.managed.tar.gz
             dist/install.sh
+            dist/uninstall.sh
             dist/zerodeck-recover-linux-x86_64
             dist/ZeroDeck-Install.desktop
             dist/candidate.json
@@ -301,6 +302,7 @@ jobs:
             "dist/zerodeck-${TAG}-linux-x86_64.tar.gz" \
             "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
             "dist/install.sh" \
+            "dist/uninstall.sh" \
             "dist/zerodeck-recover-linux-x86_64" \
             "dist/ZeroDeck-Install.desktop" \
             "dist/candidate.json"; do

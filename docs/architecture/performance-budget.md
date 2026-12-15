@@ -1,8 +1,20 @@
-# Performance Budgets
+# Performance budgets
 
 These are engineering budgets for the Phase 4 release candidate, not Steam Deck measurements. Any
 numbers observed on a physical device are optional context for a pull request or release note; they
 never gate a merge or a channel.
+
+> **Baseline at a glance:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
+> **62 ms p95**, idle RSS **9.4 MiB** measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf`.
+> Treat these as a development baseline, not a device guarantee.
+
+## Measured baseline
+
+| Metric | Measured | Context |
+|---|---:|---|
+| Release binary | **9.5 MiB** | release profile |
+| Launch to first `/healthz` reply | **62 ms p95** | p95 over 20 runs, empty plugin directory |
+| Idle memory (RSS) | **9.4 MiB** | no plugin workers, CEF disabled for isolation |
 
 ## Budgets
 

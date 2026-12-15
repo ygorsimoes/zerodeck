@@ -12,6 +12,7 @@ mod catalog;
 pub mod doctor;
 mod generation;
 mod host;
+pub mod install_log;
 mod install_manifest;
 mod journal;
 mod plugin_adoption;
@@ -56,9 +57,13 @@ pub use catalog::{
     AuthorizedRelease, Catalog, Channel, ChannelSource, HttpChannelSource, InstalledRelease,
     SelectionPolicy,
 };
-pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, run_doctor};
-pub use generation::{GenerationId, GenerationLayout, GenerationRelease, GenerationStore};
-pub use host::{HostInstallOptions, HostInstallOutcome, install_host, install_host_with};
+pub use doctor::{Check, CheckStatus, DoctorOptions, DoctorReport, EXPECTED_UNITS, run_doctor};
+pub use generation::{
+    GenerationId, GenerationLayout, GenerationRelease, GenerationStore, IntegrityState,
+};
+pub use host::{
+    HostInstallOptions, HostInstallOutcome, install_host, install_host_checked, install_host_with,
+};
 pub use install_manifest::{
     EXACT_INSTALL_DESCRIPTOR_SCHEMA, ExactInstallDescriptor, INSTALL_MANIFEST_SCHEMA, InstallAsset,
     InstallManifest, InstallPlan, MAX_INSTALL_ASSET_BYTES, MAX_INSTALL_MANIFEST_BYTES,
@@ -369,6 +374,17 @@ pub enum UpdateError {
     /// A generation directory does not contain the expected release identity.
     #[error("cached generation `{0}` is incomplete or corrupt")]
     CorruptGeneration(GenerationId),
+
+    /// A generation's content no longer matches its authenticated integrity inventory.
+    #[error("generation `{generation}` failed integrity verification: {reason}")]
+    IntegrityMismatch {
+        generation: GenerationId,
+        reason: String,
+    },
+
+    /// A legacy generation has no authenticated integrity inventory.
+    #[error("generation `{0}` has no authenticated integrity inventory")]
+    IntegrityUnverified(GenerationId),
 
     /// Another maintenance operation holds the shared/exclusive guard.
     #[error("another ZeroDeck maintenance operation is in progress")]

@@ -57,7 +57,11 @@ enum CommandKind {
     },
     /// Print the installed, staged and pending state.
     Status,
-    /// Verify the signed catalog and stage an available update.
+    /// Restart the installed daemon via systemd.
+    Restart,
+    /// Reset CEF safe mode using the local daemon.
+    ResetCef,
+    /// Check the signed catalog without staging an update.
     Update {
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
         channel: Option<String>,
@@ -83,6 +87,9 @@ enum CommandKind {
     Doctor,
     /// Show bounded service logs.
     Logs {
+        /// Show the last desktop installation report.
+        #[arg(long, conflicts_with = "follow")]
+        install: bool,
         #[arg(long)]
         follow: bool,
         #[arg(long, default_value_t = 100)]
@@ -240,7 +247,9 @@ fn needs_privilege(cli: &Cli) -> bool {
         | CommandKind::Uninstall
         | CommandKind::Qam { .. } => true,
         CommandKind::Upgrade { .. } => !cli.check,
-        CommandKind::Repair
+        CommandKind::Restart
+        | CommandKind::ResetCef
+        | CommandKind::Repair
         | CommandKind::Status
         | CommandKind::Doctor
         | CommandKind::Logs { .. }
@@ -287,6 +296,49 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             if cli.json {
                 args.push("--json".to_owned());
             }
+        }
+        CommandKind::Restart => {
+            let mut command = if zerodeck_platform::current_process_identity().euid == 0 {
+                Command::new("/usr/bin/systemctl")
+            } else {
+                let mut command = Command::new("sudo");
+                command.args(["--", "/usr/bin/systemctl"]);
+                command
+            };
+            if !command
+                .args(["restart", "zerodeck.service"])
+                .status()?
+                .success()
+            {
+                return Err("daemon restart failed".into());
+            }
+            return Ok(());
+        }
+        CommandKind::ResetCef => {
+            let endpoint = std::env::var("ZERODECK_READY_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:1337".to_owned());
+            let base = url::Url::parse(&endpoint)?;
+            let token_url = base.join("/auth/token")?;
+            let reset_url = base.join("/cef/reset")?;
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            let token = client.get(token_url).send()?.error_for_status()?.text()?;
+            let response = client
+                .post(reset_url)
+                .header("X-Decky-Auth", token.trim())
+                .send()?
+                .error_for_status()?;
+            let result: serde_json::Value = serde_json::from_str(&response.text()?)?;
+            if result.get("reset").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err("CEF safe mode reset was not accepted by the daemon".into());
+            }
+            if !cli.quiet {
+                println!("CEF safe mode reset: true");
+            }
+            return Ok(());
         }
         CommandKind::Status => {
             args.push("status".to_owned());
@@ -346,7 +398,18 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 args.push("--json".to_owned());
             }
         }
-        CommandKind::Logs { follow, lines } => {
+        CommandKind::Logs {
+            follow,
+            lines,
+            install,
+        } => {
+            if *install {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&zerodeck_updater::install_log::latest()?)?
+                );
+                return Ok(());
+            }
             args.extend(["logs".to_owned(), "--lines".to_owned(), lines.to_string()]);
             if *follow {
                 args.push("--follow".to_owned());

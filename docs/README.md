@@ -1,56 +1,74 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="ZeroDeck" width="88" />
+
 # ZeroDeck documentation
 
-Start with the page that matches what you are trying to do. Each topic has one canonical page;
-other documents link here instead of repeating commands.
+**Pick the path that matches what you need. Each topic has one canonical page here; other documents
+link to it instead of repeating procedures.**
+
+[Steam Deck guide](guides/steamdeck.md) · [Compatibility](architecture/compatibility-matrix.md) · [Architecture](architecture/adr/README.md) · [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md)
+
+</div>
+
+## Start here
+
+| I want to… | Go to |
+|---|---|
+| Install, update, recover or uninstall ZeroDeck on a Steam Deck | [Steam Deck guide](guides/steamdeck.md) |
+| Check whether a Decky plugin or Steam client feature is supported | [Compatibility matrix](architecture/compatibility-matrix.md) |
+| Understand performance numbers and how to reproduce them | [Performance budgets](architecture/performance-budget.md) |
+| Set up the development environment or open a PR | [CONTRIBUTING.md](../CONTRIBUTING.md) |
+| Report a security issue | [SECURITY.md](../SECURITY.md) |
+| Publish a release, sign a channel or qualify a candidate | [Release and channel runbook](../deploy/update/RELEASE.md) |
 
 ## Using ZeroDeck
 
 | Page | What it answers |
 |---|---|
-| [Steam Deck guide](guides/steamdeck.md) | Install, open the panel, update, roll back, diagnose, uninstall and what is preserved. |
-| [Compatibility matrix](architecture/compatibility-matrix.md) | Which Decky contracts are tested, partial or not yet supported. |
-| [Performance budgets](architecture/performance-budget.md) | What is measured, how to reproduce it and what the numbers mean. |
-| [Security policy](../SECURITY.md) | How to report a vulnerability and which protections are already in place. |
+| [Steam Deck guide](guides/steamdeck.md) | Installation, first use, Gaming Mode, updates, previews, rollback, diagnostics, uninstall and what is preserved. |
+| [Compatibility matrix](architecture/compatibility-matrix.md) | Which Decky contracts are tested, partial or not yet supported, and the test evidence for each row. |
+| [Performance budgets](architecture/performance-budget.md) | Engineering budgets, measured baseline, concurrency caps and measurement commands. |
+| [Security policy](../SECURITY.md) | Supported versions, private vulnerability reporting, implemented protections and residual risks. |
 
-## Reference
+## Architecture and reference
 
 | Page | What it defines |
 |---|---|
-| [Wire and plugin protocol](architecture/wire-protocol.md) | HTTP/WebSocket routes, auth, plugin IPC, manifests and worker environment. |
-| [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | The browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
-| [Threat model](architecture/threat-model.md) | Assets, trust boundaries, mitigations and residual risks. |
+| [Wire and plugin protocol](architecture/wire-protocol.md) | HTTP/WebSocket routes, authentication, plugin IPC, manifests and worker environment. |
+| [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | Browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
+| [Threat model](architecture/threat-model.md) | Assets, actors, trust boundaries, mitigations and residual risks. |
 | [Preview descriptors](architecture/preview-descriptors.md) | Descriptor, signed index, bundle import, activation and offline return. |
-| [QAM probe](architecture/qam-probe.md) | Development-only CDP capture, sanitization and fixtures. |
 | [Steam UI bridge](architecture/steam-ui-bridge.md) | Runtime discovery, QAM renderer contract, patch ownership and fallback. |
-| [QAM physical QA](architecture/qam-qa.md) | The acceptance matrix for a real Steam Deck and Polkit prompt. |
-| [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader, including ADRs 0021 and 0022. |
+| [QAM probe](architecture/qam-probe.md) | Development-only CDP capture, sanitization and fixtures. |
+| [QAM physical QA](architecture/qam-qa.md) | Acceptance matrix for a physical Steam Deck and Polkit prompt. |
+| [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader and its release process. |
 
 ## Operating and releasing
 
 | Page | Audience |
 |---|---|
 | [Manual archive guide](../deploy/update/README.md) | Someone who extracted a release tarball and needs the included binaries and docs. |
-| [Release and channel runbook](../deploy/update/RELEASE.md) | Maintainers publishing releases, signing channels and recovering an installation. |
-| [Release qualification](../docs/architecture/adr/0016-container-qualification.md) | Maintainers qualifying exact release archives in the Docker lifecycle suite. |
+| [Release and channel runbook](../deploy/update/RELEASE.md) | Maintainers publishing releases, signing channels, qualifying candidates and recovering installations. |
+| [Lifecycle stabilization plan](guides/lifecycle-stabilization.md) | Maintainers tracking implementation, candidate qualification and promotion gates. |
+| [Container qualification ADR](architecture/adr/0016-container-qualification.md) | Why release qualification runs the packaged lifecycle suite inside the pinned Docker image. |
 
 ## Contributing
 
 | Page | What it covers |
 |---|---|
-| [CONTRIBUTING.md](../CONTRIBUTING.md) | Development environment, commands, commit conventions and pull requests. |
-| [AGENTS.md](../AGENTS.md) | Mandatory rules for AI coding agents and automated contributors. |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Development environment, `just` recipes, CI jobs, commit conventions and pull requests. |
+| [AGENTS.md](../AGENTS.md) | Mandatory rules and invariants for AI coding agents and automated contributors. |
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community expectations. |
 | [Changelog](../CHANGELOG.md) | Released changes, generated by the release train. |
+| [Architecture decisions](architecture/adr/README.md) | Context, decision and consequences for accepted designs. |
 
-## Design history
-
-Accepted architecture decisions live under [`architecture/adr/`](architecture/adr/). When a design
-changes, update the relevant reference page and add an ADR rather than rewriting an accepted
-decision.
-
-## Keeping documentation current
+## Documentation rules
 
 - Every command shown to users must be exercised by a test or by the release smoke check.
-- A feature table row must name the evidence that fails when the behavior regresses.
-- `deploy/update/tests/docs-links.sh` checks relative links, local anchors and required pages,
+- A compatibility row must name the test suite that fails when the contract regresses.
+- The README is the landing page; the Steam Deck guide owns user procedures; the release runbook owns
+  maintainer operations. Link to a canonical page instead of duplicating it.
+- Accepted ADRs are not rewritten. Add a new ADR when a design changes and update the reference page.
+- `deploy/update/tests/docs-links.sh` checks relative paths, local anchors and required pages,
   including the documentation packaged inside a release archive.

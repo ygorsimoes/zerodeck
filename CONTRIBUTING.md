@@ -3,6 +3,19 @@
 Thank you for helping build ZeroDeck. This guide covers the development environment, the checks that
 gate a merge, the commit conventions and the clean-room rules.
 
+## Quick start
+
+```bash
+git clone https://github.com/ygorsimoes/zerodeck.git
+cd zerodeck
+just setup      # once: build the pinned dev image and install frontend dependencies
+just check      # formatting, lints, rustdoc, tests, licenses and frontend checks
+just dev        # run zerodeckd on 127.0.0.1:1337 with home in ./.dev-homebrew
+```
+
+Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. The
+[documentation map](docs/README.md) lists the canonical page for every topic.
+
 ## Core principles
 
 1. **Clean-room MIT only.** ZeroDeck is licensed under the [MIT License](LICENSE). Do not copy,
@@ -47,17 +60,20 @@ just clean          # drop the dev containers and their cache volumes
 Focused checks:
 
 ```bash
-just check-rust       # rustfmt, clippy -D warnings, rustdoc -D warnings, cargo test
-just test-privileged  # root-only tests (privilege drop, worker reaping, root plugin ownership)
-just coverage         # Rust coverage report (HTML + lcov) in ./coverage
-just deny             # deny.toml: licenses, advisories, sources
-just check-python     # ruff, strict pyright, unittest
-just py-test-on 3.10  # Python worker host tests on one interpreter
-just py-matrix        # ...on every supported interpreter: 3.10, 3.11, 3.12, 3.13
-just check-frontend   # biome, tsc, vite build, node tests
-just lint-infra       # version pins, compose config, actionlint, zizmor, hadolint
-just fuzz zip_extract 120   # fuzz one untrusted-input parser
-just fuzz-all 30            # every fuzz target
+just check-rust          # rustfmt, clippy -D warnings, rustdoc -D warnings, cargo test
+just test-lifecycle      # packaged fixture with the real daemon and controller
+just test-recovery       # independent journal and zerodeck-recover tests
+just test-qualification  # exact release archives; linux/x86_64 only
+just test-privileged     # root-only tests (privilege drop, worker reaping, root plugin ownership)
+just coverage            # Rust coverage report (HTML + lcov) in ./coverage
+just deny                # deny.toml: licenses, advisories, sources
+just check-python        # ruff, strict pyright, unittest
+just py-test-on 3.10     # Python worker host tests on one interpreter
+just py-matrix           # ...on every supported interpreter: 3.10, 3.11, 3.12, 3.13
+just check-frontend      # biome, tsc, vite build, node tests
+just lint-infra          # version pins, compose config, actionlint, zizmor, hadolint
+just fuzz zip_extract 120  # fuzz one untrusted-input parser
+just fuzz-all 30           # every fuzz target
 ```
 
 The shipped runtime image and release archive:
@@ -147,16 +163,16 @@ which is one reason Docker is the recommended path. Recipes that are Docker by n
 
 ## Documentation
 
-- The [documentation map](docs/README.md) names the canonical page for each topic. Add a link there
-  when you add a page.
-- User-facing commands belong in the [Steam Deck guide](docs/guides/steamdeck.md); architecture and
-  wire contracts belong in [`docs/architecture/`](docs/architecture). Do not duplicate a procedure
-  in the README, the guide and the runbook.
+- [`README.md`](README.md) is the project landing page; [`docs/README.md`](docs/README.md) is the
+  documentation map. Add a link there when you add a page.
+- User-facing procedures belong in the [Steam Deck guide](docs/guides/steamdeck.md); architecture,
+  wire contracts and security details belong under [`docs/architecture/`](docs/architecture) and
+  [`SECURITY.md`](SECURITY.md). Do not duplicate a procedure across the README, guide and runbook.
 - `deploy/update/tests/docs-links.sh` checks relative links, local anchors and required pages,
-  including the documentation inside a packaged manual archive. Run it after moving or renaming a
-  document.
+  including the documentation packaged inside a manual archive. Run `just docs-links` after moving,
+  renaming or adding a heading referenced from another page.
 - Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
-  Do not rewrite an accepted ADR; add a new one.
+  Do not rewrite an accepted ADR; add a new one and list it in the ADR index.
 
 ## Pull requests and commits
 

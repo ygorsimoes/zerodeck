@@ -476,6 +476,9 @@ impl Harness {
             format!(r#"{{"schema":1,"build_id":"{build_id}","version":"{version}"}}"#),
         )
         .expect("write release manifest");
+        self.store
+            .record_authenticated_tree(&id, &generation)
+            .expect("record fixture integrity");
         (id.clone(), release_for(&id, version, build_id))
     }
 
@@ -1569,6 +1572,108 @@ async fn rollback_is_offline_and_rejects_a_quarantined_target() {
         stopped.read_state().confirmed_generation().cloned(),
         Some(target)
     );
+}
+
+#[tokio::test]
+async fn upgrade_activation_rejects_a_tampered_staged_generation() {
+    let harness = Harness::new("upgrade-tampered").await;
+    let (previous, _) = harness.add_generation('a', "1.0.0", "build-old");
+    let (candidate, candidate_release) = harness.add_generation('b', "2.0.0", "build-new");
+    harness
+        .store
+        .switch_to(&previous)
+        .expect("activate previous");
+    harness.write_state(&UpdateState {
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            previous.clone(),
+        )),
+        ..UpdateState::new()
+    });
+    harness.set_catalog(candidate_release.clone(), now() - 10, now() + 3_600);
+    harness.set_running(true);
+    fs::write(
+        harness
+            .store
+            .generation_dir(&candidate)
+            .join("frontend/index.js"),
+        b"tampered",
+    )
+    .expect("tamper candidate");
+    harness.enqueue(&ApplyRequest::upgrade(
+        candidate_release,
+        Some(previous.clone()),
+        false,
+    ));
+    let error = harness
+        .apply()
+        .await
+        .expect_err("a tampered staged generation must never activate");
+    assert!(
+        matches!(error, UpdateError::IntegrityMismatch { .. }),
+        "{error:?}"
+    );
+    assert_eq!(harness.current(), Some(previous));
+    assert_eq!(harness.calls(), Vec::new());
+}
+
+#[tokio::test]
+async fn rollback_accepts_legacy_and_rejects_a_tampered_inventoried_target() {
+    let legacy = Harness::new("rollback-legacy").await;
+    let (target, _) = legacy.add_generation('a', "1.0.0", "build-old");
+    let (current, current_release) = legacy.add_generation('b', "2.0.0", "build-new");
+    fs::remove_file(legacy.store.integrity_path(&target)).expect("remove legacy inventory");
+    legacy.store.switch_to(&current).expect("activate current");
+    legacy.write_state(&UpdateState {
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
+        rollback_target: Some(target.clone()),
+        ..UpdateState::new()
+    });
+    legacy.set_catalog(current_release, now() - 100, now() - 1);
+    legacy.set_running(true);
+    enqueue_rollback(&legacy.store, &legacy.state).expect("enqueue legacy rollback");
+    legacy
+        .apply()
+        .await
+        .expect("structurally valid legacy target can be restored");
+    assert_eq!(legacy.current(), Some(target));
+
+    let tampered = Harness::new("rollback-tampered").await;
+    let (target, _) = tampered.add_generation('a', "1.0.0", "build-old");
+    let (current, current_release) = tampered.add_generation('b', "2.0.0", "build-new");
+    tampered
+        .store
+        .switch_to(&current)
+        .expect("activate current");
+    tampered.write_state(&UpdateState {
+        confirmed: Some(zerodeck_updater::ConfirmedGeneration::unknown(
+            current.clone(),
+        )),
+        rollback_target: Some(target.clone()),
+        ..UpdateState::new()
+    });
+    tampered.set_catalog(current_release, now() - 100, now() - 1);
+    tampered.set_running(true);
+    enqueue_rollback(&tampered.store, &tampered.state).expect("enqueue rollback");
+    fs::write(
+        tampered
+            .store
+            .generation_dir(&target)
+            .join("frontend/index.js"),
+        b"tampered",
+    )
+    .expect("tamper target after enqueue");
+    let error = tampered
+        .apply()
+        .await
+        .expect_err("a tampered inventoried target must fail before mutation");
+    assert!(
+        matches!(error, UpdateError::IntegrityMismatch { .. }),
+        "{error:?}"
+    );
+    assert_eq!(tampered.current(), Some(current));
+    assert_eq!(tampered.calls(), Vec::new());
 }
 
 #[tokio::test]

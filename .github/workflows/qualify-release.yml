@@ -163,6 +163,7 @@ jobs:
             "zerodeck-${TAG}-linux-x86_64.tar.gz" \
             "zerodeck-${TAG}-linux-x86_64.managed.tar.gz" \
             "install.sh" \
+            "uninstall.sh" \
             "ZeroDeck-Install.desktop" \
             "zerodeck-install-linux-x86_64" \
             "zerodeck-recover-linux-x86_64" \

@@ -3,25 +3,17 @@
 #
 # This script only downloads and verifies the pinned Rust installer, then hands every decision to
 # it. Manifest verification, archive downloads, space checks, extraction and the host transaction
-# live in `zerodeck-install`; sudo is requested by that binary only for the host transaction.
+# live in `zerodeck-install`; the Rust helper handles authorization and confirmation.
 set -euo pipefail
 
 PROGRAM="install.sh"
-CHANNEL="stable"
-METADATA_URL="https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
 TARGETS_URL="https://github.com/ygorsimoes/zerodeck/releases/download"
 TAG="__ZERODECK_TAG__"
 HELPER_SHA256="__ZERODECK_INSTALLER_SHA256__"
 EMBEDDED_KEYS="__ZERODECK_TRUSTED_KEYS__"
 TRUSTED_ROOT=""
-CHECK_ONLY=0
-ASSUME_YES=0
-FORCE_REINSTALL=0
+args=()
 ALLOW_HTTP=0
-VERSION=""
-PREVIEW_PR=""
-FULL_PREVIEW=0
-
 usage() {
     cat >&2 <<EOF
 usage: ${PROGRAM} [options]
@@ -32,6 +24,10 @@ usage: ${PROGRAM} [options]
   --pr N                          Install the official baseline, then switch to PR N
   --full                          Require the PR preview to be full scope
   --check                         Verify the signed manifest and print the plan
+  --quiet                         Suppress plan and progress with --yes
+  --verbose                       Print preflight and download details
+  --no-color                      Use plain output
+  --json                          Print a machine-readable check plan
   --yes                           Skip the confirmation prompt
   --force-reinstall               Run the host transaction for the same version
   --trusted-root PATH             Use another pinned keys file (default: embedded keys)
@@ -40,7 +36,7 @@ usage: ${PROGRAM} [options]
   --allow-http                    Allow plain HTTP (local tests only)
   --help                          Show this message
 EOF
-    exit 2
+    exit 0
 }
 
 die() {
@@ -54,38 +50,22 @@ need_value() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --channel) need_value "$@"; CHANNEL="$2"; shift 2 ;;
-        --beta) CHANNEL="beta"; shift ;;
-        --version) need_value "$@"; VERSION="$2"; shift 2 ;;
-        --pr) need_value "$@"; PREVIEW_PR="$2"; shift 2 ;;
-        --full) FULL_PREVIEW=1; shift ;;
-        --metadata-url) need_value "$@"; METADATA_URL="$2"; shift 2 ;;
-        --targets-url) need_value "$@"; TARGETS_URL="$2"; shift 2 ;;
+        --channel|--version|--pr|--metadata-url) need_value "$@"; args+=("$1" "$2"); shift 2 ;;
+        --targets-url) need_value "$@"; TARGETS_URL="$2"; args+=("$1" "$2"); shift 2 ;;
         --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
-        --check|--dry-run) CHECK_ONLY=1; shift ;;
-        --yes) ASSUME_YES=1; shift ;;
-        --force-reinstall) FORCE_REINSTALL=1; shift ;;
-        --allow-http) ALLOW_HTTP=1; shift ;;
+        --check|--dry-run|--yes|--beta|--full|--force-reinstall|--quiet|--verbose|--no-color|--json) args+=("$1"); shift ;;
+        --allow-http) ALLOW_HTTP=1; args+=("$1"); shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 
-[[ "${CHANNEL}" == "stable" || "${CHANNEL}" == "beta" || "${CHANNEL}" == "testing" ]] || \
-    die "--channel must be stable, beta or testing"
-[[ -z "${VERSION}" || "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || \
-    die "--version must be v<SemVer>"
-[[ -z "${PREVIEW_PR}" || "${PREVIEW_PR}" =~ ^[1-9][0-9]*$ ]] || \
-    die "--pr must be a positive pull request number"
-[[ "${FULL_PREVIEW}" -eq 0 || -n "${PREVIEW_PR}" ]] || die "--full requires --pr"
-[[ -z "${VERSION}" || -z "${PREVIEW_PR}" ]] || die "choose --version or --pr, not both"
 [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || die "installer tag is not embedded"
 [[ "${HELPER_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installer digest is not embedded"
 [[ "${EMBEDDED_KEYS}" =~ ^[0-9a-f]{64}([[:space:]]+[0-9a-f]{64})*$ ]] || die "embedded keys are invalid"
-METADATA_URL="${METADATA_URL%/}"
 TARGETS_URL="${TARGETS_URL%/}"
 if [[ "${ALLOW_HTTP}" -eq 0 ]]; then
-    [[ "${METADATA_URL}" == https://* && "${TARGETS_URL}" == https://* ]] || \
+    [[ "${TARGETS_URL}" == https://* ]] || \
         die "HTTPS is required unless --allow-http is passed for a local test"
 fi
 
@@ -99,18 +79,20 @@ if [[ -n "${TRUSTED_ROOT}" ]]; then
 else
     keys="${work}/trusted-root.json"
     # The embedded keys are space-separated hex; write the exact pinned document the controller uses.
-    printf '{"keys": [' >"${keys}"
+    printf '{\n  "keys": [' >"${keys}"
     first=1
     for key in ${EMBEDDED_KEYS}; do
         if [[ "${first}" -eq 0 ]]; then printf ', ' >>"${keys}"; fi
         printf '"%s"' "${key}" >>"${keys}"
         first=0
     done
-    printf ']}\n' >>"${keys}"
+    printf ']\n}\n' >>"${keys}"
 fi
 
 helper="${work}/zerodeck-install"
-curl --fail --silent --show-error --location \
+protocols="=https"
+[[ "${ALLOW_HTTP}" -eq 1 ]] && protocols="=http,https"
+curl --proto "$protocols" --proto-redir "$protocols" --retry 2 --connect-timeout 10 --max-time 600 --fail --silent --show-error --location \
     "${TARGETS_URL}/${TAG}/zerodeck-install-linux-x86_64" -o "${helper}" || \
     die "cannot download the pinned installer"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -121,32 +103,10 @@ fi
 [[ "${actual}" == "${HELPER_SHA256}" ]] || die "the installer digest does not match install.sh"
 chmod 0755 "${helper}"
 
-args=(install --channel "${CHANNEL}" --metadata-url "${METADATA_URL}" \
-    --targets-url "${TARGETS_URL}" --keys "${keys}")
-[[ "${CHECK_ONLY}" -eq 1 ]] && args+=(--check)
-[[ "${ASSUME_YES}" -eq 1 ]] && args+=(--yes)
-[[ "${FORCE_REINSTALL}" -eq 1 ]] && args+=(--force-reinstall)
-[[ "${ALLOW_HTTP}" -eq 1 ]] && args+=(--allow-http)
-[[ -z "${VERSION}" ]] || args+=(--version "${VERSION}")
-[[ -z "${PREVIEW_PR}" ]] || args+=(--pr "${PREVIEW_PR}")
-[[ "${FULL_PREVIEW}" -eq 0 ]] || args+=(--full)
-
-# Show the verified plan before asking for the desktop password. The Rust installer performs the
-# authoritative plan; this entry point only adds the human confirmation and then passes --yes.
-if [[ "${CHECK_ONLY}" -eq 0 && "${ASSUME_YES}" -eq 0 ]]; then
-    if [[ -t 0 && -t 1 ]]; then
-        "${helper}" "${args[@]}" --check || die "the installer rejected the verified plan"
-        read -r -p "${PROGRAM}: install this verified plan now? [y/N] " answer || die "cancelled"
-        [[ "${answer}" =~ ^[Yy]$ ]] || die "cancelled"
-        args+=(--yes)
-    else
-        die "rerun with --yes in a noninteractive environment"
-    fi
+# `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
+# Rust helper the terminal for plan confirmation and sudo prompts while bash keeps reading the pipe.
+if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; then
+    "$helper" install --keys "$keys" "${args[@]}" </dev/tty
+else
+    "$helper" install --keys "$keys" "${args[@]}"
 fi
-
-if [[ -e /home/.zerodeck/state/trust.json && "$(id -u)" -ne 0 ]]; then
-    # The sequence floor is root-owned 0600 state. Reading it before sudo would silently disable
-    # replay protection, so an existing installation runs the verifier with authorization.
-    exec sudo -- "${helper}" "${args[@]}"
-fi
-exec "${helper}" "${args[@]}"

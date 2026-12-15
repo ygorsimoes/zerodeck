@@ -189,6 +189,7 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS.txt
             dist/install.sh
+            dist/uninstall.sh
             dist/install.sh.sha256
             dist/ZeroDeck-Install.desktop
             dist/zerodeck-install-linux-x86_64

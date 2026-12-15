@@ -115,6 +115,12 @@ enum Command {
         /// Require the PR preview to have full scope.
         #[arg(long)]
         full: bool,
+        /// Digest of the preview descriptor approved by the caller.
+        #[arg(long, hide = true)]
+        expected_preview_descriptor: Option<String>,
+        /// Generation that must still be the official baseline before activating the preview.
+        #[arg(long, hide = true)]
+        expected_baseline_generation: Option<String>,
     },
     /// Typed QAM administration commands.
     Admin {
@@ -632,7 +638,19 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             target,
             start,
             full,
-        } => run_switch(&cli.root, &target.join(" "), start, full).await,
+            expected_preview_descriptor,
+            expected_baseline_generation,
+        } => {
+            run_switch(
+                &cli.root,
+                &target.join(" "),
+                start,
+                full,
+                expected_preview_descriptor.as_deref(),
+                expected_baseline_generation.as_deref(),
+            )
+            .await
+        }
         Command::Admin { command } => run_admin(&cli.root, command).await,
         Command::Qam { action, json } => run_qam(&cli.root, action, json),
         Command::Status { json } => run_status(&cli.root, json),
@@ -727,6 +745,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         start,
                         None,
                         None,
+                        None,
                     )
                     .await
                 } else {
@@ -749,6 +768,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                         yes,
                         replace,
                         start,
+                        None,
                         None,
                         None,
                     )
@@ -1206,7 +1226,14 @@ async fn run_upgrade(root: &Path, start: bool, channel: Option<&str>) -> Result<
     }
 }
 
-async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Result<(), UpdateError> {
+async fn run_switch(
+    root: &Path,
+    target: &str,
+    start: bool,
+    full: bool,
+    expected_preview_descriptor: Option<&str>,
+    expected_baseline_generation: Option<&str>,
+) -> Result<(), UpdateError> {
     match target {
         "back" => return run_switch_back(root, start).await,
         "stable" | "beta" => {
@@ -1223,7 +1250,21 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
                 .map_err(|_| {
                     UpdateError::PreviewRejected("pr target must be a number".to_owned())
                 })?;
-            run_switch_preview(root, pr, start, full).await
+            let baseline = expected_baseline_generation
+                .map(GenerationId::new)
+                .transpose()?;
+            run_switch_preview_expected(
+                root,
+                pr,
+                start,
+                full,
+                None,
+                None,
+                None,
+                expected_preview_descriptor,
+                baseline.as_ref(),
+            )
+            .await
         }
         _ => Err(UpdateError::InvalidChannel(target.to_owned())),
     }
@@ -1613,15 +1654,23 @@ async fn fetch_preview_target(
     })
 }
 
-async fn run_switch_preview(
-    root: &Path,
-    pr: u64,
-    start: bool,
-    full: bool,
-) -> Result<(), UpdateError> {
-    run_switch_preview_expected(root, pr, start, full, None, None, None).await
+fn check_preview_digest(descriptor_path: &Path, expected: Option<&str>) -> Result<(), UpdateError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let bytes = fs::read(descriptor_path).map_err(|source| UpdateError::Io {
+        path: descriptor_path.to_owned(),
+        source,
+    })?;
+    if digest_bytes(&bytes) != expected {
+        return Err(UpdateError::PreviewRejected(
+            "preview descriptor changed after confirmation".into(),
+        ));
+    }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_switch_preview_expected(
     root: &Path,
     pr: u64,
@@ -1630,6 +1679,8 @@ async fn run_switch_preview_expected(
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
     operation_id: Option<Uuid>,
+    expected_descriptor: Option<&str>,
+    expected_baseline: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let now = unix_now();
     let keys = preview_keys_path();
@@ -1664,6 +1715,8 @@ async fn run_switch_preview_expected(
         expected,
         expected_source,
         operation_id,
+        expected_descriptor,
+        expected_baseline,
     )
     .await;
     let _ = fs::remove_dir_all(&work);
@@ -1672,6 +1725,7 @@ async fn run_switch_preview_expected(
 
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "one preview transaction needs the signed entry, keys, work dir, scope and expected target"
 )]
 async fn switch_preview_inner(
@@ -1685,8 +1739,19 @@ async fn switch_preview_inner(
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
     operation_id: Option<Uuid>,
+    expected_descriptor: Option<&str>,
+    expected_baseline: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
+    if let Some(expected) = expected_baseline {
         let current = GenerationStore::open_existing(root)?.current_reference()?;
         if current.as_ref() != Some(expected) {
             return Err(UpdateError::StaleRequest {
@@ -1712,6 +1777,7 @@ async fn switch_preview_inner(
     )
     .await?;
     let descriptor = verify_preview_files(&descriptor_path, &signature_path, keys, now)?;
+    check_preview_digest(&descriptor_path, expected_descriptor)?;
     if descriptor.pr != entry.pr
         || descriptor.tested_sha != entry.tested_sha
         || descriptor.digest != entry.digest
@@ -1748,6 +1814,24 @@ async fn switch_preview_inner(
             "this preview is managed-only but --full was requested".to_owned(),
         ));
     }
+    // Identity binding above proves this is the descriptor the caller approved. Re-read the
+    // signed index and revalidate expiry/revocations immediately before mutating so approval and
+    // current authorization remain separate, necessary guarantees.
+    let revalidated_at = unix_now();
+    let latest = fetch_preview_entry(root, entry.pr, revalidated_at).await?;
+    if latest.pr != entry.pr
+        || latest.tag != entry.tag
+        || latest.tested_sha != entry.tested_sha
+        || latest.digest != entry.digest
+        || latest.size != entry.size
+        || latest.scope != entry.scope
+        || latest.release_id != entry.release_id
+    {
+        return Err(UpdateError::PreviewRejected(
+            "preview authorization changed before activation".to_owned(),
+        ));
+    }
+    descriptor.validate(revalidated_at)?;
     if descriptor.scope == PreviewScope::Managed {
         run_preview_install(
             root,
@@ -1760,6 +1844,7 @@ async fn switch_preview_inner(
             true,
             start,
             expected_source,
+            expected_baseline,
             operation_id,
         )
         .await?;
@@ -1777,6 +1862,7 @@ async fn switch_preview_inner(
         start,
         now,
         expected_source,
+        expected_baseline,
         operation_id,
     )
     .await
@@ -1794,6 +1880,7 @@ async fn full_preview_install(
     start: bool,
     now: u64,
     expected_source: Option<&GenerationId>,
+    expected_baseline: Option<&GenerationId>,
     operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let assets = descriptor
@@ -1829,6 +1916,18 @@ async fn full_preview_install(
         verify_asset(path, asset)?;
     }
     let _ = keys;
+    let expected_generation = expected_baseline.or(expected_source);
+    if let Some(expected) = expected_generation {
+        let store = GenerationStore::new(root)?;
+        let _guard = acquire_maintenance_exclusive(&store)?;
+        let current = store.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
     let state = state_store(root);
     let persisted = state.read()?;
     if persisted.pending.is_some() {
@@ -1911,15 +2010,6 @@ async fn full_preview_install(
         .preview
         .as_ref()
         .is_some_and(|session| session.anchor_host_backup.is_some());
-    if let Some(expected) = expected_source {
-        let current = GenerationStore::open_existing(root)?.current_reference()?;
-        if current.as_ref() != Some(expected) {
-            return Err(UpdateError::StaleRequest {
-                expected: Some(expected.clone()),
-                found: current,
-            });
-        }
-    }
     let outcome = install_host_with(
         &HostInstallOptions {
             package: manual,
@@ -1939,7 +2029,7 @@ async fn full_preview_install(
             check: false,
             expected_version: Some(descriptor.version.clone()),
             expected_build_id: Some(descriptor.build_id.clone()),
-            expected_generation: expected_source.cloned(),
+            expected_generation: expected_generation.cloned(),
         },
         move |state| {
             let pending = state.pending.as_mut().ok_or_else(|| {
@@ -2135,7 +2225,11 @@ async fn restore_preview_runtime(
             {
                 eprintln!("zerodeckctl: could not record the committed preview return: {error}");
             }
-            journal.finish(store.root())?;
+            if let Err(error) = journal.finish(store.root()) {
+                eprintln!(
+                    "zerodeckctl: preview return committed; recovery cleanup pending: {error}"
+                );
+            }
             let next = state.read()?;
             store.gc(&next, &[])?;
             println!("left the preview and restored {}", anchor.generation);
@@ -2156,6 +2250,7 @@ async fn restore_preview_runtime(
 }
 
 /// Restores a full preview's anchor host, generation and selection as one journaled transaction.
+#[allow(clippy::too_many_lines)]
 async fn restore_full_preview_anchor(
     root: &Path,
     session: &zerodeck_updater::PreviewSession,
@@ -2238,7 +2333,11 @@ async fn restore_full_preview_anchor(
             {
                 eprintln!("zerodeckctl: could not record the committed preview return: {error}");
             }
-            journal.finish(store.root())?;
+            if let Err(error) = journal.finish(store.root()) {
+                eprintln!(
+                    "zerodeckctl: preview return committed; recovery cleanup pending: {error}"
+                );
+            }
             let next = state.read()?;
             store.gc(&next, &[])?;
             let _ = fs::remove_dir_all(&backup);
@@ -2700,19 +2799,44 @@ fn remove_public_command_link(user_home: &Path, root: &Path) -> Result<(), Updat
     {
         let _ = fs::remove_file(legacy);
     }
+    remove_desktop_link(user_home, root)
+}
+
+fn remove_desktop_link(user_home: &Path, root: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::process::CommandExt as _;
     let link = user_home.join(".local/bin/zerodeck");
-    let Ok(metadata) = fs::symlink_metadata(&link) else {
-        return Ok(());
-    };
-    if !metadata.file_type().is_symlink() {
-        return Ok(());
+    match fs::symlink_metadata(&link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(UpdateError::Io { path: link, source });
+        }
     }
-    let target = fs::read_link(&link).map_err(|source| UpdateError::Io {
-        path: link.clone(),
-        source,
-    })?;
-    if target == root.join("bin/zerodeck") {
-        fs::remove_file(&link).map_err(|source| UpdateError::Io { path: link, source })?;
+    let (uid, gid, _) = desktop_identity_for_home(user_home)?;
+    if uid == 0 || gid == 0 {
+        return Err(UpdateError::UninstallRefused(
+            "missing desktop identity".into(),
+        ));
+    }
+    let status = std::process::Command::new("/bin/sh")
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-ec",
+            r#"if [ "$(readlink -- "$1")" = "$2" ]; then rm -- "$1"; fi"#,
+            "zerodeck-unlink",
+        ])
+        .arg(&link)
+        .arg(root.join("bin/zerodeck"))
+        .status()
+        .map_err(|source| UpdateError::Io { path: link, source })?;
+    if !status.success() {
+        return Err(UpdateError::UninstallRefused(
+            "desktop CLI cleanup failed".into(),
+        ));
     }
     Ok(())
 }
@@ -2807,8 +2931,9 @@ fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateE
         .map(PathBuf::from)
         .find(|path| path.is_file())
     {
-        // `runuser` resets supplementary groups and the environment, which `CommandExt::uid/gid`
-        // alone does not. No unsafe setgroups call is needed in this crate.
+        // `runuser` resets the environment as well as credentials. Rust's `CommandExt::uid`
+        // already attempts `setgroups(0, NULL)` and ignores EPERM; runuser keeps this path
+        // fail-closed on systems where dropping supplementary groups could be denied.
         let mut command = std::process::Command::new(runuser);
         command.args(["-u", &user, "--"]);
         command
@@ -3124,6 +3249,19 @@ fn run_public_status(root: &Path, json: bool) -> Result<(), UpdateError> {
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
+    println!(
+        "runtime: {} ({})",
+        status.installed_version.as_deref().unwrap_or("unknown"),
+        status.installed_build_id.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "selection: {}",
+        if status.pinned {
+            "pinned"
+        } else {
+            status.selected_channel.as_deref().unwrap_or("unknown")
+        }
+    );
     println!(
         "current: {}",
         status
@@ -3455,6 +3593,8 @@ async fn execute_admin_action(
                         plan.target.as_ref(),
                         expected_source.as_ref(),
                         Some(plan.operation_id),
+                        None,
+                        None,
                     )
                     .await?;
                 }
@@ -4355,6 +4495,7 @@ async fn run_preview_install(
     replace: bool,
     start: bool,
     expected_source: Option<&GenerationId>,
+    expected_baseline: Option<&GenerationId>,
     operation_id: Option<Uuid>,
 ) -> Result<(), UpdateError> {
     let now = SystemTime::now()
@@ -4404,6 +4545,15 @@ async fn run_preview_install(
     let store = GenerationStore::new(root)?;
     {
         let _guard = acquire_maintenance_exclusive(&store)?;
+        if let Some(expected) = expected_baseline {
+            let current = store.current_reference()?;
+            if current.as_ref() != Some(expected) {
+                return Err(UpdateError::StaleRequest {
+                    expected: Some(expected.clone()),
+                    found: current,
+                });
+            }
+        }
         stage_local_archive(&release, &store, archive)?;
     }
 
@@ -4428,6 +4578,14 @@ async fn run_preview_install(
             return Err(UpdateError::StartRequired);
         }
         let current = store.current_reference()?;
+        if let Some(expected) = expected_baseline
+            && current.as_ref() != Some(expected)
+        {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
         if let Some(expected) = expected_source
             && current.as_ref() != Some(expected)
         {
@@ -4471,7 +4629,7 @@ async fn run_preview_install(
         let request = ApplyRequest::preview(
             release,
             session,
-            expected_source.cloned().or(current),
+            expected_baseline.or(expected_source).cloned().or(current),
             start,
         )
         .with_operation_id(operation_id);
@@ -5686,5 +5844,31 @@ mod tests {
         let staged = GenerationId::new("c".repeat(64)).expect("staged");
         let request = ApplyRequest::rollback(staged.clone(), None);
         super::ensure_request_matches(&request, &staged).expect("matching generation");
+    }
+
+    #[test]
+    fn removing_a_desktop_link_is_idempotent_when_the_home_is_already_gone() {
+        let home =
+            std::env::temp_dir().join(format!("zerodeck-missing-home-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("zerodeck-missing-root-{}", uuid::Uuid::new_v4()));
+        super::remove_desktop_link(&home, &root).expect("missing home is a no-op");
+    }
+
+    #[test]
+    fn preview_digest_binding_is_explicit_and_required_when_supplied() {
+        let path =
+            std::env::temp_dir().join(format!("zerodeck-preview-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"descriptor").expect("write descriptor");
+        let actual = super::digest_bytes(b"descriptor");
+        super::check_preview_digest(&path, Some(&actual)).expect("matching digest");
+        let error = super::check_preview_digest(&path, Some(&"0".repeat(64)))
+            .expect_err("a changed descriptor must fail closed");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::PreviewRejected(_)
+        ));
+        super::check_preview_digest(&path, None).expect("unbound direct CLI use");
+        let _ = std::fs::remove_file(path);
     }
 }

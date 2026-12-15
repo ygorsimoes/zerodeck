@@ -103,6 +103,7 @@ pub fn install_host_checked(
     validate: impl FnOnce(&GenerationStore, &Path) -> Result<(), UpdateError>,
     mutate: impl FnOnce(&mut crate::UpdateState) -> Result<(), UpdateError>,
 ) -> Result<HostInstallOutcome, UpdateError> {
+    eprintln!("zerodeck-install: verifying host packages...");
     let work = WorkDir::new()?;
     // Copy both archives into the private work directory while hashing the same descriptor. The
     // verified bytes, not a user-writable path, are what the transaction extracts.
@@ -227,6 +228,7 @@ pub fn install_host_checked(
         destination_existed && !replace,
     );
     let service = ServiceBefore::capture(options)?;
+    eprintln!("zerodeck-install: preparing recovery journal...");
     let journal = RecoveryJournal::begin(store.root(), Uuid::new_v4(), &journal_paths)?;
     let result = (|| {
         if destination_existed && replace {
@@ -269,6 +271,7 @@ pub fn install_host_checked(
             &data_dir_from_env(),
         )?;
 
+        eprintln!("zerodeck-install: installing controller, units and managed generation...");
         install_files(
             options,
             &store,
@@ -305,6 +308,7 @@ pub fn install_host_checked(
             if journal.is_committed(store.root()) {
                 return Err(error);
             }
+            eprintln!("zerodeck-install: installation failed; restoring previous state...");
             let mut failures = Vec::new();
             let stopped = service.restore(options);
             let restored = journal.restore(store.root());
@@ -431,7 +435,9 @@ fn install_files(
     )?;
     if options.start {
         let expected = store.verify_generation(generation)?.identity();
+        eprintln!("zerodeck-install: starting daemon and waiting for readiness...");
         start_and_verify(options, &expected)?;
+        eprintln!("zerodeck-install: daemon is ready; committing installation...");
     }
     let units_digest = units_digest(&wrapper.join("systemd"))?;
     let installer_digest = GenerationId::new(sha256_path(&installer)?)?;

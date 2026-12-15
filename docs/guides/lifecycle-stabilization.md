@@ -99,6 +99,9 @@ the packaged candidate and the real device. Promotion requires all three gates.
   stage, error code, target identity, recovery result and warnings; preserve bounded retention
   and private permissions. Reconcile PATH integration with an existing record and make desktop
   link cleanup idempotent when the home is gone.
+- [x] Show human-readable installation stages from verification through daemon readiness/commit,
+  and map failures to a stage, stable error code, detail and next action in both CLI output and
+  the structured report.
 - [x] Validate `reset-cef` against the configured endpoint and require a semantic `reset: true`
   response.
 - [ ] Cover bootstrap failures before Rust launches, secret redaction/export, and verify verbose

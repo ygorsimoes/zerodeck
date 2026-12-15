@@ -177,8 +177,181 @@ enum Command {
 
 fn main() {
     if let Err(error) = run(Cli::parse()) {
-        eprintln!("zerodeck-install: {error}");
+        let mapped = map_install_error(&error);
+        eprintln!(
+            "zerodeck-install: {} ({}, {})",
+            mapped.title, mapped.stage, mapped.code
+        );
+        if !mapped.detail.is_empty() && mapped.detail != mapped.title {
+            eprintln!("  detail: {}", mapped.detail);
+        }
+        eprintln!("  next: {}", mapped.next_step);
         std::process::exit(1);
+    }
+}
+
+struct MappedInstallError {
+    stage: &'static str,
+    code: String,
+    title: String,
+    detail: String,
+    next_step: &'static str,
+}
+
+fn map_install_error(error: &UpdateError) -> MappedInstallError {
+    let detail = error.to_string();
+    let lower = detail.to_ascii_lowercase();
+    if matches!(error, UpdateError::DownloadStatus { .. }) {
+        let UpdateError::DownloadStatus { status, .. } = error else {
+            unreachable!()
+        };
+        let next = match status {
+            404 => {
+                "The release asset is missing; check the selected version/channel or retry after publishing."
+            }
+            429 => "The server is rate-limiting requests; wait and retry.",
+            500..=599 => "The server is temporarily unavailable; retry shortly.",
+            _ => "Check the repository URLs and network access, then retry.",
+        };
+        return MappedInstallError {
+            stage: "download",
+            code: format!("DOWNLOAD_HTTP_{status}"),
+            title: format!("Download failed with HTTP {status}."),
+            detail,
+            next_step: next,
+        };
+    }
+    if matches!(
+        error,
+        UpdateError::Download { .. } | UpdateError::DownloadIdle { .. }
+    ) {
+        return MappedInstallError {
+            stage: "download",
+            code: "DOWNLOAD_NETWORK".into(),
+            title: "Could not download a signed file.".into(),
+            detail,
+            next_step: "Check network/proxy connectivity, then rerun the installer.",
+        };
+    }
+    if matches!(error, UpdateError::DownloadTooLarge { .. }) {
+        return MappedInstallError {
+            stage: "download",
+            code: "DOWNLOAD_TOO_LARGE".into(),
+            title: "A downloaded file exceeded its signed size limit.".into(),
+            detail,
+            next_step: "Check that the repository endpoint is serving the expected release.",
+        };
+    }
+    if matches!(
+        error,
+        UpdateError::SizeMismatch { .. }
+            | UpdateError::DigestMismatch { .. }
+            | UpdateError::IntegrityMismatch { .. }
+            | UpdateError::IntegrityUnverified(_)
+            | UpdateError::CorruptGeneration(_)
+    ) {
+        return MappedInstallError {
+            stage: "integrity",
+            code: "INTEGRITY_MISMATCH".into(),
+            title: "Downloaded or installed content failed integrity verification.".into(),
+            detail,
+            next_step: "Do not use the modified files; rerun install or run `zerodeck repair --check`.",
+        };
+    }
+    if matches!(
+        error,
+        UpdateError::ServiceNotRunning(_)
+            | UpdateError::ServiceNotRestarted(_)
+            | UpdateError::ActivationFailed(_)
+    ) || lower.contains("readiness")
+        || lower.contains("daemon")
+    {
+        return MappedInstallError {
+            stage: "daemon_readiness",
+            code: "DAEMON_READINESS_FAILED".into(),
+            title: "The daemon did not become ready with the expected build.".into(),
+            detail,
+            next_step: "Inspect `zerodeck logs` or `zerodeck doctor`, then retry or run `zerodeck repair`.",
+        };
+    }
+    if lower.contains("cancelled") {
+        return MappedInstallError {
+            stage: "confirmation",
+            code: "CANCELLED".into(),
+            title: "Installation cancelled.".into(),
+            detail,
+            next_step: "No managed changes were made; rerun the command when ready.",
+        };
+    }
+    if lower.contains("not enough free space") || lower.contains("insufficient temporary space") {
+        return MappedInstallError {
+            stage: "space",
+            code: "INSUFFICIENT_SPACE".into(),
+            title: "Not enough free disk space to install safely.".into(),
+            detail,
+            next_step: "Free space on the target and temporary filesystems, then retry. Managed files were not changed.",
+        };
+    }
+    if lower.contains("preview") {
+        return MappedInstallError {
+            stage: "preview",
+            code: "PREVIEW_REJECTED".into(),
+            title: "The PR preview could not be authorized or activated.".into(),
+            detail,
+            next_step: "Ensure the official baseline is installed with a provisioned preview keyring, then rerun with a current authorized preview.",
+        };
+    }
+    if lower.contains("signature")
+        || lower.contains("metadata")
+        || lower.contains("trust")
+        || lower.contains("plan expired")
+        || lower.contains("state changed")
+        || lower.contains("sequence")
+        || lower.contains("clock")
+        || lower.contains("invalid repository")
+        || lower.contains("https")
+    {
+        return MappedInstallError {
+            stage: "plan",
+            code: "PLAN_REJECTED".into(),
+            title: "The signed installation plan was rejected or changed.".into(),
+            detail,
+            next_step: "Review the reported reason, verify network/clock/trust state, and rerun the installer.",
+        };
+    }
+    if lower.contains("authorized installation") || lower.contains("sudo") {
+        return MappedInstallError {
+            stage: "authorization",
+            code: "AUTHORIZATION_FAILED".into(),
+            title: "Elevated installation did not complete.".into(),
+            detail,
+            next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.",
+        };
+    }
+    if matches!(error, UpdateError::Io { .. }) {
+        let UpdateError::Io { path, source } = error else {
+            unreachable!()
+        };
+        return MappedInstallError {
+            stage: "filesystem",
+            code: "FILESYSTEM_IO".into(),
+            title: format!("Filesystem operation failed at {}.", path.display()),
+            detail: source.to_string(),
+            next_step: "Check ownership, permissions and free space for that path, then retry.",
+        };
+    }
+    MappedInstallError {
+        stage: "install",
+        code: "INSTALL_FAILED".into(),
+        title: "Installation failed.".into(),
+        detail,
+        next_step: "Review the detail above, run `zerodeck doctor`, and retry or run `zerodeck repair`.",
+    }
+}
+
+fn progress(options: &InstallOptions, message: &str) {
+    if !options.quiet {
+        eprintln!("==> {message}");
     }
 }
 
@@ -399,13 +572,24 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
         && (!options.check || options.root.try_exists().unwrap_or(true))
     {
         let start = std::time::Instant::now();
+        if !options.check {
+            progress(
+                options,
+                "Requesting elevation and continuing as administrator...",
+            );
+        }
         let result = authorize(options);
         if !options.check {
+            let mapped = result.as_ref().err().map(map_install_error);
             let (result_kind, stage, error_code) = match &result {
                 Ok(()) => (InstallResult::Success, "complete", None),
-                Err(error) => {
-                    let (stage, code) = classify_install_error(error);
-                    (InstallResult::Failure, stage, Some(code))
+                Err(_) => {
+                    let mapped = mapped.as_ref().expect("error was mapped");
+                    (
+                        InstallResult::Failure,
+                        mapped.stage,
+                        Some(mapped.code.as_str()),
+                    )
                 }
             };
             let details = ReportDetails {
@@ -441,6 +625,9 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
         })?;
     let source_keys = std::env::var_os("ZERODECK_PROTECTED_INSTALL_KEYS")
         .map_or_else(|| options.keys.clone(), PathBuf::from);
+    if !options.check {
+        progress(options, "Verifying signed release metadata and trust...");
+    }
     if options.verbose {
         eprintln!(
             "Verifying {} metadata for {} on {}",
@@ -466,12 +653,17 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
         warnings.push(warning);
     }
     if !options.check && zerodeck_platform::current_process_identity().euid != 0 {
+        let mapped = result.as_ref().err().map(map_install_error);
         let (result_kind, stage, error_code) = match &result {
             Ok(true) => (InstallResult::Noop, "complete", None),
             Ok(false) => (InstallResult::Success, "complete", None),
-            Err(error) => {
-                let (stage, code) = classify_install_error(error);
-                (InstallResult::Failure, stage, Some(code))
+            Err(_) => {
+                let mapped = mapped.as_ref().expect("error was mapped");
+                (
+                    InstallResult::Failure,
+                    mapped.stage,
+                    Some(mapped.code.as_str()),
+                )
             }
         };
         let details = ReportDetails {
@@ -504,31 +696,6 @@ fn install_operation(options: &InstallOptions) -> &'static str {
         "pin"
     } else {
         "install"
-    }
-}
-
-fn classify_install_error(error: &UpdateError) -> (&'static str, &'static str) {
-    let message = error.to_string();
-    if message.to_ascii_lowercase().contains("cancelled") {
-        ("confirmation", "CANCELLED")
-    } else if message.contains("authorized installation") {
-        ("authorization", "AUTHORIZATION_FAILED")
-    } else if message.contains("not enough free space")
-        || message.contains("insufficient temporary space")
-    {
-        ("space", "INSUFFICIENT_SPACE")
-    } else if message.contains("signature")
-        || message.contains("metadata")
-        || message.contains("trust")
-        || message.contains("plan expired")
-    {
-        ("plan", "PLAN_REJECTED")
-    } else if message.contains("integrity") {
-        ("integrity", "INTEGRITY_MISMATCH")
-    } else if message.contains("readiness") || message.contains("daemon") {
-        ("daemon_readiness", "DAEMON_READINESS_FAILED")
-    } else {
-        ("install", "INSTALL_FAILED")
     }
 }
 
@@ -707,6 +874,12 @@ fn apply_plan(
             "repair requires the exact installed build and digest",
         ));
     }
+    if !options.check {
+        progress(
+            options,
+            "Checking installed generation, integrity and required space...",
+        );
+    }
     if !options.check
         && same
         && !options.force_reinstall
@@ -787,14 +960,17 @@ fn apply_plan(
             return Err(reject("cancelled"));
         }
     }
-    if !options.quiet {
-        eprintln!("Downloading signed release assets");
-    }
+    progress(options, "Downloading signed release assets...");
     let manual_path = work.join(&plan.manual.name);
     let managed_path = work.join(&plan.managed.name);
-    if options.verbose {
-        eprintln!("Downloading {}", plan.manual.name);
-    }
+    progress(
+        options,
+        &format!(
+            "Downloading {} ({:.1} MiB)...",
+            plan.manual.name,
+            plan.manual.size as f64 / (1024.0 * 1024.0)
+        ),
+    );
     download_asset(
         &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
         &plan.manual.name,
@@ -802,9 +978,14 @@ fn apply_plan(
         &plan.manual.digest,
         plan.manual.size,
     )?;
-    if options.verbose {
-        eprintln!("Downloading {}", plan.managed.name);
-    }
+    progress(
+        options,
+        &format!(
+            "Downloading {} ({:.1} MiB)...",
+            plan.managed.name,
+            plan.managed.size as f64 / (1024.0 * 1024.0)
+        ),
+    );
     download_asset(
         &format!("{}/{}", options.targets_url.trim_end_matches('/'), plan.tag),
         &plan.managed.name,
@@ -812,6 +993,10 @@ fn apply_plan(
         &plan.managed.digest,
         plan.managed.size,
     )?;
+    progress(
+        options,
+        "Verifying downloaded SHA-256 digests and package layout...",
+    );
     let host = HostInstallOptions {
         package: manual_path,
         package_sha256: plan.manual.digest.clone(),
@@ -832,9 +1017,10 @@ fn apply_plan(
         expected_build_id: Some(plan.build_id.clone()),
         expected_generation: observed.map(|v| v.0.clone()),
     };
-    if !options.quiet {
-        eprintln!("Verifying packages and activating generation");
-    }
+    progress(
+        options,
+        "Installing managed files and waiting for the daemon to become ready...",
+    );
     zerodeck_updater::install_host_checked(
         &host,
         options.force_reinstall,
@@ -1250,7 +1436,10 @@ shift 6
             status: source.to_string(),
         })?;
     if !status.success() {
-        return Err(reject("authorized installation did not complete"));
+        return Err(reject(&format!(
+            "authorized installation did not complete (exit {})",
+            status.code().unwrap_or(-1)
+        )));
     }
     Ok(())
 }
@@ -1614,8 +1803,59 @@ fn print_plan(plan: &InstallPlan, json: bool) -> Result<(), UpdateError> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_sequence_floor;
-    use zerodeck_updater::Channel;
+    use super::{map_install_error, read_sequence_floor};
+    use zerodeck_updater::{Channel, UpdateError};
+
+    #[test]
+    fn user_facing_errors_map_to_distinct_stages_and_codes() {
+        let cases: Vec<(UpdateError, &str, &str)> = vec![
+            (
+                UpdateError::InstallRejected("cancelled".into()),
+                "confirmation",
+                "CANCELLED",
+            ),
+            (
+                UpdateError::InstallRejected("not enough free space: need 1, have 0".into()),
+                "space",
+                "INSUFFICIENT_SPACE",
+            ),
+            (
+                UpdateError::InstallRejected("install manifest signature is not trusted".into()),
+                "plan",
+                "PLAN_REJECTED",
+            ),
+            (
+                UpdateError::DownloadStatus {
+                    url: "https://example.test/file".into(),
+                    status: 503,
+                },
+                "download",
+                "DOWNLOAD_HTTP_503",
+            ),
+            (
+                UpdateError::IntegrityMismatch {
+                    generation: zerodeck_updater::GenerationId::new("a".repeat(64))
+                        .expect("generation"),
+                    reason: "changed".into(),
+                },
+                "integrity",
+                "INTEGRITY_MISMATCH",
+            ),
+            (
+                UpdateError::InstallRejected(
+                    "authorized installation did not complete (exit 1)".into(),
+                ),
+                "authorization",
+                "AUTHORIZATION_FAILED",
+            ),
+        ];
+        for (error, stage, code) in cases {
+            let mapped = map_install_error(&error);
+            assert_eq!(mapped.stage, stage, "{error}");
+            assert_eq!(mapped.code, code, "{error}");
+            assert!(!mapped.next_step.is_empty());
+        }
+    }
 
     #[test]
     fn legacy_floor_is_observed_without_writing_trust() {

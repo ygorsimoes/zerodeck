@@ -947,7 +947,7 @@ fn bootstrap_rejects_a_ready_identity_mismatch() {
 
 #[test]
 #[ignore = "packaged lifecycle test; run with just test-lifecycle"]
-fn bootstrap_failure_removes_every_new_file_and_unit() {
+fn bootstrap_failure_restores_managed_files_and_preserves_personal_data() {
     require_qualification_platform();
     let temp = Temp::new("failure-cleanup");
     let controller = Path::new(env!("CARGO_BIN_EXE_zerodeckctl"));
@@ -955,16 +955,19 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
     let (manual, manual_digest) = package_manual(&temp, controller, &daemon, VERSION, BUILD_ID);
     let (managed, managed_digest) = package_managed(&temp, &daemon, VERSION, BUILD_ID);
     let port = free_port();
-    let systemctl = fake_systemctl(
-        &temp,
-        &install_root(&temp),
-        port,
-        &temp.0.join("install/home/deck/homebrew"),
-    );
-    // The unit starts but never becomes ready, forcing the transaction to roll back.
+    let data_dir = temp.0.join("install/home/deck/homebrew");
+    let systemctl = fake_systemctl(&temp, &install_root(&temp), port, &data_dir);
+    let personal_file = data_dir.join("plugins/personal.txt");
+    // The unit starts but never becomes ready, forcing the transaction to roll back. Writing a
+    // personal file from the activation hook proves rollback never treats the desktop data
+    // directory as a recursively removable installation artifact.
     write_file(
         &temp.0.join("start-hook"),
-        b"#!/usr/bin/env bash\nexit 0\n",
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'keep me\\n' > '{}'\nexit 0\n",
+            personal_file.display()
+        )
+        .as_bytes(),
         0o755,
     );
     let output = run_host(
@@ -997,11 +1000,15 @@ fn bootstrap_failure_removes_every_new_file_and_unit() {
             .join("install/etc/systemd/system/zerodeck-recovery.service"),
         temp.0.join("install/etc/zerodeck/trusted-root.json"),
         temp.0.join("install/etc/zerodeck/update.env"),
-        temp.0.join("install/home/deck/homebrew"),
         root.join("generations").join(&managed_digest),
     ] {
         assert!(!path.exists(), "failed transaction left {}", path.display());
     }
+    assert_eq!(
+        fs::read_to_string(&personal_file).expect("personal file survived rollback"),
+        "keep me\n",
+        "rollback deleted or rewrote desktop data"
+    );
     assert!(
         zerodeck_updater::RecoveryJournal::read(&root)
             .expect("journal")

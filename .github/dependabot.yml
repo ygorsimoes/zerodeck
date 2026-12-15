@@ -13,13 +13,36 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     labels:
       - dependencies
       - rust
     groups:
       rust-non-major:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: UTC
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: scope
+    labels:
+      - dependencies
+      - rust
+    groups:
+      fuzz-non-major:
         applies-to: version-updates
         update-types:
           - minor
@@ -36,7 +59,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     labels:
       - dependencies
@@ -59,7 +82,7 @@ updates:
       default-days: 7
     open-pull-requests-limit: 3
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     labels:
       - dependencies

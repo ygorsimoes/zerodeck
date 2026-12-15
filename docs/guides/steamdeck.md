@@ -1,47 +1,60 @@
 # ZeroDeck on Steam Deck
 
-This is the complete user guide: install, first use, updates, recovery and removal. It assumes stock
-SteamOS on a Steam Deck. Other Linux systems work for development, but they are not the supported
-device path.
+This is the complete user guide for stock SteamOS on a Steam Deck: installation, first use, updates,
+recovery and removal. Other Linux systems work for development, but they are not the supported device
+path.
 
 > [!IMPORTANT]
 > ZeroDeck is pre-alpha. The native QAM adapter is implemented but not yet verified on a physical
 > Steam client; the visible-document overlay is the fallback. Read
-> [Compatibility](#compatibility-and-known-limits) before installing, and keep Decky Loader if you
-> need its tab today.
+> [Compatibility and known limits](#compatibility-and-known-limits) before installing, and keep Decky
+> Loader if you need its tab today.
+
+**Jump to:** [Before you start](#before-you-start) · [Install](#install) · [Commands](#the-zerodeck-command) ·
+[Gaming Mode](#open-it-in-gaming-mode) · [Updates](#update-channels-and-rollback) ·
+[Recovery](#diagnostics-and-recovery) · [Uninstall](#uninstall) · [Help](#getting-help)
 
 ## Before you start
 
 - **Desktop Mode:** press **STEAM**, open **Power**, then **Switch to Desktop**.
-- **Administrator access:** the installer asks once for the password of your desktop account
-  (usually `deck`) and the input stays invisible. If you never set one, the installer tells you to
-  cancel, run `passwd` in Konsole and start again. ZeroDeck never creates or changes your password
-  and never enables passwordless sudo.
-- **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing
-  ZeroDeck; the daemon refuses to bind while another process owns the port. The installer does not
-  inspect or modify Decky's files.
+- **Administrator access:** the installer asks once for the password of your desktop account (usually
+  `deck`) and the input stays invisible. If you never set one, cancel, run `passwd` in Konsole and
+  start again. ZeroDeck never creates or changes your password and never enables passwordless sudo.
+- **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing;
+  ZeroDeck refuses to bind while another process owns the port. The installer never inspects or
+  modifies Decky's files.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
   directory on install, update, rollback and uninstall. Back it up if it matters to you:
-  `sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz`.
+
+  ```bash
+  sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz
+  ```
 
 ## Install
 
 ### One command (Konsole)
 
-Open Konsole (Desktop Mode) as your normal desktop user and run:
+Open **Konsole** in Desktop Mode as your normal desktop user and run:
 
 ```bash
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
 ```
 
 The script verifies and runs the pinned Rust installer from the release. The installer requests
-elevation once, then the elevated helper verifies the signed plan, downloads and checks the
-archives, shows the plan, asks for your confirmation and performs the host transaction with the
-recovery journal. Extra flags go after `bash -s --`:
+elevation once; the elevated helper verifies the signed plan, downloads and checks the archives,
+shows the plan, asks for confirmation and performs the host transaction with the recovery journal.
+Extra flags go after `bash -s --`:
 
 ```bash
+# Opt into Testing for this install.
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
   | bash -s -- --channel testing
+
+# Install one exact signed release, or a verified PR preview.
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
+  | bash -s -- --version v0.1.9
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
+  | bash -s -- --pr 123
 ```
 
 ### With the desktop launcher
@@ -49,64 +62,49 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/insta
 1. Download `ZeroDeck-Install.desktop` from the
    [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
 2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
-3. Read the summary. It shows the installer version, the channel and the release the signed manifest
-   selected, then asks for confirmation before downloading the archives. Approve it and enter your
-   desktop password (the input is invisible).
-4. When it finishes, return to Gaming Mode. The installer publishes the public `zerodeck` command
-   and a `~/.local/bin/zerodeck` link for the installing user; use it from Konsole for status,
-   upgrades, channel changes and diagnostics.
+3. Read the summary (installer version, channel and selected release), approve it and enter your
+   desktop password. The input is invisible.
+4. When it finishes, return to Gaming Mode. The installer publishes the public `zerodeck` command and
+   a `~/.local/bin/zerodeck` link for the installing user.
 
-The elevated helper verifies the signed install manifest and both archives before it changes
-anything, and the host transaction preflights root and temporary peak storage first. A failed
-install keeps the previous generation selectable and restores every journaled
-controller/unit/config path before it returns the error; the desktop report records the stage,
-stable error code, target identity, warnings and recovery requirement when one is reported.
+### What the installer verifies
+
+- Both the signed install manifest and the archives, including their shared build identity, before
+  changing anything.
+- Free space on the update and temporary filesystems, including extraction and recovery copies.
+- The managed systemd service and the authenticated `/readyz` identity before reporting success.
+- A journaled rollback on failure: the previous generation stays selectable and every journaled
+  controller/unit/config path is restored before the error is returned.
+
+It never stops or edits Decky Loader, never changes Steam's settings, never disables the SteamOS
+read-only root and never creates a sudo password.
 
 ### Stable can lag the newest release
 
 A launcher downloaded from one release can install an older Stable release, because Stable only moves
-after the newer release passes the Docker lifecycle qualification. That is intentional: a newer launcher is not a
-newer payload. The installer prints stages such as verification, the selected plan, downloads,
-package checks, daemon readiness and commit. Failures include a stage, stable error code, detail and
-next action, for example:
+after the newer release passes Docker lifecycle qualification. That is intentional: a newer launcher
+is not a newer payload. The installer prints stages such as verification, the selected plan,
+downloads, package checks, daemon readiness and commit. Failures include a stage, stable error code,
+detail and next action:
 
 ```text
 zerodeck-install: Not enough free disk space to install safely. (space, INSUFFICIENT_SPACE)
   next: Free space on the target and temporary filesystems, then retry. Managed files were not changed.
 ```
 
-Stable remains the default. To opt into Testing at install time, run the same one-command installer
-with the flag:
+Stable remains the default. Testing is used only when you pass `--channel testing`; there is no
+silent fallback. The installer refuses to continue when the manifest signature is invalid, expired
+or for another channel, when an archive is missing, modified or from another build, or when the
+system is not x86_64 systemd Linux.
 
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --channel testing
-```
-
-You can also download `install.sh` and `install.sh.sha256` from the release, verify the checksum and
-run `bash install.sh --channel testing` manually.
-
-There is no silent fallback: Testing is used only when you pass `--channel testing`.
-
-The installer refuses to continue when:
-
-- the manifest signature is invalid, expired or belongs to another channel;
-- an archive is missing, modified or from a different build;
-- the system is not x86_64 systemd Linux, or the release has no managed generation for it.
-
-The installer does not stop or inspect Decky Loader. The daemon refuses to bind when another
-process already owns port `1337`; stop the other loader before starting ZeroDeck. Nothing is written
-until the signature, archive and host-identity checks pass. A failed start restores the previous
-installation from the recovery journal.
-
-The installer targets the stock layout: the update root at `/home/.zerodeck`, plugins and data at
+The installer targets the stock layout: update root `/home/.zerodeck`, plugins and data
 `~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
-layout; use the packaged `bin/zerodeck-install` and `zerodeckctl` directly, as described in the
+layout; use the packaged `bin/zerodeck-install` and `zerodeckctl` directly as described in the
 [release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
 
-### Install from Konsole
+### Install from Konsole (manual archive)
 
-Use this path if your release predates the installer or you prefer the terminal. Download the manual
+Use this path if your release predates `install.sh` or you prefer the terminal. Download the manual
 archive, the managed archive and `SHA256SUMS.txt` from the release, verify the digests, then run the
 packaged helper as root:
 
@@ -124,101 +122,99 @@ sudo ./bin/zerodeck-install host \
 ```
 
 The hashes must come from the release page or another trusted source, not from the downloaded files
-alone. The full asset and refusal contract is in the
-[release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
+alone.
 
-## The `zerodeck` command
+## The zerodeck command
 
-Full previews use the same host transaction as an installer upgrade: the anchor controller,
-units and update endpoints are retained under `/home/.zerodeck/previews/`, and `switch back`
-restores the anchor generation, selection and host as one journaled operation. The pinned preview
-keyring is `/etc/zerodeck/preview-root.json`; the official manual archive ships it when release
-packaging is configured with `ZERODECK_PREVIEW_PUBLIC_KEY` (an empty value is ignored), and local
-development can point `ZERODECK_PREVIEW_ROOT` at a copied keyring.
-
-The host transaction installs the public command at `/home/.zerodeck/bin/zerodeck`. When the
-installer runs it through `sudo`, it also creates `~/.local/bin/zerodeck` as a link to that root-owned
-binary for the `SUDO_USER` account. If `~/.local/bin` is missing from `PATH`, the unprivileged
-installer may add one marked, reversible block to an existing `~/.bashrc` or `~/.zshrc` and records it
-in `~/.local/state/zerodeck/install-integration.json` for uninstall; it never creates a shell
-profile from scratch. Add `~/.local/bin` to `PATH` manually if your shell is not supported. The
-Desktop entry shipped with the release is the install/update launcher; the supported explicit command
-path is `/home/.zerodeck/bin/zerodeck` and is exercised by the packaged lifecycle test.
-
-The link is a convenience, not a privilege grant:
+Use the public `zerodeck` command in Konsole. `zerodeckctl` remains the administrative interface at
+`/home/.zerodeck/bin/zerodeckctl`. Mutating commands request `sudo`; read-only diagnostics never do.
 
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
-| `zerodeck status`, `zerodeck status --json`, `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only summary and diagnostics; private state is reported as not verified instead of guessed. |
-| `zerodeck update` | Authorized (sudo) | Advisory signed-channel check; it reads root-owned state but writes no catalog, trust or update state. |
-| `zerodeck update --json` | Authorized (sudo) | Same advisory check with a single clean JSON object on stdout. |
-| `zerodeck update --offline` | Authorized (sudo) | Reports the persisted authorization without any network access. |
+| `zerodeck status`, `zerodeck status --json` | No | Read-only summary; private state is reported as not verified instead of guessed. |
+| `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only diagnostics; exits `1` only when a check fails. |
+| `zerodeck update`, `zerodeck update --json` | Authorized | Advisory signed-channel check; reads root-owned state but changes nothing. |
+| `zerodeck update --offline` | Authorized | Reports persisted authorization without network access. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
-| `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes the selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
-| `zerodeck qam status` | Authorized (sudo) | Reads the root-owned native QAM mode and reports `off`, `auto` or `on`. |
-| `zerodeck qam auto\|off\|on` | Yes | Changes the native QAM mode. `off` keeps the visible overlay; `auto` attempts the native tab and falls back. |
-| `zerodeckctl admin plan ...` | Yes | Resolves a typed action against the signed catalog or preview index into a single-use plan. |
-| `zerodeckctl admin authorize --plan <id>` | Yes | Prints the exact plan and requires an interactive `yes` (or `--yes`) before recording approval; it is idempotent. |
+| `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
+| `zerodeck qam status` | Authorized | Reads native QAM mode: `off`, `auto` or `on`. |
+| `zerodeck qam auto\|off\|on` | Yes | Changes native QAM mode. `off` keeps the overlay; `auto` tries the native tab and falls back. |
+| `zerodeckctl admin plan ...` | Yes | Resolves a typed action into a single-use plan. |
+| `zerodeckctl admin authorize --plan <id>` | Yes | Prints the exact plan and requires interactive confirmation before recording approval. |
 | `zerodeckctl admin capabilities --json` | Yes | Reports whether the installed controller implements the admin contract. |
-| `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan (including uninstall); the root service uses `admin apply-env` with the daemon-written id. |
+| `zerodeckctl admin apply --plan <id>` | Yes | Applies exactly that plan, including uninstall. |
 | `zerodeckctl admin cancel --plan <id>` | Yes | Removes an unconsumed plan so a fresh one can be prepared. |
 | `zerodeck repair` | Yes | Explicitly delegates to the pinned installer with `--force-reinstall`. |
-| `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require the `adm` group or `sudo`. No token or auth URL is printed. |
+| `zerodeck logs --follow` | Usually not | Bounded recent service log; reading the journal may require `adm` or `sudo`. |
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
-| `zerodeck uninstall` | Yes | Removes managed files and keeps plugins, settings and data. |
+| `zerodeck uninstall` | Yes | Removes managed files and preserves plugins, settings and data. |
+
+The installer publishes `/home/.zerodeck/bin/zerodeck` and a `~/.local/bin/zerodeck` link for the
+installing user. If `~/.local/bin` is missing from `PATH`, the installer may add one marked,
+reversible block to an existing `~/.bashrc` or `~/.zshrc` and records it in
+`~/.local/state/zerodeck/install-integration.json` for uninstall; it never creates a shell profile
+from scratch. The absolute `/home/.zerodeck/bin/zerodeckctl` path always works.
 
 `uninstall` removes the link only while it still resolves to the managed controller. A link or file
-you created yourself is left alone, and the absolute path
-`/home/.zerodeck/bin/zerodeckctl` keeps working if the link is removed.
+you created yourself is left alone.
+
+### QAM mode
+
+The native QAM tab is attempted in `auto` mode and falls back to the visible overlay:
+
+```bash
+zerodeck qam status
+zerodeck qam auto   # native attempt, overlay fallback
+zerodeck qam off    # force the visible overlay
+zerodeck qam on     # QA mode; structural checks still apply
+```
+
+Privileged actions require an OS-mediated authorizer outside the Steam page. The default
+`ZERODECK_ADMIN_AUTH=cli-only` lets the QAM prepare a plan and show the exact
+`zerodeckctl admin authorize --plan <id>` handoff; the external command prints the plan and asks for
+explicit confirmation before approval. The Polkit action is restricted to the root-owned
+`zerodeck-authorize` wrapper and is advertised only after physical confirmation is verified. A page
+token or React confirmation is never authorization.
 
 ## Open it in Gaming Mode
 
 1. Return to Gaming Mode.
-2. Press **STEAM** and look for the **ZeroDeck** tab or, when the native tab is unavailable, the
-   **ZeroDeck** overlay button.
-3. Open **Plugins** to manage plugins, or **ZeroDeck** for updates and diagnostics.
+2. Press **STEAM** and open **ZeroDeck** — a native tab when the Steam bridge resolves a renderer, or
+   the visible overlay button otherwise.
+3. Use **Plugins** to manage plugins and **ZeroDeck** for updates, diagnostics and recovery.
 
-The panel uses the native QAM renderer when the bridge resolves one and falls back to a visible
-page overlay. Physical native-QAM verification is still pending. The panel has **Plugins** and
-**ZeroDeck** areas; the latter includes signed update status, channel/version/preview/rollback
-controls, a collapsed plan-details section and diagnostics. A preview shows **Sair do preview**;
-a retained generation shows **Rollback offline**. The exact-version field accepts `0.1.8` or
-`v0.1.8`. Privileged actions show the exact `admin authorize --plan
-<id>` command while the daemon is in `cli-only` mode; after the external approval, **Aplicar plano**
-applies that exact id. The plan summary shows the confirmed source generation, destination, managed
-and host digests, preview scope and expiry. The external command prints the same plan and requires
-an explicit confirmation before recording approval. Closing the native panel keeps a ZeroDeck reopen landing
-in the tab instead of leaving an empty surface; hiding the tab stops panel polling. Escape or the
-close button returns focus to Steam, and ZeroDeck does not intercept Steam keys while closed.
+The panel's ZeroDeck area shows signed update status, channel/version/preview/rollback controls,
+collapsed plan details and diagnostics. A preview shows **Sair do preview**; a retained generation
+shows **Rollback offline**. The exact-version field accepts `0.1.8` or `v0.1.8`. Privileged actions
+show the exact `admin authorize --plan <id>` command while in `cli-only` mode; after external
+approval, **Aplicar plano** applies that exact id. Closing the native panel reopens in the tab instead
+of an empty surface; hiding the tab stops polling. Escape or the close button returns focus to Steam.
 
 ### Steam CEF debugging
 
-ZeroDeck attaches to Steam's loopback CEF endpoint. On a native Steam client that endpoint requires
-the user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer never edits
-Steam's settings. Run `zerodeckctl steam-preflight` as the desktop user to inspect the marker; it
-creates or removes only a marker this tool recorded, after an explicit decision. It never enables
-port forwarding, never exposes CDP outside loopback and never replaces a marker you already have.
-After enabling it, quit Steam completely and start it again (or reboot).
+ZeroDeck attaches to Steam's loopback CEF endpoint. On native Steam clients that requires the
+user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer never edits Steam's
+settings. Run `zerodeckctl steam-preflight` as the desktop user to inspect the marker; it creates or
+removes only a marker this tool recorded, after an explicit decision, and never exposes CDP outside
+loopback or replaces an existing marker. Restart Steam after changing the marker.
 
-A running daemon does not prove that Steam loaded the panel. `/cef/status` reports the marker
-separately from the Steam PID and the debugger, so `zerodeck doctor` can distinguish "Steam is not
-running", "debugging is not enabled", "the debugger refused or timed out", and "Steam is reachable
-but no GamepadUI target exists". The installer succeeds even when you decline; the overlay simply
-stays unavailable until debugging is enabled and Steam restarts.
+A running daemon does not prove Steam loaded the panel. `/cef/status` reports the marker separately
+from the Steam PID and debugger, so `doctor` distinguishes "Steam is not running", "debugging is not
+enabled", "debugger refused or timed out" and "Steam is reachable but no GamepadUI target exists".
+Declining CEF debugging does not fail installation; the overlay stays unavailable until debugging is
+enabled and Steam restarts.
 
 ### The panel did not appear
 
-Run the read-only diagnosis first. On current controllers this is:
+Run the read-only diagnosis first:
 
 ```bash
 sudo /home/.zerodeck/bin/zerodeckctl doctor
+zerodeck doctor
+sudo /home/.zerodeck/bin/zerodeck qam status
 ```
 
-Run `zerodeck doctor` as your desktop user; it is read-only and never elevates. Also check
-`sudo /home/.zerodeck/bin/zerodeck qam status` to confirm whether the native attempt is `off`,
-`auto` or `on`. A controller that predates `doctor` (0.1.1) can still be diagnosed with the manual
-checks below, which print the service state, a bounded recent log and the daemon's `/readyz` and
-`/cef/status` responses.
+A controller older than `0.1.1` can still be diagnosed with manual checks:
 
 ```bash
 systemctl status zerodeck --no-pager -l
@@ -228,22 +224,17 @@ curl -sS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/readyz
 curl -sS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 ```
 
-A healthy service and a healthy plugin runtime do not prove that the Steam overlay reached the
-page. Read the two separately: `/readyz` answers for the daemon generation, `/cef/status` answers
-for the Steam integration.
-
-Then match the `steam integration` line:
+`/readyz` answers for the daemon generation; `/cef/status` answers for the Steam integration. Then
+match the `steam integration` line:
 
 | State | What to do |
 |---|---|
-| `active` | The panel was confirmed. If it is hidden, open the ZeroDeck button or press `Ctrl+Shift+Z`. |
-| `waiting_for_steam` | Start Steam, wait for the Gaming Mode UI, then open the panel again. |
+| `active` | The panel was confirmed. If hidden, open the ZeroDeck button or press `Ctrl+Shift+Z`. |
+| `waiting_for_steam` | Start Steam, wait for Gaming Mode UI, then open the panel again. |
 | `attaching`, `bootstrapping`, `backoff` | Wait a few seconds. Repeated failures enter safe mode; see [Diagnostics and recovery](#diagnostics-and-recovery). |
-| `safe_mode` | The supervisor stopped after repeated failures; the reason keeps the last failure. A plain restart re-reads the persisted marker and stays in safe mode. Fix the cause, then call authenticated `POST /cef/reset` (or stop the service, remove `~/homebrew/settings/cef-safe-mode.json` as the desktop user, and start it again). |
+| `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then call authenticated `POST /cef/reset` or stop the service, remove `~/homebrew/settings/cef-safe-mode.json` as the desktop user and start again. |
 | `disabled` | `ZERODECK_DISABLE_CEF=1` is set in a drop-in. Remove it and restart the service. |
-| panel reports native ES modules | The loader detected Steam's ES module runtime but could not resolve React from its module scripts. Restart Steam and run `zerodeckctl doctor`; the diagnosis clears when the Steam context changes. Plugins and their data are not affected. |
-
-Logs:
+| native ES modules reported | The loader detected Steam's ES module runtime but could not resolve React from its module scripts. Restart Steam and run `zerodeckctl doctor`; plugins and data are unaffected. |
 
 ```bash
 sudo journalctl -u zerodeck -f
@@ -255,26 +246,24 @@ Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
 
 The default channel is **Stable**. Beta is the continuous prerelease channel; `testing` remains for
 older installations. Previews are explicit, approved PR builds and are not a sandbox in Full scope.
-Only the manual preview workflow from protected `main` publishes them; it verifies the exact CI
-run/attempt and binds every uploaded archive to the signed descriptor.
 
 ```bash
-# Check only: verifies the signed channel and records the result for the panel.
+# Advisory check: verifies the signed channel and records the result.
 zerodeck update --check
 
-# Download, verify and activate. With no newer release this is a no-op.
-zerodeck update
+# One-shot check, download, verify and activate. No-op when already current.
 zerodeck upgrade
 
-# Explicit Beta opt-in.
+# Explicit channel and pin operations.
 zerodeck switch beta
+zerodeck switch v0.1.9
 
-# Approved preview from the signed index; switch back restores the anchor offline.
+# Approved preview; switch back restores the anchor offline.
 zerodeck switch pr 123
-zerodeck switch pr 123 --full   # require the full host-preview transaction
+zerodeck switch pr 123 --full
 zerodeck switch back
 
-# legacy installations may still use:
+# Legacy installations may still use zerodeckctl.
 sudo /home/.zerodeck/bin/zerodeckctl update --channel testing
 sudo /home/.zerodeck/bin/zerodeckctl upgrade --channel testing --start
 
@@ -282,40 +271,49 @@ sudo /home/.zerodeck/bin/zerodeckctl upgrade --channel testing --start
 sudo /home/.zerodeck/bin/zerodeckctl rollback
 ```
 
-Controller `0.1.1` has no `--apply`; it stages and activates in two steps. The public command uses
-this form automatically when it detects that controller:
+Updates are verified against the signed channel before extraction and activated by a separate systemd
+unit. The previous generation is retained for rollback. A failed candidate is quarantined and the
+previous generation restored; rollback never needs the network.
+
+### Previews
+
+Maintainers publish managed or full previews from an approved same-repository PR:
 
 ```bash
-zerodeck update
-zerodeck upgrade
+just preview 123          # managed
+just preview 123 --full   # full host transaction, not a sandbox
 ```
 
-Updates are verified against the signed channel before extraction and activated by a separate
-systemd unit. The previous generation is retained for rollback. A failed candidate is quarantined and
-the previous generation is restored; rollback never needs the network.
+A full preview uses the same host transaction as an upgrade: the anchor controller, units and update
+endpoints are retained under `/home/.zerodeck/previews/`, and `switch back` restores the anchor
+generation, selection and host as one journaled operation. The pinned preview keyring is
+`/etc/zerodeck/preview-root.json`; the manual archive ships it when packaging is configured with
+`ZERODECK_PREVIEW_PUBLIC_KEY` and local development can point `ZERODECK_PREVIEW_ROOT` at a copied
+keyring.
 
-The **ZeroDeck → Updates** area in the panel is read-only. It shows the running version, the last
-signed check and whether that authorization is still valid. Installing, changing channels and
-rolling back stay explicit commands.
+The publisher validates the exact successful CI run/attempt, PR head, tested merge commit and
+approved head parent, and the retained `ci-package` artifact (14-day retention). It rejects fork or
+unapproved builds, binds every uploaded archive to the signed descriptor, creates one immutable
+prerelease and updates the signed preview index last.
 
 ### Automatic checks
 
-The installer prepares a daily `zerodeck-check.timer` but does **not** enable it. If you want the
-panel to show automatic checks:
+The installer prepares a daily `zerodeck-check.timer` but does **not** enable it:
 
 ```bash
 sudo systemctl enable --now zerodeck-check.timer
 ```
 
+The panel's update area is read-only. Installing, changing channels and rolling back stay explicit.
+
 ## Diagnostics and recovery
 
-`doctor` is read-only. It prints one `ok`/`warn`/`fail` line per check, including the SteamOS
-release, the Steam client channel, the active generation, systemd units, the daemon and the plugin
-store. It exits `1` only when a check fails.
+`doctor` is read-only and prints one `ok`/`warn`/`fail` line per check: SteamOS version, Steam client
+channel, active generation, integrity, systemd units, daemon and plugin store.
 
 ```bash
 sudo /home/.zerodeck/bin/zerodeckctl doctor
-sudo /home/.zerodeck/bin/zerodeckctl doctor --json   # for a support report
+sudo /home/.zerodeck/bin/zerodeckctl doctor --json   # support report
 sudo /home/.zerodeck/bin/zerodeckctl status
 ```
 
@@ -329,8 +327,7 @@ sudo systemctl edit zerodeck.service
 sudo systemctl restart zerodeck
 ```
 
-An interrupted activation is reconciled automatically on the next start. If a request is left
-behind:
+An interrupted activation is reconciled automatically on the next start. If a request is left behind:
 
 ```bash
 sudo systemctl start zerodeck-apply.service
@@ -348,7 +345,8 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/unins
 
 The script delegates to the installed `zerodeck uninstall` command, prints the removal plan and asks
 you to type `yes` in the terminal before changing anything. Use `| bash -s -- --yes` only for
-automation.
+automation. For a custom installation where the CLI is not in a default path, set `ZERODECK_CLI` to
+the installed `zerodeck` binary.
 
 ### Direct controller command
 
@@ -356,11 +354,10 @@ automation.
 sudo /home/.zerodeck/bin/zerodeckctl uninstall
 ```
 
-The command prints what it will remove and asks you to type `yes`; `--yes` skips the prompt for
+The command prints what it removes and asks you to type `yes`; `--yes` skips the prompt for
 automation. It waits for an in-flight activation, disables and stops the daemon and recovery units,
-removes the packaged units, their drop-ins, the keep-list entry and `/etc/zerodeck`, and renames the
-update root to `/home/.zerodeck.removed-<timestamp>`.
-`--retain <dir>` chooses another retained path.
+removes packaged units, drop-ins, the keep-list entry and `/etc/zerodeck`, then renames the update root
+to `/home/.zerodeck.removed-<timestamp>`. `--retain <dir>` chooses another retained path.
 
 | Preserved | Removed or retained |
 |---|---|
@@ -368,23 +365,20 @@ update root to `/home/.zerodeck.removed-<timestamp>`.
 | Your Steam and SteamOS configuration | `/etc/zerodeck` (trusted keys and update endpoints) |
 | Decky Loader files, if installed | `/etc/atomic-update.conf.d/zerodeck.conf` |
 | The retained generations at the printed path | ZeroDeck systemd drop-ins |
-| | The active unit and the update root (moved, not deleted) |
+| | The active unit and update root (moved, not deleted) |
 
-The retained directory is the only destructive cleanup and is intentionally manual. Review it before
-deleting. To reinstall later, use the verified installer again; do not recreate `/etc/zerodeck` or
-the units by hand.
+The retained directory is the only destructive cleanup and is intentionally manual. To reinstall
+later, use the verified installer again; do not recreate `/etc/zerodeck` or the units by hand.
 
 ## What is preserved across SteamOS updates
 
-SteamOS replaces `/usr` and only keeps allow-listed `/etc` files. The installer:
+SteamOS replaces `/usr` and keeps only allow-listed `/etc` files. The installer keeps the controller
+and generations under `/home/.zerodeck` (persistent), lists units, enablement symlinks and
+`/etc/zerodeck` files in `/etc/atomic-update.conf.d/zerodeck.conf` when that directory exists, and
+never touches `/usr/local` or the read-only root.
 
-- keeps the controller and generations under `/home/.zerodeck` (persistent),
-- lists its units, enablement symlinks and `/etc/zerodeck` files in
-  `/etc/atomic-update.conf.d/zerodeck.conf` when that directory exists,
-- never touches `/usr/local` or the read-only root.
-
-If a SteamOS update removes the menu entries but the service still runs, reinstall the same release;
-the installer detects the existing installation and repairs it without touching plugins or data.
+If a SteamOS update removes menu entries but the service still runs, reinstall the same release; the
+installer repairs the existing installation without touching plugins or data.
 
 ## Compatibility and known limits
 
@@ -392,24 +386,23 @@ The [compatibility matrix](https://github.com/ygorsimoes/zerodeck/blob/main/docs
 is the source of truth. In short:
 
 - **Steam client Stable (Webpack):** the tested integration.
-- **Steam client Beta with native ES modules:** detected; the loader resolves React from Steam's
-  module scripts. A physical ESM client is not yet verified.
-- **SteamOS Beta/Preview:** the OS version is reported; it does not by itself decide whether the
-  panel works. The Steam client is the layer that changes the UI.
-- **Plugins:** ESM and legacy plugin bundles are supported. Plugins that require the official
-  `@decky/ui` module/scope search or Steam's internal router receive a diagnostic.
-- **Native QAM tab:** partial. The renderer adapter, tab, readiness and fallback are implemented;
-  physical Steam QAM verification is still pending. The visible overlay is the supported surface.
+- **Steam client Beta with native ES modules:** detected; React is resolved from Steam module scripts.
+  A physical ESM client is not yet verified.
+- **SteamOS Beta/Preview:** the OS version is reported; it does not decide whether the panel works. The
+  Steam client is the layer that changes the UI.
+- **Plugins:** ESM and legacy bundles are supported. Plugins requiring the official `@decky/ui`
+  module/scope search or Steam's internal router receive a diagnostic.
+- **Native QAM tab:** partial. Renderer adapter, tab, readiness and fallback are implemented; physical
+  verification is pending. The visible overlay is the supported surface.
 
-The installer and `doctor` never change your SteamOS or Steam update channel. Switching channels is
-your decision; ZeroDeck only reports what it observes and keeps the loader on the channel you chose.
+The installer and `doctor` never change your SteamOS or Steam update channel.
 
 ## Getting help
 
 1. Run `sudo /home/.zerodeck/bin/zerodeckctl doctor` and keep the output.
 2. Collect `sudo journalctl -u zerodeck -n 200 --no-pager`.
-3. Open an issue with the SteamOS version, the Steam client channel, the ZeroDeck version and what
-   you expected to happen.
+3. Open an issue with the SteamOS version, Steam client channel, ZeroDeck version and what you
+   expected to happen.
 
 Security reports go through [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new),
 not public issues. See [SECURITY.md](https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md).

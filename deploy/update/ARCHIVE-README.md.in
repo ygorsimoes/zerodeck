@@ -22,8 +22,14 @@ install and recover the loader without network access.
 
 ## Install
 
-The preferred path is the installer published with the release. For a manual install, verify the
-archive digests against the release page and run the packaged helper as root:
+The preferred path is the one-command installer published with the release:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+```
+
+For a manual install from the downloaded archives, verify the digests against the release page and
+run the packaged helper as root:
 
 ```bash
 sudo ./bin/zerodeck-install host \

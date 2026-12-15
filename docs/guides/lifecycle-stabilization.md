@@ -5,6 +5,15 @@ Baseline review at `73c101a`. The work is split into three gates: implementation
 Gate 1 is covered by review and automated tests; checked items in Gate 2/3 require evidence from
 the packaged candidate and the real device. Promotion requires all three gates.
 
+| Gate | Scope | Evidence |
+|---|---|---|
+| [Gate 1](#gate-1--implementation-readiness) | Implementation readiness | Review and automated tests |
+| [Gate 2](#gate-2--candidate-qualification) | Candidate qualification | Packaged candidate and Docker/Deck runs |
+| [Gate 3](#gate-3--release-promotion) | Release promotion | Exact candidate, CI and physical evidence |
+
+Related pages: [documentation map](../README.md) · [Steam Deck user guide](steamdeck.md) ·
+[release runbook](../../deploy/update/RELEASE.md) · [compatibility matrix](../architecture/compatibility-matrix.md).
+
 ## Gate 1 — Implementation readiness
 
 ### 1. Public installation and authorization

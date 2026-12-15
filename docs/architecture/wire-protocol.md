@@ -1,6 +1,12 @@
-# ZeroDeck Clean-Room Wire & Plugin Compatibility Protocol
+# ZeroDeck clean-room wire and plugin compatibility protocol
 
-This document defines the public wire, IPC, HTTP, and filesystem contracts required for full Decky Loader plugin compatibility.
+This document defines the public wire, IPC, HTTP and filesystem contracts required for full Decky
+Loader plugin compatibility. It is a technical reference; see the
+[documentation map](../README.md) for user guides, compatibility evidence and security policy.
+
+**Contents:** [HTTP and WebSocket server](#1-http--websocket-server-1270011337) ·
+[Plugin backend IPC](#2-plugin-backend-ipc-json-lines-over-unix-domain-socket--inherited-fd) ·
+[Plugin manifests, settings and Python runtime](#3-plugin-manifests-settings--python-runtime)
 
 ## 1. HTTP & WebSocket Server (`127.0.0.1:1337`)
 

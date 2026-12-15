@@ -1668,6 +1668,7 @@ fn check_preview_digest(descriptor_path: &Path, expected: Option<&str>) -> Resul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_switch_preview_expected(
     root: &Path,
     pr: u64,
@@ -1722,6 +1723,7 @@ async fn run_switch_preview_expected(
 
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "one preview transaction needs the signed entry, keys, work dir, scope and expected target"
 )]
 async fn switch_preview_inner(
@@ -2240,6 +2242,7 @@ async fn restore_preview_runtime(
 }
 
 /// Restores a full preview's anchor host, generation and selection as one journaled transaction.
+#[allow(clippy::too_many_lines)]
 async fn restore_full_preview_anchor(
     root: &Path,
     session: &zerodeck_updater::PreviewSession,

@@ -1190,6 +1190,7 @@ fn verify_file(path: &Path, expected: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), UpdateError> {
     let archive_path = archive.to_path_buf();
     fs::create_dir_all(destination).map_err(|source| UpdateError::Io {

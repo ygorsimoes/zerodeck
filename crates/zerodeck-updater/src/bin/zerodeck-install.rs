@@ -419,7 +419,7 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
                 install_operation(options),
                 result_kind,
                 start.elapsed(),
-                details,
+                &details,
             ) {
                 Ok(_) if options.quiet => (),
                 Ok(path) => eprintln!("Installation report: {}", path.display()),
@@ -485,7 +485,7 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
             install_operation(options),
             result_kind,
             started.elapsed(),
-            details,
+            &details,
         ) {
             Ok(_) if options.quiet => (),
             Ok(path) => eprintln!("Installation report: {}", path.display()),

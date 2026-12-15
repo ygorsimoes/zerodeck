@@ -189,9 +189,9 @@ pub fn record(
     operation: &str,
     result: InstallResult,
     elapsed: Duration,
-    details: ReportDetails<'_>,
+    details: &ReportDetails<'_>,
 ) -> Result<PathBuf, UpdateError> {
-    record_in(&directory()?, operation, result, elapsed, &details)
+    record_in(&directory()?, operation, result, elapsed, details)
 }
 
 /// Read the newest desktop report.

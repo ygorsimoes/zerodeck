@@ -198,6 +198,7 @@ struct MappedInstallError {
     next_step: &'static str,
 }
 
+#[allow(clippy::too_many_lines)]
 fn map_install_error(error: &UpdateError) -> MappedInstallError {
     let detail = error.to_string();
     let lower = detail.to_ascii_lowercase();
@@ -353,6 +354,11 @@ fn progress(options: &InstallOptions, message: &str) {
     if !options.quiet {
         eprintln!("==> {message}");
     }
+}
+
+fn mib(bytes: u64) -> String {
+    let tenths = bytes.saturating_mul(10) / (1024 * 1024);
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -581,16 +587,15 @@ fn install(options: &InstallOptions) -> Result<(), UpdateError> {
         let result = authorize(options);
         if !options.check {
             let mapped = result.as_ref().err().map(map_install_error);
-            let (result_kind, stage, error_code) = match &result {
-                Ok(()) => (InstallResult::Success, "complete", None),
-                Err(_) => {
-                    let mapped = mapped.as_ref().expect("error was mapped");
-                    (
-                        InstallResult::Failure,
-                        mapped.stage,
-                        Some(mapped.code.as_str()),
-                    )
-                }
+            let (result_kind, stage, error_code) = if let Ok(()) = &result {
+                (InstallResult::Success, "complete", None)
+            } else {
+                let mapped = mapped.as_ref().expect("error was mapped");
+                (
+                    InstallResult::Failure,
+                    mapped.stage,
+                    Some(mapped.code.as_str()),
+                )
             };
             let details = ReportDetails {
                 stage: Some(stage),
@@ -966,9 +971,9 @@ fn apply_plan(
     progress(
         options,
         &format!(
-            "Downloading {} ({:.1} MiB)...",
+            "Downloading {} ({} MiB)...",
             plan.manual.name,
-            plan.manual.size as f64 / (1024.0 * 1024.0)
+            mib(plan.manual.size)
         ),
     );
     download_asset(
@@ -981,9 +986,9 @@ fn apply_plan(
     progress(
         options,
         &format!(
-            "Downloading {} ({:.1} MiB)...",
+            "Downloading {} ({} MiB)...",
             plan.managed.name,
-            plan.managed.size as f64 / (1024.0 * 1024.0)
+            mib(plan.managed.size)
         ),
     );
     download_asset(
@@ -1853,7 +1858,7 @@ mod tests {
             let mapped = map_install_error(&error);
             assert_eq!(mapped.stage, stage, "{error}");
             assert_eq!(mapped.code, code, "{error}");
-            assert!(!mapped.next_step.is_empty());
+            assert_ne!(mapped.next_step, "");
         }
     }
 

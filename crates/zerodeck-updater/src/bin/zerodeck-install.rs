@@ -473,7 +473,6 @@ fn install_inner(
         return install_exact(&exact, channel, metadata, work, &format!("v{installed}"));
     }
     if let Some(pr) = options.pr {
-        let descriptor_digest = preview_plan(options, pr, work)?;
         let mut baseline = options.clone();
         baseline.version = None;
         baseline.pr = None;
@@ -481,17 +480,30 @@ fn install_inner(
         eprintln!("Requested PR #{pr}: the official baseline is a separate transaction");
         install_channel(&baseline, channel, metadata, work)?;
         if options.check {
+            let preview = preview_plan(options, pr, work)?;
             println!(
-                "plan: after the official baseline, switch to the approved preview for PR #{pr}{}",
+                "plan: after the official baseline ({}), switch to the approved preview for PR #{pr}{} ({})",
+                preview.version,
                 if options.full {
                     " (full scope required)"
                 } else {
                     ""
-                }
+                },
+                preview.descriptor_digest
             );
             return Ok(());
         }
-        return switch_preview(options, pr, &descriptor_digest);
+        let baseline_generation = installed(&options.root, false)?
+            .map(|(id, _)| id)
+            .ok_or_else(|| reject("official baseline did not leave an installed generation"))?;
+        let preview = preview_plan(options, pr, work)?;
+        confirm_preview(options, pr, &baseline_generation, &preview)?;
+        return switch_preview(
+            options,
+            pr,
+            &preview.descriptor_digest,
+            &baseline_generation,
+        );
     }
     install_channel(options, channel, metadata, work)
 }
@@ -907,13 +919,32 @@ fn install_exact(
     )
 }
 
-fn preview_plan(options: &InstallOptions, pr: u64, work: &Path) -> Result<String, UpdateError> {
+struct PreviewPlan {
+    descriptor_digest: String,
+    version: String,
+    build_id: String,
+    tested_sha: String,
+    managed_digest: String,
+    scope: zerodeck_protocol::PreviewScope,
+    expires: u64,
+}
+
+fn preview_plan(
+    options: &InstallOptions,
+    pr: u64,
+    work: &Path,
+) -> Result<PreviewPlan, UpdateError> {
     use zerodeck_updater::{
         PreviewEnvironment, select_preview, verify_preview_files, verify_preview_index,
     };
-    let keys = PreviewEnvironment::root();
+    let keys = std::env::var_os(PreviewEnvironment::ROOT).map_or_else(
+        || options.config_dir.join("preview-root.json"),
+        PathBuf::from,
+    );
     let keyring = fs::read(&keys).map_err(|_| {
-        reject("PR preview requires a provisioned preview-root.json; baseline unchanged")
+        reject(
+            "PR preview requires a verified baseline with preview-root.json provisioned; no preview was installed",
+        )
     })?;
     let trust = TrustStateStore::new(options.root.join("state/trust.json")).read()?;
     let key_digest = sha256_file(&keys)?;
@@ -972,32 +1003,73 @@ fn preview_plan(options: &InstallOptions, pr: u64, work: &Path) -> Result<String
     {
         return Err(reject("preview identity or scope mismatch"));
     }
+    let expires = descriptor.expires.min(entry.expires);
     println!(
-        "PR #{pr} {} commit {} build {} expires {} managed {} descriptor {digest}",
+        "PR #{pr} {} commit {} build {} expires {expires} managed {} descriptor {digest}",
         entry.scope.as_str(),
         entry.tested_sha,
         descriptor.build_id,
-        descriptor.expires.min(entry.expires),
-        entry.digest
+        entry.digest,
     );
-    if let Some(assets) = descriptor.assets {
+    if let Some(assets) = &descriptor.assets {
         println!(
             "manual {} installer {} recovery {}",
             assets.manual.digest, assets.installer.digest, assets.recover.digest
         );
     }
-    Ok(digest)
+    Ok(PreviewPlan {
+        descriptor_digest: digest,
+        version: descriptor.version,
+        build_id: descriptor.build_id,
+        tested_sha: entry.tested_sha.clone(),
+        managed_digest: entry.digest.clone(),
+        scope: entry.scope,
+        expires,
+    })
+}
+
+fn confirm_preview(
+    options: &InstallOptions,
+    pr: u64,
+    baseline_generation: &GenerationId,
+    preview: &PreviewPlan,
+) -> Result<(), UpdateError> {
+    if options.yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(reject("rerun with --yes in a noninteractive environment"));
+    }
+    eprintln!(
+        "PR preview: baseline {baseline_generation}; PR #{pr} {} commit {} build {} expires {} managed {} descriptor {}",
+        preview.scope.as_str(),
+        preview.tested_sha,
+        preview.build_id,
+        preview.expires,
+        preview.managed_digest,
+        preview.descriptor_digest
+    );
+    eprintln!("Install this verified preview? [y/N]");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|_| reject("confirmation unavailable"))?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        return Err(reject("cancelled"));
+    }
+    Ok(())
 }
 
 fn switch_preview(
     options: &InstallOptions,
     pr: u64,
     descriptor_digest: &str,
+    baseline_generation: &GenerationId,
 ) -> Result<(), UpdateError> {
-    let controller = options.controller_root.join("bin/zerodeck");
+    let controller = options.controller_root.join("bin/zerodeckctl");
     if !controller.is_file() {
         return Err(UpdateError::InstallRejected(
-            "the baseline install did not provide the public zerodeck command".to_owned(),
+            "the baseline install did not provide the controller".to_owned(),
         ));
     }
     let mut command = if options.no_sudo || zerodeck_platform::current_process_identity().euid == 0
@@ -1010,12 +1082,20 @@ fn switch_preview(
         command
     };
     command
-        .env("ZERODECK_EXPECTED_PREVIEW_DESCRIPTOR", descriptor_digest)
+        .env(
+            zerodeck_updater::PreviewEnvironment::ROOT,
+            std::env::var_os(zerodeck_updater::PreviewEnvironment::ROOT).map_or_else(
+                || options.config_dir.join("preview-root.json"),
+                PathBuf::from,
+            ),
+        )
         .arg("--root")
         .arg(&options.root)
-        .arg("--controller")
-        .arg(options.controller_root.join("bin/zerodeckctl"))
-        .args(["switch", "pr", &pr.to_string()]);
+        .args(["switch", "pr", &pr.to_string(), "--start"])
+        .arg("--expected-preview-descriptor")
+        .arg(descriptor_digest)
+        .arg("--expected-baseline-generation")
+        .arg(baseline_generation.as_str());
     if options.full {
         command.arg("--full");
     }
@@ -1027,7 +1107,7 @@ fn switch_preview(
         })?;
     if !output.status.success() {
         return Err(UpdateError::InstallRejected(format!(
-            "official baseline installed, preview switch failed: {}",
+            "official baseline installed; preview switch failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }

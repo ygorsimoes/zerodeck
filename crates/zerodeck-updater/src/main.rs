@@ -115,6 +115,12 @@ enum Command {
         /// Require the PR preview to have full scope.
         #[arg(long)]
         full: bool,
+        /// Digest of the preview descriptor approved by the caller.
+        #[arg(long, hide = true)]
+        expected_preview_descriptor: Option<String>,
+        /// Generation that must still be the official baseline before activating the preview.
+        #[arg(long, hide = true)]
+        expected_baseline_generation: Option<String>,
     },
     /// Typed QAM administration commands.
     Admin {
@@ -632,7 +638,19 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             target,
             start,
             full,
-        } => run_switch(&cli.root, &target.join(" "), start, full).await,
+            expected_preview_descriptor,
+            expected_baseline_generation,
+        } => {
+            run_switch(
+                &cli.root,
+                &target.join(" "),
+                start,
+                full,
+                expected_preview_descriptor.as_deref(),
+                expected_baseline_generation.as_deref(),
+            )
+            .await
+        }
         Command::Admin { command } => run_admin(&cli.root, command).await,
         Command::Qam { action, json } => run_qam(&cli.root, action, json),
         Command::Status { json } => run_status(&cli.root, json),
@@ -1206,7 +1224,14 @@ async fn run_upgrade(root: &Path, start: bool, channel: Option<&str>) -> Result<
     }
 }
 
-async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Result<(), UpdateError> {
+async fn run_switch(
+    root: &Path,
+    target: &str,
+    start: bool,
+    full: bool,
+    expected_preview_descriptor: Option<&str>,
+    expected_baseline_generation: Option<&str>,
+) -> Result<(), UpdateError> {
     match target {
         "back" => return run_switch_back(root, start).await,
         "stable" | "beta" => {
@@ -1223,7 +1248,21 @@ async fn run_switch(root: &Path, target: &str, start: bool, full: bool) -> Resul
                 .map_err(|_| {
                     UpdateError::PreviewRejected("pr target must be a number".to_owned())
                 })?;
-            run_switch_preview(root, pr, start, full).await
+            let baseline = expected_baseline_generation
+                .map(GenerationId::new)
+                .transpose()?;
+            run_switch_preview_expected(
+                root,
+                pr,
+                start,
+                full,
+                None,
+                None,
+                None,
+                expected_preview_descriptor,
+                baseline.as_ref(),
+            )
+            .await
         }
         _ => Err(UpdateError::InvalidChannel(target.to_owned())),
     }
@@ -1613,28 +1652,20 @@ async fn fetch_preview_target(
     })
 }
 
-fn check_preview_digest(descriptor_path: &Path) -> Result<(), UpdateError> {
-    if let Ok(expected) = std::env::var("ZERODECK_EXPECTED_PREVIEW_DESCRIPTOR") {
-        let bytes = fs::read(descriptor_path).map_err(|source| UpdateError::Io {
-            path: descriptor_path.to_owned(),
-            source,
-        })?;
-        if digest_bytes(&bytes) != expected {
-            return Err(UpdateError::PreviewRejected(
-                "preview descriptor changed after confirmation".into(),
-            ));
-        }
+fn check_preview_digest(descriptor_path: &Path, expected: Option<&str>) -> Result<(), UpdateError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let bytes = fs::read(descriptor_path).map_err(|source| UpdateError::Io {
+        path: descriptor_path.to_owned(),
+        source,
+    })?;
+    if digest_bytes(&bytes) != expected {
+        return Err(UpdateError::PreviewRejected(
+            "preview descriptor changed after confirmation".into(),
+        ));
     }
     Ok(())
-}
-
-async fn run_switch_preview(
-    root: &Path,
-    pr: u64,
-    start: bool,
-    full: bool,
-) -> Result<(), UpdateError> {
-    run_switch_preview_expected(root, pr, start, full, None, None, None).await
 }
 
 async fn run_switch_preview_expected(
@@ -1645,6 +1676,8 @@ async fn run_switch_preview_expected(
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
     operation_id: Option<Uuid>,
+    expected_descriptor: Option<&str>,
+    expected_baseline: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     let now = unix_now();
     let keys = preview_keys_path();
@@ -1679,6 +1712,8 @@ async fn run_switch_preview_expected(
         expected,
         expected_source,
         operation_id,
+        expected_descriptor,
+        expected_baseline,
     )
     .await;
     let _ = fs::remove_dir_all(&work);
@@ -1700,8 +1735,19 @@ async fn switch_preview_inner(
     expected: Option<&zerodeck_protocol::PlannedTarget>,
     expected_source: Option<&GenerationId>,
     operation_id: Option<Uuid>,
+    expected_descriptor: Option<&str>,
+    expected_baseline: Option<&GenerationId>,
 ) -> Result<(), UpdateError> {
     if let Some(expected) = expected_source {
+        let current = GenerationStore::open_existing(root)?.current_reference()?;
+        if current.as_ref() != Some(expected) {
+            return Err(UpdateError::StaleRequest {
+                expected: Some(expected.clone()),
+                found: current,
+            });
+        }
+    }
+    if let Some(expected) = expected_baseline {
         let current = GenerationStore::open_existing(root)?.current_reference()?;
         if current.as_ref() != Some(expected) {
             return Err(UpdateError::StaleRequest {
@@ -1727,7 +1773,7 @@ async fn switch_preview_inner(
     )
     .await?;
     let descriptor = verify_preview_files(&descriptor_path, &signature_path, keys, now)?;
-    check_preview_digest(&descriptor_path)?;
+    check_preview_digest(&descriptor_path, expected_descriptor)?;
     if descriptor.pr != entry.pr
         || descriptor.tested_sha != entry.tested_sha
         || descriptor.digest != entry.digest
@@ -1764,6 +1810,24 @@ async fn switch_preview_inner(
             "this preview is managed-only but --full was requested".to_owned(),
         ));
     }
+    // Identity binding above proves this is the descriptor the caller approved. Re-read the
+    // signed index and revalidate expiry/revocations immediately before mutating so approval and
+    // current authorization remain separate, necessary guarantees.
+    let revalidated_at = unix_now();
+    let latest = fetch_preview_entry(root, entry.pr, revalidated_at).await?;
+    if latest.pr != entry.pr
+        || latest.tag != entry.tag
+        || latest.tested_sha != entry.tested_sha
+        || latest.digest != entry.digest
+        || latest.size != entry.size
+        || latest.scope != entry.scope
+        || latest.release_id != entry.release_id
+    {
+        return Err(UpdateError::PreviewRejected(
+            "preview authorization changed before activation".to_owned(),
+        ));
+    }
+    descriptor.validate(revalidated_at)?;
     if descriptor.scope == PreviewScope::Managed {
         run_preview_install(
             root,
@@ -3502,6 +3566,8 @@ async fn execute_admin_action(
                         plan.target.as_ref(),
                         expected_source.as_ref(),
                         Some(plan.operation_id),
+                        None,
+                        None,
                     )
                     .await?;
                 }
@@ -5733,5 +5799,22 @@ mod tests {
         let staged = GenerationId::new("c".repeat(64)).expect("staged");
         let request = ApplyRequest::rollback(staged.clone(), None);
         super::ensure_request_matches(&request, &staged).expect("matching generation");
+    }
+
+    #[test]
+    fn preview_digest_binding_is_explicit_and_required_when_supplied() {
+        let path =
+            std::env::temp_dir().join(format!("zerodeck-preview-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"descriptor").expect("write descriptor");
+        let actual = super::digest_bytes(b"descriptor");
+        super::check_preview_digest(&path, Some(&actual)).expect("matching digest");
+        let error = super::check_preview_digest(&path, Some(&"0".repeat(64)))
+            .expect_err("a changed descriptor must fail closed");
+        assert!(matches!(
+            error,
+            zerodeck_updater::UpdateError::PreviewRejected(_)
+        ));
+        super::check_preview_digest(&path, None).expect("unbound direct CLI use");
+        let _ = std::fs::remove_file(path);
     }
 }

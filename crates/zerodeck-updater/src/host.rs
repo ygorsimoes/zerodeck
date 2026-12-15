@@ -1172,7 +1172,10 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
         source,
     })?;
     let mut archive = tar::Archive::new(GzDecoder::new(file));
-    let mut seen = std::collections::HashSet::new();
+    // `true` for directories, `false` for files. `required_dirs` records every ancestor of an
+    // accepted entry so a later regular file cannot replace a directory that already owns children.
+    let mut entries = std::collections::HashMap::new();
+    let mut required_dirs = std::collections::HashSet::new();
     let mut total = 0u64;
     for entry in archive
         .entries()
@@ -1194,33 +1197,64 @@ fn extract(archive: &Path, destination: &Path, manual: bool) -> Result<(), Updat
                 reason: "links and special files are not allowed".to_owned(),
             });
         }
-        let path = entry
+        let raw_path = entry
             .path()
             .map_err(|source| UpdateError::InvalidArchive {
                 path: archive_path.clone(),
                 reason: source.to_string(),
             })?
             .into_owned();
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            return Err(UpdateError::UnsafeArchiveEntry {
-                path: path.display().to_string(),
-                reason: "archive path escapes its root".to_owned(),
+        let mut path = PathBuf::new();
+        for part in raw_path.components() {
+            match part {
+                std::path::Component::Normal(name) => path.push(name),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(UpdateError::UnsafeArchiveEntry {
+                        path: raw_path.display().to_string(),
+                        reason: "archive path escapes its root".to_owned(),
+                    });
+                }
+            }
+        }
+        if path.as_os_str().is_empty() {
+            if kind.is_dir() {
+                // Packagers commonly emit a root directory entry (`.`) before its children.
+                continue;
+            }
+            return Err(UpdateError::InvalidArchive {
+                path: archive_path.clone(),
+                reason: "archive file entry has an empty path".to_owned(),
             });
         }
         total = total.saturating_add(entry.size());
+        let is_dir = kind.is_dir();
+        let is_file = !is_dir;
+        let collision = entries.contains_key(&path)
+            || (is_file && required_dirs.contains(&path))
+            || path
+                .ancestors()
+                .skip(1)
+                .filter(|ancestor| !ancestor.as_os_str().is_empty())
+                .any(|ancestor| entries.get(ancestor) == Some(&false));
         if entry.size() > 512 * 1024 * 1024
             || total > 2 * 1024 * 1024 * 1024
             || path.components().count() > 32
-            || seen.len() >= 50_000
-            || !seen.insert(path.clone())
+            || entries.len() >= 50_000
+            || collision
         {
             return Err(refused(
                 "duplicate entry or archive resource limit exceeded",
             ));
+        }
+        entries.insert(path.clone(), is_dir);
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            required_dirs.insert(ancestor.to_path_buf());
         }
         let target = destination.join(&path);
         if kind.is_dir() {
@@ -1389,6 +1423,99 @@ mod tests {
         let out = work.path().join("out");
         assert!(extract(&path, &out, false).is_err());
         assert_eq!(std::fs::read(out.join("file")).expect("first"), b"a");
+    }
+
+    #[test]
+    fn equivalent_archive_paths_are_rejected_before_overwrite() {
+        let work = super::WorkDir::new().expect("work");
+        let path = work.path().join("equivalent.tar.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&path).expect("file"),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in [("./file", b"a".as_slice()), ("file", b"b".as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(1);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, bytes).expect("entry");
+        }
+        builder.into_inner().expect("tar").finish().expect("gzip");
+        let out = work.path().join("out");
+        let error = extract(&path, &out, false).expect_err("equivalent paths must not overwrite");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate entry or archive resource limit exceeded"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read(out.join("file")).expect("first"), b"a");
+    }
+
+    #[test]
+    fn archive_file_and_directory_collisions_are_rejected() {
+        for entries in [
+            [("a", b"file".as_slice()), ("a/b", b"child".as_slice())],
+            [("a/b", b"child".as_slice()), ("a", b"file".as_slice())],
+        ] {
+            let work = super::WorkDir::new().expect("work");
+            let path = work.path().join("collision.tar.gz");
+            let encoder = flate2::write::GzEncoder::new(
+                std::fs::File::create(&path).expect("file"),
+                flate2::Compression::fast(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            for (name, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(bytes.len() as u64);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                builder.append(&header, bytes).expect("entry");
+            }
+            builder.into_inner().expect("tar").finish().expect("gzip");
+            let error = extract(&path, &work.path().join("out"), false)
+                .expect_err("file/directory collision must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("duplicate entry or archive resource limit exceeded"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_root_directory_entry_is_ignored() {
+        let work = super::WorkDir::new().expect("work");
+        let path = work.path().join("root-entry.tar.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&path).expect("file"),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        let mut root = tar::Header::new_gnu();
+        root.set_entry_type(tar::EntryType::Directory);
+        root.set_mode(0o755);
+        root.set_size(0);
+        root.as_mut_bytes()[..1].copy_from_slice(b".");
+        root.set_cksum();
+        builder.append(&root, std::io::empty()).expect("root");
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.as_mut_bytes()[..4].copy_from_slice(b"file");
+        file.set_cksum();
+        builder.append(&file, b"x".as_slice()).expect("file");
+        builder.into_inner().expect("tar").finish().expect("gzip");
+        let out = work.path().join("out");
+        extract(&path, &out, false).expect("root directory entry is ignored");
+        assert_eq!(std::fs::read(out.join("file")).expect("file"), b"x");
     }
 
     #[test]

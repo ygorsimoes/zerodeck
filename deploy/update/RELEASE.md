@@ -10,11 +10,11 @@ a branch, and there is no release pull request.
 
 | Asset | Contents |
 |---|---|
-| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
+| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
 | `zerodeck-install-linux-x86_64` | the Rust installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
-| `install.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | user entry point and detached installer digest |
+| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; use `releases/latest/download/install.sh` or `uninstall.sh` |
 | `candidate.json` | attested candidate identity and asset table |
 | `SHA256SUMS.txt` | checksums for every asset except `candidate.json` and the manifest itself |
 
@@ -139,6 +139,16 @@ restore that file. Beta never silently returns Stable: leaving Beta requires an 
 transaction and pins it; a later channel upgrade does not move it.
 
 ## Installer and host transaction
+
+Users can install and remove from Konsole without manually downloading an asset:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
+```
+
+`uninstall.sh` delegates to the installed `zerodeck uninstall` command and keeps the same interactive
+confirmation and data-preservation rules as the CLI.
 
 `install.sh` is a minimal entry point. It verifies the pinned Rust installer digest, then
 `zerodeck-install`. Channel installs use `--channel stable|beta|testing` (`--beta` is an alias);

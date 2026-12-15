@@ -26,7 +26,24 @@ device path.
 
 ## Install
 
-### With the installer
+### One command (Konsole)
+
+Open Konsole (Desktop Mode) as your normal desktop user and run:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+```
+
+The script verifies and runs the pinned Rust installer from the release, shows the verified plan,
+asks for your confirmation and requests `sudo` only for the host transaction. Extra flags go after
+`bash -s --`:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
+  | bash -s -- --channel testing
+```
+
+### With the desktop launcher
 
 1. Download `ZeroDeck-Install.desktop` from the
    [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
@@ -314,6 +331,18 @@ sudo /home/.zerodeck/bin/zerodeckctl recover --discard-request   # only when not
 ```
 
 ## Uninstall
+
+### One command (Konsole)
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
+```
+
+The script delegates to the installed `zerodeck uninstall` command, prints the removal plan and asks
+you to type `yes` in the terminal before changing anything. Use `| bash -s -- --yes` only for
+automation.
+
+### Direct controller command
 
 ```bash
 sudo /home/.zerodeck/bin/zerodeckctl uninstall

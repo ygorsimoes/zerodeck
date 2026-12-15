@@ -49,10 +49,11 @@ pub struct PublishOutcome {
 }
 
 /// The exact asset set attached to a release.
-pub const ASSETS: [&str; 9] = [
+pub const ASSETS: [&str; 10] = [
     crate::assets::SUMS,
     crate::assets::CANDIDATE,
     crate::assets::INSTALL,
+    crate::assets::UNINSTALL,
     crate::assets::INSTALL_CHECKSUM,
     crate::assets::LAUNCHER,
     "zerodeck-install-linux-x86_64",

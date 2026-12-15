@@ -41,4 +41,6 @@ if ZERODECK_EXPECTED_BUILD_ID=not-the-build ZERODECK_RELEASE_SKIP_SIMULATIONS=1 
     exit 1
 fi
 
+bash "${tests_dir}/entrypoints.sh"
+
 echo "release fixture test passed"

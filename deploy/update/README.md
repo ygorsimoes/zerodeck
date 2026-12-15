@@ -11,6 +11,7 @@ This directory contains templates and pinned inputs for the Rust release train i
 | `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`; `v0.1.8` is the current reviewed entry. |
 | `release-migration.json` | Version/changelog baseline used while `main` declares a version no tag has reserved. |
 | `install.sh` | Minimal release installer template; packaging injects the pinned keys, helper digest and launcher tag. |
+| `uninstall.sh` | Minimal removal entry point; delegates to the installed `zerodeck uninstall` command. |
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |

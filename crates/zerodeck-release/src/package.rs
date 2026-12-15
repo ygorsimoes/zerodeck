@@ -152,18 +152,22 @@ pub fn package(options: &PackageOptions) -> Result<PackageOutcome, Error> {
     }
     if let Some(manual) = &stage_manual {
         let installer = options.outdir.join(crate::assets::INSTALL);
+        let uninstall = options.outdir.join(crate::assets::UNINSTALL);
         let launcher = options.outdir.join(crate::assets::LAUNCHER);
         let helper = options.outdir.join(crate::assets::installer(arch_name));
         let recover = options.outdir.join(crate::assets::recover(arch_name));
         copy_file(&manual.join("install.sh"), &installer)?;
+        copy_file(&manual.join("uninstall.sh"), &uninstall)?;
         copy_file(&manual.join("ZeroDeck-Install.desktop"), &launcher)?;
         copy_file(&manual.join("bin/zerodeck-install"), &helper)?;
         set_mode(&helper, 0o755)?;
         set_mode(&installer, 0o755)?;
+        set_mode(&uninstall, 0o755)?;
         set_mode(&launcher, 0o644)?;
         copy_file(&manual.join("bin/zerodeck-recover"), &recover)?;
         set_mode(&recover, 0o755)?;
         assets.push(installer.clone());
+        assets.push(uninstall);
         assets.push(helper.clone());
         assets.push(recover);
         assets.push(launcher);
@@ -318,6 +322,10 @@ fn stage_manual_tree(
         .replace("__ZERODECK_TAG__", tag)
         .replace("__ZERODECK_INSTALLER_SHA256__", &installer_digest);
     write_bytes(&stage.join("install.sh"), installer.as_bytes())?;
+    copy_file(
+        &root.join("deploy/update/uninstall.sh"),
+        &stage.join("uninstall.sh"),
+    )?;
     let launcher_source =
         fs::read_to_string(root.join("deploy/update/ZeroDeck-Install.desktop.in"))?;
     write_bytes(
@@ -331,6 +339,7 @@ fn stage_manual_tree(
         "bin/zerodeck-recover",
         "bin/zerodeck",
         "install.sh",
+        "uninstall.sh",
     ] {
         set_mode(&stage.join(file), 0o755)?;
     }
@@ -343,6 +352,7 @@ fn stage_manual_tree(
         "docs/RELEASE.md",
         "docs/PERFORMANCE.md",
         "install.sh",
+        "uninstall.sh",
         "ZeroDeck-Install.desktop",
     ] {
         let path = stage.join(required);

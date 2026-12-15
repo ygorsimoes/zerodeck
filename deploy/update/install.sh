@@ -103,4 +103,10 @@ fi
 [[ "${actual}" == "${HELPER_SHA256}" ]] || die "the installer digest does not match install.sh"
 chmod 0755 "${helper}"
 
-"$helper" install --keys "$keys" "${args[@]}"
+# `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
+# Rust helper the terminal for plan confirmation and sudo prompts while bash keeps reading the pipe.
+if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; then
+    "$helper" install --keys "$keys" "${args[@]}" </dev/tty
+else
+    "$helper" install --keys "$keys" "${args[@]}"
+fi

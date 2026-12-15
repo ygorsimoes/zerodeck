@@ -15,6 +15,9 @@ the packaged candidate and the real device. Promotion requires all three gates.
   verification. Read private state there. Reject conflicting or pending state.
 - [x] Exercise the public script with a loopback signed channel, an isolated helper wrapper,
   one transient HTTP failure and no persisted changes during check.
+- [x] Publish one-command `install.sh` and `uninstall.sh` entry points from the latest immutable
+  release; piped installs use `/dev/tty` for confirmation/sudo, and uninstall delegates to the
+  installed public CLI with its terminal confirmation and personal-data preservation.
 - [x] Make `--check` a logical signed-plan check without mandatory asset HEAD probes; asset
   availability and digests are verified during authenticated downloads.
 - [ ] Exercise the packaged script as an ordinary desktop user with a real sudo prompt, a

@@ -421,7 +421,9 @@ fixture_release_assets() {
     printf '{"schema":1,"build_id":"%s","version":"%s"}\n' "${build_id}" "${version}" \
         >"${manual}/release.json"
     cp "${FIXTURE_REPO_ROOT}/deploy/update/install.sh" "${manual}/install.sh"
-    chmod 0755 "${manual}/bin/zerodeckd" "${manual}/bin/zerodeckctl" "${manual}/install.sh"
+    cp "${FIXTURE_REPO_ROOT}/deploy/update/uninstall.sh" "${manual}/uninstall.sh"
+    chmod 0755 "${manual}/bin/zerodeckd" "${manual}/bin/zerodeckctl" "${manual}/install.sh" \
+        "${manual}/uninstall.sh"
     chmod 0644 "${manual}/release.json" "${manual}"/systemd/* "${manual}"/docs/* \
         "${manual}/LICENSE" "${manual}/README.md"
 

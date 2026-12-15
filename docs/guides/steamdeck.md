@@ -64,21 +64,25 @@ returns the error.
 
 A launcher downloaded from one release can install an older Stable release, because Stable only moves
 after the newer release passes the Docker lifecycle qualification. That is intentional: a newer launcher is not a
-newer payload. The installer prints lines like:
+newer payload. The installer prints stages such as verification, the selected plan, downloads,
+package checks, daemon readiness and commit. Failures include a stage, stable error code, detail and
+next action, for example:
 
 ```text
-install.sh: installer v0.1.2
-install.sh: channel stable -> ZeroDeck 0.1.1 (v0.1.1)
-install.sh: note: Stable can lag a published release until its Docker lifecycle qualification passes
+zerodeck-install: Not enough free disk space to install safely. (space, INSUFFICIENT_SPACE)
+  next: Free space on the target and temporary filesystems, then retry. Managed files were not changed.
 ```
 
-Stable remains the default. To opt into Testing at install time, download `install.sh` and
-`install.sh.sha256` from the release, verify the checksum, and run:
+Stable remains the default. To opt into Testing at install time, run the same one-command installer
+with the flag:
 
 ```bash
-sha256sum -c install.sh.sha256
-bash install.sh --channel testing
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
+  | bash -s -- --channel testing
 ```
+
+You can also download `install.sh` and `install.sh.sha256` from the release, verify the checksum and
+run `bash install.sh --channel testing` manually.
 
 There is no silent fallback: Testing is used only when you pass `--channel testing`.
 
@@ -132,8 +136,10 @@ development can point `ZERODECK_PREVIEW_ROOT` at a copied keyring.
 
 The host transaction installs the public command at `/home/.zerodeck/bin/zerodeck`. When the
 installer runs it through `sudo`, it also creates `~/.local/bin/zerodeck` as a link to that root-owned
-binary for the `SUDO_USER` account. It does not edit shell profiles or create per-user integration
-records; add `~/.local/bin` to `PATH` in your shell if your distribution does not already do so. The
+binary for the `SUDO_USER` account. If `~/.local/bin` is missing from `PATH`, the unprivileged
+installer may add one marked, reversible block to an existing `~/.bashrc` or `~/.zshrc` and records it
+in `~/.local/state/zerodeck/install-integration.json` for uninstall; it never creates a shell
+profile from scratch. Add `~/.local/bin` to `PATH` manually if your shell is not supported. The
 Desktop entry shipped with the release is the install/update launcher; the supported explicit command
 path is `/home/.zerodeck/bin/zerodeck` and is exercised by the packaged lifecycle test.
 

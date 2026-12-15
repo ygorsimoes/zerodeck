@@ -597,11 +597,7 @@ fn install_public_command(options: &HostInstallOptions) -> Result<(), UpdateErro
             return Err(refused("missing desktop identity"));
         }
         // Drop privileges before touching any part of the desktop user's home.
-        let status = Command::new("/bin/sh")
-            .uid(uid)
-            .gid(gid)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        let status = desktop_command("/bin/sh", uid, gid)
             .args([
                 "-ec",
                 r#"mkdir -p -- "$1"
@@ -709,10 +705,7 @@ fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
             if existed {
                 repair_data_dir_owner(&options.data_dir, uid, gid)?;
             }
-            let status = Command::new("/usr/bin/mkdir")
-                .uid(uid)
-                .gid(gid)
-                .env_clear()
+            let status = desktop_command("/usr/bin/mkdir", uid, gid)
                 .args(["-p", "--"])
                 .arg(options.data_dir.join("plugins"))
                 .status()
@@ -738,27 +731,25 @@ fn create_data_dir(options: &HostInstallOptions) -> Result<(), UpdateError> {
 #[cfg(unix)]
 fn repair_data_dir_owner(path: &Path, uid: u32, gid: u32) -> Result<(), UpdateError> {
     use std::os::unix::fs::MetadataExt as _;
-    let directory = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::RDONLY,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|source| UpdateError::Io {
-        path: path.to_owned(),
-        source: source.into(),
-    })?;
-    let directory = File::from(directory);
+    if uid == 0 || gid == 0 {
+        return Err(refused("ownership repair requires a desktop user"));
+    }
+    let directory = open_directory_no_symlinks(path)?;
     let metadata = directory.metadata().map_err(|source| UpdateError::Io {
         path: path.to_owned(),
         source,
     })?;
+    if !metadata.is_dir() {
+        return Err(refused(format!(
+            "the plugin data path is not a directory: {}",
+            path.display()
+        )));
+    }
     // Repair a root-owned plugin directory left by an older install, but never change ownership
-    // of a directory the user already owns.
+    // of a directory the user already owns. `fchown` uses the same descriptor that was opened
+    // component-by-component without following symlinks, so the validated object is the modified
+    // object even if the path changes concurrently.
     if metadata.uid() == 0
-        && (uid != 0 || gid != 0)
         && let Err(error) = rustix::fs::fchown(
             &directory,
             Some(rustix::fs::Uid::from_raw(uid)),
@@ -771,6 +762,64 @@ fn repair_data_dir_owner(path: &Path, uid: u32, gid: u32) -> Result<(), UpdateEr
         });
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_directory_no_symlinks(path: &Path) -> Result<File, UpdateError> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::path::Component;
+
+    let relative = path.strip_prefix("/").map_err(|_| {
+        refused(format!(
+            "refusing a non-absolute privileged directory: {}",
+            path.display()
+        ))
+    })?;
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() {
+        return Err(refused("refusing the filesystem root as a data directory"));
+    }
+    let mut directory = open(
+        Path::new("/"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|source| UpdateError::Io {
+        path: PathBuf::from("/"),
+        source: source.into(),
+    })?;
+    let mut current = PathBuf::from("/");
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return Err(refused(format!(
+                "refusing an unsafe path component in {}",
+                path.display()
+            )));
+        };
+        current.push(name);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let next = openat(&directory, *name, flags, Mode::empty()).map_err(|source| {
+            if matches!(source, rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) {
+                refused(format!(
+                    "refusing symlinked or non-directory ancestor {}",
+                    current.display()
+                ))
+            } else {
+                UpdateError::Io {
+                    path: current.clone(),
+                    source: source.into(),
+                }
+            }
+        })?;
+        if index + 1 == components.len() {
+            return Ok(File::from(next));
+        }
+        directory = next;
+    }
+    Err(refused(format!(
+        "could not open authoritative data directory {}",
+        path.display()
+    )))
 }
 
 fn service_active(options: &HostInstallOptions) -> Result<bool, UpdateError> {
@@ -1241,6 +1290,16 @@ fn refused(message: impl Into<String>) -> UpdateError {
     UpdateError::BootstrapRefused(message.into())
 }
 
+fn desktop_command(program: impl AsRef<std::ffi::OsStr>, uid: u32, gid: u32) -> Command {
+    let mut command = Command::new(program);
+    command
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    command
+}
+
 struct WorkDir(PathBuf);
 
 impl WorkDir {
@@ -1270,8 +1329,9 @@ impl Drop for WorkDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReleaseIdentity, create_data_dir, ensure_link_directory, extract, read_release_identity,
-        repair_data_dir_owner, verify_file, verify_identities, write_update_env,
+        ReleaseIdentity, create_data_dir, desktop_command, ensure_link_directory, extract,
+        read_release_identity, repair_data_dir_owner, verify_file, verify_identities,
+        write_update_env,
     };
     use crate::{HostInstallOptions, UpdateError};
 
@@ -1496,6 +1556,58 @@ mod tests {
         };
         assert!(create_data_dir(&options).is_err());
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn ownership_repair_refuses_a_redirected_ancestor() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-ancestor-{}", uuid::Uuid::new_v4()));
+        let target = directory.join("target");
+        std::fs::create_dir_all(target.join("plugins")).expect("target");
+        let link = directory.join("redirect");
+        symlink(&target, &link).expect("link");
+        let error = repair_data_dir_owner(&link.join("plugins"), 65_534, 65_534)
+            .expect_err("an ancestor symlink must not redirect a privileged chown");
+        assert!(
+            error.to_string().contains("symlink") || error.to_string().contains("unsafe"),
+            "unexpected error: {error}"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn ownership_repair_refuses_a_final_symlink() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("zerodeck-host-final-{}", uuid::Uuid::new_v4()));
+        let target = directory.join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let link = directory.join("plugins");
+        symlink(&target, &link).expect("link");
+        assert!(repair_data_dir_owner(&link, 65_534, 65_534).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[ignore = "requires root; run with just test-privileged"]
+    fn privileged_desktop_command_clears_supplementary_groups() {
+        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+        let output = desktop_command("/usr/bin/id", 65_534, 65_534)
+            .arg("-G")
+            .output()
+            .expect("spawn id");
+        assert!(output.status.success(), "id failed: {output:?}");
+        let groups = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !groups.split_whitespace().any(|group| group == "0"),
+            "child retained root supplementary group: {groups}"
+        );
+        let uid = desktop_command("/usr/bin/id", 65_534, 65_534)
+            .arg("-u")
+            .output()
+            .expect("spawn id -u");
+        assert_eq!(String::from_utf8_lossy(&uid.stdout).trim(), "65534");
     }
 
     #[test]

@@ -2840,8 +2840,9 @@ fn cleanup_user_integration_as_sudo_user(user_home: &Path) -> Result<(), UpdateE
         .map(PathBuf::from)
         .find(|path| path.is_file())
     {
-        // `runuser` resets supplementary groups and the environment, which `CommandExt::uid/gid`
-        // alone does not. No unsafe setgroups call is needed in this crate.
+        // `runuser` resets the environment as well as credentials. Rust's `CommandExt::uid`
+        // already attempts `setgroups(0, NULL)` and ignores EPERM; runuser keeps this path
+        // fail-closed on systems where dropping supplementary groups could be denied.
         let mut command = std::process::Command::new(runuser);
         command.args(["-u", &user, "--"]);
         command

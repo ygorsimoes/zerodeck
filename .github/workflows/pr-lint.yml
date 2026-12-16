@@ -35,6 +35,3 @@ jobs:
             chore
             revert
           requireScope: false
-          ignoreLabels: |
-            autorelease: pending
-            dependencies

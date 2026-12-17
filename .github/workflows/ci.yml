@@ -140,8 +140,9 @@ jobs:
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: just@1.59.0
-      - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
       - name: Install the pinned Playwright browser
         run: just _ci-website-setup
       - name: website lint, typecheck, static build and tests

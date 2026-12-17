@@ -67,17 +67,12 @@ test('the packaged panel reconnects after socket loss without duplicate mounts',
   await page.addInitScript(() => {
     const NativeWebSocket = window.WebSocket;
     const sockets: WebSocket[] = [];
-    class TrackedWebSocket extends NativeWebSocket {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols);
-        sockets.push(this);
-      }
-    }
-    Object.assign(TrackedWebSocket, NativeWebSocket);
-    Object.defineProperty(window, 'WebSocket', {
-      configurable: true,
-      writable: true,
-      value: TrackedWebSocket,
+    window.WebSocket = new Proxy(NativeWebSocket, {
+      construct(target, args, newTarget) {
+        const socket = Reflect.construct(target, args, newTarget);
+        sockets.push(socket);
+        return socket;
+      },
     });
     Object.defineProperty(window, '__zerodeckE2eSockets', {
       configurable: true,

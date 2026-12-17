@@ -1,40 +1,15 @@
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 
-const STEAM_GLOBAL_MODULES: Record<string, { globalKey: string; namedExports: string[] }> = {
-  react: {
-    globalKey: 'SP_REACT',
-    namedExports: [
-      'Children',
-      'Component',
-      'Fragment',
-      'PureComponent',
-      'StrictMode',
-      'Suspense',
-      'createContext',
-      'createElement',
-      'forwardRef',
-      'lazy',
-      'memo',
-      'useCallback',
-      'useContext',
-      'useEffect',
-      'useLayoutEffect',
-      'useMemo',
-      'useReducer',
-      'useRef',
-      'useState',
-    ],
-  },
-  'react/jsx-runtime': {
-    globalKey: 'SP_JSX',
-    namedExports: ['Fragment', 'jsx', 'jsxs'],
-  },
-  'react-dom': {
-    globalKey: 'SP_REACTDOM',
-    namedExports: ['createPortal', 'createRoot', 'flushSync', 'hydrateRoot'],
-  },
-};
+import { STEAM_GLOBAL_CONTRACT } from './src/steam/contract.ts';
+
+const STEAM_GLOBAL_MODULES: Record<string, { globalKey: string; namedExports: string[] }> =
+  Object.fromEntries(
+    Object.entries(STEAM_GLOBAL_CONTRACT).map(([pkg, contract]) => [
+      pkg,
+      { globalKey: contract.globalKey, namedExports: Object.keys(contract.exports) },
+    ]),
+  );
 
 export function renderSteamGlobalModule(pkg: string, globalKey: string): string {
   const entry = STEAM_GLOBAL_MODULES[pkg];

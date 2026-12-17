@@ -9,19 +9,19 @@ export class PanelBoundary extends Component<
   { resetKey: string; label: string; testId: string; children?: ReactNode },
   BoundaryState
 > {
-  state: BoundaryState = { error: null };
+  override state: BoundaryState = { error: null };
 
   static getDerivedStateFromError(error: Error): BoundaryState {
     return { error };
   }
 
-  componentDidUpdate(previous: { resetKey: string }): void {
+  override componentDidUpdate(previous: { resetKey: string }): void {
     if (previous.resetKey !== this.props.resetKey && this.state.error) {
       this.setState({ error: null });
     }
   }
 
-  render(): ReactNode {
+  override render(): ReactNode {
     if (this.state.error) {
       return createElement(
         'p',

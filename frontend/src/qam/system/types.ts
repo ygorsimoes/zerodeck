@@ -107,11 +107,77 @@ export interface SystemStatus {
   qam: QamStatus;
   admin_authorization: AdminAuthorization;
   capabilities: string[];
+  /**
+   * Client-only projection metadata attached by the QAM before rendering the panel. It is never
+   * part of the daemon wire contract and is always absent from snapshots held by the controller.
+   */
+  remote?: SystemRemoteMeta;
 }
 
 export interface AdminCheckResult {
   update: unknown;
   operation?: AdminOperation | null;
+}
+
+export const SYSTEM_STATUS_SCHEMA = 1;
+export const QAM_STATUS_CAPABILITY = 'qam-status-v2';
+export const QAM_ADMIN_CAPABILITY = 'qam-admin-v1';
+
+/** Normalized combination of the fields that describe one administration snapshot. */
+export interface SystemSnapshot {
+  status: SystemStatus;
+  operation: AdminOperation | null;
+  plan: AdminPlan | null;
+  authorizationCommand: string | null;
+}
+
+export type SystemRemoteKind =
+  'loading' | 'fresh' | 'stale' | 'incompatible' | 'disconnected' | 'indeterminate';
+
+/** Presentation metadata carried on a projected status so the view can describe freshness. */
+export interface SystemRemoteMeta {
+  kind: SystemRemoteKind;
+  reason?: string | null;
+  operationId?: string | null;
+}
+
+/**
+ * Sole source of remote administration state.
+ *
+ * Only `fresh` enables privileged actions. `stale` and `disconnected` may keep the last good
+ * snapshot for display, but never authorize a mutation. `indeterminate` additionally remembers the
+ * operation that must be reconciled before another mutation is allowed.
+ */
+export type SystemRemoteState =
+  | { kind: 'loading' }
+  | { kind: 'fresh'; snapshot: SystemSnapshot }
+  | { kind: 'stale'; snapshot: SystemSnapshot; reason: string }
+  | { kind: 'incompatible'; reason: string; snapshot: SystemSnapshot | null }
+  | { kind: 'disconnected'; reason: string; snapshot: SystemSnapshot | null }
+  | {
+      kind: 'indeterminate';
+      snapshot: SystemSnapshot;
+      reason: string;
+      operationId: string | null;
+    };
+
+export interface SystemError {
+  name: string;
+  message: string;
+}
+
+export interface SystemControllerState {
+  remote: SystemRemoteState;
+  busy: boolean;
+  mutation: string | null;
+  error: SystemError | null;
+  connected: boolean;
+  epoch: number;
+  planId: string | null;
+  operationId: string | null;
+  phase: AdminPhase | null;
+  installedGeneration: string | null;
+  reconciling: boolean;
 }
 
 const AUTHORIZATIONS = new Set<AdminAuthorization>(['polkit', 'cli-only', 'unavailable']);

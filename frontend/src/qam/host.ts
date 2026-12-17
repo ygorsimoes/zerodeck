@@ -38,6 +38,14 @@ export interface QamHostOptions {
   onStatusChange?: (status: QamStatus) => void;
 }
 
+interface ActiveSurface {
+  readonly id: number;
+  readonly surface: 'native' | 'overlay';
+  /** True when the overlay replaced a failed native surface and must stay degraded. */
+  readonly fallback: boolean;
+  adapter?: QamSurfaceAdapter;
+}
+
 /**
  * Mounts the ZeroDeck panel into the visible Steam document. The native adapter patches Steam's QAM
  * renderer; the overlay remains the fallback and the explicit `qam off` surface.
@@ -54,9 +62,35 @@ export class QamHost {
   surface: QamSurfaceAdapter['surface'] | null = null;
   private statusValue: QamStatus = defaultQamStatus;
   private nativeVisibility?: QamVisibilityStore;
+  private activeSurface?: ActiveSurface;
+  private surfaceSequence = 0;
 
   constructor(options: QamHostOptions) {
     this.options = options;
+  }
+
+  private beginSurface(surface: 'native' | 'overlay', fallback: boolean): ActiveSurface {
+    const active: ActiveSurface = { id: ++this.surfaceSequence, surface, fallback };
+    this.activeSurface = active;
+    return active;
+  }
+
+  private retireSurface(id: number): void {
+    if (this.activeSurface?.id === id) this.activeSurface = undefined;
+  }
+
+  private overlaySurface(
+    context: QamContext,
+    fallback: boolean,
+  ): { active: ActiveSurface; adapter: QamSurfaceAdapter } {
+    const active = this.beginSurface('overlay', fallback);
+    const adapter = createOverlaySurface({
+      context,
+      reactDom: this.options.reactDom,
+      panel: this.panel('overlay', active.id, fallback),
+    });
+    active.adapter = adapter;
+    return { active, adapter };
   }
 
   mount(): boolean {
@@ -68,38 +102,44 @@ export class QamHost {
     }
     this.context = context;
     setSurfaceContext(context);
-    let adapter: QamSurfaceAdapter;
-    let alreadyMounted = false;
-    if (this.options.nativeRenderer && this.options.nativeMode !== false) {
+    const nativeRequested = Boolean(
+      this.options.nativeRenderer && this.options.nativeMode !== false,
+    );
+    let adapter: QamSurfaceAdapter | undefined;
+    if (nativeRequested) {
+      const active = this.beginSurface('native', false);
       const visibility = createQamVisibilityStore();
       this.nativeVisibility = visibility;
       const native = createNativeQamAdapter({
         renderer: this.options.nativeRenderer,
-        panel: this.panel('native'),
-        onTransition: (status) => this.setStatus(status),
-        onVisibility: (visible) => visibility.set(visible),
+        panel: this.panel('native', active.id, false),
+        onTransition: (status) => {
+          if (this.activeSurface?.id === active.id) this.setStatus(status);
+        },
+        onVisibility: (visible) => {
+          if (this.activeSurface?.id === active.id) visibility.set(visible);
+        },
         onFailure: () => {
-          if (this.adapter === native) this.showOverlay(context);
+          if (this.mounted && this.activeSurface?.id === active.id) this.showOverlay(context);
         },
       });
-      alreadyMounted = native.mount();
-      adapter = alreadyMounted
-        ? native
-        : createOverlaySurface({
-            context,
-            reactDom: this.options.reactDom,
-            panel: this.panel('overlay'),
-          });
+      active.adapter = native;
+      if (native.mount()) {
+        adapter = native;
+      } else {
+        this.retireSurface(active.id);
+        const overlay = this.overlaySurface(context, true);
+        adapter = overlay.adapter;
+      }
     } else {
-      adapter = createOverlaySurface({
-        context,
-        reactDom: this.options.reactDom,
-        panel: this.panel('overlay'),
-      });
+      adapter = this.overlaySurface(context, false).adapter;
     }
-    if (!alreadyMounted && !adapter.mount()) {
+    if (!adapter.mount()) {
+      const active = this.activeSurface;
+      if (active) this.retireSurface(active.id);
       this.context = undefined;
       setSurfaceContext(null);
+      this.nativeVisibility = undefined;
       return false;
     }
 
@@ -115,14 +155,16 @@ export class QamHost {
     return this.context ?? null;
   }
 
-  private panelVisibility(surface: 'native' | 'overlay', open: boolean): void {
-    if (this.surface !== null && this.surface !== surface) return;
+  private panelVisibility(surfaceId: number, surface: 'native' | 'overlay', open: boolean): void {
+    const active = this.activeSurface;
+    if (!active || active.id !== surfaceId || active.surface !== surface) return;
     const native = surface === 'native';
     this.setStatus({
       ...this.statusValue,
       surface,
-      // The overlay is the fallback surface, not a registered Steam tab.
-      phase: native ? 'ready' : 'degraded',
+      // The overlay is the fallback surface, not a registered Steam tab. A fallback overlay stays
+      // degraded even after its React tree commits.
+      phase: native || !active.fallback ? 'ready' : 'degraded',
       registered: native,
       // A native tab stays committed when its panel closes to the reopen landing; the adapter's
       // visibility callback owns `mounted` and Steam owns `visible` from that point on.
@@ -141,7 +183,11 @@ export class QamHost {
     return this.statusValue;
   }
 
-  private panel(surface: 'native' | 'overlay'): () => unknown {
+  private panel(
+    surface: 'native' | 'overlay',
+    surfaceId: number,
+    fallback: boolean,
+  ): () => unknown {
     return () =>
       createElement(QamApp, {
         router: this.options.router,
@@ -149,19 +195,25 @@ export class QamHost {
         origin: this.options.origin,
         getToken: this.options.getToken,
         onReady: () => {
-          this.adapter?.setMounted?.(true);
+          const active = this.activeSurface;
+          if (!active || active.id !== surfaceId) return;
+          active.adapter?.setMounted?.(true);
           this.setStatus({
             ...this.statusValue,
-            phase: 'ready',
+            surface: active.surface,
+            phase: surface === 'native' || !fallback ? 'ready' : 'degraded',
             mounted: true,
             visible: this.statusValue.visible,
           });
           this.options.onReady?.();
         },
         onUnmounted: () => {
-          this.adapter?.setMounted?.(false);
+          const active = this.activeSurface;
+          if (!active || active.id !== surfaceId) return;
+          active.adapter?.setMounted?.(false);
           this.setStatus({
             ...this.statusValue,
+            surface: active.surface,
             mounted: false,
             visible: false,
           });
@@ -169,7 +221,7 @@ export class QamHost {
         surface,
         context: this.context,
         nativeVisibility: surface === 'native' ? this.nativeVisibility : undefined,
-        onVisibilityChange: (open) => this.panelVisibility(surface, open),
+        onVisibilityChange: (open) => this.panelVisibility(surfaceId, surface, open),
         openPicker: this.options.openPicker,
         confirm: this.options.confirm,
         home: this.options.home,
@@ -180,19 +232,23 @@ export class QamHost {
   private showOverlay(context: QamContext): void {
     if (!this.mounted) return;
     const previous = this.adapter;
-    const overlay = createOverlaySurface({
-      context,
-      reactDom: this.options.reactDom,
-      panel: this.panel('overlay'),
-    });
+    const { adapter: overlay } = this.overlaySurface(context, true);
     if (!overlay.mount()) {
       this.unmount();
       return;
     }
-    previous?.unmount();
     this.adapter = overlay;
     this.surface = 'overlay';
     this.nativeVisibility = undefined;
+    const alreadyCommitted = this.statusValue.surface === 'overlay' && this.statusValue.mounted;
+    previous?.unmount();
+    if (alreadyCommitted) {
+      // Keep the degraded fallback phase even when the overlay committed during mount.
+      if (this.statusValue.phase !== 'degraded') {
+        this.setStatus({ ...this.statusValue, phase: 'degraded' });
+      }
+      return;
+    }
     this.setStatus({
       surface: 'overlay',
       phase: 'degraded',
@@ -205,15 +261,22 @@ export class QamHost {
   /** Releases the root, listener and DOM so a retried mount starts clean. */
   unmount(): void {
     if (!this.mounted) return;
+    this.mounted = false;
+    // Retire the current surface before unmounting so late onReady/onUnmounted callbacks from React
+    // cleanups cannot mutate a newer mount's status.
+    this.activeSurface = undefined;
     this.context?.window.removeEventListener('keydown', this.onKeyDown);
     setQuickAccessVisible(false);
-    this.adapter?.unmount();
+    try {
+      this.adapter?.unmount();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] QAM surface unmount failed', err);
+    }
     this.context = undefined;
     setSurfaceContext(null);
     this.adapter = undefined;
     this.surface = null;
     this.nativeVisibility = undefined;
-    this.mounted = false;
     this.setStatus(defaultQamStatus);
   }
 

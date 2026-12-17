@@ -12,9 +12,14 @@ class FakeComponent {}
 const react = {
   Component: FakeComponent,
   PureComponent: FakeComponent,
-  useLayoutEffect: () => {},
-  createElement: () => ({}),
   Fragment: Symbol('fragment'),
+  createElement: () => ({}),
+  useCallback: () => {},
+  useEffect: () => {},
+  useLayoutEffect: () => {},
+  useMemo: () => {},
+  useRef: () => {},
+  useState: () => {},
 };
 const reactDom = { createRoot: () => {}, createPortal: () => {} };
 

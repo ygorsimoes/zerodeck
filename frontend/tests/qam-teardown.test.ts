@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { registerCleanup, runCleanup } from '../src/qam/teardown.ts';
+import {
+  registerCleanup,
+  runCleanup,
+  runCleanupSteps,
+  teardownForUninstall,
+} from '../src/qam/teardown.ts';
 
 test('cleanup runs once and in reverse registration order', () => {
   runCleanup();
@@ -37,4 +42,30 @@ test('uninstall teardown removes only ZeroDeck ownership', async () => {
   assert.equal('__zerodeckOwner' in owned, false);
   assert.equal('__zerodeckQamTab' in owned, false);
   assert.equal('DeckyPluginLoader' in foreign, true);
+});
+
+test('teardown steps run in reverse order, isolate failures and are one-shot', () => {
+  const order: string[] = [];
+  const steps = [
+    () => order.push('first'),
+    () => {
+      throw new Error('boom');
+    },
+    () => order.push('last'),
+  ];
+  assert.doesNotThrow(() => runCleanupSteps(steps));
+  assert.deepEqual(order, ['last', 'first']);
+  runCleanupSteps(steps);
+  assert.deepEqual(order, ['last', 'first']);
+});
+
+test('uninstall teardown survives non-configurable ZeroDeck state', () => {
+  const scope: Record<string, unknown> = {};
+  Object.defineProperty(scope, '__zerodeckOwner', {
+    value: {},
+    configurable: false,
+  });
+  scope.__zerodeckQamTab = {};
+  assert.doesNotThrow(() => teardownForUninstall(scope));
+  assert.equal('__zerodeckQamTab' in scope, false);
 });

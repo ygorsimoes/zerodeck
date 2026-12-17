@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import type { QamContext } from '../src/qam/context.ts';
 import { QamHost } from '../src/qam/host.ts';
+import type { QamStatus } from '../src/qam/status.ts';
 import type { ComponentCandidate } from '../src/steam/patch.ts';
 
 interface FakeElement {
@@ -41,6 +42,8 @@ function harness(options: {
   renderThrows?: boolean;
   context?: QamContext | null;
   nativeRenderer?: { candidate: ComponentCandidate; render: () => unknown };
+  onReady?: () => void;
+  onStatusChange?: (status: QamStatus) => void;
 }): Harness {
   const appended: FakeElement[] = [];
   const listeners = new Map<string, () => void>();
@@ -93,6 +96,8 @@ function harness(options: {
     resolveContext: () => context,
     reactDom,
     nativeRenderer: options.nativeRenderer,
+    onReady: options.onReady,
+    onStatusChange: options.onStatusChange,
   });
   return {
     host,
@@ -206,4 +211,110 @@ test('unmount releases the listener and the host', () => {
   assert.equal(h.listeners.size, 0);
   assert.equal(h.container()?.removed, true);
   assert.equal(h.host.surface, null);
+});
+
+interface PanelProps {
+  onReady?: () => void;
+  onUnmounted?: () => void;
+  onVisibilityChange?: (open: boolean) => void;
+}
+
+function panelProps(element: unknown): PanelProps {
+  return ((element as { props?: PanelProps } | undefined)?.props ?? {}) as PanelProps;
+}
+
+test('late callbacks from a retired overlay surface cannot affect the current mount', () => {
+  let ready = 0;
+  const statuses: QamStatus[] = [];
+  const h = harness({
+    onReady: () => {
+      ready += 1;
+    },
+    onStatusChange: (status) => statuses.push(status),
+  });
+  assert.equal(h.host.mount(), true);
+  const first = panelProps(h.renders[0]);
+  first.onReady?.();
+  assert.equal(ready, 1);
+  assert.equal(h.host.status().mounted, true);
+
+  h.host.unmount();
+  assert.equal(h.host.mount(), true);
+  const second = panelProps(h.renders.at(-1));
+  assert.equal(h.host.status().mounted, false);
+
+  // A late callback from the retired Surface A must not mark Surface B ready.
+  first.onReady?.();
+  first.onUnmounted?.();
+  assert.equal(ready, 1);
+  assert.equal(h.host.status().mounted, false);
+
+  second.onReady?.();
+  assert.equal(ready, 2);
+  assert.equal(h.host.status().mounted, true);
+  assert.equal(h.host.status().phase, 'ready');
+
+  // Retired A cannot unmount current B.
+  first.onUnmounted?.();
+  assert.equal(h.host.status().mounted, true);
+  second.onUnmounted?.();
+  assert.equal(h.host.status().mounted, false);
+});
+
+test('a fallback overlay stays degraded after commit and ignores retired native callbacks', () => {
+  const target: Record<string, unknown> = { quickAccess: (value: unknown) => value };
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'quickAccess');
+  assert.ok(descriptor);
+  let ready = 0;
+  const h = harness({
+    nativeRenderer: {
+      candidate: {
+        owner: target,
+        key: 'quickAccess',
+        descriptor,
+        evidence: [],
+        confidence: 'high',
+      },
+      render: () => null,
+    },
+    onReady: () => {
+      ready += 1;
+    },
+  });
+  assert.equal(h.host.mount(), true);
+  assert.equal(h.host.surface, 'native');
+
+  const rendered = (target.quickAccess as (value: unknown) => unknown)({
+    props: { tabs: [] },
+  }) as { props: { tabs: Array<{ id: string; content?: unknown }> } };
+  const nativeTab = rendered.props.tabs.find((tab) => tab.id === 'zerodeck-qam');
+  const nativeProps = panelProps(nativeTab?.content);
+  nativeProps.onReady?.();
+  assert.equal(ready, 1);
+  assert.equal(h.host.status().phase, 'ready');
+
+  // A late structural failure falls back to the overlay.
+  (target.quickAccess as (value: unknown) => unknown)({ props: { tabs: 'broken' } });
+  assert.equal(h.host.surface, 'overlay');
+  const overlay = panelProps(h.renders.at(-1));
+  overlay.onReady?.();
+  assert.equal(ready, 2);
+  assert.equal(h.host.status().surface, 'overlay');
+  assert.equal(h.host.status().phase, 'degraded');
+  assert.equal(h.host.status().mounted, true);
+
+  overlay.onVisibilityChange?.(true);
+  assert.equal(h.host.status().phase, 'degraded');
+  assert.equal(h.host.status().visible, true);
+
+  // Retired native callbacks cannot change the overlay's readiness.
+  nativeProps.onReady?.();
+  nativeProps.onUnmounted?.();
+  nativeProps.onVisibilityChange?.(false);
+  assert.equal(ready, 2);
+  assert.equal(h.host.status().surface, 'overlay');
+  assert.equal(h.host.status().phase, 'degraded');
+  assert.equal(h.host.status().mounted, true);
+  assert.equal(h.host.status().visible, true);
+  h.host.unmount();
 });

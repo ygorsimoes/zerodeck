@@ -659,7 +659,10 @@ test('WSRouter applies jitter to reconnect delays and honors reconnectJitterRati
       maxReconnectDelayMs: 1000,
       reconnectJitterRatio,
       random,
-      schedule: (_cb, delayMs) => delays.push(delayMs),
+      schedule: (_cb, delayMs) => {
+        delays.push(delayMs);
+        return () => {};
+      },
       createSocket: () => {
         const ws = new MockWebSocket();
         sockets.push(ws);
@@ -792,6 +795,616 @@ test('WSRouter sets a finite default timeout even when callTimeoutMs is omitted'
     assert.equal(await p, 'ok');
   } finally {
     globalThis.setTimeout = origSetTimeout;
+    router.stop();
+  }
+});
+
+type PromiseSettlement =
+  { status: 'resolved' } | { status: 'rejected'; reason: unknown } | { status: 'pending' };
+
+async function settlement(promise: Promise<unknown>, timeoutMs = 100): Promise<PromiseSettlement> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then(
+        () => ({ status: 'resolved' as const }),
+        (reason: unknown) => ({ status: 'rejected' as const, reason }),
+      ),
+      new Promise<{ status: 'pending' }>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'pending' }), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function assertRejected(result: PromiseSettlement, pattern: RegExp): void {
+  assert.equal(result.status, 'rejected', `expected rejection, got ${result.status}`);
+  if (result.status === 'rejected') {
+    assert.match(String(result.reason), pattern);
+  }
+}
+
+test('WSRouter.start is idempotent and keeps one active connection attempt', async () => {
+  const sockets: MockWebSocket[] = [];
+  let tokenRequests = 0;
+  const router = new WSRouter({
+    refreshAuthToken: async () => {
+      tokenRequests += 1;
+      return 'tok-idempotent';
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    router.start();
+    router.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(tokenRequests, 1);
+    assert.equal(sockets.length, 1);
+
+    router.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(tokenRequests, 1);
+    assert.equal(sockets.length, 1);
+
+    sockets[0].emit('open', {});
+    router.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 1);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter.connect rejects when the socket closes or errors before opening', async () => {
+  const sockets: MockWebSocket[] = [];
+  const scheduled: (() => void)[] = [];
+  const router = new WSRouter({
+    reconnectDelayMs: 10,
+    reconnectJitterRatio: 0,
+    schedule: (callback) => {
+      scheduled.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const closed = router.connect('tok-close');
+    sockets[0].emit('close', {});
+    const closedResult = await settlement(closed);
+    assertRejected(closedResult, /closed before/i);
+    assert.equal(scheduled.length, 1);
+
+    const errored = router.connect('tok-error');
+    sockets[1].emit('error', { error: new Error('handshake failed') });
+    const erroredResult = await settlement(errored);
+    assertRejected(erroredResult, /handshake failed/i);
+    assert.equal(sockets[1].closed, 1);
+    assert.equal(scheduled.length, 2);
+    sockets[1].emit('close', {});
+    assert.equal(scheduled.length, 2, 'error must not schedule a duplicate reconnect timer');
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter.connect supersedes and closes the previous socket', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const first = router.connect('tok-first');
+    const firstResult = settlement(first);
+    const second = router.connect('tok-second');
+    assert.equal(sockets.length, 2);
+    assert.equal(sockets[0].closed, 1);
+
+    sockets[0].emit('open', {});
+    assert.equal(sockets[0].sent.length, 0, 'a superseded socket must not flush frames');
+    assertRejected(await firstResult, /superseded/i);
+
+    sockets[1].emit('open', {});
+    assert.equal((await settlement(second)).status, 'resolved');
+    assert.equal(JSON.parse(sockets[1].sent[0]).type, MessageType.FullSync);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter.stop settles an in-flight connect promise', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const connecting = router.connect('tok-stopping');
+  const result = settlement(connecting);
+  router.stop();
+  assertRejected(await result, /stopped/i);
+  assert.equal(sockets[0].closed, 1);
+  sockets[0].emit('open', {});
+  assert.equal(sockets[0].sent.length, 0);
+});
+
+test('WSRouter.stop cancels the reconnect timer and a stale callback cannot resurrect it', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  let cancels = 0;
+  let tokenRequests = 0;
+  const router = new WSRouter({
+    reconnectDelayMs: 1000,
+    refreshAuthToken: async () => {
+      tokenRequests += 1;
+      return `tok-refreshed-${tokenRequests}`;
+    },
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {
+        cancels += 1;
+      };
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const conn = router.connect('tok-initial');
+    sockets[0].emit('open', {});
+    await conn;
+    sockets[0].emit('close', {});
+    assert.equal(callbacks.length, 1);
+
+    router.stop();
+    assert.equal(cancels, 1);
+    callbacks[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 1);
+
+    router.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 2);
+    sockets[1].emit('open', {});
+    const staleCallback = callbacks[0];
+    staleCallback?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 2, 'a stale timer from before stop must be ignored');
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter handles createSocket throws and schedules a reconnect without unhandled rejection', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  let attempts = 0;
+  const router = new WSRouter({
+    refreshAuthToken: async () => 'tok-create',
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('createSocket boom');
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    router.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(attempts, 1);
+    assert.equal(callbacks.length, 1);
+
+    callbacks.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(attempts, 2);
+    assert.equal(sockets.length, 1);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter enforces a handshake timeout separate from RPC call timeouts', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  const router = new WSRouter({
+    handshakeTimeoutMs: 10,
+    callTimeoutMs: 1000,
+    routeTimeoutsMs: { 'loader/install_plugin': 2000 },
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const connecting = router.connect('tok-handshake');
+    const result = await settlement(connecting);
+    assertRejected(result, /handshake.*timed out|timed out.*10ms/i);
+    assert.equal(sockets[0].closed, 1);
+    assert.equal(callbacks.length, 1);
+
+    callbacks.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 2);
+    sockets[1].emit('open', {});
+    const call = router.call<[], string>('utilities/ping');
+    sockets[1].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'pong' }),
+    });
+    assert.equal(await call, 'pong');
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter snapshots call arguments at enqueue time and replays the same id and snapshot', async () => {
+  const sockets: MockWebSocket[] = [];
+  let serializations = 0;
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const arg = {
+      value: 1,
+      toJSON() {
+        serializations += 1;
+        return { value: this.value };
+      },
+    };
+    const pending = router.call<[string, unknown], string>('loader/set_setting', 'demo.key', arg);
+    arg.value = 2;
+    assert.equal(serializations, 1, 'arguments must serialize at enqueue time');
+
+    const conn = router.connect('tok-snapshot', true);
+    sockets[0].emit('open', {});
+    await conn;
+    const frames = sockets[0].sent.map((raw) => JSON.parse(raw));
+    assert.equal(frames[1].type, MessageType.Call);
+    assert.equal(frames[1].id, 1);
+    assert.deepEqual(frames[1].args, ['demo.key', { value: 1 }]);
+
+    const conn2 = router.connect('tok-snapshot', true);
+    sockets[1].emit('open', {});
+    await conn2;
+    const sync = JSON.parse(sockets[1].sent[0]);
+    assert.equal(sync.type, MessageType.FullSync);
+    assert.equal(sync.messages.length, 1);
+    assert.equal(sync.messages[0].id, 1);
+    assert.deepEqual(sync.messages[0].args, ['demo.key', { value: 1 }]);
+    assert.equal(serializations, 1, 'replay must not re-serialize the original arguments');
+
+    sockets[1].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: 'ok' }),
+    });
+    assert.equal(await pending, 'ok');
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter rejects invalid arguments before enqueue without consuming a message id', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const invalid = router.call('broken', 1n);
+    const outcome = await Promise.race([
+      invalid.then(
+        () => 'resolved',
+        (err: unknown) => err,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 20)),
+    ]);
+    assert.notEqual(outcome, 'pending');
+    assert.notEqual(outcome, 'resolved');
+    assert.match(String(outcome), /BigInt|serialize/i);
+
+    const pending = router.call<[], string>('loader/get_plugins');
+    const conn = router.connect('tok-invalid-offline');
+    sockets[0].emit('open', {});
+    await conn;
+    const frames = sockets[0].sent.map((raw) => JSON.parse(raw));
+    assert.deepEqual(frames[0].messages, []);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].type, MessageType.Call);
+    assert.equal(frames[1].id, 1);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: [] }),
+    });
+    assert.deepEqual(await pending, []);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter treats a timeout after send as indeterminate and never retries it as CALL', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    callTimeoutMs: 10,
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const conn = router.connect('tok-timeout', true);
+    sockets[0].emit('open', {});
+    await conn;
+    const pending = router.call('loader/set_setting', 'demo.key', 1);
+    await assert.rejects(pending, (err: unknown) => {
+      assert.ok(err instanceof IndeterminateOutcomeError);
+      assert.match(err.message, /timed out after 10ms/i);
+      return true;
+    });
+
+    const conn2 = router.connect('tok-timeout', true);
+    sockets[1].emit('open', {});
+    await conn2;
+    const frames = sockets[1].sent.map((raw) => JSON.parse(raw));
+    assert.equal(frames[0].type, MessageType.FullSync);
+    assert.deepEqual(frames[0].messages, []);
+    assert.equal(
+      frames.some((frame) => frame.type === MessageType.Call),
+      false,
+    );
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter flushes FULL_SYNC then queued CALLs before onOpen and connect resolution', async () => {
+  const sockets: MockWebSocket[] = [];
+  const framesAtOpen: MessageType[] = [];
+  let connectResolved = false;
+  const router = new WSRouter({
+    onOpen: () => {
+      framesAtOpen.push(...sockets[0].sent.map((raw) => JSON.parse(raw).type));
+      assert.equal(connectResolved, false);
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const queued = router.call<[], string>('loader/get_plugins');
+    const conn = router.connect('tok-open-order').then(() => {
+      connectResolved = true;
+    });
+    sockets[0].emit('open', {});
+    await conn;
+    assert.deepEqual(framesAtOpen, [MessageType.FullSync, MessageType.Call]);
+    assert.equal(sockets[0].sent.length, 2);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: [] }),
+    });
+    assert.deepEqual(await queued, []);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter handles onOpen exceptions without leaving connect pending', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    onOpen: () => {
+      throw new Error('onOpen boom');
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const conn = router.connect('tok-on-open-throw');
+    sockets[0].emit('open', {});
+    assert.equal((await settlement(conn)).status, 'resolved');
+
+    const pending = router.call<[], string>('loader/get_plugins');
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: [] }),
+    });
+    assert.deepEqual(await pending, []);
+  } finally {
+    console.error = originalError;
+    router.stop();
+  }
+});
+
+test('WSRouter rejects and reconnects when FULL_SYNC cannot be written', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  const router = new WSRouter({
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      if (sockets.length === 0) {
+        ws.send = () => {
+          throw new Error('send FULL_SYNC failed');
+        };
+      }
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const conn = router.connect('tok-sync-failure');
+    sockets[0].emit('open', {});
+    const result = await settlement(conn);
+    assertRejected(result, /FULL_SYNC|failed/i);
+    assert.equal(sockets[0].closed, 1);
+    assert.equal(callbacks.length, 1);
+
+    callbacks.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 2);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter preserves queued calls when flushing a pending CALL fails', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  const router = new WSRouter({
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      if (sockets.length === 0) {
+        const originalSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          if (JSON.parse(data).type === MessageType.Call) {
+            throw new Error('send CALL failed');
+          }
+          originalSend(data);
+        };
+      }
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    const pending = router.call<[], string>('loader/get_plugins');
+    const conn = router.connect('tok-call-flush-failure');
+    sockets[0].emit('open', {});
+    const result = await settlement(conn);
+    assertRejected(result, /pending|calls|failed/i);
+    assert.equal(sockets[0].closed, 1);
+    assert.equal(callbacks.length, 1);
+    assert.deepEqual(
+      sockets[0].sent.map((raw) => JSON.parse(raw).type),
+      [MessageType.FullSync],
+    );
+
+    callbacks.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 2);
+    sockets[1].emit('open', {});
+    const frames = sockets[1].sent.map((raw) => JSON.parse(raw));
+    assert.equal(frames[0].type, MessageType.FullSync);
+    assert.deepEqual(frames[0].messages, []);
+    assert.equal(frames[1].type, MessageType.Call);
+    assert.equal(frames[1].route, 'loader/get_plugins');
+
+    sockets[1].emit('message', {
+      data: JSON.stringify({ type: MessageType.Reply, id: 1, result: [] }),
+    });
+    assert.deepEqual(await pending, []);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter discards an auth refresh that resolves after stop and never opens a socket', async () => {
+  const sockets: MockWebSocket[] = [];
+  const callbacks: (() => void)[] = [];
+  let resolveAuth: (token: string) => void = () => {};
+  const router = new WSRouter({
+    refreshAuthToken: () => {
+      return new Promise<string>((resolve) => {
+        resolveAuth = resolve;
+      });
+    },
+    schedule: (callback) => {
+      callbacks.push(callback);
+      return () => {};
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    router.start();
+    router.stop();
+    resolveAuth('tok-after-stop');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 0);
+    assert.equal(callbacks.length, 0);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter discards a stale auth refresh across stop/start', async () => {
+  const sockets: MockWebSocket[] = [];
+  const urls: string[] = [];
+  const resolvers: ((token: string) => void)[] = [];
+  const router = new WSRouter({
+    refreshAuthToken: () =>
+      new Promise<string>((resolve) => {
+        resolvers.push(resolve);
+      }),
+    createSocket: (url) => {
+      urls.push(url);
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    router.start();
+    router.stop();
+    router.start();
+    assert.equal(resolvers.length, 2);
+    resolvers[0]?.('tok-old-generation');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 0);
+
+    resolvers[1]?.('tok-new-generation');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 1);
+    assert.match(urls[0], /auth=tok-new-generation&session=/);
+  } finally {
     router.stop();
   }
 });

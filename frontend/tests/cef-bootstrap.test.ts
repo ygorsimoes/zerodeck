@@ -108,7 +108,22 @@ test('a new attempt replaces the pending script when the first never executed', 
   assert.equal(page.__zerodeckBootstrap?.attempt, 'attempt-2');
 });
 
-test('an active mount is reused instead of injecting the loader again', () => {
+test('an active mount is reused for the same context while adopting a new attempt', () => {
+  const { page, bootstrap } = makePage('attempt-1');
+  bootstrap(page);
+  page.__zerodeckBootstrap = { ...page.__zerodeckBootstrap, status: 'active' };
+  page.events.length = 0;
+
+  page.__zerodeckCef = { instance: 'daemon-1', context: 'ctx-1', attempt: 'attempt-2' };
+  bootstrap(page);
+
+  assert.equal(page.document.documentElement.scripts.length, 1);
+  assert.deepEqual(page.events, ['zerodeck:cef-attempt']);
+  assert.equal(page.__zerodeckBootstrap.status, 'active');
+  assert.equal(page.__zerodeckBootstrap.attempt, 'attempt-2');
+});
+
+test('an active mount from another context is replaced instead of reused', () => {
   const { page, bootstrap } = makePage('attempt-1');
   bootstrap(page);
   page.__zerodeckBootstrap = { ...page.__zerodeckBootstrap, status: 'active' };
@@ -118,6 +133,8 @@ test('an active mount is reused instead of injecting the loader again', () => {
   bootstrap(page);
 
   assert.equal(page.document.documentElement.scripts.length, 1);
-  assert.deepEqual(page.events, ['zerodeck:cef-attempt']);
-  assert.equal(page.__zerodeckBootstrap.status, 'active');
+  assert.deepEqual(page.events, ['zerodeck:bootstrap-retry']);
+  assert.match(page.document.documentElement.scripts[0]?.src ?? '', /cef_attempt=attempt-2/);
+  assert.equal(page.__zerodeckBootstrap.status, 'pending');
+  assert.equal(page.__zerodeckBootstrap.context, 'ctx-2');
 });

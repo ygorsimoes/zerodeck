@@ -1,14 +1,21 @@
 import { createElement, type ReactNode, useState } from 'react';
 
+import { remoteWarning, snapshotOf, systemAccess } from './state.ts';
 import type {
   AdminAction,
   AdminOperation,
   AdminPlan,
+  InstalledIdentity,
   ReleaseTarget,
+  SystemRemoteMeta,
+  SystemRemoteState,
+  SystemSnapshot,
   SystemStatus,
 } from './types.ts';
 
 export interface SystemPanelProps {
+  /** Single consolidated remote state. When provided, no legacy props are consulted. */
+  state?: SystemRemoteState;
   status?: SystemStatus | null;
   operation?: AdminOperation | null;
   plan?: AdminPlan | null;
@@ -100,35 +107,83 @@ function planDetails(plan: AdminPlan): ReactNode {
   );
 }
 
+function remoteStateFromLegacyProps(props: SystemPanelProps): SystemRemoteState {
+  const status = props.status ?? null;
+  if (!status) return { kind: 'loading' };
+  const meta: SystemRemoteMeta | undefined = status.remote;
+  const snapshot: SystemSnapshot = {
+    status,
+    // An explicit null means the consolidated snapshot cleared the value; only an absent prop
+    // falls back to fields embedded in the status wire object (direct legacy tests).
+    operation: props.operation !== undefined ? props.operation : (status.operation ?? null),
+    plan: props.plan !== undefined ? props.plan : (status.pending_plan ?? null),
+    authorizationCommand: props.authorizationCommand ?? null,
+  };
+  switch (meta?.kind) {
+    case 'loading':
+      return { kind: 'loading' };
+    case 'stale':
+      return { kind: 'stale', snapshot, reason: meta.reason ?? 'estado remoto' };
+    case 'incompatible':
+      return {
+        kind: 'incompatible',
+        reason: meta.reason ?? 'contrato incompatível',
+        snapshot,
+      };
+    case 'disconnected':
+      return {
+        kind: 'disconnected',
+        reason: meta.reason ?? 'conexão perdida',
+        snapshot,
+      };
+    case 'indeterminate':
+      return {
+        kind: 'indeterminate',
+        snapshot,
+        reason: meta.reason ?? 'resultado desconhecido',
+        operationId: meta.operationId ?? null,
+      };
+    case 'fresh':
+    case undefined:
+      return { kind: 'fresh', snapshot };
+  }
+}
+
+function installedVersion(installed: InstalledIdentity | null | undefined): string {
+  return installed?.version ?? 'desconhecida';
+}
+
 /** ZeroDeck lifecycle panel. Every privileged action still requires an external approval. */
 export function SystemPanel(props: SystemPanelProps): ReactNode {
-  const status = props.status;
-  const operation = props.operation ?? status?.operation;
-  const plan = props.plan ?? status?.pending_plan ?? null;
-  const planId = props.planId ?? plan?.id;
-  const available =
-    status !== undefined && status !== null && status.admin_authorization !== 'unavailable';
+  const state = props.state ?? remoteStateFromLegacyProps(props);
+  const snapshot = snapshotOf(state);
+  const status = snapshot?.status ?? null;
+  const operation = snapshot?.operation ?? null;
+  const plan = snapshot?.plan ?? null;
+  const planId = plan?.id ?? null;
+  const authorizationCommandValue = snapshot?.authorizationCommand ?? null;
+  const access = systemAccess(state, props.busy ?? false);
+  const warning = remoteWarning(state);
+  const showAdminControls = status !== null && status.admin_authorization !== 'unavailable';
+  const interactive = !props.busy && !access.operationActive && access.fresh && access.adminCapable;
   const [exactVersion, setExactVersion] = useState('');
   const [previewPr, setPreviewPr] = useState('');
   const [previewFull, setPreviewFull] = useState(false);
-  const operationActive =
-    operation !== null &&
-    operation !== undefined &&
-    ['checking', 'downloading', 'verifying', 'applying', 'reconnecting'].includes(operation.phase);
   const previewActive = status?.preview !== null && status?.preview !== undefined;
-  const planPending = planId !== null && planId !== undefined;
+  const planPending = planId !== null;
   // A preview owns the active generation; channel and exact-version plans are rejected until it is
   // left. The preview-return control stays available.
-  const channelDisabled = props.busy || operationActive || previewActive;
-  const disabled = props.busy || operationActive;
+  const channelDisabled = !interactive || previewActive;
+  const disabled = !interactive;
+  const checkDisabled = !interactive || !access.canCheck;
   // The single plan slot rejects a second plan. Keep the current plan and its command intact.
   const planDisabled = channelDisabled || planPending;
   const exactValid = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(exactVersion.trim());
   const previewValid = /^[1-9][0-9]*$/.test(previewPr.trim());
   // The daemon includes the plan id in the command. A command for another plan is stale.
   const authorizationCommand =
-    props.authorizationCommand && planId && props.authorizationCommand.includes(planId)
-      ? props.authorizationCommand
+    authorizationCommandValue && planId && authorizationCommandValue.includes(planId)
+      ? authorizationCommandValue
       : null;
   const showAuthorizationHint = Boolean(authorizationCommand) && !plan?.authorized_at;
 
@@ -146,7 +201,18 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
     'div',
     { className: 'zerodeck-qam-system', 'data-testid': 'zerodeck-system-panel' },
     createElement('h3', null, 'ZeroDeck'),
-    fact('Em execução', status?.installed?.version ?? 'desconhecida'),
+    warning
+      ? createElement(
+          'p',
+          {
+            className: 'zerodeck-qam-hint zerodeck-qam-warn',
+            'data-testid': 'zerodeck-system-remote-state',
+            'data-state': state.kind,
+          },
+          warning,
+        )
+      : null,
+    fact('Em execução', installedVersion(status?.installed)),
     fact('Build', status?.installed?.build_id ?? 'desconhecido'),
     fact('Canal selecionado', status?.selected_channel ?? 'desconhecido'),
     fact('Versão disponível', status?.available?.version ?? 'nenhuma'),
@@ -192,10 +258,10 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       { className: 'zerodeck-qam-actions' },
       createElement(
         'button',
-        { type: 'button', disabled, onClick: () => props.onCheck?.() },
+        { type: 'button', disabled: checkDisabled, onClick: () => props.onCheck?.() },
         props.busy ? 'Working…' : 'Verificar atualizações',
       ),
-      available
+      showAdminControls
         ? createElement(
             'button',
             {
@@ -206,7 +272,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'Atualizar canal',
           )
         : null,
-      available
+      showAdminControls
         ? createElement(
             'button',
             {
@@ -217,7 +283,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'Stable',
           )
         : null,
-      available
+      showAdminControls
         ? createElement(
             'button',
             {
@@ -228,7 +294,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'Beta',
           )
         : null,
-      available && (status?.rollback_available || status?.preview)
+      showAdminControls && (status?.rollback_available || status?.preview)
         ? createElement(
             'button',
             { type: 'button', disabled, onClick: () => props.onRollback?.() },
@@ -249,7 +315,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
             'Cancelar plano',
           )
         : null,
-      available
+      showAdminControls
         ? createElement(
             'button',
             { type: 'button', disabled: planDisabled, onClick: () => props.onUninstall?.() },
@@ -257,7 +323,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
           )
         : null,
     ),
-    available
+    showAdminControls
       ? createElement(
           'div',
           { className: 'zerodeck-qam-manage-controls' },

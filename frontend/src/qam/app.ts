@@ -1,5 +1,5 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { PluginLoader } from '../decky/plugin-loader.ts';
+import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import type { WSRouter } from '../wsrouter.ts';
 import type { QamContext } from './context.ts';
@@ -9,13 +9,9 @@ import type { QamVisibilityStore } from './native/visibility-store.ts';
 import type { QamSurface } from './native.ts';
 import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
 import { SystemApi } from './system/api.ts';
-import type {
-  AdminAction,
-  AdminOperation,
-  AdminPlan,
-  ReleaseTarget,
-  SystemStatus,
-} from './system/types.ts';
+import { SystemController } from './system/controller.ts';
+import { projectSystemView } from './system/state.ts';
+import type { ReleaseTarget } from './system/types.ts';
 import {
   type QamHealthEntry,
   type QamInstalledInfo,
@@ -25,6 +21,8 @@ import {
   type QamUpdateStatus,
   QamView,
 } from './view.ts';
+
+export { extractAuthorizationCommand } from './system/state.ts';
 
 export interface QamAppProps {
   router: WSRouter;
@@ -49,30 +47,56 @@ export interface QamAppProps {
   onVisibilityChange?: (open: boolean) => void;
   /** Steam-owned native tab visibility. Absent for the overlay. */
   nativeVisibility?: QamVisibilityStore;
+  /** Optional connection monitor; production also observes the window online/offline events. */
+  subscribeConnection?: (listener: (connected: boolean) => void) => () => void;
 }
 
 interface CefSnapshot {
+  ok: boolean;
   state: string;
   environment: QamSteamEnvironment | null;
 }
 
-async function fetchCefState(origin: string, token: string | undefined): Promise<CefSnapshot> {
+const CEF_FETCH_TIMEOUT_MS = 5000;
+
+export async function fetchCefState(
+  origin: string,
+  token: string | undefined,
+  signal?: AbortSignal,
+  timeoutMs = CEF_FETCH_TIMEOUT_MS,
+): Promise<CefSnapshot> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  }
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
   try {
     const headers: Record<string, string> = token ? { 'X-Decky-Auth': token } : {};
-    const response = await fetch(`${origin}/cef/status`, { headers });
+    const response = await fetch(`${origin}/cef/status`, {
+      headers,
+      signal: controller.signal,
+    });
     if (!response.ok) {
-      return { state: `unavailable (HTTP ${response.status})`, environment: null };
+      return { ok: false, state: `unavailable (HTTP ${response.status})`, environment: null };
     }
     const status = (await response.json()) as {
       state?: string;
       environment?: QamSteamEnvironment | null;
     };
-    return { state: status.state ?? 'unknown', environment: status.environment ?? null };
+    return { ok: true, state: status.state ?? 'unknown', environment: status.environment ?? null };
   } catch (err: unknown) {
-    return {
-      state: `unavailable (${err instanceof Error ? err.message : String(err)})`,
-      environment: null,
-    };
+    const reason = timedOut ? 'timeout' : err instanceof Error ? err.message : String(err);
+    return { ok: false, state: `unavailable (${reason})`, environment: null };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -80,19 +104,13 @@ function describeActionError(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }
 
-function authorizationRequired(err: unknown): boolean {
-  return err instanceof Error && err.name.includes('AdminAuthorizationRequired');
-}
-
-const AUTHORIZATION_MARKER = 'administrative authorization is required: ';
-
-/** Extracts the executable command from the daemon's authorization error, if present. */
-export function extractAuthorizationCommand(err: unknown): string | null {
-  if (!(err instanceof Error)) return null;
-  const index = err.message.indexOf(AUTHORIZATION_MARKER);
-  if (index < 0) return null;
-  const command = err.message.slice(index + AUTHORIZATION_MARKER.length).trim();
-  return command.length > 0 ? command : null;
+function readPluginSnapshot(loader: PluginLoader): PluginSnapshot {
+  if (typeof loader.snapshot === 'function') return loader.snapshot();
+  return {
+    plugins: loader.plugins(),
+    summaries: loader.pluginSummaries(),
+    errors: loader.loadErrors(),
+  };
 }
 
 interface UpdateStatusReply {
@@ -114,21 +132,33 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [update, setUpdate] = useState<QamUpdateStatus | null>(null);
   const [installed, setInstalled] = useState<QamInstalledInfo | null>(null);
   const [busy, setBusy] = useState<string | undefined>();
-  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [systemOperation, setSystemOperation] = useState<AdminOperation | null>(null);
-  const [systemPlan, setSystemPlan] = useState<AdminPlan | null>(null);
-  const [systemAuthorization, setSystemAuthorization] = useState<string | null>(null);
-  const [systemBusy, setSystemBusy] = useState(false);
   const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
-  const [, setRevision] = useState(0);
-  const systemApi = useMemo(() => new SystemApi(props.router), [props.router]);
+  const [pluginSnapshot, setPluginSnapshot] = useState<PluginSnapshot>(() =>
+    readPluginSnapshot(props.loader),
+  );
+  const systemController = useMemo(
+    () => new SystemController({ api: new SystemApi(props.router) }),
+    [props.router],
+  );
+  const [systemState, setSystemState] = useState(() => systemController.getState());
   const opener = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
-  useEffect(
-    () => props.loader.subscribe(() => setRevision((revision) => revision + 1)),
-    [props.loader],
-  );
+  useEffect(() => {
+    const unsubscribe = systemController.subscribe(setSystemState);
+    setSystemState(systemController.getState());
+    return () => {
+      unsubscribe();
+      systemController.dispose();
+    };
+  }, [systemController]);
+
+  useEffect(() => {
+    setPluginSnapshot(readPluginSnapshot(props.loader));
+    return props.loader.subscribe(() => {
+      setPluginSnapshot(readPluginSnapshot(props.loader));
+    });
+  }, [props.loader]);
 
   useEffect(() => {
     props.onReady?.();
@@ -236,45 +266,68 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, [open, props.onVisibilityChange]);
 
   useEffect(() => {
-    if (!open) return;
+    const onOffline = () => systemController.disconnect('offline');
+    const onOnline = () => {
+      void systemController.reconnect();
+    };
+    viewWindow?.addEventListener?.('offline', onOffline);
+    viewWindow?.addEventListener?.('online', onOnline);
+    const unsubscribe = props.subscribeConnection?.((connected) => {
+      if (connected) {
+        void systemController.reconnect();
+      } else {
+        systemController.disconnect('offline');
+      }
+    });
+    return () => {
+      viewWindow?.removeEventListener?.('offline', onOffline);
+      viewWindow?.removeEventListener?.('online', onOnline);
+      unsubscribe?.();
+    };
+  }, [viewWindow, systemController, props.subscribeConnection]);
+
+  useEffect(() => {
+    if (!open || tab !== 'system') return;
     let cancelled = false;
     let inFlight = false;
+    let activeAbort: AbortController | null = null;
     const poll = async () => {
       // A slow call (the RPC deadline is 60 s) must not stack a new poll every five seconds.
-      if (inFlight) return;
+      if (inFlight || cancelled || !systemController.getState().connected) return;
       inFlight = true;
+      const abort = new AbortController();
+      activeAbort = abort;
       try {
-        const systemTab = tab === 'system';
-        const [cef, entries, status, system] = await Promise.all([
-          fetchCefState(props.origin, props.getToken()),
-          systemTab
-            ? props.router.call<[], QamHealthEntry[]>('zerodeck/health').catch(() => [])
-            : Promise.resolve([]),
-          systemTab
-            ? props.router.call<[], UpdateStatusReply>('zerodeck/update_status').catch(() => null)
-            : Promise.resolve(null),
-          systemTab ? systemApi.status().catch(() => null) : Promise.resolve(null),
+        const cefPromise = fetchCefState(props.origin, props.getToken(), abort.signal);
+        const healthPromise = props.router.call<[], QamHealthEntry[]>('zerodeck/health').then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        );
+        const updatePromise = props.router
+          .call<[], UpdateStatusReply>('zerodeck/update_status')
+          .then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const }),
+          );
+        const systemPromise = systemController.refresh();
+        const [cef, healthResult, updateResult] = await Promise.all([
+          cefPromise,
+          healthPromise,
+          updatePromise,
+          systemPromise,
         ]);
         if (cancelled) return;
         setCefState(cef.state);
-        setSteamEnvironment(cef.environment);
-        if (systemTab) {
-          setHealth(Object.fromEntries(entries.map((entry) => [entry.name, entry])));
-          setUpdate(status?.update ?? null);
-          setInstalled(status?.installed ?? null);
-          // The typed system snapshot is authoritative. The legacy update_status route is still
-          // fetched for plugin health/update summaries, but it must not overwrite selection or
-          // availability: its channel is the last checked channel, not the selected one.
-          setSystemStatus(system);
-          if (system) {
-            setSystemOperation(system.operation ?? null);
-            // The daemon filters consumed and expired plans; only a valid snapshot may clear the
-            // local plan. A transient RPC failure must not discard an authorized plan.
-            setSystemPlan(system.pending_plan ?? null);
-            if (!system.pending_plan) setSystemAuthorization(null);
-          }
+        if (cef.ok && cef.environment) setSteamEnvironment(cef.environment);
+        if (healthResult.ok) {
+          setHealth(Object.fromEntries(healthResult.value.map((entry) => [entry.name, entry])));
+        }
+        if (updateResult.ok) {
+          setUpdate(updateResult.value.update ?? null);
+          setInstalled(updateResult.value.installed ?? null);
         }
       } finally {
+        if (activeAbort === abort) activeAbort = null;
         inFlight = false;
       }
     };
@@ -285,10 +338,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     return () => {
       cancelled = true;
       clearInterval(timer);
+      activeAbort?.abort();
     };
-  }, [open, tab, props.origin, props.getToken, props.router.call, systemApi.status]);
+  }, [open, tab, props.origin, props.getToken, props.router, systemController]);
 
-  const summaries = props.loader.pluginSummaries();
+  const summaries = pluginSnapshot.summaries;
   // A plugin can disappear after an uninstall or a reconnect: fall back to the list instead of
   // rendering a stale detail.
   useEffect(() => {
@@ -296,25 +350,30 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       setSelected(undefined);
     }
   }, [selected, summaries]);
-  const loaded = props.loader.plugins();
-  const errors = props.loader.loadErrors();
-  const plugins: QamPluginEntry[] = summaries.map((summary) => {
-    const definition = loaded.find((plugin) => plugin.name === summary.name)?.definition;
-    return {
-      name: summary.name,
-      version: summary.version ?? definition?.version ?? null,
-      state: summary.state,
-      disabled: summary.disabled,
-      passive: summary.passive,
-      content: definition?.content as QamPluginEntry['content'],
-      error: errors.find((error) => error.name === summary.name)?.error,
-      failureReason: summary.failure_reason ?? null,
-    };
-  });
+  const loaded = pluginSnapshot.plugins;
+  const errors = pluginSnapshot.errors;
+  const plugins: QamPluginEntry[] = useMemo(() => {
+    const loadedByName = new Map(loaded.map((plugin) => [plugin.name, plugin]));
+    const errorByName = new Map(errors.map((error) => [error.name, error]));
+    return summaries.map((summary) => {
+      const definition = loadedByName.get(summary.name)?.definition;
+      return {
+        name: summary.name,
+        version: summary.version ?? definition?.version ?? null,
+        state: summary.state,
+        disabled: summary.disabled,
+        passive: summary.passive,
+        content: definition?.content as QamPluginEntry['content'],
+        error: errorByName.get(summary.name)?.error,
+        failureReason: summary.failure_reason ?? null,
+      };
+    });
+  }, [summaries, loaded, errors]);
 
   const togglePlugin = async (plugin: QamPluginEntry) => {
     setBusy(plugin.name);
     setActionError(null);
+    systemController.clearError();
     try {
       await props.router.call(
         plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
@@ -333,6 +392,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const reload = async (name: string) => {
     setBusy(name);
     setActionError(null);
+    systemController.clearError();
     try {
       await props.router.call('loader/reload_plugin', name);
     } catch (err: unknown) {
@@ -361,9 +421,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     const target = index + direction;
     if (index < 0 || target < 0 || target >= names.length) return;
     const reordered = [...names];
-    [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
+    const moved = reordered[index];
+    const replaced = reordered[target];
+    if (moved === undefined || replaced === undefined) return;
+    reordered[index] = replaced;
+    reordered[target] = moved;
     setBusy(name);
     setActionError(null);
+    systemController.clearError();
     try {
       await props.router.call('loader/set_plugin_order', reordered);
     } catch (err: unknown) {
@@ -375,128 +440,39 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   };
 
-  const refreshSystem = async () => {
-    try {
-      const status = await systemApi.status();
-      setSystemStatus(status);
-      setSystemOperation(status.operation ?? null);
-      setSystemPlan(status.pending_plan ?? null);
-      if (!status.pending_plan) setSystemAuthorization(null);
-    } catch (err: unknown) {
-      console.warn('[ZeroDeck] system status refresh failed', err);
-    }
-  };
-
   const systemCheck = async () => {
-    setSystemBusy(true);
-    setActionError(null);
-    try {
-      await systemApi.check();
-      await refreshSystem();
-    } catch (err: unknown) {
-      setActionError({ name: 'system', message: describeActionError(err) });
-    } finally {
-      setSystemBusy(false);
-    }
-  };
-
-  const authorizePlan = async (planId: string): Promise<boolean> => {
-    try {
-      await systemApi.authorize(planId);
-      setSystemAuthorization(null);
-      return true;
-    } catch (err: unknown) {
-      if (!authorizationRequired(err)) throw err;
-      // The page can never approve its own privileged action. Show the exact external command
-      // and leave the plan ready for a retry after the operator runs it.
-      const command = extractAuthorizationCommand(err);
-      if (!command) throw err;
-      setSystemAuthorization(command);
-      setActionError({ name: 'system', message: describeActionError(err) });
-      return false;
-    }
-  };
-
-  const prepareSystemPlan = async (action: AdminAction) => {
-    setSystemBusy(true);
-    setActionError(null);
-    try {
-      const plan = await systemApi.plan(action);
-      setSystemAuthorization(null);
-      setSystemPlan(plan);
-      setSystemOperation(null);
-      if (!(await authorizePlan(plan.id))) return;
-      const operation = await systemApi.apply(plan.id);
-      setSystemOperation(operation);
-      clearPendingPlan();
-    } catch (err: unknown) {
-      setActionError({ name: 'system', message: describeActionError(err) });
-    } finally {
-      setSystemBusy(false);
-    }
-  };
-
-  const clearPendingPlan = () => {
-    setSystemPlan(null);
-    setSystemAuthorization(null);
-    setSystemStatus((previous) => (previous ? { ...previous, pending_plan: null } : previous));
+    await systemController.check();
   };
 
   const systemPlanUpgrade = async () => {
-    await prepareSystemPlan({ kind: 'upgrade' });
+    await systemController.plan({ kind: 'upgrade' });
   };
 
   const systemSwitch = async (target: ReleaseTarget) => {
-    await prepareSystemPlan({ kind: 'switch', target });
+    await systemController.plan({ kind: 'switch', target });
   };
 
   const systemRollback = async () => {
-    await prepareSystemPlan({ kind: 'rollback' });
+    await systemController.plan({ kind: 'rollback' });
   };
 
   const systemApply = async () => {
-    const planId = systemPlan?.id;
-    if (!planId) return;
-    setSystemBusy(true);
-    setActionError(null);
-    try {
-      if (!(await authorizePlan(planId))) return;
-      const operation = await systemApi.apply(planId);
-      setSystemOperation(operation);
-      clearPendingPlan();
-    } catch (err: unknown) {
-      setActionError({ name: 'system', message: describeActionError(err) });
-    } finally {
-      setSystemBusy(false);
-    }
+    await systemController.apply();
   };
 
   const systemCancel = async () => {
-    const planId = systemPlan?.id;
-    if (!planId) return;
-    setSystemBusy(true);
-    setActionError(null);
-    try {
-      const result = await systemApi.cancel(planId);
-      if (result.cancelled) {
-        clearPendingPlan();
-        setSystemOperation(null);
-      }
-    } catch (err: unknown) {
-      setActionError({ name: 'system', message: describeActionError(err) });
-    } finally {
-      setSystemBusy(false);
-    }
+    await systemController.cancel();
   };
 
   const systemUninstall = async () => {
-    await prepareSystemPlan({ kind: 'uninstall' });
+    await systemController.plan({ kind: 'uninstall' });
   };
 
   const installLocal = async () => {
     if (!props.openPicker) return;
     setBusy('__install__');
     setActionError(null);
+    systemController.clearError();
     try {
       const picked = await props.openPicker({
         select: FILE_SELECTION,
@@ -527,6 +503,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     if (!approved) return;
     setBusy(name);
     setActionError(null);
+    systemController.clearError();
     try {
       await uninstallPlugin(name, { router: props.router, confirmed: true });
     } catch (err: unknown) {
@@ -537,6 +514,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       props.loader.markInventoryStale();
     }
   };
+
+  const systemView = projectSystemView(systemState);
+  const effectiveError = systemState.error ?? actionError;
 
   return createElement(QamView, {
     open,
@@ -550,16 +530,16 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     surface: props.surface,
     tab,
     busy,
-    actionError,
+    actionError: effectiveError,
     health,
     update,
     installed,
-    systemStatus,
-    systemOperation,
-    systemPlan,
-    systemPlanId: systemPlan?.id,
-    systemAuthorization,
-    systemBusy,
+    systemStatus: systemView.status,
+    systemOperation: systemView.operation,
+    systemPlan: systemView.plan,
+    systemPlanId: systemView.planId,
+    systemAuthorization: systemView.authorizationCommand,
+    systemBusy: systemView.busy,
     onSystemCheck: () => {
       void systemCheck();
     },
@@ -584,14 +564,17 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     onToggleOpen: togglePanel,
     onOpenTab: (next) => {
       setActionError(null);
+      systemController.clearError();
       setTab(next);
     },
     onSelect: (name) => {
       setActionError(null);
+      systemController.clearError();
       setSelected(name);
     },
     onBack: () => {
       setActionError(null);
+      systemController.clearError();
       setSelected(undefined);
     },
     onTogglePlugin: (plugin) => {

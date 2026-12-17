@@ -4,15 +4,21 @@ import test from 'node:test';
 import { installSteamGlobalsFromEsm, installSteamGlobalsWithEsm } from '../src/steam-globals.ts';
 
 class FakeComponent {}
+const fragment = Symbol('fragment');
 const react = {
   Component: FakeComponent,
   PureComponent: FakeComponent,
-  useLayoutEffect: () => {},
+  Fragment: fragment,
   createElement: () => ({}),
-  Fragment: Symbol('fragment'),
+  useCallback: () => {},
+  useEffect: () => {},
+  useLayoutEffect: () => {},
+  useMemo: () => {},
+  useRef: () => {},
+  useState: () => {},
 };
 const reactDom = { createRoot: () => {}, createPortal: () => {} };
-const jsx = { jsx: () => ({}), jsxs: () => ({}), Fragment: Symbol('fragment') };
+const jsx = { jsx: () => ({}), jsxs: () => ({}), Fragment: fragment };
 
 interface Script {
   getAttribute(name: string): string | null;
@@ -168,4 +174,112 @@ test('the resolver uses the module bridge for an ES module client', async () => 
   assert.equal(result.ok, true);
   assert.equal(result.strategy, 'esm');
   assert.equal(scope.SP_REACT, react);
+});
+
+test('normalizes and deduplicates relative and absolute module script URLs', async () => {
+  const scope = page([
+    '/react.js',
+    'https://steamloopback.host/react.js',
+    '/react-dom.js',
+    'https://steamloopback.host/react-dom.js',
+  ]);
+  const imported: string[] = [];
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async (url) => {
+      imported.push(url);
+      return url.endsWith('/react.js') ? react : reactDom;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(imported, [
+    'https://steamloopback.host/react.js',
+    'https://steamloopback.host/react-dom.js',
+  ]);
+});
+
+test('rejects unexpected origins and schemes before any dynamic import', async () => {
+  const scope = page([
+    'https://evil.example/react.js',
+    'data:text/javascript,export default 1',
+    'javascript:alert(1)',
+    'https://steamloopback.host/react.js',
+    'https://steamloopback.host/react-dom.js',
+  ]);
+  const imported: string[] = [];
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async (url) => {
+      imported.push(url);
+      return url.endsWith('/react.js') ? react : reactDom;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(imported, [
+    'https://steamloopback.host/react.js',
+    'https://steamloopback.host/react-dom.js',
+  ]);
+});
+
+test('trust policy is derived from the page context, not a fixed host allowlist', async () => {
+  const scope = page(['/react.js', '/react-dom.js']);
+  (scope as unknown as { location: { href: string } }).location = {
+    href: 'https://steam.example/custom/ui/',
+  };
+  const imported: string[] = [];
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async (url) => {
+      imported.push(url);
+      return url.endsWith('/react.js') ? react : reactDom;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(imported, [
+    'https://steam.example/react.js',
+    'https://steam.example/react-dom.js',
+  ]);
+});
+
+test('distinguishes cancellation from timeout and never publishes a cancelled attempt', async () => {
+  const scope = page(['/react.js']);
+  const controller = new AbortController();
+  const cancelledPromise = installSteamGlobalsFromEsm(scope, {
+    budgetMs: 1_000,
+    signal: controller.signal,
+    importModule: () => new Promise(() => {}),
+  });
+  setTimeout(() => controller.abort(), 10);
+  const cancelled = await cancelledPromise;
+  assert.equal(cancelled.ok, false);
+  assert.match(cancelled.reason ?? '', /cancelled/i);
+  assert.doesNotMatch(cancelled.reason ?? '', /timed out/i);
+  assert.equal(scope.SP_REACT, undefined);
+
+  const timed = await installSteamGlobalsFromEsm(page(['/react.js']), {
+    budgetMs: 10,
+    importModule: () => new Promise(() => {}),
+  });
+  assert.equal(timed.ok, false);
+  assert.match(timed.reason ?? '', /timed out/i);
+});
+
+test('a stale attempt after an await cannot publish globals', async () => {
+  const scope = page(['/react.js', '/react-dom.js']);
+  let current = true;
+  const result = await installSteamGlobalsFromEsm(scope, {
+    isCurrent: () => current,
+    importModule: async (url) => {
+      if (url.endsWith('/react.js')) {
+        current = false;
+        return react;
+      }
+      return reactDom;
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.reason ?? '', /cancelled/i);
+  assert.equal(scope.SP_REACT, undefined);
+  assert.equal(scope.SP_REACTDOM, undefined);
 });

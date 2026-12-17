@@ -42,3 +42,20 @@ test('adoptCefAttempt accepts a newer attempt for the same context', () => {
     null,
   );
 });
+
+test('the mount identity is read from the module URL and survives attempt adoption', () => {
+  const mounted = readInjection(
+    'http://127.0.0.1:1337/frontend/index.js?cef_instance=a&cef_context=c&cef_attempt=7&cef_mount=mount-1',
+  );
+  assert.equal(mounted.mount, 'mount-1');
+  assert.deepEqual(adoptCefAttempt(mounted, { instance: 'a', context: 'c', attempt: '8' }), {
+    instance: 'a',
+    context: 'c',
+    attempt: '8',
+    mount: 'mount-1',
+  });
+  assert.equal(
+    adoptCefAttempt(mounted, { instance: 'a', context: 'c', attempt: '8', mount: 'mount-2' }),
+    null,
+  );
+});

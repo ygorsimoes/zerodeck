@@ -112,6 +112,53 @@ function isFrameId(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+function errorFromUnknown(error: unknown, fallback: string): Error {
+  if (error instanceof Error) return error;
+  if (typeof error === 'string' && error.length > 0) return new Error(error);
+  return new Error(fallback);
+}
+
+function connectionErrorFromEvent(event: unknown): Error {
+  if (isRecord(event)) {
+    const { error, message } = event;
+    if (error instanceof Error) return error;
+    if (typeof message === 'string' && message.length > 0) return new Error(message);
+  }
+  return new Error('WebSocket connection error');
+}
+
+function freezeJsonValue(value: unknown): void {
+  if (value === null || typeof value !== 'object') return;
+  if (Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const child of Object.values(value)) {
+    freezeJsonValue(child);
+  }
+}
+
+/**
+ * Serializes call arguments immediately so later caller mutations cannot alter a queued or replayed
+ * frame. The parsed copy is frozen and is the exact JSON value that will cross the wire.
+ */
+function snapshotCallArgs(route: string, args: unknown[]): unknown[] {
+  let encoded: string | undefined;
+  try {
+    encoded = JSON.stringify(args);
+  } catch (err: unknown) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new TypeError(`Call ${route} arguments could not be serialized: ${reason}`);
+  }
+  if (typeof encoded !== 'string') {
+    throw new TypeError(`Call ${route} arguments could not be serialized`);
+  }
+  const snapshot: unknown = JSON.parse(encoded);
+  if (!Array.isArray(snapshot)) {
+    throw new TypeError(`Call ${route} arguments could not be serialized to an array`);
+  }
+  freezeJsonValue(snapshot);
+  return snapshot;
+}
+
 /**
  * Validates one server frame at the untrusted ingress boundary.
  *
@@ -177,11 +224,19 @@ export interface WSRouterOptions {
   reconnectJitterRatio?: number;
   /** Random generator `[0, 1)` used to jitter reconnect delays (injectable for tests). */
   random?: () => number;
-  /** Timer used to schedule reconnects (injectable for tests). */
-  schedule?: (callback: () => void, delayMs: number) => void;
+  /**
+   * Timer used to schedule reconnects (injectable for tests). May return a cancel function;
+   * stop() calls it and also ignores stale callbacks that still fire.
+   */
+  schedule?: (callback: () => void, delayMs: number) => (() => void) | undefined;
   createSocket?: (url: string) => WebSocketLike;
   /** Fetches a fresh auth token before each reconnect; the daemon issues a new one on restart. */
   refreshAuthToken?: () => Promise<string | AuthInfo>;
+  /**
+   * Rejects a socket whose handshake does not open within this many milliseconds. This deadline
+   * is separate from RPC call timeouts. Defaults to `10_000` ms (`0` disables it).
+   */
+  handshakeTimeoutMs?: number;
   /**
    * Rejects a call that has not been answered within this many milliseconds. Defaults to
    * `30_000` ms (`0` disables the default timeout).
@@ -197,7 +252,11 @@ export interface WSRouterOptions {
    * Defaults to `256` (`0` disables the limit).
    */
   maxPendingCalls?: number;
-  /** Called after a connection opens and pending frames have been flushed. */
+  /**
+   * Called after a connection opens and the FULL_SYNC plus queued CALL frames have been written to
+   * the socket. It runs before the connect promise settles; the protocol has no server sync
+   * confirmation frame to wait for.
+   */
   onOpen?: () => void;
   /**
    * Identifies this page load to the daemon so its `FULL_SYNC` reply cache never mixes call ids
@@ -228,8 +287,26 @@ interface PendingCall<T> {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+interface ConnectionAttempt {
+  readonly socket: WebSocketLike;
+  readonly generation: number;
+  opened: boolean;
+  settled: boolean;
+  resolve: () => void;
+  reject: (error: Error) => void;
+  handshakeTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface ReconnectTimer {
+  readonly id: number;
+  readonly generation: number;
+  active: boolean;
+  cancel?: () => void;
+}
+
 const WS_OPEN = 1;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_ADMIN_CALL_TIMEOUT_MS = 600_000;
 const DEFAULT_MAX_PENDING_CALLS = 256;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
@@ -254,18 +331,24 @@ export class WSRouter {
   private runningCalls = new Map<number, PendingCall<unknown>>();
   private eventListeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
   private ws?: WebSocketLike;
+  private connection?: ConnectionAttempt;
+  private reconnectTimer?: ReconnectTimer;
+  private reconnectTimerSeq = 0;
+  private generation = 0;
+  private started = false;
   private reqId = 0;
   private readonly baseUrl: string;
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly reconnectJitterRatio: number;
   private readonly random: () => number;
-  private readonly schedule: (callback: () => void, delayMs: number) => void;
+  private readonly schedule: (callback: () => void, delayMs: number) => (() => void) | undefined;
   private reconnectAttempts = 0;
   private stopped = false;
   private lastAuth: string | AuthInfo = '';
   private readonly createSocket: (url: string) => WebSocketLike;
   private readonly refreshAuthToken?: () => Promise<string | AuthInfo>;
+  private readonly handshakeTimeoutMs: number;
   private readonly callTimeoutMs: number;
   private readonly routeTimeoutsMs: Record<string, number>;
   private readonly maxPendingCalls: number;
@@ -283,11 +366,15 @@ export class WSRouter {
     this.schedule =
       options.schedule ??
       ((callback, delayMs) => {
-        setTimeout(callback, delayMs);
+        const timer = setTimeout(callback, delayMs);
+        return () => {
+          clearTimeout(timer);
+        };
       });
     this.createSocket =
       options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.refreshAuthToken = options.refreshAuthToken;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     this.routeTimeoutsMs = {
       ...DEFAULT_ROUTE_TIMEOUTS_MS,
@@ -305,8 +392,12 @@ export class WSRouter {
     if (!this.refreshAuthToken) {
       throw new Error('WSRouter.start() requires the refreshAuthToken option');
     }
+    if (this.started) return;
     this.stopped = false;
-    void this.reconnect('');
+    this.started = true;
+    this.generation += 1;
+    const generation = this.generation;
+    void this.reconnect('', generation);
   }
 
   /**
@@ -315,12 +406,23 @@ export class WSRouter {
    */
   stop(): void {
     this.stopped = true;
-    const ws = this.ws;
+    this.started = false;
+    this.generation += 1;
+    this.cancelReconnectTimer();
+    const connection = this.connection;
+    this.connection = undefined;
     this.ws = undefined;
-    try {
-      ws?.close?.();
-    } catch {
-      // A socket that is already closing must not block teardown.
+    if (connection) {
+      this.clearHandshakeTimer(connection);
+      if (!connection.settled) {
+        connection.settled = true;
+        connection.reject(new Error('WebSocket router stopped'));
+      }
+      try {
+        connection.socket.close?.();
+      } catch {
+        // A socket that is already closing must not block teardown.
+      }
     }
     for (const id of [...this.runningCalls.keys()]) {
       this.settle(id)?.reject(new Error('WebSocket router stopped'));
@@ -335,66 +437,223 @@ export class WSRouter {
     this.lastAuth = replayCapable
       ? { token: authToken, capabilities: [FULL_SYNC_AT_MOST_ONCE] }
       : authToken;
-    return new Promise((resolve) => {
-      const ws = this.createSocket(
-        `${this.baseUrl}/ws?auth=${encodeURIComponent(authToken)}&session=${encodeURIComponent(this.sessionId)}`,
-      );
-      this.ws = ws;
+    this.cancelReconnectTimer();
+    this.generation += 1;
+    const generation = this.generation;
 
-      ws.addEventListener('open', () => {
-        if (this.ws !== ws) return;
-        this.reconnectAttempts = 0;
+    const previous = this.connection;
+    if (previous) {
+      this.connection = undefined;
+      this.ws = undefined;
+      this.clearHandshakeTimer(previous);
+      if (!previous.settled) {
+        previous.settled = true;
+        previous.reject(new Error('WebSocket connection superseded'));
+      }
+      try {
+        previous.socket.close?.();
+      } catch {
+        // Closing a superseded socket is best effort.
+      }
+    }
 
-        const sent = Array.from(this.runningCalls.values()).filter((pending) => pending.sent);
-        if (!replayCapable) {
-          // The daemon cannot distinguish a replay from a new request, so resending a call that
-          // may have been applied would break at-most-once semantics.
-          for (const pending of sent) {
-            this.settle(pending.message.id);
-            pending.reject(
-              new IndeterminateOutcomeError(
-                `Call ${pending.message.route} (#${pending.message.id}) was sent before the ` +
-                  'connection dropped and the daemon cannot confirm its outcome; it may already ' +
-                  'have been applied. Refresh state before retrying.',
-              ),
-            );
-          }
+    const url = `${this.baseUrl}/ws?auth=${encodeURIComponent(authToken)}&session=${encodeURIComponent(this.sessionId)}`;
+    return new Promise<void>((resolve, reject) => {
+      let socket: WebSocketLike;
+      try {
+        socket = this.createSocket(url);
+      } catch (err: unknown) {
+        reject(errorFromUnknown(err, 'WebSocket socket creation failed'));
+        if (generation === this.generation && !this.stopped) {
+          this.scheduleReconnect();
         }
+        return;
+      }
 
-        this.write({
-          type: MessageType.FullSync,
-          messages: replayCapable ? sent.map((pending) => pending.message) : [],
-        });
-        this.onOpen?.();
+      const attempt: ConnectionAttempt = {
+        socket,
+        generation,
+        opened: false,
+        settled: false,
+        resolve,
+        reject,
+      };
+      this.connection = attempt;
+      this.ws = socket;
+      try {
+        this.attachSocketListeners(attempt, replayCapable);
+      } catch (err: unknown) {
+        this.failConnection(
+          attempt,
+          errorFromUnknown(err, 'WebSocket listener setup failed'),
+          true,
+          true,
+        );
+        return;
+      }
 
-        // Calls created while the socket was down were never sent, so they are ordinary requests.
-        for (const pending of this.runningCalls.values()) {
-          if (!pending.sent) {
-            pending.sent = this.write(pending.message);
-          }
-        }
-
-        resolve();
-      });
-
-      ws.addEventListener('message', (rawEvent) => {
-        if (this.ws !== ws) return;
-        const msgEvent = rawEvent as { data?: string };
-        if (typeof msgEvent.data === 'string') {
-          this.handleRawMessage(msgEvent.data);
-        }
-      });
-
-      ws.addEventListener('close', () => {
-        if (this.ws !== ws) return;
-        this.ws = undefined;
-        if (!this.stopped) this.scheduleReconnect();
-      });
+      if (this.handshakeTimeoutMs > 0) {
+        attempt.handshakeTimer = setTimeout(() => {
+          attempt.handshakeTimer = undefined;
+          if (attempt.opened || attempt.settled) return;
+          if (this.connection !== attempt || this.stopped) return;
+          this.failConnection(
+            attempt,
+            new Error(`WebSocket handshake timed out after ${this.handshakeTimeoutMs}ms`),
+            true,
+            true,
+          );
+        }, this.handshakeTimeoutMs);
+        (attempt.handshakeTimer as unknown as { unref?: () => void }).unref?.();
+      }
     });
   }
 
+  private attachSocketListeners(attempt: ConnectionAttempt, replayCapable: boolean): void {
+    const { socket } = attempt;
+    socket.addEventListener('open', () => {
+      this.handleSocketOpen(attempt, replayCapable);
+    });
+    socket.addEventListener('message', (rawEvent) => {
+      if (this.connection !== attempt || this.ws !== socket) return;
+      const msgEvent = rawEvent as { data?: string };
+      if (typeof msgEvent.data === 'string') {
+        this.handleRawMessage(msgEvent.data);
+      }
+    });
+    socket.addEventListener('close', () => {
+      if (this.connection !== attempt || this.ws !== socket) return;
+      this.failConnection(
+        attempt,
+        new Error('WebSocket connection closed before it opened'),
+        false,
+        true,
+      );
+    });
+    socket.addEventListener('error', (rawEvent) => {
+      if (this.connection !== attempt || this.ws !== socket) return;
+      this.failConnection(attempt, connectionErrorFromEvent(rawEvent), true, true);
+    });
+  }
+
+  private handleSocketOpen(attempt: ConnectionAttempt, replayCapable: boolean): void {
+    const { socket } = attempt;
+    if (this.connection !== attempt || this.ws !== socket || this.stopped) return;
+    if (attempt.opened) return;
+    attempt.opened = true;
+    this.clearHandshakeTimer(attempt);
+    this.reconnectAttempts = 0;
+
+    const sent = Array.from(this.runningCalls.values()).filter((pending) => pending.sent);
+    if (!replayCapable) {
+      // The daemon cannot distinguish a replay from a new request, so resending a call that
+      // may have been applied would break at-most-once semantics.
+      for (const pending of sent) {
+        this.settle(pending.message.id)?.reject(
+          new IndeterminateOutcomeError(
+            `Call ${pending.message.route} (#${pending.message.id}) was sent before the ` +
+              'connection dropped and the daemon cannot confirm its outcome; it may already ' +
+              'have been applied. Refresh state before retrying.',
+          ),
+        );
+      }
+    }
+
+    const sync: FullSyncMessage = {
+      type: MessageType.FullSync,
+      messages: replayCapable ? sent.map((pending) => pending.message) : [],
+    };
+    if (!this.write(sync)) {
+      this.failConnection(
+        attempt,
+        new Error('WebSocket connection failed while sending FULL_SYNC'),
+        true,
+        true,
+      );
+      return;
+    }
+
+    // Calls created while the socket was down were never sent, so they are ordinary requests.
+    for (const pending of Array.from(this.runningCalls.values())) {
+      if (this.connection !== attempt || this.ws !== socket || this.stopped) return;
+      if (pending.sent) continue;
+      if (!this.write(pending.message)) {
+        this.failConnection(
+          attempt,
+          new Error('WebSocket connection failed while flushing pending calls'),
+          true,
+          true,
+        );
+        return;
+      }
+      pending.sent = true;
+    }
+    if (this.connection !== attempt || this.ws !== socket || this.stopped) return;
+    if (attempt.settled) return;
+
+    try {
+      this.onOpen?.();
+    } catch (err: unknown) {
+      console.error('[ZeroDeck] error in onOpen handler', err);
+    }
+    if (attempt.settled || this.connection !== attempt || this.ws !== socket || this.stopped) {
+      return;
+    }
+    attempt.settled = true;
+    attempt.resolve();
+  }
+
+  private clearHandshakeTimer(attempt: ConnectionAttempt): void {
+    if (attempt.handshakeTimer !== undefined) {
+      clearTimeout(attempt.handshakeTimer);
+      attempt.handshakeTimer = undefined;
+    }
+  }
+
+  private failConnection(
+    attempt: ConnectionAttempt,
+    error: Error,
+    closeSocket: boolean,
+    scheduleReconnect: boolean,
+  ): void {
+    if (this.connection !== attempt) return;
+    this.connection = undefined;
+    if (this.ws === attempt.socket) this.ws = undefined;
+    this.clearHandshakeTimer(attempt);
+    if (!attempt.settled) {
+      attempt.settled = true;
+      attempt.reject(error);
+    }
+    if (closeSocket) {
+      try {
+        attempt.socket.close?.();
+      } catch {
+        // A socket that is already closing must not block reconnecting.
+      }
+    }
+    if (scheduleReconnect && !this.stopped && attempt.generation === this.generation) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private cancelReconnectTimer(): void {
+    const timer = this.reconnectTimer;
+    if (!timer) return;
+    this.reconnectTimer = undefined;
+    timer.active = false;
+    const cancel = timer.cancel;
+    timer.cancel = undefined;
+    if (cancel) {
+      try {
+        cancel();
+      } catch {
+        // A timer that cannot be cancelled is still ignored through its generation check.
+      }
+    }
+  }
+
   private scheduleReconnect(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.reconnectTimer) return;
     const baseDelayMs = Math.min(
       this.reconnectDelayMs * 2 ** this.reconnectAttempts,
       this.maxReconnectDelayMs,
@@ -403,30 +662,63 @@ export class WSRouter {
       this.reconnectJitterRatio > 0 ? 1 + (this.random() * 2 - 1) * this.reconnectJitterRatio : 1;
     const delayMs = Math.max(0, Math.round(baseDelayMs * factor));
     this.reconnectAttempts += 1;
-    this.schedule(() => {
-      void this.reconnect(this.lastAuth);
-    }, delayMs);
+    const generation = this.generation;
+    const timer: ReconnectTimer = {
+      id: ++this.reconnectTimerSeq,
+      generation,
+      active: true,
+    };
+    this.reconnectTimer = timer;
+    let cancel: (() => void) | undefined;
+    try {
+      cancel = this.schedule(() => {
+        if (!timer.active || this.reconnectTimer !== timer) return;
+        timer.active = false;
+        this.reconnectTimer = undefined;
+        if (this.stopped || generation !== this.generation) return;
+        void this.reconnect(this.lastAuth, generation);
+      }, delayMs);
+    } catch (err: unknown) {
+      if (this.reconnectTimer === timer) {
+        timer.active = false;
+        this.reconnectTimer = undefined;
+      }
+      console.error('[ZeroDeck] failed to schedule reconnect', err);
+      return;
+    }
+    if (typeof cancel === 'function' && timer.active && this.reconnectTimer === timer) {
+      timer.cancel = cancel;
+    }
   }
 
-  private async reconnect(lastAuth: string | AuthInfo): Promise<void> {
-    if (this.stopped) return;
+  private async reconnect(lastAuth: string | AuthInfo, generation: number): Promise<void> {
+    if (this.stopped || generation !== this.generation) return;
     let auth = lastAuth;
     if (this.refreshAuthToken) {
       try {
         auth = await this.refreshAuthToken();
       } catch (err: unknown) {
+        if (this.stopped || generation !== this.generation) return;
         console.warn('[ZeroDeck] failed to refresh auth token, retrying', err);
         this.scheduleReconnect();
         return;
       }
     }
+    if (this.stopped || generation !== this.generation) return;
     const info = typeof auth === 'string' ? parseAuthResponse(auth, null) : auth;
-    await this.connect(info.token, info.capabilities.includes(FULL_SYNC_AT_MOST_ONCE));
+    try {
+      await this.connect(info.token, info.capabilities.includes(FULL_SYNC_AT_MOST_ONCE));
+    } catch {
+      // connect() already schedules reconnects for socket failures; avoid unhandled rejections.
+      if (!this.stopped && !this.connection && !this.reconnectTimer) {
+        this.scheduleReconnect();
+      }
+    }
   }
 
   private timeoutForRoute(route: string): number | undefined {
     const raw = Object.hasOwn(this.routeTimeoutsMs, route)
-      ? this.routeTimeoutsMs[route]
+      ? (this.routeTimeoutsMs[route] ?? this.callTimeoutMs)
       : this.callTimeoutMs;
     return raw > 0 ? raw : undefined;
   }
@@ -442,11 +734,17 @@ export class WSRouter {
         new Error(`Too many pending WebSocket calls (limit ${this.maxPendingCalls})`),
       );
     }
+    let argsSnapshot: unknown[];
+    try {
+      argsSnapshot = snapshotCallArgs(route, args);
+    } catch (err: unknown) {
+      return Promise.reject(err);
+    }
     const id = ++this.reqId;
     const message: CallMessage = {
       type: MessageType.Call,
       route,
-      args,
+      args: argsSnapshot,
       id,
     };
 
@@ -460,7 +758,16 @@ export class WSRouter {
       };
       if (timeoutMs !== undefined) {
         pending.timer = setTimeout(() => {
-          if (this.runningCalls.delete(id)) {
+          const removed = this.settle(id);
+          if (!removed) return;
+          if (removed.sent) {
+            reject(
+              new IndeterminateOutcomeError(
+                `Call ${route} (#${id}) timed out after ${timeoutMs}ms after it was sent; its ` +
+                  'outcome is indeterminate. Refresh state before retrying.',
+              ),
+            );
+          } else {
             reject(new Error(`Call ${route} (#${id}) timed out after ${timeoutMs}ms`));
           }
         }, timeoutMs);
@@ -567,9 +874,13 @@ export class WSRouter {
     if (this.ws?.readyState !== WS_OPEN) {
       return false;
     }
-    // Serialize before touching the socket so unserializable plugin arguments reject the call
-    // immediately instead of leaving it pending until the next connection.
-    const encoded = JSON.stringify(payload);
+    let encoded: string | undefined;
+    try {
+      encoded = JSON.stringify(payload);
+    } catch {
+      return false;
+    }
+    if (typeof encoded !== 'string') return false;
     try {
       this.ws.send(encoded);
       return true;

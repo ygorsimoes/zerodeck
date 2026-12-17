@@ -30,10 +30,29 @@ export function runCleanup(): void {
   }
 }
 
+/** Runs one-shot teardown steps in reverse order, isolating every step failure. */
+export function runCleanupSteps(steps: Cleanup[]): void {
+  const pending = steps.splice(0);
+  for (const step of pending.reverse()) {
+    try {
+      step();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] cleanup step failed', err);
+    }
+  }
+}
+
+function safeDelete(target: object, key: string): void {
+  try {
+    Reflect.deleteProperty(target, key);
+  } catch (err: unknown) {
+    console.warn(`[ZeroDeck] failed to clear ${key}`, err);
+  }
+}
+
 /** Releases local ZeroDeck state before the daemon/unit is removed. It never touches Decky globals. */
 export function teardownForUninstall(scope: object = globalThis): void {
   runCleanup();
-  const target = scope as Record<string, unknown>;
-  delete target.__zerodeckOwner;
-  delete target.__zerodeckQamTab;
+  safeDelete(scope, '__zerodeckOwner');
+  safeDelete(scope, '__zerodeckQamTab');
 }

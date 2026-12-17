@@ -1,13 +1,12 @@
 ---
 import Layout from '@/layouts/Layout.astro';
 import InstallSelector from '@/components/InstallSelector';
-
-const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+import { BASE_PATH } from '@/lib/urls';
 ---
 
 <Layout title="Download — ZeroDeck" description="Install ZeroDeck on Steam Deck using the official installer.">
   <main class="mx-auto w-full max-w-4xl flex-1 px-6 py-12">
-    <a href={`${base}/`} class="text-sm text-fd-muted-foreground hover:text-fd-foreground">← ZeroDeck</a>
+    <a href={`${BASE_PATH}/`} class="text-sm text-fd-muted-foreground hover:text-fd-foreground">← ZeroDeck</a>
     <h1 class="mt-4 text-4xl font-bold">Install ZeroDeck</h1>
     <p class="mt-3 text-fd-muted-foreground">
       Run the command in Konsole on Desktop Mode as your normal desktop user. The installer verifies
@@ -35,12 +34,14 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <p>
         Requirements: stock SteamOS on a Steam Deck, Desktop Mode access and a supported x86_64 release.
         ZeroDeck is pre-alpha; read the
-        <a class="underline" href={`${base}/docs/guides/steamdeck/`}>Steam Deck guide</a>
+        <a class="underline" href={`${BASE_PATH}/docs/guides/steamdeck/`}>Steam Deck guide</a>
         before installing.
       </p>
       <p>
-        ZeroDeck can coexist with Decky Loader, but review the
-        <a class="underline" href={`${base}/docs/guides/steamdeck/`}>compatibility notes</a>
+        ZeroDeck and Decky Loader files may coexist on disk, but both loaders target the same Steam UI
+        port and cannot operate simultaneously. Keep at most one loader active at a time: disable or
+        uninstall Decky Loader before starting ZeroDeck, and review the
+        <a class="underline" href={`${BASE_PATH}/docs/guides/steamdeck/`}>compatibility notes</a>
         and recovery instructions first. Uninstall with the official
         <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh">uninstall script</a>.
       </p>

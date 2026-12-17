@@ -1,7 +1,6 @@
 ---
 import Layout from '@/layouts/Layout.astro';
-
-const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+import { BASE_PATH } from '@/lib/urls';
 ---
 
 <Layout
@@ -10,14 +9,14 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 >
   <main class="zd-landing flex-1">
     <header class="mx-auto flex max-w-6xl items-center justify-between px-6 py-6">
-      <a href={`${base}/`} class="flex items-center gap-3 text-lg font-semibold tracking-tight">
-        <img src={`${base}/docs/assets/logo.svg`} alt="" class="h-8 w-8" />
+      <a href={`${BASE_PATH}/`} class="flex items-center gap-3 text-lg font-semibold tracking-tight">
+        <img src={`${BASE_PATH}/docs/assets/logo.svg`} alt="" class="h-8 w-8" />
         ZeroDeck
       </a>
       <nav class="flex items-center gap-5 text-sm text-fd-muted-foreground" aria-label="Main navigation">
-        <a href={`${base}/docs/`} class="hover:text-fd-foreground">Docs</a>
-        <a href={`${base}/download/`} class="hover:text-fd-foreground">Download</a>
-        <a href={`${base}/changelog/`} class="hover:text-fd-foreground">Changelog</a>
+        <a href={`${BASE_PATH}/docs/`} class="hover:text-fd-foreground">Docs</a>
+        <a href={`${BASE_PATH}/download/`} class="hover:text-fd-foreground">Download</a>
+        <a href={`${BASE_PATH}/changelog/`} class="hover:text-fd-foreground">Changelog</a>
       </nav>
     </header>
 
@@ -34,10 +33,10 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         and compatibility with the Decky plugin ecosystem.
       </p>
       <div class="mt-9 flex flex-wrap justify-center gap-3">
-        <a href={`${base}/docs/guides/steamdeck/`} class="rounded-lg bg-emerald-500 px-5 py-3 font-medium text-slate-950 hover:bg-emerald-400">
+        <a href={`${BASE_PATH}/docs/guides/steamdeck/`} class="rounded-lg bg-emerald-500 px-5 py-3 font-medium text-slate-950 hover:bg-emerald-400">
           Get started
         </a>
-        <a href={`${base}/docs/`} class="rounded-lg border border-fd-border px-5 py-3 font-medium hover:bg-fd-accent">
+        <a href={`${BASE_PATH}/docs/`} class="rounded-lg border border-fd-border px-5 py-3 font-medium hover:bg-fd-accent">
           Documentation
         </a>
       </div>
@@ -59,11 +58,4 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       </article>
     </section>
   </main>
-
-  <footer class="border-t border-fd-border px-6 py-8 text-center text-sm text-fd-muted-foreground">
-    ZeroDeck · Open source ·
-    <a class="underline" href="https://github.com/ygorsimoes/zerodeck">GitHub</a> ·
-    <a class="underline" href="https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md">Security</a> ·
-    <a class="underline" href={`${base}/docs/`}>Docs</a>
-  </footer>
 </Layout>

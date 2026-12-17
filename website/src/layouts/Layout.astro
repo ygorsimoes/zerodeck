@@ -1,5 +1,7 @@
 ---
 import { ClientRouter } from 'astro:transitions';
+import { revision } from '@/lib/revision';
+import { BASE_PATH } from '@/lib/urls';
 import '@/styles/global.css';
 
 interface Props {
@@ -9,7 +11,7 @@ interface Props {
 
 const { title, description } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site).href;
-const image = new URL(`${import.meta.env.BASE_URL.replace(/\/$/, '')}/docs/assets/banner-dark.svg`, Astro.site).href;
+const image = new URL(`${BASE_PATH}/docs/assets/banner-dark.svg`, Astro.site).href;
 ---
 
 <html lang="en" transition:animate="none">
@@ -19,7 +21,7 @@ const image = new URL(`${import.meta.env.BASE_URL.replace(/\/$/, '')}/docs/asset
     <title>{title}</title>
     {description && <meta name="description" content={description} />}
     <link rel="canonical" href={canonical} />
-    <link rel="icon" href={`${import.meta.env.BASE_URL}docs/assets/logo.svg`} type="image/svg+xml" />
+    <link rel="icon" href={`${BASE_PATH}/docs/assets/logo.svg`} type="image/svg+xml" />
     <meta property="og:title" content={title} />
     {description && <meta property="og:description" content={description} />}
     <meta property="og:type" content="website" />
@@ -30,5 +32,22 @@ const image = new URL(`${import.meta.env.BASE_URL.replace(/\/$/, '')}/docs/asset
   </head>
   <body class="flex min-h-screen flex-col">
     <slot />
+    <footer
+      class="border-t border-fd-border px-6 py-6 text-center text-xs text-fd-muted-foreground"
+      data-testid="site-footer"
+    >
+      <p>
+        Development documentation from <code>main</code> — not official release documentation.
+        Revision <code class="break-all" data-testid="site-revision">{revision}</code>.
+      </p>
+      <p class="mt-2">
+        <a class="underline" href="https://github.com/ygorsimoes/zerodeck">GitHub</a> ·
+        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases">Official releases</a>
+        ·
+        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md">Security</a>
+        ·
+        <a class="underline" href={`${BASE_PATH}/docs/`}>Docs</a>
+      </p>
+    </footer>
   </body>
 </html>

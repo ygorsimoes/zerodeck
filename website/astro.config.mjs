@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,26 +8,68 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'astro/config';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(root, '..');
 
 function docsWatcher() {
   return {
     name: 'zerodeck-docs-watcher',
+    apply: 'serve',
     configureServer(server) {
-      const docs = path.resolve(root, '../docs');
-      const sync = () =>
-        spawnSync(process.execPath, [path.join(root, 'scripts/sync-docs.mjs')], {
-          stdio: 'inherit',
-        });
-      for (const dir of [docs, path.resolve(root, '../deploy/update')]) {
-        if (!fs.existsSync(dir)) continue;
-        fs.watch(dir, { recursive: true }, (_event, filename) => {
-          if (!filename) return;
-          const name = String(filename);
-          if (!name.endsWith('.md')) return;
-          sync();
-          server.ws.send({ type: 'full-reload' });
-        });
+      const docs = path.join(repoRoot, 'docs');
+      const docsAssets = path.join(docs, 'assets');
+      const watchedFiles = [
+        path.join(repoRoot, 'SECURITY.md'),
+        path.join(repoRoot, 'CONTRIBUTING.md'),
+        path.join(repoRoot, 'deploy/update/RELEASE.md'),
+      ];
+      const watched = [docs, docsAssets, ...watchedFiles];
+      for (const target of watched) {
+        if (fs.existsSync(target)) server.watcher.add(target);
       }
+
+      const isRelevant = (file) => {
+        if (!file) return false;
+        const absolute = path.resolve(file);
+        if (watchedFiles.includes(absolute)) return true;
+        if (absolute === docsAssets || absolute.startsWith(`${docsAssets}${path.sep}`)) return true;
+        return absolute.startsWith(`${docs}${path.sep}`) && absolute.endsWith('.md');
+      };
+
+      let timer;
+      let syncQueue = Promise.resolve();
+      const runSync = () =>
+        new Promise((resolve) => {
+          const child = spawn(process.execPath, [path.join(root, 'scripts/sync-docs.mjs')], {
+            stdio: 'inherit',
+          });
+          child.on('error', (error) => {
+            server.config.logger.error(`[docs-sync] ${error.message}`);
+            resolve();
+          });
+          child.on('exit', (code) => {
+            if (code === 0) {
+              server.ws.send({ type: 'full-reload' });
+            } else {
+              server.config.logger.error(`[docs-sync] sync-docs exited with code ${code}`);
+            }
+            resolve();
+          });
+        });
+
+      const scheduleSync = (event, file) => {
+        if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
+        if (!isRelevant(file)) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          syncQueue = syncQueue.then(runSync);
+        }, 100);
+      };
+
+      server.watcher.on('all', scheduleSync);
+      server.httpServer?.once('close', () => {
+        clearTimeout(timer);
+        server.watcher.off('all', scheduleSync);
+      });
     },
   };
 }

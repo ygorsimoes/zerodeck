@@ -1,12 +1,11 @@
-import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const out = path.join(root, 'website/.generated/content/docs');
+const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 /** Canonical documents are copied only when explicitly listed here. */
-const sources = [
+export const defaultSources = [
   ['docs/README.md', 'index.md'],
   ['docs/guides/steamdeck.md', 'guides/steamdeck.md'],
   ['docs/guides/lifecycle-stabilization.md', 'guides/lifecycle-stabilization.md'],
@@ -16,17 +15,41 @@ const sources = [
   ['deploy/update/RELEASE.md', 'release.md'],
 ];
 
-async function walk(relativePath) {
-  const absolute = path.join(root, relativePath);
-  const stat = await import('node:fs/promises').then((fs) => fs.stat(absolute));
-  if (stat.isFile()) return [relativePath];
-  const entries = await readdir(absolute, { withFileTypes: true });
+function toPosix(value) {
+  return value.split(path.sep).join('/');
+}
+
+function slugOf(generated) {
+  return generated
+    .replace(/\.md$/, '')
+    .replace(/(^|\/)index$/, '')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+function destinationFor(source, target, file) {
+  if (target.endsWith('.md')) return target;
+  const relative = source.endsWith('.md')
+    ? path.posix.basename(file)
+    : path.posix.relative(toPosix(source), file);
+  const mapped = relative
+    .replace(/(^|\/)README\.md$/, '$1index.md')
+    .replace(/^README\.md$/, 'index.md');
+  return path.posix.join(toPosix(target), mapped);
+}
+
+async function walk(repoRoot, relativePath) {
+  const absolute = path.join(repoRoot, relativePath);
+  const info = await stat(absolute);
+  if (info.isFile()) return [toPosix(relativePath)];
+  const entries = (await readdir(absolute, { withFileTypes: true })).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
   const files = [];
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
-    const child = path.join(relativePath, entry.name);
-    if (entry.isDirectory()) files.push(...(await walk(child)));
-    else if (entry.name.endsWith('.md') && !entry.name.endsWith('README.md')) files.push(child);
+    const child = path.posix.join(toPosix(relativePath), entry.name);
+    if (entry.isDirectory()) files.push(...(await walk(repoRoot, child)));
+    else if (entry.name.endsWith('.md')) files.push(child);
   }
   return files.sort();
 }
@@ -40,34 +63,89 @@ function withoutLeadingHeading(content) {
   return content.replace(/^\s*#\s+.*(?:\r?\n)+/, '').trimStart();
 }
 
-for (const [source, target] of sources) {
-  const files = await walk(source);
-  for (const file of files) {
-    const relative = path.relative(
-      path.join(root, source.endsWith('.md') ? path.dirname(source) : source),
-      path.join(root, file),
-    );
-    const destination = target.endsWith('.md')
-      ? target
-      : path.posix.join(target, relative.split(path.sep).join('/'));
-    const content = await readFile(path.join(root, file), 'utf8');
-    const fallback = path.basename(file, '.md').replace(/[-_]/g, ' ');
+export async function syncDocs(options = {}) {
+  const repoRoot = path.resolve(options.repoRoot ?? scriptRoot);
+  const websiteRoot = path.join(repoRoot, 'website');
+  const outDir = options.outDir ?? path.join(websiteRoot, '.generated/content/docs');
+  const manifestPath =
+    options.manifestPath ?? path.join(websiteRoot, '.generated/docs-manifest.json');
+  const publicAssetsDir = options.publicAssetsDir ?? path.join(websiteRoot, 'public/docs/assets');
+  const assetsSourceDir = options.assetsSourceDir ?? path.join(repoRoot, 'docs/assets');
+  const sources = options.sources ?? defaultSources;
+
+  const collected = [];
+  for (const [source, target] of sources) {
+    const files = await walk(repoRoot, source);
+    for (const file of files) {
+      const generated = destinationFor(source, target, file);
+      const sourceKey = toPosix(file);
+      collected.push({ source: sourceKey, generated });
+    }
+  }
+  collected.sort((a, b) => a.source.localeCompare(b.source));
+
+  const seenDestinations = new Map();
+  for (const { source, generated } of collected) {
+    const previous = seenDestinations.get(generated);
+    if (previous) {
+      throw new Error(
+        `Documentation output collision: ${previous} and ${source} both map to ${generated}`,
+      );
+    }
+    seenDestinations.set(generated, source);
+  }
+
+  await rm(outDir, { recursive: true, force: true });
+  await mkdir(outDir, { recursive: true });
+
+  const manifestEntries = [];
+  for (const { source, generated } of collected) {
+    const content = await readFile(path.join(repoRoot, source), 'utf8');
+    const fallback = path.basename(source, '.md').replace(/[-_]/g, ' ');
     const title = titleOf(content, fallback);
     const body = withoutLeadingHeading(content);
-    await mkdir(path.dirname(path.join(out, destination)), { recursive: true });
-    await writeFile(
-      path.join(out, destination),
-      `---\ntitle: ${JSON.stringify(title)}\n---\n\n${body}`,
-      'utf8',
-    );
+    const destination = path.join(outDir, generated);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await writeFile(destination, `---\ntitle: ${JSON.stringify(title)}\n---\n\n${body}`, 'utf8');
+    manifestEntries.push([
+      source,
+      {
+        generated,
+        slug: slugOf(generated),
+      },
+    ]);
   }
+
+  const manifest = Object.fromEntries(manifestEntries);
+  await mkdir(path.dirname(manifestPath), { recursive: true });
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+  await rm(publicAssetsDir, { recursive: true, force: true });
+  await mkdir(publicAssetsDir, { recursive: true });
+  try {
+    const assetInfo = await stat(assetsSourceDir);
+    if (assetInfo.isDirectory()) {
+      const names = (await readdir(assetsSourceDir)).sort();
+      for (const name of names) {
+        if (name.startsWith('.')) continue;
+        await cp(path.join(assetsSourceDir, name), path.join(publicAssetsDir, name), {
+          recursive: true,
+          force: true,
+        });
+      }
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+
+  if (!options.quiet) {
+    console.log(`[website] synced canonical documentation to ${path.relative(repoRoot, outDir)}`);
+  }
+
+  return { manifest, manifestPath, outDir, publicAssetsDir };
 }
 
-const publicAssets = path.join(root, 'website/public/docs/assets');
-await rm(publicAssets, { recursive: true, force: true });
-await mkdir(publicAssets, { recursive: true });
-for (const name of await readdir(path.join(root, 'docs/assets'))) {
-  await cp(path.join(root, 'docs/assets', name), path.join(publicAssets, name), { force: true });
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  await syncDocs();
 }
-
-console.log(`[website] synced canonical documentation to ${path.relative(root, out)}`);

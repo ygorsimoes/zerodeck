@@ -12,10 +12,10 @@ import {
   SearchDialogOverlay,
 } from 'fumadocs-ui/components/dialog/search';
 import type { SharedProps } from 'fumadocs-ui/contexts/search';
+import { withBase } from '@/lib/urls';
 
 function searchEndpoint(): string {
-  const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-  return `${base}/api/search`;
+  return withBase('/api/search');
 }
 
 export default function DefaultSearchDialog(props: SharedProps) {

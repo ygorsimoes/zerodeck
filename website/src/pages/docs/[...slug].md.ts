@@ -5,10 +5,13 @@ export const prerender = true;
 
 export const getStaticPaths = (async () => {
   const source = await getSource();
-  return source.getPages().map((page) => ({
-    params: { slug: decodeURI(page.slugs.join('/')) || undefined },
-    props: { page },
-  }));
+  return source
+    .getPages()
+    .filter((page) => page.slugs.length > 0)
+    .map((page) => ({
+      params: { slug: decodeURI(page.slugs.join('/')) },
+      props: { page },
+    }));
 }) satisfies GetStaticPaths;
 
 export const GET: APIRoute = ({ props }) => {

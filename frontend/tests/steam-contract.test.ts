@@ -9,7 +9,11 @@ import {
   STEAM_GLOBAL_CONTRACT,
   validateSteamGlobals,
 } from '../src/steam/contract.ts';
-import { renderSteamGlobalModule } from '../vite.config.ts';
+import {
+  assertNoNpmReactBundle,
+  renderSteamGlobalModule,
+  steamExternalsPlugin,
+} from '../vite.config.ts';
 
 const SOURCE_ROOT = new URL('../src/', import.meta.url).pathname;
 
@@ -81,6 +85,83 @@ test('the contract shims every classified export and keeps optional APIs non-req
   assert.match(clientShim, /export const hydrateRoot\b/);
   const viteSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
   assert.match(viteSource, /STEAM_GLOBAL_CONTRACT/);
+});
+
+test('the Vite plugin rejects unmapped React imports during build', () => {
+  const plugin = steamExternalsPlugin();
+  const resolveId = plugin.resolveId as unknown as (source: string) => unknown;
+  for (const source of [
+    'react/jsx-dev-runtime',
+    'react/compiler-runtime',
+    'react-dom/server',
+    'react-dom/test-utils',
+  ]) {
+    assert.throws(
+      () => resolveId.call({}, source),
+      /is not mapped in STEAM_GLOBAL_CONTRACT/,
+      source,
+    );
+  }
+});
+
+test('the Vite plugin maps every contract React package and nothing else is bundled', () => {
+  const plugin = steamExternalsPlugin();
+  const resolveId = plugin.resolveId as unknown as (source: string) => unknown;
+  const load = plugin.load as unknown as (id: string) => unknown;
+  for (const pkg of Object.keys(STEAM_GLOBAL_CONTRACT)) {
+    const id = resolveId.call({}, pkg);
+    assert.equal(id, `\0steam-global:${pkg}`);
+    const shim = load.call({}, id);
+    assert.equal(typeof shim, 'string');
+    for (const name of Object.keys(STEAM_GLOBAL_CONTRACT[pkg]?.exports ?? {})) {
+      assert.match(shim as string, new RegExp(`export const ${name}\\b`), `${pkg}#${name}`);
+    }
+  }
+  assert.equal(resolveId.call({}, 'react-is'), null);
+  assert.equal(resolveId.call({}, './local.ts'), null);
+});
+
+test('the production bundle assertion rejects npm React runtime modules and code markers', () => {
+  assert.throws(
+    () =>
+      assertNoNpmReactBundle(['/repo/node_modules/react/cjs/react.production.js'], {
+        'index.js': { type: 'chunk', code: 'export {};', modules: {} },
+      }),
+    /must externalize Steam React/,
+  );
+  assert.throws(
+    () =>
+      assertNoNpmReactBundle([], {
+        'chunk.js': {
+          type: 'chunk',
+          modules: {
+            '/repo/node_modules/.pnpm/react@19.3.1/node_modules/react-dom/index.js': {},
+          },
+          code: 'export {};',
+        },
+      }),
+    /must externalize Steam React/,
+  );
+  assert.throws(
+    () =>
+      assertNoNpmReactBundle([], {
+        'bootstrap.js': {
+          type: 'chunk',
+          modules: {},
+          code: 'var x="__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE";',
+        },
+      }),
+    /contains npm React runtime code/,
+  );
+  assert.doesNotThrow(() =>
+    assertNoNpmReactBundle(['/repo/src/index.ts', '/repo/node_modules/react-is/index.js'], {
+      'index.js': {
+        type: 'chunk',
+        modules: { '/repo/src/index.ts': {} },
+        code: 'export const x = 1;',
+      },
+    }),
+  );
 });
 
 test('validation fails closed on incomplete React, DOM or incoherent JSX globals', () => {

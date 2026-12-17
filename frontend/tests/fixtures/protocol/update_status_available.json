@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "checked_at": 1700000000,
+  "channel": "stable",
+  "outcome": "available",
+  "available": {
+    "version": "0.2.0",
+    "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "channel": "stable"
+  },
+  "valid_until": 1700086400,
+  "failure": null
+}

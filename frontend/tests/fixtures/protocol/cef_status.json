@@ -1,0 +1,40 @@
+{
+  "state": "active",
+  "reason": "waiting for qam mount",
+  "reason_code": "waiting_for_qam_mount",
+  "attempt": "attempt-1",
+  "context": "ctx-1",
+  "qam_ready": true,
+  "qam": {
+    "surface": "native",
+    "phase": "ready",
+    "registered": true,
+    "mounted": true,
+    "visible": true,
+    "reason": "qam open"
+  },
+  "consecutive_failures": 0,
+  "retry_in_ms": 1500,
+  "client": {
+    "runtime": "ready",
+    "strategy": "esm",
+    "reason": null
+  },
+  "last_failure": {
+    "code": "bootstrap_failed",
+    "reason": "React missing",
+    "count": 1,
+    "at": 1700000000
+  },
+  "environment": {
+    "os": {
+      "id": "steamos",
+      "version_id": "3.9.5",
+      "build_id": "20261023.100",
+      "variant_id": "steamdeck"
+    },
+    "client_channel": "stable",
+    "client_running": true,
+    "cef_marker": "present"
+  }
+}

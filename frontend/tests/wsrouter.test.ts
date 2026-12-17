@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   FULL_SYNC_AT_MOST_ONCE,
   IndeterminateOutcomeError,
+  LocalCallTimeoutError,
   MessageType,
   PyError,
   parseAuthResponse,
@@ -1404,6 +1405,176 @@ test('WSRouter discards a stale auth refresh across stop/start', async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(sockets.length, 1);
     assert.match(urls[0], /auth=tok-new-generation&session=/);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter connection monitor emits only real open/close/stop transitions', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    schedule: () => () => {},
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const events: boolean[] = [];
+  const unsubscribe = router.subscribeConnection((connected) => events.push(connected));
+  try {
+    assert.equal(router.isConnected(), false);
+    assert.deepEqual(events, []);
+
+    const first = router.connect('tok-monitor-a');
+    sockets[0].emit('open', {});
+    await first;
+    assert.equal(router.isConnected(), true);
+    assert.deepEqual(events, [true]);
+
+    // Repeated close/error notifications on the same dead attempt must not emit duplicates.
+    sockets[0].emit('error', { error: new Error('connection dropped') });
+    assert.equal(router.isConnected(), false);
+    sockets[0].emit('close', {});
+    assert.deepEqual(events, [true, false]);
+
+    const second = router.connect('tok-monitor-b');
+    sockets[1].emit('open', {});
+    await second;
+    assert.deepEqual(events, [true, false, true]);
+
+    router.stop();
+    assert.equal(router.isConnected(), false);
+    assert.deepEqual(events, [true, false, true, false]);
+    unsubscribe();
+    assert.equal(events.length, 4);
+  } finally {
+    unsubscribe();
+    router.stop();
+  }
+});
+
+test('WSRouter faults an auth refresh timeout into backoff and aborts the refresh signal', async () => {
+  const sockets: MockWebSocket[] = [];
+  const urls: string[] = [];
+  const signals: AbortSignal[] = [];
+  const scheduled: (() => void)[] = [];
+  const delays: number[] = [];
+  let refreshCalls = 0;
+  let resolveLate: (token: string) => void = () => {};
+  const router = new WSRouter({
+    authTimeoutMs: 10,
+    reconnectDelayMs: 100,
+    reconnectJitterRatio: 0,
+    refreshAuthToken: (signal) => {
+      refreshCalls += 1;
+      signals.push(signal);
+      if (refreshCalls === 1) {
+        return new Promise<string>((resolve) => {
+          resolveLate = resolve;
+        });
+      }
+      return Promise.resolve('tok-after-timeout');
+    },
+    schedule: (callback, delayMs) => {
+      delays.push(delayMs);
+      scheduled.push(callback);
+      return () => {};
+    },
+    createSocket: (url) => {
+      urls.push(url);
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    router.start();
+    assert.equal(refreshCalls, 1);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(signals[0]?.aborted, true);
+    assert.deepEqual(delays, [100]);
+    assert.equal(scheduled.length, 1);
+    assert.equal(sockets.length, 0);
+
+    // A token resolving after the timeout is discarded and cannot open a socket.
+    resolveLate('tok-too-late');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sockets.length, 0);
+
+    scheduled.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(refreshCalls, 2);
+    assert.equal(sockets.length, 1);
+    assert.match(urls[0] ?? '', /auth=tok-after-timeout&session=/);
+  } finally {
+    console.warn = originalWarn;
+    router.stop();
+  }
+});
+
+test('WSRouter.stop cancels an in-flight auth refresh timeout', async () => {
+  const sockets: MockWebSocket[] = [];
+  let signal: AbortSignal | undefined;
+  let scheduled = 0;
+  const router = new WSRouter({
+    authTimeoutMs: 10,
+    refreshAuthToken: (nextSignal) => {
+      signal = nextSignal;
+      return new Promise<string>(() => {});
+    },
+    schedule: () => {
+      scheduled += 1;
+    },
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    router.start();
+    router.stop();
+    assert.equal(signal?.aborted, true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(scheduled, 0);
+    assert.equal(sockets.length, 0);
+  } finally {
+    router.stop();
+  }
+});
+
+test('WSRouter rejects an unsent call timeout with LocalCallTimeoutError', async () => {
+  const sockets: MockWebSocket[] = [];
+  const router = new WSRouter({
+    callTimeoutMs: 10,
+    createSocket: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    await assert.rejects(router.call('loader/get_plugins'), (err: unknown) => {
+      assert.ok(err instanceof LocalCallTimeoutError);
+      assert.equal(err.code, 'LocalCallTimeout');
+      assert.equal(err instanceof IndeterminateOutcomeError, false);
+      return true;
+    });
+
+    const conn = router.connect('tok-unsent-timeout', true);
+    sockets[0].emit('open', {});
+    await conn;
+    const frames = sockets[0].sent.map((raw) => JSON.parse(raw));
+    assert.deepEqual(frames[0].messages, []);
+    assert.equal(
+      frames.some((frame) => frame.type === MessageType.Call),
+      false,
+      'a locally timed-out unsent call must not be flushed later',
+    );
   } finally {
     router.stop();
   }

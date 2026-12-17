@@ -62,6 +62,8 @@ export class SystemController {
   private refreshSeq = 0;
   private activeRefresh: ActiveRefresh | null = null;
   private reconcileInFlight: Promise<void> | null = null;
+  /** Serialized network read: polling and reconnect reconciliation never overlap. */
+  private readInFlight: Promise<void> | null = null;
   private disposed = false;
   private state: SystemControllerState;
 
@@ -138,7 +140,7 @@ export class SystemController {
     this.epoch += 1;
     this.refreshSeq += 1;
     this.activeRefresh = null;
-    const promise = this.performReconcile(true).finally(() => {
+    const promise = this.runRead().finally(() => {
       if (this.reconcileInFlight === promise) {
         this.reconcileInFlight = null;
         this.emit();
@@ -150,20 +152,47 @@ export class SystemController {
   }
 
   /**
-   * Polls status through the single authority. Requires a connection, does not overlap, and skips
-   * while a mutation is in flight.
+   * Polls status through the single authority. Requires a connection, does not overlap a
+   * reconciliation (it reuses the in-flight reconcile), and skips while a mutation is in flight.
    */
   refresh(): Promise<void> {
     if (this.disposed || !this.connected || this.mutation !== null) return Promise.resolve();
+    if (this.reconcileInFlight) return this.reconcileInFlight;
     if (this.activeRefresh) return this.activeRefresh.promise;
     const seq = ++this.refreshSeq;
-    const promise = this.performReconcile(false).finally(() => {
+    const promise = this.runRead().finally(() => {
       if (this.activeRefresh?.seq === seq) {
         this.activeRefresh = null;
       }
     });
     this.activeRefresh = { seq, promise };
     return promise;
+  }
+
+  /**
+   * Serializes every status read behind the previous in-flight read. A poll invalidated by a
+   * reconnect may still be on the wire; the reconciliation waits for it to settle before it
+   * issues its own read, and the old reply is discarded by its stale epoch.
+   */
+  private runRead(): Promise<void> {
+    const previous = this.readInFlight;
+    let tracked: Promise<void>;
+    const task = (async () => {
+      if (previous) {
+        try {
+          await previous;
+        } catch {
+          // The previous read reports through state; this read still needs to run.
+        }
+      }
+      if (this.disposed) return;
+      await this.performReconcile();
+    })();
+    tracked = task.finally(() => {
+      if (this.readInFlight === tracked) this.readInFlight = null;
+    });
+    this.readInFlight = tracked;
+    return tracked;
   }
 
   /** Runs the signed update check. Requires a fresh, compatible admin contract. */
@@ -240,15 +269,33 @@ export class SystemController {
       const plan = await this.api.plan(action);
       if (this.disposed || epoch !== this.epoch) return;
       if (!isAdminPlanShape(plan)) {
-        throw new Error('resposta inválida de plano administrativo');
+        this.markIndeterminate(
+          invalidMutationResponse('resposta inválida de plano administrativo'),
+          planOperationId(snapshot.plan),
+        );
+        return;
       }
       const current = this.freshSnapshot();
-      if (!current) throw new Error('estado do sistema não está mais atualizado');
+      if (!current) {
+        this.markIndeterminate(
+          invalidMutationResponse('estado do sistema não está mais atualizado'),
+          plan.operation_id,
+        );
+        return;
+      }
       if (installedGenerationKey(current.status) !== installedGeneration) {
-        throw new Error('a geração instalada mudou durante a preparação do plano');
+        this.markIndeterminate(
+          invalidMutationResponse('a geração instalada mudou durante a preparação do plano'),
+          plan.operation_id,
+        );
+        return;
       }
       if (!planMatchesInstalled(plan, current.status.installed)) {
-        throw new Error('o plano não corresponde à geração instalada confirmada');
+        this.markIndeterminate(
+          invalidMutationResponse('o plano não corresponde à geração instalada confirmada'),
+          plan.operation_id,
+        );
+        return;
       }
       this.setRemote({
         kind: 'fresh',
@@ -386,7 +433,11 @@ export class SystemController {
       const result = await this.api.cancel(plan.id);
       if (this.disposed || epoch !== this.epoch) return;
       if (!isRecord(result) || typeof result.cancelled !== 'boolean') {
-        throw new Error('resposta inválida de cancelamento');
+        this.markIndeterminate(
+          invalidMutationResponse('resposta inválida de cancelamento'),
+          plan.operation_id,
+        );
+        return;
       }
       if (result.cancelled) {
         const current = this.freshSnapshot();
@@ -420,12 +471,12 @@ export class SystemController {
     this.listeners.clear();
   }
 
-  private async performReconcile(fromReconnect = false): Promise<void> {
-    if (this.disposed) return;
+  private async performReconcile(): Promise<void> {
+    if (this.disposed || !this.connected) return;
     const epoch = this.epoch;
     try {
       const status = await this.api.status();
-      if (this.disposed || epoch !== this.epoch) return;
+      if (this.disposed || !this.connected || epoch !== this.epoch) return;
       if (!isSystemStatusCompatible(status)) {
         this.setRemote({
           kind: 'incompatible',
@@ -435,12 +486,12 @@ export class SystemController {
         return;
       }
       if (this.remote.kind === 'indeterminate') {
-        await this.resolveIndeterminate(status, epoch, fromReconnect);
+        await this.resolveIndeterminate(status, epoch);
         return;
       }
       this.ingestFreshStatus(status, epoch);
     } catch (err: unknown) {
-      if (this.disposed || epoch !== this.epoch) return;
+      if (this.disposed || !this.connected || epoch !== this.epoch) return;
       if (this.remote.kind === 'indeterminate') return;
       const reason = describeSystemErrorString(err);
       const previous = snapshotOf(this.remote);
@@ -452,22 +503,16 @@ export class SystemController {
     }
   }
 
-  private async resolveIndeterminate(
-    status: SystemStatus,
-    epoch: number,
-    fromReconnect: boolean,
-  ): Promise<void> {
+  private async resolveIndeterminate(status: SystemStatus, epoch: number): Promise<void> {
     const operationId =
       this.indeterminateOperationId() ??
       (isAdminOperationShape(status.operation) ? status.operation.id : null);
     if (!operationId) {
-      // No operation identity exists to reconcile. Ordinary polling must not erase the
-      // indeterminate marker; an explicit reconnect/reconcile may accept the status snapshot.
-      if (status.operation || fromReconnect) {
-        this.ingestFreshStatus(status, epoch);
-      }
+      // No specific operation can be queried. A successful status snapshot is the reconciliation.
+      this.ingestFreshStatus(status, epoch);
       return;
     }
+    const expectedPlanId = this.expectedIndeterminatePlanId(operationId);
     let operation: AdminOperation | null;
     try {
       operation = await this.api.operation(operationId);
@@ -476,12 +521,55 @@ export class SystemController {
       // Still unknown: do not let a successful status poll erase the indeterminate operation.
       return;
     }
-    if (this.disposed || epoch !== this.epoch) return;
-    if (operation !== null && !isAdminOperationShape(operation)) return;
-    const previous = snapshotOf(this.remote);
-    const override =
-      operation ?? (status.operation?.id === operationId ? status.operation : undefined);
-    this.ingestFreshStatus(status, epoch, previous, override);
+    if (this.disposed || !this.connected || epoch !== this.epoch) return;
+    if (operation !== null) {
+      if (!this.operationMatches(operation, operationId, expectedPlanId)) return;
+      const previous = snapshotOf(this.remote);
+      this.ingestFreshStatus(status, epoch, previous, operation);
+      return;
+    }
+    // A null lookup only resolves when the status payload itself carries matching evidence for the
+    // exact operation (and plan, when known). Otherwise the outcome stays indeterminate.
+    const statusOperation =
+      status.operation &&
+      isAdminOperationShape(status.operation) &&
+      this.operationMatches(status.operation, operationId, expectedPlanId)
+        ? status.operation
+        : null;
+    if (statusOperation) {
+      const previous = snapshotOf(this.remote);
+      this.ingestFreshStatus(status, epoch, previous, statusOperation);
+      return;
+    }
+    const pendingPlan = status.pending_plan ?? null;
+    if (
+      pendingPlan &&
+      isAdminPlanShape(pendingPlan) &&
+      pendingPlan.operation_id === operationId &&
+      (expectedPlanId === null || pendingPlan.id === expectedPlanId)
+    ) {
+      const previous = snapshotOf(this.remote);
+      this.ingestFreshStatus(status, epoch, previous, null);
+    }
+  }
+
+  private operationMatches(
+    operation: AdminOperation,
+    operationId: string,
+    expectedPlanId: string | null,
+  ): boolean {
+    if (!isAdminOperationShape(operation)) return false;
+    if (operation.id !== operationId) return false;
+    if (expectedPlanId !== null && operation.plan_id !== expectedPlanId) return false;
+    return true;
+  }
+
+  private expectedIndeterminatePlanId(operationId: string): string | null {
+    const snapshot = snapshotOf(this.remote);
+    if (!snapshot) return null;
+    if (snapshot.plan && snapshot.plan.operation_id === operationId) return snapshot.plan.id;
+    if (snapshot.operation?.id === operationId) return snapshot.operation.plan_id;
+    return snapshot.plan?.id ?? null;
   }
 
   private ingestFreshStatus(
@@ -588,8 +676,16 @@ export class SystemController {
     try {
       const authorized = await this.api.authorize(plan.id);
       if (this.disposed || epoch !== this.epoch) return null;
-      if (!isAdminPlanShape(authorized) || authorized.id !== plan.id) {
-        throw new Error('resposta inválida de autorização');
+      if (
+        !isAdminPlanShape(authorized) ||
+        authorized.id !== plan.id ||
+        authorized.operation_id !== plan.operation_id
+      ) {
+        this.markIndeterminate(
+          invalidMutationResponse('resposta inválida de autorização'),
+          plan.operation_id,
+        );
+        return null;
       }
       const current = snapshotOf(this.remote);
       if (!current) return null;
@@ -640,8 +736,16 @@ export class SystemController {
     try {
       const operation = await this.api.apply(plan.id);
       if (this.disposed || epoch !== this.epoch) return;
-      if (!isAdminOperationShape(operation)) {
-        throw new Error('resposta inválida de operação');
+      if (
+        !isAdminOperationShape(operation) ||
+        operation.plan_id !== plan.id ||
+        operation.id !== plan.operation_id
+      ) {
+        this.markIndeterminate(
+          invalidMutationResponse('resposta inválida de operação'),
+          plan.operation_id,
+        );
+        return;
       }
       const current = snapshotOf(this.remote);
       if (!current) return;
@@ -796,4 +900,10 @@ export class SystemController {
 
 function planOperationId(plan: AdminPlan | null): string | null {
   return plan?.operation_id ?? null;
+}
+
+function invalidMutationResponse(message: string): Error {
+  const error = new Error(message);
+  error.name = 'InvalidMutationResponseError';
+  return error;
 }

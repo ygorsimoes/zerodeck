@@ -3,10 +3,14 @@ import test from 'node:test';
 
 import {
   claimOwner,
+  clearOwnershipHandoff,
   createOwnership,
   type OwnerMark,
+  offerOwnershipHandoff,
   PropertyTransaction,
   releaseOwner,
+  rollbackPendingOwnershipHandoff,
+  takeOwnershipHandoff,
   updateOwnerAttempt,
 } from '../src/steam/ownership.ts';
 
@@ -14,15 +18,38 @@ function owner(instance: string): OwnerMark {
   return { instance, context: 'ctx', attempt: 'attempt' };
 }
 
-test('an older ZeroDeck owner is stale while a foreign loader is not claimed', () => {
+test('an older ZeroDeck owner is stale when no foreign loader is present', () => {
   const scope: Record<string, unknown> = {
     __zerodeckOwner: owner('old'),
-    DeckyPluginLoader: {},
-    deckyAuthToken: 'ours',
+    SP_REACT: {},
+    SP_REACTDOM: {},
   };
   assert.equal(claimOwner(scope, owner('new')), 'stale');
   assert.deepEqual(scope.__zerodeckOwner, owner('new'));
   assert.equal(claimOwner({ DeckyPluginLoader: {} }, owner('new')), 'foreign');
+});
+
+test('a stale ZeroDeck marker cannot justify overwriting explicit third-party artifacts', () => {
+  for (const artifact of [
+    'DeckyPluginLoader',
+    'DeckyBackend',
+    'deckyAuthToken',
+    '__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit',
+  ]) {
+    const foreignValue = { owner: 'third-party' };
+    const borrowedReact = { borrowed: true };
+    const scope: Record<string, unknown> = {
+      __zerodeckOwner: owner('old'),
+      SP_REACT: borrowedReact,
+      SP_REACTDOM: borrowedReact,
+      [artifact]: foreignValue,
+    };
+    assert.equal(claimOwner(scope, owner('new')), 'foreign', artifact);
+    assert.deepEqual(scope.__zerodeckOwner, owner('old'), artifact);
+    assert.equal(scope[artifact], foreignValue, artifact);
+    assert.equal(scope.SP_REACT, borrowedReact, artifact);
+    assert.equal(scope.SP_REACTDOM, borrowedReact, artifact);
+  }
 });
 
 test('claiming an empty scope installs the owner marker once', () => {
@@ -163,6 +190,43 @@ test('publication identity prevents a stale transaction from deleting the same s
   assert.equal(scope.DFL, shared);
   newTransaction.restore();
   assert.equal(scope.DFL, shared);
+});
+
+test('ownership handoff transfers the exact transaction to the matching mount only', () => {
+  const scope: Record<string, unknown> = {};
+  const mark: OwnerMark = { instance: 'i', context: 'c', attempt: 'a', mount: 'm1' };
+  assert.equal(claimOwner(scope, mark), 'owned');
+  const ownership = createOwnership(scope, mark);
+  assert.equal(ownership.publish('SP_JSX', { synthesized: true }), true);
+  assert.equal(offerOwnershipHandoff(scope, ownership), true);
+
+  assert.equal(
+    takeOwnershipHandoff(scope, { ...mark, mount: 'other-mount' }),
+    undefined,
+    'another mount cannot take the handoff',
+  );
+  const taken = takeOwnershipHandoff(scope, mark);
+  assert.equal(taken, ownership);
+  assert.equal(Object.hasOwn(scope, '__zerodeckBootstrapHandoff'), false);
+  ownership.restore();
+  assert.equal('SP_JSX' in scope, false);
+});
+
+test('a pending bootstrap handoff can be cleared or rolled back before a new mount', () => {
+  const scope: Record<string, unknown> = {};
+  const first: OwnerMark = { instance: 'i', context: 'c', attempt: 'a1', mount: 'm1' };
+  assert.equal(claimOwner(scope, first), 'owned');
+  const ownership = createOwnership(scope, first);
+  assert.equal(ownership.publish('SP_REACT', { synthesized: true }), true);
+  assert.equal(offerOwnershipHandoff(scope, ownership), true);
+  clearOwnershipHandoff(scope, first);
+  assert.equal('__zerodeckBootstrapHandoff' in scope, false);
+  assert.equal('SP_REACT' in scope, true);
+
+  assert.equal(offerOwnershipHandoff(scope, ownership), true);
+  rollbackPendingOwnershipHandoff(scope);
+  assert.equal('__zerodeckBootstrapHandoff' in scope, false);
+  assert.equal('SP_REACT' in scope, false);
 });
 
 test('property transaction ignores a throwing getter on a preexisting property', () => {

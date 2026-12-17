@@ -35,6 +35,7 @@
       "!website/.astro",
       "!website/.source",
       "!website/.generated",
+      "!frontend/tests/fixtures/protocol",
       "!**/*.astro",
       "!**/*.mdx"
     ]

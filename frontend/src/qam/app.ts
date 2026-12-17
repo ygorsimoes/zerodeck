@@ -1,7 +1,12 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
-import type { WSRouter } from '../wsrouter.ts';
+import {
+  parseCefStatusReply,
+  parsePluginHealthEntries,
+  parseUpdateStatusReply,
+} from '../protocol/validation.ts';
+import type { ConnectionMonitor, WSRouter } from '../wsrouter.ts';
 import type { QamContext } from './context.ts';
 import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
 import { focusFirst, handleGamepadKey, restoreFocus } from './focus.ts';
@@ -47,8 +52,8 @@ export interface QamAppProps {
   onVisibilityChange?: (open: boolean) => void;
   /** Steam-owned native tab visibility. Absent for the overlay. */
   nativeVisibility?: QamVisibilityStore;
-  /** Optional connection monitor; production also observes the window online/offline events. */
-  subscribeConnection?: (listener: (connected: boolean) => void) => () => void;
+  /** Real daemon connection monitor (router open/close state). Absent defaults to connected. */
+  connection?: ConnectionMonitor;
 }
 
 interface CefSnapshot {
@@ -86,11 +91,12 @@ export async function fetchCefState(
     if (!response.ok) {
       return { ok: false, state: `unavailable (HTTP ${response.status})`, environment: null };
     }
-    const status = (await response.json()) as {
-      state?: string;
-      environment?: QamSteamEnvironment | null;
+    const status = parseCefStatusReply(await response.json());
+    return {
+      ok: true,
+      state: status.state,
+      environment: status.environment ?? null,
     };
-    return { ok: true, state: status.state ?? 'unknown', environment: status.environment ?? null };
   } catch (err: unknown) {
     const reason = timedOut ? 'timeout' : err instanceof Error ? err.message : String(err);
     return { ok: false, state: `unavailable (${reason})`, environment: null };
@@ -113,11 +119,6 @@ function readPluginSnapshot(loader: PluginLoader): PluginSnapshot {
   };
 }
 
-interface UpdateStatusReply {
-  installed: QamInstalledInfo;
-  update: QamUpdateStatus;
-}
-
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const variant = props.surface === 'native' ? 'native' : 'overlay';
   const context = props.context;
@@ -137,8 +138,12 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     readPluginSnapshot(props.loader),
   );
   const systemController = useMemo(
-    () => new SystemController({ api: new SystemApi(props.router) }),
-    [props.router],
+    () =>
+      new SystemController({
+        api: new SystemApi(props.router),
+        initialConnected: props.connection?.isConnected() ?? true,
+      }),
+    [props.router, props.connection],
   );
   const [systemState, setSystemState] = useState(() => systemController.getState());
   const opener = useRef<HTMLElement | null>(null);
@@ -266,25 +271,19 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, [open, props.onVisibilityChange]);
 
   useEffect(() => {
-    const onOffline = () => systemController.disconnect('offline');
-    const onOnline = () => {
-      void systemController.reconnect();
-    };
-    viewWindow?.addEventListener?.('offline', onOffline);
-    viewWindow?.addEventListener?.('online', onOnline);
-    const unsubscribe = props.subscribeConnection?.((connected) => {
+    const connection = props.connection;
+    if (!connection) return;
+    const apply = (connected: boolean) => {
       if (connected) {
-        void systemController.reconnect();
+        void systemController.setConnected(true);
       } else {
-        systemController.disconnect('offline');
+        systemController.disconnect('conexão perdida');
       }
-    });
-    return () => {
-      viewWindow?.removeEventListener?.('offline', onOffline);
-      viewWindow?.removeEventListener?.('online', onOnline);
-      unsubscribe?.();
     };
-  }, [viewWindow, systemController, props.subscribeConnection]);
+    // Align with the monitor's current state on mount or when the monitor instance changes.
+    apply(connection.isConnected());
+    return connection.subscribeConnection(apply);
+  }, [props.connection, systemController]);
 
   useEffect(() => {
     if (!open || tab !== 'system') return;
@@ -299,12 +298,16 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       activeAbort = abort;
       try {
         const cefPromise = fetchCefState(props.origin, props.getToken(), abort.signal);
-        const healthPromise = props.router.call<[], QamHealthEntry[]>('zerodeck/health').then(
-          (value) => ({ ok: true as const, value }),
-          () => ({ ok: false as const }),
-        );
+        const healthPromise = props.router
+          .call<[], unknown>('zerodeck/health')
+          .then(parsePluginHealthEntries)
+          .then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const }),
+          );
         const updatePromise = props.router
-          .call<[], UpdateStatusReply>('zerodeck/update_status')
+          .call<[], unknown>('zerodeck/update_status')
+          .then(parseUpdateStatusReply)
           .then(
             (value) => ({ ok: true as const, value }),
             () => ({ ok: false as const }),

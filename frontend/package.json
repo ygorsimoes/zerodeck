@@ -8,7 +8,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && node scripts/check-bundle.mjs",
     "build:e2e": "vite build --config vite.e2e.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "lint": "biome check .",

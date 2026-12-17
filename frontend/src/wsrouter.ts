@@ -56,6 +56,25 @@ export class IndeterminateOutcomeError extends Error {
   }
 }
 
+/**
+ * Rejection for a call that timed out locally before any frame was handed to a socket. The daemon
+ * never saw the call, so retrying is safe.
+ */
+export class LocalCallTimeoutError extends Error {
+  readonly code = 'LocalCallTimeout';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'LocalCallTimeoutError';
+  }
+}
+
+/** Observable connection state for callers that must react to real open/close transitions. */
+export interface ConnectionMonitor {
+  isConnected(): boolean;
+  subscribeConnection(listener: (connected: boolean) => void): () => void;
+}
+
 export interface CallMessage {
   type: typeof MessageType.Call;
   args: unknown[];
@@ -231,7 +250,12 @@ export interface WSRouterOptions {
   schedule?: (callback: () => void, delayMs: number) => (() => void) | undefined;
   createSocket?: (url: string) => WebSocketLike;
   /** Fetches a fresh auth token before each reconnect; the daemon issues a new one on restart. */
-  refreshAuthToken?: () => Promise<string | AuthInfo>;
+  refreshAuthToken?: (signal: AbortSignal) => Promise<string | AuthInfo>;
+  /**
+   * Rejects an auth token refresh that does not settle within this many milliseconds and retries
+   * through the reconnect backoff. Defaults to `10_000` ms (`0` disables it).
+   */
+  authTimeoutMs?: number;
   /**
    * Rejects a socket whose handshake does not open within this many milliseconds. This deadline
    * is separate from RPC call timeouts. Defaults to `10_000` ms (`0` disables it).
@@ -306,6 +330,7 @@ interface ReconnectTimer {
 
 const WS_OPEN = 1;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_ADMIN_CALL_TIMEOUT_MS = 600_000;
 const DEFAULT_MAX_PENDING_CALLS = 256;
@@ -327,9 +352,17 @@ export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'zerodeck/system/operation': 15_000,
 };
 
-export class WSRouter {
+interface ActiveAuthRefresh {
+  readonly controller: AbortController;
+  cancel: () => void;
+}
+
+export class WSRouter implements ConnectionMonitor {
   private runningCalls = new Map<number, PendingCall<unknown>>();
   private eventListeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
+  private connectionListeners = new Set<(connected: boolean) => void>();
+  private connected = false;
+  private authRefresh?: ActiveAuthRefresh;
   private ws?: WebSocketLike;
   private connection?: ConnectionAttempt;
   private reconnectTimer?: ReconnectTimer;
@@ -347,7 +380,8 @@ export class WSRouter {
   private stopped = false;
   private lastAuth: string | AuthInfo = '';
   private readonly createSocket: (url: string) => WebSocketLike;
-  private readonly refreshAuthToken?: () => Promise<string | AuthInfo>;
+  private readonly refreshAuthToken?: (signal: AbortSignal) => Promise<string | AuthInfo>;
+  private readonly authTimeoutMs: number;
   private readonly handshakeTimeoutMs: number;
   private readonly callTimeoutMs: number;
   private readonly routeTimeoutsMs: Record<string, number>;
@@ -374,6 +408,7 @@ export class WSRouter {
     this.createSocket =
       options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.refreshAuthToken = options.refreshAuthToken;
+    this.authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     this.routeTimeoutsMs = {
@@ -382,6 +417,34 @@ export class WSRouter {
     };
     this.maxPendingCalls = options.maxPendingCalls ?? DEFAULT_MAX_PENDING_CALLS;
     this.onOpen = options.onOpen;
+  }
+
+  /** Whether the router currently has an opened, active WebSocket connection. */
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  /**
+   * Subscribes to real connection state transitions. The listener is called only when the boolean
+   * changes (open, close, superseding connect or stop), never for repeated socket events.
+   */
+  subscribeConnection(listener: (connected: boolean) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private setConnected(connected: boolean): void {
+    if (this.connected === connected) return;
+    this.connected = connected;
+    for (const listener of [...this.connectionListeners]) {
+      try {
+        listener(connected);
+      } catch (err: unknown) {
+        console.error('[ZeroDeck] error in connection listener', err);
+      }
+    }
   }
 
   /**
@@ -409,6 +472,13 @@ export class WSRouter {
     this.started = false;
     this.generation += 1;
     this.cancelReconnectTimer();
+    const authRefresh = this.authRefresh;
+    this.authRefresh = undefined;
+    if (authRefresh) {
+      authRefresh.cancel();
+      authRefresh.controller.abort();
+    }
+    this.setConnected(false);
     const connection = this.connection;
     this.connection = undefined;
     this.ws = undefined;
@@ -445,6 +515,7 @@ export class WSRouter {
     if (previous) {
       this.connection = undefined;
       this.ws = undefined;
+      this.setConnected(false);
       this.clearHandshakeTimer(previous);
       if (!previous.settled) {
         previous.settled = true;
@@ -599,6 +670,7 @@ export class WSRouter {
     if (attempt.settled || this.connection !== attempt || this.ws !== socket || this.stopped) {
       return;
     }
+    this.setConnected(true);
     attempt.settled = true;
     attempt.resolve();
   }
@@ -619,6 +691,7 @@ export class WSRouter {
     if (this.connection !== attempt) return;
     this.connection = undefined;
     if (this.ws === attempt.socket) this.ws = undefined;
+    this.setConnected(false);
     this.clearHandshakeTimer(attempt);
     if (!attempt.settled) {
       attempt.settled = true;
@@ -691,12 +764,60 @@ export class WSRouter {
     }
   }
 
+  /**
+   * Runs one auth token refresh with a bounded deadline. A timeout aborts the injected signal and
+   * rejects so the caller can schedule the next backoff retry; stop() cancels it immediately and
+   * no late token can reach connect() for an obsolete generation.
+   */
+  private async refreshAuthTokenWithTimeout(): Promise<string | AuthInfo> {
+    const refresh = this.refreshAuthToken;
+    if (!refresh) throw new Error('WSRouter.start() requires the refreshAuthToken option');
+    const controller = new AbortController();
+    let cancel: (error: Error) => void = () => {};
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      cancel = reject;
+    });
+    const active: ActiveAuthRefresh = {
+      controller,
+      cancel: () => cancel(new Error('WebSocket router stopped')),
+    };
+    this.authRefresh = active;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      let timeout: Promise<never> = new Promise<never>(() => {});
+      if (this.authTimeoutMs > 0) {
+        timeout = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timer = undefined;
+            controller.abort();
+            const error = new Error(
+              `WebSocket auth token refresh timed out after ${this.authTimeoutMs}ms`,
+            );
+            error.name = 'AuthTokenTimeoutError';
+            reject(error);
+          }, this.authTimeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        });
+      }
+      let token: Promise<string | AuthInfo>;
+      try {
+        token = Promise.resolve(refresh(controller.signal));
+      } catch (err: unknown) {
+        token = Promise.reject(err);
+      }
+      return await Promise.race([token, timeout, cancelled]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (this.authRefresh === active) this.authRefresh = undefined;
+    }
+  }
+
   private async reconnect(lastAuth: string | AuthInfo, generation: number): Promise<void> {
     if (this.stopped || generation !== this.generation) return;
     let auth = lastAuth;
     if (this.refreshAuthToken) {
       try {
-        auth = await this.refreshAuthToken();
+        auth = await this.refreshAuthTokenWithTimeout();
       } catch (err: unknown) {
         if (this.stopped || generation !== this.generation) return;
         console.warn('[ZeroDeck] failed to refresh auth token, retrying', err);
@@ -768,7 +889,11 @@ export class WSRouter {
               ),
             );
           } else {
-            reject(new Error(`Call ${route} (#${id}) timed out after ${timeoutMs}ms`));
+            reject(
+              new LocalCallTimeoutError(
+                `Call ${route} (#${id}) timed out after ${timeoutMs}ms before it was sent`,
+              ),
+            );
           }
         }, timeoutMs);
         (pending.timer as unknown as { unref?: () => void }).unref?.();

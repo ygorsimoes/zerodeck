@@ -6,9 +6,10 @@ import {
 } from './cef-attempt.ts';
 import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
-import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
+import { PluginLoader } from './decky/plugin-loader.ts';
 import { renderFallback } from './fallback-banner.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { parsePluginSummaries } from './protocol/validation.ts';
 import { discoverVisibleContext } from './qam/context.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
@@ -22,6 +23,7 @@ import {
   PropertyTransaction,
   releaseOwner,
   snapshotPropertyDescriptor,
+  takeOwnershipHandoff,
   updateOwnerAttempt,
 } from './steam/ownership.ts';
 import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
@@ -41,6 +43,7 @@ declare global {
       attempt?: string;
       instance?: string;
       context?: string;
+      mount?: string;
     };
     __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
@@ -73,6 +76,19 @@ function start(): void {
   document.getElementById('zerodeck-fallback')?.remove();
   const claim = claimOwner(window, claimedMark);
   if (claim === 'foreign') {
+    const handoff = takeOwnershipHandoff(window, claimedMark);
+    if (handoff) {
+      try {
+        handoff.restore();
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] failed to roll back the bootstrap handoff', err);
+      }
+    }
+    try {
+      releaseOwner(window, claimedMark);
+    } catch {
+      // Best effort: never touch a foreign loader's artifacts.
+    }
     const message =
       'ZeroDeck detected another Decky loader on this page and will not overwrite it. Remove one of the loaders and restart Steam.';
     console.error(`[ZeroDeck] ${message}`);
@@ -80,7 +96,10 @@ function start(): void {
     return;
   }
 
-  const ownership = createOwnership(window, claimedMark);
+  // Adopt the bootstrap's single ownership transaction when present so its synthesized globals and
+  // strategy live exactly as long as this mounted instance; otherwise this is a direct load.
+  const ownership =
+    takeOwnershipHandoff(window, claimedMark) ?? createOwnership(window, claimedMark);
   let stopped = false;
   const cleanups: Array<() => void> = [];
   let qamStatus: QamStatus = defaultQamStatus;
@@ -119,6 +138,11 @@ function start(): void {
 
   if (!ownership.publish('__zerodeckTeardown', teardown)) {
     try {
+      ownership.restore();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] failed to restore owned globals', err);
+    }
+    try {
       releaseOwner(window, claimedMark);
     } catch {
       // Best effort: there is nothing else to release when teardown cannot be installed.
@@ -128,13 +152,13 @@ function start(): void {
   }
 
   try {
-    async function fetchAuthToken(): Promise<AuthInfo> {
-      const res = await fetch(`${origin}/auth/token`);
+    async function fetchAuthToken(signal?: AbortSignal): Promise<AuthInfo> {
+      const res = await fetch(`${origin}/auth/token`, { signal });
       if (!res.ok) {
         throw new Error(`auth token request failed with HTTP ${res.status}`);
       }
       const token = await res.text();
-      if (stopped || !ownership.active) {
+      if (stopped || !ownership.active || signal?.aborted) {
         // The attempt that owns this fetch was replaced; never publish its token over a newer one.
         throw new Error('this frontend instance was replaced');
       }
@@ -342,10 +366,10 @@ function start(): void {
     let refreshQueued = false;
     let refreshPending = false;
 
-    function applyInventory(read: () => Promise<PluginSummary[]>): Promise<void> {
+    function applyInventory(read: () => Promise<unknown>): Promise<void> {
       inventoryChain = inventoryChain
         .then(async () => {
-          const plugins = await read();
+          const plugins = parsePluginSummaries(await read());
           if (stopped) return;
           void loader.applyInventory(plugins);
         })
@@ -363,26 +387,30 @@ function start(): void {
         return;
       }
       refreshQueued = true;
-      void applyInventory(() => router.call<[], PluginSummary[]>('loader/get_plugins')).finally(
-        () => {
-          refreshQueued = false;
-          if (refreshPending && !stopped) {
-            refreshPending = false;
-            requestInventoryRefresh();
-          }
-        },
-      );
+      void applyInventory(() => router.call<[], unknown>('loader/get_plugins')).finally(() => {
+        refreshQueued = false;
+        if (refreshPending && !stopped) {
+          refreshPending = false;
+          requestInventoryRefresh();
+        }
+      });
     }
 
     router.addEventListener('loader/plugins_changed', (plugins) => {
-      applyInventory(async () => plugins as PluginSummary[]);
+      applyInventory(async () => plugins);
     });
+    const reloadTarget = (payload: unknown): string | undefined => {
+      if (typeof payload !== 'object' || payload === null || Array.isArray(payload))
+        return undefined;
+      const plugin = (payload as { plugin?: unknown }).plugin;
+      return typeof plugin === 'string' && plugin.length > 0 ? plugin : undefined;
+    };
     router.addEventListener('zerodeck/plugin_reloaded', (payload) => {
-      const { plugin } = payload as { plugin?: string };
+      const plugin = reloadTarget(payload);
       if (plugin) void loader.reload(plugin);
     });
     router.addEventListener('zerodeck/frontend_reloaded', (payload) => {
-      const { plugin } = payload as { plugin?: string };
+      const plugin = reloadTarget(payload);
       if (plugin) void loader.reload(plugin);
     });
 

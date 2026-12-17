@@ -6,7 +6,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import { SystemController } from '../src/qam/system/controller.ts';
 import { SystemPanel } from '../src/qam/system/panel.ts';
-import { projectSystemView, snapshotOf, systemAccess } from '../src/qam/system/state.ts';
+import {
+  isIndeterminateOperationError,
+  projectSystemView,
+  snapshotOf,
+  systemAccess,
+} from '../src/qam/system/state.ts';
 import type {
   AdminAction,
   AdminCheckResult,
@@ -14,6 +19,7 @@ import type {
   AdminPlan,
   SystemStatus,
 } from '../src/qam/system/types.ts';
+import { IndeterminateOutcomeError, LocalCallTimeoutError } from '../src/wsrouter.ts';
 
 const NOW_MS = 1_700_000_000_000;
 
@@ -127,7 +133,15 @@ function fakeApi(): FakeApi {
     calls: [],
     statusImpl: async () => baseStatus(),
     checkImpl: async () => ({
-      update: { outcome: 'up_to_date' },
+      update: {
+        schema: 1,
+        checked_at: 1_700_000_000,
+        channel: 'stable',
+        outcome: 'up_to_date',
+        available: null,
+        valid_until: 1_700_086_400,
+        failure: null,
+      },
       operation: null,
     }),
     planImpl: async () => makePlan(),
@@ -537,4 +551,196 @@ test('preparing a plan authorizes externally and applies in one serialized flow'
   assert.equal(snapshotOf(state.remote)?.plan, null);
   assert.equal(snapshotOf(state.remote)?.operation?.id, operation.id);
   assert.deepEqual(api.calls, ['status', 'plan:upgrade', 'authorize:plan-1', 'apply:plan-1']);
+});
+
+test('indeterminate classification relies on typed errors instead of message substrings', () => {
+  assert.equal(isIndeterminateOperationError(new IndeterminateOutcomeError('unknown')), true);
+  assert.equal(
+    isIndeterminateOperationError(new LocalCallTimeoutError('Call x timed out after 10ms')),
+    false,
+  );
+  const lookalike = new Error(
+    'Call x timed out after 10ms; connection dropped; cannot confirm its outcome',
+  );
+  assert.equal(isIndeterminateOperationError(lookalike), false);
+});
+
+test('a null operation lookup without matching status evidence keeps the state indeterminate', async () => {
+  const api = fakeApi();
+  const plan = makePlan({ authorized_at: 1_700_000_050 });
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+
+  api.applyImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.apply();
+  assert.equal(controller.getState().remote.kind, 'indeterminate');
+
+  api.statusImpl = async () => baseStatus({ pending_plan: null, operation: null });
+  api.operationImpl = async () => null;
+  await controller.refresh();
+
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'indeterminate');
+  const access = systemAccess(state.remote, state.busy, NOW_MS);
+  assert.equal(access.canCheck, false);
+  assert.equal(access.canPlan, false);
+  assert.equal(access.canApply, false);
+  assert.equal(access.canCancel, false);
+});
+
+test('a different operation or plan identity cannot resolve an indeterminate state', async () => {
+  const api = fakeApi();
+  const plan = makePlan({ authorized_at: 1_700_000_050 });
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+
+  api.applyImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.apply();
+
+  api.statusImpl = async () => baseStatus({ pending_plan: null, operation: null });
+  api.operationImpl = async () => makeOperation({ id: 'op-other', plan_id: plan.id });
+  await controller.refresh();
+  assert.equal(controller.getState().remote.kind, 'indeterminate');
+
+  api.operationImpl = async () => makeOperation({ id: plan.operation_id, plan_id: 'plan-other' });
+  await controller.refresh();
+  assert.equal(
+    controller.getState().remote.kind,
+    'indeterminate',
+    'a matching operation id with the wrong plan id must not resolve',
+  );
+
+  api.operationImpl = async () => makeOperation({ id: plan.operation_id, plan_id: plan.id });
+  await controller.refresh();
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'fresh');
+  assert.equal(snapshotOf(state.remote)?.operation?.id, plan.operation_id);
+});
+
+test('a null operation lookup resolves only with matching status evidence', async () => {
+  const api = fakeApi();
+  const plan = makePlan({ authorized_at: 1_700_000_050 });
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+  api.applyImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.apply();
+
+  api.operationImpl = async () => null;
+  api.statusImpl = async () =>
+    baseStatus({ pending_plan: null, operation: makeOperation({ phase: 'applying' }) });
+  await controller.refresh();
+
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'fresh');
+  assert.equal(snapshotOf(state.remote)?.operation?.id, plan.operation_id);
+});
+
+test('invalid mutation responses are treated as potentially indeterminate and reconciled', async () => {
+  const api = fakeApi();
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+
+  api.planImpl = async () => ({ id: '' }) as unknown as AdminPlan;
+  await controller.plan({ kind: 'upgrade' });
+  assert.equal(controller.getState().remote.kind, 'indeterminate');
+
+  api.statusImpl = async () => baseStatus();
+  await controller.refresh();
+  assert.equal(controller.getState().remote.kind, 'fresh');
+});
+
+test('invalid authorize and cancel responses are reconciled as indeterminate', async () => {
+  const api = fakeApi();
+  const plan = makePlan();
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+
+  api.authorizeImpl = async () => makePlan({ id: 'other-plan', operation_id: plan.operation_id });
+  await controller.authorize();
+  assert.equal(controller.getState().remote.kind, 'indeterminate');
+
+  api.operationImpl = async () => null;
+  await controller.refresh();
+  assert.equal(controller.getState().remote.kind, 'fresh');
+
+  api.cancelImpl = async () => ({ cancelled: 'yes' }) as unknown as { cancelled: boolean };
+  await controller.cancel();
+  assert.equal(controller.getState().remote.kind, 'indeterminate');
+});
+
+test('invalid apply result identity is rejected and marked indeterminate', async () => {
+  for (const invalid of [
+    makeOperation({ id: 'op-other', plan_id: 'plan-1' }),
+    makeOperation({ id: 'op-1', plan_id: 'plan-other' }),
+  ]) {
+    const api = fakeApi();
+    const plan = makePlan({ authorized_at: 1_700_000_050 });
+    api.statusImpl = async () => baseStatus({ pending_plan: plan });
+    const controller = new SystemController({ api, now: () => NOW_MS });
+    await controller.refresh();
+    api.applyImpl = async () => invalid;
+
+    await controller.apply();
+    const state = controller.getState();
+    assert.equal(state.remote.kind, 'indeterminate');
+    assert.equal(snapshotOf(state.remote)?.plan?.id, plan.id);
+    assert.equal(state.operationId, plan.operation_id);
+  }
+});
+
+test('refresh reuses an in-flight reconciliation and reconcile waits for an in-flight poll', async () => {
+  const api = fakeApi();
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  const reconcileDeferred = deferred<SystemStatus>();
+  api.statusImpl = () => reconcileDeferred.promise;
+  const reconcile = controller.reconcile();
+  const refresh = controller.refresh();
+  assert.equal(refresh, reconcile, 'polling refresh must reuse the in-flight reconciliation');
+  assert.equal(api.calls.filter((call) => call === 'status').length, 1);
+  reconcileDeferred.resolve(baseStatus());
+  await Promise.all([reconcile, refresh]);
+  assert.equal(api.calls.filter((call) => call === 'status').length, 1);
+  assert.equal(controller.getState().remote.kind, 'fresh');
+
+  const secondApi = fakeApi();
+  const second = new SystemController({ api: secondApi, now: () => NOW_MS });
+  const pollDeferred = deferred<SystemStatus>();
+  secondApi.statusImpl = () => pollDeferred.promise;
+  const poll = second.refresh();
+  assert.equal(secondApi.calls.filter((call) => call === 'status').length, 1);
+
+  const reconcileDeferred2 = deferred<SystemStatus>();
+  let secondStatusStarted = false;
+  secondApi.statusImpl = () => {
+    secondStatusStarted = true;
+    return reconcileDeferred2.promise;
+  };
+  const inReconcile = second.reconcile();
+  assert.equal(secondStatusStarted, false, 'reconcile must not overlap the in-flight poll');
+
+  pollDeferred.resolve(baseStatus({ installed: { version: '0.1.6', build_id: 'stale-build' } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(secondStatusStarted, true);
+  assert.equal(
+    snapshotOf(second.getState().remote)?.status.installed?.version,
+    undefined,
+    'the stale poll reply must be discarded',
+  );
+
+  reconcileDeferred2.resolve(
+    baseStatus({ installed: { version: '0.1.8', build_id: 'fresh-build' } }),
+  );
+  await inReconcile;
+  await poll;
+  assert.equal(snapshotOf(second.getState().remote)?.status.installed?.version, '0.1.8');
 });

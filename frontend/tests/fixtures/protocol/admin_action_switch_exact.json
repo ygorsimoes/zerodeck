@@ -1,0 +1,7 @@
+{
+  "kind": "switch",
+  "target": {
+    "kind": "exact_version",
+    "version": "v0.1.8"
+  }
+}

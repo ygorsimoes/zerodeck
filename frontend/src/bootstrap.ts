@@ -3,10 +3,13 @@ import { reportBootstrap } from './cef-report.ts';
 import { validateSteamGlobals } from './steam/contract.ts';
 import {
   claimOwner,
+  clearOwnershipHandoff,
   createMountId,
   createOwnership,
   type OwnerMark,
+  offerOwnershipHandoff,
   releaseOwner,
+  rollbackPendingOwnershipHandoff,
 } from './steam/ownership.ts';
 import { installSteamGlobalsWithEsm, type SteamGlobalsInstallResult } from './steam-globals.ts';
 
@@ -15,6 +18,7 @@ interface BootstrapState {
   attempt?: string;
   instance?: string;
   context?: string;
+  mount?: string;
 }
 
 const scope = globalThis as {
@@ -46,14 +50,14 @@ function currentAttemptMatches(): boolean {
  * the URL so a late module can compare itself with the page's current attempt instead of adopting
  * newer globals.
  */
-function loadModule(name: string, tag: string, mount?: string): void {
+function loadModule(name: string, tag: string, mount?: string): HTMLScriptElement {
   const url = new URL(name, base);
   if (attempt) {
     url.searchParams.set('cef_attempt', attempt);
     url.searchParams.set('cef_instance', injected.instance ?? '');
     url.searchParams.set('cef_context', injected.context ?? '');
-    if (mount) url.searchParams.set('cef_mount', mount);
   }
+  if (mount) url.searchParams.set('cef_mount', mount);
   const previous = document.querySelector(`script[data-zerodeck-module="${tag}"]`);
   previous?.remove();
   const script = document.createElement('script');
@@ -61,6 +65,7 @@ function loadModule(name: string, tag: string, mount?: string): void {
   script.dataset.zerodeckModule = tag;
   script.src = url.href;
   document.documentElement.appendChild(script);
+  return script;
 }
 
 /** Updates only the bootstrap state this script owns; a retry may already have replaced it. */
@@ -71,7 +76,7 @@ function setStatus(status: BootstrapState['status']): void {
 }
 
 /** Shows the dependency-free fallback banner and lets the page record the failure. */
-function fail(reason: string, strategy: string): void {
+function fail(reason: string, strategy: string, mount?: string): void {
   setStatus('failed');
   const message = `ZeroDeck could not start the plugin loader: ${reason}.`;
   console.error(`[ZeroDeck] ${message}`);
@@ -82,7 +87,7 @@ function fail(reason: string, strategy: string): void {
       }),
     );
   }
-  if (typeof document !== 'undefined') loadModule('fallback.js', 'fallback');
+  if (typeof document !== 'undefined') loadModule('fallback.js', 'fallback', mount);
 }
 
 // The injected page bootstrap reuses only an active mount, so this module runs once per attempt.
@@ -96,16 +101,25 @@ async function boot(): Promise<void> {
     attempt: injected.attempt ?? '',
     mount: createMountId(),
   };
+  // An earlier bootstrap that never handed authority to index must not leak its synthesized
+  // globals into this mount as if Steam had provided them.
+  rollbackPendingOwnershipHandoff(scope);
   const claim = claimOwner(scope, mark);
   if (claim === 'foreign') {
     // No Steam or loader global is published before the ownership check succeeds.
-    fail('another Decky loader is active on this page', 'foreign');
+    fail('another Decky loader is active on this page', 'foreign', mark.mount);
     return;
   }
+  if (state && scope.__zerodeckBootstrap === state) state.mount = mark.mount;
   const ownership = createOwnership(scope, mark);
 
   let installed: SteamGlobalsInstallResult | undefined;
   const abandon = (): void => {
+    try {
+      clearOwnershipHandoff(scope, mark);
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] failed to clear the bootstrap handoff', err);
+    }
     try {
       installed?.rollback?.();
     } catch (err: unknown) {
@@ -134,6 +148,7 @@ async function boot(): Promise<void> {
       {
         signal: controller.signal,
         isCurrent: currentAttemptMatches,
+        publisher: ownership,
       },
     );
     if (!currentAttemptMatches()) {
@@ -143,20 +158,38 @@ async function boot(): Promise<void> {
 
     const validation = installed.ok ? validateSteamGlobals(globalThis) : undefined;
     if (installed.ok && validation?.ok) {
-      if (!ownership.publish('__zerodeckSteamStrategy', installed.strategy)) {
+      const strategy = installed.strategy;
+      if (!ownership.publish('__zerodeckSteamStrategy', strategy)) {
         abandon();
-        if (currentAttemptMatches()) fail('loader ownership changed during startup', 'unknown');
+        if (currentAttemptMatches()) {
+          fail('loader ownership changed during startup', 'unknown', mark.mount);
+        }
+        return;
+      }
+      // Hand the exact ownership transaction to index before loading it; `index.js` either takes
+      // over the lifecycle or rolls it back when it fails.
+      if (!offerOwnershipHandoff(scope, ownership)) {
+        abandon();
+        if (currentAttemptMatches()) {
+          fail('loader ownership handoff failed during startup', 'unknown', mark.mount);
+        }
         return;
       }
       setStatus('loading');
       // The panel confirms `ready` only after React commits; this report explains the runtime first.
-      void reportBootstrap(base, injected, { outcome: 'ready', strategy: installed.strategy });
+      void reportBootstrap(base, injected, { outcome: 'ready', strategy });
       try {
-        loadModule('index.js', 'index', mark.mount);
+        const script = loadModule('index.js', 'index', mark.mount);
+        script.addEventListener?.('error', () => {
+          abandon();
+          if (currentAttemptMatches()) {
+            fail('frontend index module failed to load', strategy, mark.mount);
+          }
+        });
       } catch (err: unknown) {
         abandon();
         if (currentAttemptMatches()) {
-          fail(err instanceof Error ? err.message : String(err), installed.strategy);
+          fail(err instanceof Error ? err.message : String(err), strategy, mark.mount);
         }
       }
       return;
@@ -184,11 +217,11 @@ async function boot(): Promise<void> {
         reason,
       });
     }
-    fail(reason, strategy);
+    fail(reason, strategy, mark.mount);
   } catch (err: unknown) {
     abandon();
     if (currentAttemptMatches()) {
-      fail(err instanceof Error ? err.message : String(err), 'unknown');
+      fail(err instanceof Error ? err.message : String(err), 'unknown', mark.mount);
     }
   } finally {
     events?.removeEventListener('zerodeck:bootstrap-retry', onRetry);

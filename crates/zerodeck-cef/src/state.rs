@@ -7,97 +7,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{CdpTabDescriptor, CefError, is_gamepadui_tab, is_loopback_ws_url};
+
+pub use zerodeck_protocol::{CefClientStatus, CefFailure, CefStatus};
 use zerodeck_protocol::{QamPhase, QamStatus, QamSurface};
-
-/// Public snapshot of the Steam integration, independent from daemon health.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CefStatus {
-    /// Machine phase: `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,
-    /// `backoff`, `safe_mode`, or `disabled`.
-    pub state: String,
-    /// Most recent reason for the current phase, when one exists.
-    pub reason: Option<String>,
-    /// Stable machine-readable category for `reason`, so clients never parse the message.
-    ///
-    /// Missing on responses from older daemons; consumers must treat absence as `unknown`.
-    #[serde(default)]
-    pub reason_code: Option<String>,
-    /// Identifier of the injection attempt the frontend must confirm, when one is outstanding.
-    pub attempt: Option<String>,
-    /// CEF target id of the current attempt.
-    pub context: Option<String>,
-    /// Whether the injected frontend confirmed that the Quick Access Menu is mounted.
-    pub qam_ready: bool,
-    /// Structured lifecycle reported by the injected frontend.
-    #[serde(default)]
-    pub qam: QamStatus,
-    /// Failures still inside the rolling failure window.
-    pub consecutive_failures: usize,
-    /// Milliseconds until the next automatic attempt while in `backoff`.
-    pub retry_in_ms: Option<u64>,
-    /// What the injected bootstrap reported about the page runtime.
-    #[serde(default)]
-    pub client: CefClientStatus,
-    /// Structured last failure, preserved separately from the `safe_mode` reason text.
-    #[serde(default)]
-    pub last_failure: Option<CefFailure>,
-}
-
-/// Bounded, machine-readable failure kept for diagnosis and persisted across a restart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CefFailure {
-    /// Stable reason code for the failure (`bootstrap_failed`, `attach_failed`, ...).
-    pub code: String,
-    /// Sanitized, bounded explanation.
-    pub reason: Option<String>,
-    /// Failures inside the rolling window when this one was recorded.
-    pub count: usize,
-    /// Unix timestamp, for operator context only.
-    pub at: u64,
-}
-
-/// Runtime capability reported by the injected page bootstrap.
-///
-/// An incompatible client is a stable property of that Steam page, not a loader crash: it is kept
-/// apart from the failure budget so the panel is not hidden behind safe mode while waiting for a
-/// client update that finally exposes the React runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CefClientStatus {
-    /// `unknown`, `ready` or `incompatible`.
-    pub runtime: String,
-    /// Bootstrap strategy: `globals`, `webpack`, `esm` or `unknown`.
-    pub strategy: Option<String>,
-    /// Bounded explanation when the runtime cannot start the loader.
-    pub reason: Option<String>,
-}
-
-impl Default for CefClientStatus {
-    fn default() -> Self {
-        Self {
-            runtime: "unknown".to_owned(),
-            strategy: None,
-            reason: None,
-        }
-    }
-}
-
-impl CefClientStatus {
-    fn incompatible(report: &BootstrapReport) -> Self {
-        Self {
-            runtime: "incompatible".to_owned(),
-            strategy: bounded(report.strategy.clone()),
-            reason: bounded(report.reason.clone()),
-        }
-    }
-
-    fn ready(report: &BootstrapReport) -> Self {
-        Self {
-            runtime: "ready".to_owned(),
-            strategy: bounded(report.strategy.clone()),
-            reason: None,
-        }
-    }
-}
 
 /// Outcome the injected bootstrap reports for one injection attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +45,22 @@ pub struct BootstrapReport {
 /// Caps diagnostic text so a page cannot grow the supervisor state or logs without bound.
 fn bounded(value: Option<String>) -> Option<String> {
     value.map(|value| value.chars().take(200).collect())
+}
+
+fn client_incompatible(report: &BootstrapReport) -> CefClientStatus {
+    CefClientStatus {
+        runtime: "incompatible".to_owned(),
+        strategy: bounded(report.strategy.clone()),
+        reason: bounded(report.reason.clone()),
+    }
+}
+
+fn client_ready(report: &BootstrapReport) -> CefClientStatus {
+    CefClientStatus {
+        runtime: "ready".to_owned(),
+        strategy: bounded(report.strategy.clone()),
+        reason: None,
+    }
 }
 
 fn normalize_qam(mut qam: QamStatus) -> QamStatus {
@@ -437,14 +365,14 @@ impl CefMachine {
             Phase::Active => {
                 // A confirmation already proved the page healthy; only a `ready` repeat is useful.
                 if report.outcome == BootstrapOutcome::Ready && self.client.runtime != "ready" {
-                    self.client = CefClientStatus::ready(report);
+                    self.client = client_ready(report);
                 }
                 return Ok(());
             }
             Phase::Incompatible => {
                 // Duplicated incompatible reports from the same page are idempotent.
                 if report.outcome == BootstrapOutcome::Incompatible
-                    && self.client == CefClientStatus::incompatible(report)
+                    && self.client == client_incompatible(report)
                 {
                     return Ok(());
                 }
@@ -456,10 +384,10 @@ impl CefMachine {
 
         match report.outcome {
             BootstrapOutcome::Ready => {
-                self.client = CefClientStatus::ready(report);
+                self.client = client_ready(report);
             }
             BootstrapOutcome::Incompatible => {
-                self.client = CefClientStatus::incompatible(report);
+                self.client = client_incompatible(report);
                 self.phase = Phase::Incompatible;
                 self.reason = None;
                 self.reason_code = Some(CefReasonCode::RuntimeIncompatible);

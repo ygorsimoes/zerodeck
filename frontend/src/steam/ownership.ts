@@ -139,9 +139,10 @@ function writeOwnerMark(scope: object, mark: OwnerMark): boolean {
 /** Claims the marker, reporting whether it was free, owned by an older instance or foreign. */
 export function claimOwner(scope: object, mark: OwnerMark): OwnerClaim {
   const target = scope as Record<string, unknown>;
+  // Explicit third-party loader artifacts always win, even when a stale ZeroDeck marker was left
+  // behind. Checking them first preserves the external backend/globals instead of overwriting them.
+  if (hasForeignLoader(target)) return 'foreign';
   const existing = readPropertyValue(scope, OWNER_KEY);
-  // Check our marker before the globals: a previous ZeroDeck mount also published `DeckyBackend`,
-  // `DFL`, the API bridge and `deckyAuthToken`, and those must not be mistaken for a foreign loader.
   if (existing.present && existing.value !== undefined) {
     if (!isOwnerMark(existing.value)) return 'foreign';
     if (sameMark(existing.value, mark)) return 'owned';
@@ -153,7 +154,6 @@ export function claimOwner(scope: object, mark: OwnerMark): OwnerClaim {
     // teardown cannot remove the new marker.
     return writeOwnerMark(scope, mark) ? 'stale' : 'foreign';
   }
-  if (hasForeignLoader(target)) return 'foreign';
   return writeOwnerMark(scope, mark) ? 'owned' : 'foreign';
 }
 
@@ -534,4 +534,87 @@ export function createOwnership(scope: object, mark: OwnerMark): Ownership {
       return transaction.owns(key);
     },
   };
+}
+
+const HANDOFF_KEY = '__zerodeckBootstrapHandoff';
+
+interface OwnershipHandoffRecord {
+  mark: OwnerMark;
+  ownership: Ownership;
+}
+
+function readHandoff(scope: object): OwnershipHandoffRecord | undefined {
+  const value = readPropertyValue(scope, HANDOFF_KEY);
+  if (!value.present || value.value === null || typeof value.value !== 'object') return undefined;
+  const record = value.value as { mark?: unknown; ownership?: unknown };
+  if (!isOwnerMark(record.mark)) return undefined;
+  const ownership = record.ownership as Partial<Ownership> | null | undefined;
+  if (
+    !ownership ||
+    typeof ownership !== 'object' ||
+    typeof ownership.publish !== 'function' ||
+    typeof ownership.restore !== 'function' ||
+    typeof ownership.restoreKey !== 'function'
+  ) {
+    return undefined;
+  }
+  return { mark: record.mark, ownership: ownership as Ownership };
+}
+
+function deleteHandoff(scope: object): void {
+  try {
+    Reflect.deleteProperty(scope, HANDOFF_KEY);
+  } catch {
+    // A restricted global cannot clear the handoff; teardown must still not throw.
+  }
+}
+
+/**
+ * Publishes the bootstrap's ownership transaction so `index.js` can adopt the exact same authority
+ * instead of creating a second, independent transaction for the synthesized globals and strategy.
+ */
+export function offerOwnershipHandoff(scope: object, ownership: Ownership): boolean {
+  try {
+    Object.defineProperty(scope, HANDOFF_KEY, {
+      value: { mark: ownership.mark, ownership } satisfies OwnershipHandoffRecord,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Takes the offered ownership when it belongs to `mark`, removing the handoff slot. */
+export function takeOwnershipHandoff(scope: object, mark: OwnerMark): Ownership | undefined {
+  const record = readHandoff(scope);
+  if (!record || !sameMark(record.mark, mark)) return undefined;
+  deleteHandoff(scope);
+  return record.ownership;
+}
+
+/** Removes a handoff left by this exact mount without disturbing another attempt's handoff. */
+export function clearOwnershipHandoff(scope: object, mark: OwnerMark): void {
+  const record = readHandoff(scope);
+  if (record && sameMark(record.mark, mark)) deleteHandoff(scope);
+}
+
+/**
+ * Rolls back a bootstrap published by an earlier attempt that never handed authority to `index.js`.
+ * Called before claiming a new mount so stale synthesized globals are not mistaken for borrowed ones.
+ */
+export function rollbackPendingOwnershipHandoff(scope: object): void {
+  const existing = readPropertyValue(scope, HANDOFF_KEY);
+  if (!existing.present || existing.value === undefined) return;
+  const record = readHandoff(scope);
+  if (record) {
+    try {
+      record.ownership.restore();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] failed to roll back an earlier bootstrap handoff', err);
+    }
+  }
+  deleteHandoff(scope);
 }

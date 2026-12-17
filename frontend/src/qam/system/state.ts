@@ -1,3 +1,4 @@
+import { IndeterminateOutcomeError } from '../../wsrouter.ts';
 import {
   type AdminAuthorization,
   type AdminCheckResult,
@@ -283,18 +284,13 @@ export function describeSystemErrorString(err: unknown): string {
  * the affected operation has been reconciled.
  */
 export function isIndeterminateOperationError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === 'IndeterminateOutcomeError' || err.name.includes('Indeterminate')) {
-    return true;
-  }
-  const maybeCode = (err as { code?: unknown }).code;
-  if (maybeCode === 'IndeterminateCallOutcome') return true;
-  const message = err.message.toLowerCase();
-  return (
-    message.includes('cannot confirm its outcome') ||
-    message.includes('connection dropped') ||
-    message.includes('timed out after')
-  );
+  if (err instanceof IndeterminateOutcomeError) return true;
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as { code?: unknown; name?: unknown };
+  if (candidate.code === 'IndeterminateCallOutcome') return true;
+  // Legacy cross-realm/serialized errors that cannot preserve the class prototype but keep the
+  // exact typed name. Never infer from free-form message text.
+  return candidate.name === 'IndeterminateOutcomeError';
 }
 
 export function isAdminCheckResult(value: unknown): value is AdminCheckResult {

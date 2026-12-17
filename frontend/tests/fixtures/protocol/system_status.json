@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "installed": {
+    "version": "0.1.7",
+    "build_id": "build-a",
+    "channel": "stable",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "selected_channel": "stable",
+  "available": {
+    "version": "0.2.0",
+    "channel": "stable",
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "host_digest": null,
+    "preview": null
+  },
+  "rollback_available": true,
+  "pinned": false,
+  "preview": {
+    "pr": 123,
+    "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "scope": "managed"
+  },
+  "operation": {
+    "schema": 1,
+    "id": "0b3a8e11-2c44-4f72-b0f8-62d8f8a9c111",
+    "plan_id": "7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4",
+    "action": {
+      "kind": "upgrade",
+      "channel": "stable"
+    },
+    "phase": "succeeded",
+    "progress": 100,
+    "message": "activated",
+    "started_at": 1700000020,
+    "finished_at": 1700000045,
+    "error": null
+  },
+  "pending_plan": {
+    "schema": 1,
+    "id": "7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4",
+    "operation_id": "0b3a8e11-2c44-4f72-b0f8-62d8f8a9c111",
+    "action": {
+      "kind": "switch",
+      "target": {
+        "kind": "preview",
+        "pr": 123,
+        "full": true
+      }
+    },
+    "from": {
+      "version": "0.1.7",
+      "build_id": "build-a",
+      "channel": "stable",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "target": {
+      "version": "0.2.0-preview.1",
+      "channel": "stable",
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "host_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "preview": {
+        "pr": 123,
+        "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "scope": "full"
+      }
+    },
+    "source_generation": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "source_anchor": "1111111111111111111111111111111111111111111111111111111111111111",
+    "authorization": "cli-only",
+    "created_at": 1700000000,
+    "expires_at": 1700000300,
+    "authorized_at": 1700000010,
+    "consumed": false
+  },
+  "qam": {
+    "surface": "native",
+    "phase": "ready",
+    "registered": true,
+    "mounted": true,
+    "visible": true,
+    "reason": "qam open"
+  },
+  "admin_authorization": "polkit",
+  "capabilities": [
+    "qam-status-v2",
+    "qam-admin-v1"
+  ]
+}

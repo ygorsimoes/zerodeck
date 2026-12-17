@@ -194,6 +194,7 @@ export class QamHost {
         loader: this.options.loader,
         origin: this.options.origin,
         getToken: this.options.getToken,
+        connection: this.options.router,
         onReady: () => {
           const active = this.activeSurface;
           if (!active || active.id !== surfaceId) return;

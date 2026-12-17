@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 /// `SteamOS` release data read from `os-release`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct SteamOsRelease {
     /// `ID` from `os-release` (`steamos` on a stock Deck).
     pub id: String,
@@ -27,6 +29,7 @@ pub struct SteamOsRelease {
 /// its own state instead of being inferred from a refused connection: Steam may be stopped, starting,
 /// or using a different client root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum CefMarkerState {
     /// The marker exists under a detected Steam root as a regular file.
@@ -46,6 +49,8 @@ pub enum CefMarkerState {
 /// and a preview OS can run a stable client. The loader reports both instead of inferring one from
 /// the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct SteamEnvironment {
     /// `SteamOS` (or the host distribution) release, when readable.
     pub os: Option<SteamOsRelease>,

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Which surface currently owns the panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum QamSurface {
     /// No surface is mounted.
@@ -20,6 +21,7 @@ pub enum QamSurface {
 
 /// Startup lifecycle of the QAM integration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum QamPhase {
     /// The integration is waiting for Steam or a renderer.
@@ -37,6 +39,8 @@ pub enum QamPhase {
 
 /// Structured readiness reported by the injected frontend.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct QamStatus {
     /// Active surface.
     #[serde(default)]

@@ -1,16 +1,31 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { SystemApi } from '../src/qam/system/api.ts';
 
+function fixture(name: string): unknown {
+  const raw = readFileSync(new URL(`./fixtures/protocol/${name}`, import.meta.url), 'utf8');
+  return JSON.parse(raw);
+}
+
 function fakeRouter() {
   const calls: Array<{ route: string; args: unknown[] }> = [];
+  const responses: Record<string, unknown> = {
+    'zerodeck/system/status': fixture('system_status.json'),
+    'zerodeck/system/check': fixture('admin_check_result.json'),
+    'zerodeck/system/plan': fixture('admin_plan.json'),
+    'zerodeck/system/authorize': fixture('admin_plan.json'),
+    'zerodeck/system/apply': fixture('admin_operation.json'),
+    'zerodeck/system/operation': fixture('admin_operation.json'),
+    'zerodeck/system/cancel': fixture('cancel_result.json'),
+  };
   const call = async <Args extends unknown[] = [], Return = void>(
     route: string,
     ...args: Args
   ): Promise<Return> => {
     calls.push({ route, args });
-    return {} as Return;
+    return responses[route] as Return;
   };
   return { calls, call };
 }

@@ -30,6 +30,7 @@ function element(): FakeElement {
 
 interface Harness {
   host: QamHost;
+  router: unknown;
   appended: FakeElement[];
   listeners: Map<string, () => void>;
   renders: unknown[];
@@ -88,8 +89,12 @@ function harness(options: {
     },
   };
 
+  const router = {
+    isConnected: () => false,
+    subscribeConnection: () => () => {},
+  };
   const host = new QamHost({
-    router: {} as never,
+    router: router as never,
     loader: {} as never,
     origin: 'http://127.0.0.1:1337',
     getToken: () => undefined,
@@ -101,6 +106,7 @@ function harness(options: {
   });
   return {
     host,
+    router,
     appended,
     listeners,
     renders,
@@ -129,8 +135,12 @@ test('without a visible context the host never reports ready or appends a contai
   const h = harness({ context: null });
   let ready = false;
   h.host.unmount();
+  const router = {
+    isConnected: () => false,
+    subscribeConnection: () => () => {},
+  };
   const host = new QamHost({
-    router: {} as never,
+    router: router as never,
     loader: {} as never,
     origin: 'http://127.0.0.1:1337',
     getToken: () => undefined,
@@ -156,6 +166,13 @@ test('mount appends the host to the resolved document and adds one key listener'
   assert.equal(h.appended[0]?.id, 'zerodeck-qam-host');
   assert.equal(h.listeners.size, 1);
   assert.equal(h.renders.length, 1);
+});
+
+test('mount passes the router connection monitor to the panel', () => {
+  const h = harness({});
+  assert.equal(h.host.mount(), true);
+  assert.equal(panelProps(h.renders[0]).connection, h.router);
+  h.host.unmount();
 });
 
 test('a resolved native renderer is mounted as the native surface', () => {
@@ -214,6 +231,7 @@ test('unmount releases the listener and the host', () => {
 });
 
 interface PanelProps {
+  connection?: unknown;
   onReady?: () => void;
   onUnmounted?: () => void;
   onVisibilityChange?: (open: boolean) => void;

@@ -168,15 +168,11 @@ async fn handle_cef_status(State(state): State<AppState>) -> Response {
             })
             .await
             .ok();
-            let mut status = serde_json::to_value(supervisor_status)
-                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-            if let Some(environment) = environment
-                && let Ok(environment) = serde_json::to_value(environment)
-                && let Some(object) = status.as_object_mut()
-            {
-                object.insert("environment".to_owned(), environment);
-            }
-            Json(status).into_response()
+            Json(zerodeck_protocol::CefStatusReply {
+                status: supervisor_status,
+                environment,
+            })
+            .into_response()
         }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,

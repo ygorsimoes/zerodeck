@@ -5,8 +5,13 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use zerodeck_cef::{CefConfirmation, CefError};
-use zerodeck_core::{CoreError, PluginManager, PluginSummary};
-use zerodeck_protocol::{WsCallPayload, WsServerMessage};
+use zerodeck_core::{CoreError, PluginManager, PluginSummary as CorePluginSummary};
+use zerodeck_plugin_host::PluginState as HostPluginState;
+use zerodeck_protocol::{
+    InstalledInfo, PluginHealthEntry, PluginState, PluginSummary, UpdateCheckReport,
+    UpdateNeverOutcome, UpdateStatusNever, UpdateStatusReply, UpdateStatusUnreadable,
+    UpdateUnreadableOutcome, WsCallPayload, WsServerMessage,
+};
 
 use crate::state::AppState;
 use crate::state::PluginBackend;
@@ -82,42 +87,59 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
     }
 }
 
-pub(crate) fn serialize_plugin_summaries(plugins: &[PluginSummary]) -> Value {
-    Value::Array(
-        plugins
-            .iter()
-            .map(|p| {
-                json!({
-                    "name": p.name,
-                    "version": p.version,
-                    "load_type": p.load_type,
-                    "disabled": p.disabled,
-                    "passive": p.passive,
-                    "state": format!("{:?}", p.state),
-                    "failure_reason": p.failure_reason,
-                    "revision": p.revision,
-                })
-            })
-            .collect(),
-    )
+const fn wire_plugin_state(state: HostPluginState) -> PluginState {
+    match state {
+        HostPluginState::Stopped => PluginState::Stopped,
+        HostPluginState::Starting => PluginState::Starting,
+        HostPluginState::Running => PluginState::Running,
+        HostPluginState::BackingOff => PluginState::BackingOff,
+        HostPluginState::Failed => PluginState::Failed,
+        HostPluginState::Stopping => PluginState::Stopping,
+    }
+}
+
+fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
+    PluginSummary {
+        name: plugin.name.clone(),
+        version: plugin.version.clone(),
+        load_type: plugin.load_type,
+        disabled: plugin.disabled,
+        passive: plugin.passive,
+        state: wire_plugin_state(plugin.state),
+        failure_reason: plugin.failure_reason.clone(),
+        revision: plugin.revision.clone(),
+    }
+}
+
+fn static_plugin_summary_dto(plugin: &zerodeck_core::DiscoveredPlugin) -> PluginSummary {
+    PluginSummary {
+        name: plugin.manifest.name.clone(),
+        version: plugin
+            .package
+            .as_ref()
+            .and_then(|package| package.version.clone()),
+        load_type: plugin.load_type,
+        disabled: false,
+        passive: plugin.passive,
+        // Static mode has no live supervisor: the plugin is not running.
+        state: PluginState::Stopped,
+        failure_reason: None,
+        revision: plugin.revision.clone(),
+    }
+}
+
+pub(crate) fn serialize_plugin_summaries(plugins: &[CorePluginSummary]) -> Value {
+    let summaries: Vec<PluginSummary> = plugins.iter().map(plugin_summary_dto).collect();
+    serde_json::to_value(summaries).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
 fn serialize_plugins_list(state: &AppState) -> Value {
     match state.backend() {
-        PluginBackend::Static(plugins) => Value::Array(
-            plugins
-                .iter()
-                .map(|p| {
-                    json!({
-                        "name": p.manifest.name,
-                        "version": p.package.as_ref().and_then(|pkg| pkg.version.as_deref()),
-                        "load_type": p.load_type,
-                        "disabled": false,
-                        "revision": p.revision,
-                    })
-                })
-                .collect(),
-        ),
+        PluginBackend::Static(plugins) => {
+            let summaries: Vec<PluginSummary> =
+                plugins.iter().map(static_plugin_summary_dto).collect();
+            serde_json::to_value(summaries).unwrap_or_else(|_| Value::Array(Vec::new()))
+        }
         PluginBackend::Live(manager) => serialize_plugin_summaries(&manager.list_plugins()),
     }
 }
@@ -293,23 +315,23 @@ fn dispatch_health(state: &AppState, call: &WsCallPayload) -> WsServerMessage {
     };
     let resources: std::collections::HashMap<_, _> =
         manager.worker_resources().into_iter().collect();
-    let entries = manager
+    let entries: Vec<PluginHealthEntry> = manager
         .list_plugins()
         .into_iter()
         .map(|plugin| {
             let sample = resources.get(&plugin.name);
-            json!({
-                "name": plugin.name,
-                "state": format!("{:?}", plugin.state),
-                "pid": sample.map(|sample| sample.pid),
-                "rss_bytes": sample.and_then(|sample| sample.rss_bytes),
-                "cpu_seconds": sample.and_then(|sample| sample.cpu_seconds),
-            })
+            PluginHealthEntry {
+                name: plugin.name,
+                state: wire_plugin_state(plugin.state),
+                pid: sample.map(|sample| sample.pid),
+                rss_bytes: sample.and_then(|sample| sample.rss_bytes),
+                cpu_seconds: sample.and_then(|sample| sample.cpu_seconds),
+            }
         })
         .collect();
     WsServerMessage::Reply {
         id: call.id,
-        result: Value::Array(entries),
+        result: serde_json::to_value(entries).unwrap_or_else(|_| Value::Array(Vec::new())),
     }
 }
 
@@ -325,23 +347,28 @@ async fn dispatch_update_status(state: &AppState, call: &WsCallPayload) -> WsSer
     )
     .await
     {
-        crate::UpdateCheckRead::Missing => json!({ "outcome": "never" }),
-        crate::UpdateCheckRead::Unreadable => json!({ "outcome": "unreadable" }),
-        crate::UpdateCheckRead::Present(status) => {
-            serde_json::to_value(status).unwrap_or_else(|_| json!({ "outcome": "unreadable" }))
+        crate::UpdateCheckRead::Missing => UpdateCheckReport::Never(UpdateStatusNever {
+            outcome: UpdateNeverOutcome::Never,
+        }),
+        crate::UpdateCheckRead::Unreadable => {
+            UpdateCheckReport::Unreadable(UpdateStatusUnreadable {
+                outcome: UpdateUnreadableOutcome::Unreadable,
+            })
         }
+        crate::UpdateCheckRead::Present(status) => UpdateCheckReport::Checked(status),
+    };
+    let reply = UpdateStatusReply {
+        installed: InstalledInfo {
+            version: config.version.clone(),
+            build_id: config.build_id.clone(),
+            safe_mode: config.safe_mode,
+            python_host_ready: config.python_host_ready,
+        },
+        update,
     };
     WsServerMessage::Reply {
         id: call.id,
-        result: json!({
-            "installed": {
-                "version": config.version,
-                "build_id": config.build_id,
-                "safe_mode": config.safe_mode,
-                "python_host_ready": config.python_host_ready,
-            },
-            "update": update,
-        }),
+        result: serde_json::to_value(reply).unwrap_or(Value::Null),
     }
 }
 
@@ -465,11 +492,11 @@ pub(crate) fn reply_done(id: u64, result: Result<(), CoreError>) -> WsServerMess
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use zerodeck_core::CoreError;
+    use zerodeck_core::{CoreError, DiscoveredPlugin};
     use zerodeck_plugin_host::HostError;
-    use zerodeck_protocol::WsServerMessage;
+    use zerodeck_protocol::{PluginLoadType, PluginManifest, PluginState, WsServerMessage};
 
-    use super::{is_replay_safe, reply, reply_done};
+    use super::{is_replay_safe, reply, reply_done, static_plugin_summary_dto};
 
     #[test]
     fn replay_safety_is_an_explicit_read_only_allowlist() {
@@ -498,6 +525,55 @@ mod tests {
         ] {
             assert!(!is_replay_safe(route), "{route} must not be replay-safe");
         }
+    }
+
+    #[test]
+    fn static_plugin_summaries_use_full_defaults_and_never_claim_running() {
+        let plugin = DiscoveredPlugin {
+            directory: "Demo".to_owned(),
+            manifest: PluginManifest {
+                name: "Demo".to_owned(),
+                author: "Alice".to_owned(),
+                flags: Vec::new(),
+                api_version: 0,
+                backend: None,
+            },
+            package: Some(zerodeck_protocol::PackageManifest {
+                version: Some("1.2.3".to_owned()),
+                package_type: Some("module".to_owned()),
+                remote_binary: Vec::new(),
+            }),
+            load_type: PluginLoadType::EsModuleV1,
+            passive: true,
+            has_entrypoint: false,
+            backend: None,
+            revision: Some("rev-1".to_owned()),
+        };
+        let summary = static_plugin_summary_dto(&plugin);
+        assert_eq!(summary.state, PluginState::Stopped);
+        assert_ne!(summary.state, PluginState::Running);
+        assert!(summary.passive);
+        assert_eq!(summary.failure_reason, None);
+        assert_eq!(summary.version.as_deref(), Some("1.2.3"));
+        assert_eq!(summary.revision.as_deref(), Some("rev-1"));
+
+        let encoded = serde_json::to_value(&summary).expect("serialize static summary");
+        for key in [
+            "name",
+            "version",
+            "load_type",
+            "disabled",
+            "passive",
+            "state",
+            "failure_reason",
+            "revision",
+        ] {
+            assert!(
+                encoded.get(key).is_some(),
+                "missing static summary key {key}"
+            );
+        }
+        assert_eq!(encoded["state"], json!("Stopped"));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+{
+  "name": "Demo",
+  "version": "1.2.3",
+  "load_type": 1,
+  "disabled": false,
+  "passive": false,
+  "state": "Running",
+  "failure_reason": null,
+  "revision": "rev-1"
+}

@@ -179,16 +179,71 @@ export function selectSteamGlobals(modules: Iterable<unknown>): SteamGlobals | u
   return { react, reactDom, jsx: jsxRuntime };
 }
 
-// Steam React 19 exposes factories but hides the module cache. Only read already-initialized
-// `exports` descriptors from the bounded cache; never execute a Webpack factory during discovery.
+const RUNTIME_SIGNATURES = [
+  ['react.transitional.element', 'PureComponent', 'useLayoutEffect', 'createElement'],
+  ['react.portal', 'flushSync', 'createPortal'],
+  ['react.transitional.element', 'react.portal', 'createRoot', 'useLayoutEffect'],
+] as const;
+
+// Steam React 19 can hide `require.c` behind a factory table. Only execute a factory when its
+// source signature identifies exactly one runtime candidate for that signature; ambiguous or
+// unrelated application modules are never executed.
+function hiddenRuntimeModules(require: WebpackRequire): unknown[] {
+  if (typeof require !== 'function') return [];
+  let factories: unknown;
+  try {
+    factories = require.m;
+  } catch {
+    return [];
+  }
+  if (factories === null || typeof factories !== 'object') return [];
+  let entries: Array<[string, unknown]>;
+  try {
+    entries = Object.entries(factories).slice(0, MAX_MODULE_SCAN);
+  } catch {
+    return [];
+  }
+  const candidates = RUNTIME_SIGNATURES.map(() => new Set<string>());
+  for (const [id, factory] of entries) {
+    if (typeof factory !== 'function') continue;
+    let source: string;
+    try {
+      source = Function.prototype.toString.call(factory);
+    } catch {
+      continue;
+    }
+    RUNTIME_SIGNATURES.forEach((terms, index) => {
+      if (terms.every((term) => source.includes(term))) candidates[index]?.add(id);
+    });
+  }
+  const modules: unknown[] = [];
+  const loaded = new Set<string>();
+  for (const ids of candidates) {
+    if (ids.size !== 1) continue;
+    for (const id of ids) {
+      if (loaded.has(id)) continue;
+      loaded.add(id);
+      try {
+        modules.push(require(id));
+      } catch {
+        // An incomplete chunk may throw while its dependencies are still loading.
+      }
+    }
+  }
+  return modules;
+}
+
+// Reads already-initialized `exports` descriptors from the bounded cache when Steam exposes it.
 function runtimeModules(require: WebpackRequire): { modules: unknown[]; hasCache: boolean } {
   let cache: unknown;
   try {
     cache = require.c;
   } catch {
-    return { modules: [], hasCache: false };
+    return { modules: hiddenRuntimeModules(require), hasCache: false };
   }
-  if (cache === null || typeof cache !== 'object') return { modules: [], hasCache: false };
+  if (cache === null || typeof cache !== 'object') {
+    return { modules: hiddenRuntimeModules(require), hasCache: false };
+  }
   let keys: string[];
   try {
     keys = Object.keys(cache).slice(0, MAX_MODULE_SCAN);
@@ -248,6 +303,12 @@ export interface SteamGlobalsInstallResult {
   rollback?: () => void;
 }
 
+/** Receives the globals published by the bridge so a loader can own their whole lifecycle. */
+export interface SteamGlobalsPublisher {
+  publish(key: string, value: unknown): boolean;
+  restoreKey(key: string): boolean;
+}
+
 function sameGlobalValue(scope: object, key: string, value: unknown): boolean {
   const descriptor = snapshotPropertyDescriptor(scope, key);
   return Boolean(descriptor && 'value' in descriptor && descriptor.value === value);
@@ -258,6 +319,7 @@ function installSelectedGlobals(
   strategy: BootstrapStrategy,
   selected: SteamGlobals,
   canWrite?: () => boolean,
+  publisher?: SteamGlobalsPublisher,
 ): SteamGlobalsInstallResult {
   if (canWrite && !canWrite()) {
     return { ok: false, strategy, reason: 'context_changed' };
@@ -266,24 +328,61 @@ function installSelectedGlobals(
   if (!validation.ok) {
     return { ok: false, strategy, reason: validation.reason ?? 'react_contract_incompatible' };
   }
-  const transaction = new PropertyTransaction(scope, { canWrite });
   const values: Array<[string, Record<string, unknown>]> = [
     ['SP_REACT', selected.react],
     ['SP_REACTDOM', selected.reactDom],
     ['SP_JSX', selected.jsx],
   ];
+  if (!publisher) {
+    const transaction = new PropertyTransaction(scope, { canWrite });
+    for (const [key, value] of values) {
+      if (sameGlobalValue(scope, key, value)) continue;
+      if (!transaction.publish(key, value)) {
+        transaction.restore();
+        return {
+          ok: false,
+          strategy,
+          reason: canWrite && !canWrite() ? 'context_changed' : 'react_globals_not_writable',
+        };
+      }
+    }
+    return { ok: true, strategy, rollback: () => transaction.restore() };
+  }
+
+  const published: string[] = [];
   for (const [key, value] of values) {
+    // Borrowed Steam globals are never republished, so restoring the loader leaves them untouched.
     if (sameGlobalValue(scope, key, value)) continue;
-    if (!transaction.publish(key, value)) {
-      transaction.restore();
+    if (canWrite && !canWrite()) {
+      for (const publishedKey of published.reverse()) publisher.restoreKey(publishedKey);
+      return { ok: false, strategy, reason: 'context_changed' };
+    }
+    if (!publisher.publish(key, value)) {
+      for (const publishedKey of published.reverse()) publisher.restoreKey(publishedKey);
       return {
         ok: false,
         strategy,
         reason: canWrite && !canWrite() ? 'context_changed' : 'react_globals_not_writable',
       };
     }
+    published.push(key);
   }
-  return { ok: true, strategy, rollback: () => transaction.restore() };
+  let restored = false;
+  return {
+    ok: true,
+    strategy,
+    rollback: () => {
+      if (restored) return;
+      restored = true;
+      for (const publishedKey of published.reverse()) {
+        try {
+          publisher.restoreKey(publishedKey);
+        } catch {
+          // A restricted global must not make rollback throw.
+        }
+      }
+    },
+  };
 }
 
 /**
@@ -329,6 +428,7 @@ function selectFromSelected(scope: GlobalScope, selected: SteamGlobals): SteamGl
 export function installSteamGlobalsDetailed(
   scope: GlobalScope = globalThis as GlobalScope,
   canWrite?: () => boolean,
+  publisher?: SteamGlobalsPublisher,
 ): SteamGlobalsInstallResult {
   let strategy: BootstrapStrategy;
   try {
@@ -343,7 +443,7 @@ export function installSteamGlobalsDetailed(
   if (strategy === 'globals') {
     const selected = selectGlobalsForScope(scope);
     if (selected) {
-      return installSelectedGlobals(scope, strategy, selected, canWrite);
+      return installSelectedGlobals(scope, strategy, selected, canWrite, publisher);
     }
     return {
       ok: false,
@@ -357,7 +457,13 @@ export function installSteamGlobalsDetailed(
     const { modules, hasCache } = runtimeModules(require);
     const selected = selectSteamGlobals(modules);
     if (selected) {
-      return installSelectedGlobals(scope, strategy, selectFromSelected(scope, selected), canWrite);
+      return installSelectedGlobals(
+        scope,
+        strategy,
+        selectFromSelected(scope, selected),
+        canWrite,
+        publisher,
+      );
     }
     return {
       ok: false,
@@ -398,6 +504,8 @@ export interface EsmBridgeDeps {
   signal?: AbortSignal;
   /** Additional stale-attempt guard checked before every await continuation and publish. */
   isCurrent?: () => boolean;
+  /** Ownership transaction that receives published globals instead of a private transaction. */
+  publisher?: SteamGlobalsPublisher;
 }
 
 const DEFAULT_ESM_BUDGET_MS = 5_000;
@@ -704,6 +812,7 @@ export async function installSteamGlobalsFromEsm(
     'esm',
     selectFromSelected(scope, selected),
     deps.isCurrent ? () => !isStopped(deps) : undefined,
+    deps.publisher,
   );
 }
 
@@ -735,7 +844,7 @@ export async function installSteamGlobalsWithEsm(
       return { ok: false, strategy, reason: 'context_changed' };
     }
     const chunks = safeReadProperty(scope, 'webpackChunksteamui');
-    let direct = installSteamGlobalsDetailed(scope, canWrite);
+    let direct = installSteamGlobalsDetailed(scope, canWrite, deps.publisher);
     for (const wait of [150, 450, 1000]) {
       if (direct.ok || direct.strategy !== 'webpack') break;
       try {
@@ -746,13 +855,13 @@ export async function installSteamGlobalsWithEsm(
       if (isStopped(deps)) return { ok: false, strategy, reason: 'context_changed' };
       if (chunks !== safeReadProperty(scope, 'webpackChunksteamui'))
         return { ok: false, strategy, reason: 'context_changed' };
-      direct = installSteamGlobalsDetailed(scope, canWrite);
+      direct = installSteamGlobalsDetailed(scope, canWrite, deps.publisher);
     }
     if (direct.ok || !environment.hasEsmLibrary) return direct;
     return installSteamGlobalsFromEsm(scope, deps);
   }
   if (strategy === 'esm') return installSteamGlobalsFromEsm(scope, deps);
-  return installSteamGlobalsDetailed(scope, canWrite);
+  return installSteamGlobalsDetailed(scope, canWrite, deps.publisher);
 }
 
 /** Installs Steam globals from the page's module cache. Returns false when React is unavailable. */

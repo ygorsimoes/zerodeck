@@ -53,7 +53,7 @@ test('returns false when React is unavailable', () => {
   assert.equal(installSteamGlobals(scope), false);
 });
 
-test('Steam hidden cache merges every react-dom/client export without touching factories', () => {
+test('Steam 19.1.1 hidden cache loads only identified runtimes and joins client exports', () => {
   const loaded: string[] = [];
   const hydrateRoot = () => {};
   const version = '19.1.1';
@@ -82,13 +82,85 @@ test('Steam hidden cache merges every react-dom/client export without touching f
     return 1;
   };
   const scope = { webpackChunksteamui: chunks } as Parameters<typeof installSteamGlobals>[0];
-  // Without a readable cache, discovery must not execute Webpack factories as a fallback.
-  const noCache = installSteamGlobalsDetailed(scope);
-  assert.equal(noCache.ok, false);
-  assert.equal(noCache.reason, 'webpack_cache_unavailable');
-  assert.deepEqual(loaded, []);
+  assert.equal(installSteamGlobals(scope), true);
+  assert.deepEqual(loaded, ['react', 'dom', 'client']);
+  assert.equal(scope?.SP_REACTDOM?.createRoot, reactDom.createRoot);
+  assert.equal(scope?.SP_REACTDOM?.createPortal, reactDom.createPortal);
+  assert.equal(scope?.SP_REACTDOM?.hydrateRoot, hydrateRoot);
+  assert.equal(scope?.SP_REACTDOM?.version, version);
+});
 
-  // Reading an existing cache preserves all client exports, not just createRoot.
+test('hidden cache never executes ambiguous or unrelated factories', () => {
+  const loaded: string[] = [];
+  const modules: Record<string, unknown> = {
+    reactA: { default: react },
+    reactB: { default: react },
+    dom: { createPortal: reactDom.createPortal },
+    client: { createRoot: reactDom.createRoot },
+    unrelated: {},
+  };
+  const require = Object.assign(
+    (id: string) => {
+      loaded.push(id);
+      return modules[id];
+    },
+    {
+      m: {
+        reactA: () => 'react.transitional.element PureComponent useLayoutEffect createElement',
+        reactB: () => 'react.transitional.element PureComponent useLayoutEffect createElement',
+        dom: () => 'react.portal flushSync createPortal',
+        client: () => 'react.transitional.element react.portal createRoot useLayoutEffect',
+        unrelated: () => 'createRoot createPortal',
+      },
+    },
+  );
+  const chunks: unknown[] = [];
+  chunks.push = (chunk) => {
+    (chunk as [unknown, unknown, (r: unknown) => void])[2](require);
+    return 1;
+  };
+  const scope = { webpackChunksteamui: chunks } as Parameters<typeof installSteamGlobals>[0];
+  const result = installSteamGlobalsDetailed(scope);
+  assert.equal(result.ok, false);
+  // The ambiguous react signature is skipped; only the unique dom/client candidates run.
+  assert.deepEqual(loaded, ['dom', 'client']);
+  assert.equal(scope?.SP_REACT, undefined);
+});
+
+test('hidden cache isolates incomplete runtime chunks that throw while loading', () => {
+  const loaded: string[] = [];
+  const require = Object.assign(
+    (id: string) => {
+      loaded.push(id);
+      if (id === 'react') throw new Error('incomplete chunk');
+      return id === 'dom'
+        ? { createPortal: reactDom.createPortal }
+        : { createRoot: reactDom.createRoot };
+    },
+    {
+      m: {
+        react: () => 'react.transitional.element PureComponent useLayoutEffect createElement',
+        dom: () => 'react.portal flushSync createPortal',
+        client: () => 'react.transitional.element react.portal createRoot useLayoutEffect',
+      },
+    },
+  );
+  const chunks: unknown[] = [];
+  chunks.push = (chunk) => {
+    (chunk as [unknown, unknown, (r: unknown) => void])[2](require);
+    return 1;
+  };
+  const scope = { webpackChunksteamui: chunks } as Parameters<typeof installSteamGlobals>[0];
+  const result = installSteamGlobalsDetailed(scope);
+  assert.equal(result.ok, false);
+  assert.deepEqual(loaded, ['react', 'dom', 'client']);
+  assert.equal(scope?.SP_REACT, undefined);
+});
+
+test('a readable hidden cache preserves every react-dom/client export without executing factories', () => {
+  const loaded: string[] = [];
+  const hydrateRoot = () => {};
+  const version = '19.1.1';
   const cache = {
     react: { exports: { default: react } },
     dom: { exports: { createPortal: reactDom.createPortal } },

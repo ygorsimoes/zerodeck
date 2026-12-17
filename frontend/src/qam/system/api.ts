@@ -1,15 +1,25 @@
+import {
+  parseAdminCancelResult,
+  parseAdminCheckResult,
+  parseAdminOperation,
+  parseAdminPlan,
+  parseSystemStatus,
+} from '../../protocol/validation.ts';
 import type { WSRouter } from '../../wsrouter.ts';
 import type {
   AdminAction,
+  AdminCancelResult,
   AdminCheckResult,
   AdminOperation,
   AdminPlan,
   SystemStatus,
 } from './types.ts';
 
+export { ProtocolValidationError } from '../../protocol/validation.ts';
+
 type Router = Pick<WSRouter, 'call'>;
 
-/** Typed client for the QAM administration routes. */
+/** Typed client for the QAM administration routes with runtime wire validation. */
 export class SystemApi {
   private readonly router: Router;
 
@@ -17,31 +27,39 @@ export class SystemApi {
     this.router = router;
   }
 
-  status(): Promise<SystemStatus> {
-    return this.router.call<[], SystemStatus>('zerodeck/system/status');
+  async status(): Promise<SystemStatus> {
+    const raw = await this.router.call<[], unknown>('zerodeck/system/status');
+    return parseSystemStatus(raw);
   }
 
-  check(): Promise<AdminCheckResult> {
-    return this.router.call<[], AdminCheckResult>('zerodeck/system/check');
+  async check(): Promise<AdminCheckResult> {
+    const raw = await this.router.call<[], unknown>('zerodeck/system/check');
+    return parseAdminCheckResult(raw);
   }
 
-  plan(action: AdminAction): Promise<AdminPlan> {
-    return this.router.call<[AdminAction], AdminPlan>('zerodeck/system/plan', action);
+  async plan(action: AdminAction): Promise<AdminPlan> {
+    const raw = await this.router.call<[AdminAction], unknown>('zerodeck/system/plan', action);
+    return parseAdminPlan(raw);
   }
 
-  authorize(planId: string): Promise<AdminPlan> {
-    return this.router.call<[string], AdminPlan>('zerodeck/system/authorize', planId);
+  async authorize(planId: string): Promise<AdminPlan> {
+    const raw = await this.router.call<[string], unknown>('zerodeck/system/authorize', planId);
+    return parseAdminPlan(raw);
   }
 
-  apply(planId: string): Promise<AdminOperation> {
-    return this.router.call<[string], AdminOperation>('zerodeck/system/apply', planId);
+  async apply(planId: string): Promise<AdminOperation> {
+    const raw = await this.router.call<[string], unknown>('zerodeck/system/apply', planId);
+    return parseAdminOperation(raw);
   }
 
-  operation(id: string): Promise<AdminOperation | null> {
-    return this.router.call<[string], AdminOperation | null>('zerodeck/system/operation', id);
+  async operation(id: string): Promise<AdminOperation | null> {
+    const raw = await this.router.call<[string], unknown>('zerodeck/system/operation', id);
+    if (raw === null) return null;
+    return parseAdminOperation(raw);
   }
 
-  cancel(planId: string): Promise<{ cancelled: boolean }> {
-    return this.router.call<[string], { cancelled: boolean }>('zerodeck/system/cancel', planId);
+  async cancel(planId: string): Promise<AdminCancelResult> {
+    const raw = await this.router.call<[string], unknown>('zerodeck/system/cancel', planId);
+    return parseAdminCancelResult(raw);
   }
 }

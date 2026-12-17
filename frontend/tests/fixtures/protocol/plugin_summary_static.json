@@ -1,0 +1,10 @@
+{
+  "name": "StaticDemo",
+  "version": null,
+  "load_type": 0,
+  "disabled": false,
+  "passive": false,
+  "state": "Stopped",
+  "failure_reason": null,
+  "revision": null
+}

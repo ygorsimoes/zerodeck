@@ -61,6 +61,8 @@ test('QAM polling only runs while open on the system tab and stops when closed',
   }) as typeof fetch;
 
   const calls: Array<{ route: string; args: unknown[] }> = [];
+  const connected = true;
+  const connectionListeners = new Set<(connected: boolean) => void>();
   const fakeRouter = {
     call: async (route: string, ...args: unknown[]) => {
       calls.push({ route, args });
@@ -78,6 +80,13 @@ test('QAM polling only runs while open on the system tab and stops when closed',
       }
       if (route === 'zerodeck/system/status') return baseStatus();
       return [];
+    },
+    isConnected: () => connected,
+    subscribeConnection: (listener: (connected: boolean) => void) => {
+      connectionListeners.add(listener);
+      return () => {
+        connectionListeners.delete(listener);
+      };
     },
     addEventListener: () => () => {},
     removeEventListener: () => {},
@@ -103,6 +112,7 @@ test('QAM polling only runs while open on the system tab and stops when closed',
           loader: fakeLoader as never,
           origin: 'http://127.0.0.1:1337',
           getToken: () => 'tok',
+          connection: fakeRouter,
         }),
       );
     });
@@ -176,6 +186,140 @@ test('fetchCefState uses AbortController with a bounded timeout', async () => {
     assert.match(snapshot.state, /timeout/);
     assert.equal(aborted, true);
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('QamApp follows the router connection monitor for disconnect and one reconnect reconciliation', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1/',
+  });
+  const scope = globalThis as Record<string, unknown>;
+  for (const [name, value] of [
+    ['window', dom.window],
+    ['document', dom.window.document],
+    ['navigator', dom.window.navigator],
+    ['HTMLElement', dom.window.HTMLElement],
+    ['HTMLButtonElement', dom.window.HTMLButtonElement],
+    ['CustomEvent', dom.window.CustomEvent],
+    ['KeyboardEvent', dom.window.KeyboardEvent],
+    ['IS_REACT_ACT_ENVIRONMENT', true],
+  ] as const) {
+    Object.defineProperty(scope, name, { configurable: true, writable: true, value });
+  }
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ state: 'active', environment: null }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch;
+
+  let connected = true;
+  let statusCalls = 0;
+  const connectionListeners = new Set<(connected: boolean) => void>();
+  const fakeRouter = {
+    call: async (route: string) => {
+      if (route === 'zerodeck/health') return [];
+      if (route === 'zerodeck/update_status') {
+        return {
+          installed: {
+            version: '0.1.7',
+            build_id: 'build-a',
+            safe_mode: false,
+            python_host_ready: true,
+          },
+          update: { outcome: 'never' },
+        };
+      }
+      if (route === 'zerodeck/system/status') {
+        statusCalls += 1;
+        return baseStatus();
+      }
+      return [];
+    },
+    isConnected: () => connected,
+    subscribeConnection: (listener: (connected: boolean) => void) => {
+      connectionListeners.add(listener);
+      return () => {
+        connectionListeners.delete(listener);
+      };
+    },
+    addEventListener: () => () => {},
+    removeEventListener: () => {},
+  };
+  const fakeLoader = {
+    snapshot: () => ({ plugins: [], summaries: [], errors: [] }),
+    subscribe: () => () => {},
+    plugins: () => [],
+    pluginSummaries: () => [],
+    loadErrors: () => [],
+    markInventoryStale: () => {},
+  };
+
+  const { createRoot } = await import('react-dom/client');
+  const { QamApp } = await import('../src/qam/app.ts');
+  const root = createRoot(dom.window.document.getElementById('root') as HTMLElement);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(QamApp, {
+          router: fakeRouter as never,
+          loader: fakeLoader as never,
+          origin: 'http://127.0.0.1:1337',
+          getToken: () => 'tok',
+          connection: fakeRouter,
+        }),
+      );
+    });
+    const toggle = dom.window.document.querySelector('[data-testid="zerodeck-qam-toggle"]');
+    await act(async () => {
+      (toggle as HTMLButtonElement).click();
+      await flush();
+    });
+    const systemTab = [...dom.window.document.querySelectorAll('[role="tab"]')].find(
+      (tab) => tab.textContent === 'ZeroDeck',
+    );
+    await act(async () => {
+      (systemTab as HTMLButtonElement).click();
+      await flush();
+    });
+    assert.equal(statusCalls, 1);
+    assert.match(dom.window.document.body.textContent ?? '', /0\.1\.7/);
+
+    // Browser online/offline events are not the daemon connection authority.
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event('offline'));
+      await flush();
+    });
+    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+
+    await act(async () => {
+      connected = false;
+      for (const listener of connectionListeners) listener(false);
+      await flush();
+    });
+    assert.match(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+    assert.match(
+      dom.window.document.body.innerHTML,
+      /<button[^>]*disabled[^>]*>Verificar atualizações<\/button>/,
+    );
+
+    const beforeReconnect = statusCalls;
+    await act(async () => {
+      connected = true;
+      for (const listener of connectionListeners) {
+        listener(true);
+        listener(true);
+      }
+      await flush();
+    });
+    assert.equal(statusCalls, beforeReconnect + 1, 'reconnect reconciles exactly once');
+    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
     globalThis.fetch = originalFetch;
   }
 });

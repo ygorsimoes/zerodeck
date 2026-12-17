@@ -29,7 +29,14 @@
       "!**/dist",
       "!**/dist-e2e",
       "!**/node_modules",
-      "!**/target"
+      "!**/target",
+      "!**/test-results",
+      "!**/playwright-report",
+      "!website/.astro",
+      "!website/.source",
+      "!website/.generated",
+      "!**/*.astro",
+      "!**/*.mdx"
     ]
   }
 }

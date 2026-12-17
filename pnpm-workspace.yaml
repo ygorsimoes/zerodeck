@@ -1,2 +1,11 @@
 packages:
   - "frontend"
+  - "website"
+
+catalog:
+  "@biomejs/biome": ^2.6.11
+  "@playwright/test": ^1.65.2
+  "@types/node": ^26.6.11
+  typescript: ^7.0.2
+
+minimumReleaseAge: 1440

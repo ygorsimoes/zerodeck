@@ -1,0 +1,21 @@
+---
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import Layout from '@/layouts/Layout.astro';
+
+const changelog = await readFile(path.resolve(process.cwd(), '../CHANGELOG.md'), 'utf8');
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<Layout title="Changelog — ZeroDeck" description="ZeroDeck changelog snapshot from the main branch.">
+  <main class="mx-auto w-full max-w-4xl flex-1 px-6 py-12">
+    <a href={`${base}/`} class="text-sm text-fd-muted-foreground hover:text-fd-foreground">← ZeroDeck</a>
+    <h1 class="mt-4 text-4xl font-bold">Changelog</h1>
+    <p class="mt-4 rounded-lg border border-fd-border bg-fd-card p-4 text-sm text-fd-muted-foreground">
+      This is a snapshot from the <code>main</code> branch and may lag the latest published release.
+      See the <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases">official GitHub Releases</a>
+      for the complete release history and notes.
+    </p>
+    <pre class="mt-8 overflow-x-auto whitespace-pre-wrap rounded-xl border border-fd-border bg-fd-card p-6 text-sm leading-6">{changelog}</pre>
+  </main>
+</Layout>

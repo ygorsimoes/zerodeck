@@ -1,0 +1,13 @@
+---
+import Layout from '@/layouts/Layout.astro';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<Layout title="Page not found — ZeroDeck" description="The requested page was not found.">
+  <main class="mx-auto flex max-w-2xl flex-1 flex-col items-center justify-center px-6 text-center">
+    <p class="text-sm font-semibold text-emerald-500">404</p>
+    <h1 class="mt-3 text-4xl font-bold">Page not found</h1>
+    <p class="mt-4 text-fd-muted-foreground">The page you requested does not exist in this documentation.</p>
+    <a href={`${base}/`} class="mt-8 rounded-lg bg-emerald-500 px-5 py-3 font-medium text-slate-950">Back to ZeroDeck</a>
+  </main>
+</Layout>

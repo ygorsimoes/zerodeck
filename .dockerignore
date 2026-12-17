@@ -9,6 +9,10 @@ coverage
 frontend/dist
 frontend/dist-e2e
 frontend/.vite
+frontend/test-results
+frontend/playwright-report
+website/*
+!website/package.json
 docs
 .github
 .venv
@@ -22,3 +26,4 @@ fuzz/corpus
 fuzz/artifacts
 fuzz/coverage
 .ci-cache
+.pnpm-store

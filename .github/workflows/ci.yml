@@ -126,6 +126,18 @@ jobs:
       - name: biome, tsc, build, tests
         run: just check-frontend
 
+  website:
+    name: website
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-image
+      - name: website lint, typecheck, static build and tests
+        run: just check-website
+
   docker:
     name: docker
     runs-on: ubuntu-latest

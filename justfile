@@ -29,13 +29,13 @@ default:
 
 # ─── Everyday ────────────────────────────────────────────────────────────────────────────────────
 
-# Build the dev image and install frontend dependencies (rerun after toolchain changes)
+# Build the dev image and install workspace dependencies (rerun after toolchain changes)
 [group('dev')]
 setup:
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
-    {{ dev }} just _fe-deps
+    {{ dev }} just _deps
 
-# Core checks before a PR: formatting, lints, tests, licenses (CI jobs rust/deny/python/frontend)
+# Core checks before a PR: formatting, lints, tests, licenses (CI jobs rust/deny/python/frontend/website)
 [group('dev')]
 check:
     {{ dev }} just _check
@@ -52,7 +52,7 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _fmt-check _clippy _doc _py-lint _fe-deps _fe-lint
+    {{ dev }} just _fmt-check _clippy _doc _py-lint _deps _fe-lint
 
 # Run every test suite (Rust, Python worker host, frontend)
 [group('dev')]
@@ -121,10 +121,43 @@ deny:
 check-python:
     {{ dev }} just _py-lint _py-test
 
-# Frontend: biome, tsc, build, tests
+# Frontend: biome, tsc, build, tests (isolated install for CI jobs)
 [group('checks')]
 check-frontend:
-    {{ dev }} just _fe-deps _fe-lint _fe-build _fe-build-e2e _fe-test
+    {{ dev }} just _fe-deps-filtered _fe-lint _fe-build _fe-build-e2e _fe-test
+
+# Website: typecheck, build, unit/E2E tests (isolated install for CI jobs)
+[group('checks')]
+check-website:
+    {{ dev }} just _website-deps _website-lint _website-check _website-build _website-test
+
+# Run the official website dev server
+[group('dev')]
+website:
+    {{ if native == "true" { "pnpm --dir website dev" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_PORT:-4321}:4321 dev just _website-dev" } }}
+
+[private]
+_website-dev:
+    pnpm --dir website dev
+
+# Build the static website
+[group('portal')]
+website-build:
+    {{ dev }} just _website-deps _website-build
+
+# Preview the built website
+[group('portal')]
+website-preview:
+    {{ dev }} just _website-preview
+
+[private]
+_website-preview:
+    pnpm --dir website preview --port 4321
+
+# Run website unit and browser tests against the static build
+[group('portal')]
+test-website:
+    {{ dev }} just _website-deps _website-build _website-test
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
@@ -553,12 +586,12 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _fe-deps _fe-lint _fe-build _fe-build-e2e _fe-test _release-scripts
+_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
 
 [private]
-_fmt: _fe-deps
+_fmt: _deps
     cargo fmt --all
-    pnpm --dir frontend exec biome format --write .
+    pnpm exec biome format --write frontend website
 
 [private]
 _fmt-check:
@@ -761,13 +794,37 @@ _toolchain-sync:
     exit "${fail}"
 
 [private]
-_fe-deps:
+_deps:
     pnpm install --frozen-lockfile --config.confirmModulesPurge=false
 
 [private]
+_fe-deps-filtered:
+    pnpm install --frozen-lockfile --filter @zerodeck/frontend... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+
+[private]
+_website-deps:
+    pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+
+[private]
 _fe-lint:
-    pnpm --dir frontend exec biome check .
-    pnpm --dir frontend exec tsc --noEmit
+    pnpm --dir frontend lint
+    pnpm --dir frontend typecheck
+
+[private]
+_website-lint:
+    pnpm --dir website lint
+
+[private]
+_website-check:
+    pnpm --dir website check
+
+[private]
+_website-build:
+    pnpm --dir website build
+
+[private]
+_website-test:
+    pnpm --dir website test
 
 [private]
 _fe-build:

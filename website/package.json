@@ -1,0 +1,35 @@
+{
+  "name": "@zerodeck/website",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "node scripts/sync-docs.mjs && astro dev --host 0.0.0.0",
+    "build": "node scripts/sync-docs.mjs && astro build",
+    "preview": "astro preview --host 0.0.0.0",
+    "check": "node scripts/sync-docs.mjs && tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/install.test.ts && playwright test",
+    "lint": "biome check ."
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@astrojs/react": "^7.1.10",
+    "@astrojs/sitemap": "^3.7.8",
+    "@fumadocs/local-md": "0.5.3",
+    "@playwright/test": "catalog:",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "catalog:",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.1.0",
+    "astro": "^7.5.2",
+    "fumadocs-core": "17.0.1",
+    "fumadocs-ui": "17.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "catalog:"
+  }
+}

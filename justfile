@@ -159,6 +159,12 @@ _website-preview:
 test-website:
     {{ dev }} just _website-deps _website-build _website-test
 
+# CI-only: install the pinned browser needed by the website Playwright suite (runs natively)
+[private]
+_ci-website-setup:
+    pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+    pnpm --dir website exec playwright install --with-deps chromium
+
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
 py-test-on version:

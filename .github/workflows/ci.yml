@@ -129,14 +129,23 @@ jobs:
   website:
     name: website
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: just@1.59.0
+      - name: Install pnpm
+        run: npm install --global pnpm@12.29.0
+      - name: Install the pinned Playwright browser
+        run: just _ci-website-setup
       - name: website lint, typecheck, static build and tests
-        run: just check-website
+        run: ZERODECK_NATIVE=1 just check-website
 
   docker:
     name: docker

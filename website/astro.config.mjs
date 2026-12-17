@@ -6,6 +6,7 @@ import react from '@astrojs/react';
 import sitemap from '@astrojs/sitemap';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'astro/config';
+import { invalidateDocs } from './src/lib/source.ts';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(root, '..');
@@ -36,8 +37,9 @@ function docsWatcher() {
       };
 
       let timer;
+      let pendingContentChange = false;
       let syncQueue = Promise.resolve();
-      const runSync = () =>
+      const runSync = (contentChanged) =>
         new Promise((resolve) => {
           const child = spawn(process.execPath, [path.join(root, 'scripts/sync-docs.mjs')], {
             stdio: 'inherit',
@@ -48,6 +50,7 @@ function docsWatcher() {
           });
           child.on('exit', (code) => {
             if (code === 0) {
+              if (contentChanged) invalidateDocs();
               server.ws.send({ type: 'full-reload' });
             } else {
               server.config.logger.error(`[docs-sync] sync-docs exited with code ${code}`);
@@ -59,9 +62,16 @@ function docsWatcher() {
       const scheduleSync = (event, file) => {
         if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
         if (!isRelevant(file)) return;
+        const absolute = path.resolve(file);
+        const isContent =
+          watchedFiles.includes(absolute) ||
+          (absolute.startsWith(`${docs}${path.sep}`) && absolute.endsWith('.md'));
+        if (isContent) pendingContentChange = true;
         clearTimeout(timer);
         timer = setTimeout(() => {
-          syncQueue = syncQueue.then(runSync);
+          const contentChanged = pendingContentChange;
+          pendingContentChange = false;
+          syncQueue = syncQueue.then(() => runSync(contentChanged));
         }, 100);
       };
 

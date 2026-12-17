@@ -31,6 +31,41 @@ test('sidebar navigation uses the site base and navigates between pages', async 
   ).toBeVisible();
 });
 
+test('mobile viewport menu opens the docs navigation and navigates', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/zerodeck/docs/');
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  const trigger = page.getByRole('button', { name: 'Open Sidebar' });
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  const drawer = page.locator('#nd-sidebar-mobile');
+  await expect(drawer).toBeVisible();
+  await drawer.getByRole('button', { name: 'Architecture' }).click();
+  const link = drawer.locator('a[href="/zerodeck/docs/architecture/wire-protocol"]').first();
+  await expect(link).toBeVisible();
+  await link.click();
+  await expect(page).toHaveURL(/\/zerodeck\/docs\/architecture\/wire-protocol\/?$/);
+  await expect(
+    page
+      .getByRole('heading', { level: 1 })
+      .filter({ hasText: 'wire and plugin compatibility protocol' })
+      .first(),
+  ).toBeVisible();
+});
+
+test('keyboard users can tab to the skip link and primary navigation', async ({ page }) => {
+  await page.goto('/zerodeck/docs/');
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  await page.keyboard.press('Tab');
+  const skip = page.getByRole('link', { name: 'Skip to Content' });
+  await expect(skip).toBeFocused();
+  await expect(skip).toBeVisible();
+  await page.keyboard.press('Tab');
+  const home = page.locator('#nd-sidebar a[href="/zerodeck/"]');
+  await expect(home).toBeFocused();
+  await expect(home).toBeVisible();
+});
+
 test('search UI selects a result and lands on the page', async ({ page }) => {
   await page.goto('/zerodeck/docs/');
   await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();

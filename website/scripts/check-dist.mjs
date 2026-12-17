@@ -20,8 +20,34 @@ function walkHtml(directory) {
   return files;
 }
 
-function isSkippedUrl(value) {
-  return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(value);
+function isExternalUrl(value) {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(value);
+}
+
+function decodeHtmlEntities(value) {
+  return value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (entity, code) => {
+    const named = {
+      amp: '&',
+      lt: '<',
+      gt: '>',
+      quot: '"',
+      apos: "'",
+    };
+    const namedValue = named[code.toLowerCase()];
+    if (namedValue !== undefined) return namedValue;
+    const radix = code[1]?.toLowerCase() === 'x' ? 16 : 10;
+    const digits = radix === 16 ? code.slice(2) : code.slice(1);
+    const codePoint = Number.parseInt(digits, radix);
+    if (
+      !Number.isInteger(codePoint) ||
+      codePoint < 0 ||
+      codePoint > 0x10ffff ||
+      (codePoint >= 0xd800 && codePoint <= 0xdfff)
+    ) {
+      return entity;
+    }
+    return String.fromCodePoint(codePoint);
+  });
 }
 
 function decodePathname(value) {
@@ -40,10 +66,10 @@ function hasFile(candidate) {
   }
 }
 
-function resolvesInDist(distDir, pathname) {
+function resolveInDist(distDir, pathname) {
   const withoutQuery = pathname.split(/[?#]/, 1)[0];
   const decoded = decodePathname(withoutQuery);
-  if (!decoded.startsWith(SITE_BASE)) return false;
+  if (!decoded.startsWith(SITE_BASE)) return null;
   const relative = decoded.slice(SITE_BASE.length).replace(/^\/+/, '');
   const resolvedDist = path.resolve(distDir);
   const candidates = relative
@@ -56,9 +82,9 @@ function resolvesInDist(distDir, pathname) {
 
   for (const candidate of candidates) {
     if (!candidate.startsWith(resolvedDist + path.sep) && candidate !== resolvedDist) continue;
-    if (hasFile(candidate)) return true;
+    if (hasFile(candidate)) return candidate;
   }
-  return false;
+  return null;
 }
 
 function attributesOf(tag) {
@@ -66,10 +92,32 @@ function attributesOf(tag) {
   const pattern = /(?:^|\s)(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
   let match = pattern.exec(tag);
   while (match) {
-    attributes.push(match[2] ?? match[3] ?? '');
+    attributes.push({ name: match[1].toLowerCase(), value: match[2] ?? match[3] ?? '' });
     match = pattern.exec(tag);
   }
   return attributes;
+}
+
+function idsOf(tags) {
+  const ids = new Set();
+  const pattern = /(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  for (const tag of tags) {
+    pattern.lastIndex = 0;
+    let match = pattern.exec(tag);
+    while (match) {
+      ids.add(decodeHtmlEntities(match[1] ?? match[2] ?? ''));
+      match = pattern.exec(tag);
+    }
+  }
+  return ids;
+}
+
+function fragmentOf(value) {
+  const hashIndex = value.indexOf('#');
+  if (hashIndex === -1) return null;
+  const raw = value.slice(hashIndex + 1);
+  if (!raw) return null;
+  return decodePathname(raw);
 }
 
 export function collectDistIssues(distDir = defaultDistDir) {
@@ -80,14 +128,37 @@ export function collectDistIssues(distDir = defaultDistDir) {
     return issues;
   }
 
+  const documents = new Map();
+  const loadDocument = (file) => {
+    let document = documents.get(file);
+    if (!document) {
+      const html = readFileSync(file, 'utf8');
+      const tags = html.match(/<[a-z][^>]*>/gi) ?? [];
+      document = { tags, ids: idsOf(tags) };
+      documents.set(file, document);
+    }
+    return document;
+  };
+
   for (const file of htmlFiles) {
-    const html = readFileSync(file, 'utf8');
+    const document = loadDocument(file);
     const relativeFile = path.relative(distDir, file).split(path.sep).join('/');
-    const tags = html.match(/<[a-z][^>]*>/gi) ?? [];
-    for (const tag of tags) {
-      for (const rawValue of attributesOf(tag)) {
-        const value = rawValue.trim().replaceAll('&amp;', '&');
-        if (!value || isSkippedUrl(value)) continue;
+    for (const tag of document.tags) {
+      for (const attribute of attributesOf(tag)) {
+        const value = decodeHtmlEntities(attribute.value.trim());
+        if (!value || isExternalUrl(value)) continue;
+
+        if (value.startsWith('#')) {
+          if (attribute.name !== 'href') continue;
+          const fragment = fragmentOf(value);
+          if (fragment !== null && !document.ids.has(fragment)) {
+            issues.push(
+              `${relativeFile}: same-page fragment "${value}" does not match an id in ${relativeFile}`,
+            );
+          }
+          continue;
+        }
+
         if (!value.startsWith('/')) {
           issues.push(`${relativeFile}: internal reference "${value}" is not root-relative`);
           continue;
@@ -98,8 +169,19 @@ export function collectDistIssues(distDir = defaultDistDir) {
           );
           continue;
         }
-        if (!resolvesInDist(distDir, value)) {
+        const targetFile = resolveInDist(distDir, value);
+        if (!targetFile) {
           issues.push(`${relativeFile}: internal reference "${value}" does not resolve in dist`);
+          continue;
+        }
+        if (attribute.name !== 'href' || !targetFile.endsWith('.html')) continue;
+        const fragment = fragmentOf(value);
+        if (fragment === null) continue;
+        const targetRelative = path.relative(distDir, targetFile).split(path.sep).join('/');
+        if (!loadDocument(targetFile).ids.has(fragment)) {
+          issues.push(
+            `${relativeFile}: cross-page fragment "${value}" does not match an id in ${targetRelative}`,
+          );
         }
       }
     }

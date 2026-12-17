@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4",
+  "operation_id": "0b3a8e11-2c44-4f72-b0f8-62d8f8a9c111",
+  "action": {
+    "kind": "check_updates",
+    "channel": null
+  },
+  "from": null,
+  "target": null,
+  "source_generation": null,
+  "source_anchor": null,
+  "authorization": "cli-only",
+  "created_at": 1700000000,
+  "expires_at": 1700000300,
+  "authorized_at": null,
+  "consumed": false
+}

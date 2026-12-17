@@ -33,25 +33,28 @@ Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. The
 
 Docker is the default way to develop ZeroDeck. Every `just` recipe runs inside the pinned `dev`
 container (the `dev` stage of the [`Dockerfile`](Dockerfile)): Rust 1.100, cargo-deny, Node 26 with
-pnpm 12.16.1, Python 3 with ruff and pyright, and `just`. CI runs the same recipes in the same image,
+pnpm 12.29.0, Python 3 with ruff and pyright, and `just`. CI runs the same recipes in the same image,
 so a green `just check` locally means a green required check in CI.
 
 | Tool | Requirement |
 |---|---|
 | [Docker](https://docs.docker.com/engine/) | Engine or Desktop with Compose v2.20 or newer |
-| [`just`](https://just.systems) | 1.39 or newer |
+| [`just`](https://just.systems) | 1.59.0 or newer |
 
 That is all. Run `just` to list every recipe.
 
 ### Everyday commands
 
 ```bash
-just setup          # once (and after toolchain changes): build the dev image, install frontend deps
-just check          # fmt, clippy, rustdoc, tests, Python lint/tests, cargo-deny, frontend
+just setup          # once (and after toolchain changes): build the dev image, install workspace deps
+just check          # fmt, clippy, rustdoc, tests, Python lint/tests, cargo-deny, frontend, website
 just ci             # everything CI runs: check + Python matrix + lint-infra + smoke + test-privileged
 just fmt            # format Rust and frontend code
 just lint           # lints only
 just test           # tests only (Rust, Python worker host, frontend)
+just website         # Astro/Fumadocs development server on 127.0.0.1:4321
+just check-website   # website lint, typecheck, build and Playwright tests
+just website-build   # build the static website into website/dist
 just dev            # run zerodeckd from source on 127.0.0.1:1337, home in ./.dev-homebrew
 just shell          # shell inside the dev container
 just clean          # drop the dev containers and their cache volumes
@@ -120,6 +123,7 @@ owns the `.ci-cache` Cargo paths and exports them to later steps; workflows must
 | `deny` | `just deny` | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
+| `website` | `just check-website` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
 | `qualify` | `just test-qualification` + `just qualify-release` on exact release archives (release pipeline) | |

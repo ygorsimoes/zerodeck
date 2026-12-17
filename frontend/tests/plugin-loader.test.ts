@@ -410,3 +410,76 @@ test('a new artifact revision reloads a plugin whose version did not change', as
   assert.match(urls[1], /generation=r2-0$/);
   assert.equal(loader.plugins()[0]?.definition.content, 'load-2');
 });
+
+test('plugin snapshot identity is cached until relevant content or order changes', async () => {
+  const { loader } = loaderFor(async (url) => ({
+    default: () => ({ content: url }),
+  }));
+  const initial = loader.snapshot();
+  assert.equal(loader.snapshot(), initial, 'unchanged snapshot keeps its identity');
+  assert.deepEqual(initial.plugins, []);
+  assert.deepEqual(initial.summaries, []);
+  assert.deepEqual(initial.errors, []);
+
+  const notifications: number[] = [];
+  loader.subscribe(() => notifications.push(loader.snapshot().summaries.length));
+
+  await loader.sync([summary({ name: 'A' }), summary({ name: 'B' })]);
+  const loadedSnapshot = loader.snapshot();
+  assert.notEqual(loadedSnapshot, initial);
+  assert.deepEqual(
+    loadedSnapshot.summaries.map((item) => item.name),
+    ['A', 'B'],
+  );
+  assert.equal(loadedSnapshot.plugins.length, 2);
+  assert.ok(notifications.length >= 1);
+  const notificationsAfterLoad = notifications.length;
+
+  await loader.sync([summary({ name: 'A' }), summary({ name: 'B' })]);
+  assert.equal(loader.snapshot(), loadedSnapshot, 'a no-op sync keeps the cached snapshot');
+  assert.equal(notifications.length, notificationsAfterLoad, 'a no-op sync must not notify');
+
+  await loader.sync([summary({ name: 'B' }), summary({ name: 'A' })]);
+  const reordered = loader.snapshot();
+  assert.notEqual(reordered, loadedSnapshot);
+  assert.deepEqual(
+    reordered.summaries.map((item) => item.name),
+    ['B', 'A'],
+  );
+  assert.equal(
+    notifications.length,
+    notificationsAfterLoad + 1,
+    'an order change notifies subscribers once',
+  );
+
+  // Public methods preserve their copy semantics while sharing the cached derivation.
+  const summaries = loader.pluginSummaries();
+  summaries.push(summary({ name: 'Mutated' }));
+  const plugins = loader.plugins();
+  plugins.pop();
+  assert.equal(loader.pluginSummaries().length, 2);
+  assert.equal(loader.plugins().length, 2);
+});
+
+test('plugin snapshot reflects load errors and recovers without redundant maps', async () => {
+  let fail = true;
+  const { loader } = loaderFor(async (url) => {
+    if (fail && url.includes('Broken')) throw new Error('load failed');
+    return { default: () => ({ content: 'ok' }) };
+  });
+  await loader.sync([summary({ name: 'Broken' }), summary({ name: 'Good' })]);
+  const broken = loader.snapshot();
+  assert.deepEqual(
+    broken.plugins.map((plugin) => plugin.name),
+    ['Good'],
+  );
+  assert.deepEqual(broken.errors, [{ name: 'Broken', error: 'Error: load failed' }]);
+  assert.deepEqual(loader.loadErrors(), broken.errors);
+
+  fail = false;
+  await loader.sync([summary({ name: 'Broken' }), summary({ name: 'Good' })]);
+  const fixed = loader.snapshot();
+  assert.notEqual(fixed, broken);
+  assert.deepEqual(fixed.plugins.map((plugin) => plugin.name).sort(), ['Broken', 'Good']);
+  assert.deepEqual(fixed.errors, []);
+});

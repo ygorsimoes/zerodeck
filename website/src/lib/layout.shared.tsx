@@ -1,0 +1,15 @@
+import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
+import { BASE_PATH, DOCS_BASE_URL } from './urls';
+
+export function baseOptions(): BaseLayoutProps {
+  return {
+    nav: {
+      title: 'ZeroDeck',
+      url: `${BASE_PATH}/`,
+    },
+    links: [
+      { text: 'Documentation', url: `${DOCS_BASE_URL}/` },
+      { text: 'Download', url: `${BASE_PATH}/download/` },
+    ],
+  };
+}

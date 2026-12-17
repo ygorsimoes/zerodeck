@@ -60,3 +60,62 @@ test('the daemon serves the packaged production bundle', async ({ request }) => 
     expect((await response.body()).length, file).toBeGreaterThan(0);
   }
 });
+
+test('the packaged panel reconnects after socket loss without duplicate mounts', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const NativeWebSocket = window.WebSocket;
+    const sockets: WebSocket[] = [];
+    window.WebSocket = new Proxy(NativeWebSocket, {
+      construct(target, args, newTarget) {
+        const socket = Reflect.construct(target, args, newTarget);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    Object.defineProperty(window, '__zerodeckE2eSockets', {
+      configurable: true,
+      value: sockets,
+    });
+  });
+
+  await page.goto('/frontend/e2e.html');
+  const toggle = page.getByTestId('zerodeck-qam-toggle');
+  await expect(toggle).toBeVisible();
+  await toggle.click();
+  const panel = page.getByTestId('zerodeck-qam-panel');
+  await expect(panel).toBeVisible();
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const sockets = (window as unknown as { __zerodeckE2eSockets?: WebSocket[] })
+          .__zerodeckE2eSockets;
+        return sockets?.filter((socket) => socket.readyState === WebSocket.OPEN).length ?? 0;
+      }),
+    )
+    .toBe(1);
+
+  await page.evaluate(() => {
+    const sockets = (window as unknown as { __zerodeckE2eSockets?: WebSocket[] })
+      .__zerodeckE2eSockets;
+    sockets?.at(-1)?.close();
+  });
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const sockets = (window as unknown as { __zerodeckE2eSockets?: WebSocket[] })
+          .__zerodeckE2eSockets;
+        return sockets?.length ?? 0;
+      }),
+    )
+    .toBeGreaterThan(1);
+
+  await expect(panel).toBeVisible();
+  await panel.getByRole('button', { name: /CI Echo UI/ }).click();
+  await expect(page.getByTestId('ci-echo-result')).toContainText('hello');
+  await expect(page.locator('#zerodeck-qam-host')).toHaveCount(1);
+  await expect(page.getByTestId('zerodeck-qam-panel')).toHaveCount(1);
+});

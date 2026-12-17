@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "id": "7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4",
+  "operation_id": "0b3a8e11-2c44-4f72-b0f8-62d8f8a9c111",
+  "action": {
+    "kind": "switch",
+    "target": {
+      "kind": "preview",
+      "pr": 123,
+      "full": true
+    }
+  },
+  "from": {
+    "version": "0.1.7",
+    "build_id": "build-a",
+    "channel": "stable",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "target": {
+    "version": "0.2.0-preview.1",
+    "channel": "stable",
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "host_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "preview": {
+      "pr": 123,
+      "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "scope": "full"
+    }
+  },
+  "source_generation": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "source_anchor": "1111111111111111111111111111111111111111111111111111111111111111",
+  "authorization": "cli-only",
+  "created_at": 1700000000,
+  "expires_at": 1700000300,
+  "authorized_at": 1700000010,
+  "consumed": false
+}

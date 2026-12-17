@@ -6,15 +6,26 @@ import {
 } from './cef-attempt.ts';
 import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
-import { PluginLoader, type PluginSummary } from './decky/plugin-loader.ts';
+import { PluginLoader } from './decky/plugin-loader.ts';
 import { renderFallback } from './fallback-banner.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
+import { parsePluginSummaries } from './protocol/validation.ts';
 import { discoverVisibleContext } from './qam/context.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
 import { discoverNativeQamRenderer } from './qam/native/discovery.ts';
 import { defaultQamStatus, type QamStatus } from './qam/status.ts';
-import { claimOwner, releaseOwner } from './steam/ownership.ts';
+import {
+  claimOwner,
+  createMountId,
+  createOwnership,
+  type OwnerMark,
+  PropertyTransaction,
+  releaseOwner,
+  snapshotPropertyDescriptor,
+  takeOwnershipHandoff,
+  updateOwnerAttempt,
+} from './steam/ownership.ts';
 import { createEsmRegistry, createWebpackRegistry } from './steam/registry.ts';
 import { detectRuntime } from './steam/runtime.ts';
 import { type AuthInfo, parseAuthResponse, WSRouter } from './wsrouter.ts';
@@ -32,6 +43,7 @@ declare global {
       attempt?: string;
       instance?: string;
       context?: string;
+      mount?: string;
     };
     __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
@@ -39,13 +51,22 @@ declare global {
   }
 }
 
+const DECKY_API_KEY = '__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit';
+
 // The daemon serves this bundle, so its URL names the daemon's host and port.
 const origin = daemonOrigin(import.meta.url);
 
 // The CEF attempt this bundle was served for. `bootstrap.js` puts the tuple in this module's own
 // URL, so an attempt that executes late cannot adopt the mutable globals of a newer attempt. An
 // active mount updates this tuple only via explicit `zerodeck:cef-attempt` re-injections.
-let owner: CefInjectionInfo = readInjection(import.meta.url, window.__zerodeckCef);
+const injected = readInjection(import.meta.url, window.__zerodeckCef);
+const mount = injected.mount ?? createMountId();
+let owner: CefInjectionInfo = {
+  instance: injected.instance,
+  context: injected.context,
+  attempt: injected.attempt,
+};
+const claimedMark: OwnerMark = { ...owner, mount };
 
 function isSuperseded(): boolean {
   return attemptIsSuperseded(owner, window.__zerodeckCef?.attempt);
@@ -53,250 +74,354 @@ function isSuperseded(): boolean {
 
 function start(): void {
   document.getElementById('zerodeck-fallback')?.remove();
-  const claim = claimOwner(window, owner);
+  const claim = claimOwner(window, claimedMark);
   if (claim === 'foreign') {
+    const handoff = takeOwnershipHandoff(window, claimedMark);
+    if (handoff) {
+      try {
+        handoff.restore();
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] failed to roll back the bootstrap handoff', err);
+      }
+    }
+    try {
+      releaseOwner(window, claimedMark);
+    } catch {
+      // Best effort: never touch a foreign loader's artifacts.
+    }
     const message =
       'ZeroDeck detected another Decky loader on this page and will not overwrite it. Remove one of the loaders and restart Steam.';
     console.error(`[ZeroDeck] ${message}`);
     renderFallback(discoverVisibleContext(), message);
     return;
   }
-  // Teardown removes only the marker this attempt installed, never a newer instance's marker.
-  const claimedMark = { ...owner };
+
+  // Adopt the bootstrap's single ownership transaction when present so its synthesized globals and
+  // strategy live exactly as long as this mounted instance; otherwise this is a direct load.
+  const ownership =
+    takeOwnershipHandoff(window, claimedMark) ?? createOwnership(window, claimedMark);
   let stopped = false;
+  const cleanups: Array<() => void> = [];
   let qamStatus: QamStatus = defaultQamStatus;
 
-  async function fetchAuthToken(): Promise<AuthInfo> {
-    const res = await fetch(`${origin}/auth/token`);
-    if (!res.ok) {
-      throw new Error(`auth token request failed with HTTP ${res.status}`);
-    }
-    const token = await res.text();
-    if (stopped) {
-      // The attempt that owns this fetch was replaced; never publish its token over a newer one.
-      throw new Error('this frontend instance was replaced');
-    }
-    window.zerodeckAuthToken = token;
-    window.deckyAuthToken = token;
-    return parseAuthResponse(token, res.headers.get('x-zerodeck-capabilities'));
-  }
-
-  /**
-   * Confirms the CEF attempt that injected this bundle. The daemon binds the confirmation to its
-   * instance, the CEF target and the attempt id, so a stale page cannot acknowledge a new
-   * injection. `qam_ready` is true only after the panel host committed its React tree.
-   */
-  async function confirmCef(router: WSRouter): Promise<void> {
-    if (!owner.attempt || stopped) return;
-    try {
-      await router.call('zerodeck/cef/confirm', {
-        ...owner,
-        qam_ready: qamStatus.mounted,
-        qam: qamStatus,
-      });
-    } catch (err: unknown) {
-      console.warn('[ZeroDeck] CEF confirmation failed', err);
-    }
-  }
-
-  let heartbeatInFlight = false;
-  async function heartbeatCef(router: WSRouter): Promise<void> {
-    if (!owner.attempt || stopped || heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    try {
-      await router.call('zerodeck/cef/heartbeat', {
-        ...owner,
-        qam_ready: qamStatus.mounted,
-        qam: qamStatus,
-      });
-    } catch (err: unknown) {
-      console.warn('[ZeroDeck] CEF heartbeat failed', err);
-    } finally {
-      heartbeatInFlight = false;
-    }
-  }
-
-  // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
-  // loads before the daemon is listening.
-  const router = new WSRouter({
-    baseUrl: webSocketBase(origin),
-    refreshAuthToken: fetchAuthToken,
-    onOpen: () => {
-      void confirmCef(router);
-      // A reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
-      requestInventoryRefresh();
-    },
-  });
-  const onCefAttempt = (event: Event) => {
-    if (stopped) return;
-    const detail = (event as CustomEvent<Partial<CefInjectionInfo> | undefined>).detail;
-    const adopted = adoptCefAttempt(owner, detail ?? window.__zerodeckCef);
-    if (adopted) {
-      owner = adopted;
-      const state = window.__zerodeckBootstrap;
-      if (state && qamStatus.mounted) {
-        state.status = 'active';
-        state.attempt = owner.attempt;
-        state.instance = owner.instance;
-        state.context = owner.context;
+  const runCleanups = (): void => {
+    const pending = cleanups.splice(0).reverse();
+    for (const cleanup of pending) {
+      try {
+        cleanup();
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] frontend cleanup failed', err);
       }
     }
-    void confirmCef(router);
   };
-  window.addEventListener('zerodeck:cef-attempt', onCefAttempt);
-  window.DeckyBackend = router;
 
-  // `@decky/ui` is externalized to the `DFL` global by the official plugin toolchain.
-  window.DFL = DFL;
-
-  const pickerDeps = {
-    list: (query: Record<string, unknown>) =>
-      router.call<[Record<string, unknown>], PickerListing>('utilities/filepicker', query),
-  };
-  const openPicker = (request: Parameters<typeof openFilePicker>[0]) =>
-    openFilePicker(request, pickerDeps);
-
-  // Install the `@decky/api` connection hook before any plugin module is imported.
-  installDeckyApi((version, pluginName) =>
-    createLoaderApi(
-      router,
-      pluginName,
-      {
-        origin,
-        getToken: () => window.zerodeckAuthToken,
-        openPicker,
-      },
-      version,
-    ),
-  );
-
-  const loader = new PluginLoader({
-    origin,
-    router,
-    getToken: () => window.zerodeckAuthToken,
-    openPicker,
-    onError: ({ name, error }) => {
-      console.error(`[ZeroDeck] failed to load ${name}: ${error}`);
-    },
-  });
-  window.DeckyPluginLoader = loader;
-
-  const runtime = detectRuntime();
-  const registry =
-    runtime.kind === 'webpack'
-      ? createWebpackRegistry(globalThis as never)
-      : runtime.kind === 'esm' || runtime.kind === 'vite'
-        ? createEsmRegistry(globalThis as never)
-        : undefined;
-  const nativeRenderer = registry ? discoverNativeQamRenderer(registry) : undefined;
-
-  const qam = new QamHost({
-    router,
-    loader,
-    origin,
-    getToken: () => window.zerodeckAuthToken,
-    openPicker,
-    home: '/home/deck',
-    nativeRenderer,
-    nativeMode: window.__zerodeckQamMode !== 'off',
-    onStatusChange: (status) => {
-      qamStatus = status;
-      void confirmCef(router);
-    },
-    onReady: () => {
-      // Mark only the attempt this instance owns: a late module must not confirm a newer one.
-      const state = window.__zerodeckBootstrap;
-      if (state && (!owner.attempt || state.attempt === owner.attempt)) {
-        state.status = 'active';
-        state.attempt = owner.attempt;
-        state.instance = owner.instance;
-        state.context = owner.context;
-      }
-      void confirmCef(router);
-    },
-  });
-  qam.mount();
-
-  // A CEF retry replaces the loader on the same page: release this instance before the replacement
-  // bundle runs so sockets, listeners, timers and the React root never pile up.
-  const stopForRetry = () => {
-    window.__zerodeckTeardown?.();
-  };
-  window.addEventListener('zerodeck:bootstrap-retry', stopForRetry);
-
-  const heartbeat = setInterval(() => {
-    void heartbeatCef(router);
-  }, 10_000);
-
-  window.__zerodeckTeardown = () => {
+  // Teardown is installed before observable work. Every resource registers its own cleanup, and a
+  // failing step never prevents the remaining publications or the owner marker from being released.
+  const teardown = (): void => {
     if (stopped) return;
     stopped = true;
-    window.removeEventListener('zerodeck:bootstrap-retry', stopForRetry);
-    window.removeEventListener('zerodeck:cef-attempt', onCefAttempt);
-    clearInterval(heartbeat);
-    router.stop();
-    qam.unmount();
-    cancelActivePickers();
-    loader.dispose();
-    releaseOwner(window, claimedMark);
-    delete window.__zerodeckTeardown;
+    try {
+      runCleanups();
+    } finally {
+      try {
+        ownership.restore();
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] failed to restore owned globals', err);
+      }
+      try {
+        releaseOwner(window, claimedMark);
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] failed to release the owner marker', err);
+      }
+    }
   };
 
-  // Events and refreshes share one serialised chain so an older snapshot can never overwrite a
-  // newer event. The chain awaits the read only: applying a snapshot and initialising plugins
-  // happen without blocking the next event.
-  let inventoryChain: Promise<void> = Promise.resolve();
-  let refreshQueued = false;
-  let refreshPending = false;
-
-  function applyInventory(read: () => Promise<PluginSummary[]>): Promise<void> {
-    inventoryChain = inventoryChain
-      .then(async () => {
-        const plugins = await read();
-        if (stopped) return;
-        void loader.applyInventory(plugins);
-      })
-      .catch((err: unknown) => {
-        console.warn('[ZeroDeck] failed to refresh plugins', err);
-      });
-    return inventoryChain;
+  if (!ownership.publish('__zerodeckTeardown', teardown)) {
+    try {
+      ownership.restore();
+    } catch (err: unknown) {
+      console.warn('[ZeroDeck] failed to restore owned globals', err);
+    }
+    try {
+      releaseOwner(window, claimedMark);
+    } catch {
+      // Best effort: there is nothing else to release when teardown cannot be installed.
+    }
+    console.error('[ZeroDeck] failed to install the frontend teardown handler');
+    return;
   }
 
-  function requestInventoryRefresh(): void {
-    if (refreshQueued) {
-      // A reconnect or action while a read is in flight needs its own snapshot: the pending read
-      // may have started before the change and its socket may already be gone.
-      refreshPending = true;
-      return;
+  try {
+    async function fetchAuthToken(signal?: AbortSignal): Promise<AuthInfo> {
+      const res = await fetch(`${origin}/auth/token`, { signal });
+      if (!res.ok) {
+        throw new Error(`auth token request failed with HTTP ${res.status}`);
+      }
+      const token = await res.text();
+      if (stopped || !ownership.active || signal?.aborted) {
+        // The attempt that owns this fetch was replaced; never publish its token over a newer one.
+        throw new Error('this frontend instance was replaced');
+      }
+      const parsed = parseAuthResponse(token, res.headers.get('x-zerodeck-capabilities'));
+      if (
+        !ownership.publish('zerodeckAuthToken', token) ||
+        !ownership.publish('deckyAuthToken', token)
+      ) {
+        throw new Error('this frontend instance was replaced');
+      }
+      return parsed;
     }
-    refreshQueued = true;
-    void applyInventory(() => router.call<[], PluginSummary[]>('loader/get_plugins')).finally(
-      () => {
+
+    /**
+     * Confirms the CEF attempt that injected this bundle. The daemon binds the confirmation to its
+     * instance, the CEF target and the attempt id, so a stale page cannot acknowledge a new
+     * injection. `qam_ready` is true only after the panel host committed its React tree.
+     */
+    async function confirmCef(router: WSRouter): Promise<void> {
+      if (!owner.attempt || stopped) return;
+      try {
+        await router.call('zerodeck/cef/confirm', {
+          ...owner,
+          qam_ready: qamStatus.mounted,
+          qam: qamStatus,
+        });
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] CEF confirmation failed', err);
+      }
+    }
+
+    let heartbeatInFlight = false;
+    async function heartbeatCef(router: WSRouter): Promise<void> {
+      if (!owner.attempt || stopped || heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      try {
+        await router.call('zerodeck/cef/heartbeat', {
+          ...owner,
+          qam_ready: qamStatus.mounted,
+          qam: qamStatus,
+        });
+      } catch (err: unknown) {
+        console.warn('[ZeroDeck] CEF heartbeat failed', err);
+      } finally {
+        heartbeatInFlight = false;
+      }
+    }
+
+    // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
+    // loads before the daemon is listening.
+    const router = new WSRouter({
+      baseUrl: webSocketBase(origin),
+      refreshAuthToken: fetchAuthToken,
+      onOpen: () => {
+        void confirmCef(router);
+        // A reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
+        requestInventoryRefresh();
+      },
+    });
+    cleanups.push(() => router.stop());
+
+    const onCefAttempt = (event: Event) => {
+      if (stopped || !ownership.active) return;
+      const detail = (event as CustomEvent<Partial<CefInjectionInfo> | undefined>).detail;
+      const adopted = adoptCefAttempt(owner, detail ?? window.__zerodeckCef);
+      if (adopted) {
+        // Adopting a newer attempt changes confirmation identity only; the mount stays owned.
+        owner = adopted;
+        updateOwnerAttempt(window, claimedMark, owner.attempt);
+        const state = window.__zerodeckBootstrap;
+        if (state && qamStatus.mounted) {
+          state.status = 'active';
+          state.attempt = owner.attempt;
+          state.instance = owner.instance;
+          state.context = owner.context;
+        }
+      }
+      void confirmCef(router);
+    };
+    window.addEventListener('zerodeck:cef-attempt', onCefAttempt);
+    cleanups.push(() => window.removeEventListener('zerodeck:cef-attempt', onCefAttempt));
+
+    if (!ownership.publish('DeckyBackend', router)) {
+      throw new Error('failed to publish DeckyBackend');
+    }
+
+    // `@decky/ui` is externalized to the `DFL` global by the official plugin toolchain.
+    if (!ownership.publish('DFL', DFL)) {
+      throw new Error('failed to publish DFL');
+    }
+
+    const pickerDeps = {
+      list: (query: Record<string, unknown>) =>
+        router.call<[Record<string, unknown>], PickerListing>('utilities/filepicker', query),
+    };
+    const openPicker = (request: Parameters<typeof openFilePicker>[0]) =>
+      openFilePicker(request, pickerDeps);
+    cleanups.push(() => cancelActivePickers());
+
+    // Install the `@decky/api` connection hook before any plugin module is imported.
+    const apiScope = globalThis as object;
+    const originalApiBridgeOnWindow = snapshotPropertyDescriptor(window, DECKY_API_KEY);
+    const originalApiBridgeOnGlobal = snapshotPropertyDescriptor(apiScope, DECKY_API_KEY);
+    installDeckyApi((version, pluginName) =>
+      createLoaderApi(
+        router,
+        pluginName,
+        {
+          origin,
+          getToken: () => window.zerodeckAuthToken,
+          openPicker,
+        },
+        version,
+      ),
+    );
+    const descriptorValue = (scope: object, key: string): unknown => {
+      const descriptor = snapshotPropertyDescriptor(scope, key);
+      return descriptor && 'value' in descriptor ? descriptor.value : undefined;
+    };
+    const globalBridge = descriptorValue(apiScope, DECKY_API_KEY);
+    const apiBridge = descriptorValue(window, DECKY_API_KEY) ?? globalBridge;
+    if (apiScope === window) {
+      if (!ownership.adopt(DECKY_API_KEY, apiBridge, originalApiBridgeOnWindow)) {
+        throw new Error('failed to publish the @decky/api connection bridge');
+      }
+    } else {
+      // In non-browser test hosts `globalThis` and `window` can differ; track both scopes so the
+      // bridge is visible to page code and still restored cleanly on teardown.
+      const globalBridgeOwnership = new PropertyTransaction(apiScope);
+      if (!globalBridgeOwnership.adopt(DECKY_API_KEY, globalBridge, originalApiBridgeOnGlobal)) {
+        throw new Error('failed to track the @decky/api connection bridge');
+      }
+      cleanups.push(() => globalBridgeOwnership.restore());
+      if (!ownership.publish(DECKY_API_KEY, apiBridge)) {
+        throw new Error('failed to publish the @decky/api connection bridge');
+      }
+    }
+
+    const loader = new PluginLoader({
+      origin,
+      router,
+      getToken: () => window.zerodeckAuthToken,
+      openPicker,
+      onError: ({ name, error }) => {
+        console.error(`[ZeroDeck] failed to load ${name}: ${error}`);
+      },
+    });
+    cleanups.push(() => loader.dispose());
+    if (!ownership.publish('DeckyPluginLoader', loader)) {
+      throw new Error('failed to publish DeckyPluginLoader');
+    }
+
+    const runtime = detectRuntime();
+    const registry =
+      runtime.kind === 'webpack'
+        ? createWebpackRegistry(globalThis as never)
+        : runtime.kind === 'esm' || runtime.kind === 'vite'
+          ? createEsmRegistry(globalThis as never)
+          : undefined;
+    const nativeRenderer = registry ? discoverNativeQamRenderer(registry) : undefined;
+
+    const qam = new QamHost({
+      router,
+      loader,
+      origin,
+      getToken: () => window.zerodeckAuthToken,
+      openPicker,
+      home: '/home/deck',
+      nativeRenderer,
+      nativeMode: window.__zerodeckQamMode !== 'off',
+      onStatusChange: (status) => {
+        qamStatus = status;
+        void confirmCef(router);
+      },
+      onReady: () => {
+        // Mark only the attempt this instance owns: a late module must not confirm a newer one.
+        const state = window.__zerodeckBootstrap;
+        if (state && (!owner.attempt || state.attempt === owner.attempt)) {
+          state.status = 'active';
+          state.attempt = owner.attempt;
+          state.instance = owner.instance;
+          state.context = owner.context;
+        }
+        void confirmCef(router);
+      },
+    });
+    cleanups.push(() => qam.unmount());
+    qam.mount();
+
+    // A CEF retry replaces the loader on the same page: release this instance before the replacement
+    // bundle runs so sockets, listeners, timers and the React root never pile up.
+    const stopForRetry = () => teardown();
+    window.addEventListener('zerodeck:bootstrap-retry', stopForRetry);
+    cleanups.push(() => window.removeEventListener('zerodeck:bootstrap-retry', stopForRetry));
+
+    const heartbeat = setInterval(() => {
+      void heartbeatCef(router);
+    }, 10_000);
+    cleanups.push(() => clearInterval(heartbeat));
+
+    // Events and refreshes share one serialised chain so an older snapshot can never overwrite a
+    // newer event. The chain awaits the read only: applying a snapshot and initialising plugins
+    // happen without blocking the next event.
+    let inventoryChain: Promise<void> = Promise.resolve();
+    let refreshQueued = false;
+    let refreshPending = false;
+
+    function applyInventory(read: () => Promise<unknown>): Promise<void> {
+      inventoryChain = inventoryChain
+        .then(async () => {
+          const plugins = parsePluginSummaries(await read());
+          if (stopped) return;
+          void loader.applyInventory(plugins);
+        })
+        .catch((err: unknown) => {
+          console.warn('[ZeroDeck] failed to refresh plugins', err);
+        });
+      return inventoryChain;
+    }
+
+    function requestInventoryRefresh(): void {
+      if (refreshQueued) {
+        // A reconnect or action while a read is in flight needs its own snapshot: the pending read
+        // may have started before the change and its socket may already be gone.
+        refreshPending = true;
+        return;
+      }
+      refreshQueued = true;
+      void applyInventory(() => router.call<[], unknown>('loader/get_plugins')).finally(() => {
         refreshQueued = false;
         if (refreshPending && !stopped) {
           refreshPending = false;
           requestInventoryRefresh();
         }
-      },
-    );
+      });
+    }
+
+    router.addEventListener('loader/plugins_changed', (plugins) => {
+      applyInventory(async () => plugins);
+    });
+    const reloadTarget = (payload: unknown): string | undefined => {
+      if (typeof payload !== 'object' || payload === null || Array.isArray(payload))
+        return undefined;
+      const plugin = (payload as { plugin?: unknown }).plugin;
+      return typeof plugin === 'string' && plugin.length > 0 ? plugin : undefined;
+    };
+    router.addEventListener('zerodeck/plugin_reloaded', (payload) => {
+      const plugin = reloadTarget(payload);
+      if (plugin) void loader.reload(plugin);
+    });
+    router.addEventListener('zerodeck/frontend_reloaded', (payload) => {
+      const plugin = reloadTarget(payload);
+      if (plugin) void loader.reload(plugin);
+    });
+
+    loader.onInventoryStale(requestInventoryRefresh);
+
+    router.start();
+    requestInventoryRefresh();
+  } catch (err: unknown) {
+    console.error('[ZeroDeck] frontend startup failed', err);
+    teardown();
   }
-
-  router.addEventListener('loader/plugins_changed', (plugins) => {
-    applyInventory(async () => plugins as PluginSummary[]);
-  });
-  router.addEventListener('zerodeck/plugin_reloaded', (payload) => {
-    const { plugin } = payload as { plugin?: string };
-    if (plugin) void loader.reload(plugin);
-  });
-  router.addEventListener('zerodeck/frontend_reloaded', (payload) => {
-    const { plugin } = payload as { plugin?: string };
-    if (plugin) void loader.reload(plugin);
-  });
-
-  loader.onInventoryStale(requestInventoryRefresh);
-
-  router.start();
-  requestInventoryRefresh();
 }
 
 if (isSuperseded()) {

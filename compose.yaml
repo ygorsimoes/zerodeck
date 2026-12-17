@@ -37,7 +37,8 @@ x-dev: &dev
     - ${ZERODECK_FUZZ_TARGET:-fuzz-target}:/workspace/fuzz/target
     - node-modules:/workspace/node_modules
     - frontend-node-modules:/workspace/frontend/node_modules
-    - pnpm-store:/home/dev/.local/share/pnpm
+    - website-node-modules:/workspace/website/node_modules
+    - ${ZERODECK_PNPM_STORE:-pnpm-store}:/home/dev/.local/share/pnpm
   environment:
     # Passed through only when set on the host (CI sets them).
     - CI
@@ -146,6 +147,7 @@ volumes:
   fuzz-target:
   node-modules:
   frontend-node-modules:
+  website-node-modules:
   pnpm-store:
   privileged-target:
   privileged-cargo-home:

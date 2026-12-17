@@ -1,0 +1,61 @@
+---
+import Layout from '@/layouts/Layout.astro';
+import { BASE_PATH } from '@/lib/urls';
+---
+
+<Layout
+  title="ZeroDeck — A native, security-first plugin loader for Steam Deck"
+  description="A native, security-first plugin loader for Steam Deck. MIT licensed and intended to replace decky-loader."
+>
+  <main class="zd-landing flex-1">
+    <header class="mx-auto flex max-w-6xl items-center justify-between px-6 py-6">
+      <a href={`${BASE_PATH}/`} class="flex items-center gap-3 text-lg font-semibold tracking-tight">
+        <img src={`${BASE_PATH}/docs/assets/logo.svg`} alt="" class="h-8 w-8" />
+        ZeroDeck
+      </a>
+      <nav class="flex items-center gap-5 text-sm text-fd-muted-foreground" aria-label="Main navigation">
+        <a href={`${BASE_PATH}/docs/`} class="hover:text-fd-foreground">Docs</a>
+        <a href={`${BASE_PATH}/download/`} class="hover:text-fd-foreground">Download</a>
+        <a href={`${BASE_PATH}/changelog/`} class="hover:text-fd-foreground">Changelog</a>
+      </nav>
+    </header>
+
+    <section class="mx-auto max-w-6xl px-6 pb-24 pt-16 text-center md:pt-28">
+      <p class="mb-5 text-sm font-semibold tracking-[0.2em] text-emerald-500 uppercase">
+        Native · Open source · Rust
+      </p>
+      <h1 class="mx-auto max-w-4xl text-5xl font-bold tracking-tight md:text-7xl">
+        Your Steam Deck.<br />
+        <span class="text-emerald-500">A lighter plugin experience.</span>
+      </h1>
+      <p class="mx-auto mt-7 max-w-2xl text-lg text-fd-muted-foreground">
+        A native, security-first plugin loader designed for Steam Deck. Signed updates, isolated plugins
+        and compatibility with the Decky plugin ecosystem.
+      </p>
+      <div class="mt-9 flex flex-wrap justify-center gap-3">
+        <a href={`${BASE_PATH}/docs/guides/steamdeck/`} class="rounded-lg bg-emerald-500 px-5 py-3 font-medium text-slate-950 hover:bg-emerald-400">
+          Get started
+        </a>
+        <a href={`${BASE_PATH}/docs/`} class="rounded-lg border border-fd-border px-5 py-3 font-medium hover:bg-fd-accent">
+          Documentation
+        </a>
+      </div>
+      <p class="mt-5 text-sm text-fd-muted-foreground">Pre-alpha · MIT License</p>
+    </section>
+
+    <section class="mx-auto grid max-w-6xl gap-5 px-6 pb-24 md:grid-cols-3">
+      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
+        <h2 class="text-xl font-semibold">Fast</h2>
+        <p class="mt-3 text-fd-muted-foreground">A native Rust core with a small frontend footprint.</p>
+      </article>
+      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
+        <h2 class="text-xl font-semibold">Secure</h2>
+        <p class="mt-3 text-fd-muted-foreground">Signed updates, verified archives and isolated plugin hosting.</p>
+      </article>
+      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
+        <h2 class="text-xl font-semibold">Compatible</h2>
+        <p class="mt-3 text-fd-muted-foreground">Designed for the existing Decky plugin contract.</p>
+      </article>
+    </section>
+  </main>
+</Layout>

@@ -1,0 +1,24 @@
+{
+  "state": "waiting_for_steam",
+  "reason": null,
+  "reason_code": null,
+  "attempt": null,
+  "context": null,
+  "qam_ready": false,
+  "qam": {
+    "surface": "none",
+    "phase": "waiting",
+    "registered": false,
+    "mounted": false,
+    "visible": false,
+    "reason": null
+  },
+  "consecutive_failures": 0,
+  "retry_in_ms": null,
+  "client": {
+    "runtime": "unknown",
+    "strategy": null,
+    "reason": null
+  },
+  "last_failure": null
+}

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use uuid::Uuid;
-use zerodeck_protocol::{AdminAction, WsCallPayload, WsServerMessage};
+use zerodeck_protocol::{AdminAction, AdminCancelResult, WsCallPayload, WsServerMessage};
 
 use crate::admin::{AdminBackend, AdminError};
 use crate::state::AppState;
@@ -115,7 +115,7 @@ pub(crate) async fn dispatch_admin(state: &AppState, call: &WsCallPayload) -> Ws
                 Err(error) => return error,
             };
             match backend.cancel(id).await {
-                Ok(cancelled) => reply(call.id, serde_json::json!({ "cancelled": cancelled })),
+                Ok(cancelled) => reply(call.id, AdminCancelResult { cancelled }),
                 Err(error) => admin_error(call.id, error),
             }
         }

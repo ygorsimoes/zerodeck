@@ -36,3 +36,12 @@ dist/
 # Test fixtures are checked in even though they live under a `dist/` directory.
 !deploy/update/tests/fixtures/*/dist/
 !deploy/update/tests/fixtures/*/dist/**
+
+# Website build output and generated documentation copies
+website/.astro/
+website/.source/
+website/.generated/
+website/dist/
+website/test-results/
+website/playwright-report/
+website/public/docs/assets/

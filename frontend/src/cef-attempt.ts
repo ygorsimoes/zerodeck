@@ -3,6 +3,8 @@ export interface CefInjectionInfo {
   instance: string;
   context: string;
   attempt: string;
+  /** Stable mount identity, independent from the CEF attempt that is being confirmed. */
+  mount?: string;
 }
 
 /**
@@ -17,11 +19,14 @@ export function readInjection(
   fallback?: Partial<CefInjectionInfo>,
 ): CefInjectionInfo {
   const params = new URL(moduleUrl).searchParams;
-  return {
+  const mount = params.get('cef_mount') ?? fallback?.mount;
+  const result: CefInjectionInfo = {
     instance: params.get('cef_instance') ?? fallback?.instance ?? '',
     context: params.get('cef_context') ?? fallback?.context ?? '',
     attempt: params.get('cef_attempt') ?? fallback?.attempt ?? '',
   };
+  if (mount !== undefined && mount !== '') result.mount = mount;
+  return result;
 }
 
 /**
@@ -38,7 +43,8 @@ export function isSuperseded(
 /**
  * Adopts a newer injection attempt delivered via `zerodeck:cef-attempt` when an active mount
  * survives a daemon restart or heartbeat-loss re-injection. Rejects empty attempts or events
- * targeting a different CEF context so an unrelated page target cannot hijack this mount.
+ * targeting a different CEF context so an unrelated page target cannot hijack this mount. The
+ * mount identity stays attached to the live mount even while its attempt changes.
  */
 export function adoptCefAttempt(
   current: CefInjectionInfo,
@@ -49,9 +55,15 @@ export function adoptCefAttempt(
   if (current.context && next?.context && next.context !== current.context) {
     return null;
   }
-  return {
+  if (current.mount && next?.mount && next.mount !== current.mount) {
+    return null;
+  }
+  const mount = current.mount ?? next?.mount;
+  const adopted: CefInjectionInfo = {
     instance: next?.instance ?? current.instance,
     context: next?.context ?? current.context,
     attempt,
   };
+  if (mount !== undefined && mount !== '') adopted.mount = mount;
+  return adopted;
 }

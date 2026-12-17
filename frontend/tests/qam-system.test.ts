@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { SystemPanel } from '../src/qam/system/panel.ts';
+import type { SystemRemoteState } from '../src/qam/system/types.ts';
 
 const baseStatus = {
   schema: 1,
@@ -224,4 +225,100 @@ test('the authorization hint is hidden until a real command exists', () => {
   );
   assert.doesNotMatch(html, /Autorize no Desktop Mode/);
   assert.doesNotMatch(html, /zerodeck-authorization-command/);
+});
+
+test('stale and disconnected snapshots display a warning and disable every privileged action', () => {
+  for (const kind of ['stale', 'disconnected'] as const) {
+    const html = renderToStaticMarkup(
+      createElement(SystemPanel, {
+        state: {
+          kind,
+          reason: 'transient failure',
+          snapshot: {
+            status: { ...baseStatus, admin_authorization: 'cli-only' },
+            operation: null,
+            plan,
+            authorizationCommand: `sudo zerodeckctl admin authorize --plan ${plan.id}`,
+          },
+        },
+      }),
+    );
+    assert.match(html, new RegExp(`data-state="${kind}"`));
+    assert.match(html, /desabilitadas/);
+    assert.match(html, /Detalhes do plano/);
+    for (const label of [
+      'Verificar atualizações',
+      'Atualizar canal',
+      'Stable',
+      'Beta',
+      'Rollback offline',
+      'Instalar versão',
+      'Instalar preview',
+      'Aplicar plano',
+      'Cancelar plano',
+      'Desinstalar',
+    ]) {
+      assert.match(
+        html,
+        new RegExp(`<button[^>]*disabled[^>]*>${label}</button>`),
+        `${label} must be disabled while ${kind}`,
+      );
+    }
+  }
+});
+
+test('loading, incompatible and indeterminate states disable privileged actions', () => {
+  const states: SystemRemoteState[] = [
+    { kind: 'loading' },
+    { kind: 'incompatible', reason: 'schema', snapshot: null },
+    {
+      kind: 'indeterminate',
+      reason: 'outcome unknown',
+      operationId: plan.operation_id,
+      snapshot: {
+        status: { ...baseStatus, admin_authorization: 'cli-only' },
+        operation: null,
+        plan,
+        authorizationCommand: null,
+      },
+    },
+  ];
+  for (const state of states) {
+    const html = renderToStaticMarkup(createElement(SystemPanel, { state }));
+    assert.match(html, new RegExp(`data-state="${state.kind}"`));
+    assert.match(html, /<button[^>]*disabled[^>]*>Verificar atualizações<\/button>/);
+    if (state.kind === 'indeterminate') {
+      assert.match(html, /<button[^>]*disabled[^>]*>Aplicar plano<\/button>/);
+      assert.match(html, /<button[^>]*disabled[^>]*>Cancelar plano<\/button>/);
+    }
+  }
+});
+
+test('explicit null operations and plans are not revived from the status snapshot', () => {
+  const statusWithStaleFields = {
+    ...baseStatus,
+    admin_authorization: 'polkit' as const,
+    operation: {
+      schema: 1,
+      id: 'old-op',
+      plan_id: plan.id,
+      action: { kind: 'upgrade' as const },
+      phase: 'applying' as const,
+      started_at: 1,
+    },
+    pending_plan: plan,
+  };
+  const html = renderToStaticMarkup(
+    createElement(SystemPanel, {
+      status: statusWithStaleFields,
+      operation: null,
+      plan: null,
+      planId: plan.id,
+      authorizationCommand: null,
+    }),
+  );
+  assert.doesNotMatch(html, /zerodeck-operation/);
+  assert.doesNotMatch(html, /Detalhes do plano/);
+  assert.doesNotMatch(html, /Aplicar plano/);
+  assert.doesNotMatch(html, /Cancelar plano/);
 });

@@ -16,6 +16,7 @@ pub const ADMIN_SCHEMA: u32 = 1;
 
 /// How privileged actions may be authorized on the current host.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "kebab-case")]
 pub enum AdminAuthorization {
     /// A working OS-mediated prompt is available outside the Steam page.
@@ -29,6 +30,7 @@ pub enum AdminAuthorization {
 
 /// Exact release destination the operator selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ReleaseTarget {
     /// Follow the stable channel.
@@ -51,6 +53,8 @@ pub enum ReleaseTarget {
 
 /// One administrative intent. The wire carries no free-form command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum AdminAction {
     /// Verify the signed catalog and persist the result.
@@ -78,6 +82,7 @@ pub enum AdminAction {
 
 /// Current phase of a persisted administrative operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AdminPhase {
     /// No operation is running.
@@ -103,6 +108,8 @@ pub enum AdminPhase {
 
 /// Identity of one installed generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct InstalledIdentity {
     /// Installed version.
     pub version: String,
@@ -118,6 +125,8 @@ pub struct InstalledIdentity {
 
 /// Exact destination resolved from the signed catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct PlannedTarget {
     /// Target version.
     pub version: String,
@@ -137,6 +146,7 @@ pub struct PlannedTarget {
 
 /// Identity of one approved preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PreviewIdentity {
     /// Pull request number.
     pub pr: u64,
@@ -148,6 +158,8 @@ pub struct PreviewIdentity {
 
 /// Single-use plan bound to one exact destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct AdminPlan {
     /// Wire schema.
     pub schema: u32,
@@ -185,6 +197,8 @@ pub struct AdminPlan {
 
 /// Persisted progress of one administrative operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct AdminOperation {
     /// Wire schema.
     pub schema: u32,
@@ -214,6 +228,8 @@ pub struct AdminOperation {
 
 /// Result of one signed catalog check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct AdminCheckResult {
     /// Persisted update check.
     pub update: UpdateStatus,
@@ -224,6 +240,8 @@ pub struct AdminCheckResult {
 
 /// Complete read-only status for the QAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct SystemStatus {
     /// Wire schema.
     pub schema: u32,
@@ -258,6 +276,14 @@ pub struct SystemStatus {
     /// Capabilities advertised by this daemon.
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// Reply for cancelling an unconsumed admin plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AdminCancelResult {
+    /// Whether the plan slot was cleared by this request.
+    pub cancelled: bool,
 }
 
 /// Validation failures for the closed admin contract.

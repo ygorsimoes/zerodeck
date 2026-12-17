@@ -11,7 +11,7 @@
 # runs on the newer glibc that SteamOS ships, while the reverse is not true.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
-ARG PNPM_VERSION=12.16.1
+ARG PNPM_VERSION=12.29.0
 
 FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
 
@@ -105,13 +105,18 @@ RUN case "${TARGETARCH:-amd64}" in \
 FROM toolchain AS dev
 ARG DEV_UID=1000
 ARG DEV_GID=1000
+ARG PLAYWRIGHT_VERSION=1.65.2
+RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
+    && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright
 RUN groupadd --non-unique --gid "${DEV_GID}" dev \
     && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev \
     && mkdir -p /workspace/target /workspace/node_modules /workspace/frontend/node_modules \
-        /workspace/fuzz/target /home/dev/.cargo /home/dev/.local/share/pnpm \
+        /workspace/website/node_modules /workspace/fuzz/target /home/dev/.cargo /home/dev/.local/share/pnpm \
     && chown -R dev:dev /workspace /home/dev
 ENV CARGO_HOME=/home/dev/.cargo \
     PATH=/home/dev/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     CARGO_TERM_COLOR=always \
     ZERODECK_IN_CONTAINER=1
 USER dev
@@ -132,10 +137,11 @@ FROM node AS frontend-source
 ARG PNPM_VERSION
 WORKDIR /app
 RUN npm install -g "pnpm@${PNPM_VERSION}"
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml biome.json ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY frontend/package.json frontend/
+COPY website/package.json website/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    pnpm install --frozen-lockfile
+    pnpm install --frozen-lockfile --filter @zerodeck/frontend...
 COPY frontend/ frontend/
 
 FROM frontend-source AS frontend-builder

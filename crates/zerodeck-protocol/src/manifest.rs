@@ -2,6 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Frontend module loading mode matching Decky's `PluginLoadType` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(type = "0 | 1"))]
 #[repr(u8)]
 pub enum PluginLoadType {
     LegacyEvalIife = 0,

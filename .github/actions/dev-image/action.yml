@@ -31,8 +31,9 @@ runs:
         cargo_home="${GITHUB_WORKSPACE}/.ci-cache/cargo-home"
         cargo_target="${GITHUB_WORKSPACE}/.ci-cache/target"
         fuzz_target="${GITHUB_WORKSPACE}/.ci-cache/fuzz-target"
-        mkdir -p "${cargo_home}" "${cargo_target}" "${fuzz_target}"
-        for directory in "${cargo_home}" "${cargo_target}" "${fuzz_target}"; do
+        pnpm_store="${GITHUB_WORKSPACE}/.ci-cache/pnpm-store"
+        mkdir -p "${cargo_home}" "${cargo_target}" "${fuzz_target}" "${pnpm_store}"
+        for directory in "${cargo_home}" "${cargo_target}" "${fuzz_target}" "${pnpm_store}"; do
           [[ -d "${directory}" && -w "${directory}" ]] || {
             echo "dev-image: cache directory is not writable: ${directory}" >&2
             exit 1
@@ -42,11 +43,13 @@ runs:
           echo "ZERODECK_CARGO_HOME=${cargo_home}"
           echo "ZERODECK_CARGO_TARGET=${cargo_target}"
           echo "ZERODECK_FUZZ_TARGET=${fuzz_target}"
+          echo "ZERODECK_PNPM_STORE=${pnpm_store}"
         } >>"${GITHUB_ENV}"
         {
           echo "cargo_home=${cargo_home}"
           echo "cargo_target=${cargo_target}"
           echo "fuzz_target=${fuzz_target}"
+          echo "pnpm_store=${pnpm_store}"
           echo "uid=$(id -u)"
           echo "gid=$(id -g)"
         } >>"${GITHUB_OUTPUT}"
@@ -78,6 +81,14 @@ runs:
         key: cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}
         restore-keys: |
           cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-
+
+    - name: Restore pnpm store
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prep.outputs.pnpm_store }}
+        key: pnpm-store-docker-${{ runner.os }}-${{ runner.arch }}-pnpm-12.29.0-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'frontend/package.json', 'website/package.json') }}
+        restore-keys: |
+          pnpm-store-docker-${{ runner.os }}-${{ runner.arch }}-pnpm-12.29.0-
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4

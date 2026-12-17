@@ -11,6 +11,7 @@ pub const PREVIEW_INDEX_SCHEMA: u32 = 1;
 
 /// What a preview replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewScope {
     /// Daemon, frontend and Python host only.
@@ -32,6 +33,7 @@ impl PreviewScope {
 
 /// One exact archive in a full-scope descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PreviewAsset {
     /// File name.
     pub name: String,
@@ -43,6 +45,7 @@ pub struct PreviewAsset {
 
 /// Full-scope asset set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PreviewAssets {
     /// Managed generation archive.
     pub managed: PreviewAsset,
@@ -58,6 +61,8 @@ pub struct PreviewAssets {
 
 /// Signed development preview descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct PreviewDescriptor {
     /// Schema 1 or 2.
     pub schema: u32,
@@ -112,6 +117,8 @@ impl PreviewDescriptor {
 
 /// One published preview index entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewIndexEntry {
     /// Pull request number.
@@ -149,6 +156,8 @@ pub struct PreviewIndexEntry {
 
 /// Signed preview index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewIndex {
     /// Schema.

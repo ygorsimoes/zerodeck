@@ -49,6 +49,36 @@ export interface PluginLoadError {
   error: string;
 }
 
+/** Cached derived view of the loader maps; identity changes only when relevant content changes. */
+export interface PluginSnapshot {
+  plugins: LoadedPlugin[];
+  summaries: PluginSummary[];
+  errors: PluginLoadError[];
+}
+
+function sameSummary(left: PluginSummary, right: PluginSummary): boolean {
+  return (
+    left.name === right.name &&
+    (left.version ?? null) === (right.version ?? null) &&
+    left.load_type === right.load_type &&
+    left.disabled === right.disabled &&
+    left.passive === right.passive &&
+    left.state === right.state &&
+    (left.failure_reason ?? null) === (right.failure_reason ?? null) &&
+    (left.revision ?? null) === (right.revision ?? null)
+  );
+}
+
+function sameErrors(left: readonly PluginLoadError[], right: readonly PluginLoadError[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (!a || !b || a.name !== b.name || a.error !== b.error) return false;
+  }
+  return true;
+}
+
 export interface PluginLoaderDeps {
   origin: string;
   getToken: () => string | undefined;
@@ -84,24 +114,55 @@ export class PluginLoader {
   private nextLoadToken = 0;
   private generation = 0;
   private disposed = false;
+  private snapshotDirty = true;
+  private cachedSnapshot: PluginSnapshot | null = null;
+  private lastNotifiedSnapshot: PluginSnapshot | null = null;
 
   constructor(deps: PluginLoaderDeps) {
     this.deps = deps;
+    this.lastNotifiedSnapshot = this.snapshot();
+  }
+
+  /**
+   * Derived snapshot of the three existing maps. The object and its arrays keep the same identity
+   * until relevant plugin content, order or errors change, so a UI can subscribe without
+   * recomputing joins on every render.
+   */
+  snapshot(): PluginSnapshot {
+    if (!this.snapshotDirty && this.cachedSnapshot) return this.cachedSnapshot;
+    const plugins = [...this.loaded.values()];
+    const summaries = [...this.summaries.values()];
+    const errors = [...this.errors.entries()].map(([name, error]) => ({ name, error }));
+    const previous = this.cachedSnapshot;
+    const equal =
+      previous !== null &&
+      previous.plugins.length === plugins.length &&
+      previous.plugins.every((plugin, index) => plugin === plugins[index]) &&
+      previous.summaries.length === summaries.length &&
+      previous.summaries.every((summary, index) => {
+        const next = summaries[index];
+        return next !== undefined && sameSummary(summary, next);
+      }) &&
+      sameErrors(previous.errors, errors);
+    const next = equal && previous ? previous : { plugins, summaries, errors };
+    this.cachedSnapshot = next;
+    this.snapshotDirty = false;
+    return next;
   }
 
   /** All successfully loaded plugin definitions, in backend order. */
   plugins(): LoadedPlugin[] {
-    return [...this.loaded.values()];
+    return [...this.snapshot().plugins];
   }
 
   /** Per-plugin load failures, for the Quick Access Menu and diagnostics. */
   loadErrors(): PluginLoadError[] {
-    return [...this.errors.entries()].map(([name, error]) => ({ name, error }));
+    return [...this.snapshot().errors];
   }
 
   /** Backend summaries from the last sync, including disabled and passive plugins. */
   pluginSummaries(): PluginSummary[] {
-    return [...this.summaries.values()];
+    return [...this.snapshot().summaries];
   }
 
   /** Subscribes a UI host to load/unload/reload changes. */
@@ -147,9 +208,19 @@ export class PluginLoader {
    */
   applyInventory(summaries: PluginSummary[]): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    this.summaries.clear();
-    for (const summary of summaries) {
-      this.summaries.set(summary.name, summary);
+    const currentSummaries = [...this.summaries.values()];
+    const changed =
+      currentSummaries.length !== summaries.length ||
+      summaries.some((summary, index) => {
+        const current = currentSummaries[index];
+        return !current || !sameSummary(current, summary);
+      });
+    if (changed) {
+      this.summaries.clear();
+      for (const summary of summaries) {
+        this.summaries.set(summary.name, summary);
+      }
+      this.snapshotDirty = true;
     }
 
     const enabled = new Set(
@@ -209,7 +280,9 @@ export class PluginLoader {
       return;
     }
     this.unload(summary.name);
-    this.errors.delete(summary.name);
+    if (this.errors.delete(summary.name)) {
+      this.snapshotDirty = true;
+    }
     this.nextLoadToken += 1;
     const token = this.nextLoadToken;
     this.loadTokens.set(summary.name, token);
@@ -246,13 +319,17 @@ export class PluginLoader {
         revision: summary.revision ?? null,
         definition,
       });
+      this.snapshotDirty = true;
       // Publish this plugin now: a slower sibling import must not delay a panel that can already
       // render it.
       this.notifyChange();
     } catch (err: unknown) {
       if (this.loadTokens.get(summary.name) === token) {
         const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-        this.errors.set(summary.name, message);
+        if (this.errors.get(summary.name) !== message) {
+          this.errors.set(summary.name, message);
+          this.snapshotDirty = true;
+        }
         this.deps.onError?.({ name: summary.name, error: message });
         this.notifyChange();
       }
@@ -281,7 +358,9 @@ export class PluginLoader {
     // The picker is a modal overlay: one open dialog blocks everything else, so it can only belong
     // to the plugin being retired. Reject it instead of letting it resolve into stale code.
     cancelActivePickers();
-    this.loaded.delete(name);
+    if (this.loaded.delete(name)) {
+      this.snapshotDirty = true;
+    }
     this.notifyChange();
   }
 
@@ -321,6 +400,7 @@ export class PluginLoader {
     }
     this.errors.clear();
     this.summaries.clear();
+    this.snapshotDirty = true;
     this.listeners.clear();
     this.staleListeners.clear();
   }
@@ -389,6 +469,9 @@ export class PluginLoader {
   }
 
   private notifyChange(): void {
+    const current = this.snapshot();
+    if (current === this.lastNotifiedSnapshot) return;
+    this.lastNotifiedSnapshot = current;
     this.deps.onChange?.();
     for (const listener of this.listeners) {
       listener();

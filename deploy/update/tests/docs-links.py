@@ -37,7 +37,7 @@ def slugify(heading: str) -> str:
     text = re.sub(r"<[^>]+>", "", heading)
     text = text.replace("`", "").strip().lower()
     text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
-    return re.sub(r"[\s]+", "-", text).strip("-")
+    return re.sub(r"\s", "-", text)
 
 
 def anchors(path: Path) -> set[str]:
@@ -47,7 +47,7 @@ def anchors(path: Path) -> set[str]:
         return set()
     counts: dict[str, int] = {}
     found: set[str] = set()
-    for heading in HEADING.findall(strip_non_content(text)):
+    for heading in HEADING.findall(INLINE_CODE.sub(lambda match: match.group(0).strip("`"), COMMENT.sub("", FENCED.sub("", text)))):
         slug = slugify(heading)
         occurrence = counts.get(slug, 0)
         counts[slug] = occurrence + 1
@@ -78,7 +78,7 @@ def check(root: Path, required: list[str]) -> int:
     for source in sorted(root.rglob("*.md")):
         relative = source.relative_to(root)
         if any(
-            part in {".git", "node_modules", "target", ".superpowers", ".ci-cache"}
+            part in {".git", "node_modules", "target", ".superpowers", ".ci-cache", "website"}
             for part in relative.parts
         ):
             continue
@@ -93,12 +93,17 @@ def check(root: Path, required: list[str]) -> int:
             continue
         for line, raw in references(text):
             parsed = urlsplit(raw)
-            if parsed.scheme or parsed.netloc or not parsed.path:
+            if parsed.scheme or parsed.netloc:
                 continue
-            target = unquote(parsed.path)
-            base = root if target.startswith("/") else source.parent
-            destination = (root / target.lstrip("/")) if target.startswith("/") else (base / target)
-            destination = destination.resolve()
+            if not parsed.path and not parsed.fragment:
+                continue
+            if parsed.path:
+                target = unquote(parsed.path)
+                base = root if target.startswith("/") else source.parent
+                destination = (root / target.lstrip("/")) if target.startswith("/") else (base / target)
+                destination = destination.resolve()
+            else:
+                destination = source
             if not destination.exists():
                 print(f"broken link: {source}:{line}: {raw}", file=sys.stderr)
                 failures += 1

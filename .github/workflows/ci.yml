@@ -126,6 +126,20 @@ jobs:
       - name: biome, tsc, build, tests
         run: just check-frontend
 
+  website:
+    name: website
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/web-deps
+        with:
+          deps: website
+      - name: website lint, typecheck, static build and tests
+        run: ZERODECK_NATIVE=1 just check-website
+
   docker:
     name: docker
     runs-on: ubuntu-latest
@@ -137,10 +151,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install just
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+      - uses: ./.github/actions/web-deps
         with:
-          tool: just@1.59.0
+          deps: frontend
       - name: Lint the infrastructure before packaging
         run: just lint-infra
       - name: Set up Docker Buildx
@@ -165,6 +178,7 @@ jobs:
       - name: Smoke the packaged image and validate its release archives
         env:
           ZERODECK_RUNTIME_BROWSER: "1"
+          ZERODECK_RUNTIME_PLAYWRIGHT: "1"
           ZERODECK_BROWSER_HARNESS: ${{ runner.temp }}/browser-harness
           # The required python job already runs the publication and signing simulations once.
           ZERODECK_RELEASE_SKIP_SIMULATIONS: "1"

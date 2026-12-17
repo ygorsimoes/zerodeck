@@ -1,0 +1,77 @@
+name: Web toolchain and dependencies
+description: >-
+  Installs the pinned Node/pnpm toolchain, restores the pnpm content-addressable store, installs
+  the requested workspace dependencies and the pinned Playwright Chromium browser.
+
+inputs:
+  deps:
+    description: Dependency scope to install (`website`, `frontend` or `all`).
+    default: all
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      with:
+        node-version: 26
+
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        version: 12.29.0
+
+    - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+      with:
+        tool: just@1.59.0
+
+    - name: Resolve pnpm store
+      id: store
+      shell: bash
+      run: |
+        store="$(pnpm store path)"
+        mkdir -p "${store}"
+        echo "path=${store}" >>"${GITHUB_OUTPUT}"
+        echo "version=$(pnpm --version)" >>"${GITHUB_OUTPUT}"
+
+    - name: Restore pnpm store
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: pnpm-store-native-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ steps.store.outputs.version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'frontend/package.json', 'website/package.json') }}
+        restore-keys: |
+          pnpm-store-native-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ steps.store.outputs.version }}-
+
+    - name: Install workspace dependencies
+      shell: bash
+      env:
+        DEPS: ${{ inputs.deps }}
+      run: |
+        set -euo pipefail
+        case "${DEPS}" in
+          website)
+            pnpm install --frozen-lockfile --filter @zerodeck/website... \
+              --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+            ;;
+          frontend)
+            pnpm install --frozen-lockfile --filter @zerodeck/frontend... \
+              --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+            ;;
+          all)
+            pnpm install --frozen-lockfile --config.confirmModulesPurge=false
+            ;;
+          *)
+            echo "unknown web dependency scope: ${DEPS}" >&2
+            exit 1
+            ;;
+        esac
+        echo "ZERODECK_DEPS_READY=1" >>"${GITHUB_ENV}"
+
+    - name: Install Playwright Chromium
+      shell: bash
+      env:
+        DEPS: ${{ inputs.deps }}
+      run: |
+        if [[ "${DEPS}" == "frontend" ]]; then
+          pnpm --dir frontend exec playwright install --with-deps chromium
+        else
+          pnpm --dir website exec playwright install --with-deps chromium
+        fi

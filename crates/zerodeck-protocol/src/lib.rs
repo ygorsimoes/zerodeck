@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+mod cef;
 mod environment;
 mod error;
 mod ipc;
 mod manifest;
+mod plugin;
 pub mod preview;
 pub mod qam;
 pub mod release;
@@ -14,21 +16,28 @@ pub mod update;
 mod ws;
 
 pub use admin::{
-    ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminCheckResult, AdminOperation, AdminPhase,
-    AdminPlan, AdminValidationError, InstalledIdentity, PlannedTarget, PreviewIdentity,
-    ReleaseTarget, SystemStatus, validate_admin_action, validate_admin_plan,
+    ADMIN_SCHEMA, AdminAction, AdminAuthorization, AdminCancelResult, AdminCheckResult,
+    AdminOperation, AdminPhase, AdminPlan, AdminValidationError, InstalledIdentity, PlannedTarget,
+    PreviewIdentity, ReleaseTarget, SystemStatus, validate_admin_action, validate_admin_plan,
 };
+pub use cef::{CefClientStatus, CefFailure, CefStatus, CefStatusReply};
 pub use environment::{CefMarkerState, SteamEnvironment, SteamOsRelease};
 pub use error::ProtocolError;
 pub use ipc::{
     PluginIpcError, PluginIpcFromWorker, PluginIpcToWorker, PluginIpcType, WorkerStartup,
 };
 pub use manifest::{PackageManifest, PluginLoadType, PluginManifest, RemoteBinarySpec};
+pub use plugin::{PluginHealthEntry, PluginState, PluginSummary};
 pub use preview::{
     PREVIEW_DESCRIPTOR_SCHEMA_V1, PREVIEW_DESCRIPTOR_SCHEMA_V2, PREVIEW_INDEX_SCHEMA, PreviewAsset,
     PreviewAssets, PreviewDescriptor, PreviewIndex, PreviewIndexEntry, PreviewScope, units_digest,
 };
 pub use qam::{QamPhase, QamStatus, QamSurface};
+pub use update::{
+    AvailableUpdate, InstalledInfo, UpdateCheckFailure, UpdateCheckReport, UpdateNeverOutcome,
+    UpdateOutcome, UpdateStatus, UpdateStatusNever, UpdateStatusReply, UpdateStatusUnreadable,
+    UpdateUnreadableOutcome,
+};
 pub use ws::{WsCallPayload, WsClientMessage, WsErrorDetail, WsMessageType, WsServerMessage};
 
 #[cfg(test)]

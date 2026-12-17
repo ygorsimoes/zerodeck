@@ -7,8 +7,15 @@
 function zerodeckBootstrap(page) {
   const info = page.__zerodeckCef || {};
   const state = page.__zerodeckBootstrap;
+  const sameContext = (state?.context ?? '') === (info.context ?? '');
 
-  if (state && state.status === 'active') {
+  // Reuse an active mount only when the injection targets the same CEF context. A newer attempt
+  // for that context is adopted by the live mount without tearing it down; another context must
+  // replace the mount instead of pointing its attempt at an unrelated document.
+  if (state && state.status === 'active' && sameContext) {
+    state.instance = info.instance ?? state.instance;
+    state.context = info.context ?? state.context;
+    state.attempt = info.attempt ?? state.attempt;
     page.dispatchEvent(new page.CustomEvent('zerodeck:cef-attempt', { detail: info }));
     return;
   }

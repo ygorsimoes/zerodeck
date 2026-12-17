@@ -1,0 +1,18 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
+    "noUncheckedIndexedAccess": false
+  },
+  "include": [
+    "tests",
+    "e2e",
+    "scripts",
+    "vite.config.ts",
+    "vite.e2e.config.ts",
+    "playwright.config.ts"
+  ]
+}

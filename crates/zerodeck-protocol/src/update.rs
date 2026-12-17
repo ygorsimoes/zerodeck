@@ -7,6 +7,8 @@ pub const UPDATE_STATUS_SCHEMA: u32 = 1;
 
 /// Durable, public-safe summary of one signed update check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]
 pub struct UpdateStatus {
     /// Schema version of this document.
     pub schema: u32,
@@ -29,6 +31,7 @@ pub struct UpdateStatus {
 
 /// Public identity of an eligible release, never its download location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AvailableUpdate {
     /// Signed release version.
     pub version: String,
@@ -40,6 +43,7 @@ pub struct AvailableUpdate {
 
 /// How the last check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateOutcome {
     /// The installed generation is the newest eligible release.
@@ -52,6 +56,7 @@ pub enum UpdateOutcome {
 
 /// Coarse reason a check failed, safe to show without paths or raw errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateCheckFailure {
     /// The signed channel could not be fetched.
@@ -62,6 +67,77 @@ pub enum UpdateCheckFailure {
     Expired,
     /// The local state or command input was not usable.
     Invalid,
+}
+
+/// Installed loader identity reported alongside the last update check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InstalledInfo {
+    /// Running loader version.
+    pub version: String,
+    /// Running loader build identity.
+    pub build_id: String,
+    /// Whether the daemon started without executing plugins.
+    pub safe_mode: bool,
+    /// Whether the Python plugin host was importable at startup.
+    pub python_host_ready: bool,
+}
+
+/// Outcome marker for a check that was never recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateNeverOutcome {
+    /// No check snapshot exists.
+    Never,
+}
+
+/// Panel-only reply for an installation that never recorded a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpdateStatusNever {
+    /// `never`.
+    pub outcome: UpdateNeverOutcome,
+}
+
+/// Outcome marker for a check snapshot this build cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateUnreadableOutcome {
+    /// The snapshot is malformed or has an unsupported schema.
+    Unreadable,
+}
+
+/// Panel-only reply for an unreadable check snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpdateStatusUnreadable {
+    /// `unreadable`.
+    pub outcome: UpdateUnreadableOutcome,
+}
+
+/// Shape of the `update` field returned by `zerodeck/update_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum UpdateCheckReport {
+    /// A readable persisted check.
+    Checked(UpdateStatus),
+    /// No check has been recorded yet.
+    Never(UpdateStatusNever),
+    /// The persisted check was malformed or has an unknown schema.
+    Unreadable(UpdateStatusUnreadable),
+}
+
+/// Complete read-only reply of `zerodeck/update_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpdateStatusReply {
+    /// Running loader identity.
+    pub installed: InstalledInfo,
+    /// Last signed update check, or its absence/unreadable marker.
+    pub update: UpdateCheckReport,
 }
 
 #[cfg(test)]

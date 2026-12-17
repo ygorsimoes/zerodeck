@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "checked_at": 1700000000,
+  "channel": "testing",
+  "outcome": "failed",
+  "available": null,
+  "valid_until": null,
+  "failure": "unreachable"
+}

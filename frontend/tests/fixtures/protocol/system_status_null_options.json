@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "installed": null,
+  "selected_channel": null,
+  "available": null,
+  "rollback_available": false,
+  "pinned": false,
+  "preview": null,
+  "operation": null,
+  "pending_plan": null,
+  "qam": {
+    "surface": "none",
+    "phase": "waiting",
+    "registered": false,
+    "mounted": false,
+    "visible": false,
+    "reason": null
+  },
+  "admin_authorization": "unavailable",
+  "capabilities": []
+}

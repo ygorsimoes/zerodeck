@@ -132,7 +132,7 @@ FROM node AS frontend-source
 ARG PNPM_VERSION
 WORKDIR /app
 RUN npm install -g "pnpm@${PNPM_VERSION}"
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY frontend/package.json frontend/
 COPY website/package.json website/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \

@@ -9,7 +9,7 @@
     "dev": "node scripts/sync-docs.mjs && astro dev --host 0.0.0.0",
     "build": "node scripts/sync-docs.mjs && astro build",
     "preview": "astro preview --host 0.0.0.0",
-    "check": "node scripts/sync-docs.mjs && tsc --noEmit -p tsconfig.json",
+    "check": "node scripts/sync-docs.mjs && astro sync && tsc --noEmit -p tsconfig.json",
     "test": "node --test tests/install.test.ts && playwright test",
     "lint": "biome check ."
   },

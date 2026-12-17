@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+import { ProtocolValidationError } from '../src/protocol/validation.ts';
 import { SystemController } from '../src/qam/system/controller.ts';
 import { SystemPanel } from '../src/qam/system/panel.ts';
 import {
@@ -673,7 +674,7 @@ test('invalid mutation responses are treated as potentially indeterminate and re
   assert.equal(controller.getState().remote.kind, 'fresh');
 });
 
-test('invalid authorize responses reconcile only with matching plan or operation evidence', async () => {
+test('authorization reconciliation recovers the command or expiry from a valid status', async () => {
   const api = fakeApi();
   const plan = makePlan();
   api.statusImpl = async () => baseStatus({ pending_plan: plan });
@@ -684,25 +685,131 @@ test('invalid authorize responses reconcile only with matching plan or operation
   await controller.authorize();
   assert.equal(controller.getState().remote.kind, 'indeterminate');
 
+  // The authorize route only returns the external command when approval is still absent.
+  // Releasing the intent lets a fresh panel request that command again.
   api.operationImpl = async () => null;
   await controller.refresh();
-  assert.equal(
-    controller.getState().remote.kind,
-    'indeterminate',
-    'an unrelated fresh status must not resolve an indeterminate authorization',
-  );
+  assert.equal(controller.getState().remote.kind, 'fresh');
+  assert.equal(controller.getState().pendingIntent, null);
+  assert.equal(snapshotOf(controller.getState().remote)?.plan?.id, plan.id);
+  assert.equal(snapshotOf(controller.getState().remote)?.plan?.authorized_at, null);
 
-  api.statusImpl = async () =>
-    baseStatus({ pending_plan: makePlan({ authorized_at: 1_700_000_050 }) });
+  // A subsequent intent also resolves when the plan expires or disappears while disconnected.
+  api.authorizeImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.authorize();
+  assert.equal(controller.getState().pendingIntent?.mutation, 'authorize');
+  api.statusImpl = async () => baseStatus({ pending_plan: null });
   await controller.refresh();
   assert.equal(controller.getState().remote.kind, 'fresh');
-  assert.equal(snapshotOf(controller.getState().remote)?.plan?.authorized_at, 1_700_000_050);
+  assert.equal(controller.getState().pendingIntent, null);
+});
 
+test('indeterminate intent survives incompatible status and invalid lookup until matching evidence', async () => {
+  const api = fakeApi();
+  const plan = makePlan({ authorized_at: 1_700_000_050 });
   api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
   await controller.refresh();
-  api.cancelImpl = async () => ({ cancelled: 'yes' }) as unknown as { cancelled: boolean };
-  await controller.cancel();
+  api.applyImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.apply();
+  assert.equal(controller.getState().pendingIntent?.mutation, 'apply');
+
+  api.statusImpl = async () => {
+    throw new ProtocolValidationError('invalid status', '$.schema');
+  };
+  await controller.refresh();
+  assert.equal(controller.getState().remote.kind, 'incompatible');
+  assert.equal(controller.getState().pendingIntent?.mutation, 'apply');
+  assert.equal(systemAccess(controller.getState().remote).canApply, false);
+
+  api.statusImpl = async () => baseStatus({ pending_plan: null, operation: null });
+  api.operationImpl = async () => {
+    throw new ProtocolValidationError('invalid operation', '$.phase');
+  };
+  await controller.refresh();
+  assert.equal(controller.getState().remote.kind, 'incompatible');
+  assert.equal(controller.getState().pendingIntent?.mutation, 'apply');
+
+  api.operationImpl = async () => null;
+  await controller.refresh();
   assert.equal(controller.getState().remote.kind, 'indeterminate');
+  assert.equal(controller.getState().pendingIntent?.mutation, 'apply');
+
+  api.operationImpl = async () => makeOperation({ id: plan.operation_id, plan_id: plan.id });
+  await controller.refresh();
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'fresh');
+  assert.equal(state.pendingIntent, null);
+  assert.equal(snapshotOf(state.remote)?.operation?.id, plan.operation_id);
+});
+
+test('apply reconciliation does not infer success from a generation change and preserves active work', async () => {
+  const api = fakeApi();
+  const plan = makePlan({ authorized_at: 1_700_000_050 });
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+  api.applyImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.apply();
+
+  const otherOperation = makeOperation({
+    id: 'op-other',
+    plan_id: 'plan-other',
+    phase: 'applying',
+    finished_at: null,
+  });
+  api.operationImpl = async () => null;
+  api.statusImpl = async () =>
+    baseStatus({
+      installed: { version: '0.2.0', build_id: 'build-b', digest: 'b'.repeat(64) },
+      pending_plan: null,
+      operation: otherOperation,
+    });
+  await controller.refresh();
+
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'indeterminate');
+  assert.equal(state.pendingIntent?.mutation, 'apply');
+  const snapshot = snapshotOf(state.remote);
+  assert.equal(
+    snapshot?.operation?.id,
+    otherOperation.id,
+    'different active operation stays visible',
+  );
+  assert.equal(snapshot?.status.installed?.version, '0.2.0');
+  assert.equal(systemAccess(state.remote).canApply, false);
+});
+
+test('cancel reconciliation presents a terminal operation for the plan as evidence', async () => {
+  const api = fakeApi();
+  const plan = makePlan();
+  api.statusImpl = async () => baseStatus({ pending_plan: plan });
+  const controller = new SystemController({ api, now: () => NOW_MS });
+  await controller.refresh();
+  api.cancelImpl = async () => {
+    throw indeterminateError();
+  };
+  await controller.cancel();
+  assert.equal(controller.getState().pendingIntent?.mutation, 'cancel');
+
+  const terminal = makeOperation({
+    id: plan.operation_id,
+    plan_id: plan.id,
+    phase: 'succeeded',
+    finished_at: 1_700_000_050,
+  });
+  api.statusImpl = async () => baseStatus({ pending_plan: null, operation: terminal });
+  await controller.refresh();
+  const state = controller.getState();
+  assert.equal(state.remote.kind, 'fresh');
+  assert.equal(state.pendingIntent, null);
+  assert.equal(snapshotOf(state.remote)?.operation?.phase, 'succeeded');
 });
 
 test('invalid apply result identity is rejected and marked indeterminate', async () => {

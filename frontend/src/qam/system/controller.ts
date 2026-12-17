@@ -69,6 +69,9 @@ export class SystemController {
   private readInFlight: Promise<void> | null = null;
   private reconcileAfterMutation = false;
   private postMutationReconcile: Promise<void> | null = null;
+  private pendingIntent: IndeterminateIntent | null = null;
+  private pendingReason: string | null = null;
+  private pendingResolutionInvalid = false;
   private resolvePostMutationReconcile: (() => void) | null = null;
   private disposed = false;
   private state: SystemControllerState;
@@ -106,12 +109,8 @@ export class SystemController {
     this.activeRefresh = null;
     this.reconcileInFlight = null;
     if (!wasConnected && this.remote.kind === 'disconnected') return;
-    if (this.remote.kind === 'indeterminate') {
-      // Keep the indeterminate operation so reconnecting reconciles it instead of erasing it.
-      this.emit();
-      return;
-    }
     const previous = snapshotOf(this.remote);
+    // A pending intent lives outside the remote state and survives disconnects.
     this.setRemote({ kind: 'disconnected', snapshot: previous, reason });
   }
 
@@ -493,6 +492,8 @@ export class SystemController {
     this.resolvePostMutationReconcile?.();
     this.resolvePostMutationReconcile = null;
     this.postMutationReconcile = null;
+    this.pendingIntent = null;
+    this.pendingReason = null;
     this.listeners.clear();
   }
 
@@ -513,7 +514,7 @@ export class SystemController {
         });
         return;
       }
-      if (this.remote.kind === 'indeterminate') {
+      if (this.pendingIntent) {
         await this.resolveIndeterminate(status, epoch);
         return;
       }
@@ -530,7 +531,10 @@ export class SystemController {
         });
         return;
       }
-      if (this.remote.kind === 'indeterminate') return;
+      if (this.pendingIntent) {
+        // Preserve the pending intent across transient read failures.
+        return;
+      }
       const reason = describeSystemErrorString(err);
       const previous = snapshotOf(this.remote);
       if (previous) {
@@ -542,8 +546,7 @@ export class SystemController {
   }
 
   private indeterminateIntent(): IndeterminateIntent | null {
-    if (this.remote.kind !== 'indeterminate') return null;
-    return this.remote.intent ?? null;
+    return this.pendingIntent;
   }
 
   private async resolveIndeterminate(status: SystemStatus, epoch: number): Promise<void> {
@@ -551,23 +554,61 @@ export class SystemController {
     // Without a retained intent there is no evidence that the unknown outcome resolved.
     if (!intent) return;
     const previous = snapshotOf(this.remote);
+    this.pendingResolutionInvalid = false;
+    let resolved = false;
     switch (intent.mutation) {
       case 'check':
-        this.ingestFreshStatus(status, epoch, previous);
-        return;
+        resolved = this.completeIntent(status, epoch, previous);
+        break;
       case 'plan':
-        this.resolvePlanIndeterminate(status, epoch, previous, intent);
-        return;
+        resolved = this.resolvePlanIndeterminate(status, epoch, previous, intent);
+        break;
       case 'authorize':
-        this.resolveAuthorizeIndeterminate(status, epoch, previous, intent);
-        return;
+        resolved = this.resolveAuthorizeIndeterminate(status, epoch, previous, intent);
+        break;
       case 'apply':
-        await this.resolveApplyIndeterminate(status, epoch, previous, intent);
-        return;
+        resolved = await this.resolveApplyIndeterminate(status, epoch, previous, intent);
+        break;
       case 'cancel':
-        this.resolveCancelIndeterminate(status, epoch, previous, intent);
-        return;
+        resolved = this.resolveCancelIndeterminate(status, epoch, previous, intent);
+        break;
     }
+    if (!resolved && epoch === this.epoch && !this.pendingResolutionInvalid) {
+      this.retainPendingSnapshot(status, epoch, previous);
+    }
+  }
+
+  /** Completes the pending intent only when `status` itself is a valid remote snapshot. */
+  private completeIntent(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+    operationOverride?: AdminOperation | null,
+  ): boolean {
+    if (this.disposed || epoch !== this.epoch) return false;
+    if (!isSystemStatusCompatible(status)) {
+      this.setRemote({
+        kind: 'incompatible',
+        reason: 'schema ou capacidades não suportados',
+        snapshot: previous,
+      });
+      return false;
+    }
+    this.pendingIntent = null;
+    this.pendingReason = null;
+    return this.ingestFreshStatus(status, epoch, previous, operationOverride);
+  }
+
+  /** Refreshes the visible snapshot while keeping the unknown intent separate and blocking. */
+  private retainPendingSnapshot(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+  ): void {
+    if (this.disposed || epoch !== this.epoch || !this.pendingIntent) return;
+    if (!isSystemStatusCompatible(status)) return;
+    this.remote = { kind: 'fresh', snapshot: this.buildSnapshot(status, previous) };
+    this.emit();
   }
 
   private resolvePlanIndeterminate(
@@ -575,15 +616,20 @@ export class SystemController {
     epoch: number,
     previous: SystemSnapshot | null,
     intent: IndeterminateIntent,
-  ): void {
+  ): boolean {
     const pending = status.pending_plan ?? null;
     if (pending) {
-      if (!this.planMatchesPlanIntent(pending, status, intent)) return;
-      this.ingestFreshStatus(status, epoch, previous);
-      return;
+      if (this.planMatchesPlanIntent(pending, status, intent)) {
+        return this.completeIntent(status, epoch, previous);
+      }
+      // A different plan occupies the slot; preserve the real state without associating it with
+      // the old intent. The original plan cannot still arrive once another plan is persisted.
+      return this.completeIntent(status, epoch, previous);
     }
-    if (isActiveOperation(status.operation)) return;
-    this.ingestFreshStatus(status, epoch, previous);
+    if (isActiveOperation(status.operation)) return false;
+    // Absence of a plan with no active operation is the best available terminal evidence; a
+    // delayed preparation that appears later is shown by the next reconciliation.
+    return this.completeIntent(status, epoch, previous);
   }
 
   private resolveAuthorizeIndeterminate(
@@ -591,20 +637,16 @@ export class SystemController {
     epoch: number,
     previous: SystemSnapshot | null,
     intent: IndeterminateIntent,
-  ): void {
-    const pending = status.pending_plan ?? null;
-    if (
-      pending &&
-      this.planIdentityMatchesIntent(pending, intent) &&
-      pending.authorized_at != null
-    ) {
-      this.ingestFreshStatus(status, epoch, previous);
-      return;
-    }
+  ): boolean {
+    // The authorize route is primarily a query: when external approval is absent it returns the
+    // exact command rather than performing privileged work. A valid status therefore resolves
+    // this intent (authorized plan, same un-authorized plan so the command can be requested
+    // again, expired/absent plan, or a matching operation to follow).
     const statusOperation = status.operation ?? null;
     if (statusOperation && this.operationMatchesIntent(statusOperation, intent)) {
-      this.ingestFreshStatus(status, epoch, previous, statusOperation);
+      return this.completeIntent(status, epoch, previous, statusOperation);
     }
+    return this.completeIntent(status, epoch, previous);
   }
 
   private resolveCancelIndeterminate(
@@ -612,12 +654,19 @@ export class SystemController {
     epoch: number,
     previous: SystemSnapshot | null,
     intent: IndeterminateIntent,
-  ): void {
+  ): boolean {
     const pending = status.pending_plan ?? null;
-    if (pending && (intent.planId === null || pending.id === intent.planId)) return;
+    if (pending && (intent.planId === null || pending.id === intent.planId)) {
+      return false;
+    }
     const statusOperation = status.operation ?? null;
-    if (statusOperation && this.operationConflictsWithIntent(statusOperation, intent)) return;
-    this.ingestFreshStatus(status, epoch, previous);
+    if (statusOperation && this.operationConflictsWithIntent(statusOperation, intent)) {
+      if (isActiveOperation(statusOperation)) return false;
+      // A terminal operation for the plan is evidence that the plan was applied instead of
+      // cancelled; present that result instead of remaining blocked forever.
+      return this.completeIntent(status, epoch, previous, statusOperation);
+    }
+    return this.completeIntent(status, epoch, previous);
   }
 
   private async resolveApplyIndeterminate(
@@ -625,45 +674,38 @@ export class SystemController {
     epoch: number,
     previous: SystemSnapshot | null,
     intent: IndeterminateIntent,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    const statusOperation = status.operation ?? null;
+    if (statusOperation && this.operationMatchesIntent(statusOperation, intent)) {
+      return this.completeIntent(status, epoch, previous, statusOperation);
+    }
     const operationId = intent.operationId;
-    if (!operationId) return;
+    if (!operationId) return false;
     let operation: AdminOperation | null;
     try {
       operation = await this.api.operation(operationId);
     } catch (err: unknown) {
-      if (this.disposed || !this.connected || epoch !== this.epoch) return;
+      if (this.disposed || !this.connected || epoch !== this.epoch) return false;
       if (isProtocolValidationError(err)) {
+        this.pendingResolutionInvalid = true;
         this.setRemote({
           kind: 'incompatible',
           reason: describeSystemErrorString(err),
           snapshot: previous,
         });
       }
-      // Still unknown: do not let a successful status poll erase the indeterminate operation.
-      return;
+      // Still unknown: preserve the intent and do not let a later status poll erase it.
+      return false;
     }
-    if (this.disposed || !this.connected || epoch !== this.epoch) return;
+    if (this.disposed || !this.connected || epoch !== this.epoch) return false;
     if (operation !== null) {
-      if (!this.operationMatchesIntent(operation, intent)) return;
-      this.ingestFreshStatus(status, epoch, previous, operation);
-      return;
+      if (!this.operationMatchesIntent(operation, intent)) return false;
+      return this.completeIntent(status, epoch, previous, operation);
     }
-    const statusOperation = status.operation ?? null;
-    if (statusOperation && this.operationMatchesIntent(statusOperation, intent)) {
-      this.ingestFreshStatus(status, epoch, previous, statusOperation);
-      return;
-    }
-    const intentGeneration = intent.installedGeneration;
-    const generationChanged =
-      intentGeneration !== null && intentGeneration !== installedGenerationKey(status);
-    const pendingPlan = status.pending_plan ?? null;
-    const planConsumedOrAbsent =
-      pendingPlan === null ||
-      (intent.planId !== null && (pendingPlan.id !== intent.planId || pendingPlan.consumed));
-    if (generationChanged && planConsumedOrAbsent) {
-      this.ingestFreshStatus(status, epoch, previous, null);
-    }
+    // Do not infer success from an arbitrary generation change, and never discard a different
+    // active operation returned by the daemon: retain both the visible status and the pending
+    // intent when there is no proof about the original operation.
+    return false;
   }
 
   private planMatchesPlanIntent(
@@ -676,14 +718,6 @@ export class SystemController {
     if (intent.action !== null && !sameAdminAction(plan.action, intent.action)) return false;
     if (intent.planId !== null && plan.id !== intent.planId) return false;
     if (intent.operationId !== null && plan.operation_id !== intent.operationId) return false;
-    return true;
-  }
-
-  private planIdentityMatchesIntent(plan: AdminPlan, intent: IndeterminateIntent): boolean {
-    if (intent.planId === null && intent.operationId === null) return false;
-    if (intent.planId !== null && plan.id !== intent.planId) return false;
-    if (intent.operationId !== null && plan.operation_id !== intent.operationId) return false;
-    if (intent.action !== null && !sameAdminAction(plan.action, intent.action)) return false;
     return true;
   }
 
@@ -950,20 +984,11 @@ export class SystemController {
 
   private markIndeterminate(err: unknown, intent: IndeterminateIntent): void {
     if (this.disposed) return;
-    const snapshot = snapshotOf(this.remote);
     const reason = describeSystemErrorString(err);
     this.error = describeSystemError(err);
-    if (!snapshot) {
-      this.setRemote({ kind: 'disconnected', snapshot: null, reason });
-      return;
-    }
-    this.setRemote({
-      kind: 'indeterminate',
-      snapshot,
-      reason,
-      operationId: intent.operationId,
-      intent,
-    });
+    this.pendingIntent = intent;
+    this.pendingReason = reason;
+    this.emit();
   }
 
   private intentForPlan(
@@ -995,6 +1020,7 @@ export class SystemController {
   }
 
   private freshSnapshot(): SystemSnapshot | null {
+    if (this.pendingIntent !== null) return null;
     return this.remote.kind === 'fresh' ? this.remote.snapshot : null;
   }
 
@@ -1056,14 +1082,33 @@ export class SystemController {
     this.emit();
   }
 
+  private presentedRemote(): SystemRemoteState {
+    if (this.pendingIntent && (this.remote.kind === 'fresh' || this.remote.kind === 'stale')) {
+      const snapshot = snapshotOf(this.remote);
+      if (snapshot) {
+        return {
+          kind: 'indeterminate',
+          snapshot,
+          reason: this.pendingReason ?? 'resultado desconhecido',
+          operationId: this.pendingIntent.operationId,
+          intent: this.pendingIntent,
+        };
+      }
+    }
+    return this.remote;
+  }
+
   private buildState(): SystemControllerState {
-    const snapshot = snapshotOf(this.remote);
+    const remote = this.presentedRemote();
+    const snapshot = snapshotOf(remote);
     const operationId =
-      this.remote.kind === 'indeterminate'
-        ? this.remote.operationId
+      this.pendingIntent !== null
+        ? this.pendingIntent.operationId
         : (snapshot?.operation?.id ?? null);
     return {
-      remote: this.remote,
+      remote,
+      pendingIntent: this.pendingIntent,
+      pendingReason: this.pendingReason,
       busy: this.mutation !== null,
       mutation: this.mutation,
       error: this.error,

@@ -112,7 +112,11 @@ export interface SystemError {
 }
 
 export interface SystemControllerState {
+  /** Presentation state derived from the remote snapshot; may overlay a pending intent. */
   remote: SystemRemoteState;
+  /** Unknown mutation outcome retained independently from connectivity/snapshot validity. */
+  pendingIntent: IndeterminateIntent | null;
+  pendingReason: string | null;
   busy: boolean;
   mutation: string | null;
   error: SystemError | null;

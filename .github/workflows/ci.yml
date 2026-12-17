@@ -134,17 +134,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 26
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
-        with:
-          tool: just@1.59.0
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 12.29.0
-      - name: Install the pinned Playwright browser
-        run: just _ci-website-setup
+      - uses: ./.github/actions/web-deps
       - name: website lint, typecheck, static build and tests
         run: ZERODECK_NATIVE=1 just check-website
 
@@ -159,10 +149,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install just
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
-        with:
-          tool: just@1.59.0
+      - uses: ./.github/actions/web-deps
       - name: Lint the infrastructure before packaging
         run: just lint-infra
       - name: Set up Docker Buildx
@@ -187,6 +174,7 @@ jobs:
       - name: Smoke the packaged image and validate its release archives
         env:
           ZERODECK_RUNTIME_BROWSER: "1"
+          ZERODECK_RUNTIME_PLAYWRIGHT: "1"
           ZERODECK_BROWSER_HARNESS: ${{ runner.temp }}/browser-harness
           # The required python job already runs the publication and signing simulations once.
           ZERODECK_RELEASE_SKIP_SIMULATIONS: "1"

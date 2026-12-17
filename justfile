@@ -104,7 +104,18 @@ clean:
 # Rust: rustfmt, clippy (-D warnings), rustdoc (-D warnings), tests
 [group('checks')]
 check-rust:
-    {{ dev }} just _fmt-check _clippy _doc _cargo-test
+    {{ dev }} just _fmt-check _clippy _doc _cargo-test _protocol-contracts
+
+# Protocol DTO bindings, fixtures and feature-gated Rust contract tests
+[group('checks')]
+check-protocol:
+    {{ dev }} just _protocol-contracts
+
+# Regenerate committed TypeScript bindings and Rust-serialized fixtures
+[group('checks')]
+update-protocol:
+    ZERODECK_UPDATE_TS_BINDINGS=1 cargo test -p zerodeck-protocol --features ts --test ts_bindings --locked
+    ZERODECK_UPDATE_PROTOCOL_FIXTURES=1 cargo test -p zerodeck-protocol --test wire_dto --locked
 
 # Rust test coverage report (HTML + lcov) into ./coverage (open coverage/html/index.html)
 [group('checks')]
@@ -158,12 +169,6 @@ _website-preview:
 [group('portal')]
 test-website:
     {{ dev }} just _website-deps _website-build _website-test
-
-# CI-only: install the pinned browser needed by the website Playwright suite (runs natively)
-[private]
-_ci-website-setup:
-    pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
-    pnpm --dir website exec playwright install --with-deps chromium
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('checks')]
@@ -566,6 +571,9 @@ _check-runtime tag image:
         install_fixture ci-echo-ui
         start_daemon
         browser_gate
+        if [[ "${ZERODECK_RUNTIME_PLAYWRIGHT:-0}" == "1" ]]; then
+            ZERODECK_E2E_URL="${base}" pnpm --dir frontend exec playwright test
+        fi
         stop_daemon
     fi
 
@@ -592,7 +600,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _py-lint _py-test _deny _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
+_check: _fmt-check _clippy _doc _cargo-test _protocol-contracts _py-lint _py-test _deny _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
 
 [private]
 _fmt: _deps
@@ -610,6 +618,11 @@ _clippy:
 [private]
 _doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+[private]
+_protocol-contracts:
+    cargo test -p zerodeck-protocol --features ts --locked
+    cargo clippy -p zerodeck-protocol --all-targets --features ts --locked -- -D warnings
 
 [private]
 _cargo-test:
@@ -787,6 +800,9 @@ _toolchain-sync:
         "$(sed -n 's/^ARG PNPM_VERSION=//p' Dockerfile)"
     expect "just in workflows vs Dockerfile JUST_VERSION" "$(sed -n 's/^ARG JUST_VERSION=//p' Dockerfile)" \
         $(grep -rhoE 'just@[0-9][0-9.]*' .github | cut -d@ -f2)
+    playwright="$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile)"
+    expect "website @playwright/test catalog vs Dockerfile PLAYWRIGHT_VERSION" "${playwright}" \
+        "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
     expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
         $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
     # Every external base image is pinned by digest; stage-to-stage references have no `:` or `/`.
@@ -809,7 +825,7 @@ _fe-deps-filtered:
 
 [private]
 _website-deps:
-    pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+    if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
 
 [private]
 _fe-lint:

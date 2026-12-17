@@ -105,6 +105,10 @@ RUN case "${TARGETARCH:-amd64}" in \
 FROM toolchain AS dev
 ARG DEV_UID=1000
 ARG DEV_GID=1000
+ARG PLAYWRIGHT_VERSION=1.65.2
+RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
+    && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright
 RUN groupadd --non-unique --gid "${DEV_GID}" dev \
     && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev \
     && mkdir -p /workspace/target /workspace/node_modules /workspace/frontend/node_modules \
@@ -112,6 +116,7 @@ RUN groupadd --non-unique --gid "${DEV_GID}" dev \
     && chown -R dev:dev /workspace /home/dev
 ENV CARGO_HOME=/home/dev/.cargo \
     PATH=/home/dev/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     CARGO_TERM_COLOR=always \
     ZERODECK_IN_CONTAINER=1
 USER dev

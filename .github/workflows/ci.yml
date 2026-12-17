@@ -135,6 +135,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/web-deps
+        with:
+          deps: website
       - name: website lint, typecheck, static build and tests
         run: ZERODECK_NATIVE=1 just check-website
 
@@ -150,6 +152,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/web-deps
+        with:
+          deps: frontend
       - name: Lint the infrastructure before packaging
         run: just lint-infra
       - name: Set up Docker Buildx

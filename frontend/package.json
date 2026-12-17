@@ -1,20 +1,4 @@
 {
-  "name": "@zerodeck/frontend",
-  "private": true,
-  "version": "0.1.7",
-  "license": "MIT",
-  "type": "module",
-  "engines": {
-    "node": ">=26"
-  },
-  "scripts": {
-    "build": "vite build && node scripts/check-bundle.mjs",
-    "build:e2e": "vite build --config vite.e2e.config.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
-    "lint": "biome check .",
-    "test": "node --test tests/",
-    "test:e2e": "playwright test"
-  },
   "devDependencies": {
     "@playwright/test": "catalog:",
     "@types/jsdom": "^30.0.0",
@@ -26,5 +10,21 @@
     "react-dom": "^19.3.1",
     "typescript": "catalog:",
     "vite": "^8.4.2"
-  }
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "license": "MIT",
+  "name": "@zerodeck/frontend",
+  "private": true,
+  "scripts": {
+    "build": "vite build && node scripts/check-bundle.mjs",
+    "build:e2e": "vite build --config vite.e2e.config.ts",
+    "lint": "biome check .",
+    "test": "node --test tests/",
+    "test:e2e": "playwright test",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json"
+  },
+  "type": "module",
+  "version": "0.1.10"
 }

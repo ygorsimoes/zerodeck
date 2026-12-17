@@ -245,3 +245,143 @@ test('property transaction ignores a throwing getter on a preexisting property',
   assert.equal(typeof Object.getOwnPropertyDescriptor(scope, 'guarded')?.get, 'function');
   assert.throws(() => scope.guarded);
 });
+
+test('loader artifacts published by an earlier mount stay recoverable with a stale marker', () => {
+  const scope: Record<string, unknown> = {};
+  const oldMark: OwnerMark = { instance: 'old', context: 'ctx', attempt: 'a1', mount: 'm1' };
+  assert.equal(claimOwner(scope, oldMark), 'owned');
+  const oldOwnership = createOwnership(scope, oldMark);
+  const keys = [
+    'DeckyBackend',
+    'DeckyPluginLoader',
+    'deckyAuthToken',
+    '__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit',
+  ] as const;
+  const oldValues = new Map<string, unknown>();
+  for (const key of keys) {
+    const value = { key, owner: 'old' };
+    oldValues.set(key, value);
+    assert.equal(oldOwnership.publish(key, value), true, key);
+    assert.equal(PropertyTransaction.ownsCurrentPublication(scope, key), true, key);
+  }
+
+  const newMark: OwnerMark = { instance: 'new', context: 'ctx', attempt: 'a2', mount: 'm2' };
+  assert.equal(claimOwner(scope, newMark), 'stale');
+  assert.deepEqual(scope.__zerodeckOwner, newMark);
+  for (const key of keys) assert.equal(scope[key], oldValues.get(key), key);
+
+  const newOwnership = createOwnership(scope, newMark);
+  const replacements = new Map<string, unknown>();
+  for (const key of keys) {
+    const value = { key, owner: 'new' };
+    replacements.set(key, value);
+    assert.equal(newOwnership.publish(key, value), true, key);
+    assert.equal(PropertyTransaction.ownsCurrentPublication(scope, key), true, key);
+  }
+  // The stale mount's teardown cannot remove the recovered publications.
+  oldOwnership.restore();
+  for (const key of keys) assert.equal(scope[key], replacements.get(key), key);
+});
+
+test('an external artifact or replacement blocks even after ZeroDeck published another artifact', () => {
+  const scope: Record<string, unknown> = {};
+  const oldMark: OwnerMark = { instance: 'old', context: 'ctx', attempt: 'a1', mount: 'm1' };
+  assert.equal(claimOwner(scope, oldMark), 'owned');
+  const ownership = createOwnership(scope, oldMark);
+  const ownBackend = { backend: 'ours' };
+  assert.equal(ownership.publish('DeckyBackend', ownBackend), true);
+
+  const externalLoader = { loader: 'external' };
+  scope.DeckyPluginLoader = externalLoader;
+  const newMark: OwnerMark = { instance: 'new', context: 'ctx', attempt: 'a2', mount: 'm2' };
+  assert.equal(claimOwner(scope, newMark), 'foreign');
+  assert.deepEqual(scope.__zerodeckOwner, oldMark);
+  assert.equal(scope.DeckyBackend, ownBackend);
+  assert.equal(scope.DeckyPluginLoader, externalLoader);
+
+  const externalBackend = { backend: 'external' };
+  scope.DeckyBackend = externalBackend;
+  assert.equal(PropertyTransaction.ownsCurrentPublication(scope, 'DeckyBackend'), false);
+  delete scope.DeckyPluginLoader;
+  assert.equal(claimOwner(scope, newMark), 'foreign');
+  assert.equal(scope.DeckyBackend, externalBackend);
+  assert.deepEqual(scope.__zerodeckOwner, oldMark);
+});
+
+test('uninspectable or getter-backed loader artifacts fail closed', () => {
+  const oldMark: OwnerMark = { instance: 'old', context: 'ctx', attempt: 'a1', mount: 'm1' };
+  const newMark: OwnerMark = { instance: 'new', context: 'ctx', attempt: 'a2', mount: 'm2' };
+  const setUps: Array<(scope: Record<string, unknown>) => void> = [
+    (scope) => {
+      Object.defineProperty(scope, 'DeckyPluginLoader', {
+        get: () => ({ loader: true }),
+        configurable: true,
+      });
+    },
+    (scope) => {
+      Object.defineProperty(scope, 'DeckyBackend', {
+        get() {
+          throw new Error('hostile getter');
+        },
+        configurable: true,
+      });
+    },
+    (scope) => {
+      Object.defineProperty(scope, 'deckyAuthToken', {
+        get: () => 'token',
+        set: () => {},
+        configurable: true,
+      });
+    },
+  ];
+  for (const setUp of setUps) {
+    const scope: Record<string, unknown> = { __zerodeckOwner: oldMark };
+    setUp(scope);
+    assert.equal(claimOwner(scope, newMark), 'foreign');
+    assert.deepEqual(scope.__zerodeckOwner, oldMark);
+  }
+
+  const proxied = new Proxy<Record<string, unknown>>(
+    { __zerodeckOwner: oldMark },
+    {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'DeckyBackend') throw new Error('hostile proxy');
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    },
+  );
+  assert.equal(claimOwner(proxied, newMark), 'foreign');
+  assert.deepEqual(proxied.__zerodeckOwner, oldMark);
+
+  const hostileMarker: Record<string, unknown> = {
+    DeckyPluginLoader: {},
+  };
+  Object.defineProperty(hostileMarker, '__zerodeckOwner', {
+    get: () => oldMark,
+    configurable: true,
+  });
+  assert.equal(claimOwner(hostileMarker, newMark), 'foreign');
+});
+
+test('normal teardown clears publication identities and leaves the next mount free', () => {
+  const scope: Record<string, unknown> = {};
+  const first: OwnerMark = { instance: 'i', context: 'c', attempt: 'a1', mount: 'm1' };
+  const second: OwnerMark = { instance: 'i', context: 'c', attempt: 'a2', mount: 'm2' };
+  assert.equal(claimOwner(scope, first), 'owned');
+  const ownership = createOwnership(scope, first);
+  for (const [key, value] of [
+    ['DeckyBackend', { backend: true }],
+    ['DeckyPluginLoader', { loader: true }],
+    ['deckyAuthToken', 'token'],
+  ] as const) {
+    assert.equal(ownership.publish(key, value), true, key);
+  }
+  ownership.restore();
+  releaseOwner(scope, first);
+  for (const key of ['DeckyBackend', 'DeckyPluginLoader', 'deckyAuthToken']) {
+    assert.equal(key in scope, false, key);
+    assert.equal(PropertyTransaction.ownsCurrentPublication(scope, key), false, key);
+  }
+  assert.equal(claimOwner(scope, second), 'owned');
+  assert.deepEqual(scope.__zerodeckOwner, second);
+});

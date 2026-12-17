@@ -1,6 +1,14 @@
+import {
+  isSystemStatus,
+  parseAdminCancelResult,
+  parseAdminCheckResult,
+  parseAdminOperation,
+  parseAdminPlan,
+} from '../../protocol/validation.ts';
 import { IndeterminateOutcomeError } from '../../wsrouter.ts';
 import {
   type AdminAuthorization,
+  type AdminCancelResult,
   type AdminCheckResult,
   type AdminOperation,
   type AdminPhase,
@@ -28,22 +36,9 @@ const ACTIVE_PHASES: ReadonlySet<AdminPhase> = new Set<AdminPhase>([
 
 const AUTHORIZATION_MARKER = 'administrative authorization is required: ';
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Validates the minimal contract needed before trusting a SystemStatus reply. */
+/** Structural validation is delegated to the protocol parser; only capability policy lives here. */
 export function isSystemStatusCompatible(value: unknown): value is SystemStatus {
-  if (!isRecord(value)) return false;
-  if (value.schema !== SYSTEM_STATUS_SCHEMA) return false;
-  if (!Array.isArray(value.capabilities)) return false;
-  if (!value.capabilities.every((capability) => typeof capability === 'string')) return false;
-  if (!value.capabilities.includes(QAM_STATUS_CAPABILITY)) return false;
-  if (!isAdminAuthorization(value.admin_authorization)) return false;
-  if (typeof value.rollback_available !== 'boolean') return false;
-  if (typeof value.pinned !== 'boolean') return false;
-  if (!isRecord(value.qam) || typeof value.qam.phase !== 'string') return false;
-  return true;
+  return isSystemStatus(value) && value.capabilities.includes(QAM_STATUS_CAPABILITY);
 }
 
 export function hasAdminCapability(status: SystemStatus): boolean {
@@ -293,30 +288,29 @@ export function isIndeterminateOperationError(err: unknown): boolean {
   return candidate.name === 'IndeterminateOutcomeError';
 }
 
+function validates<T>(parse: (value: unknown) => T, value: unknown): value is T {
+  try {
+    parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isAdminCancelResult(value: unknown): value is AdminCancelResult {
+  return validates(parseAdminCancelResult, value);
+}
+
 export function isAdminCheckResult(value: unknown): value is AdminCheckResult {
-  return isRecord(value);
+  return validates(parseAdminCheckResult, value);
 }
 
 export function isAdminPlanShape(value: unknown): value is AdminPlan {
-  if (!isRecord(value)) return false;
-  return (
-    value.schema === SYSTEM_STATUS_SCHEMA &&
-    typeof value.id === 'string' &&
-    value.id.length > 0 &&
-    typeof value.operation_id === 'string' &&
-    value.operation_id.length > 0
-  );
+  return validates(parseAdminPlan, value);
 }
 
 export function isAdminOperationShape(value: unknown): value is AdminOperation {
-  if (!isRecord(value)) return false;
-  return (
-    value.schema === SYSTEM_STATUS_SCHEMA &&
-    typeof value.id === 'string' &&
-    value.id.length > 0 &&
-    typeof value.plan_id === 'string' &&
-    typeof value.phase === 'string'
-  );
+  return validates(parseAdminOperation, value);
 }
 
 export function isAuthorization(value: unknown): value is AdminAuthorization {

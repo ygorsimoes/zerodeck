@@ -1,4 +1,4 @@
-import type { SystemApi } from './api.ts';
+import { ProtocolValidationError, type SystemApi } from './api.ts';
 import {
   describeSystemError,
   describeSystemErrorString,
@@ -6,13 +6,13 @@ import {
   installedGenerationKey,
   isActiveOperation,
   isAdminAvailable,
+  isAdminCancelResult,
   isAdminCheckResult,
   isAdminOperationShape,
   isAdminPlanShape,
   isAuthorizationRequiredError,
   isCurrentPlanValid,
   isIndeterminateOperationError,
-  isRecord,
   isSystemStatusCompatible,
   planMatchesInstalled,
   snapshotOf,
@@ -21,6 +21,9 @@ import type {
   AdminAction,
   AdminOperation,
   AdminPlan,
+  IndeterminateIntent,
+  IndeterminateMutation,
+  ReleaseTarget,
   SystemControllerState,
   SystemRemoteState,
   SystemSnapshot,
@@ -64,6 +67,9 @@ export class SystemController {
   private reconcileInFlight: Promise<void> | null = null;
   /** Serialized network read: polling and reconnect reconciliation never overlap. */
   private readInFlight: Promise<void> | null = null;
+  private reconcileAfterMutation = false;
+  private postMutationReconcile: Promise<void> | null = null;
+  private resolvePostMutationReconcile: (() => void) | null = null;
   private disposed = false;
   private state: SystemControllerState;
 
@@ -117,6 +123,7 @@ export class SystemController {
     }
     if (this.connected) return Promise.resolve();
     this.connected = true;
+    if (this.mutation !== null) return this.scheduleReconcileAfterMutation();
     return this.reconcile();
   }
 
@@ -127,6 +134,7 @@ export class SystemController {
   reconnect(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.connected = true;
+    if (this.mutation !== null) return this.scheduleReconcileAfterMutation();
     if (this.reconcileInFlight) return this.reconcileInFlight;
     return this.reconcile();
   }
@@ -175,6 +183,7 @@ export class SystemController {
    * issues its own read, and the old reply is discarded by its stale epoch.
    */
   private runRead(): Promise<void> {
+    const requestedEpoch = this.epoch;
     const previous = this.readInFlight;
     let tracked: Promise<void>;
     const task = (async () => {
@@ -185,8 +194,15 @@ export class SystemController {
           // The previous read reports through state; this read still needs to run.
         }
       }
-      if (this.disposed) return;
-      await this.performReconcile();
+      if (
+        this.disposed ||
+        !this.connected ||
+        this.mutation !== null ||
+        this.epoch !== requestedEpoch
+      ) {
+        return;
+      }
+      await this.performReconcile(requestedEpoch);
     })();
     tracked = task.finally(() => {
       if (this.readInFlight === tracked) this.readInFlight = null;
@@ -215,24 +231,28 @@ export class SystemController {
       this.blocked('Há uma operação administrativa em andamento');
       return;
     }
+    const intent: IndeterminateIntent = {
+      mutation: 'check',
+      action: null,
+      planId: null,
+      operationId: null,
+      installedGeneration: installedGenerationKey(snapshot.status),
+    };
     const epoch = this.beginMutation('check');
     if (epoch === null) return;
     try {
       const result = await this.api.check();
       if (this.disposed || epoch !== this.epoch) return;
       if (!isAdminCheckResult(result)) {
-        throw new Error('resposta inválida de verificação de atualização');
+        this.markIndeterminate(
+          invalidMutationResponse('resposta inválida de verificação de atualização'),
+          intent,
+        );
+        return;
       }
       await this.reloadStatusForMutation(epoch, result.operation ?? undefined);
     } catch (err: unknown) {
-      if (this.disposed) return;
-      if (isIndeterminateOperationError(err)) {
-        this.markIndeterminate(err, snapshot.plan?.operation_id ?? snapshot.operation?.id ?? null);
-        return;
-      }
-      if (epoch !== this.epoch) return;
-      this.error = describeSystemError(err);
-      this.emit();
+      this.handleMutationError(err, epoch, intent);
     } finally {
       if (this.mutation === 'check') this.endMutation();
     }
@@ -263,6 +283,7 @@ export class SystemController {
       return;
     }
     const installedGeneration = installedGenerationKey(snapshot.status);
+    const intent = this.intentForPlan(action, null, snapshot.status);
     const epoch = this.beginMutation('plan');
     if (epoch === null) return;
     try {
@@ -271,29 +292,30 @@ export class SystemController {
       if (!isAdminPlanShape(plan)) {
         this.markIndeterminate(
           invalidMutationResponse('resposta inválida de plano administrativo'),
-          planOperationId(snapshot.plan),
+          intent,
         );
         return;
       }
+      const planIntent = this.intentForPlan(action, plan, snapshot.status);
       const current = this.freshSnapshot();
       if (!current) {
         this.markIndeterminate(
           invalidMutationResponse('estado do sistema não está mais atualizado'),
-          plan.operation_id,
+          planIntent,
         );
         return;
       }
       if (installedGenerationKey(current.status) !== installedGeneration) {
         this.markIndeterminate(
           invalidMutationResponse('a geração instalada mudou durante a preparação do plano'),
-          plan.operation_id,
+          planIntent,
         );
         return;
       }
       if (!planMatchesInstalled(plan, current.status.installed)) {
         this.markIndeterminate(
           invalidMutationResponse('o plano não corresponde à geração instalada confirmada'),
-          plan.operation_id,
+          planIntent,
         );
         return;
       }
@@ -310,8 +332,7 @@ export class SystemController {
       if (!authorized) return;
       await this.applyCurrentPlan(authorized, epoch);
     } catch (err: unknown) {
-      if (this.disposed) return;
-      this.handleMutationError(err, epoch, planOperationId(snapshot.plan));
+      this.handleMutationError(err, epoch, intent);
     } finally {
       if (this.mutation === 'plan') this.endMutation();
     }
@@ -342,13 +363,13 @@ export class SystemController {
       this.blocked('Plano inválido ou expirado');
       return;
     }
+    const intent = this.intentForPlanTransition('authorize', plan, snapshot.status);
     const epoch = this.beginMutation('authorize');
     if (epoch === null) return;
     try {
       await this.authorizeCurrentPlan(plan, epoch);
     } catch (err: unknown) {
-      if (this.disposed) return;
-      this.handleMutationError(err, epoch, plan.operation_id);
+      this.handleMutationError(err, epoch, intent);
     } finally {
       if (this.mutation === 'authorize') this.endMutation();
     }
@@ -382,6 +403,7 @@ export class SystemController {
       this.blocked('Plano inválido ou expirado');
       return;
     }
+    const applyIntent = this.intentForPlanTransition('apply', plan, snapshot.status);
     const epoch = this.beginMutation('apply');
     if (epoch === null) return;
     try {
@@ -395,8 +417,7 @@ export class SystemController {
       }
       await this.applyCurrentPlan(plan, epoch);
     } catch (err: unknown) {
-      if (this.disposed) return;
-      this.handleMutationError(err, epoch, plan.operation_id);
+      this.handleMutationError(err, epoch, applyIntent);
     } finally {
       if (this.mutation === 'apply') this.endMutation();
     }
@@ -427,15 +448,16 @@ export class SystemController {
       this.blocked('Nenhum plano válido para cancelar');
       return;
     }
+    const intent = this.intentForPlanTransition('cancel', plan, snapshot.status);
     const epoch = this.beginMutation('cancel');
     if (epoch === null) return;
     try {
       const result = await this.api.cancel(plan.id);
       if (this.disposed || epoch !== this.epoch) return;
-      if (!isRecord(result) || typeof result.cancelled !== 'boolean') {
+      if (!isAdminCancelResult(result)) {
         this.markIndeterminate(
           invalidMutationResponse('resposta inválida de cancelamento'),
-          plan.operation_id,
+          intent,
         );
         return;
       }
@@ -454,8 +476,7 @@ export class SystemController {
         }
       }
     } catch (err: unknown) {
-      if (this.disposed) return;
-      this.handleMutationError(err, epoch, plan.operation_id);
+      this.handleMutationError(err, epoch, intent);
     } finally {
       if (this.mutation === 'cancel') this.endMutation();
     }
@@ -468,15 +489,22 @@ export class SystemController {
     this.refreshSeq += 1;
     this.activeRefresh = null;
     this.reconcileInFlight = null;
+    this.reconcileAfterMutation = false;
+    this.resolvePostMutationReconcile?.();
+    this.resolvePostMutationReconcile = null;
+    this.postMutationReconcile = null;
     this.listeners.clear();
   }
 
-  private async performReconcile(): Promise<void> {
-    if (this.disposed || !this.connected) return;
-    const epoch = this.epoch;
+  private async performReconcile(epoch: number): Promise<void> {
+    if (this.disposed || !this.connected || this.mutation !== null || epoch !== this.epoch) {
+      return;
+    }
     try {
       const status = await this.api.status();
-      if (this.disposed || !this.connected || epoch !== this.epoch) return;
+      if (this.disposed || !this.connected || this.mutation !== null || epoch !== this.epoch) {
+        return;
+      }
       if (!isSystemStatusCompatible(status)) {
         this.setRemote({
           kind: 'incompatible',
@@ -491,7 +519,17 @@ export class SystemController {
       }
       this.ingestFreshStatus(status, epoch);
     } catch (err: unknown) {
-      if (this.disposed || !this.connected || epoch !== this.epoch) return;
+      if (this.disposed || !this.connected || this.mutation !== null || epoch !== this.epoch) {
+        return;
+      }
+      if (isProtocolValidationError(err)) {
+        this.setRemote({
+          kind: 'incompatible',
+          reason: describeSystemErrorString(err),
+          snapshot: snapshotOf(this.remote),
+        });
+        return;
+      }
       if (this.remote.kind === 'indeterminate') return;
       const reason = describeSystemErrorString(err);
       const previous = snapshotOf(this.remote);
@@ -503,73 +541,166 @@ export class SystemController {
     }
   }
 
+  private indeterminateIntent(): IndeterminateIntent | null {
+    if (this.remote.kind !== 'indeterminate') return null;
+    return this.remote.intent ?? null;
+  }
+
   private async resolveIndeterminate(status: SystemStatus, epoch: number): Promise<void> {
-    const operationId =
-      this.indeterminateOperationId() ??
-      (isAdminOperationShape(status.operation) ? status.operation.id : null);
-    if (!operationId) {
-      // No specific operation can be queried. A successful status snapshot is the reconciliation.
-      this.ingestFreshStatus(status, epoch);
+    const intent = this.indeterminateIntent();
+    // Without a retained intent there is no evidence that the unknown outcome resolved.
+    if (!intent) return;
+    const previous = snapshotOf(this.remote);
+    switch (intent.mutation) {
+      case 'check':
+        this.ingestFreshStatus(status, epoch, previous);
+        return;
+      case 'plan':
+        this.resolvePlanIndeterminate(status, epoch, previous, intent);
+        return;
+      case 'authorize':
+        this.resolveAuthorizeIndeterminate(status, epoch, previous, intent);
+        return;
+      case 'apply':
+        await this.resolveApplyIndeterminate(status, epoch, previous, intent);
+        return;
+      case 'cancel':
+        this.resolveCancelIndeterminate(status, epoch, previous, intent);
+        return;
+    }
+  }
+
+  private resolvePlanIndeterminate(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+    intent: IndeterminateIntent,
+  ): void {
+    const pending = status.pending_plan ?? null;
+    if (pending) {
+      if (!this.planMatchesPlanIntent(pending, status, intent)) return;
+      this.ingestFreshStatus(status, epoch, previous);
       return;
     }
-    const expectedPlanId = this.expectedIndeterminatePlanId(operationId);
+    if (isActiveOperation(status.operation)) return;
+    this.ingestFreshStatus(status, epoch, previous);
+  }
+
+  private resolveAuthorizeIndeterminate(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+    intent: IndeterminateIntent,
+  ): void {
+    const pending = status.pending_plan ?? null;
+    if (
+      pending &&
+      this.planIdentityMatchesIntent(pending, intent) &&
+      pending.authorized_at != null
+    ) {
+      this.ingestFreshStatus(status, epoch, previous);
+      return;
+    }
+    const statusOperation = status.operation ?? null;
+    if (statusOperation && this.operationMatchesIntent(statusOperation, intent)) {
+      this.ingestFreshStatus(status, epoch, previous, statusOperation);
+    }
+  }
+
+  private resolveCancelIndeterminate(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+    intent: IndeterminateIntent,
+  ): void {
+    const pending = status.pending_plan ?? null;
+    if (pending && (intent.planId === null || pending.id === intent.planId)) return;
+    const statusOperation = status.operation ?? null;
+    if (statusOperation && this.operationConflictsWithIntent(statusOperation, intent)) return;
+    this.ingestFreshStatus(status, epoch, previous);
+  }
+
+  private async resolveApplyIndeterminate(
+    status: SystemStatus,
+    epoch: number,
+    previous: SystemSnapshot | null,
+    intent: IndeterminateIntent,
+  ): Promise<void> {
+    const operationId = intent.operationId;
+    if (!operationId) return;
     let operation: AdminOperation | null;
     try {
       operation = await this.api.operation(operationId);
-    } catch {
-      if (this.disposed || epoch !== this.epoch) return;
+    } catch (err: unknown) {
+      if (this.disposed || !this.connected || epoch !== this.epoch) return;
+      if (isProtocolValidationError(err)) {
+        this.setRemote({
+          kind: 'incompatible',
+          reason: describeSystemErrorString(err),
+          snapshot: previous,
+        });
+      }
       // Still unknown: do not let a successful status poll erase the indeterminate operation.
       return;
     }
     if (this.disposed || !this.connected || epoch !== this.epoch) return;
     if (operation !== null) {
-      if (!this.operationMatches(operation, operationId, expectedPlanId)) return;
-      const previous = snapshotOf(this.remote);
+      if (!this.operationMatchesIntent(operation, intent)) return;
       this.ingestFreshStatus(status, epoch, previous, operation);
       return;
     }
-    // A null lookup only resolves when the status payload itself carries matching evidence for the
-    // exact operation (and plan, when known). Otherwise the outcome stays indeterminate.
-    const statusOperation =
-      status.operation &&
-      isAdminOperationShape(status.operation) &&
-      this.operationMatches(status.operation, operationId, expectedPlanId)
-        ? status.operation
-        : null;
-    if (statusOperation) {
-      const previous = snapshotOf(this.remote);
+    const statusOperation = status.operation ?? null;
+    if (statusOperation && this.operationMatchesIntent(statusOperation, intent)) {
       this.ingestFreshStatus(status, epoch, previous, statusOperation);
       return;
     }
+    const intentGeneration = intent.installedGeneration;
+    const generationChanged =
+      intentGeneration !== null && intentGeneration !== installedGenerationKey(status);
     const pendingPlan = status.pending_plan ?? null;
-    if (
-      pendingPlan &&
-      isAdminPlanShape(pendingPlan) &&
-      pendingPlan.operation_id === operationId &&
-      (expectedPlanId === null || pendingPlan.id === expectedPlanId)
-    ) {
-      const previous = snapshotOf(this.remote);
+    const planConsumedOrAbsent =
+      pendingPlan === null ||
+      (intent.planId !== null && (pendingPlan.id !== intent.planId || pendingPlan.consumed));
+    if (generationChanged && planConsumedOrAbsent) {
       this.ingestFreshStatus(status, epoch, previous, null);
     }
   }
 
-  private operationMatches(
-    operation: AdminOperation,
-    operationId: string,
-    expectedPlanId: string | null,
+  private planMatchesPlanIntent(
+    plan: AdminPlan,
+    status: SystemStatus,
+    intent: IndeterminateIntent,
   ): boolean {
-    if (!isAdminOperationShape(operation)) return false;
-    if (operation.id !== operationId) return false;
-    if (expectedPlanId !== null && operation.plan_id !== expectedPlanId) return false;
+    if (plan.consumed) return false;
+    if (!planMatchesInstalled(plan, status.installed)) return false;
+    if (intent.action !== null && !sameAdminAction(plan.action, intent.action)) return false;
+    if (intent.planId !== null && plan.id !== intent.planId) return false;
+    if (intent.operationId !== null && plan.operation_id !== intent.operationId) return false;
     return true;
   }
 
-  private expectedIndeterminatePlanId(operationId: string): string | null {
-    const snapshot = snapshotOf(this.remote);
-    if (!snapshot) return null;
-    if (snapshot.plan && snapshot.plan.operation_id === operationId) return snapshot.plan.id;
-    if (snapshot.operation?.id === operationId) return snapshot.operation.plan_id;
-    return snapshot.plan?.id ?? null;
+  private planIdentityMatchesIntent(plan: AdminPlan, intent: IndeterminateIntent): boolean {
+    if (intent.planId === null && intent.operationId === null) return false;
+    if (intent.planId !== null && plan.id !== intent.planId) return false;
+    if (intent.operationId !== null && plan.operation_id !== intent.operationId) return false;
+    if (intent.action !== null && !sameAdminAction(plan.action, intent.action)) return false;
+    return true;
+  }
+
+  private operationMatchesIntent(operation: AdminOperation, intent: IndeterminateIntent): boolean {
+    if (intent.operationId === null && intent.planId === null) return false;
+    if (intent.operationId !== null && operation.id !== intent.operationId) return false;
+    if (intent.planId !== null && operation.plan_id !== intent.planId) return false;
+    return true;
+  }
+
+  private operationConflictsWithIntent(
+    operation: AdminOperation,
+    intent: IndeterminateIntent,
+  ): boolean {
+    if (intent.operationId !== null && operation.id === intent.operationId) return true;
+    if (intent.planId !== null && operation.plan_id === intent.planId) return true;
+    return false;
   }
 
   private ingestFreshStatus(
@@ -649,6 +780,14 @@ export class SystemController {
       this.ingestFreshStatus(status, epoch, previous, override);
     } catch (err: unknown) {
       if (this.disposed || epoch !== this.epoch) return;
+      if (isProtocolValidationError(err)) {
+        this.setRemote({
+          kind: 'incompatible',
+          reason: describeSystemErrorString(err),
+          snapshot: snapshotOf(this.remote),
+        });
+        return;
+      }
       const reason = describeSystemErrorString(err);
       const previous = snapshotOf(this.remote);
       if (previous) {
@@ -673,6 +812,7 @@ export class SystemController {
     ) {
       throw new Error('plano inválido ou expirado');
     }
+    const intent = this.intentForPlanTransition('authorize', plan, snapshot.status);
     try {
       const authorized = await this.api.authorize(plan.id);
       if (this.disposed || epoch !== this.epoch) return null;
@@ -681,10 +821,7 @@ export class SystemController {
         authorized.id !== plan.id ||
         authorized.operation_id !== plan.operation_id
       ) {
-        this.markIndeterminate(
-          invalidMutationResponse('resposta inválida de autorização'),
-          plan.operation_id,
-        );
+        this.markIndeterminate(invalidMutationResponse('resposta inválida de autorização'), intent);
         return null;
       }
       const current = snapshotOf(this.remote);
@@ -696,8 +833,8 @@ export class SystemController {
       return authorized;
     } catch (err: unknown) {
       if (this.disposed) return null;
-      if (isIndeterminateOperationError(err)) {
-        this.markIndeterminate(err, plan.operation_id);
+      if (isIndeterminateOperationError(err) || isProtocolValidationError(err)) {
+        this.markIndeterminate(err, intent);
         return null;
       }
       if (isAuthorizationRequiredError(err)) {
@@ -733,6 +870,7 @@ export class SystemController {
     if (plan.authorized_at == null) {
       throw new Error('autorização externa ainda não registrada');
     }
+    const intent = this.intentForPlanTransition('apply', plan, snapshot.status);
     try {
       const operation = await this.api.apply(plan.id);
       if (this.disposed || epoch !== this.epoch) return;
@@ -741,10 +879,7 @@ export class SystemController {
         operation.plan_id !== plan.id ||
         operation.id !== plan.operation_id
       ) {
-        this.markIndeterminate(
-          invalidMutationResponse('resposta inválida de operação'),
-          plan.operation_id,
-        );
+        this.markIndeterminate(invalidMutationResponse('resposta inválida de operação'), intent);
         return;
       }
       const current = snapshotOf(this.remote);
@@ -760,8 +895,8 @@ export class SystemController {
       });
     } catch (err: unknown) {
       if (this.disposed) return;
-      if (isIndeterminateOperationError(err)) {
-        this.markIndeterminate(err, plan.operation_id);
+      if (isIndeterminateOperationError(err) || isProtocolValidationError(err)) {
+        this.markIndeterminate(err, intent);
         return;
       }
       if (isAuthorizationRequiredError(err)) {
@@ -783,10 +918,14 @@ export class SystemController {
     }
   }
 
-  private handleMutationError(err: unknown, epoch: number, operationId: string | null): void {
+  private handleMutationError(err: unknown, epoch: number, intent: IndeterminateIntent): void {
     if (this.disposed) return;
-    if (isIndeterminateOperationError(err)) {
-      this.markIndeterminate(err, operationId);
+    if (
+      isIndeterminateOperationError(err) ||
+      isProtocolValidationError(err) ||
+      isInvalidMutationResponseError(err)
+    ) {
+      this.markIndeterminate(err, intent);
       return;
     }
     if (epoch !== this.epoch) return;
@@ -809,7 +948,7 @@ export class SystemController {
     this.emit();
   }
 
-  private markIndeterminate(err: unknown, operationId: string | null): void {
+  private markIndeterminate(err: unknown, intent: IndeterminateIntent): void {
     if (this.disposed) return;
     const snapshot = snapshotOf(this.remote);
     const reason = describeSystemErrorString(err);
@@ -818,24 +957,41 @@ export class SystemController {
       this.setRemote({ kind: 'disconnected', snapshot: null, reason });
       return;
     }
-    const resolvedOperationId =
-      operationId ?? snapshot.operation?.id ?? snapshot.plan?.operation_id ?? null;
     this.setRemote({
       kind: 'indeterminate',
       snapshot,
       reason,
-      operationId: resolvedOperationId,
+      operationId: intent.operationId,
+      intent,
     });
   }
 
-  private indeterminateOperationId(): string | null {
-    if (this.remote.kind !== 'indeterminate') return null;
-    return (
-      this.remote.operationId ??
-      this.remote.snapshot.operation?.id ??
-      this.remote.snapshot.plan?.operation_id ??
-      null
-    );
+  private intentForPlan(
+    action: AdminAction,
+    plan: AdminPlan | null,
+    status: SystemStatus | null,
+  ): IndeterminateIntent {
+    return {
+      mutation: 'plan',
+      action,
+      planId: plan?.id ?? null,
+      operationId: plan?.operation_id ?? null,
+      installedGeneration: installedGenerationKey(status),
+    };
+  }
+
+  private intentForPlanTransition(
+    mutation: Exclude<IndeterminateMutation, 'check' | 'plan'>,
+    plan: AdminPlan,
+    status: SystemStatus | null,
+  ): IndeterminateIntent {
+    return {
+      mutation,
+      action: plan.action,
+      planId: plan.id,
+      operationId: plan.operation_id,
+      installedGeneration: installedGenerationKey(status),
+    };
   }
 
   private freshSnapshot(): SystemSnapshot | null {
@@ -856,6 +1012,38 @@ export class SystemController {
   private endMutation(): void {
     this.mutation = null;
     this.emit();
+    this.flushScheduledReconcile();
+  }
+
+  private scheduleReconcileAfterMutation(): Promise<void> {
+    this.reconcileAfterMutation = true;
+    if (!this.postMutationReconcile) {
+      this.postMutationReconcile = new Promise<void>((resolve) => {
+        this.resolvePostMutationReconcile = resolve;
+      });
+    }
+    return this.postMutationReconcile;
+  }
+
+  private flushScheduledReconcile(): void {
+    if (!this.reconcileAfterMutation) return;
+    this.reconcileAfterMutation = false;
+    const resolve = this.resolvePostMutationReconcile;
+    this.resolvePostMutationReconcile = null;
+    this.postMutationReconcile = null;
+    if (this.disposed || !this.connected) {
+      resolve?.();
+      return;
+    }
+    // Any in-flight reconciliation belongs to a pre-mutation epoch and cannot satisfy this one.
+    this.reconcileInFlight = null;
+    const reconciliation = this.reconcile();
+    if (resolve) {
+      void reconciliation.then(
+        () => resolve(),
+        () => resolve(),
+      );
+    }
   }
 
   private blocked(message: string): void {
@@ -871,7 +1059,7 @@ export class SystemController {
   private buildState(): SystemControllerState {
     const snapshot = snapshotOf(this.remote);
     const operationId =
-      this.remote.kind === 'indeterminate' && this.remote.operationId
+      this.remote.kind === 'indeterminate'
         ? this.remote.operationId
         : (snapshot?.operation?.id ?? null);
     return {
@@ -898,12 +1086,50 @@ export class SystemController {
   }
 }
 
-function planOperationId(plan: AdminPlan | null): string | null {
-  return plan?.operation_id ?? null;
-}
-
 function invalidMutationResponse(message: string): Error {
   const error = new Error(message);
   error.name = 'InvalidMutationResponseError';
   return error;
+}
+
+function isInvalidMutationResponseError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'InvalidMutationResponseError';
+}
+
+function isProtocolValidationError(err: unknown): boolean {
+  if (err instanceof ProtocolValidationError) return true;
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as { code?: unknown; name?: unknown };
+  return (
+    candidate.code === 'ProtocolValidationError' || candidate.name === 'ProtocolValidationError'
+  );
+}
+
+function sameAdminAction(left: AdminAction, right: AdminAction): boolean {
+  if (left.kind !== right.kind) return false;
+  switch (left.kind) {
+    case 'check_updates':
+    case 'upgrade': {
+      if (right.kind !== left.kind) return false;
+      return (left.channel ?? null) === (right.channel ?? null);
+    }
+    case 'switch':
+      return right.kind === 'switch' && sameReleaseTarget(left.target, right.target);
+    case 'rollback':
+    case 'uninstall':
+      return true;
+  }
+}
+
+function sameReleaseTarget(left: ReleaseTarget, right: ReleaseTarget): boolean {
+  if (left.kind !== right.kind) return false;
+  switch (left.kind) {
+    case 'stable':
+    case 'beta':
+      return true;
+    case 'exact_version':
+      return right.kind === 'exact_version' && left.version === right.version;
+    case 'preview':
+      return right.kind === 'preview' && left.pr === right.pr && left.full === right.full;
+  }
 }

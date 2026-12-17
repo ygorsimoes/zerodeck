@@ -142,28 +142,97 @@ function mergeClientExports(dom: ModuleExports, client: ModuleExports): ModuleEx
   return merged;
 }
 
-/** Selects the React, ReactDOM and JSX runtimes from a module export set. */
+interface RoleCandidates {
+  react: ModuleExports[];
+  portal: ModuleExports[];
+  client: ModuleExports[];
+  jsx: ModuleExports[];
+}
+
+function emptyRoles(): RoleCandidates {
+  return { react: [], portal: [], client: [], jsx: [] };
+}
+
+function addUnique(list: ModuleExports[], value: ModuleExports): void {
+  if (!list.includes(value)) list.push(value);
+}
+
+/** Reads one module/source namespace without executing getters or factories. */
+function collectSourceRoles(source: unknown): RoleCandidates {
+  const roles = emptyRoles();
+  const seen = new Set<ModuleExports>();
+  const inspect = (candidate: unknown): void => {
+    const item = asExports(candidate);
+    if (!item || seen.has(item)) return;
+    seen.add(item);
+    if (hasRequiredExports('react', item)) roles.react.push(item);
+    if (typeof safeReadProperty(item, 'createPortal') === 'function') roles.portal.push(item);
+    if (typeof safeReadProperty(item, 'createRoot') === 'function') roles.client.push(item);
+    if (
+      typeof safeReadProperty(item, 'jsx') === 'function' &&
+      typeof safeReadProperty(item, 'jsxs') === 'function'
+    ) {
+      roles.jsx.push(item);
+    }
+  };
+  inspect(source);
+  const defaultValue = safeReadProperty(source, 'default');
+  if (defaultValue !== undefined && defaultValue !== source) inspect(defaultValue);
+  return roles;
+}
+
+function sameSteamGlobals(left: SteamGlobals, right: SteamGlobals): boolean {
+  return left.react === right.react && left.reactDom === right.reactDom && left.jsx === right.jsx;
+}
+
+function assembleGlobals(
+  react: ModuleExports,
+  portal: ModuleExports,
+  client: ModuleExports,
+  jsxCandidate: ModuleExports | undefined,
+): SteamGlobals | undefined {
+  const reactDom = mergeClientExports(portal, client);
+  const jsxRuntime = jsxCandidate
+    ? coherentJsxRuntime(jsxCandidate, react)
+    : createJsxFallback(react);
+  if (!jsxRuntime) return undefined;
+  const candidate = { react, reactDom, jsx: jsxRuntime };
+  return validateSteamGlobals(candidate).ok ? candidate : undefined;
+}
+
+/** A complete coherent set with explicit JSX supplied by one module/source (including `default`). */
+function completeSourceSet(roles: RoleCandidates): SteamGlobals | undefined {
+  if (
+    roles.react.length !== 1 ||
+    roles.portal.length !== 1 ||
+    roles.client.length !== 1 ||
+    roles.jsx.length !== 1
+  ) {
+    return undefined;
+  }
+  const react = roles.react[0];
+  const portal = roles.portal[0];
+  const client = roles.client[0];
+  const jsx = roles.jsx[0];
+  if (!react || !portal || !client || !jsx) return undefined;
+  return assembleGlobals(react, portal, client, jsx);
+}
+
+/**
+ * Selects a coherent React, ReactDOM and JSX runtime set from module exports.
+ *
+ * Coherence is structural only (public contract exports and JSX Fragment identity); React internals
+ * are never inspected. A complete coherent module/source set wins. Otherwise the selection requires
+ * one unambiguous complete combination across sources: unique React, a coherent DOM/client pair
+ * (preferring one module/source that provides both), and at most one coherent JSX runtime. Multiple
+ * complete coherent sets are rejected instead of guessing.
+ */
 export function selectSteamGlobals(modules: Iterable<unknown>): SteamGlobals | undefined {
-  let react: ModuleExports | undefined;
-  let dom: ModuleExports | undefined;
-  let client: ModuleExports | undefined;
-  let jsx: ModuleExports | undefined;
+  const sources: RoleCandidates[] = [];
   try {
     for (const value of modules) {
       try {
-        for (const candidate of [value, safeReadProperty(value, 'default')]) {
-          const item = asExports(candidate);
-          if (!item) continue;
-          if (!react && hasRequiredExports('react', item)) react = item;
-          if (!dom && typeof safeReadProperty(item, 'createPortal') === 'function') dom = item;
-          if (!client && typeof safeReadProperty(item, 'createRoot') === 'function') client = item;
-          if (
-            !jsx &&
-            typeof safeReadProperty(item, 'jsx') === 'function' &&
-            typeof safeReadProperty(item, 'jsxs') === 'function'
-          )
-            jsx = item;
-        }
+        sources.push(collectSourceRoles(value));
       } catch {
         // A lazy export can throw before its own chunk has initialized.
       }
@@ -171,12 +240,108 @@ export function selectSteamGlobals(modules: Iterable<unknown>): SteamGlobals | u
   } catch {
     return undefined;
   }
-  if (!react || !dom || !client) return undefined;
-  const reactDom = mergeClientExports(dom, client);
-  const jsxRuntime = jsx ? coherentJsxRuntime(jsx, react) : createJsxFallback(react);
-  if (!jsxRuntime) return undefined;
-  if (!validateSteamGlobals({ react, reactDom, jsx: jsxRuntime }).ok) return undefined;
-  return { react, reactDom, jsx: jsxRuntime };
+
+  // 1. Prefer a complete coherent set supplied by a single module/source.
+  const completeSourceRoles: RoleCandidates[] = [];
+  const completeSources: SteamGlobals[] = [];
+  for (const roles of sources) {
+    const selected = completeSourceSet(roles);
+    if (!selected) continue;
+    const duplicate = completeSourceRoles.some(
+      (existing) =>
+        existing.react[0] === roles.react[0] &&
+        existing.portal[0] === roles.portal[0] &&
+        existing.client[0] === roles.client[0] &&
+        existing.jsx[0] === roles.jsx[0],
+    );
+    if (duplicate) continue;
+    completeSourceRoles.push(roles);
+    completeSources.push(selected);
+  }
+  if (completeSources.length > 1) return undefined;
+  const completeSource = completeSources[0];
+  if (completeSource) return completeSource;
+
+  // 2. Prefer a coherent React+ReactDOM set supplied by one module/source.
+  const completeReactDomSources: RoleCandidates[] = [];
+  for (const roles of sources) {
+    if (roles.react.length !== 1 || roles.portal.length !== 1 || roles.client.length !== 1) {
+      continue;
+    }
+    const duplicate = completeReactDomSources.some(
+      (existing) =>
+        existing.react[0] === roles.react[0] &&
+        existing.portal[0] === roles.portal[0] &&
+        existing.client[0] === roles.client[0],
+    );
+    if (!duplicate) completeReactDomSources.push(roles);
+  }
+  if (completeReactDomSources.length > 1) return undefined;
+
+  const jsxCandidates: ModuleExports[] = [];
+  for (const roles of sources) {
+    for (const item of roles.jsx) addUnique(jsxCandidates, item);
+  }
+
+  let react: ModuleExports | undefined;
+  let portal: ModuleExports | undefined;
+  let client: ModuleExports | undefined;
+  const completeReactDom = completeReactDomSources[0];
+  if (completeReactDom) {
+    react = completeReactDom.react[0];
+    portal = completeReactDom.portal[0];
+    client = completeReactDom.client[0];
+  } else {
+    // 3. Otherwise require one unambiguous React, DOM and client combination across sources.
+    const reactCandidates: ModuleExports[] = [];
+    const portalCandidates: ModuleExports[] = [];
+    const clientCandidates: ModuleExports[] = [];
+    for (const roles of sources) {
+      for (const item of roles.react) addUnique(reactCandidates, item);
+      for (const item of roles.portal) addUnique(portalCandidates, item);
+      for (const item of roles.client) addUnique(clientCandidates, item);
+    }
+    if (reactCandidates.length !== 1) return undefined;
+    react = reactCandidates[0];
+
+    // Prefer a single module/source that supplies both DOM and client exports coherently.
+    const completeDomPairs: Array<{ portal: ModuleExports; client: ModuleExports }> = [];
+    for (const roles of sources) {
+      if (roles.portal.length !== 1 || roles.client.length !== 1) continue;
+      const portalItem = roles.portal[0];
+      const clientItem = roles.client[0];
+      if (!portalItem || !clientItem) continue;
+      if (
+        !completeDomPairs.some((pair) => pair.portal === portalItem && pair.client === clientItem)
+      ) {
+        completeDomPairs.push({ portal: portalItem, client: clientItem });
+      }
+    }
+    if (completeDomPairs.length > 1) return undefined;
+    const completeDom = completeDomPairs[0];
+    if (completeDom) {
+      portal = completeDom.portal;
+      client = completeDom.client;
+    } else {
+      if (portalCandidates.length !== 1 || clientCandidates.length !== 1) return undefined;
+      portal = portalCandidates[0];
+      client = clientCandidates[0];
+    }
+  }
+  if (!react || !portal || !client) return undefined;
+
+  // 4. Require either one coherent JSX candidate or synthesize the fallback from React.
+  if (jsxCandidates.length === 0) {
+    return assembleGlobals(react, portal, client, undefined);
+  }
+  const coherentSets: SteamGlobals[] = [];
+  for (const jsxCandidate of jsxCandidates) {
+    const selected = assembleGlobals(react, portal, client, jsxCandidate);
+    if (selected && !coherentSets.some((existing) => sameSteamGlobals(existing, selected))) {
+      coherentSets.push(selected);
+    }
+  }
+  return coherentSets.length === 1 ? coherentSets[0] : undefined;
 }
 
 const RUNTIME_SIGNATURES = [
@@ -386,10 +551,28 @@ function installSelectedGlobals(
 }
 
 /**
+ * Returns the already installed Steam globals only when all three form one complete coherent set.
+ * Partial or historical globals are never mixed into a selected module set.
+ */
+function completeExistingGlobals(scope: GlobalScope): SteamGlobals | undefined {
+  const react = asExports(safeReadProperty(scope, 'SP_REACT'));
+  const reactDom = asExports(safeReadProperty(scope, 'SP_REACTDOM'));
+  const jsx = asExports(safeReadProperty(scope, 'SP_JSX'));
+  if (!react || !reactDom || !jsx) return undefined;
+  if (!hasRequiredExports('react', react) || !hasRequiredExports('react-dom', reactDom)) {
+    return undefined;
+  }
+  const candidate = { react, reactDom, jsx };
+  return validateSteamGlobals(candidate).ok ? candidate : undefined;
+}
+
+/**
  * Integrates preinstalled Steam globals or a selected runtime, preserving valid preexisting
  * globals and validating the React/JSX contract before any write.
  */
 function selectGlobalsForScope(scope: GlobalScope): SteamGlobals | undefined {
+  const complete = completeExistingGlobals(scope);
+  if (complete) return complete;
   const react = asExports(safeReadProperty(scope, 'SP_REACT'));
   const reactDom = asExports(safeReadProperty(scope, 'SP_REACTDOM'));
   if (!react || !reactDom) return undefined;
@@ -408,17 +591,9 @@ function selectGlobalsForScope(scope: GlobalScope): SteamGlobals | undefined {
 }
 
 function selectFromSelected(scope: GlobalScope, selected: SteamGlobals): SteamGlobals {
-  // Preserve any valid preexisting module instead of replacing borrowed Steam runtime.
-  const react = hasRequiredExports('react', safeReadProperty(scope, 'SP_REACT'))
-    ? (asExports(safeReadProperty(scope, 'SP_REACT')) ?? selected.react)
-    : selected.react;
-  const reactDom = hasRequiredExports('react-dom', safeReadProperty(scope, 'SP_REACTDOM'))
-    ? (asExports(safeReadProperty(scope, 'SP_REACTDOM')) ?? selected.reactDom)
-    : selected.reactDom;
-  const existingJsx = asExports(safeReadProperty(scope, 'SP_JSX'));
-  const existingCoherent = existingJsx ? coherentJsxRuntime(existingJsx, react) : undefined;
-  const jsx = existingCoherent ?? selected.jsx;
-  return { react, reactDom, jsx };
+  // Preserve complete valid preexisting globals as one set; never mix partial historical globals
+  // with DOM/client from an unrelated selected module set.
+  return completeExistingGlobals(scope) ?? selected;
 }
 
 /**
@@ -614,22 +789,34 @@ function trustedPageContext(
   document: Pick<Document, 'querySelectorAll'>,
 ): { baseHref?: string; origins: Set<string> } {
   const origins = new Set<string>();
-  let baseHref: string | undefined;
+  let pageHref: string | undefined;
+  // Trusted origins come only from actual page locations. `document.baseURI` can be redirected by
+  // a <base href> element and therefore must never contribute a trusted origin.
   const candidates: unknown[] = [];
   const scopeLocation = safeReadProperty(scope, 'location');
   candidates.push(safeReadProperty(scopeLocation, 'href'));
   const documentLocation = safeReadProperty(document, 'location');
   candidates.push(safeReadProperty(documentLocation, 'href'));
   candidates.push(safeReadProperty(document, 'URL'));
-  candidates.push(safeReadProperty(document, 'baseURI'));
   const defaultView = safeReadProperty(document, 'defaultView');
   const viewLocation = safeReadProperty(defaultView, 'location');
   candidates.push(safeReadProperty(viewLocation, 'href'));
   for (const candidate of candidates) {
     const url = httpUrl(candidate);
     if (!url) continue;
-    baseHref ??= url.href;
+    pageHref ??= url.href;
     origins.add(url.origin);
+  }
+  // Resolve relative script URLs against `document.baseURI` when it is a valid absolute URL, using
+  // the actual page location only as fallback. Final URLs are still checked against `origins`.
+  let baseHref = pageHref;
+  const documentBase = safeReadProperty(document, 'baseURI');
+  if (typeof documentBase === 'string' && documentBase.trim().length > 0) {
+    try {
+      baseHref = new URL(documentBase).href;
+    } catch {
+      // An invalid document baseURI cannot expand trust; keep the actual page location fallback.
+    }
   }
   return { ...(baseHref !== undefined ? { baseHref } : {}), origins };
 }

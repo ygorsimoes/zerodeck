@@ -64,6 +64,17 @@ export interface SystemSnapshot {
   authorizationCommand: string | null;
 }
 
+export type IndeterminateMutation = 'check' | 'plan' | 'authorize' | 'apply' | 'cancel';
+
+/** Original administrative intent retained while a mutation outcome is unknown. */
+export interface IndeterminateIntent {
+  mutation: IndeterminateMutation;
+  action: import('../../protocol/generated/index.ts').AdminAction | null;
+  planId: string | null;
+  operationId: string | null;
+  installedGeneration: string | null;
+}
+
 export type SystemRemoteKind =
   'loading' | 'fresh' | 'stale' | 'incompatible' | 'disconnected' | 'indeterminate';
 
@@ -92,6 +103,7 @@ export type SystemRemoteState =
       snapshot: SystemSnapshot;
       reason: string;
       operationId: string | null;
+      intent?: IndeterminateIntent | null;
     };
 
 export interface SystemError {

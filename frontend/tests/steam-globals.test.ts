@@ -240,3 +240,96 @@ test('a delayed cache can become ready without executing factories', async () =>
   assert.equal((await pending).ok, true);
   assert.equal(scope?.SP_REACT, react);
 });
+
+test('mixed module candidates never combine first React, DOM/client or JSX pieces', () => {
+  const reactAlt = { ...react };
+  const domAlt = { ...reactDom };
+  const jsxAlt = { ...jsx };
+  assert.equal(selectSteamGlobals([react, reactAlt, domAlt, jsx]), undefined);
+  assert.equal(selectSteamGlobals([react, domAlt, { ...reactDom }, jsx]), undefined);
+  assert.equal(selectSteamGlobals([react, domAlt, jsx, jsxAlt]), undefined);
+  const portalA = { createPortal: () => {} };
+  const portalB = { createPortal: () => {} };
+  const client = { createRoot: () => {} };
+  assert.equal(selectSteamGlobals([react, portalA, portalB, client]), undefined);
+  const clientA = { createRoot: () => {} };
+  const clientB = { createRoot: () => {} };
+  assert.equal(selectSteamGlobals([react, portalA, clientA, clientB]), undefined);
+});
+
+test('a coherent complete module/source set wins over unrelated historical candidates', () => {
+  const bundled = {
+    ...react,
+    createPortal: reactDom.createPortal,
+    createRoot: reactDom.createRoot,
+    jsx: jsx.jsx,
+    jsxs: jsx.jsxs,
+    Fragment: fragment,
+  };
+  const selected = selectSteamGlobals([
+    { ...react },
+    { ...reactDom },
+    { ...jsx },
+    { default: bundled },
+  ]);
+  assert.equal(selected?.react, bundled);
+  assert.equal(selected?.reactDom, bundled);
+  assert.equal(selected?.jsx, bundled);
+});
+
+test('a single-source ReactDOM bundle keeps an explicit coherent JSX runtime', () => {
+  const bundle = {
+    ...react,
+    createPortal: reactDom.createPortal,
+    createRoot: reactDom.createRoot,
+  };
+  const selected = selectSteamGlobals([bundle, jsx]);
+  assert.equal(selected?.react, bundle);
+  assert.equal(selected?.reactDom, bundle);
+  assert.equal(selected?.jsx, jsx);
+});
+
+test('multiple standalone coherent complete sets are rejected as ambiguous', () => {
+  const bundle = (marker: string) => ({
+    ...react,
+    createPortal: () => ({ marker }),
+    createRoot: () => ({ marker }),
+    jsx: () => ({ marker }),
+    jsxs: () => ({ marker }),
+    Fragment: fragment,
+  });
+  assert.equal(selectSteamGlobals([bundle('a'), bundle('b')]), undefined);
+});
+
+test('historical partial globals are not mixed with a coherent module set', () => {
+  const historicalReact = { ...react };
+  const historicalJsx = { ...jsx };
+  const newReact = { ...react };
+  const newReactDom = {
+    createPortal: reactDom.createPortal,
+    createRoot: reactDom.createRoot,
+  };
+  const newJsx = { ...jsx };
+  const cache = {
+    react: { exports: newReact },
+    dom: { exports: newReactDom },
+    jsx: { exports: newJsx },
+  };
+  const chunks: unknown[] = [];
+  chunks.push = (chunk) => {
+    (chunk as [unknown, unknown, (r: { c: unknown }) => void])[2]({ c: cache });
+    return 1;
+  };
+  const scope = {
+    SP_REACT: historicalReact,
+    SP_JSX: historicalJsx,
+    webpackChunksteamui: chunks,
+  } as unknown as NonNullable<Parameters<typeof installSteamGlobalsDetailed>[0]> &
+    Record<string, unknown>;
+  const result = installSteamGlobalsDetailed(scope);
+  assert.equal(result.ok, true);
+  assert.equal(result.strategy, 'webpack');
+  assert.equal(scope.SP_REACT, newReact);
+  assert.equal(scope.SP_REACTDOM, newReactDom);
+  assert.equal(scope.SP_JSX, newJsx);
+});

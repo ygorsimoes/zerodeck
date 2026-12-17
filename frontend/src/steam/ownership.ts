@@ -18,7 +18,9 @@ export type OwnerClaim = 'owned' | 'stale' | 'foreign';
 
 const OWNER_KEY = '__zerodeckOwner';
 
-const FOREIGN_LOADER_ARTIFACTS = [
+// Loader artifacts ZeroDeck itself publishes while mounted. Presence alone is ambiguous: the
+// current descriptor/value must match a live publication identity to prove ZeroDeck ownership.
+const LOADER_ARTIFACTS = [
   'DeckyPluginLoader',
   'DeckyBackend',
   'deckyAuthToken',
@@ -103,28 +105,77 @@ function sameOwnerIdentity(left: OwnerMark, right: OwnerMark): boolean {
   return sameMark(left, right);
 }
 
-function hasForeignLoader(scope: object): boolean {
-  for (const key of FOREIGN_LOADER_ARTIFACTS) {
+type LoaderArtifactState = 'absent' | 'owned' | 'external' | 'unknown';
+
+/**
+ * Classifies one loader artifact without invoking getters:
+ * - `owned`: present with a matching PropertyTransaction publication identity (token plus current
+ *   descriptor/value), so disciplined recovery by a newer ZeroDeck mount is allowed;
+ * - `external`: present without a matching publication identity, so it is preserved and blocks;
+ * - `unknown`: throwing getter/proxy/accessor, so it fails closed and blocks.
+ */
+function classifyLoaderArtifact(scope: object, key: string): LoaderArtifactState {
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(scope, key);
+  } catch {
+    return 'unknown';
+  }
+  if (!descriptor) {
+    let inherited = false;
     try {
-      const descriptor = Object.getOwnPropertyDescriptor(scope, key);
-      if (descriptor) {
-        if ('value' in descriptor) {
-          if (descriptor.value !== undefined) return true;
-        } else if (typeof descriptor.get === 'function' || typeof descriptor.set === 'function') {
-          return true;
-        }
-        continue;
-      }
-      if (key in scope) {
-        const value = (scope as Record<string, unknown>)[key];
-        if (value !== undefined) return true;
-      }
+      inherited = key in scope;
     } catch {
-      // A hostile getter/proxy must fail closed rather than throw during bootstrap.
-      return true;
+      return 'unknown';
+    }
+    if (!inherited) return 'absent';
+    try {
+      const value = (scope as Record<string, unknown>)[key];
+      return value === undefined ? 'absent' : 'external';
+    } catch {
+      return 'unknown';
     }
   }
+  if (!('value' in descriptor)) return 'unknown';
+  if (descriptor.value === undefined) return 'absent';
+  return PropertyTransaction.ownsCurrentPublication(scope, key) ? 'owned' : 'external';
+}
+
+function hasBlockingLoaderArtifact(scope: object): boolean {
+  for (const key of LOADER_ARTIFACTS) {
+    const state = classifyLoaderArtifact(scope, key);
+    if (state === 'external' || state === 'unknown') return true;
+  }
   return false;
+}
+
+type OwnerMarkerRead =
+  { state: 'absent' } | { state: 'present'; value: unknown } | { state: 'unknown' };
+
+function readOwnerMarker(scope: object, key: string): OwnerMarkerRead {
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(scope, key);
+  } catch {
+    return { state: 'unknown' };
+  }
+  if (!descriptor) {
+    let inherited = false;
+    try {
+      inherited = key in scope;
+    } catch {
+      return { state: 'unknown' };
+    }
+    if (!inherited) return { state: 'absent' };
+    try {
+      return { state: 'present', value: (scope as Record<string, unknown>)[key] };
+    } catch {
+      return { state: 'unknown' };
+    }
+  }
+  if ('value' in descriptor) return { state: 'present', value: descriptor.value };
+  // An accessor marker cannot prove a valid stale owner and must not be overwritten.
+  return { state: 'unknown' };
 }
 
 function writeOwnerMark(scope: object, mark: OwnerMark): boolean {
@@ -139,11 +190,13 @@ function writeOwnerMark(scope: object, mark: OwnerMark): boolean {
 /** Claims the marker, reporting whether it was free, owned by an older instance or foreign. */
 export function claimOwner(scope: object, mark: OwnerMark): OwnerClaim {
   const target = scope as Record<string, unknown>;
-  // Explicit third-party loader artifacts always win, even when a stale ZeroDeck marker was left
-  // behind. Checking them first preserves the external backend/globals instead of overwriting them.
-  if (hasForeignLoader(target)) return 'foreign';
-  const existing = readPropertyValue(scope, OWNER_KEY);
-  if (existing.present && existing.value !== undefined) {
+  // Explicit loader artifacts are classified before the marker. A stale ZeroDeck marker cannot
+  // justify overwriting external or uninspectable artifacts, while artifacts whose current
+  // descriptor/value still matches a ZeroDeck publication identity may be recovered.
+  if (hasBlockingLoaderArtifact(target)) return 'foreign';
+  const existing = readOwnerMarker(scope, OWNER_KEY);
+  if (existing.state === 'unknown') return 'foreign';
+  if (existing.state === 'present' && existing.value !== undefined) {
     if (!isOwnerMark(existing.value)) return 'foreign';
     if (sameMark(existing.value, mark)) return 'owned';
     if (sameOwnerIdentity(existing.value, mark)) {
@@ -215,26 +268,34 @@ interface PublicationEntry {
   active: boolean;
 }
 
+interface PublicationIdentity {
+  token: symbol;
+  mode: 'data' | 'accessor';
+  value: unknown;
+  descriptor: PropertyDescriptor | undefined;
+}
+
 // Public identities let two mounts publish the same singleton value (for example a shared module
-// export) without an older teardown believing it still owns the newer mount's publication.
-const publicationTokens = new WeakMap<object, Map<string, symbol>>();
+// export) without an older teardown believing it still owns the newer mount's publication. This is
+// the single registry queried by PropertyTransaction for both restore and ownership classification.
+const publicationIdentities = new WeakMap<object, Map<string, PublicationIdentity>>();
 
-function setPublicationToken(scope: object, key: string, token: symbol): void {
-  let tokens = publicationTokens.get(scope);
-  if (!tokens) {
-    tokens = new Map<string, symbol>();
-    publicationTokens.set(scope, tokens);
+function setPublicationIdentity(scope: object, key: string, identity: PublicationIdentity): void {
+  let identities = publicationIdentities.get(scope);
+  if (!identities) {
+    identities = new Map<string, PublicationIdentity>();
+    publicationIdentities.set(scope, identities);
   }
-  tokens.set(key, token);
+  identities.set(key, identity);
 }
 
-function publicationToken(scope: object, key: string): symbol | undefined {
-  return publicationTokens.get(scope)?.get(key);
+function publicationIdentity(scope: object, key: string): PublicationIdentity | undefined {
+  return publicationIdentities.get(scope)?.get(key);
 }
 
-function clearPublicationToken(scope: object, key: string, token: symbol): void {
-  const tokens = publicationTokens.get(scope);
-  if (tokens?.get(key) === token) tokens.delete(key);
+function clearPublicationIdentity(scope: object, key: string, token: symbol): void {
+  const identities = publicationIdentities.get(scope);
+  if (identities?.get(key)?.token === token) identities.delete(key);
 }
 
 function sameAccessorDescriptor(
@@ -243,6 +304,26 @@ function sameAccessorDescriptor(
 ): boolean {
   if (!left || !right) return false;
   return left.get === right.get && left.set === right.set;
+}
+
+function matchesPublication(
+  identity: PublicationIdentity,
+  current: PropertyDescriptor | undefined,
+): boolean {
+  if (!current) return false;
+  if (identity.mode === 'accessor') {
+    return sameAccessorDescriptor(current, identity.descriptor);
+  }
+  const published = identity.descriptor;
+  return Boolean(
+    published &&
+      'value' in published &&
+      'value' in current &&
+      current.value === identity.value &&
+      current.writable === published.writable &&
+      current.enumerable === published.enumerable &&
+      current.configurable === published.configurable,
+  );
 }
 
 function readOriginalValue(scope: object, descriptor: PropertyDescriptor | undefined): unknown {
@@ -284,14 +365,26 @@ export class PropertyTransaction {
     return snapshotPropertyDescriptor(this.scope, key);
   }
 
-  private matchesCurrent(entry: PublicationEntry): boolean {
-    if (publicationToken(this.scope, entry.key) !== entry.token) return false;
-    const current = this.currentDescriptor(entry.key);
-    if (!current) return false;
-    if (entry.mode === 'accessor') {
-      return sameAccessorDescriptor(current, entry.publishedDescriptor);
+  /**
+   * Small read-only ownership query: whether `key` currently holds an active publication from a
+   * PropertyTransaction on `scope`, proven by the publication token and the current
+   * descriptor/value matching the recorded publication. Never throws.
+   */
+  static ownsCurrentPublication(scope: object, key: string): boolean {
+    const identity = publicationIdentity(scope, key);
+    if (!identity) return false;
+    try {
+      return matchesPublication(identity, Object.getOwnPropertyDescriptor(scope, key));
+    } catch {
+      return false;
     }
-    return 'value' in current && current.value === entry.value;
+  }
+
+  private matchesCurrent(entry: PublicationEntry): boolean {
+    const identity = publicationIdentity(this.scope, entry.key);
+    if (!identity || identity.token !== entry.token) return false;
+    const current = this.currentDescriptor(entry.key);
+    return matchesPublication(identity, current);
   }
 
   private writeValue(
@@ -379,7 +472,12 @@ export class PropertyTransaction {
       existing.mode = written.mode;
       existing.token = Symbol(key);
       existing.publishedDescriptor = this.currentDescriptor(key);
-      setPublicationToken(this.scope, key, existing.token);
+      setPublicationIdentity(this.scope, key, {
+        token: existing.token,
+        mode: existing.mode,
+        value: existing.value,
+        descriptor: existing.publishedDescriptor,
+      });
       return true;
     }
 
@@ -399,7 +497,12 @@ export class PropertyTransaction {
     };
     this.entries.push(entry);
     this.byKey.set(key, entry);
-    setPublicationToken(this.scope, key, entry.token);
+    setPublicationIdentity(this.scope, key, {
+      token: entry.token,
+      mode: entry.mode,
+      value: entry.value,
+      descriptor: entry.publishedDescriptor,
+    });
     return true;
   }
 
@@ -416,7 +519,12 @@ export class PropertyTransaction {
       existing.token = Symbol(key);
       existing.mode = existing.original && !('value' in existing.original) ? 'accessor' : 'data';
       existing.publishedDescriptor = this.currentDescriptor(key);
-      setPublicationToken(this.scope, key, existing.token);
+      setPublicationIdentity(this.scope, key, {
+        token: existing.token,
+        mode: existing.mode,
+        value: existing.value,
+        descriptor: existing.publishedDescriptor,
+      });
       return true;
     }
     const current = this.currentDescriptor(key);
@@ -433,7 +541,12 @@ export class PropertyTransaction {
     };
     this.entries.push(entry);
     this.byKey.set(key, entry);
-    setPublicationToken(this.scope, key, entry.token);
+    setPublicationIdentity(this.scope, key, {
+      token: entry.token,
+      mode: entry.mode,
+      value: entry.value,
+      descriptor: entry.publishedDescriptor,
+    });
     return true;
   }
 
@@ -446,6 +559,9 @@ export class PropertyTransaction {
   private restoreEntry(entry: PublicationEntry): void {
     if (!entry.active) return;
     if (!this.matchesCurrent(entry)) {
+      // The property was replaced or mutated outside this transaction. Drop only this publication's
+      // identity, never a newer publication's token.
+      clearPublicationIdentity(this.scope, entry.key, entry.token);
       entry.active = false;
       return;
     }
@@ -457,7 +573,7 @@ export class PropertyTransaction {
       } else {
         Object.defineProperty(this.scope, entry.key, entry.original);
       }
-      clearPublicationToken(this.scope, entry.key, entry.token);
+      clearPublicationIdentity(this.scope, entry.key, entry.token);
     } catch (err: unknown) {
       console.warn(`[ZeroDeck] failed to restore owned property ${entry.key}`, err);
     } finally {

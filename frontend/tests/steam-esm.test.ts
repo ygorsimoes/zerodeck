@@ -283,3 +283,101 @@ test('a stale attempt after an await cannot publish globals', async () => {
   assert.equal(scope.SP_REACT, undefined);
   assert.equal(scope.SP_REACTDOM, undefined);
 });
+
+test('cross-origin document.baseURI resolves relative scripts but never expands trust', async () => {
+  const scope = page([
+    '/react.js',
+    '/react-dom.js',
+    '/jsx-runtime.js',
+    'https://steamloopback.host/react.js',
+    'https://steamloopback.host/react-dom.js',
+    'https://steamloopback.host/jsx-runtime.js',
+  ]);
+  const document = (scope as unknown as { document: Record<string, unknown> }).document;
+  document.baseURI = 'https://evil.example/assets/';
+  const imported: string[] = [];
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async (url) => {
+      imported.push(url);
+      if (url.endsWith('/jsx-runtime.js')) return jsx;
+      return url.endsWith('/react.js') ? react : reactDom;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(imported, [
+    'https://steamloopback.host/react.js',
+    'https://steamloopback.host/react-dom.js',
+    'https://steamloopback.host/jsx-runtime.js',
+  ]);
+  assert.equal(scope.SP_REACT, react);
+});
+
+test('same-origin document.baseURI resolves relative module scripts correctly', async () => {
+  const scope = page(['react.js', 'react-dom.js', 'jsx-runtime.js']);
+  const document = (scope as unknown as { document: Record<string, unknown> }).document;
+  document.baseURI = 'https://steamloopback.host/assets/';
+  const imported: string[] = [];
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async (url) => {
+      imported.push(url);
+      if (url.endsWith('/jsx-runtime.js')) return jsx;
+      return url.endsWith('/react.js') ? react : reactDom;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(imported, [
+    'https://steamloopback.host/assets/react.js',
+    'https://steamloopback.host/assets/react-dom.js',
+    'https://steamloopback.host/assets/jsx-runtime.js',
+  ]);
+});
+
+test('document.baseURI alone never establishes a trusted origin', async () => {
+  const scope = page(['/react.js', '/react-dom.js', '/jsx-runtime.js']);
+  (scope as unknown as { location?: unknown }).location = undefined;
+  const document = (scope as unknown as { document: Record<string, unknown> }).document;
+  document.baseURI = 'https://steamloopback.host/';
+  let imported = 0;
+  const result = await installSteamGlobalsFromEsm(scope, {
+    importModule: async () => {
+      imported += 1;
+      return react;
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(imported, 0);
+  assert.match(result.reason ?? '', /trusted origin/);
+});
+
+test('a complete valid preexisting globals set is preserved instead of mixed with imports', async () => {
+  const existingReact = { ...react };
+  const existingDom = { ...reactDom };
+  const existingJsx = { ...jsx };
+  const scope = page(['/react.js', '/react-dom.js', '/jsx-runtime.js']) as unknown as Record<
+    string,
+    unknown
+  >;
+  scope.SP_REACT = existingReact;
+  scope.SP_REACTDOM = existingDom;
+  scope.SP_JSX = existingJsx;
+  const importedReact = { ...react };
+  const importedDom = { ...reactDom };
+  const importedJsx = { ...jsx };
+  const result = await installSteamGlobalsFromEsm(
+    scope as unknown as NonNullable<Parameters<typeof installSteamGlobalsFromEsm>[0]>,
+    {
+      importModule: async (url) => {
+        if (url.endsWith('/jsx-runtime.js')) return importedJsx;
+        return url.endsWith('/react.js') ? importedReact : importedDom;
+      },
+    },
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(scope.SP_REACT, existingReact);
+  assert.equal(scope.SP_REACTDOM, existingDom);
+  assert.equal(scope.SP_JSX, existingJsx);
+});

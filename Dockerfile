@@ -15,7 +15,7 @@ ARG PNPM_VERSION=12.29.0
 
 FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
 
-FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS toolchain
 ARG TARGETARCH
@@ -105,7 +105,7 @@ RUN case "${TARGETARCH:-amd64}" in \
 FROM toolchain AS dev
 ARG DEV_UID=1000
 ARG DEV_GID=1000
-ARG PLAYWRIGHT_VERSION=1.65.2
+ARG PLAYWRIGHT_VERSION=1.66.0
 RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
     && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright

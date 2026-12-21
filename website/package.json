@@ -9,14 +9,14 @@
     "dev": "node scripts/sync-docs.mjs && astro dev --host 0.0.0.0",
     "build": "node scripts/sync-docs.mjs && astro build",
     "preview": "astro preview --host 0.0.0.0",
-    "check": "node scripts/sync-docs.mjs && astro sync && astro check",
+    "check": "node scripts/sync-docs.mjs && astro sync && tsc --noEmit --runExternalCode",
     "test": "node --test tests/install.test.ts tests/sync-docs.test.ts tests/remark-links.test.ts tests/dist.test.ts && playwright test",
     "lint": "biome check ."
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.12",
     "@astrojs/react": "^7.1.10",
     "@astrojs/sitemap": "^3.7.8",
+    "@astrojs/ts-content-mapper": "0.2.1",
     "@fumadocs/local-md": "0.5.3",
     "@playwright/test": "catalog:",
     "@tailwindcss/vite": "^4.3.5",
@@ -30,6 +30,6 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "6.0.3"
+    "typescript": "catalog:"
   }
 }

@@ -33,9 +33,9 @@ test('landing page shows the real install command, copy control and feature grid
 });
 
 test('landing copy button copies the install command', async ({ page, context }) => {
-  const origin = 'http://127.0.0.1:4322';
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await page.goto('/zerodeck/');
+  const origin = new URL(page.url()).origin;
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   const command = (await page.getByTestId('install-command').innerText()).trim();
   const copy = page.getByRole('button', { name: /copy|copied/i });
   await expect(copy).toBeVisible();
@@ -66,6 +66,10 @@ test('docs overview renders its title once', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('ZeroDeck documentation');
   await expect(page.locator('article .zd-breadcrumb')).toContainText('Documentation');
+  const current = page.locator('article .zd-breadcrumb [aria-current="page"]');
+  await expect(current).toHaveCount(1);
+  await expect(current).toHaveText('Documentation');
+  await expect(page.locator('article .zd-breadcrumb a')).toHaveCount(0);
 });
 
 test('docs pages expose section breadcrumb, source link and previous/next navigation', async ({

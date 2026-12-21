@@ -144,6 +144,13 @@ body > footer a:where(:hover) {
   color: var(--color-fd-muted-foreground);
 }
 
+.zd-docs-logo {
+  display: block;
+  width: 3.5rem;
+  height: 3.5rem;
+  margin-bottom: 0.75rem;
+}
+
 .zd-docs-title {
   margin: 0.25rem 0 0.125rem;
   font-size: clamp(2.125rem, 1.55rem + 1.8vw, 2.75rem);

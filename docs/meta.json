@@ -1,14 +1,6 @@
 {
   "title": "Documentation",
-  "pages": [
-    "[Overview](/zerodeck/docs/)",
-    "guides",
-    "architecture",
-    "contributing",
-    "security",
-    "release",
-    "..."
-  ],
+  "pages": ["guides", "architecture", "contributing", "security", "release", "..."],
   "pagesIndex": "index",
   "defaultOpen": true
 }

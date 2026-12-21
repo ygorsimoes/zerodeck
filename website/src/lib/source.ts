@@ -59,6 +59,9 @@ const docs = localMd({
 
 const docsLoader = dynamicLoader(docs.dynamicSource(), {
   baseUrl: DOCS_BASE_URL,
+  // Fumadocs normalises page URLs to `/slug-1/slug-2` (no trailing slash) and that is what the
+  // sidebar, breadcrumb and pagination links use; GitHub Pages answers those with a 301 to the
+  // directory URL. Do not fight the normaliser — `check-dist.mjs` accepts both forms.
   icon: resolveIcon,
 });
 

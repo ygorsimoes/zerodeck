@@ -17,7 +17,7 @@ import { Fragment, type ReactNode, useMemo } from 'react';
 import { getMDXComponents } from '@/components/mdx';
 import { Provider, type ProviderProps } from '@/components/provider';
 import { baseOptions } from '@/lib/layout.shared';
-import { DOCS_BASE_URL } from '@/lib/urls';
+import { BASE_PATH, DOCS_BASE_URL } from '@/lib/urls';
 
 const GITHUB_BLOB_ROOT = 'https://github.com/ygorsimoes/zerodeck/blob/main/';
 const DOCS_ROOT_URL = `${DOCS_BASE_URL}/`;
@@ -38,24 +38,33 @@ function breadcrumbKey(name: ReactNode): string {
 function DocsBreadcrumb({ className }: BreadcrumbProps) {
   const path = useTreePath();
   const { root } = useTreeContext();
-  const items = useMemo(
-    () => [
+  const entries = useMemo(() => {
+    const items = [
       { name: 'Documentation', url: DOCS_ROOT_URL },
       ...getBreadcrumbItemsFromPath(root, path, { includeRoot: false }),
-    ],
-    [path, root],
-  );
+    ];
+    return items.map((item, index) => ({
+      item,
+      first: index === 0,
+      last: index === items.length - 1,
+      // The cumulative trail is unique even when two sections share a label.
+      key: items
+        .slice(0, index + 1)
+        .map((entry) => breadcrumbKey(entry.name))
+        .join('>'),
+    }));
+  }, [path, root]);
 
   return (
     <nav
       aria-label="Breadcrumb"
       className={`flex items-center gap-1.5 text-sm text-fd-muted-foreground ${className ?? ''}`}
     >
-      {items.map((item, index) => {
+      {entries.map(({ item, first, last, key }) => {
         const url = typeof item.url === 'string' ? item.url : undefined;
         return (
-          <Fragment key={`${url ?? 'section'}:${breadcrumbKey(item.name)}`}>
-            {index > 0 && (
+          <Fragment key={key}>
+            {!first && (
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 width="24"
@@ -72,12 +81,17 @@ function DocsBreadcrumb({ className }: BreadcrumbProps) {
                 <path d="m9 18 6-6-6-6" />
               </svg>
             )}
-            {url ? (
+            {last || !url ? (
+              <span
+                className={`truncate ${last ? 'font-medium text-fd-primary' : ''}`}
+                aria-current={last ? 'page' : undefined}
+              >
+                {item.name}
+              </span>
+            ) : (
               <a href={url} className="truncate transition-colors hover:text-fd-foreground">
                 {item.name}
               </a>
-            ) : (
-              <span className="truncate font-medium text-fd-primary">{item.name}</span>
             )}
           </Fragment>
         );
@@ -99,6 +113,7 @@ export function Docs({ tree, title, description, sourcePath, render, ...props }:
   const renderer = useMemo(() => rendererFromSerialized(render), [render]);
   const { body, toc } = renderer.renderSync(getMDXComponents());
   const sourceUrl = sourcePath ? `${GITHUB_BLOB_ROOT}${sourcePath}` : undefined;
+  const isDocsRoot = props.pathname === DOCS_ROOT_URL;
 
   return (
     <Provider {...props}>
@@ -109,6 +124,17 @@ export function Docs({ tree, title, description, sourcePath, render, ...props }:
           breadcrumb={{ className: 'zd-breadcrumb' }}
           footer={{ className: 'zd-pagination' }}
         >
+          {isDocsRoot && (
+            // `docs/README.md` centres this logo for GitHub; raw HTML is dropped by the
+            // markdown pipeline on the website, so the overview renders it here instead.
+            <img
+              className="zd-docs-logo"
+              src={`${BASE_PATH}/docs/assets/logo.svg`}
+              width={56}
+              height={56}
+              alt=""
+            />
+          )}
           <div className="zd-docs-heading">
             <DocsTitle className="zd-docs-title">{title}</DocsTitle>
             {sourceUrl && (

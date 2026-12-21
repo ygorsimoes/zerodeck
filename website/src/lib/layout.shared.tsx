@@ -9,7 +9,7 @@ export function baseOptions(): BaseLayoutProps {
     },
     links: [
       { text: 'Documentation', url: `${DOCS_BASE_URL}/`, on: 'menu' },
-      { text: 'Download', url: `${BASE_PATH}/download/`, on: 'nav' },
+      { text: 'Download', url: `${BASE_PATH}/download/`, on: 'menu' },
     ],
   };
 }

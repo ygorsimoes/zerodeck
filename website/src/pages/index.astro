@@ -386,7 +386,10 @@ const steps = [
       if (!text) return;
 
       const label = button.querySelector<HTMLElement>('[data-copy-label]');
-      const status = document.querySelector<HTMLElement>('[data-copy-status]');
+      const scopedStatus = button
+        .closest('.zd-terminal')
+        ?.querySelector<HTMLElement>('[data-copy-status]');
+      const status = scopedStatus ?? document.querySelector<HTMLElement>('[data-copy-status]');
 
       let copied = false;
       try {
@@ -398,7 +401,11 @@ const steps = [
         range.selectNodeContents(target);
         selection?.removeAllRanges();
         selection?.addRange(range);
-        copied = document.execCommand('copy');
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
       }
 
       if (!copied) {
@@ -410,11 +417,17 @@ const steps = [
       if (label) label.textContent = 'Copied';
       if (status) status.textContent = 'Installation command copied to clipboard.';
 
-      window.setTimeout(() => {
+      const previousTimer = Number(button.dataset.resetTimer ?? '');
+      if (Number.isFinite(previousTimer) && previousTimer > 0) {
+        window.clearTimeout(previousTimer);
+      }
+      const timer = window.setTimeout(() => {
         delete button.dataset.copied;
+        delete button.dataset.resetTimer;
         if (label) label.textContent = 'Copy command';
         if (status) status.textContent = '';
       }, 2000);
+      button.dataset.resetTimer = String(timer);
     });
   }
 

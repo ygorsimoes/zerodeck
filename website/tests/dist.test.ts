@@ -21,7 +21,7 @@ test('exported HTML internal links and assets resolve under /zerodeck', () => {
   assert.deepEqual(issues, []);
 });
 
-test('exported docs sidebar groups pages in order and keeps Download out of the sidebar', () => {
+test('exported docs sidebar groups pages in order and keeps Download reachable', () => {
   const html = readFileSync(path.join(defaultDistDir, 'docs/index.html'), 'utf8');
   const start = html.indexOf('id="nd-sidebar"');
   assert.notEqual(start, -1, 'docs sidebar must be server-rendered');
@@ -29,11 +29,10 @@ test('exported docs sidebar groups pages in order and keeps Download out of the 
   const sidebar = html.slice(start, end);
 
   assert.match(sidebar, />Documentation</);
-  assert.equal(sidebar.includes(`href="${SITE_BASE}/download/"`), false);
-  assert.equal(sidebar.includes('>Download<'), false);
+  assert.ok(sidebar.includes(`href="${SITE_BASE}/download/"`), 'docs sidebar must link Download');
+  assert.match(sidebar, />Download</);
 
   const orderedMarkers = [
-    'fd-page-tree-item-name">Overview',
     'fd-page-tree-item-name">Guides',
     `href="${SITE_BASE}/docs/guides/steamdeck"`,
     `href="${SITE_BASE}/docs/guides/lifecycle-stabilization"`,
@@ -49,6 +48,14 @@ test('exported docs sidebar groups pages in order and keeps Download out of the 
     assert.ok(position > previous, `${marker} is out of order in the sidebar`);
     previous = position;
   }
+
+  // The overview entry is the docs index itself: a single active link, never a duplicate.
+  assert.equal(sidebar.includes('fd-page-tree-item-name">Overview'), false);
+  assert.equal(
+    sidebar.split(`href="${SITE_BASE}/docs/"`).length - 1,
+    1,
+    'the docs root must appear exactly once in the sidebar',
+  );
 });
 
 test('same-page fragments match ids and external or self fragments are ignored', (t) => {

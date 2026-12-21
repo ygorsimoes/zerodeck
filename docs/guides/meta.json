@@ -2,8 +2,5 @@
   "title": "Guides",
   "icon": "book-open",
   "defaultOpen": true,
-  "pages": [
-    "steamdeck",
-    "lifecycle-stabilization"
-  ]
+  "pages": ["steamdeck", "lifecycle-stabilization", "..."]
 }

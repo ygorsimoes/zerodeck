@@ -25,10 +25,16 @@ export function Docs({ tree, title, description, render, ...props }: DocsProps) 
   return (
     <Provider {...props}>
       <DocsLayout {...baseOptions()} tree={data.tree}>
-        <DocsPage toc={toc}>
-          <DocsTitle>{title}</DocsTitle>
-          {description && <DocsDescription>{description}</DocsDescription>}
-          <DocsBody>{body}</DocsBody>
+        <DocsPage
+          toc={toc}
+          breadcrumb={{ className: 'zd-breadcrumb' }}
+          footer={{ className: 'zd-pagination' }}
+        >
+          <DocsTitle className="zd-docs-title">{title}</DocsTitle>
+          {description && (
+            <DocsDescription className="zd-docs-description">{description}</DocsDescription>
+          )}
+          <DocsBody className="zd-docs-body">{body}</DocsBody>
         </DocsPage>
       </DocsLayout>
     </Provider>

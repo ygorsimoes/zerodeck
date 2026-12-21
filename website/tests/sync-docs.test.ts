@@ -115,6 +115,42 @@ test('sync-docs cleans output, maps the ADR index and copies assets deterministi
   }
 });
 
+test('sync-docs strips a leading H1 inside a centered HTML wrapper', async () => {
+  const root = await createFixtureRepo();
+  try {
+    await write(
+      root,
+      'docs/architecture/wrapped.md',
+      [
+        '<div align="center">',
+        '',
+        '<img src="assets/logo.svg" alt="ZeroDeck" width="88" />',
+        '',
+        '# Wrapped title',
+        '',
+        '**Pick a path.**',
+        '',
+        '</div>',
+        '',
+        '## Start here',
+        '',
+        'Body.',
+        '',
+      ].join('\n'),
+    );
+    const outDir = path.join(root, 'website/.generated/content/docs');
+
+    await syncDocs({ repoRoot: root, quiet: true });
+    const generated = await readFile(path.join(outDir, 'architecture/wrapped.md'), 'utf8');
+    assert.match(generated, /^---\ntitle: "Wrapped title"\n---\n/);
+    assert.equal(generated.includes('# Wrapped title'), false);
+    assert.match(generated, /<div align="center">/);
+    assert.match(generated, /## Start here/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('sync-docs handles create, edit, remove and rename without stale files', async () => {
   const root = await createFixtureRepo();
   try {

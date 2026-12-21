@@ -3,6 +3,9 @@ import type { GetStaticPaths, InferGetStaticPropsType } from 'astro';
 import Layout from '@/layouts/Layout.astro';
 import { Docs } from '@/components/docs';
 import { getSource } from '@/lib/source';
+import docsManifest from '../../../.generated/docs-manifest.json';
+
+type DocsManifest = Record<string, { generated: string; slug: string }>;
 
 export const prerender = true;
 
@@ -20,6 +23,10 @@ const { page } = Astro.props;
 const source = await getSource();
 const { serialize } = await page.data.load();
 const pageTree = await source.serializePageTree(source.getPageTree());
+const slug = decodeURI(page.slugs.join('/'));
+const sourcePath = Object.entries(docsManifest as DocsManifest).find(
+  ([, entry]) => entry.slug === slug,
+)?.[0];
 ---
 
 <Layout title={`${page.data.title} — ZeroDeck`} description={page.data.description}>
@@ -31,6 +38,7 @@ const pageTree = await source.serializePageTree(source.getPageTree());
     tree={pageTree}
     title={page.data.title}
     description={page.data.description}
+    sourcePath={sourcePath}
     render={serialize()}
   />
 </Layout>

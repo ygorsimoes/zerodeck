@@ -60,7 +60,19 @@ function titleOf(content, fallback) {
 }
 
 function withoutLeadingHeading(content) {
-  return content.replace(/^\s*#\s+.*(?:\r?\n)+/, '').trimStart();
+  const lines = content.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^#\s+/.test(line)) {
+      lines.splice(index, 1);
+      return lines.join('\n').trimStart();
+    }
+    if (/^<\/?[a-zA-Z][^>]*>$/.test(trimmed) || /^<!--.*-->$/.test(trimmed)) continue;
+    break;
+  }
+  return content.trimStart();
 }
 
 export async function syncDocs(options = {}) {

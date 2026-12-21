@@ -61,6 +61,30 @@ test('docs page renders canonical content and direct route', async ({ page }) =>
   await expect(page.locator('body')).toContainText('HTTP and WebSocket');
 });
 
+test('docs overview renders its title once', async ({ page }) => {
+  await page.goto('/zerodeck/docs/');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('ZeroDeck documentation');
+  await expect(page.locator('article .zd-breadcrumb')).toContainText('Documentation');
+});
+
+test('docs pages expose section breadcrumb, source link and previous/next navigation', async ({
+  page,
+}) => {
+  await page.goto('/zerodeck/docs/architecture/wire-protocol/');
+  const article = page.locator('article').first();
+  await expect(article.locator('.zd-breadcrumb')).toContainText('Architecture');
+  const sourceLink = article.getByRole('link', { name: 'Edit on GitHub' });
+  await expect(sourceLink).toHaveAttribute(
+    'href',
+    'https://github.com/ygorsimoes/zerodeck/blob/main/docs/architecture/wire-protocol.md',
+  );
+  await expect(sourceLink).toHaveAttribute('target', '_blank');
+  const pagination = article.locator('.zd-pagination');
+  await expect(pagination.getByRole('link', { name: /Performance budgets/ })).toBeVisible();
+  await expect(pagination.getByRole('link', { name: /Steam UI bridge/ })).toBeVisible();
+});
+
 test('sidebar navigation uses the site base and navigates between pages', async ({ page }) => {
   await page.goto('/zerodeck/docs/');
   await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();

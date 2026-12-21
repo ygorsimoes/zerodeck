@@ -1,0 +1,18 @@
+{
+  "title": "Architecture",
+  "icon": "layers",
+  "defaultOpen": false,
+  "pages": [
+    "compatibility-matrix",
+    "performance-budget",
+    "wire-protocol",
+    "steam-ui-bridge",
+    "plugin-frontend-abi",
+    "qam-probe",
+    "qam-qa",
+    "threat-model",
+    "preview-descriptors",
+    "adr",
+    "..."
+  ]
+}

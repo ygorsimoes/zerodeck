@@ -28,12 +28,16 @@ function docsWatcher() {
         if (fs.existsSync(target)) server.watcher.add(target);
       }
 
+      const isDocsContent = (absolute) =>
+        absolute.startsWith(`${docs}${path.sep}`) &&
+        (absolute.endsWith('.md') || path.basename(absolute) === 'meta.json');
+
       const isRelevant = (file) => {
         if (!file) return false;
         const absolute = path.resolve(file);
         if (watchedFiles.includes(absolute)) return true;
         if (absolute === docsAssets || absolute.startsWith(`${docsAssets}${path.sep}`)) return true;
-        return absolute.startsWith(`${docs}${path.sep}`) && absolute.endsWith('.md');
+        return isDocsContent(absolute);
       };
 
       let timer;
@@ -63,9 +67,7 @@ function docsWatcher() {
         if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
         if (!isRelevant(file)) return;
         const absolute = path.resolve(file);
-        const isContent =
-          watchedFiles.includes(absolute) ||
-          (absolute.startsWith(`${docs}${path.sep}`) && absolute.endsWith('.md'));
+        const isContent = watchedFiles.includes(absolute) || isDocsContent(absolute);
         if (isContent) pendingContentChange = true;
         clearTimeout(timer);
         timer = setTimeout(() => {

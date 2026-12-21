@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
-import { collectDistIssues } from '../scripts/check-dist.mjs';
+import { collectDistIssues, defaultDistDir, SITE_BASE } from '../scripts/check-dist.mjs';
 
 function makeDist(t: TestContext, files: Record<string, string>) {
   const dist = mkdtempSync(path.join(tmpdir(), 'zerodeck-dist-'));
@@ -19,6 +19,43 @@ function makeDist(t: TestContext, files: Record<string, string>) {
 test('exported HTML internal links and assets resolve under /zerodeck', () => {
   const issues = collectDistIssues();
   assert.deepEqual(issues, []);
+});
+
+test('exported docs sidebar groups pages in order and keeps Download reachable', () => {
+  const html = readFileSync(path.join(defaultDistDir, 'docs/index.html'), 'utf8');
+  const start = html.indexOf('id="nd-sidebar"');
+  assert.notEqual(start, -1, 'docs sidebar must be server-rendered');
+  const end = html.indexOf('</aside>', start);
+  const sidebar = html.slice(start, end);
+
+  assert.match(sidebar, />Documentation</);
+  assert.ok(sidebar.includes(`href="${SITE_BASE}/download/"`), 'docs sidebar must link Download');
+  assert.match(sidebar, />Download</);
+
+  const orderedMarkers = [
+    'fd-page-tree-item-name">Guides',
+    `href="${SITE_BASE}/docs/guides/steamdeck"`,
+    `href="${SITE_BASE}/docs/guides/lifecycle-stabilization"`,
+    'fd-page-tree-item-name">Architecture',
+    `href="${SITE_BASE}/docs/contributing"`,
+    `href="${SITE_BASE}/docs/security"`,
+    `href="${SITE_BASE}/docs/release"`,
+  ];
+  let previous = -1;
+  for (const marker of orderedMarkers) {
+    const position = sidebar.indexOf(marker);
+    assert.notEqual(position, -1, `sidebar is missing ${marker}`);
+    assert.ok(position > previous, `${marker} is out of order in the sidebar`);
+    previous = position;
+  }
+
+  // The overview entry is the docs index itself: a single active link, never a duplicate.
+  assert.equal(sidebar.includes('fd-page-tree-item-name">Overview'), false);
+  assert.equal(
+    sidebar.split(`href="${SITE_BASE}/docs/"`).length - 1,
+    1,
+    'the docs root must appear exactly once in the sidebar',
+  );
 });
 
 test('same-page fragments match ids and external or self fragments are ignored', (t) => {

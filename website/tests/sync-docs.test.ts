@@ -14,15 +14,35 @@ async function write(root: string, relativePath: string, content: string) {
 async function createFixtureRepo() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'zerodeck-sync-'));
   await write(root, 'docs/README.md', '# Docs\n\n[Guide](guides/steamdeck.md)\n');
+  await write(
+    root,
+    'docs/meta.json',
+    `${JSON.stringify({ title: 'Documentation', pages: ['index', 'guides'] }, null, 2)}\n`,
+  );
   await write(root, 'docs/guides/steamdeck.md', '# Steam Deck\n\nOriginal body.\n');
   await write(root, 'docs/guides/lifecycle-stabilization.md', '# Lifecycle\n\nBody.\n');
+  await write(
+    root,
+    'docs/guides/meta.json',
+    `${JSON.stringify({ title: 'Guides', pages: ['steamdeck', 'lifecycle-stabilization'] }, null, 2)}\n`,
+  );
   await write(root, 'docs/architecture/wire-protocol.md', '# Wire protocol\n\nBody.\n');
+  await write(
+    root,
+    'docs/architecture/meta.json',
+    `${JSON.stringify({ title: 'Architecture', pages: ['wire-protocol', 'adr'] }, null, 2)}\n`,
+  );
   await write(
     root,
     'docs/architecture/adr/README.md',
     '# Architecture decision records\n\nIndex.\n',
   );
   await write(root, 'docs/architecture/adr/0001-one.md', '# ADR one\n\nBody.\n');
+  await write(
+    root,
+    'docs/architecture/adr/meta.json',
+    `${JSON.stringify({ title: 'Architecture decision records', pages: ['...'] }, null, 2)}\n`,
+  );
   await write(root, 'docs/assets/logo.svg', '<svg>logo</svg>');
   await write(root, 'SECURITY.md', '# Security\n\nBody.\n');
   await write(root, 'CONTRIBUTING.md', '# Contributing\n\nBody.\n');
@@ -63,14 +83,69 @@ test('sync-docs cleans output, maps the ADR index and copies assets deterministi
       generated: 'release.md',
       slug: 'release',
     });
+    assert.equal(first.manifest['docs/meta.json'], undefined);
+    assert.equal(
+      await readFile(path.join(outDir, 'meta.json'), 'utf8'),
+      await readFile(path.join(root, 'docs/meta.json'), 'utf8'),
+    );
+    assert.equal(
+      await readFile(path.join(outDir, 'guides/meta.json'), 'utf8'),
+      await readFile(path.join(root, 'docs/guides/meta.json'), 'utf8'),
+    );
+    assert.equal(
+      await readFile(path.join(outDir, 'architecture/meta.json'), 'utf8'),
+      await readFile(path.join(root, 'docs/architecture/meta.json'), 'utf8'),
+    );
+    assert.equal(
+      await readFile(path.join(outDir, 'architecture/adr/meta.json'), 'utf8'),
+      await readFile(path.join(root, 'docs/architecture/adr/meta.json'), 'utf8'),
+    );
     assert.equal(await exists(manifestPath), true);
     assert.equal(await readFile(path.join(publicAssetsDir, 'logo.svg'), 'utf8'), '<svg>logo</svg>');
 
     const manifestText = await readFile(manifestPath, 'utf8');
     const generatedText = await readFile(path.join(outDir, 'index.md'), 'utf8');
+    const metaText = await readFile(path.join(outDir, 'meta.json'), 'utf8');
     await syncDocs({ repoRoot: root, quiet: true });
     assert.equal(await readFile(manifestPath, 'utf8'), manifestText);
     assert.equal(await readFile(path.join(outDir, 'index.md'), 'utf8'), generatedText);
+    assert.equal(await readFile(path.join(outDir, 'meta.json'), 'utf8'), metaText);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('sync-docs strips a leading H1 inside a centered HTML wrapper', async () => {
+  const root = await createFixtureRepo();
+  try {
+    await write(
+      root,
+      'docs/architecture/wrapped.md',
+      [
+        '<div align="center">',
+        '',
+        '<img src="assets/logo.svg" alt="ZeroDeck" width="88" />',
+        '',
+        '# Wrapped title',
+        '',
+        '**Pick a path.**',
+        '',
+        '</div>',
+        '',
+        '## Start here',
+        '',
+        'Body.',
+        '',
+      ].join('\n'),
+    );
+    const outDir = path.join(root, 'website/.generated/content/docs');
+
+    await syncDocs({ repoRoot: root, quiet: true });
+    const generated = await readFile(path.join(outDir, 'architecture/wrapped.md'), 'utf8');
+    assert.match(generated, /^---\ntitle: "Wrapped title"\n---\n/);
+    assert.equal(generated.includes('# Wrapped title'), false);
+    assert.match(generated, /<div align="center">/);
+    assert.match(generated, /## Start here/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -94,9 +169,15 @@ test('sync-docs handles create, edit, remove and rename without stale files', as
 
     // edit
     await write(root, 'docs/guides/steamdeck.md', '# Steam Deck\n\nEdited body.\n');
+    await write(
+      root,
+      'docs/guides/meta.json',
+      '{\n  "title": "Updated guides",\n  "pages": ["steamdeck"]\n}\n',
+    );
     await write(root, 'docs/assets/logo.svg', '<svg>updated</svg>');
     result = await run();
     assert.match(await readFile(path.join(outDir, 'guides/steamdeck.md'), 'utf8'), /Edited body/);
+    assert.match(await readFile(path.join(outDir, 'guides/meta.json'), 'utf8'), /Updated guides/);
     assert.equal(
       await readFile(path.join(publicAssetsDir, 'logo.svg'), 'utf8'),
       '<svg>updated</svg>',
@@ -118,9 +199,11 @@ test('sync-docs handles create, edit, remove and rename without stale files', as
 
     // remove
     await rm(path.join(root, 'docs/architecture/renamed-page.md'));
+    await rm(path.join(root, 'docs/architecture/adr/meta.json'));
     await rm(path.join(root, 'docs/assets/logo.svg'));
     result = await run();
     assert.equal(await exists(path.join(outDir, 'architecture/renamed-page.md')), false);
+    assert.equal(await exists(path.join(outDir, 'architecture/adr/meta.json')), false);
     assert.equal(result.manifest['docs/architecture/renamed-page.md'], undefined);
     assert.equal(await exists(path.join(publicAssetsDir, 'logo.svg')), false);
     assert.equal(await exists(manifestPath), true);

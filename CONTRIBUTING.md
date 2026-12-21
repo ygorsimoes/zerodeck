@@ -177,6 +177,16 @@ which is one reason Docker is the recommended path. Recipes that are Docker by n
   renaming or adding a heading referenced from another page.
 - Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
   Do not rewrite an accepted ADR; add a new one and list it in the ADR index.
+- The published site (`website/`) is an Astro + Fumadocs build that copies the canonical markdown
+  through `website/scripts/sync-docs.mjs` and groups it with `meta.json` files next to the
+  sources (`docs/meta.json`, `docs/guides/meta.json`, `docs/architecture/meta.json`,
+  `docs/architecture/adr/meta.json`). A `meta.json` supports `title`, `icon`, `defaultOpen`,
+  `pagesIndex` and an ordered `pages` list — a name selects a sibling page or folder, `...` keeps
+  the remaining entries in alphabetical order, `!name` hides one, and `---Label---` inserts a
+  separator. Keep `"..."` in folders where new pages should appear automatically. Sidebar icons
+  come from the small allowlist in `website/src/lib/source.ts` (`book-open`, `layers`,
+  `scroll-text`); add an SVG path list there to use a new one. Page slugs come from the file
+  paths, so moving a page changes its URL — update links and the manifest tests.
 
 ## Pull requests and commits
 

@@ -1,0 +1,6 @@
+{
+  "title": "Documentation",
+  "pages": ["guides", "architecture", "contributing", "security", "release", "..."],
+  "pagesIndex": "index",
+  "defaultOpen": true
+}

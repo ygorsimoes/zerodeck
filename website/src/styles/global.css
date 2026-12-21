@@ -2,8 +2,89 @@
 @import "fumadocs-ui/css/neutral.css";
 @import "fumadocs-ui/css/preset.css";
 
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../assets/fonts/space-grotesk-latin.woff2") format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
+    U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../assets/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
+    U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
+  color-scheme: light;
+
   --zd-accent: #4ade80;
+  --zd-font-sans:
+    "Space Grotesk", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  --zd-font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  --font-sans: var(--zd-font-sans);
+  --font-mono: var(--zd-font-mono);
+  --zd-radius-md: 0.75rem;
+  --zd-radius-lg: 1rem;
+  --zd-code-bg: #f3f8f5;
+  --zd-code-border: #d6e3db;
+  --zd-shadow-card: 0 1px 2px rgb(8 30 20 / 0.04), 0 12px 32px -24px rgb(8 30 20 / 0.25);
+
+  --color-fd-background: #f7faf8;
+  --color-fd-foreground: #0e1a15;
+  --color-fd-muted: #eef4f0;
+  --color-fd-muted-foreground: #52645b;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #0e1a15;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #0e1a15;
+  --color-fd-border: #d6e3db;
+  --color-fd-primary: #047857;
+  --color-fd-primary-foreground: #f0fdf4;
+  --color-fd-secondary: #e8f1ec;
+  --color-fd-secondary-foreground: #102019;
+  --color-fd-accent: #dcfce7;
+  --color-fd-accent-foreground: #14532d;
+  --color-fd-ring: #047857;
+  --color-fd-overlay: rgb(5 20 14 / 0.32);
+}
+
+.dark {
+  color-scheme: dark;
+
+  --zd-code-bg: #08110d;
+  --zd-code-border: #1b2b23;
+  --zd-shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 18px 48px -32px rgb(0 0 0 / 0.8);
+
+  --color-fd-background: #070c0a;
+  --color-fd-foreground: #e6efe9;
+  --color-fd-muted: #101914;
+  --color-fd-muted-foreground: #98aaa1;
+  --color-fd-popover: #0c1410;
+  --color-fd-popover-foreground: #e6efe9;
+  --color-fd-card: #0b1310;
+  --color-fd-card-foreground: #f2f8f4;
+  --color-fd-border: #1e2e26;
+  --color-fd-primary: #4ade80;
+  --color-fd-primary-foreground: #04150c;
+  --color-fd-secondary: #13201a;
+  --color-fd-secondary-foreground: #d1fae5;
+  --color-fd-accent: #16271f;
+  --color-fd-accent-foreground: #d1fae5;
+  --color-fd-ring: #4ade80;
+  --color-fd-overlay: rgb(0 0 0 / 0.6);
 }
 
 html {
@@ -12,10 +93,515 @@ html {
 
 body {
   min-height: 100vh;
+  font-family: var(--zd-font-sans);
+  color: var(--color-fd-foreground);
+  background-color: var(--color-fd-background);
+  background-image: radial-gradient(
+    70rem 32rem at 88% -8%,
+    color-mix(in oklab, var(--zd-accent) 8%, transparent),
+    transparent 62%
+  );
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--zd-font-mono);
+}
+
+::selection {
+  color: var(--color-fd-foreground);
+  background-color: color-mix(in oklab, var(--zd-accent) 35%, transparent);
+}
+
+body > footer a {
+  text-decoration-color: color-mix(in oklab, var(--zd-accent) 55%, transparent);
+  transition:
+    color 150ms ease,
+    text-decoration-color 150ms ease;
+}
+
+body > footer a:where(:hover) {
+  color: var(--color-fd-foreground);
+  text-decoration-color: var(--zd-accent);
+}
+
+/* ── Surfaces and shared components ──────────────────────────────────────── */
 
 .zd-landing {
   background:
     radial-gradient(circle at 20% 0%, rgb(74 222 128 / 0.16), transparent 36rem),
     radial-gradient(circle at 85% 25%, rgb(56 189 248 / 0.12), transparent 32rem);
+}
+
+.zd-breadcrumb {
+  font-size: 0.75rem;
+  letter-spacing: 0.015em;
+  color: var(--color-fd-muted-foreground);
+}
+
+.zd-docs-logo {
+  display: block;
+  width: 3.5rem;
+  height: 3.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.zd-docs-title {
+  margin: 0.25rem 0 0.125rem;
+  font-size: clamp(2.125rem, 1.55rem + 1.8vw, 2.75rem);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.035em;
+  color: var(--color-fd-foreground);
+  text-wrap: balance;
+}
+
+.zd-docs-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+}
+
+.zd-docs-heading .zd-docs-title {
+  flex: 1 1 auto;
+}
+
+.zd-docs-source {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.375rem;
+  margin-top: 0.65rem;
+  padding: 0.375rem 0.625rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--color-fd-muted-foreground);
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--color-fd-card) 80%, transparent);
+  transition:
+    color 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+.zd-docs-source svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.zd-docs-source:hover {
+  color: var(--color-fd-foreground);
+  border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--zd-accent) 8%, var(--color-fd-card));
+}
+
+.zd-docs-description {
+  max-width: 68ch;
+  margin-top: -0.125rem;
+  margin-bottom: 1.25rem;
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: pretty;
+}
+
+.zd-pagination a {
+  border-color: var(--color-fd-border);
+  border-radius: var(--zd-radius-md);
+  background: color-mix(in oklab, var(--color-fd-card) 75%, transparent);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    transform 150ms ease;
+}
+
+.zd-breadcrumb a {
+  transition: color 150ms ease;
+}
+
+.zd-pagination a > div {
+  font-weight: 600;
+  color: var(--color-fd-foreground);
+}
+
+.zd-breadcrumb a:hover {
+  color: var(--color-fd-primary);
+}
+
+.zd-pagination a:hover {
+  border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--zd-accent) 8%, var(--color-fd-card));
+  transform: translateY(-1px);
+}
+
+/* ── Documentation prose ─────────────────────────────────────────────────── */
+
+.zd-docs-body {
+  --tw-prose-body: var(--color-fd-foreground);
+  --tw-prose-headings: var(--color-fd-foreground);
+  --tw-prose-lead: var(--color-fd-muted-foreground);
+  --tw-prose-links: var(--color-fd-primary);
+  --tw-prose-bold: var(--color-fd-foreground);
+  --tw-prose-counters: var(--color-fd-muted-foreground);
+  --tw-prose-bullets: var(--color-fd-primary);
+  --tw-prose-hr: var(--color-fd-border);
+  --tw-prose-quotes: var(--color-fd-foreground);
+  --tw-prose-quote-borders: var(--zd-accent);
+  --tw-prose-captions: var(--color-fd-muted-foreground);
+  --tw-prose-code: var(--color-fd-foreground);
+  --tw-prose-th-borders: var(--color-fd-border);
+  --tw-prose-td-borders: var(--color-fd-border);
+
+  font-size: 1rem;
+  line-height: 1.75;
+}
+
+.zd-docs-body p {
+  text-wrap: pretty;
+}
+
+.zd-docs-body h2,
+.zd-docs-body h3,
+.zd-docs-body h4 {
+  font-family: var(--zd-font-sans);
+  color: var(--color-fd-foreground);
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+
+.zd-docs-body h2 {
+  margin-top: 2.6em;
+  margin-bottom: 0.75em;
+  padding-bottom: 0.35em;
+  font-size: 1.5rem;
+  font-weight: 650;
+  line-height: 1.3;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+}
+
+.zd-docs-body h3 {
+  margin-top: 2em;
+  margin-bottom: 0.6em;
+  font-size: 1.2rem;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.zd-docs-body h4 {
+  margin-top: 1.75em;
+  margin-bottom: 0.5em;
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.zd-docs-body strong {
+  font-weight: 600;
+}
+
+.zd-docs-body blockquote {
+  margin: 1.75rem 0;
+  padding: 0.9rem 1.15rem;
+  font-style: normal;
+  font-weight: 400;
+  color: var(--color-fd-foreground);
+  quotes: none;
+  border-inline-start: 3px solid var(--zd-accent);
+  border-radius: 0 var(--zd-radius-md) var(--zd-radius-md) 0;
+  background: color-mix(in oklab, var(--zd-accent) 7%, var(--color-fd-card));
+}
+
+.zd-docs-body hr {
+  margin: 2.5rem 0;
+  border-color: var(--color-fd-border);
+}
+
+.zd-docs-body a code {
+  color: inherit;
+}
+
+.zd-docs-body blockquote p {
+  margin: 0;
+  font-style: normal;
+}
+
+.zd-docs-body :not(pre) > code {
+  padding: 0.14em 0.4em;
+  font-family: var(--zd-font-mono);
+  font-size: 0.84em;
+  font-weight: 450;
+  color: var(--color-fd-foreground);
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 85%, transparent);
+  border-radius: 0.4rem;
+  background: color-mix(in oklab, var(--color-fd-muted) 75%, var(--color-fd-card));
+}
+
+.zd-docs-body ul > li::marker {
+  color: var(--color-fd-primary);
+}
+
+.zd-docs-body ol > li::marker {
+  font-weight: 500;
+  color: var(--color-fd-muted-foreground);
+}
+
+.zd-docs-body kbd {
+  padding: 0.12em 0.38em;
+  font-family: var(--zd-font-mono);
+  font-size: 0.78em;
+  color: var(--color-fd-foreground);
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.35rem;
+  background: var(--color-fd-muted);
+  box-shadow: 0 1px 0 var(--color-fd-border);
+}
+
+.zd-docs-body figure.shiki {
+  margin: 1.75rem 0;
+  border: 1px solid var(--zd-code-border);
+  border-radius: var(--zd-radius-lg);
+  background: var(--zd-code-bg);
+  box-shadow: var(--zd-shadow-card);
+}
+
+.zd-docs-body table {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.zd-docs-body div:has(> table) {
+  margin: 1.75rem 0;
+  overflow: auto;
+  border: 1px solid var(--color-fd-border);
+  border-radius: var(--zd-radius-md);
+  background: var(--color-fd-card);
+  scrollbar-width: thin;
+}
+
+.zd-docs-body thead th {
+  padding: 0.65rem 0.85rem;
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-muted) 80%, var(--color-fd-card));
+}
+
+.zd-docs-body tbody td {
+  padding: 0.65rem 0.85rem;
+}
+
+.zd-docs-body tbody tr {
+  transition: background-color 120ms ease;
+}
+
+.zd-docs-body figure.shiki > div:has(> figcaption) {
+  color: var(--color-fd-muted-foreground);
+  border-color: var(--zd-code-border);
+  background: color-mix(in oklab, var(--color-fd-muted) 55%, transparent);
+}
+
+.zd-docs-body figure.shiki pre,
+.zd-docs-body figure.shiki code {
+  font-family: var(--zd-font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.7;
+}
+
+.zd-docs-body figure.shiki pre {
+  background: transparent;
+}
+
+.zd-docs-body tbody tr:nth-child(even) {
+  background: color-mix(in oklab, var(--color-fd-muted) 32%, transparent);
+}
+
+.zd-docs-body tbody tr:hover {
+  background: color-mix(in oklab, var(--zd-accent) 7%, transparent);
+}
+
+.zd-docs-body a:not([data-card]) {
+  font-weight: 550;
+  color: var(--color-fd-primary);
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in oklab, var(--zd-accent) 65%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.22em;
+  transition:
+    color 150ms ease,
+    text-decoration-color 150ms ease;
+}
+
+.zd-docs-body div[style*="--callout-color"] {
+  margin: 1.5rem 0;
+  padding: 0.85rem 1rem 0.85rem 0.75rem;
+  color: var(--color-fd-card-foreground);
+  border-color: color-mix(in oklab, var(--callout-color) 28%, var(--color-fd-border));
+  border-radius: var(--zd-radius-md);
+  background: color-mix(in oklab, var(--callout-color) 7%, var(--color-fd-card));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.03);
+}
+
+.zd-docs-body blockquote > :first-child {
+  margin-top: 0;
+}
+
+.zd-docs-body blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.zd-docs-body blockquote strong {
+  color: var(--color-fd-foreground);
+}
+
+.zd-docs-body blockquote p:first-of-type::before,
+.zd-docs-body blockquote p:last-of-type::after {
+  content: none;
+}
+
+.zd-docs-body a:not([data-card]):hover {
+  opacity: 1;
+  color: var(--color-fd-primary);
+  text-decoration-color: var(--zd-accent);
+}
+
+.zd-docs-body div[style*="--callout-color"] > div:first-child {
+  width: 3px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--callout-color) 80%, transparent);
+}
+
+/* ── Sidebar and table of contents ───────────────────────────────────────── */
+
+#nd-subnav {
+  border-color: var(--color-fd-border);
+}
+
+#nd-sidebar,
+#nd-sidebar-mobile {
+  --color-fd-muted: #edf4ef;
+  --color-fd-secondary: #e8f1ec;
+  --color-fd-muted-foreground: #52645b;
+  border-color: var(--color-fd-border);
+  background: linear-gradient(180deg, #fbfdfc 0%, #f3f8f5 100%);
+}
+
+#nd-toc > h3 {
+  font-size: 0.6875rem;
+  font-weight: 650;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-toc a {
+  border-radius: 0.375rem;
+  transition: color 150ms ease;
+}
+
+#nd-sidebar p,
+#nd-sidebar-mobile p {
+  margin-top: 1.35rem;
+  margin-bottom: 0.4rem;
+  padding-inline: 0.5rem;
+  font-size: 0.6875rem;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-sidebar button,
+#nd-sidebar-mobile button {
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease,
+    opacity 150ms ease;
+}
+
+#nd-sidebar a[href],
+#nd-sidebar-mobile a[href] {
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease,
+    opacity 150ms ease;
+}
+
+.dark #nd-sidebar,
+.dark #nd-sidebar-mobile {
+  --color-fd-muted: #101914;
+  --color-fd-secondary: #13201a;
+  --color-fd-muted-foreground: #98aaa1;
+  background: linear-gradient(180deg, #0c1511 0%, #080e0b 100%);
+}
+
+#nd-sidebar p:first-child,
+#nd-sidebar-mobile p:first-child {
+  margin-top: 0;
+}
+
+#nd-sidebar a[data-active="true"],
+#nd-sidebar-mobile a[data-active="true"] {
+  border-radius: 0.625rem;
+  font-weight: 600;
+  color: var(--color-fd-primary);
+  background: color-mix(in oklab, var(--zd-accent) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--zd-accent) 26%, transparent);
+}
+
+#nd-toc a:hover {
+  color: var(--color-fd-foreground);
+}
+
+#nd-toc a[data-active="true"] {
+  font-weight: 600;
+  color: var(--color-fd-primary);
+}
+
+#nd-sidebar button[data-search-full],
+#nd-sidebar-mobile button[data-search-full] {
+  border-color: var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: color-mix(in oklab, var(--color-fd-secondary) 70%, var(--color-fd-card));
+}
+
+#nd-sidebar > div:first-child a {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+#nd-sidebar button[data-search-full] kbd,
+#nd-sidebar-mobile button[data-search-full] kbd {
+  font-family: var(--zd-font-mono);
+  font-size: 0.6875rem;
+  color: var(--color-fd-muted-foreground);
+  border-color: var(--color-fd-border);
+}
+
+#nd-sidebar a:hover:not([data-active="true"]),
+#nd-sidebar-mobile a:hover:not([data-active="true"]) {
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--zd-accent) 8%, transparent);
+}
+
+#nd-sidebar button[data-search-full]:hover,
+#nd-sidebar-mobile button[data-search-full]:hover {
+  color: var(--color-fd-foreground);
+  border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--zd-accent) 9%, var(--color-fd-card));
 }

@@ -1,61 +1,762 @@
 ---
 import Layout from '@/layouts/Layout.astro';
-import { BASE_PATH } from '@/lib/urls';
+import { INSTALLER_URL } from '@/lib/install';
+import { BASE_PATH, docsRoute } from '@/lib/urls';
+
+const docsHome = docsRoute('');
+const steamDeckGuide = docsRoute('guides/steamdeck');
+const downloadPage = `${BASE_PATH}/download/`;
+const changelogPage = `${BASE_PATH}/changelog/`;
+const installCommand = `curl -fsSL ${INSTALLER_URL} | bash`;
+
+const facts = ['Pre-alpha', 'MIT License', 'Rust 1.100', 'Decky-compatible'];
+
+const features = [
+  {
+    title: 'Native core',
+    description:
+      'One Rust daemon on tokio and axum — no bundled interpreter in the core.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>`,
+  },
+  {
+    title: 'Decky compatibility',
+    description:
+      'Loads existing plugin manifests, ESM and legacy frontend bundles, and Python backends.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-10 0V8Z"/><path d="M12 17v5"/></svg>`,
+  },
+  {
+    title: 'Hardened by default',
+    description:
+      'Path jails, atomic writes, verified downloads, signed updates and privilege drop.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.1 7.5 9.5 4.4-1.4 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
+  },
+  {
+    title: 'Fast and small',
+    description:
+      'Millisecond startup, single-digit MiB idle memory and a compact release binary.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
+  },
+  {
+    title: 'MIT, clean-room',
+    description:
+      'Built from public protocols and plugin contracts; no Decky Loader code is copied.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M14 3v6h6"/><path d="m9 15 2 2 4-4"/></svg>`,
+  },
+  {
+    title: 'Signed updates',
+    description:
+      'Monotonic signed channels with explicit upgrades, version pinning and offline rollback.',
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l3 3"/></svg>`,
+  },
+];
+
+const steps = [
+  {
+    number: '01',
+    title: 'Install the signed release',
+    description:
+      'The installer verifies the signed manifest and both archives, preflights disk space and shows the plan before applying it.',
+  },
+  {
+    number: '02',
+    title: 'Run Decky plugins on a Rust core',
+    description:
+      'Existing plugin manifests, ESM and legacy frontend bundles, and Python backends run in supervised workers.',
+  },
+  {
+    number: '03',
+    title: 'Update or roll back offline',
+    description:
+      'Signed channels keep the previous generation selectable and restore it without needing the network.',
+  },
+];
 ---
 
 <Layout
   title="ZeroDeck — A native, security-first plugin loader for Steam Deck"
   description="A native, security-first plugin loader for Steam Deck. MIT licensed and intended to replace decky-loader."
 >
-  <main class="zd-landing flex-1">
-    <header class="mx-auto flex max-w-6xl items-center justify-between px-6 py-6">
-      <a href={`${BASE_PATH}/`} class="flex items-center gap-3 text-lg font-semibold tracking-tight">
+  <main class="zd-landing flex-1 overflow-x-clip">
+    <header
+      class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-5 sm:px-6 sm:py-6"
+    >
+      <a
+        href={`${BASE_PATH}/`}
+        class="flex shrink-0 items-center gap-2.5 text-base font-semibold tracking-tight text-fd-foreground sm:text-lg"
+      >
         <img src={`${BASE_PATH}/docs/assets/logo.svg`} alt="" class="h-8 w-8" />
         ZeroDeck
       </a>
-      <nav class="flex items-center gap-5 text-sm text-fd-muted-foreground" aria-label="Main navigation">
-        <a href={`${BASE_PATH}/docs/`} class="hover:text-fd-foreground">Docs</a>
-        <a href={`${BASE_PATH}/download/`} class="hover:text-fd-foreground">Download</a>
-        <a href={`${BASE_PATH}/changelog/`} class="hover:text-fd-foreground">Changelog</a>
+      <nav
+        class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-fd-muted-foreground"
+        aria-label="Main navigation"
+      >
+        <a href={docsHome} class="zd-nav-link">Docs</a>
+        <a href={downloadPage} class="zd-nav-link">Download</a>
+        <a href={changelogPage} class="zd-nav-link">Changelog</a>
       </nav>
     </header>
 
-    <section class="mx-auto max-w-6xl px-6 pb-24 pt-16 text-center md:pt-28">
-      <p class="mb-5 text-sm font-semibold tracking-[0.2em] text-emerald-500 uppercase">
-        Native · Open source · Rust
-      </p>
-      <h1 class="mx-auto max-w-4xl text-5xl font-bold tracking-tight md:text-7xl">
-        Your Steam Deck.<br />
-        <span class="text-emerald-500">A lighter plugin experience.</span>
-      </h1>
-      <p class="mx-auto mt-7 max-w-2xl text-lg text-fd-muted-foreground">
-        A native, security-first plugin loader designed for Steam Deck. Signed updates, isolated plugins
-        and compatibility with the Decky plugin ecosystem.
-      </p>
-      <div class="mt-9 flex flex-wrap justify-center gap-3">
-        <a href={`${BASE_PATH}/docs/guides/steamdeck/`} class="rounded-lg bg-emerald-500 px-5 py-3 font-medium text-slate-950 hover:bg-emerald-400">
-          Get started
-        </a>
-        <a href={`${BASE_PATH}/docs/`} class="rounded-lg border border-fd-border px-5 py-3 font-medium hover:bg-fd-accent">
-          Documentation
-        </a>
+    <section
+      class="zd-hero relative isolate mx-auto max-w-6xl px-5 pb-16 pt-8 sm:px-6 sm:pb-24 sm:pt-14 lg:pt-20"
+    >
+      <div class="zd-hero-glow" aria-hidden="true"></div>
+      <div class="relative z-10 mx-auto max-w-4xl text-center">
+        <p class="zd-badge">
+          <span class="zd-badge-dot" aria-hidden="true"></span>
+          Native Rust plugin loader for Steam Deck
+        </p>
+        <h1
+          class="mt-6 text-balance text-[2.5rem] font-bold leading-[1.05] tracking-[-0.04em] text-fd-foreground sm:text-6xl lg:text-7xl"
+        >
+          Your Steam Deck.<br />
+          <span class="text-fd-primary">A lighter plugin experience.</span>
+        </h1>
+        <p
+          class="mx-auto mt-6 max-w-2xl text-pretty text-base leading-7 text-fd-muted-foreground sm:text-lg sm:leading-8"
+        >
+          A native, security-first plugin loader designed for Steam Deck. Signed updates,
+          isolated plugins and compatibility with the Decky plugin ecosystem.
+        </p>
+        <div class="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
+          <a href={steamDeckGuide} class="zd-button zd-button-primary">
+            Get started
+            <svg
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              class="h-4 w-4"
+            >
+              <path d="M4 10h12M11 5l5 5-5 5"></path>
+            </svg>
+          </a>
+          <a href={docsHome} class="zd-button zd-button-secondary">Documentation</a>
+        </div>
+        <ul
+          class="mx-auto mt-10 flex max-w-2xl flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-fd-muted-foreground"
+          aria-label="Project facts"
+        >
+          {facts.map((fact) => (
+            <li class="flex items-center gap-2">
+              <span class="zd-stat-mark" aria-hidden="true"></span>
+              {fact}
+            </li>
+          ))}
+        </ul>
       </div>
-      <p class="mt-5 text-sm text-fd-muted-foreground">Pre-alpha · MIT License</p>
     </section>
 
-    <section class="mx-auto grid max-w-6xl gap-5 px-6 pb-24 md:grid-cols-3">
-      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
-        <h2 class="text-xl font-semibold">Fast</h2>
-        <p class="mt-3 text-fd-muted-foreground">A native Rust core with a small frontend footprint.</p>
-      </article>
-      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
-        <h2 class="text-xl font-semibold">Secure</h2>
-        <p class="mt-3 text-fd-muted-foreground">Signed updates, verified archives and isolated plugin hosting.</p>
-      </article>
-      <article class="rounded-2xl border border-fd-border bg-fd-card p-7">
-        <h2 class="text-xl font-semibold">Compatible</h2>
-        <p class="mt-3 text-fd-muted-foreground">Designed for the existing Decky plugin contract.</p>
-      </article>
+    <section
+      id="quickstart"
+      aria-labelledby="quickstart-title"
+      class="mx-auto max-w-6xl px-5 pb-16 sm:px-6 sm:pb-24"
+    >
+      <div
+        class="zd-quickstart grid gap-8 rounded-3xl border border-fd-border p-6 shadow-[var(--zd-shadow-card)] sm:p-8 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:items-center lg:gap-10 lg:p-10"
+      >
+        <div class="min-w-0">
+          <p class="zd-eyebrow">Quick start</p>
+          <h2
+            id="quickstart-title"
+            class="mt-3 text-balance text-2xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-3xl"
+          >
+            Install in one command
+          </h2>
+          <p class="mt-3 text-pretty text-sm leading-6 text-fd-muted-foreground sm:text-base sm:leading-7">
+            Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode
+            as your normal desktop user and run the verified installer. Stop Decky Loader first —
+            both use <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
+          </p>
+          <ul class="mt-5 space-y-2.5 text-sm leading-6 text-fd-muted-foreground">
+            <li class="flex gap-2.5">
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
+              >
+                <path d="m4 10.5 4 4 8-9"></path>
+              </svg>
+              <span>Verifies the signed manifest and both archives before changing anything.</span>
+            </li>
+            <li class="flex gap-2.5">
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
+              >
+                <path d="m4 10.5 4 4 8-9"></path>
+              </svg>
+              <span>Keeps a previous generation selectable and preserves ~/homebrew plugins and data.</span>
+            </li>
+            <li class="flex gap-2.5">
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
+              >
+                <path d="m4 10.5 4 4 8-9"></path>
+              </svg>
+              <span>Pre-alpha: the native QAM tab awaits physical verification; the overlay is the fallback.</span>
+            </li>
+          </ul>
+          <div class="mt-6 flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium">
+            <a href={steamDeckGuide} class="zd-inline-link">
+              Read the Steam Deck guide <span aria-hidden="true">→</span>
+            </a>
+            <a href={downloadPage} class="zd-inline-link">
+              More install options <span aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="zd-terminal min-w-0">
+          <div class="zd-terminal-bar">
+            <span class="flex items-center gap-2 text-xs text-fd-muted-foreground">
+              <span class="zd-terminal-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </span>
+              <span class="font-mono uppercase tracking-[0.14em]">Konsole · Desktop Mode</span>
+            </span>
+            <a
+              href={INSTALLER_URL}
+              class="font-mono text-xs text-fd-muted-foreground underline underline-offset-2 hover:text-fd-foreground"
+            >
+              install.sh
+            </a>
+          </div>
+          <div class="p-4 sm:p-5">
+            <pre class="zd-code-surface"><code id="install-command" data-testid="install-command">{installCommand}</code></pre>
+            <div
+              class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-[var(--zd-code-border)] pt-4"
+            >
+              <button
+                type="button"
+                data-copy-command
+                data-copy-target="install-command"
+                hidden
+                class="zd-copy-button"
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="h-4 w-4"
+                >
+                  <rect x="7" y="7" width="9" height="9" rx="2"></rect>
+                  <path d="M13 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"></path>
+                </svg>
+                <span data-copy-label>Copy command</span>
+              </button>
+              <span class="text-xs leading-5 text-fd-muted-foreground" data-copy-fallback>
+                Select the command to copy it, or open the
+                <a href={INSTALLER_URL} class="zd-fallback-link underline underline-offset-2 hover:text-fd-foreground"
+                  >raw install script</a
+                >.
+              </span>
+              <span class="text-xs text-fd-muted-foreground">
+                The installer asks for sudo once and shows the plan first.
+              </span>
+              <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section
+      id="why-zerodeck"
+      aria-labelledby="features-title"
+      class="mx-auto max-w-6xl px-5 pb-16 sm:px-6 sm:pb-24"
+    >
+      <div class="mx-auto max-w-2xl text-center">
+        <p class="zd-eyebrow">Why ZeroDeck</p>
+        <h2
+          id="features-title"
+          class="mt-3 text-balance text-3xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-4xl"
+        >
+          A smaller core, with the guardrails built in.
+        </h2>
+        <p class="mt-4 text-pretty text-fd-muted-foreground">
+          Runs Decky plugins on a native Rust core, without copying Decky Loader code.
+        </p>
+      </div>
+      <ul class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {features.map((feature) => (
+          <li class="zd-feature-card">
+            <div class="zd-feature-icon">
+              <Fragment set:html={feature.icon} />
+            </div>
+            <h3 class="mt-5 text-lg font-semibold tracking-[-0.01em] text-fd-foreground">
+              {feature.title}
+            </h3>
+            <p class="mt-2 text-sm leading-6 text-fd-muted-foreground">{feature.description}</p>
+          </li>
+        ))}
+      </ul>
+    </section>
+
+    <section
+      id="how-it-works"
+      aria-labelledby="how-title"
+      class="mx-auto max-w-6xl px-5 pb-20 sm:px-6 sm:pb-28"
+    >
+      <div class="zd-how rounded-3xl border border-fd-border p-6 sm:p-8 lg:p-10">
+        <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div class="max-w-2xl">
+            <h2
+              id="how-title"
+              class="text-balance text-2xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-3xl"
+            >
+              How it works
+            </h2>
+            <p class="mt-3 text-pretty text-sm leading-6 text-fd-muted-foreground sm:text-base">
+              Signed installs, isolated plugin workers and offline rollback are part of the core
+              design — not an add-on.
+            </p>
+          </div>
+          <a href={steamDeckGuide} class="zd-inline-link shrink-0 text-sm font-medium">
+            Read the full guide <span aria-hidden="true">→</span>
+          </a>
+        </div>
+        <ol class="mt-8 grid gap-6 md:grid-cols-3">
+          {steps.map((step) => (
+            <li class="min-w-0">
+              <span class="zd-step-number" aria-hidden="true">{step.number}</span>
+              <h3 class="mt-4 text-base font-semibold text-fd-foreground">{step.title}</h3>
+              <p class="mt-2 text-sm leading-6 text-fd-muted-foreground">{step.description}</p>
+            </li>
+          ))}
+        </ol>
+      </div>
     </section>
   </main>
 </Layout>
+
+<script>
+  function revealCopyButtons() {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy-command]')) {
+      const targetId = button.dataset.copyTarget;
+      if (!targetId || !document.getElementById(targetId)) continue;
+      button.hidden = false;
+      const fallback = button.nextElementSibling;
+      if (fallback instanceof HTMLElement && fallback.hasAttribute('data-copy-fallback')) {
+        fallback.hidden = true;
+      }
+    }
+  }
+
+  const root = document.documentElement;
+  if (root.dataset.zdCopyReady !== 'true') {
+    root.dataset.zdCopyReady = 'true';
+
+    document.addEventListener('click', async (event) => {
+      const node = event.target;
+      if (!(node instanceof Element)) return;
+      const button = node.closest<HTMLButtonElement>('[data-copy-command]');
+      if (!button) return;
+
+      const targetId = button.dataset.copyTarget;
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (!target) return;
+
+      const text = target.textContent?.trim() ?? '';
+      if (!text) return;
+
+      const label = button.querySelector<HTMLElement>('[data-copy-label]');
+      const scopedStatus = button
+        .closest('.zd-terminal')
+        ?.querySelector<HTMLElement>('[data-copy-status]');
+      const status = scopedStatus ?? document.querySelector<HTMLElement>('[data-copy-status]');
+
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+      }
+
+      if (!copied) {
+        if (status) status.textContent = 'Copy failed. Select the command to copy it manually.';
+        return;
+      }
+
+      button.dataset.copied = 'true';
+      if (label) label.textContent = 'Copied';
+      if (status) status.textContent = 'Installation command copied to clipboard.';
+
+      const previousTimer = Number(button.dataset.resetTimer ?? '');
+      if (Number.isFinite(previousTimer) && previousTimer > 0) {
+        window.clearTimeout(previousTimer);
+      }
+      const timer = window.setTimeout(() => {
+        delete button.dataset.copied;
+        delete button.dataset.resetTimer;
+        if (label) label.textContent = 'Copy command';
+        if (status) status.textContent = '';
+      }, 2000);
+      button.dataset.resetTimer = String(timer);
+    });
+  }
+
+  revealCopyButtons();
+  document.addEventListener('astro:page-load', revealCopyButtons);
+</script>
+
+<style>
+  .zd-nav-link {
+    transition: color 150ms ease;
+  }
+
+  .zd-nav-link:hover {
+    color: var(--color-fd-foreground);
+  }
+
+  .zd-hero-glow {
+    position: absolute;
+    inset: -6rem 0 auto;
+    z-index: -1;
+    height: 34rem;
+    pointer-events: none;
+    background:
+      radial-gradient(
+        40rem 22rem at 50% 24%,
+        color-mix(in oklab, var(--zd-accent) 22%, transparent),
+        transparent 70%
+      ),
+      radial-gradient(
+        26rem 18rem at 84% 8%,
+        color-mix(in oklab, var(--zd-accent) 11%, transparent),
+        transparent 72%
+      );
+    filter: blur(2px);
+  }
+
+  .zd-hero-glow::after {
+    position: absolute;
+    inset: 4rem 12% 0;
+    content: '';
+    background-image:
+      linear-gradient(
+        to right,
+        color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px,
+        transparent 1px
+      ),
+      linear-gradient(
+        to bottom,
+        color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px,
+        transparent 1px
+      );
+    background-size: 3rem 3rem;
+    mask-image: radial-gradient(ellipse at center, black, transparent 72%);
+    opacity: 0.4;
+  }
+
+  .zd-badge {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    max-width: 100%;
+    padding: 0.4rem 0.85rem;
+    font-size: 0.6875rem;
+    font-weight: 650;
+    line-height: 1.4;
+    letter-spacing: 0.09em;
+    color: var(--color-fd-foreground);
+    text-transform: uppercase;
+    text-wrap: balance;
+    background: color-mix(in oklab, var(--zd-accent) 10%, var(--color-fd-card));
+    border: 1px solid color-mix(in oklab, var(--zd-accent) 30%, var(--color-fd-border));
+    border-radius: 999px;
+  }
+
+  .zd-badge-dot {
+    width: 0.45rem;
+    height: 0.45rem;
+    background: var(--color-fd-primary);
+    border-radius: 999px;
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--zd-accent) 18%, transparent);
+  }
+
+  .zd-stat-mark {
+    width: 0.28rem;
+    height: 0.28rem;
+    background: var(--color-fd-primary);
+    border-radius: 999px;
+    opacity: 0.85;
+  }
+
+  .zd-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 3rem;
+    padding: 0.7rem 1.25rem;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    line-height: 1.2;
+    text-decoration: none;
+    border: 1px solid transparent;
+    border-radius: var(--zd-radius-md);
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      transform 150ms ease;
+  }
+
+  .zd-button:hover {
+    transform: translateY(-1px);
+  }
+
+  .zd-button-primary {
+    color: var(--color-fd-primary-foreground);
+    background: var(--color-fd-primary);
+    box-shadow: 0 10px 28px -16px color-mix(in oklab, var(--color-fd-primary) 80%, transparent);
+  }
+
+  .zd-button-primary:hover {
+    background: color-mix(in oklab, var(--color-fd-primary) 88%, var(--color-fd-foreground));
+  }
+
+  .zd-button-secondary {
+    color: var(--color-fd-foreground);
+    background: color-mix(in oklab, var(--color-fd-card) 84%, transparent);
+    border-color: var(--color-fd-border);
+    backdrop-filter: blur(8px);
+  }
+
+  .zd-button-secondary:hover {
+    background: var(--color-fd-accent);
+    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-border));
+  }
+
+  .zd-button:focus-visible,
+  .zd-nav-link:focus-visible,
+  .zd-inline-link:focus-visible,
+  .zd-copy-button:focus-visible,
+  .zd-terminal-bar a:focus-visible,
+  .zd-fallback-link:focus-visible {
+    outline: 2px solid var(--color-fd-ring);
+    outline-offset: 3px;
+  }
+
+  .zd-eyebrow {
+    font-size: 0.75rem;
+    font-weight: 650;
+    letter-spacing: 0.14em;
+    color: var(--color-fd-primary);
+    text-transform: uppercase;
+  }
+
+  .zd-quickstart {
+    background: linear-gradient(
+      145deg,
+      var(--color-fd-card),
+      color-mix(in oklab, var(--zd-accent) 5%, var(--color-fd-card))
+    );
+  }
+
+  .zd-terminal {
+    min-width: 0;
+    overflow: hidden;
+    background: var(--zd-code-bg);
+    border: 1px solid var(--zd-code-border);
+    border-radius: var(--zd-radius-lg);
+    box-shadow: var(--zd-shadow-card);
+  }
+
+  .zd-terminal-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    padding: 0.75rem 1rem;
+    background: color-mix(in oklab, var(--color-fd-muted) 55%, var(--zd-code-bg));
+    border-bottom: 1px solid var(--zd-code-border);
+  }
+
+  .zd-terminal-dots {
+    display: inline-flex;
+    gap: 0.3rem;
+  }
+
+  .zd-terminal-dots span {
+    width: 0.5rem;
+    height: 0.5rem;
+    background: color-mix(in oklab, var(--color-fd-muted-foreground) 35%, transparent);
+    border-radius: 999px;
+  }
+
+  .zd-code-surface {
+    margin: 0;
+    overflow: visible;
+    font-family: var(--zd-font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.8;
+    color: var(--color-fd-foreground);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .zd-copy-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-height: 2.25rem;
+    padding: 0.4rem 0.8rem;
+    font-size: 0.8125rem;
+    font-weight: 550;
+    color: var(--color-fd-foreground);
+    background: color-mix(in oklab, var(--color-fd-card) 82%, transparent);
+    border: 1px solid var(--zd-code-border);
+    border-radius: var(--zd-radius-md);
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease;
+  }
+
+  .zd-copy-button[hidden] {
+    display: none;
+  }
+
+  .zd-copy-button:hover {
+    background: var(--color-fd-accent);
+    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--zd-code-border));
+  }
+
+  .zd-copy-button[data-copied='true'] {
+    color: var(--color-fd-primary);
+    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--zd-code-border));
+  }
+
+  .zd-inline-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--color-fd-primary);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in oklab, var(--zd-accent) 55%, transparent);
+    text-underline-offset: 0.25em;
+    transition:
+      color 150ms ease,
+      text-decoration-color 150ms ease;
+  }
+
+  .zd-inline-link:hover {
+    color: var(--color-fd-primary);
+    text-decoration-color: currentColor;
+  }
+
+  .zd-feature-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 1.5rem;
+    background: color-mix(in oklab, var(--color-fd-card) 92%, transparent);
+    border: 1px solid var(--color-fd-border);
+    border-radius: var(--zd-radius-lg);
+    box-shadow: var(--zd-shadow-card);
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      transform 150ms ease;
+  }
+
+  .zd-feature-card:hover {
+    background: color-mix(in oklab, var(--zd-accent) 4%, var(--color-fd-card));
+    border-color: color-mix(in oklab, var(--zd-accent) 42%, var(--color-fd-border));
+    transform: translateY(-2px);
+  }
+
+  .zd-feature-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    color: var(--color-fd-primary);
+    background: color-mix(in oklab, var(--zd-accent) 10%, var(--color-fd-card));
+    border: 1px solid color-mix(in oklab, var(--zd-accent) 28%, var(--color-fd-border));
+    border-radius: var(--zd-radius-md);
+  }
+
+  .zd-feature-icon svg {
+    width: 1.4rem;
+    height: 1.4rem;
+  }
+
+  .zd-how {
+    background: linear-gradient(
+      180deg,
+      var(--color-fd-card),
+      color-mix(in oklab, var(--zd-accent) 4%, var(--color-fd-card))
+    );
+    box-shadow: var(--zd-shadow-card);
+  }
+
+  .zd-step-number {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    font-family: var(--zd-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--color-fd-primary);
+    background: color-mix(in oklab, var(--zd-accent) 12%, var(--color-fd-card));
+    border: 1px solid color-mix(in oklab, var(--zd-accent) 35%, var(--color-fd-border));
+    border-radius: 999px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .zd-button,
+    .zd-feature-card,
+    .zd-copy-button {
+      transition: none;
+    }
+
+    .zd-button:hover,
+    .zd-feature-card:hover {
+      transform: none;
+    }
+  }
+</style>

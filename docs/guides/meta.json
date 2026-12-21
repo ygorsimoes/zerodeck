@@ -1,0 +1,6 @@
+{
+  "title": "Guides",
+  "icon": "book-open",
+  "defaultOpen": true,
+  "pages": ["steamdeck", "lifecycle-stabilization", "..."]
+}

@@ -8,8 +8,8 @@ export function baseOptions(): BaseLayoutProps {
       url: `${BASE_PATH}/`,
     },
     links: [
-      { text: 'Documentation', url: `${DOCS_BASE_URL}/` },
-      { text: 'Download', url: `${BASE_PATH}/download/` },
+      { text: 'Documentation', url: `${DOCS_BASE_URL}/`, on: 'menu' },
+      { text: 'Download', url: `${BASE_PATH}/download/`, on: 'menu' },
     ],
   };
 }

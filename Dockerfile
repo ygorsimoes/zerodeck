@@ -105,7 +105,7 @@ RUN case "${TARGETARCH:-amd64}" in \
 FROM toolchain AS dev
 ARG DEV_UID=1000
 ARG DEV_GID=1000
-ARG PLAYWRIGHT_VERSION=1.65.2
+ARG PLAYWRIGHT_VERSION=1.66.0
 RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
     && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright

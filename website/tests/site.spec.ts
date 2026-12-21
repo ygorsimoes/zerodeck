@@ -5,6 +5,54 @@ test('landing page loads', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
 });
 
+test('landing page shows the real install command, copy control and feature grid', async ({
+  page,
+}) => {
+  await page.goto('/zerodeck/');
+  await expect(page.getByTestId('install-command')).toContainText(
+    'curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash',
+  );
+  await expect(page.getByRole('link', { name: 'Get started' })).toHaveAttribute(
+    'href',
+    '/zerodeck/docs/guides/steamdeck/',
+  );
+  await expect(page.getByRole('link', { name: 'Documentation' })).toHaveAttribute(
+    'href',
+    '/zerodeck/docs/',
+  );
+  for (const claim of [
+    'Native core',
+    'Decky compatibility',
+    'Hardened by default',
+    'Fast and small',
+    'MIT, clean-room',
+  ]) {
+    await expect(page.getByRole('heading', { name: claim })).toBeVisible();
+  }
+  await expect(page.getByRole('heading', { name: 'How it works' })).toBeVisible();
+});
+
+test('landing copy button copies the install command', async ({ page, context }) => {
+  const origin = 'http://127.0.0.1:4322';
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  await page.goto('/zerodeck/');
+  const command = (await page.getByTestId('install-command').innerText()).trim();
+  const copy = page.getByRole('button', { name: /copy|copied/i });
+  await expect(copy).toBeVisible();
+  await copy.click();
+  await expect(copy).toContainText('Copied');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+});
+
+test('landing page fits a phone viewport without horizontal overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto('/zerodeck/');
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
 test('docs page renders canonical content and direct route', async ({ page }) => {
   await page.goto('/zerodeck/docs/architecture/wire-protocol/');
   await expect(page.getByRole('heading', { level: 1 })).toContainText(
@@ -163,6 +211,13 @@ test.describe('without JavaScript', () => {
       'wire and plugin compatibility protocol',
     );
     await expect(page.locator('body')).toContainText('HTTP and WebSocket');
+  });
+
+  test('landing page keeps the command and a manual copy fallback', async ({ page }) => {
+    await page.goto('/zerodeck/');
+    await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
+    await expect(page.getByTestId('install-command')).toContainText('install.sh | bash');
+    await expect(page.locator('body')).toContainText('Select the command');
   });
 });
 

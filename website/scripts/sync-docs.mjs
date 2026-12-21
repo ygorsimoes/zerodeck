@@ -7,8 +7,10 @@ const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 /** Canonical documents are copied only when explicitly listed here. */
 export const defaultSources = [
   ['docs/README.md', 'index.md'],
+  ['docs/meta.json', 'meta.json'],
   ['docs/guides/steamdeck.md', 'guides/steamdeck.md'],
   ['docs/guides/lifecycle-stabilization.md', 'guides/lifecycle-stabilization.md'],
+  ['docs/guides/meta.json', 'guides/meta.json'],
   ['docs/architecture', 'architecture'],
   ['SECURITY.md', 'security.md'],
   ['CONTRIBUTING.md', 'contributing.md'],
@@ -27,10 +29,8 @@ function slugOf(generated) {
 }
 
 function destinationFor(source, target, file) {
-  if (target.endsWith('.md')) return target;
-  const relative = source.endsWith('.md')
-    ? path.posix.basename(file)
-    : path.posix.relative(toPosix(source), file);
+  if (target.endsWith('.md') || source.endsWith('.json')) return target;
+  const relative = path.posix.relative(toPosix(source), file);
   const mapped = relative
     .replace(/(^|\/)README\.md$/, '$1index.md')
     .replace(/^README\.md$/, 'index.md');
@@ -49,7 +49,7 @@ async function walk(repoRoot, relativePath) {
     if (entry.name.startsWith('.')) continue;
     const child = path.posix.join(toPosix(relativePath), entry.name);
     if (entry.isDirectory()) files.push(...(await walk(repoRoot, child)));
-    else if (entry.name.endsWith('.md')) files.push(child);
+    else if (entry.name.endsWith('.md') || entry.name === 'meta.json') files.push(child);
   }
   return files.sort();
 }
@@ -101,11 +101,15 @@ export async function syncDocs(options = {}) {
   const manifestEntries = [];
   for (const { source, generated } of collected) {
     const content = await readFile(path.join(repoRoot, source), 'utf8');
+    const destination = path.join(outDir, generated);
+    await mkdir(path.dirname(destination), { recursive: true });
+    if (path.posix.basename(generated) === 'meta.json') {
+      await writeFile(destination, content, 'utf8');
+      continue;
+    }
     const fallback = path.basename(source, '.md').replace(/[-_]/g, ' ');
     const title = titleOf(content, fallback);
     const body = withoutLeadingHeading(content);
-    const destination = path.join(outDir, generated);
-    await mkdir(path.dirname(destination), { recursive: true });
     await writeFile(destination, `---\ntitle: ${JSON.stringify(title)}\n---\n\n${body}`, 'utf8');
     manifestEntries.push([
       source,

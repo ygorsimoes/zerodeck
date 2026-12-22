@@ -30,6 +30,14 @@ retry Apply in the panel.
 A session bus alone is not proof. Before enabling Phase 4B, perform one controlled, harmless
 authorization with the QAM helper and confirm that the prompt appears outside the Steam page.
 
+`zerodeck qam status` separates the root-owned `saved` preference from the running daemon's
+`active` view: `saved` names the configured mode and source (`state` or `default`), `active`
+names the mode, surface, phase and CEF state confirmed by the injected frontend (or is `null`
+when the daemon is not reporting, including when the recorded daemon PID is no longer alive),
+`effective_surface` is the surface currently reported for the active page, and `pending` is true
+until the effective mode is confirmed on an active page. `zerodeck qam off|auto|on` writes the
+preference and the running supervisor applies it live without restarting the daemon or Steam.
+
 ## Matrix
 
 ### Steam integration
@@ -37,8 +45,8 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 | # | Scenario | Expected | Evidence |
 |---|---|---|---|
 | 1 | Fresh Gaming Mode entry | ZeroDeck tab appears without Desktop Mode | screenshot / log |
-| 1a | `zerodeck qam off` then restart | native attempt disabled; visible overlay remains | `zerodeck qam status` |
-| 1b | `zerodeck qam auto` then restart | native attempt resumes with overlay fallback | status |
+| 1a | `zerodeck qam off` during a live session (no restart) | native attempt disabled at runtime; visible overlay remains; `saved.mode` is `off` and `pending` clears once `active.mode` is `off` | `zerodeck qam status` |
+| 1b | `zerodeck qam auto` during a live session (no restart) | native attempt resumes at runtime with overlay fallback; `active` reports the confirmed mode and `effective_surface` | `zerodeck qam status` |
 | 2 | Open and close QAM 5 times | exactly one tab, no duplicate icons | count |
 | 3 | D-pad, A, B, scroll, tab switch | full navigation without mouse/touch | video / notes |
 | 4 | Restart Steam | one tab, no stale root or listener | log |

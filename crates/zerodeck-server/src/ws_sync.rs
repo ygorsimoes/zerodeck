@@ -83,28 +83,55 @@ enum CacheEntry {
     },
 }
 
-enum BeginOutcome<'a> {
+enum BeginOutcome {
     Completed(WsServerMessage),
     Wait(watch::Receiver<Option<WsServerMessage>>),
-    Leader(LeaderGuard<'a>),
+    Leader(LeaderGuard),
     Indeterminate,
 }
 
-struct LeaderGuard<'a> {
-    cache: &'a WsSyncCache,
+/// Admission outcome for one call looked up in the sync cache.
+#[derive(Debug)]
+pub(crate) enum CallAdmission {
+    /// A cached reply or an indeterminate-outcome error that needs no execution.
+    Completed(WsServerMessage),
+    /// The call joined an execution owned by another task.
+    Waiting(watch::Receiver<Option<WsServerMessage>>),
+    /// This caller owns the cache entry and must complete it through the guard.
+    Leader(LeaderGuard),
+}
+
+pub(crate) struct LeaderGuard {
+    cache: Arc<WsSyncCache>,
     key: WsSyncKey,
     tx: watch::Sender<Option<WsServerMessage>>,
     finished: bool,
 }
 
-impl LeaderGuard<'_> {
-    fn finish(mut self, frame: WsServerMessage) {
+impl LeaderGuard {
+    /// Publishes the actual execution result and completes the cache entry.
+    pub(crate) fn finish(mut self, frame: WsServerMessage) {
         self.finished = true;
         self.cache.complete(&self.key, &self.tx, frame);
     }
+
+    /// Subscribes to the result channel owned by this leader.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<WsServerMessage>> {
+        self.tx.subscribe()
+    }
 }
 
-impl Drop for LeaderGuard<'_> {
+impl std::fmt::Debug for LeaderGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LeaderGuard")
+            .field("key", &self.key)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.cache.abort_in_flight(&self.key);
@@ -196,17 +223,23 @@ impl WsSyncCache {
                 guard.finish(frame.clone());
                 frame
             }
-            BeginOutcome::Indeterminate => WsServerMessage::Error {
-                id: call_id,
-                error: zerodeck_protocol::WsErrorDetail {
-                    name: INDETERMINATE_CALL_OUTCOME.to_owned(),
-                    error: "FULL_SYNC replay was not executed because this daemon has no \
-                            recorded outcome; the call may already have been applied. Refresh \
-                            state before retrying."
-                        .to_owned(),
-                    traceback: None,
-                },
-            },
+            BeginOutcome::Indeterminate => indeterminate_error(call_id),
+        }
+    }
+
+    /// Looks up a call without executing it, returning the cache role the caller must fulfill.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        scope: SyncScope,
+        call: &WsCallPayload,
+        mode: SyncReplayMode,
+    ) -> CallAdmission {
+        let key = canonical_key(scope, call);
+        match self.begin(key, mode) {
+            BeginOutcome::Completed(frame) => CallAdmission::Completed(frame),
+            BeginOutcome::Wait(rx) => CallAdmission::Waiting(rx),
+            BeginOutcome::Leader(guard) => CallAdmission::Leader(guard),
+            BeginOutcome::Indeterminate => CallAdmission::Completed(indeterminate_error(call.id)),
         }
     }
 
@@ -219,7 +252,7 @@ impl WsSyncCache {
         });
     }
 
-    fn begin(&self, key: WsSyncKey, mode: SyncReplayMode) -> BeginOutcome<'_> {
+    fn begin(self: &Arc<Self>, key: WsSyncKey, mode: SyncReplayMode) -> BeginOutcome {
         let mut state = lock_unpoisoned(&self.inner);
         self.prune_expired(&mut state, Instant::now());
 
@@ -248,7 +281,7 @@ impl WsSyncCache {
             .entries
             .insert(key.clone(), CacheEntry::InFlight { tx: tx.clone() });
         BeginOutcome::Leader(LeaderGuard {
-            cache: self,
+            cache: Arc::clone(self),
             key,
             tx,
             finished: false,
@@ -334,6 +367,20 @@ impl WsSyncCache {
 fn canonical_key(scope: SyncScope, call: &WsCallPayload) -> WsSyncKey {
     let args_json = serde_json::to_string(&call.args).unwrap_or_default();
     (scope, call.id, call.route.clone(), args_json)
+}
+
+fn indeterminate_error(call_id: u64) -> WsServerMessage {
+    WsServerMessage::Error {
+        id: call_id,
+        error: zerodeck_protocol::WsErrorDetail {
+            name: INDETERMINATE_CALL_OUTCOME.to_owned(),
+            error: "FULL_SYNC replay was not executed because this daemon has no recorded \
+                    outcome; the call may already have been applied. Refresh state before \
+                    retrying."
+                .to_owned(),
+            traceback: None,
+        },
+    }
 }
 
 #[cfg(test)]

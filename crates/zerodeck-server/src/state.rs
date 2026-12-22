@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use uuid::Uuid;
 use zerodeck_cef::{CefConfig, CefSupervisor};
@@ -330,6 +331,21 @@ impl AppState {
     /// Signal open WebSocket sessions and server background tasks to shut down gracefully.
     pub fn begin_shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    /// Whether shutdown has begun; new admissions are refused while this is true.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.inner.shutdown_tx.borrow()
+    }
+
+    /// Snapshot of the live plugin inventory for resynchronizing a lagged event receiver.
+    pub(crate) fn plugin_summaries_snapshot(&self) -> Value {
+        match &self.inner.backend {
+            PluginBackend::Live(manager) => {
+                crate::ws::dispatch::serialize_plugin_summaries(&manager.list_plugins())
+            }
+            PluginBackend::Static(_) => Value::Array(Vec::new()),
+        }
     }
 
     /// Subscribe to server shutdown signals.

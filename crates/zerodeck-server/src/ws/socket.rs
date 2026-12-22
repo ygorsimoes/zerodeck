@@ -19,67 +19,92 @@ use crate::ws::dispatch::dispatch_call;
 use crate::ws::dispatch::is_replay_safe;
 use crate::ws::dispatch::serialize_plugin_summaries;
 use crate::ws::errors::ws_error;
-use crate::ws_sync::{SyncReplayMode, SyncScope};
+use crate::ws_sync::{CallAdmission, SyncReplayMode, SyncScope};
 
-async fn recv_plugin_event(rx: &mut Option<broadcast::Receiver<PluginEvent>>) -> WsServerMessage {
+async fn recv_plugin_event(
+    state: &AppState,
+    rx: &mut Option<broadcast::Receiver<PluginEvent>>,
+) -> WsServerMessage {
     let Some(receiver) = rx.as_mut() else {
         return std::future::pending().await;
     };
-    loop {
-        match receiver.recv().await {
-            Ok(ev) => {
-                return WsServerMessage::Event {
-                    event: "loader/plugin_event".to_owned(),
-                    args: vec![json!({
-                        "plugin": ev.plugin,
-                        "event": ev.event,
-                        "args": ev.args,
-                    })],
-                };
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(skipped, "WebSocket client lagged on plugin event broadcast");
-            }
-            Err(broadcast::error::RecvError::Closed) => {
-                *rx = None;
-                return std::future::pending().await;
-            }
+    match receiver.recv().await {
+        Ok(ev) => WsServerMessage::Event {
+            event: "loader/plugin_event".to_owned(),
+            args: vec![json!({
+                "plugin": ev.plugin,
+                "event": ev.event,
+                "args": ev.args,
+            })],
+        },
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            warn!(skipped, "WebSocket client lagged on plugin event broadcast");
+            drain_buffered(receiver);
+            resync_event(state, "loader/plugin_event", skipped)
+        }
+        Err(broadcast::error::RecvError::Closed) => {
+            *rx = None;
+            std::future::pending().await
         }
     }
 }
 
-async fn recv_loader_event(rx: &mut Option<broadcast::Receiver<LoaderEvent>>) -> WsServerMessage {
+async fn recv_loader_event(
+    state: &AppState,
+    rx: &mut Option<broadcast::Receiver<LoaderEvent>>,
+) -> WsServerMessage {
     let Some(receiver) = rx.as_mut() else {
         return std::future::pending().await;
     };
-    loop {
-        match receiver.recv().await {
-            Ok(LoaderEvent::PluginsChanged(summaries)) => {
-                return WsServerMessage::Event {
-                    event: "loader/plugins_changed".to_owned(),
-                    args: vec![serialize_plugin_summaries(&summaries)],
-                };
-            }
-            Ok(LoaderEvent::PluginReloaded { plugin, directory }) => {
-                return WsServerMessage::Event {
-                    event: "zerodeck/plugin_reloaded".to_owned(),
-                    args: vec![json!({ "plugin": plugin, "directory": directory })],
-                };
-            }
-            Ok(LoaderEvent::FrontendReloaded { plugin, directory }) => {
-                return WsServerMessage::Event {
-                    event: "zerodeck/frontend_reloaded".to_owned(),
-                    args: vec![json!({ "plugin": plugin, "directory": directory })],
-                };
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(skipped, "WebSocket client lagged on loader event broadcast");
-            }
-            Err(broadcast::error::RecvError::Closed) => {
-                *rx = None;
-                return std::future::pending().await;
+    match receiver.recv().await {
+        Ok(LoaderEvent::PluginsChanged(summaries)) => WsServerMessage::Event {
+            event: "loader/plugins_changed".to_owned(),
+            args: vec![serialize_plugin_summaries(&summaries)],
+        },
+        Ok(LoaderEvent::PluginReloaded { plugin, directory }) => WsServerMessage::Event {
+            event: "zerodeck/plugin_reloaded".to_owned(),
+            args: vec![json!({ "plugin": plugin, "directory": directory })],
+        },
+        Ok(LoaderEvent::FrontendReloaded { plugin, directory }) => WsServerMessage::Event {
+            event: "zerodeck/frontend_reloaded".to_owned(),
+            args: vec![json!({ "plugin": plugin, "directory": directory })],
+        },
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            warn!(skipped, "WebSocket client lagged on loader event broadcast");
+            // Retained events are older than the fresh snapshot that follows. Dropping them
+            // keeps the per-connection stream ordered: no stale inventory can arrive after
+            // the snapshot, so the snapshot replaces the lost window monotonically.
+            drain_buffered(receiver);
+            let summaries = state.plugin_summaries_snapshot();
+            let mut args = vec![summaries];
+            args.push(json!({
+                "resync": true,
+                "skipped": skipped,
+            }));
+            WsServerMessage::Event {
+                event: "loader/plugins_changed".to_owned(),
+                args,
             }
         }
+        Err(broadcast::error::RecvError::Closed) => {
+            *rx = None;
+            std::future::pending().await
+        }
+    }
+}
+
+fn drain_buffered<T: Clone>(receiver: &mut broadcast::Receiver<T>) {
+    while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = receiver.try_recv() {}
+}
+
+fn resync_event(state: &AppState, source: &str, skipped: u64) -> WsServerMessage {
+    WsServerMessage::Event {
+        event: "zerodeck/resync".to_owned(),
+        args: vec![json!({
+            "source": source,
+            "skipped": skipped,
+            "plugins": state.plugin_summaries_snapshot(),
+        })],
     }
 }
 
@@ -124,13 +149,13 @@ pub(crate) async fn handle_ws_socket(state: AppState, mut socket: WebSocket, sco
                     break;
                 }
             },
-            event_msg = recv_plugin_event(&mut plugin_events) => {
+            event_msg = recv_plugin_event(&state, &mut plugin_events) => {
                 let Ok(encoded) = serde_json::to_string(&event_msg) else { continue };
                 if socket.send(Message::Text(encoded.into())).await.is_err() {
                     break;
                 }
             },
-            loader_msg = recv_loader_event(&mut loader_events) => {
+            loader_msg = recv_loader_event(&state, &mut loader_events) => {
                 let Ok(encoded) = serde_json::to_string(&loader_msg) else { continue };
                 if socket.send(Message::Text(encoded.into())).await.is_err() {
                     break;
@@ -212,14 +237,26 @@ fn handle_ws_text(
     outbox: &mpsc::Sender<WsServerMessage>,
 ) -> Vec<WsServerMessage> {
     let mut rejections = Vec::new();
-    let mut admit = |call: WsCallPayload, mode: SyncReplayMode| match limiter.try_admit() {
-        Some(guard) => spawn_ws_call(state, scope, limiter, guard, call, mode, outbox),
-        None => rejections.push(ws_error(
-            call.id,
-            "TooManyPendingCalls",
-            "too many pending calls on this connection",
-            None,
-        )),
+    let shutting_down = state.is_shutting_down();
+    let mut admit = |call: WsCallPayload, mode: SyncReplayMode| {
+        if shutting_down {
+            rejections.push(ws_error(
+                call.id,
+                "WorkerStopped",
+                "server is stopping",
+                None,
+            ));
+            return;
+        }
+        match limiter.try_admit() {
+            Some(guard) => spawn_ws_call(state, scope, limiter, guard, call, mode, outbox),
+            None => rejections.push(ws_error(
+                call.id,
+                "TooManyPendingCalls",
+                "too many pending calls on this connection",
+                None,
+            )),
+        }
     };
     match WsClientMessage::from_json_str(text) {
         Ok(WsClientMessage::Call(call)) => admit(call, SyncReplayMode::Fresh),
@@ -292,40 +329,119 @@ fn spawn_ws_call(
     let route = call.route.clone();
     let send_timeout = state.config().rpc_timeout.min(Duration::from_secs(10));
     let task_guard = state.track_task();
+    let replay_safe = is_replay_safe(&route);
     tokio::spawn(async move {
         let _task_guard = task_guard;
         let _pending = pending;
-        // Acquire execution slots only when this task becomes the cache leader so joined
-        // `FULL_SYNC` waiters or cached hits never tie up concurrency permits.
-        let run_with_slots = move |c: WsCallPayload| async move {
-            let exec = async {
-                let Ok(_permit) = permits.acquire_owned().await else {
-                    return ws_error(call_id, "WorkerStopped", "server is stopping", None);
-                };
-                let Ok(_global) = global_slots.acquire_owned().await else {
-                    return ws_error(call_id, "WorkerStopped", "server is stopping", None);
-                };
-                dispatch_call(state, c).await
+        if state.is_shutting_down() {
+            let reply = ws_error(call_id, "WorkerStopped", "server is stopping", None);
+            let _ = tokio::time::timeout(send_timeout, outbox.send(reply)).await;
+            return;
+        }
+        let reply = if replay_safe {
+            // Side-effect-free calls may be cancelled at the deadline: dropping them cannot
+            // leave an applied mutation whose result is lost.
+            let state_exec = state.clone();
+            let permits_exec = Arc::clone(&permits);
+            let global_exec = Arc::clone(&global_slots);
+            let run_with_slots = move |c: WsCallPayload| {
+                let state = state_exec.clone();
+                let permits = Arc::clone(&permits_exec);
+                let global_slots = Arc::clone(&global_exec);
+                async move {
+                    let exec = async {
+                        let Ok(_permit) = permits.acquire_owned().await else {
+                            return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+                        };
+                        let Ok(_global) = global_slots.acquire_owned().await else {
+                            return ws_error(call_id, "WorkerStopped", "server is stopping", None);
+                        };
+                        dispatch_call(state, c).await
+                    };
+                    match tokio::time::timeout_at(deadline, exec).await {
+                        Ok(reply) => reply,
+                        Err(_) => call_timeout_error(call_id, &route, timeout),
+                    }
+                }
             };
-            match tokio::time::timeout_at(deadline, exec).await {
-                Ok(reply) => reply,
-                Err(_) => ws_error(
-                    call_id,
-                    "CallTimeoutError",
-                    format!("call `{route}` did not finish within {timeout:?}"),
-                    None,
-                ),
+            match mode {
+                SyncReplayMode::Fresh => cache.execute(scope, call, run_with_slots).await,
+                SyncReplayMode::Replay { safe_to_execute } => {
+                    cache
+                        .execute_replay(scope, call, safe_to_execute, run_with_slots)
+                        .await
+                }
             }
-        };
-        let reply = match mode {
-            SyncReplayMode::Fresh => cache.execute(scope, call, run_with_slots).await,
-            SyncReplayMode::Replay { safe_to_execute } => {
-                cache
-                    .execute_replay(scope, call, safe_to_execute, run_with_slots)
-                    .await
+        } else {
+            // A potentially mutating call is separated from the client's wait budget. The
+            // owning task keeps the cache entry, execution slots and result until `dispatch_call`
+            // finishes. If the client times out, the timeout is returned to that caller (and
+            // never cached as the mutation's result); the mutation still completes and updates
+            // the cache entry for a later FULL_SYNC reconciliation.
+            match cache.admit(scope, &call, mode) {
+                CallAdmission::Completed(frame) => frame,
+                CallAdmission::Waiting(mut rx) => {
+                    match tokio::time::timeout_at(deadline, wait_for_cached_reply(&mut rx)).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => WsServerMessage::Discard { id: call_id },
+                        Err(_) => call_timeout_error(call_id, &route, timeout),
+                    }
+                }
+                CallAdmission::Leader(guard) => {
+                    let mut rx = guard.subscribe();
+                    let acquired = tokio::time::timeout_at(deadline, async {
+                        let permit = permits.acquire_owned().await.ok()?;
+                        let global = global_slots.acquire_owned().await.ok()?;
+                        Some((permit, global))
+                    })
+                    .await;
+                    match acquired {
+                        Err(_) => call_timeout_error(call_id, &route, timeout),
+                        Ok(None) => ws_error(call_id, "WorkerStopped", "server is stopping", None),
+                        Ok(Some((permit, global))) => {
+                            let exec_state = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _global = global;
+                                let _task_guard = exec_state.track_task();
+                                let frame = dispatch_call(exec_state, call).await;
+                                guard.finish(frame);
+                            });
+                            match tokio::time::timeout_at(deadline, wait_for_cached_reply(&mut rx))
+                                .await
+                            {
+                                Ok(Some(frame)) => frame,
+                                Ok(None) => WsServerMessage::Discard { id: call_id },
+                                Err(_) => call_timeout_error(call_id, &route, timeout),
+                            }
+                        }
+                    }
+                }
             }
         };
         // Separate delivery deadline: a client that stops reading must not pin this task.
         let _ = tokio::time::timeout(send_timeout, outbox.send(reply)).await;
     });
+}
+
+fn call_timeout_error(call_id: u64, route: &str, timeout: Duration) -> WsServerMessage {
+    ws_error(
+        call_id,
+        "CallTimeoutError",
+        format!("call `{route}` did not finish within {timeout:?}"),
+        None,
+    )
+}
+
+async fn wait_for_cached_reply(
+    rx: &mut tokio::sync::watch::Receiver<Option<WsServerMessage>>,
+) -> Option<WsServerMessage> {
+    loop {
+        if let Some(frame) = rx.borrow().clone() {
+            return Some(frame);
+        }
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+    }
 }

@@ -100,7 +100,7 @@ The clean-room subset currently covers: `PanelSection`, `PanelSectionRow`, `Butt
 callable stubs: `findAllModules` returns `[]`, `isKnownDflExport` returns `false` for them, and known
 Steam symbols return a callable diagnostic placeholder rather than a Steam module. Compatibility
 diagnostics report a resource as available, partial or not implemented together with the resource
-name and plugin version; this clean-room build does not claim module or scope resolution support.
+name; this clean-room build does not claim module or scope resolution support and does not attach a plugin version to that diagnostic.
 
 Any unknown PascalCase export resolves to a component that renders an explicit
 `@decky/ui export "<name>" is not implemented` diagnostic instead of throwing during module

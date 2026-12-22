@@ -185,3 +185,154 @@ fn dashboard_first_paint_does_not_wait_for_three_delayed_controller_queries() {
          metrics={metrics}"
     );
 }
+
+const INTERACTIVE_PROBE_PY: &str = r#"
+import fcntl
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+binary, controller, root = sys.argv[1:4]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+env = os.environ.copy()
+env["NO_COLOR"] = "1"
+env["TERM"] = "xterm-256color"
+proc = subprocess.Popen(
+    [binary, "--controller", controller, "--root", root, "--no-color", "dashboard"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+data = b""
+
+def pump(seconds):
+    global data
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        ready, _, _ = select.select([master], [], [], 0.05)
+        if not ready:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data += chunk
+
+pump(2.0)
+initial_len = len(data)
+# Tab to Diagnostic tab
+os.write(master, b"\t")
+pump(0.8)
+after_tab = data[initial_len:]
+after_tab_len = len(after_tab)
+# Open help
+os.write(master, b"?")
+pump(0.8)
+after_help = data[initial_len + after_tab_len:]
+after_help_len = len(after_help)
+# Resize
+fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+try:
+    os.kill(proc.pid, 28)  # SIGWINCH
+except OSError:
+    pass
+pump(0.8)
+after_resize = data[initial_len + after_tab_len + after_help_len:]
+after_resize_len = len(after_resize)
+# Quit
+try:
+    os.write(master, b"q")
+except OSError:
+    pass
+pump(1.0)
+if proc.poll() is None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        proc.kill()
+        proc.wait()
+try:
+    os.close(master)
+except OSError:
+    pass
+text = data.decode("utf-8", errors="ignore")
+print(json.dumps({
+    "initial_len": initial_len,
+    "after_tab_bytes": after_tab_len,
+    "after_help_bytes": after_help_len,
+    "after_resize_bytes": after_resize_len,
+    "saw_diagnostic": ("Diagnostic" in text[initial_len:initial_len + after_tab_len + 4096]) or ("Checks" in text),
+    "saw_help": ("close help" in text.lower()) or ("keyboard" in text.lower()),
+    "exit": proc.returncode,
+}))
+"#;
+
+#[test]
+fn dashboard_redraws_on_tab_help_and_resize() {
+    let temp = TempDir::new("interactive");
+    let controller = temp.0.join("zerodeckctl");
+    let root = temp.0.join("root");
+    fs::create_dir_all(&root).expect("create root");
+    // Fast controller: status/doctor/logs return immediately.
+    write_executable(
+        &controller,
+        r#"#!/bin/sh
+case "$1" in
+  status) printf '%s\n' '{"active":"gen-test","candidate":null,"quarantine":[],"channel":"stable","active_version":"1.0.0"}' ;;
+  doctor) printf '%s\n' '{"healthy":true,"checks":[{"name":"root","status":"ok","detail":"ok"}]}' ;;
+  logs) printf '%s\n' 'validation log line' ;;
+  *) printf '%s\n' '{}' ;;
+esac
+"#,
+    );
+    let probe = temp.0.join("probe.py");
+    fs::write(&probe, INTERACTIVE_PROBE_PY).expect("write probe script");
+    let output = Command::new("python3")
+        .arg(&probe)
+        .arg(env!("CARGO_BIN_EXE_zerodeck"))
+        .arg(&controller)
+        .arg(&root)
+        .output()
+        .expect("run pty probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metrics: Value = serde_json::from_slice(&output.stdout).expect("parse probe metrics json");
+    eprintln!(
+        "interactive metrics={}",
+        serde_json::to_string(&metrics).expect("metrics")
+    );
+    assert!(
+        metrics["initial_len"].as_u64().unwrap_or(0) > 0,
+        "dashboard produced no initial paint: {metrics}"
+    );
+    assert!(
+        metrics["after_tab_bytes"].as_u64().unwrap_or(0) > 0,
+        "tab key did not trigger redraw: {metrics}"
+    );
+    assert!(
+        metrics["after_help_bytes"].as_u64().unwrap_or(0) > 0,
+        "help key did not trigger redraw: {metrics}"
+    );
+    assert!(
+        metrics["after_resize_bytes"].as_u64().unwrap_or(0) > 0,
+        "resize did not trigger redraw: {metrics}"
+    );
+}

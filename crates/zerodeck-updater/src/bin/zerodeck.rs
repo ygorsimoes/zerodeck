@@ -613,6 +613,13 @@ fn run_bounded_command(mut command: Command, timeout: Duration) -> Result<Output
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Put the child in its own process group so a timeout can kill the whole tree,
+        // not only the direct child (grandchildren would otherwise survive and leak).
+        command.process_group(0);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run command: {error}"))?;
@@ -638,15 +645,17 @@ fn run_bounded_command(mut command: Command, timeout: Duration) -> Result<Output
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_command_tree(&mut child);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
                     return Err(format!("timed out after {} ms", timeout.as_millis()));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_command_tree(&mut child);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("cannot wait for command: {error}"));
             }
         }
@@ -658,6 +667,23 @@ fn run_bounded_command(mut command: Command, timeout: Duration) -> Result<Output
         stdout,
         stderr,
     })
+}
+
+fn kill_command_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Best-effort: kill the whole process group created by `process_group(0)`.
+        let pid = child.id().to_string();
+        let _ = Command::new("kill")
+            .args(["-9", "--"])
+            .arg(format!("-{pid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[derive(Debug, Clone)]

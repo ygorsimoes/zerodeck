@@ -182,7 +182,7 @@ prompt.
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift-Tab` / `←` `→` | Switch tabs. |
+| `Tab` / `Shift-Tab` / `←` `→` | Switch tabs (no mouse required; redraws immediately). |
 | `↑` `↓` / `j` `k` | Select an action or scroll logs. |
 | `Home` / `End` / `PgUp` / `PgDn` | Scroll the logs tab; `Home`/`End` jump in the Actions tab. |
 | `Enter` | Open the confirmation modal for the selected action; on the QAM tab, load QAM status via `sudo`. |

@@ -180,21 +180,26 @@ impl Screen {
             .map_err(|error| format!("failed to draw dashboard: {error}"))
     }
 
-    /// Restores raw mode and clears the external command output before redrawing the dashboard.
+    /// Re-enters the dashboard after an external command so its output does not overlay the TUI.
     fn resume_external(&mut self) -> Result<(), String> {
         enable_raw_mode().map_err(|error| format!("failed to enable raw mode: {error}"))?;
-        execute!(std::io::stdout(), Hide)
-            .map_err(|error| format!("failed to hide cursor: {error}"))?;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen, Hide)
+            .map_err(|error| format!("failed to re-enter alternate screen: {error}"))?;
+        ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         self.terminal
             .clear()
             .map_err(|error| format!("failed to clear dashboard: {error}"))
     }
 }
 
-/// Leaves raw mode for an interactive command while keeping the alternate screen active.
+/// Leaves the dashboard screen for an interactive command, then returns to a clean dashboard.
 fn suspend_external() -> Result<(), String> {
     disable_raw_mode().map_err(|error| format!("failed to disable raw mode: {error}"))?;
-    execute!(std::io::stdout(), Show).map_err(|error| format!("failed to show cursor: {error}"))?;
+    // Leave the alternate screen so external command output is not overlaid on the dashboard.
+    execute!(std::io::stdout(), Show, LeaveAlternateScreen)
+        .map_err(|error| format!("failed to leave alternate screen: {error}"))?;
+    ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -293,6 +298,10 @@ fn reload_after_action<B: Backend>(
         app.set_logs(Load::Loading);
         *logs_requested = true;
         start_logs(logs_generation, app, backend, updates);
+    } else {
+        // Action output may have changed the service logs; reload on next visit.
+        *logs_requested = false;
+        app.set_logs(Load::Loading);
     }
 }
 
@@ -361,8 +370,11 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
     draw_current(&mut screen, app, backend)?;
     start_status_doctor(&mut status_generation, app, backend, &updates);
 
+    let mut pending_redraw = false;
     loop {
-        let mut dirty = drain_updates(&receiver, app, status_generation, logs_generation);
+        let mut dirty = pending_redraw;
+        pending_redraw = false;
+        dirty |= drain_updates(&receiver, app, status_generation, logs_generation);
         if app.take_refresh_request() {
             app.set_status(Load::Loading);
             app.set_doctor(Load::Loading);
@@ -371,6 +383,10 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
                 app.set_logs(Load::Loading);
                 logs_requested = true;
                 start_logs(&mut logs_generation, app, backend, &updates);
+            } else {
+                // Force a reload on the next visit so logs are not stale after a refresh.
+                logs_requested = false;
+                app.set_logs(Load::Loading);
             }
             dirty = true;
         }
@@ -392,12 +408,16 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
             match event::read()
                 .map_err(|error| format!("failed to read terminal events: {error}"))?
             {
-                Event::Key(key) => app.handle_key(key),
-                Event::Resize(_, _)
-                | Event::FocusGained
-                | Event::FocusLost
-                | Event::Mouse(_)
-                | Event::Paste(_) => {}
+                Event::Key(key) => {
+                    if key.kind != event::KeyEventKind::Release {
+                        app.handle_key(key);
+                        pending_redraw = true;
+                    }
+                }
+                Event::Resize(_, _) => {
+                    pending_redraw = true;
+                }
+                Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_) => {}
             }
         }
         if let Some(action) = app.take_action_request() {

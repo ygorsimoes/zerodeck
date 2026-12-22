@@ -1024,12 +1024,11 @@ async fn run_update(
                 }
                 Err(error) => {
                     if json {
-                        print_update_check_report(&UpdateCheckReport::Error {
-                            channel: None,
-                            preview: Some(preview_json(preview)),
-                            available: None,
-                            error: error.to_string(),
-                        })?;
+                        print_update_check_report(&UpdateCheckReport::error(
+                            None,
+                            Some(preview_json(preview)),
+                            error.to_string(),
+                        ))?;
                     }
                     // Surface the failure in both text and JSON modes with the same non-zero exit.
                     return Err(UpdateRunFailure {
@@ -1073,12 +1072,11 @@ async fn run_update(
             }
             Err(error) => {
                 if json {
-                    print_update_check_report(&UpdateCheckReport::Error {
-                        channel: Some(channel.as_str()),
-                        preview: None,
-                        available: None,
-                        error: error.to_string(),
-                    })?;
+                    print_update_check_report(&UpdateCheckReport::error(
+                        Some(channel.as_str()),
+                        None,
+                        error.to_string(),
+                    ))?;
                 }
                 // Surface the failure in both text and JSON modes with the same non-zero exit.
                 return Err(UpdateRunFailure {
@@ -5561,6 +5559,21 @@ enum UpdateCheckReport {
         available: Option<ReleaseSummaryJson>,
         error: String,
     },
+}
+
+impl UpdateCheckReport {
+    fn error(
+        channel: Option<&'static str>,
+        preview: Option<serde_json::Value>,
+        error: String,
+    ) -> Self {
+        Self::Error {
+            channel,
+            preview,
+            available: None,
+            error,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

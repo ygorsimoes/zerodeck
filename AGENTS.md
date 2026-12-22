@@ -20,7 +20,10 @@ zerodeckd
  └── zerodeck-plugin-host ── zerodeck-platform, zerodeck-protocol
 
 zerodeck-updater (the `zerodeckctl`, `zerodeck`, `zerodeck-install` binaries)
- └── zerodeck-core, zerodeck-platform, zerodeck-protocol
+ └── zerodeck-core, zerodeck-platform, zerodeck-protocol, zerodeck-tui
+
+zerodeck-tui (terminal dashboard leaf; never linked into the daemon)
+ └── external crates only (ratatui, serde, serde_json)
 
 zerodeck-release (release/qualification tooling; never linked into runtime binaries)
  └── zerodeck-protocol, external crates
@@ -31,6 +34,7 @@ zerodeck-recover (independent recovery binary; never linked into the controller)
 
 - `zerodeck-protocol` MUST have **zero** internal `zerodeck-*` dependencies.
 - `zerodeck-platform` MUST depend only on `zerodeck-protocol` and OS/async primitives.
+- `zerodeck-tui` MUST depend only on `ratatui`, `serde` and `serde_json` (never on any internal `zerodeck-*` crate).
 - Keep `hosts/python` (`zerodeck-py-host`) free of third-party runtime dependencies (`dependencies = []` in `hosts/python/pyproject.toml`).
 - Keep `frontend` (`@zerodeck/frontend`) externalizing `react`, `react/jsx-runtime`, and `react-dom` to Steam CEF globals (`SP_REACT`, `SP_JSX`, `SP_REACTDOM`).
 

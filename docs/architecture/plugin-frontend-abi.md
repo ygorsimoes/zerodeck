@@ -84,8 +84,10 @@ that threw before the panel committed, therefore cannot pin the page: the next i
 Legacy bundles receive the matching `callPluginMethod` -> `loader/call_legacy_plugin_method`,
 `callServerMethod`, `fetchNoCors`, `routerHook`, `toaster` and tab-style helpers.
 
-`routerHook` routes and patches are stored by the compatibility layer but are not applied to
-Steam's internal router. Plugins that require route patches must be reported by the strict harness.
+`routerHook` does not patch Steam's internal router. `addRoute`, `addPatch` and
+`addGlobalComponent` reject with `UnsupportedFeatureError` naming the feature and plugin instead of
+silently storing registrations that are never applied. Plugins that require route patches must be
+reported by the strict harness.
 
 ## `@decky/ui` (`DFL`) coverage
 
@@ -94,7 +96,11 @@ The clean-room subset currently covers: `PanelSection`, `PanelSectionRow`, `Butt
 `DialogButtonPrimary`, `DialogButtonSecondary`, `Field`, `Focusable`, `ProgressBar`, `Spinner`,
 `SteamSpinner`, `ModalRoot`, `ConfirmModal`, `ErrorBoundary`, `showModal`, `staticClasses`,
 `quickAccessMenuClasses`, `vrDashboardClasses`, `joinClassNames`, `sleep`,
-`useQuickAccessVisible`, and no-op module/scope search helpers.
+`useQuickAccessVisible`, and diagnostic module/scope search helpers. The helpers are retained as
+callable stubs: `findAllModules` returns `[]`, `isKnownDflExport` returns `false` for them, and known
+Steam symbols return a callable diagnostic placeholder rather than a Steam module. Compatibility
+diagnostics report a resource as available, partial or not implemented together with the resource
+name and plugin version; this clean-room build does not claim module or scope resolution support.
 
 Any unknown PascalCase export resolves to a component that renders an explicit
 `@decky/ui export "<name>" is not implemented` diagnostic instead of throwing during module

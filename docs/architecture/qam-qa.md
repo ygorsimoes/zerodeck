@@ -114,13 +114,19 @@ authorization with the QAM helper and confirm that the prompt appears outside th
 
 ## Automated gates
 
+The automated coverage has three separate layers; none replaces the physical rows above:
+
+| Layer | What runs | Where |
+|---|---|---|
+| File/runtime smoke | `deploy/update/tests/runtime-smoke.mjs` starts the packaged daemon with the `ci-echo` fixture, verifies `/readyz` build identity, packaged frontend files and one authenticated WebSocket plugin RPC (plus the intentional failure fixture). | Required `docker` job via `just check-runtime`; also `just smoke`. |
+| Browser with simulated Steam | `deploy/update/tests/browser-smoke.mjs` opens the packaged frontend in headless Chrome against the daemon and exercises the panel fixture; the packaged Playwright suite (`frontend/e2e/specs/`, 3 specs / 8 tests) drives the `?native=1` fake Webpack QAM renderer through the real daemon bundle, host lifecycle and worker RPC. | Required `docker` job sets `ZERODECK_RUNTIME_BROWSER=1` and `ZERODECK_RUNTIME_PLAYWRIGHT=1` and runs `just check-runtime`; `just browser-e2e` remains the manual local entry point against a running daemon. |
+| Physical Steam Deck / Steam | Real Gaming Mode QAM tab, Steam renderer, input isolation and sleep/resume behavior in the matrix above. | Manual only; a headless browser, simulated Webpack harness or VM does not satisfy a physical row. |
+
 Run `pnpm --dir frontend test` for the panel, focus, native adapter, readiness and admin contract.
-Run the packaged Playwright suite manually against a daemon with `just browser-e2e` for
-`frontend/e2e/specs/qam-native.spec.ts`; the `?native=1` harness installs a fake Webpack QAM renderer
-and exercises the real tab lifecycle, Steam visibility, close landing and reopen path. This suite is
-not part of the required CI checks. `cargo test -p zerodeck-updater --test admin_security` covers
-expiry, single-use consumption, external authorization and target changes. These automated gates do
-not replace any physical row above.
+`cargo test -p zerodeck-updater --test admin_security` covers expiry, single-use consumption,
+external authorization and target changes. The browser layer uses the `?native=1` fake Webpack QAM
+renderer, so it proves the packaged bundle and host lifecycle, not real Steam internals. These
+automated gates do not replace any physical row above.
 
 ## Exit criteria
 

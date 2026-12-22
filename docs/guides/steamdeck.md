@@ -133,6 +133,7 @@ Use the public `zerodeck` command in Konsole. `zerodeckctl` remains the administ
 |---|---|---|
 | `zerodeck status`, `zerodeck status --json` | No | Read-only summary; private state is reported as not verified instead of guessed. |
 | `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only diagnostics; exits `1` only when a check fails. |
+| `zerodeck dashboard`, `zerodeck tui` | No (actions use the controller path) | Interactive terminal dashboard: status, diagnostics, QAM, logs and actions. Requires an interactive terminal. |
 | `zerodeck update`, `zerodeck update --json` | Authorized | Advisory signed-channel check; reads root-owned state but changes nothing. |
 | `zerodeck update --offline` | Authorized | Reports persisted authorization without network access. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
@@ -157,6 +158,28 @@ from scratch. The absolute `/home/.zerodeck/bin/zerodeckctl` path always works.
 
 `uninstall` removes the link only while it still resolves to the managed controller. A link or file
 you created yourself is left alone.
+
+### Terminal dashboard
+
+`zerodeck dashboard` (alias `zerodeck tui`) opens a full-screen terminal dashboard with tabs for
+**Dashboard**, **Diagnóstico**, **QAM**, **Logs** and **Ações**. It requires an interactive terminal;
+without one it fails with a pointer to `zerodeck status --json`. Status, diagnostics, QAM and logs
+are read without `sudo`; confirmed actions use the same privileged controller path as the commands
+above and require an interactive terminal for any `sudo` prompt.
+
+| Key | Action |
+|---|---|
+| `Tab` / `Shift-Tab` / `←` `→` | Switch tabs. |
+| `↑` `↓` / `j` `k` | Select an action or scroll logs. |
+| `PgUp` / `PgDn` / `End` | Scroll the logs tab. |
+| `Enter` | Confirm the selected action; destructive actions open a confirmation modal first. |
+| `Esc` | Cancel the modal or close help. |
+| `r` | Reload status, diagnostics, QAM and logs. |
+| `?` | Toggle the key help overlay. |
+| `q` | Quit the dashboard. |
+
+`NO_COLOR=1` (or `zerodeck --no-color dashboard`) uses a monochrome fallback with reversed, bold
+and dim attributes instead of colors. `--json` is not supported by the dashboard.
 
 ### QAM mode
 

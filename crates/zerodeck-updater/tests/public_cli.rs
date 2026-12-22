@@ -387,3 +387,43 @@ fn qam_mode_change_uses_the_privileged_controller_path() {
     );
     assert!(fixture.sudo().contains("zerodeckctl"), "{}", fixture.sudo());
 }
+
+#[test]
+fn dashboard_requires_a_terminal_and_does_not_call_the_controller_or_sudo() {
+    let fixture = Fixture::new("dashboard-no-tty");
+    let output = fixture.output(&["dashboard"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("dashboard requires an interactive terminal"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("zerodeck status --json"), "{stderr}");
+    assert_eq!(fixture.controller_args(), "");
+    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+}
+
+#[test]
+fn dashboard_alias_tui_also_requires_a_terminal() {
+    let fixture = Fixture::new("tui-no-tty");
+    let output = fixture.output(&["tui"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("dashboard requires an interactive terminal"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.controller_args(), "");
+    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+}
+
+#[test]
+fn dashboard_rejects_json_before_touching_the_controller_or_sudo() {
+    let fixture = Fixture::new("dashboard-json");
+    let output = fixture.output(&["--json", "dashboard"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--json is not supported"), "{stderr}");
+    assert_eq!(fixture.controller_args(), "");
+    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+}

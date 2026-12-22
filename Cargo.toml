@@ -36,8 +36,10 @@ zerodeck-core = { version = "0.1.7", path = "crates/zerodeck-core" }
 zerodeck-plugin-host = { version = "0.1.7", path = "crates/zerodeck-plugin-host" }
 zerodeck-cef = { version = "0.1.7", path = "crates/zerodeck-cef" }
 zerodeck-server = { version = "0.1.7", path = "crates/zerodeck-server" }
+zerodeck-tui = { version = "0.1.7", path = "crates/zerodeck-tui" }
 # x-zerodeck-end
 
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
 tower = { version = "0.5.3", features = ["util"] }

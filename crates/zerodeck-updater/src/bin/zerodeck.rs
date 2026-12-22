@@ -1,16 +1,20 @@
 //! Public `zerodeck` command.
 //!
 //! The controller (`zerodeckctl`) owns the administrative semantics. This binary is the supported
-//! user-facing surface: it maps commands, keeps stdout machine-readable, and requests sudo only for
-//! commands that mutate the installation.
+//! user-facing surface: it maps commands, keeps stdout machine-readable, and requests sudo for
+//! commands that read root-owned state or mutate the installation.
 
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::{CommandFactory, Parser, Subcommand};
+use zerodeck_tui::model::{Action, DoctorReport, Load, QamStatus, Status};
+use zerodeck_tui::run::Backend;
+use zerodeck_tui::{App, Theme};
 
 const DEFAULT_CONTROLLER: &str = "/home/.zerodeck/bin/zerodeckctl";
 const DEFAULT_ROOT: &str = "/home/.zerodeck";
@@ -85,6 +89,9 @@ enum CommandKind {
     Repair,
     /// Print read-only diagnostics.
     Doctor,
+    /// Open the interactive terminal dashboard.
+    #[command(alias = "tui")]
+    Dashboard,
     /// Show bounded service logs.
     Logs {
         /// Show the last desktop installation report.
@@ -252,6 +259,7 @@ fn needs_privilege(cli: &Cli) -> bool {
         | CommandKind::Repair
         | CommandKind::Status
         | CommandKind::Doctor
+        | CommandKind::Dashboard
         | CommandKind::Logs { .. }
         | CommandKind::Backup { .. }
         | CommandKind::Completions { .. } => false,
@@ -285,6 +293,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut args = Vec::new();
     match &cli.command {
+        CommandKind::Dashboard => return run_dashboard(cli),
         CommandKind::Completions { shell } => {
             let mut command = Cli::command().name("zerodeck");
             clap_complete::generate(*shell, &mut command, "zerodeck", &mut std::io::stdout());
@@ -488,10 +497,406 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Invocation {
+    program: String,
+    args: Vec<String>,
+}
+
+impl Invocation {
+    fn display(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+fn controller_invocation(
+    controller: &Path,
+    root: &Path,
+    args: &[&str],
+    privileged: bool,
+    euid: u32,
+    no_color: bool,
+) -> Invocation {
+    let use_sudo = privileged && euid != 0;
+    let program = if use_sudo {
+        "sudo".to_owned()
+    } else {
+        controller.display().to_string()
+    };
+    let mut full_args = Vec::new();
+    if use_sudo {
+        if no_color {
+            full_args.push("--preserve-env=NO_COLOR".to_owned());
+        }
+        full_args.push(controller.display().to_string());
+    }
+    full_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+    full_args.push("--root".to_owned());
+    full_args.push(root.display().to_string());
+    Invocation {
+        program,
+        args: full_args,
+    }
+}
+
+fn action_invocation(
+    controller: &Path,
+    root: &Path,
+    action: Action,
+    euid: u32,
+    no_color: bool,
+) -> Invocation {
+    controller_invocation(
+        controller,
+        root,
+        action.args(),
+        action.privileged(),
+        euid,
+        no_color,
+    )
+}
+
+fn qam_status_invocation(controller: &Path, root: &Path, euid: u32, no_color: bool) -> Invocation {
+    controller_invocation(
+        controller,
+        root,
+        &["qam", "status", "--json"],
+        true,
+        euid,
+        no_color,
+    )
+}
+
+fn command_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim().to_owned()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        output.status.code().map_or_else(
+            || "terminated by signal".to_owned(),
+            |code| format!("exit code {code}"),
+        )
+    };
+    detail.chars().take(500).collect()
+}
+
+#[derive(Debug)]
+struct ControllerBackend {
+    controller: PathBuf,
+    root: PathBuf,
+    no_color: bool,
+}
+
+impl ControllerBackend {
+    fn base_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.controller);
+        command.args(args);
+        command.arg("--root").arg(&self.root);
+        if self.no_color {
+            command.env("NO_COLOR", "1");
+        }
+        command
+    }
+
+    fn read_output(&self, args: &[&str]) -> Result<String, String> {
+        let output = self
+            .base_command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", self.controller.display()))?;
+        if !output.status.success() {
+            return Err(command_failure(&output));
+        }
+        String::from_utf8(output.stdout).map_err(|error| format!("output is not UTF-8: {error}"))
+    }
+
+    fn load_status(&self) -> Load<Status> {
+        match self.read_output(&["status", "--json"]) {
+            Ok(stdout) => Status::parse(&stdout).map_or_else(Load::Failed, Load::Ready),
+            Err(error) => Load::Failed(error),
+        }
+    }
+
+    fn load_doctor(&self) -> Load<DoctorReport> {
+        let output = match self
+            .base_command(&["doctor", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return Load::Failed(format!("cannot run {}: {error}", self.controller.display()));
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parse_error = if stdout.trim().is_empty() {
+            "doctor returned no JSON".to_owned()
+        } else {
+            match DoctorReport::parse(&stdout) {
+                Ok(report) => return Load::Ready(report),
+                Err(error) => error,
+            }
+        };
+        if !output.status.success() {
+            return Load::Failed(command_failure(&output));
+        }
+        Load::Failed(parse_error)
+    }
+
+    fn query_qam(&self) -> Load<QamStatus> {
+        let invocation = qam_status_invocation(
+            &self.controller,
+            &self.root,
+            zerodeck_platform::current_process_identity().euid,
+            self.no_color,
+        );
+        let mut command = Command::new(&invocation.program);
+        command
+            .args(&invocation.args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if self.no_color {
+            command.env("NO_COLOR", "1");
+        }
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(error) => {
+                return Load::Failed(format!("cannot run {}: {error}", invocation.program));
+            }
+        };
+        if !output.status.success() {
+            return Load::Failed(command_failure(&output));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() {
+            return Load::Failed("qam status returned no JSON".to_owned());
+        }
+        match QamStatus::parse(&stdout) {
+            Ok(qam) => Load::Ready(qam),
+            Err(error) => Load::Failed(error),
+        }
+    }
+
+    fn load_logs(&self) -> Load<String> {
+        match self.read_output(&["logs", "--lines", "200"]) {
+            Ok(stdout) => Load::Ready(stdout),
+            Err(error) => Load::Failed(error),
+        }
+    }
+}
+
+impl Backend for ControllerBackend {
+    fn load(&mut self, app: &mut App) {
+        app.set_status(self.load_status());
+        app.set_doctor(self.load_doctor());
+        app.set_logs(self.load_logs());
+    }
+
+    fn load_qam(&mut self) -> Load<QamStatus> {
+        self.query_qam()
+    }
+
+    fn qam_command_line(&self) -> String {
+        qam_status_invocation(
+            &self.controller,
+            &self.root,
+            zerodeck_platform::current_process_identity().euid,
+            self.no_color,
+        )
+        .display()
+    }
+
+    fn execute(&mut self, action: Action) -> Result<(), String> {
+        let invocation = action_invocation(
+            &self.controller,
+            &self.root,
+            action,
+            zerodeck_platform::current_process_identity().euid,
+            self.no_color,
+        );
+        let mut command = Command::new(&invocation.program);
+        command.args(&invocation.args);
+        if self.no_color {
+            command.env("NO_COLOR", "1");
+        }
+        command
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = command
+            .status()
+            .map_err(|error| format!("cannot run {}: {error}", invocation.program))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("command exited with {status}"))
+        }
+    }
+
+    fn command_line(&self, action: Action) -> String {
+        action_invocation(
+            &self.controller,
+            &self.root,
+            action,
+            zerodeck_platform::current_process_identity().euid,
+            self.no_color,
+        )
+        .display()
+    }
+}
+
+fn run_dashboard(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err(zerodeck_tui::NOT_A_TERMINAL_MESSAGE.into());
+    }
+    let theme = if cli.no_color {
+        Theme::monochrome()
+    } else {
+        Theme::from_env()
+    };
+    let mut app = App::with_theme(theme);
+    let mut backend = ControllerBackend {
+        controller: cli.controller.clone(),
+        root: cli.root.clone(),
+        no_color: cli.no_color,
+    };
+    zerodeck_tui::run::run(&mut app, &mut backend)
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(error) = run(&cli) {
         eprintln!("zerodeck: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Invocation, action_invocation, qam_status_invocation};
+    use std::path::Path;
+    use zerodeck_tui::model::Action;
+
+    #[test]
+    fn action_invocation_uses_the_privileged_wrapper_path() {
+        let controller = Path::new("/home/.zerodeck/bin/zerodeckctl");
+        let root = Path::new("/home/.zerodeck");
+        let invocation = action_invocation(controller, root, Action::Upgrade, 1000, true);
+        assert_eq!(invocation.program, "sudo");
+        assert_eq!(
+            invocation.args,
+            [
+                "--preserve-env=NO_COLOR",
+                "/home/.zerodeck/bin/zerodeckctl",
+                "update",
+                "--apply",
+                "--start",
+                "--root",
+                "/home/.zerodeck",
+            ]
+        );
+        assert_eq!(
+            invocation.display(),
+            "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl update --apply --start --root /home/.zerodeck"
+        );
+    }
+
+    #[test]
+    fn action_invocation_handles_root_and_qam_actions() {
+        let controller = Path::new("/custom/zerodeckctl");
+        let root = Path::new("/custom/root");
+        let root_invocation = action_invocation(controller, root, Action::Rollback, 0, false);
+        assert_eq!(root_invocation.program, "/custom/zerodeckctl");
+        assert_eq!(root_invocation.args, ["rollback", "--root", "/custom/root"]);
+
+        let qam_on = action_invocation(controller, root, Action::QamOn, 1000, false);
+        assert_eq!(qam_on.program, "sudo");
+        assert_eq!(
+            qam_on,
+            Invocation {
+                program: "sudo".to_owned(),
+                args: vec![
+                    "/custom/zerodeckctl".to_owned(),
+                    "qam".to_owned(),
+                    "on".to_owned(),
+                    "--root".to_owned(),
+                    "/custom/root".to_owned(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn qam_status_invocation_uses_sudo_for_root_owned_state() {
+        let controller = Path::new("/home/.zerodeck/bin/zerodeckctl");
+        let root = Path::new("/home/.zerodeck");
+        let invocation = qam_status_invocation(controller, root, 1000, true);
+        assert_eq!(invocation.program, "sudo");
+        assert_eq!(
+            invocation.args,
+            [
+                "--preserve-env=NO_COLOR",
+                "/home/.zerodeck/bin/zerodeckctl",
+                "qam",
+                "status",
+                "--json",
+                "--root",
+                "/home/.zerodeck",
+            ]
+        );
+        assert_eq!(
+            invocation.display(),
+            "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+        );
+        let root_invocation = qam_status_invocation(controller, root, 0, false);
+        assert_eq!(root_invocation.program, "/home/.zerodeck/bin/zerodeckctl");
+        assert_eq!(
+            root_invocation.args,
+            ["qam", "status", "--json", "--root", "/home/.zerodeck"]
+        );
+    }
+
+    #[test]
+    fn action_invocation_matches_public_wrapper_arguments() {
+        let controller = Path::new("/home/.zerodeck/bin/zerodeckctl");
+        let root = Path::new("/home/.zerodeck");
+        let check = action_invocation(controller, root, Action::UpdateCheck, 1000, false);
+        assert_eq!(check.program, "sudo");
+        assert_eq!(
+            check.args,
+            [
+                "/home/.zerodeck/bin/zerodeckctl",
+                "update",
+                "--check-only",
+                "--read-only",
+                "--root",
+                "/home/.zerodeck",
+            ]
+        );
+        let switch = action_invocation(controller, root, Action::SwitchBack, 1000, false);
+        assert_eq!(
+            switch.args,
+            [
+                "/home/.zerodeck/bin/zerodeckctl",
+                "switch",
+                "back",
+                "--start",
+                "--root",
+                "/home/.zerodeck",
+            ]
+        );
     }
 }

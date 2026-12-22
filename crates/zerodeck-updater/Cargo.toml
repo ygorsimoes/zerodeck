@@ -44,6 +44,7 @@ uuid = { workspace = true, features = ["serde"] }
 zerodeck-core.workspace = true
 zerodeck-platform.workspace = true
 zerodeck-protocol.workspace = true
+zerodeck-tui.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

@@ -719,12 +719,10 @@ _release-scripts:
     bash deploy/update/tests/release-fixture.sh
     bash deploy/update/tests/git_cliff_baseline.sh
     cargo test --locked -p zerodeck-release
-    bash deploy/update/tests/beta-version.sh
-    bash deploy/update/tests/docs-links.sh
 
 [private]
 _docs-links:
-    bash deploy/update/tests/docs-links.sh
+    cargo test --locked -p zerodeck-release --test docs_links
 
 [private]
 _sync-release-locks:

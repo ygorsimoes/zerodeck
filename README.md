@@ -77,8 +77,15 @@ Run these in Konsole. Mutating commands ask for your desktop password through `s
 | `zerodeck switch beta` | Opts into the Beta prerelease channel. |
 | `zerodeck switch back` | Returns to the retained generation or preview anchor. |
 | `zerodeck doctor` | Read-only diagnostics for the service, Steam integration, plugins and stores. |
+| `zerodeck dashboard` | Interactive terminal dashboard for status, diagnostics, QAM, logs and actions (alias `zerodeck tui`). |
 | `zerodeck rollback` | Offline return to the previous confirmed generation. |
 | `zerodeck uninstall` | Removes managed files; plugins, settings and data stay untouched. |
+
+`zerodeck dashboard` (alias `zerodeck tui`) opens a full-screen terminal dashboard. It requires an
+interactive terminal. Status, diagnostics and logs load without `sudo`; the QAM tab only queries
+root-owned QAM state through `sudo` after you press `Enter` on that tab, and every action opens a
+confirmation modal showing the exact command (including `sudo` and `--root`) before running through
+the same controller path as the commands above.
 
 See the [full command table](docs/guides/steamdeck.md#the-zerodeck-command) for authorization and
 advanced commands, including previews, QAM mode and administrative plans.

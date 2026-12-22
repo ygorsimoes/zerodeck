@@ -4126,29 +4126,119 @@ async fn run_admin(root: &Path, command: AdminCommand) -> Result<(), UpdateError
     }
 }
 
+fn qam_effective_mode(saved_mode: QamMode, saved_source: &'static str) -> (QamMode, &'static str) {
+    let mut mode = saved_mode;
+    let mut source = saved_source;
+    // Match the daemon: an explicit environment override wins over the root-owned file.
+    if let Ok(value) = std::env::var("ZERODECK_QAM_NATIVE")
+        && let Some(parsed) = QamMode::parse(&value)
+    {
+        mode = parsed;
+        source = "environment";
+    }
+    (mode, source)
+}
+
+#[derive(Debug, Default)]
+struct QamRuntimeView {
+    active_mode: Option<String>,
+    surface: Option<String>,
+    phase: Option<String>,
+}
+
+impl QamRuntimeView {
+    fn from_runtime(runtime: Option<&serde_json::Value>) -> Self {
+        let field = |key: &str| {
+            runtime
+                .and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        Self {
+            active_mode: field("mode"),
+            surface: field("surface"),
+            phase: field("phase"),
+        }
+    }
+}
+
+fn print_qam_status(
+    saved_mode: QamMode,
+    saved_source: &'static str,
+    mode: QamMode,
+    source: &'static str,
+    runtime: &QamRuntimeView,
+    json: bool,
+) -> Result<(), UpdateError> {
+    let pending = runtime.active_mode.as_deref() != Some(mode.as_str());
+    if json {
+        let active = runtime.active_mode.as_ref().map(|active_mode| {
+            serde_json::json!({
+                "mode": active_mode,
+                "surface": runtime.surface,
+                "phase": runtime.phase,
+            })
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": mode.as_str(),
+                "source": source,
+                "saved": {
+                    "mode": saved_mode.as_str(),
+                    "source": saved_source,
+                },
+                "active": active,
+                "effective_surface": runtime.surface,
+                "pending": pending,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("qam mode: {} ({source})", mode.as_str());
+    println!("saved preference: {} ({saved_source})", saved_mode.as_str());
+    if let Some(active_mode) = &runtime.active_mode {
+        println!("active mode: {active_mode}");
+        match runtime.phase.as_deref() {
+            Some(phase) => println!(
+                "effective surface: {} ({phase})",
+                runtime.surface.as_deref().unwrap_or("unknown")
+            ),
+            None => println!(
+                "effective surface: {}",
+                runtime.surface.as_deref().unwrap_or("unknown")
+            ),
+        }
+    } else {
+        println!("active mode: unknown (daemon not reporting)");
+        println!("effective surface: unknown");
+    }
+    if pending {
+        match runtime.active_mode.as_deref() {
+            Some(active_mode) => println!(
+                "application pending: yes (active {active_mode}, requested {})",
+                mode.as_str()
+            ),
+            None => println!(
+                "application pending: yes (requested {} not applied)",
+                mode.as_str()
+            ),
+        }
+    } else {
+        println!("application pending: no");
+    }
+    Ok(())
+}
+
 fn run_qam(root: &Path, action: QamAction, json: bool) -> Result<(), UpdateError> {
     let store = QamModeStore::for_root(root);
     match action {
         QamAction::Status => {
-            let (mut mode, mut source) = store.read()?;
-            // Match the daemon: an explicit environment override wins over the root-owned file.
-            if let Ok(value) = std::env::var("ZERODECK_QAM_NATIVE")
-                && let Some(parsed) = QamMode::parse(&value)
-            {
-                mode = parsed;
-                source = "environment";
-            }
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "mode": mode.as_str(),
-                        "source": source,
-                    }))?
-                );
-            } else {
-                println!("qam mode: {} ({source})", mode.as_str());
-            }
+            let (saved_mode, saved_source) = store.read()?;
+            let (mode, source) = qam_effective_mode(saved_mode, saved_source);
+            let runtime_value = store.read_runtime()?;
+            let runtime = QamRuntimeView::from_runtime(runtime_value.as_ref());
+            print_qam_status(saved_mode, saved_source, mode, source, &runtime, json)?;
         }
         QamAction::Off | QamAction::Auto | QamAction::On => {
             let mode = match action {

@@ -7,6 +7,8 @@ import { appendTab, createZeroDeckTab, type NativeQamTab } from './tab.ts';
 export interface NativeQamRenderer {
   candidate: ComponentCandidate;
   render(): unknown;
+  /** Reliable Steam build identity used to bound repeated structural failures. */
+  steamBuild?: string;
 }
 
 export interface NativeQamAdapterOptions {
@@ -54,15 +56,15 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
   let patch: PatchHandle | undefined;
   let registered = false;
   let mounted = false;
+  let generation = 0;
+  let live = false;
 
-  const transition = (status: QamStatus): void => {
-    options.onTransition?.(status);
-  };
   const tab = createZeroDeckTab({
     content: options.panel(),
     onVisibility: (visible) => {
+      if (!live) return;
       options.onVisibility?.(visible);
-      transition({
+      options.onTransition?.({
         surface: 'native',
         phase: 'ready',
         registered,
@@ -71,10 +73,18 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
       });
     },
   });
-  const fail = (reason: string): void => {
+  const fail = (reason: string, expected = generation): void => {
+    if (expected !== generation) return;
     guard.recordFailure(options.steamBuild);
-    patch?.restore();
+    const retiring = patch;
     patch = undefined;
+    registered = false;
+    mounted = false;
+    live = false;
+    // Retire the whole generation before notifying the host so retained wrappers stay inert even
+    // while the fallback mounts.
+    generation += 1;
+    retiring?.restore();
     options.onFailure?.(reason);
   };
   const prepared = (): QamStatus => ({
@@ -92,6 +102,7 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
       return registered;
     },
     mount(): boolean {
+      if (live) return true;
       if (!options.renderer) {
         fail('renderer_missing');
         return false;
@@ -100,24 +111,33 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
         fail('guard_open');
         return false;
       }
+      generation += 1;
+      const current = generation;
+      registered = false;
+      mounted = false;
+      let installFailure: string | undefined;
       try {
-        patch = installPatch(options.renderer.candidate, (original) => {
+        const installed = installPatch(options.renderer.candidate, (original) => {
           if (typeof original !== 'function') {
-            fail('renderer_invalid');
+            installFailure = 'renderer_invalid';
+            fail('renderer_invalid', current);
             return original;
           }
           return (...args: unknown[]) => {
+            if (!live || generation !== current) {
+              return (original as (...args: unknown[]) => unknown)(...args);
+            }
             const output = (original as (...args: unknown[]) => unknown)(...args);
             const tabs = readTabs(output);
             if (!tabs) {
-              fail('shape_unknown');
+              fail('shape_unknown', current);
               return output;
             }
             const next = appendTab(tabs, tab);
             if (!registered && next.length > tabs.length) {
               registered = true;
               guard.recordSuccess();
-              transition({
+              options.onTransition?.({
                 surface: 'native',
                 phase: 'ready',
                 registered: true,
@@ -128,19 +148,29 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
             return withTabs(output, next);
           };
         });
+        if (installFailure !== undefined) {
+          installed.restore();
+          return false;
+        }
+        patch = installed;
       } catch {
-        fail('patch_not_writable');
+        fail('patch_not_writable', current);
         return false;
       }
-      transition(prepared());
+      live = true;
+      options.onTransition?.(prepared());
       return true;
     },
     setMounted(value: boolean): void {
+      if (!live) return;
       mounted = value;
     },
     unmount(): void {
-      patch?.restore();
+      generation += 1;
+      live = false;
+      const retiring = patch;
       patch = undefined;
+      retiring?.restore();
       registered = false;
       mounted = false;
     },

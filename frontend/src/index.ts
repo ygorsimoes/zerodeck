@@ -48,10 +48,29 @@ declare global {
     __zerodeckTeardown?: () => void;
     __zerodeckFrontendBase?: string;
     __zerodeckQamMode?: string;
+    __zerodeckSteamBuild?: string;
   }
 }
 
 const DECKY_API_KEY = '__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit';
+
+/** Stable Steam runtime identity used to bound repeated native structural failures. */
+function readSteamBuild(scope: Window): string | undefined {
+  if (typeof scope.__zerodeckSteamBuild === 'string' && scope.__zerodeckSteamBuild.length > 0) {
+    return scope.__zerodeckSteamBuild;
+  }
+  const client = (
+    scope as Window & {
+      SteamClient?: { BuildID?: unknown; BuildId?: unknown; buildId?: unknown };
+    }
+  ).SteamClient;
+  for (const value of [client?.BuildID, client?.BuildId, client?.buildId]) {
+    if (typeof value === 'string' && value.length > 0) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  const userAgent = (globalThis as { navigator?: { userAgent?: unknown } }).navigator?.userAgent;
+  return typeof userAgent === 'string' && userAgent.length > 0 ? userAgent : undefined;
+}
 
 // The daemon serves this bundle, so its URL names the daemon's host and port.
 const origin = daemonOrigin(import.meta.url);
@@ -328,6 +347,7 @@ function start(): void {
       openPicker,
       home: '/home/deck',
       nativeRenderer,
+      steamBuild: readSteamBuild(window),
       nativeMode: window.__zerodeckQamMode !== 'off',
       onStatusChange: (status) => {
         qamStatus = status;

@@ -74,6 +74,23 @@ impl QamModeStore {
         &self.path
     }
 
+    /// Runtime status written by the running daemon next to the mode file.
+    #[must_use]
+    pub fn runtime_path(&self) -> PathBuf {
+        self.path.with_file_name("qam-mode-runtime.json")
+    }
+
+    /// Reads the daemon runtime snapshot, returning `None` when it is absent or unreadable.
+    pub fn read_runtime(&self) -> Result<Option<serde_json::Value>, UpdateError> {
+        let path = self.runtime_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(UpdateError::Io { path, source }),
+        };
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
     /// Reads the mode, defaulting to `auto` when no file exists.
     pub fn read(&self) -> Result<(QamMode, &'static str), UpdateError> {
         let bytes = match std::fs::read(&self.path) {

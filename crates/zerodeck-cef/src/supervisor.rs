@@ -1,6 +1,7 @@
 //! Single-flight supervisor that discovers Steam's `GamepadUI` context, injects the frontend
 //! bootstrap and accepts only a confirmation bound to that exact daemon instance and attempt.
 
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -12,6 +13,13 @@ use crate::state::{
     BootstrapReport, CefConfirmation, CefMachine, CefStatus, CefTiming, Decision, InjectionAttempt,
 };
 use crate::{CefError, is_loopback_http_url};
+
+fn normalize_qam_mode(mode: &str) -> String {
+    match mode {
+        "off" | "on" => mode.to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
 
 /// Supervisor configuration owned by the daemon.
 #[derive(Debug, Clone)]
@@ -28,6 +36,27 @@ pub struct CefSupervisorConfig {
     pub qam_mode: String,
 }
 
+type QamModeSource = Arc<dyn Fn() -> String + Send + Sync>;
+
+struct QamModeState {
+    mode: String,
+    injected: Option<String>,
+    pending_injection: Option<String>,
+    source: Option<QamModeSource>,
+}
+
+impl fmt::Debug for QamModeState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QamModeState")
+            .field("mode", &self.mode)
+            .field("injected", &self.injected)
+            .field("pending_injection", &self.pending_injection)
+            .field("has_source", &self.source.is_some())
+            .finish()
+    }
+}
+
 /// Shared supervisor state plus a watch channel for authenticated status consumers.
 #[derive(Debug)]
 pub struct CefSupervisor {
@@ -35,7 +64,7 @@ pub struct CefSupervisor {
     status_tx: watch::Sender<CefStatus>,
     changed: Notify,
     frontend_base_url: String,
-    qam_mode: String,
+    qam_mode: Mutex<QamModeState>,
 }
 
 impl CefSupervisor {
@@ -63,8 +92,79 @@ impl CefSupervisor {
             status_tx,
             changed: Notify::new(),
             frontend_base_url: config.frontend_base_url.trim_end_matches('/').to_owned(),
-            qam_mode: config.qam_mode,
+            qam_mode: Mutex::new(QamModeState {
+                mode: config.qam_mode,
+                injected: None,
+                pending_injection: None,
+                source: None,
+            }),
         })
+    }
+
+    /// Installs a live source for the native QAM mode. The source is evaluated by the supervisor
+    /// loop so a controller change (`qam off|auto|on`) reaches both new contexts and an active page.
+    pub fn set_qam_mode_source<F>(&self, source: F)
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        let source: QamModeSource = Arc::new(source);
+        let mode = normalize_qam_mode(&source());
+        {
+            let mut state = self.qam_state();
+            state.mode = mode;
+            state.source = Some(source);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Updates the effective mode explicitly; used by embedders that watch the mode themselves.
+    pub fn set_qam_mode(&self, mode: impl Into<String>) {
+        let mode = normalize_qam_mode(&mode.into());
+        {
+            let mut state = self.qam_state();
+            state.mode = mode;
+            state.source = None;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Returns the mode the supervisor will inject into the next bootstrap attempt.
+    #[must_use]
+    pub fn effective_qam_mode(&self) -> String {
+        self.refresh_qam_mode();
+        self.qam_state().mode.clone()
+    }
+
+    /// Returns the mode last delivered by a successful bootstrap injection, if any.
+    #[must_use]
+    pub fn active_qam_mode(&self) -> Option<String> {
+        self.qam_state().injected.clone()
+    }
+
+    fn refresh_qam_mode(&self) -> bool {
+        let source = self.qam_state().source.clone();
+        let Some(source) = source else {
+            return false;
+        };
+        let next = normalize_qam_mode(&source());
+        let mut state = self.qam_state();
+        if state.mode == next {
+            return false;
+        }
+        state.mode = next;
+        true
+    }
+
+    fn prepare_qam_mode_for_injection(&self) -> String {
+        self.refresh_qam_mode();
+        let mut state = self.qam_state();
+        let mode = state.mode.clone();
+        state.pending_injection = Some(mode.clone());
+        mode
+    }
+
+    fn qam_state(&self) -> MutexGuard<'_, QamModeState> {
+        self.qam_mode.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns the current status. This never blocks on Steam or the network.
@@ -178,6 +278,16 @@ impl CefSupervisor {
 
     pub(crate) fn on_injection_result(&self, result: Result<(), CefError>) {
         {
+            let mut state = self.qam_state();
+            if result.is_ok() {
+                if let Some(mode) = state.pending_injection.take() {
+                    state.injected = Some(mode);
+                }
+            } else {
+                state.pending_injection = None;
+            }
+        }
+        {
             let mut machine = self.machine();
             machine.on_injection_result(result, Instant::now());
         }
@@ -185,13 +295,17 @@ impl CefSupervisor {
     }
 
     pub(crate) fn next_decision(&self) -> Decision {
+        let mode_changed = self.refresh_qam_mode();
+        let desired = self.qam_state().mode.clone();
+        let needs_reinject = self.qam_state().injected.as_deref() != Some(desired.as_str());
         let now = Instant::now();
         let mut machine = self.machine();
         let before = machine.status(now);
+        let reinjected = needs_reinject && machine.force_reinject(now);
         let decision = machine.next_decision(now);
         let after = machine.status(now);
         drop(machine);
-        if before != after {
+        if before != after || mode_changed || reinjected {
             self.publish();
         }
         decision
@@ -200,8 +314,8 @@ impl CefSupervisor {
     fn bootstrap_script(&self, attempt: &InjectionAttempt) -> String {
         let base = serde_json::to_string(&format!("{}/frontend/", self.frontend_base_url))
             .unwrap_or_else(|_| "\"/frontend/\"".to_owned());
-        let qam_mode =
-            serde_json::to_string(&self.qam_mode).unwrap_or_else(|_| "\"auto\"".to_owned());
+        let qam_mode = serde_json::to_string(&self.prepare_qam_mode_for_injection())
+            .unwrap_or_else(|_| "\"auto\"".to_owned());
         let info = serde_json::json!({
             "instance": attempt.instance,
             "context": attempt.context,
@@ -446,6 +560,34 @@ mod tests {
             supervisor.confirm(&confirmation(&first, false)),
             Err(CefError::StaleConfirmation)
         ));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_mode_source_reinjects_an_active_page_on_the_same_context() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_targets(vec![tab("1")]);
+        let supervisor = supervisor(fast_timing());
+        let mode = Arc::new(Mutex::new("auto".to_owned()));
+        let source = Arc::clone(&mode);
+        supervisor.set_qam_mode_source(move || source.lock().expect("mode").clone());
+        let handle = spawn_supervisor(driver.clone(), Arc::clone(&supervisor));
+
+        let first = wait_for(&supervisor, |s| s.state == "bootstrapping").await;
+        supervisor
+            .confirm(&confirmation(&first, true))
+            .expect("confirm");
+        assert_eq!(supervisor.active_qam_mode().as_deref(), Some("auto"));
+
+        *mode.lock().expect("mode") = "off".to_owned();
+        let second = wait_for(&supervisor, |s| {
+            s.state == "bootstrapping" && s.context.as_deref() == Some("1")
+        })
+        .await;
+        assert_ne!(first.attempt, second.attempt);
+        assert_eq!(driver.injection_count(), 2);
+        assert_eq!(supervisor.active_qam_mode().as_deref(), Some("off"));
 
         handle.shutdown().await;
     }

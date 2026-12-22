@@ -29,7 +29,7 @@ use zerodeck_core::{
 };
 use zerodeck_platform::PlatformPaths;
 use zerodeck_plugin_host::{PythonHostConfig, SupervisorConfig};
-use zerodeck_protocol::WsMessageType;
+use zerodeck_protocol::{QamPhase, QamSurface, WsMessageType};
 use zerodeck_server::{AppState, ServerConfig, serve};
 #[derive(Debug, Parser)]
 #[allow(
@@ -355,6 +355,18 @@ fn warn_about_writable_ancestors(paths: &PlatformPaths) {
     );
 }
 
+/// Root that holds controller-owned state (`/home/.zerodeck` by default).
+fn qam_state_root() -> PathBuf {
+    std::env::var_os("ZERODECK_UPDATE_ROOT")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/home/.zerodeck"), PathBuf::from)
+}
+
+/// Runtime QAM status written by the daemon for `zerodeck qam status` observability.
+fn qam_runtime_path() -> PathBuf {
+    qam_state_root().join("state/qam-mode-runtime.json")
+}
+
 /// Effective native QAM mode: explicit environment first, then the root-owned controller state.
 fn qam_mode() -> String {
     if let Ok(value) = std::env::var("ZERODECK_QAM_NATIVE")
@@ -362,10 +374,7 @@ fn qam_mode() -> String {
     {
         return value;
     }
-    let root = std::env::var_os("ZERODECK_UPDATE_ROOT")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from("/home/.zerodeck"), PathBuf::from);
-    let path = root.join("state/qam-mode.json");
+    let path = qam_state_root().join("state/qam-mode.json");
     let Ok(bytes) = std::fs::read(path) else {
         return "auto".to_owned();
     };
@@ -432,6 +441,7 @@ fn resolve_loader_paths(managed: Option<&install::ManagedGeneration>) -> LoaderP
 struct CefRuntime {
     handle: CefHandle,
     persistence: JoinHandle<()>,
+    qam_status: JoinHandle<()>,
 }
 
 /// Starts Steam integration without making daemon startup depend on Steam being present.
@@ -480,6 +490,10 @@ fn start_cef(
             return None;
         }
     };
+    // Re-read the effective mode on every supervisor iteration so `zerodeck qam off|auto|on`
+    // reaches the running supervisor and an active page without a restart. The environment
+    // override keeps priority because `qam_mode` checks it first.
+    supervisor.set_qam_mode_source(qam_mode);
     if let Ok(raw) = std::fs::read(&marker)
         && let Some(value) = matching_safe_mode_marker(&raw)
     {
@@ -496,6 +510,11 @@ fn start_cef(
         supervisor.restore_safe_mode(reason, failure);
     }
     let persistence = spawn_cef_persistence(supervisor.subscribe(), marker);
+    let qam_status = spawn_qam_runtime_status(
+        supervisor.subscribe(),
+        Arc::clone(&supervisor),
+        qam_runtime_path(),
+    );
     let handle = spawn_supervisor(Arc::new(driver), Arc::clone(&supervisor));
     info!(state = %supervisor.status().state, "CEF supervisor started");
     Some((
@@ -503,8 +522,71 @@ fn start_cef(
         CefRuntime {
             handle,
             persistence,
+            qam_status,
         },
     ))
+}
+
+fn qam_surface_name(surface: QamSurface) -> &'static str {
+    match surface {
+        QamSurface::None => "none",
+        QamSurface::Native => "native",
+        QamSurface::Overlay => "overlay",
+    }
+}
+
+fn qam_phase_name(phase: QamPhase) -> &'static str {
+    match phase {
+        QamPhase::Waiting => "waiting",
+        QamPhase::Prepared => "prepared",
+        QamPhase::Ready => "ready",
+        QamPhase::Degraded => "degraded",
+        QamPhase::Failed => "failed",
+    }
+}
+
+/// Persists the active mode and effective surface so `zerodeck qam status` can show whether a
+/// saved preference has been applied by the running daemon.
+fn spawn_qam_runtime_status(
+    mut status: watch::Receiver<CefStatus>,
+    supervisor: Arc<CefSupervisor>,
+    path: PathBuf,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_payload: Option<String> = None;
+        loop {
+            let current = status.borrow().clone();
+            let payload = serde_json::json!({
+                "schema": 1,
+                "mode": supervisor.active_qam_mode(),
+                "desired": supervisor.effective_qam_mode(),
+                "surface": qam_surface_name(current.qam.surface),
+                "phase": qam_phase_name(current.qam.phase),
+            })
+            .to_string();
+            if last_payload.as_deref() != Some(payload.as_str()) {
+                last_payload = Some(payload.clone());
+                let write_path = path.clone();
+                let bytes = payload;
+                match tokio::task::spawn_blocking(move || {
+                    zerodeck_platform::atomic_write_mode(&write_path, bytes.as_bytes(), 0o600)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        warn!(error = %err, path = %path.display(), "failed to persist QAM runtime status");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, path = %path.display(), "QAM runtime status task failed");
+                    }
+                }
+            }
+            if status.changed().await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 /// Parses a persisted safe-mode marker only when it belongs to this daemon build.
@@ -768,6 +850,8 @@ async fn run_daemon(
     if let Some(runtime) = cef_runtime.take() {
         runtime.handle.shutdown().await;
         runtime.persistence.abort();
+        runtime.qam_status.abort();
+        let _ = tokio::fs::remove_file(qam_runtime_path()).await;
     }
     if let Some(watcher) = watcher {
         watcher.stop().await;

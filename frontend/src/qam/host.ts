@@ -7,6 +7,7 @@ import { QamApp } from './app.ts';
 import { discoverVisibleContext, type QamContext } from './context.ts';
 import type { FilePickerRequest, FilePickerResult } from './file-picker.ts';
 import { createNativeQamAdapter, type NativeQamRenderer } from './native/adapter.ts';
+import { QamGuard } from './native/guard.ts';
 import { createQamVisibilityStore, type QamVisibilityStore } from './native/visibility-store.ts';
 import { createOverlaySurface } from './overlay.ts';
 import { defaultQamStatus, type QamStatus } from './status.ts';
@@ -32,6 +33,8 @@ export interface QamHostOptions {
   home?: string;
   /** Renderer resolved by the Steam bridge; absent means overlay-only. */
   nativeRenderer?: NativeQamRenderer;
+  /** Reliable Steam build identity; bounds repeated native structural failures per build. */
+  steamBuild?: string;
   /** Set to false for the explicit `qam off` recovery mode. */
   nativeMode?: boolean;
   /** Receives every structured lifecycle change for CEF confirmation/heartbeat. */
@@ -64,6 +67,8 @@ export class QamHost {
   private nativeVisibility?: QamVisibilityStore;
   private activeSurface?: ActiveSurface;
   private surfaceSequence = 0;
+  /** Failure history survives host remounts and resets only when the Steam build changes. */
+  private readonly nativeGuard = new QamGuard();
 
   constructor(options: QamHostOptions) {
     this.options = options;
@@ -105,7 +110,8 @@ export class QamHost {
     const nativeRequested = Boolean(
       this.options.nativeRenderer && this.options.nativeMode !== false,
     );
-    let adapter: QamSurfaceAdapter | undefined;
+    let adapter: QamSurfaceAdapter;
+    let mountedByChoice = false;
     if (nativeRequested) {
       const active = this.beginSurface('native', false);
       const visibility = createQamVisibilityStore();
@@ -113,6 +119,8 @@ export class QamHost {
       const native = createNativeQamAdapter({
         renderer: this.options.nativeRenderer,
         panel: this.panel('native', active.id, false),
+        guard: this.nativeGuard,
+        steamBuild: this.options.steamBuild ?? this.options.nativeRenderer?.steamBuild,
         onTransition: (status) => {
           if (this.activeSurface?.id === active.id) this.setStatus(status);
         },
@@ -124,17 +132,19 @@ export class QamHost {
         },
       });
       active.adapter = native;
+      // The host chooses one surface and mounts it exactly once. The native adapter reports its
+      // own failure so the fallback can be selected without a second mount on the same instance.
       if (native.mount()) {
         adapter = native;
+        mountedByChoice = true;
       } else {
         this.retireSurface(active.id);
-        const overlay = this.overlaySurface(context, true);
-        adapter = overlay.adapter;
+        adapter = this.overlaySurface(context, true).adapter;
       }
     } else {
       adapter = this.overlaySurface(context, false).adapter;
     }
-    if (!adapter.mount()) {
+    if (!mountedByChoice && !adapter.mount()) {
       const active = this.activeSurface;
       if (active) this.retireSurface(active.id);
       this.context = undefined;

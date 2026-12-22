@@ -46,10 +46,19 @@ export function installPatch(
     throw new Error(`component property ${candidate.key} is not writable`);
   }
   const original = read(candidate.owner, candidate.key);
-  const wrapper = wrap(original);
+  const wrapped = wrap(original);
+  let active = true;
+  // Retained references must stay inert after `restore()`: the installed function is a trampoline
+  // that delegates straight to the original while the patch is retired.
+  const call = (fn: unknown, receiver: unknown, args: unknown[]): unknown =>
+    typeof fn === 'function'
+      ? (fn as (this: unknown, ...values: unknown[]) => unknown).apply(receiver, args)
+      : fn;
+  const wrapper = function (this: unknown, ...args: unknown[]): unknown {
+    return call(active ? wrapped : original, this, args);
+  };
   write(candidate.owner, candidate.key, candidate.descriptor, wrapper);
 
-  let active = true;
   const handle: PatchHandle = {
     wrapper,
     get active() {

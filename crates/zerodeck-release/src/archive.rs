@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -19,8 +20,16 @@ use serde_json::Value;
 
 const SEMVER_PATTERN: &str =
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$";
+const ARCHIVE_NAME_PATTERN: &str = r"^zerodeck-(.+)-linux-[A-Za-z0-9_]+(?:\.managed)?\.tar\.gz$";
+const WRAPPER_PATTERN: &str = r"^zerodeck-.+-linux-[A-Za-z0-9_]+$";
+const VERSION_LINE_PATTERN: &str = r#"^version\s*=\s*"([^"]+)""#;
 const MANAGED_SUFFIX: &str = ".managed.tar.gz";
 const ARCHIVE_SUFFIX: &str = ".tar.gz";
+
+static SEMVER_REGEX: OnceLock<Result<Regex, String>> = OnceLock::new();
+static ARCHIVE_NAME_REGEX: OnceLock<Result<Regex, String>> = OnceLock::new();
+static WRAPPER_REGEX: OnceLock<Result<Regex, String>> = OnceLock::new();
+static VERSION_LINE_REGEX: OnceLock<Result<Regex, String>> = OnceLock::new();
 
 /// Systemd units that every manual archive must ship.
 pub const REQUIRED_UNITS: &[&str] = &[
@@ -168,8 +177,29 @@ fn repr_value(value: Option<&Value>) -> String {
     }
 }
 
-fn compile(pattern: &str) -> Result<Regex, ArchiveError> {
-    Regex::new(pattern).map_err(|error| ArchiveError::new(format!("internal regex: {error}")))
+fn cached_regex(
+    slot: &'static OnceLock<Result<Regex, String>>,
+    pattern: &str,
+) -> Result<&'static Regex, ArchiveError> {
+    slot.get_or_init(|| Regex::new(pattern).map_err(|error| format!("internal regex: {error}")))
+        .as_ref()
+        .map_err(|message| ArchiveError::new(message.clone()))
+}
+
+fn semver_regex() -> Result<&'static Regex, ArchiveError> {
+    cached_regex(&SEMVER_REGEX, SEMVER_PATTERN)
+}
+
+fn archive_name_regex() -> Result<&'static Regex, ArchiveError> {
+    cached_regex(&ARCHIVE_NAME_REGEX, ARCHIVE_NAME_PATTERN)
+}
+
+fn wrapper_regex() -> Result<&'static Regex, ArchiveError> {
+    cached_regex(&WRAPPER_REGEX, WRAPPER_PATTERN)
+}
+
+fn version_line_regex() -> Result<&'static Regex, ArchiveError> {
+    cached_regex(&VERSION_LINE_REGEX, VERSION_LINE_PATTERN)
 }
 
 /// Resolves a path the way the CLI reports and opens archives.
@@ -369,9 +399,10 @@ fn read_release_json(contents: &Contents, prefix: &str) -> Result<Value, Archive
         ));
     }
     let version = object.get("version");
-    let version_ok = version
-        .and_then(Value::as_str)
-        .is_some_and(|value| compile(SEMVER_PATTERN).is_ok_and(|re| re.is_match(value)));
+    let version_ok = match version.and_then(Value::as_str) {
+        Some(value) => semver_regex()?.is_match(value),
+        None => false,
+    };
     if !version_ok {
         return fail(format!(
             "{name} has an invalid SemVer version: {}",
@@ -390,12 +421,11 @@ fn read_release_json(contents: &Contents, prefix: &str) -> Result<Value, Archive
 
 fn expected_version_from_name(archive: &Path) -> Option<String> {
     let name = archive.file_name()?.to_string_lossy();
-    let pattern = r"^zerodeck-(.+)-linux-[A-Za-z0-9_]+(?:\.managed)?\.tar\.gz$";
-    let re = Regex::new(pattern).ok()?;
+    let re = archive_name_regex().ok()?;
     let captures = re.captures(&name)?;
     let tag = captures.get(1)?.as_str();
     let version = tag.strip_prefix('v')?;
-    let semver = Regex::new(SEMVER_PATTERN).ok()?;
+    let semver = semver_regex().ok()?;
     semver.is_match(version).then(|| version.to_owned())
 }
 
@@ -403,7 +433,7 @@ fn workspace_version() -> Option<String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent()?.parent()?;
     let text = fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    let pattern = Regex::new(r#"^version\s*=\s*"([^"]+)""#).ok()?;
+    let pattern = version_line_regex().ok()?;
     let mut in_workspace = false;
     for line in text.lines() {
         if line.trim() == "[workspace.package]" {
@@ -527,6 +557,21 @@ fn validate_checksums(archive: &Path) -> Result<(), ArchiveError> {
             return fail(format!("malformed checksum line: {}", repr(line)));
         }
         let name = rest.strip_prefix('*').unwrap_or(rest).to_owned();
+        let path = Path::new(&name);
+        if name.is_empty()
+            || path.is_absolute()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return fail(format!(
+                "checksum entry must stay inside the release directory: {}",
+                repr(&name)
+            ));
+        }
         if seen.contains_key(&name) {
             return fail(format!("duplicate checksum entry: {name}"));
         }
@@ -599,7 +644,7 @@ fn validate_manual(
         ));
     }
     let wrapper = top_level.iter().next().cloned().unwrap_or_default();
-    let wrapper_re = compile(r"^zerodeck-.+-linux-[A-Za-z0-9_]+$")?;
+    let wrapper_re = wrapper_regex()?;
     if !wrapper_re.is_match(&wrapper) {
         return fail(format!(
             "unexpected manual archive wrapper directory: {}",
@@ -817,11 +862,34 @@ fn append_raw_traversal_entry(
     builder: &mut tar::Builder<GzEncoder<File>>,
     path: &str,
 ) -> Result<(), ArchiveError> {
+    let bytes = path.as_bytes();
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
     header.set_mode(0o644);
     header.set_size(0);
-    let bytes = path.as_bytes();
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    if bytes.len() > header.as_old().name.len() {
+        let mut long_header = tar::Header::new_gnu();
+        long_header.set_entry_type(tar::EntryType::GNULongName);
+        long_header.set_mode(0o644);
+        long_header.set_size(u64::try_from(bytes.len() + 1).unwrap_or(u64::MAX));
+        long_header.set_mtime(0);
+        long_header.set_uid(0);
+        long_header.set_gid(0);
+        let marker = b"././@LongLink";
+        long_header.as_old_mut().name[..marker.len()].copy_from_slice(marker);
+        long_header.set_cksum();
+        let mut payload = Vec::with_capacity(bytes.len() + 1);
+        payload.extend_from_slice(bytes);
+        payload.push(0);
+        builder
+            .append(&long_header, payload.as_slice())
+            .map_err(|error| {
+                ArchiveError::new(format!("cannot write long name for {path}: {error}"))
+            })?;
+    }
     let slot = &mut header.as_old_mut().name;
     let copy_len = bytes.len().min(slot.len());
     slot[..copy_len].copy_from_slice(&bytes[..copy_len]);
@@ -863,7 +931,7 @@ pub fn mutate(
         };
         Ok(format!("{wrapper}/"))
     };
-    let replacement = HashMap::new();
+    let mut replacement = HashMap::new();
     let drop = BTreeSet::new();
     let extra: Vec<(String, Vec<u8>)> = Vec::new();
     match kind {
@@ -918,7 +986,6 @@ pub fn mutate(
             })?;
             bytes.push(b'\n');
             let name = format!("{prefix}release.json");
-            let mut replacement = replacement;
             replacement.insert(name, bytes);
             copy_members(&mut builder, &contents, &replacement, &drop, &extra)?;
         }
@@ -963,6 +1030,16 @@ pub fn mutate(
             };
             copy_members(&mut builder, &contents, &replacement, &drop, &extra)?;
             append_raw_traversal_entry(&mut builder, &format!("{prefix}../escape"))?;
+        }
+        "parent-long" => {
+            let prefix = if mode == ArchiveMode::Managed {
+                String::new()
+            } else {
+                wrapper_prefix()?
+            };
+            copy_members(&mut builder, &contents, &replacement, &drop, &extra)?;
+            let long_path = format!("{prefix}{}../escape", "segment/".repeat(20));
+            append_raw_traversal_entry(&mut builder, &long_path)?;
         }
         "legacy-docs" => {
             if mode != ArchiveMode::Manual {

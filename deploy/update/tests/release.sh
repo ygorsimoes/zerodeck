@@ -12,10 +12,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 python="${PYTHON:-python3}"
 
 release_tool() {
-    (
-        cd "${repo_root}"
-        cargo run --quiet --locked -p zerodeck-release -- "$@"
-    )
+    cargo run --quiet --locked --manifest-path "${repo_root}/Cargo.toml" \
+        -p zerodeck-release -- "$@"
 }
 
 usage() {

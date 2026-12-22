@@ -77,17 +77,37 @@ impl Builder {
 const RELEASE_JSON: &[u8] =
     b"{\"schema\":1,\"build_id\":\"fixture-build\",\"version\":\"0.1.0\"}\n";
 
+const MANUAL_WRAPPER: &str = "zerodeck-v0.1.0-linux-x86_64";
+const MANUAL_NAME: &str = "zerodeck-v0.1.0-linux-x86_64.tar.gz";
+const MANAGED_NAME: &str = "zerodeck-v0.1.0-linux-x86_64.managed.tar.gz";
+
+fn add_manual_file(
+    builder: &mut Builder,
+    excluded: &[&str],
+    relative: &str,
+    mode: u32,
+    data: &[u8],
+) {
+    if excluded.contains(&relative) {
+        return;
+    }
+    builder.file(&format!("{MANUAL_WRAPPER}/{relative}"), mode, data);
+}
+
 fn manual_archive() -> Vec<u8> {
-    let wrapper = "zerodeck-v0.1.0-linux-x86_64";
+    manual_archive_excluding(&[])
+}
+
+fn manual_archive_excluding(excluded: &[&str]) -> Vec<u8> {
     let mut builder = Builder::new();
-    builder.dir(wrapper, 0o755);
-    builder.dir(&format!("{wrapper}/bin"), 0o755);
-    builder.dir(&format!("{wrapper}/python"), 0o755);
-    builder.dir(&format!("{wrapper}/python/zerodeck_py_host"), 0o755);
-    builder.dir(&format!("{wrapper}/frontend"), 0o755);
-    builder.dir(&format!("{wrapper}/systemd"), 0o755);
-    builder.dir(&format!("{wrapper}/docs"), 0o755);
-    builder.dir(&format!("{wrapper}/docs/guides"), 0o755);
+    builder.dir(MANUAL_WRAPPER, 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/bin"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/python"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/python/zerodeck_py_host"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/frontend"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/systemd"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/docs"), 0o755);
+    builder.dir(&format!("{MANUAL_WRAPPER}/docs/guides"), 0o755);
     for binary in [
         "zerodeckd",
         "zerodeckctl",
@@ -95,51 +115,71 @@ fn manual_archive() -> Vec<u8> {
         "zerodeck-recover",
         "zerodeck",
     ] {
-        builder.file(
-            &format!("{wrapper}/bin/{binary}"),
+        add_manual_file(
+            &mut builder,
+            excluded,
+            &format!("bin/{binary}"),
             0o755,
             b"#!/usr/bin/env bash\nexit 0\n",
         );
     }
-    builder.file(&format!("{wrapper}/install.sh"), 0o755, b"#!/bin/sh\n");
-    builder.file(&format!("{wrapper}/trusted-root.json"), 0o644, b"{}\n");
-    builder.file(&format!("{wrapper}/LICENSE"), 0o644, b"MIT\n");
-    builder.file(&format!("{wrapper}/README.md"), 0o644, b"# fixture\n");
-    builder.file(&format!("{wrapper}/docs/RELEASE.md"), 0o644, b"# release\n");
-    builder.file(&format!("{wrapper}/docs/README.md"), 0o644, b"# docs\n");
-    builder.file(
-        &format!("{wrapper}/docs/guides/steamdeck.md"),
+    add_manual_file(&mut builder, excluded, "install.sh", 0o755, b"#!/bin/sh\n");
+    add_manual_file(&mut builder, excluded, "trusted-root.json", 0o644, b"{}\n");
+    add_manual_file(&mut builder, excluded, "LICENSE", 0o644, b"MIT\n");
+    add_manual_file(&mut builder, excluded, "README.md", 0o644, b"# fixture\n");
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "docs/RELEASE.md",
+        0o644,
+        b"# release\n",
+    );
+    add_manual_file(&mut builder, excluded, "docs/README.md", 0o644, b"# docs\n");
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "docs/guides/steamdeck.md",
         0o644,
         b"# steam deck\n",
     );
-    builder.file(
-        &format!("{wrapper}/docs/PERFORMANCE.md"),
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "docs/PERFORMANCE.md",
         0o644,
         b"# performance\n",
     );
-    builder.file(
-        &format!("{wrapper}/ZeroDeck-Install.desktop"),
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "ZeroDeck-Install.desktop",
         0o644,
         b"[Desktop Entry]\n",
     );
-    builder.file(
-        &format!("{wrapper}/python/zerodeck_py_host/__init__.py"),
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "python/zerodeck_py_host/__init__.py",
         0o644,
         b"# fixture\n",
     );
-    builder.file(
-        &format!("{wrapper}/frontend/index.js"),
+    add_manual_file(
+        &mut builder,
+        excluded,
+        "frontend/index.js",
         0o644,
         b"export default {};\n",
     );
     for unit in REQUIRED_UNITS {
-        builder.file(
-            &format!("{wrapper}/systemd/{unit}"),
+        add_manual_file(
+            &mut builder,
+            excluded,
+            &format!("systemd/{unit}"),
             0o644,
             b"[Unit]\nDescription=fixture\n",
         );
     }
-    builder.file(&format!("{wrapper}/release.json"), 0o644, RELEASE_JSON);
+    add_manual_file(&mut builder, excluded, "release.json", 0o644, RELEASE_JSON);
     builder.finish()
 }
 
@@ -173,14 +213,19 @@ fn write_sums(directory: &Path, names: &[&str]) {
 }
 
 fn write_pair(root: &Path) -> (PathBuf, PathBuf) {
-    let manual_name = "zerodeck-v0.1.0-linux-x86_64.tar.gz";
-    let managed_name = "zerodeck-v0.1.0-linux-x86_64.managed.tar.gz";
-    let manual = root.join(manual_name);
-    let managed = root.join(managed_name);
+    let manual = root.join(MANUAL_NAME);
+    let managed = root.join(MANAGED_NAME);
     fs::write(&manual, manual_archive()).expect("write manual");
     fs::write(&managed, managed_archive()).expect("write managed");
-    write_sums(root, &[manual_name, managed_name]);
+    write_sums(root, &[MANUAL_NAME, MANAGED_NAME]);
     (manual, managed)
+}
+
+fn write_archive(directory: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    fs::create_dir_all(directory).expect("create archive directory");
+    let path = directory.join(name);
+    fs::write(&path, bytes).expect("write archive");
+    path
 }
 
 fn binary() -> &'static str {
@@ -266,6 +311,24 @@ fn rejects_invalid_archive_mutations() {
             "parent-traversing archive path",
         ),
         (
+            "parent-long",
+            ArchiveMode::Managed,
+            &managed,
+            "parent-traversing archive path",
+        ),
+        (
+            "mixed-wrapper",
+            ArchiveMode::Managed,
+            &managed,
+            "managed archive must contain exactly",
+        ),
+        (
+            "mixed-wrapper",
+            ArchiveMode::Manual,
+            &manual,
+            "manual archive must contain exactly one wrapper directory",
+        ),
+        (
             "missing-release",
             ArchiveMode::Manual,
             &manual,
@@ -344,4 +407,161 @@ fn legacy_docs_manual_archive_still_validates() {
         archive::validate(&destination, ArchiveMode::Manual, true).expect("legacy current"),
         ("0.1.0".to_owned(), "fixture-build".to_owned())
     );
+
+    let managed_destination = temp.path().join("legacy-managed").join(MANAGED_NAME);
+    let error = archive::mutate(
+        &manual,
+        &managed_destination,
+        "legacy-docs",
+        ArchiveMode::Managed,
+    )
+    .expect_err("legacy docs are manual-only");
+    assert!(
+        error
+            .to_string()
+            .contains("legacy docs only make sense for a manual archive"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_missing_malformed_and_tampered_checksums() {
+    let temp = Temp::new("checksums");
+
+    let missing_dir = temp.path().join("missing");
+    let missing = write_archive(&missing_dir, MANUAL_NAME, &manual_archive());
+    let error =
+        archive::validate(&missing, ArchiveMode::Manual, false).expect_err("missing checksums");
+    assert!(
+        error.to_string().contains("missing checksum manifest"),
+        "{error}"
+    );
+
+    let malformed_dir = temp.path().join("malformed");
+    let malformed = write_archive(&malformed_dir, MANUAL_NAME, &manual_archive());
+    fs::write(
+        malformed_dir.join("SHA256SUMS.txt"),
+        "not a checksum line\n",
+    )
+    .expect("write malformed sums");
+    let error =
+        archive::validate(&malformed, ArchiveMode::Manual, false).expect_err("malformed sums");
+    assert!(
+        error.to_string().contains("malformed checksum line"),
+        "{error}"
+    );
+
+    let tampered_dir = temp.path().join("tampered");
+    let tampered = write_archive(&tampered_dir, MANUAL_NAME, &manual_archive());
+    write_sums(&tampered_dir, &[MANUAL_NAME]);
+    let sums = fs::read_to_string(tampered_dir.join("SHA256SUMS.txt")).expect("read sums");
+    let (_, name) = sums.split_once("  ").expect("checksum separator");
+    fs::write(
+        tampered_dir.join("SHA256SUMS.txt"),
+        format!("{}  {}", "0".repeat(64), name),
+    )
+    .expect("write tampered sums");
+    let error = archive::validate(&tampered, ArchiveMode::Manual, false).expect_err("tampered sum");
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+}
+
+#[test]
+fn rejects_checksum_entries_outside_the_release_directory() {
+    let temp = Temp::new("checksum-paths");
+    let archive = manual_archive();
+    for (label, bad_name) in [("parent", "../outside"), ("absolute", "/etc/passwd")] {
+        let directory = temp.path().join(label);
+        let path = write_archive(&directory, MANUAL_NAME, &archive);
+        let digest = sha256(fs::read(&path).expect("read").as_slice());
+        fs::write(
+            directory.join("SHA256SUMS.txt"),
+            format!("{digest}  {MANUAL_NAME}\n{}  {bad_name}\n", "0".repeat(64)),
+        )
+        .expect("write hostile sums");
+        let error = archive::validate(&path, ArchiveMode::Manual, false).expect_err(label);
+        assert!(
+            error
+                .to_string()
+                .contains("checksum entry must stay inside the release directory"),
+            "{label}: {error}"
+        );
+    }
+}
+
+#[test]
+fn current_manual_requires_the_docs_map() {
+    let temp = Temp::new("current-docs");
+    let directory = temp.path().join("without-readme");
+    let archive = write_archive(
+        &directory,
+        MANUAL_NAME,
+        &manual_archive_excluding(&["docs/README.md"]),
+    );
+    write_sums(&directory, &[MANUAL_NAME]);
+    assert_eq!(
+        archive::validate(&archive, ArchiveMode::Manual, false).expect("legacy validation"),
+        ("0.1.0".to_owned(), "fixture-build".to_owned())
+    );
+    let error = archive::validate(&archive, ArchiveMode::Manual, true)
+        .expect_err("--current requires docs/README.md");
+    assert!(
+        error
+            .to_string()
+            .contains("missing required file: zerodeck-v0.1.0-linux-x86_64/docs/README.md"),
+        "{error}"
+    );
+}
+
+#[test]
+fn cli_archive_identity_and_mutate_commands() {
+    let temp = Temp::new("cli");
+    let (manual, managed) = write_pair(temp.path());
+
+    let identity = Command::new(binary())
+        .args([
+            "archive",
+            "identity",
+            manual.to_str().expect("manual path"),
+            "manual",
+        ])
+        .output()
+        .expect("run archive identity");
+    assert!(
+        identity.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&identity.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&identity.stdout),
+        "0.1.0\nfixture-build\n"
+    );
+
+    let destination = temp.path().join("mutated").join(MANAGED_NAME);
+    let mutate = Command::new(binary())
+        .args([
+            "archive",
+            "mutate",
+            managed.to_str().expect("managed path"),
+            destination.to_str().expect("destination path"),
+            "missing-release",
+            "managed",
+        ])
+        .output()
+        .expect("run archive mutate");
+    assert!(
+        mutate.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mutate.stderr)
+    );
+    let invalid = Command::new(binary())
+        .args([
+            "archive",
+            "validate",
+            destination.to_str().expect("destination path"),
+            "managed",
+        ])
+        .output()
+        .expect("run archive validate");
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("release archive invalid:"));
 }

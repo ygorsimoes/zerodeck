@@ -56,7 +56,7 @@ impl Matcher {
         let without_fences = self.fenced.replace_all(text, "");
         let without_comments = self.comment.replace_all(&without_fences, "");
         self.inline_code
-            .replace_all(&without_comments, "" as &str)
+            .replace_all(&without_comments, "")
             .into_owned()
     }
 
@@ -177,7 +177,7 @@ pub fn check(root: &Path, required: &[String]) -> io::Result<CheckReport> {
                         .map_or_else(|| root.clone(), Path::to_path_buf)
                         .join(&target)
                 };
-                normalize_lexical(&joined)
+                resolve_link_path(&joined)
             };
             if !destination.exists() {
                 failures.push(format!("broken link: {}:{line}: {raw}", source.display()));
@@ -306,6 +306,13 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Resolves a link destination like Python's `Path.resolve()`: existing paths resolve symlinks
+/// before collapsing `..`, while missing paths fall back to lexical normalization.
+fn resolve_link_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| normalize_lexical(path))
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

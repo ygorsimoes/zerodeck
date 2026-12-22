@@ -103,6 +103,17 @@ export class UnsupportedFeatureError extends Error {
   }
 }
 
+/** Raised when a plugin calls into an API surface after its activation was unloaded or disposed. */
+export class PluginUnavailableError extends Error {
+  readonly pluginName: string;
+
+  constructor(pluginName: string) {
+    super(`[ZeroDeck] plugin "${pluginName}" is not loaded`);
+    this.name = 'PluginUnavailableError';
+    this.pluginName = pluginName;
+  }
+}
+
 interface ToastStore {
   toasts: ToastNotification[];
   listeners: Set<(toasts: ToastNotification[]) => void>;
@@ -538,6 +549,7 @@ interface StableApiActivation {
 }
 
 interface StableApiState {
+  pluginName: string;
   requestedVersion: number;
   /** Set once a module calls `connect`; cached reactivations then rebind the same facade. */
   usesDeckyApi: boolean;
@@ -576,6 +588,10 @@ function disposeActivationBinding(activation: StableApiActivation): void {
   binding.connection.dispose();
 }
 
+function unavailable(pluginName: string): Promise<never> {
+  return Promise.reject(new PluginUnavailableError(pluginName));
+}
+
 /**
  * Stable facade returned to a plugin module. The module may capture it during evaluation once;
  * each activation points it at a fresh listener map and the current router via `activation`.
@@ -595,7 +611,7 @@ function createStableApiFacade(state: StableApiState): DeckyApi {
           opener = (...args: never[]) => {
             const current = state.activation;
             const target = current?.binding?.connection.api;
-            if (!target) return Promise.reject(new UnsupportedFeatureError('openFilePicker'));
+            if (!target) return unavailable(state.pluginName);
             const open = target.openFilePicker.bind(target) as (
               ...pickerArgs: unknown[]
             ) => Promise<FilePickerResult>;
@@ -606,14 +622,26 @@ function createStableApiFacade(state: StableApiState): DeckyApi {
         return opener;
       }
       const value = api ? (Reflect.get(api, property, api) as unknown) : undefined;
-      if (!api || typeof value !== 'function') {
+      if (typeof value !== 'function') {
         return value;
       }
       let wrapper = methods.get(property);
       if (!wrapper) {
         wrapper = (...args: never[]) => {
           const target = state.activation?.binding?.connection.api;
-          if (!target) return undefined;
+          if (!target) {
+            if (property === 'callable') {
+              return (..._lateArgs: unknown[]) => unavailable(state.pluginName);
+            }
+            if (
+              property === 'call' ||
+              property === 'executeInTab' ||
+              property === 'fetchNoCors'
+            ) {
+              return unavailable(state.pluginName);
+            }
+            return undefined;
+          }
           const method = Reflect.get(target, property, target) as unknown;
           if (typeof method !== 'function') return method;
           return (method as (...methodArgs: unknown[]) => unknown).apply(target, args);
@@ -629,6 +657,7 @@ function stableApiState(pluginName: string): StableApiState {
   let state = pluginApiStates.get(pluginName);
   if (!state) {
     state = {
+      pluginName,
       requestedVersion: 2,
       usesDeckyApi: false,
       managedByLoader: false,

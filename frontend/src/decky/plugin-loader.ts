@@ -256,24 +256,19 @@ export class PluginLoader {
     for (const summary of summaries) {
       if (!isLoadable(summary)) {
         // `unload` also invalidates an in-flight import so stale plugin code never evaluates;
-        // entering safe mode therefore dismounts every plugin already loaded on this page.
+        // entering safe mode or disabling a plugin dismounts it and clears its stale load error.
         this.unload(summary.name);
+        if (this.errors.delete(summary.name)) {
+          this.snapshotDirty = true;
+        }
       }
     }
     for (const name of previousNames) {
       if (!desired.has(name)) {
         this.unload(name);
-      }
-    }
-    for (const name of [...this.errors.keys()]) {
-      if (!desired.has(name)) {
-        this.errors.delete(name);
-        this.snapshotDirty = true;
-      }
-    }
-    for (const name of [...this.loaded.keys()]) {
-      if (!desired.has(name)) {
-        this.unload(name);
+        if (this.errors.delete(name)) {
+          this.snapshotDirty = true;
+        }
       }
     }
 

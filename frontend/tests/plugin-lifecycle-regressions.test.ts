@@ -319,6 +319,116 @@ test('disposing the loader releases listeners from a pending connection', async 
   assert.equal(router.listenerCount('loader/plugin_event'), 0);
 });
 
+test('a failed import error is cleared when the plugin is disabled or blocked by safe mode', async () => {
+  const router = new FakeRouter();
+  const origin = 'http://127.0.0.1:1337';
+  installDeckyApi((version, pluginName) =>
+    createLoaderApi(router, pluginName, { origin, getToken: () => 'tok' }, version),
+  );
+  let fail = true;
+  const loader = new PluginLoader({
+    origin,
+    router,
+    getToken: () => 'tok',
+    importModule: async () => {
+      if (fail) throw new Error('boom');
+      return { default: () => ({ content: 'ok' }) };
+    },
+  });
+
+  await loader.sync([summary({ name: 'Broken' })]);
+  const initialError = loader.loadErrors();
+  assert.equal(initialError.length, 1);
+  assert.equal(initialError[0]?.name, 'Broken');
+  assert.match(initialError[0]?.error ?? '', /boom/);
+
+  await loader.sync([summary({ name: 'Broken', disabled: true })]);
+  assert.deepEqual(loader.loadErrors(), [], 'disabled plugin should not keep a stale load error');
+
+  fail = false;
+  await loader.sync([summary({ name: 'Broken' })]);
+  assert.equal(loader.plugins()[0]?.name, 'Broken');
+
+  fail = true;
+  await loader.sync([summary({ name: 'Broken', version: '2.0.0' })]);
+  const reloadedError = loader.loadErrors();
+  assert.equal(reloadedError.length, 1);
+  assert.equal(reloadedError[0]?.name, 'Broken');
+  assert.match(reloadedError[0]?.error ?? '', /boom/);
+
+  await loader.sync([summary({ name: 'Broken', version: '2.0.0', loadable: false })]);
+  assert.deepEqual(
+    loader.loadErrors(),
+    [],
+    'safe-mode/non-loadable plugin should not keep a stale load error',
+  );
+});
+
+test('a disposed or unloaded Decky API facade rejects async methods consistently', async () => {
+  const router = new FakeRouter();
+  const origin = 'http://127.0.0.1:1337';
+  const { PluginUnavailableError } = await import('../src/decky/api.ts');
+  installDeckyApi((version, pluginName) =>
+    createLoaderApi(router, pluginName, { origin, getToken: () => 'tok' }, version),
+  );
+  let captured:
+    | {
+        call: (route: string) => Promise<unknown>;
+        callable: (route: string) => (...args: unknown[]) => Promise<unknown>;
+        openFilePicker: (...args: unknown[]) => Promise<unknown>;
+      }
+    | undefined;
+
+  const loader = new PluginLoader({
+    origin,
+    router,
+    getToken: () => 'tok',
+    importModule: async () => {
+      const api = deckyApiBridge()?.connect(2, 'Gone');
+      assert.ok(api);
+      captured = {
+        call: api.call.bind(api),
+        callable: api.callable.bind(api),
+        openFilePicker: api.openFilePicker.bind(api),
+      };
+      return { default: () => ({ content: 'ok' }) };
+    },
+  });
+
+  await loader.sync([summary({ name: 'Gone' })]);
+  assert.ok(captured);
+  const capturedApi = captured;
+  loader.unload('Gone');
+
+  await assert.rejects(
+    () => capturedApi.call('ping'),
+    (error: unknown) => {
+      assert.ok(error instanceof PluginUnavailableError);
+      assert.equal((error as Error).name, 'PluginUnavailableError');
+      assert.match((error as Error).message, /plugin "Gone" is not loaded/);
+      return true;
+    },
+  );
+
+  const late = capturedApi.callable('ping');
+  await assert.rejects(
+    () => late(),
+    (error: unknown) => {
+      assert.ok(error instanceof PluginUnavailableError);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => capturedApi.openFilePicker(0, '/home/deck', true),
+    (error: unknown) => {
+      assert.ok(error instanceof PluginUnavailableError);
+      assert.match((error as Error).message, /plugin "Gone" is not loaded/);
+      return true;
+    },
+  );
+});
+
 test('unload cancels its unpublished picker without touching another owner', async () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://127.0.0.1/',

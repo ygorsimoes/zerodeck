@@ -7,38 +7,41 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use zerodeck_tui::model::{Action, DoctorReport, Load, QamStatus, Status};
-use zerodeck_tui::run::Backend;
+use zerodeck_tui::run::{Backend, LoadSender, LoadTargets, LoadUpdate};
 use zerodeck_tui::{App, Theme};
 
 const DEFAULT_CONTROLLER: &str = "/home/.zerodeck/bin/zerodeckctl";
 const DEFAULT_ROOT: &str = "/home/.zerodeck";
+/// Upper bound for automatic dashboard reads (`status`, `doctor`, `logs`).
+const DASHBOARD_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "zerodeck", version, about = "ZeroDeck plugin loader")]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
-    /// Print machine-readable JSON where the command supports it.
+    /// Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`).
     #[arg(long, global = true)]
     json: bool,
-    /// Suppress human-oriented status lines.
+    /// Suppress human-oriented status lines; JSON output is preserved.
     #[arg(long, global = true)]
     quiet: bool,
     /// Disable color in delegated output.
     #[arg(long, global = true)]
     no_color: bool,
-    /// Verify without changing anything.
+    /// Verify only (supported by `update`, `upgrade` and `repair`).
     #[arg(long, global = true)]
     check: bool,
     /// Assume yes for confirmations.
     #[arg(long, global = true)]
     yes: bool,
-    /// Stay offline (no catalog or release download).
+    /// Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`).
     #[arg(long, global = true)]
     offline: bool,
     /// Root-owned update root.
@@ -65,10 +68,13 @@ enum CommandKind {
     Restart,
     /// Reset CEF safe mode using the local daemon.
     ResetCef,
-    /// Check the signed catalog without staging an update.
+    /// Check the signed catalog without staging an update (advisory/read-only).
     Update {
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["stable", "beta", "testing"]))]
         channel: Option<String>,
+        /// Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory.
+        #[arg(long)]
+        check_only: bool,
     },
     /// Activate the staged update.
     Upgrade {
@@ -361,7 +367,10 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 args.push("--json".to_owned());
             }
         }
-        CommandKind::Update { channel } => {
+        CommandKind::Update {
+            channel,
+            check_only: _,
+        } => {
             // Public `update` is advisory only; `upgrade` performs the one-shot update.
             args.push("update".to_owned());
             args.push("--check-only".to_owned());
@@ -371,6 +380,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if cli.json {
                 args.push("--json".to_owned());
+            }
+            if cli.quiet {
+                args.push("--quiet".to_owned());
             }
             if let Some(channel) = channel {
                 args.extend(["--channel".to_owned(), channel.clone()]);
@@ -385,6 +397,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ]);
                 if cli.json {
                     args.push("--json".to_owned());
+                }
+                if cli.quiet {
+                    args.push("--quiet".to_owned());
                 }
             } else {
                 args.extend([
@@ -593,7 +608,59 @@ fn command_failure(output: &std::process::Output) -> String {
     detail.chars().take(500).collect()
 }
 
-#[derive(Debug)]
+fn run_bounded_command(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot run command: {error}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {} ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for command: {error}"));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[derive(Debug, Clone)]
 struct ControllerBackend {
     controller: PathBuf,
     root: PathBuf,
@@ -612,12 +679,7 @@ impl ControllerBackend {
     }
 
     fn read_output(&self, args: &[&str]) -> Result<String, String> {
-        let output = self
-            .base_command(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+        let output = run_bounded_command(self.base_command(args), DASHBOARD_QUERY_TIMEOUT)
             .map_err(|error| format!("cannot run {}: {error}", self.controller.display()))?;
         if !output.status.success() {
             return Err(command_failure(&output));
@@ -633,13 +695,10 @@ impl ControllerBackend {
     }
 
     fn load_doctor(&self) -> Load<DoctorReport> {
-        let output = match self
-            .base_command(&["doctor", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-        {
+        let output = match run_bounded_command(
+            self.base_command(&["doctor", "--json"]),
+            DASHBOARD_QUERY_TIMEOUT,
+        ) {
             Ok(output) => output,
             Err(error) => {
                 return Load::Failed(format!("cannot run {}: {error}", self.controller.display()));
@@ -708,6 +767,34 @@ impl Backend for ControllerBackend {
         app.set_status(self.load_status());
         app.set_doctor(self.load_doctor());
         app.set_logs(self.load_logs());
+    }
+
+    fn start_load(&mut self, generation: u64, targets: LoadTargets, updates: LoadSender) -> bool {
+        if targets.status {
+            let backend = self.clone();
+            let updates = updates.clone();
+            let _ = std::thread::spawn(move || {
+                let load = Box::new(backend.load_status());
+                let _ = updates.send(LoadUpdate::Status { generation, load });
+            });
+        }
+        if targets.doctor {
+            let backend = self.clone();
+            let updates = updates.clone();
+            let _ = std::thread::spawn(move || {
+                let load = backend.load_doctor();
+                let _ = updates.send(LoadUpdate::Doctor { generation, load });
+            });
+        }
+        if targets.logs {
+            let backend = self.clone();
+            let updates = updates.clone();
+            let _ = std::thread::spawn(move || {
+                let load = backend.load_logs();
+                let _ = updates.send(LoadUpdate::Logs { generation, load });
+            });
+        }
+        true
     }
 
     fn load_qam(&mut self) -> Load<QamStatus> {

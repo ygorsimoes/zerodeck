@@ -88,6 +88,9 @@ enum Command {
         /// Print one JSON object instead of human text.
         #[arg(long)]
         json: bool,
+        /// Suppress human-oriented text; `--json` output is still emitted.
+        #[arg(long)]
+        quiet: bool,
         /// Stage and activate the selected release in one command (no-op when already current).
         #[arg(long, conflicts_with = "check_only")]
         apply: bool,
@@ -603,6 +606,7 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
             read_only,
             offline,
             json,
+            quiet,
             apply,
             start,
         } => {
@@ -615,23 +619,37 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
                 json,
                 apply,
                 start,
-                false,
+                quiet,
                 false,
             )
-            .await
-            .map(|_| ());
+            .await;
+            if check_only
+                && json
+                && let Err(failure) = &result
+                && !failure.json_reported
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "kind": "error",
+                        "channel": channel.as_deref(),
+                        "available": serde_json::Value::Null,
+                        "error": failure.error.to_string(),
+                    })
+                );
+            }
             // The panel reads the last check; keep the command result authoritative and only record
             // a coarse catalog failure. An invalid channel name or a local problem such as a held
             // maintenance lock leaves the previous snapshot untouched.
             if check_only
                 && !read_only
-                && let Err(error) = &result
+                && let Err(failure) = &result
                 && let Some(channel) = Channel::parse(channel.as_deref().unwrap_or("stable"))
             {
-                record_failure_best_effort(&cli.root, channel, error);
+                record_failure_best_effort(&cli.root, channel, &failure.error);
                 zerodeck_updater::public_status::refresh_from_root(&cli.root);
             }
-            result
+            result.map(|_| ()).map_err(UpdateError::from)
         }
         Command::Upgrade { start, channel } => {
             run_upgrade(&cli.root, start, channel.as_deref()).await
@@ -893,6 +911,27 @@ async fn run(cli: Cli) -> Result<(), UpdateError> {
     }
 }
 
+#[derive(Debug)]
+struct UpdateRunFailure {
+    error: UpdateError,
+    json_reported: bool,
+}
+
+impl From<UpdateError> for UpdateRunFailure {
+    fn from(error: UpdateError) -> Self {
+        Self {
+            error,
+            json_reported: false,
+        }
+    }
+}
+
+impl From<UpdateRunFailure> for UpdateError {
+    fn from(failure: UpdateRunFailure) -> Self {
+        failure.error
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
@@ -909,7 +948,7 @@ async fn run_update(
     start: bool,
     quiet: bool,
     allow_downgrade: bool,
-) -> Result<Option<GenerationId>, UpdateError> {
+) -> Result<Option<GenerationId>, UpdateRunFailure> {
     if !read_only {
         fs::create_dir_all(root).map_err(|source| UpdateError::Io {
             path: root.to_path_buf(),
@@ -951,7 +990,7 @@ async fn run_update(
             }
             return Ok(None);
         }
-        return Err(UpdateError::PinnedSelection);
+        return Err(UpdateError::PinnedSelection.into());
     }
     let channel = resolve_channel(channel, &persisted)?;
     if let Some(preview) = &persisted.preview {
@@ -993,18 +1032,21 @@ async fn run_update(
                         })?;
                     }
                     // Surface the failure in both text and JSON modes with the same non-zero exit.
-                    return Err(error);
+                    return Err(UpdateRunFailure {
+                        error,
+                        json_reported: json,
+                    });
                 }
             }
             return Ok(None);
         }
-        return Err(UpdateError::PreviewActive);
+        return Err(UpdateError::PreviewActive.into());
     }
     if offline {
         if !check_only {
-            return Err(UpdateError::InstallRejected(
-                "--offline requires --check-only".to_owned(),
-            ));
+            return Err(
+                UpdateError::InstallRejected("--offline requires --check-only".to_owned()).into(),
+            );
         }
         match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
             Ok(Some(release)) => {
@@ -1039,7 +1081,10 @@ async fn run_update(
                     })?;
                 }
                 // Surface the failure in both text and JSON modes with the same non-zero exit.
-                return Err(error);
+                return Err(UpdateRunFailure {
+                    error,
+                    json_reported: json,
+                });
             }
         }
         return Ok(None);

@@ -318,6 +318,30 @@ function DiagnosticExport(props: Props & { exportName: string }): ReactNode {
   );
 }
 
+/** Known Steam module exports that are intentionally unresolved in this clean-room build. */
+const KNOWN_STEAM_MODULE_EXPORTS = new Set([
+  'Router',
+  'SteamClient',
+  'SteamUIStore',
+  'FocusNavController',
+  'GamepadUI',
+  'MainMenu',
+  'QuickAccessMenu',
+]);
+
+/**
+ * Returns a callable diagnostic placeholder instead of a Steam symbol. The plugin keeps loading,
+ * and an attempt to use the unresolved export fails with an explicit message.
+ */
+function unavailableDflFinder(feature: string): () => never {
+  return () => {
+    throw new Error(
+      `[ZeroDeck] DFL.${feature} is not implemented by this clean-room runtime; ` +
+        'the plugin must be reported in the strict harness.',
+    );
+  };
+}
+
 const dflBase: Record<string, unknown> = {
   ButtonItem,
   ConfirmModal,
@@ -347,21 +371,38 @@ const dflBase: Record<string, unknown> = {
     new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
   showModal,
   useQuickAccessVisible,
-  findModule: () => undefined,
-  findModuleByExport: () => undefined,
-  findModuleExport: () => undefined,
-  findModuleChild: () => undefined,
+  findModule: () => unavailableDflFinder('findModule'),
+  findModuleByExport: (name: unknown) =>
+    typeof name === 'string' && KNOWN_STEAM_MODULE_EXPORTS.has(name)
+      ? unavailableDflFinder(`findModuleByExport(${name})`)
+      : undefined,
+  findModuleExport: () => unavailableDflFinder('findModuleExport'),
+  findModuleChild: () => unavailableDflFinder('findModuleChild'),
   findAllModules: () => [],
-  findScope: () => undefined,
-  findVar: () => undefined,
+  findScope: () => unavailableDflFinder('findScope'),
+  findVar: () => unavailableDflFinder('findVar'),
   createModuleMapping: () => new Map(),
   createScopeMapping: () => new Map(),
   createVarMapping: () => new Map(),
 };
 
-/** Whether an export is implemented here or resolves to the diagnostic fallback. */
+/** Stubs retained for module compatibility but not implemented by this runtime. */
+const UNIMPLEMENTED_DFL_EXPORTS = new Set([
+  'findModule',
+  'findModuleByExport',
+  'findModuleExport',
+  'findModuleChild',
+  'findAllModules',
+  'findScope',
+  'findVar',
+  'createModuleMapping',
+  'createScopeMapping',
+  'createVarMapping',
+]);
+
+/** Whether an export is implemented here (not a diagnostic fallback or unresolved stub). */
 export function isKnownDflExport(name: string): boolean {
-  return Object.hasOwn(dflBase, name);
+  return Object.hasOwn(dflBase, name) && !UNIMPLEMENTED_DFL_EXPORTS.has(name);
 }
 
 /**

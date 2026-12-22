@@ -1637,10 +1637,37 @@ async fn safe_mode_lists_plugins_without_running_them() {
 // daemon serves over WebSocket. The probe reports how many ESM imports, legacy fetches, factories
 // and dismounts happened, so the tests assert the daemon -> wire -> loader contract rather than a
 // single field name.
+//
+// The probe imports frontend source files directly, so bare package imports like `react` must
+// resolve even when `frontend/node_modules` is absent (the `rust` CI job does not install pnpm).
+// Register a hook that serves minimal stubs for those packages; the loader code paths exercised
+// here never execute React, they only need the module graph to load.
 const LOADER_PROBE: &str = r#"
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { registerHooks } from 'node:module';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'react' || specifier === 'react/jsx-runtime' || specifier === 'react-dom') {
+      return { url: 'zerodeck-test:stub:' + specifier, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith('zerodeck-test:stub:')) {
+      const name = url.slice('zerodeck-test:stub:'.length);
+      const source = name === 'react/jsx-runtime'
+        ? "export const jsx=(t,p)=>({type:t,props:p});export const jsxs=jsx;export const Fragment='fragment';"
+        : name === 'react-dom'
+        ? "export const createPortal=(n)=>n;export default {};"
+        : "export const useState=(v)=>[typeof v==='function'?v():v,()=>{}];export const useEffect=()=>{};export const useRef=(v)=>({current:v});export const useCallback=(f)=>f;export const useMemo=(f)=>f();export const createElement=(t,p,...c)=>({type:t,props:{...p,children:c}});export const Component=class Component{constructor(p){this.props=p;this.state={};}setState(s){this.state={...this.state,...(typeof s==='function'?s(this.state):s)};}};export default {useState,useEffect,useRef,useCallback,useMemo,createElement,Component};";
+      return { format: 'module', source, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
 
 const config = JSON.parse(await readFile('/dev/stdin', 'utf8'));
 const root = process.cwd();

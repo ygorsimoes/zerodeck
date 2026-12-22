@@ -98,7 +98,7 @@ const fn wire_plugin_state(state: HostPluginState) -> PluginState {
     }
 }
 
-fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
+pub(crate) fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
     PluginSummary {
         name: plugin.name.clone(),
         version: plugin.version.clone(),
@@ -112,7 +112,7 @@ fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
     }
 }
 
-fn static_plugin_summary_dto(
+pub(crate) fn static_plugin_summary(
     plugin: &zerodeck_core::DiscoveredPlugin,
     safe_mode: bool,
 ) -> PluginSummary {
@@ -138,13 +138,47 @@ pub(crate) fn serialize_plugin_summaries(plugins: &[CorePluginSummary]) -> Value
     serde_json::to_value(summaries).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
+pub(crate) fn plugins_changed_event(
+    revision: u64,
+    summaries: &[CorePluginSummary],
+) -> WsServerMessage {
+    WsServerMessage::Event {
+        event: "loader/plugins_changed".to_owned(),
+        args: vec![
+            serialize_plugin_summaries(summaries),
+            json!({ "revision": revision }),
+        ],
+    }
+}
+
+pub(crate) fn plugins_changed_event_from_snapshot(
+    revision: u64,
+    plugins: &[PluginSummary],
+    resync: bool,
+    skipped: u64,
+) -> WsServerMessage {
+    let mut meta = serde_json::Map::new();
+    meta.insert("revision".to_owned(), json!(revision));
+    if resync {
+        meta.insert("resync".to_owned(), json!(true));
+        meta.insert("skipped".to_owned(), json!(skipped));
+    }
+    WsServerMessage::Event {
+        event: "loader/plugins_changed".to_owned(),
+        args: vec![
+            serde_json::to_value(plugins).unwrap_or_else(|_| Value::Array(Vec::new())),
+            Value::Object(meta),
+        ],
+    }
+}
+
 fn serialize_plugins_list(state: &AppState) -> Value {
     match state.backend() {
         PluginBackend::Static(plugins) => {
             let safe_mode = state.config().safe_mode;
             let summaries: Vec<PluginSummary> = plugins
                 .iter()
-                .map(|plugin| static_plugin_summary_dto(plugin, safe_mode))
+                .map(|plugin| static_plugin_summary(plugin, safe_mode))
                 .collect();
             serde_json::to_value(summaries).unwrap_or_else(|_| Value::Array(Vec::new()))
         }
@@ -504,7 +538,7 @@ mod tests {
     use zerodeck_plugin_host::HostError;
     use zerodeck_protocol::{PluginLoadType, PluginManifest, PluginState, WsServerMessage};
 
-    use super::{is_replay_safe, reply, reply_done, static_plugin_summary_dto};
+    use super::{is_replay_safe, reply, reply_done, static_plugin_summary};
 
     #[test]
     fn replay_safety_is_an_explicit_read_only_allowlist() {
@@ -557,7 +591,7 @@ mod tests {
             backend: None,
             revision: Some("rev-1".to_owned()),
         };
-        let summary = static_plugin_summary_dto(&plugin, false);
+        let summary = static_plugin_summary(&plugin, false);
         assert!(summary.loadable);
         assert_eq!(summary.state, PluginState::Stopped);
         assert_ne!(summary.state, PluginState::Running);

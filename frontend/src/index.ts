@@ -392,12 +392,22 @@ function start(): void {
     let inventoryChain: Promise<void> = Promise.resolve();
     let refreshQueued = false;
     let refreshPending = false;
+    let lastInventoryRevision = -1;
 
-    function applyInventory(read: () => Promise<unknown>): Promise<void> {
+    function revisionFromMeta(meta: unknown): number | undefined {
+      if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined;
+      const revision = (meta as { revision?: unknown }).revision;
+      return typeof revision === 'number' && Number.isFinite(revision) ? revision : undefined;
+    }
+
+    function applyInventory(read: () => Promise<unknown>, revision?: number): Promise<void> {
       inventoryChain = inventoryChain
         .then(async () => {
+          if (revision !== undefined && revision <= lastInventoryRevision) return;
           const plugins = parsePluginSummaries(await read());
           if (stopped) return;
+          if (revision !== undefined && revision <= lastInventoryRevision) return;
+          if (revision !== undefined) lastInventoryRevision = revision;
           void loader.applyInventory(plugins);
         })
         .catch((err: unknown) => {
@@ -423,8 +433,17 @@ function start(): void {
       });
     }
 
-    router.addEventListener('loader/plugins_changed', (plugins) => {
-      applyInventory(async () => plugins);
+    router.addEventListener('loader/plugins_changed', (...args: unknown[]) => {
+      const revision = revisionFromMeta(args[1]);
+      applyInventory(async () => args[0], revision);
+    });
+    router.addEventListener('zerodeck/resync', (...args: unknown[]) => {
+      const payload = args[0];
+      if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return;
+      const record = payload as { revision?: unknown; plugins?: unknown };
+      const revision = revisionFromMeta(record);
+      if (revision === undefined || !('plugins' in record)) return;
+      applyInventory(async () => record.plugins, revision);
     });
     const reloadTarget = (payload: unknown): string | undefined => {
       if (typeof payload !== 'object' || payload === null || Array.isArray(payload))

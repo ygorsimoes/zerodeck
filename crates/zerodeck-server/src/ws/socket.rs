@@ -17,30 +17,31 @@ use zerodeck_protocol::{WsCallPayload, WsClientMessage, WsServerMessage};
 use crate::state::AppState;
 use crate::ws::dispatch::dispatch_call;
 use crate::ws::dispatch::is_replay_safe;
-use crate::ws::dispatch::serialize_plugin_summaries;
 use crate::ws::errors::ws_error;
 use crate::ws_sync::{CallAdmission, SyncReplayMode, SyncScope};
 
-async fn recv_plugin_event(
-    state: &AppState,
-    rx: &mut Option<broadcast::Receiver<PluginEvent>>,
-) -> WsServerMessage {
+enum PluginRecv {
+    Message(WsServerMessage),
+    Lagged(u64),
+}
+
+async fn recv_plugin_event(rx: &mut Option<broadcast::Receiver<PluginEvent>>) -> PluginRecv {
     let Some(receiver) = rx.as_mut() else {
         return std::future::pending().await;
     };
     match receiver.recv().await {
-        Ok(ev) => WsServerMessage::Event {
+        Ok(ev) => PluginRecv::Message(WsServerMessage::Event {
             event: "loader/plugin_event".to_owned(),
             args: vec![json!({
                 "plugin": ev.plugin,
                 "event": ev.event,
                 "args": ev.args,
             })],
-        },
+        }),
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             warn!(skipped, "WebSocket client lagged on plugin event broadcast");
-            drain_buffered(receiver);
-            resync_event(state, "loader/plugin_event", skipped)
+            *receiver = receiver.resubscribe();
+            PluginRecv::Lagged(skipped)
         }
         Err(broadcast::error::RecvError::Closed) => {
             *rx = None;
@@ -57,10 +58,10 @@ async fn recv_loader_event(
         return std::future::pending().await;
     };
     match receiver.recv().await {
-        Ok(LoaderEvent::PluginsChanged(summaries)) => WsServerMessage::Event {
-            event: "loader/plugins_changed".to_owned(),
-            args: vec![serialize_plugin_summaries(&summaries)],
-        },
+        Ok(LoaderEvent::PluginsChanged {
+            revision,
+            summaries,
+        }) => crate::ws::dispatch::plugins_changed_event(revision, &summaries),
         Ok(LoaderEvent::PluginReloaded { plugin, directory }) => WsServerMessage::Event {
             event: "zerodeck/plugin_reloaded".to_owned(),
             args: vec![json!({ "plugin": plugin, "directory": directory })],
@@ -71,20 +72,13 @@ async fn recv_loader_event(
         },
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             warn!(skipped, "WebSocket client lagged on loader event broadcast");
-            // Retained events are older than the fresh snapshot that follows. Dropping them
-            // keeps the per-connection stream ordered: no stale inventory can arrive after
-            // the snapshot, so the snapshot replaces the lost window monotonically.
-            drain_buffered(receiver);
-            let summaries = state.plugin_summaries_snapshot();
-            let mut args = vec![summaries];
-            args.push(json!({
-                "resync": true,
-                "skipped": skipped,
-            }));
-            WsServerMessage::Event {
-                event: "loader/plugins_changed".to_owned(),
-                args,
-            }
+            // Jump to tail before taking the snapshot: buffered events are older than the
+            // fresh snapshot, and resubscribing avoids a drain loop under continuous flood.
+            *receiver = receiver.resubscribe();
+            let (revision, plugins) = state.inventory_snapshot();
+            crate::ws::dispatch::plugins_changed_event_from_snapshot(
+                revision, &plugins, true, skipped,
+            )
         }
         Err(broadcast::error::RecvError::Closed) => {
             *rx = None;
@@ -93,17 +87,15 @@ async fn recv_loader_event(
     }
 }
 
-fn drain_buffered<T: Clone>(receiver: &mut broadcast::Receiver<T>) {
-    while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = receiver.try_recv() {}
-}
-
 fn resync_event(state: &AppState, source: &str, skipped: u64) -> WsServerMessage {
+    let (revision, plugins) = state.inventory_snapshot();
     WsServerMessage::Event {
         event: "zerodeck/resync".to_owned(),
         args: vec![json!({
             "source": source,
             "skipped": skipped,
-            "plugins": state.plugin_summaries_snapshot(),
+            "revision": revision,
+            "plugins": serde_json::to_value(&plugins).unwrap_or_else(|_| json!([])),
         })],
     }
 }
@@ -149,8 +141,17 @@ pub(crate) async fn handle_ws_socket(state: AppState, mut socket: WebSocket, sco
                     break;
                 }
             },
-            event_msg = recv_plugin_event(&state, &mut plugin_events) => {
-                let Ok(encoded) = serde_json::to_string(&event_msg) else { continue };
+            event_msg = recv_plugin_event(&mut plugin_events) => {
+                let msg = match event_msg {
+                    PluginRecv::Message(msg) => msg,
+                    PluginRecv::Lagged(skipped) => {
+                        if let Some(loader_receiver) = loader_events.as_mut() {
+                            *loader_receiver = loader_receiver.resubscribe();
+                        }
+                        resync_event(&state, "loader/plugin_event", skipped)
+                    }
+                };
+                let Ok(encoded) = serde_json::to_string(&msg) else { continue };
                 if socket.send(Message::Text(encoded.into())).await.is_err() {
                     break;
                 }
@@ -400,10 +401,11 @@ fn spawn_ws_call(
                         Ok(None) => ws_error(call_id, "WorkerStopped", "server is stopping", None),
                         Ok(Some((permit, global))) => {
                             let exec_state = state.clone();
+                            let inner_task_guard = exec_state.track_task();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let _global = global;
-                                let _task_guard = exec_state.track_task();
+                                let _task_guard = inner_task_guard;
                                 let frame = dispatch_call(exec_state, call).await;
                                 guard.finish(frame);
                             });

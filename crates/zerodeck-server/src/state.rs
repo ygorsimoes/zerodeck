@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, broadcast, watch};
 use uuid::Uuid;
 use zerodeck_cef::{CefConfig, CefSupervisor};
@@ -338,13 +337,32 @@ impl AppState {
         *self.inner.shutdown_tx.borrow()
     }
 
-    /// Snapshot of the live plugin inventory for resynchronizing a lagged event receiver.
-    pub(crate) fn plugin_summaries_snapshot(&self) -> Value {
+    /// Returns the current inventory revision and plugin summaries.
+    ///
+    /// The revision is monotonic within the live manager; static mode has no mutations and uses
+    /// revision 0.
+    pub(crate) fn inventory_snapshot(&self) -> (u64, Vec<zerodeck_protocol::PluginSummary>) {
         match &self.inner.backend {
             PluginBackend::Live(manager) => {
-                crate::ws::dispatch::serialize_plugin_summaries(&manager.list_plugins())
+                let (revision, summaries) = manager.inventory_snapshot();
+                (
+                    revision,
+                    summaries
+                        .iter()
+                        .map(crate::ws::dispatch::plugin_summary_dto)
+                        .collect(),
+                )
             }
-            PluginBackend::Static(_) => Value::Array(Vec::new()),
+            PluginBackend::Static(plugins) => {
+                let safe_mode = self.inner.config.safe_mode;
+                (
+                    0,
+                    plugins
+                        .iter()
+                        .map(|plugin| crate::ws::dispatch::static_plugin_summary(plugin, safe_mode))
+                        .collect(),
+                )
+            }
         }
     }
 

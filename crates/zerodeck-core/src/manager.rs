@@ -60,9 +60,18 @@ pub enum PluginFileScope {
 /// Top-level lifecycle and hot-reload events broadcast by [`PluginManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoaderEvent {
-    PluginsChanged(Vec<PluginSummary>),
-    PluginReloaded { plugin: String, directory: String },
-    FrontendReloaded { plugin: String, directory: String },
+    PluginsChanged {
+        revision: u64,
+        summaries: Vec<PluginSummary>,
+    },
+    PluginReloaded {
+        plugin: String,
+        directory: String,
+    },
+    FrontendReloaded {
+        plugin: String,
+        directory: String,
+    },
 }
 
 /// Kind of tracked administrative plugin operation.
@@ -143,6 +152,11 @@ pub struct PluginManager {
     failure_reasons: Mutex<HashMap<String, String>>,
     /// In-flight administrative mutations keyed by plugin target.
     operations: Arc<OperationRegistry>,
+    /// Monotonic inventory revision. Incremented together with the emitted snapshot under
+    /// `lifecycle_lock` so `(revision, snapshot)` is an ordered, consistent pair.
+    inventory_revision: std::sync::atomic::AtomicU64,
+    /// Last emitted inventory snapshot, paired with its revision for consistent resync reads.
+    last_inventory_snapshot: Mutex<(u64, Vec<PluginSummary>)>,
     /// Recovery mode: discovered plugins are listed but never executed.
     safe_mode: bool,
 }
@@ -274,6 +288,8 @@ impl PluginManager {
             python_host_missing: Mutex::new(None),
             failure_reasons: Mutex::new(HashMap::new()),
             operations: Arc::new(OperationRegistry::default()),
+            inventory_revision: std::sync::atomic::AtomicU64::new(0),
+            last_inventory_snapshot: Mutex::new((0, Vec::new())),
             safe_mode,
         })
     }
@@ -1108,9 +1124,42 @@ impl PluginManager {
     }
 
     fn emit_plugins_changed(&self) {
-        let _ = self
-            .loader_events_tx
-            .send(LoaderEvent::PluginsChanged(self.list_plugins()));
+        let (revision, summaries) = self.inventory_snapshot_locked();
+        let _ = self.loader_events_tx.send(LoaderEvent::PluginsChanged {
+            revision,
+            summaries,
+        });
+    }
+
+    /// Captures the current inventory revision and snapshot as a consistent pair.
+    ///
+    /// The revision is incremented before reading the snapshot so every emitted inventory is
+    /// strictly newer than the previous one. Callers that mutate inventory hold `lifecycle_lock`,
+    /// which serializes the (increment, snapshot, emit) sequence.
+    fn inventory_snapshot_locked(&self) -> (u64, Vec<PluginSummary>) {
+        let revision = self
+            .inventory_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let summaries = self.list_plugins();
+        *lock_unpoisoned(&self.last_inventory_snapshot) = (revision, summaries.clone());
+        (revision, summaries)
+    }
+
+    /// Returns the current inventory revision and snapshot.
+    ///
+    /// Used by resync paths to publish a revisioned snapshot that clients can compare
+    /// monotonically against the last applied revision.
+    #[must_use]
+    pub fn inventory_snapshot(&self) -> (u64, Vec<PluginSummary>) {
+        let cached = lock_unpoisoned(&self.last_inventory_snapshot).clone();
+        if cached.0 != 0 || !cached.1.is_empty() {
+            return cached;
+        }
+        let revision = self
+            .inventory_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (revision, self.list_plugins())
     }
 
     /// Runs the spawn preflight and, when it passes, starts the plugin's worker.

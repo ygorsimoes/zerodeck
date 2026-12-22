@@ -306,7 +306,9 @@ class Plugin:
         .await
         .expect("install event")
         .expect("broadcast ok");
-    assert!(matches!(ev, crate::LoaderEvent::PluginsChanged(ref list) if list.len() == 1));
+    assert!(
+        matches!(ev, crate::LoaderEvent::PluginsChanged { summaries, .. } if summaries.len() == 1)
+    );
     assert_eq!(
         call_plugin_ok(&manager, "AlphaPlug", "ping").await,
         serde_json::json!("alpha-v1")
@@ -689,8 +691,8 @@ async fn debug_reload_runs_preflight() {
         "{err}"
     );
     wait_for_loader_event(&mut events, std::time::Duration::from_secs(5), |ev| {
-        matches!(ev, crate::LoaderEvent::PluginsChanged(list)
-                if list.iter().any(|p| p.name == "Hot" && p.failure_reason.is_some()))
+        matches!(ev, crate::LoaderEvent::PluginsChanged { summaries, .. }
+                if summaries.iter().any(|p| p.name == "Hot" && p.failure_reason.is_some()))
     })
     .await;
 
@@ -890,8 +892,8 @@ async fn plugin_manager_migrates_legacy_disabled_plugins_and_watcher_refreshes_m
     wait_for_loader_event(&mut events, Duration::from_secs(5), |ev| {
         matches!(
             ev,
-            crate::LoaderEvent::PluginsChanged(list)
-            if list.iter().any(|item| {
+            crate::LoaderEvent::PluginsChanged { summaries, .. }
+            if summaries.iter().any(|item| {
                 item.name == "LegacyTarget" && item.version.as_deref() == Some("1.0.1")
             })
         )

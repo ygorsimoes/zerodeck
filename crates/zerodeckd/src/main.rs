@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -367,6 +367,12 @@ fn qam_runtime_path() -> PathBuf {
     qam_state_root().join("state/qam-mode-runtime.json")
 }
 
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 /// Effective native QAM mode: explicit environment first, then the root-owned controller state.
 fn qam_mode() -> String {
     if let Ok(value) = std::env::var("ZERODECK_QAM_NATIVE")
@@ -553,13 +559,20 @@ fn spawn_qam_runtime_status(
     path: PathBuf,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let pid = std::process::id();
+        let daemon_instance = supervisor.daemon_instance();
         let mut last_payload: Option<String> = None;
         loop {
+            let snapshot = supervisor.qam_mode_snapshot();
             let current = status.borrow().clone();
             let payload = serde_json::json!({
                 "schema": 1,
-                "mode": supervisor.active_qam_mode(),
-                "desired": supervisor.effective_qam_mode(),
+                "pid": pid,
+                "daemon_instance": daemon_instance,
+                "updated_at": unix_timestamp(),
+                "mode": snapshot.active,
+                "desired": snapshot.desired,
+                "pending": snapshot.pending,
                 "surface": qam_surface_name(current.qam.surface),
                 "phase": qam_phase_name(current.qam.phase),
             })

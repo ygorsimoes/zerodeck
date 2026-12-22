@@ -115,14 +115,14 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
       const current = generation;
       registered = false;
       mounted = false;
-      let installFailure: string | undefined;
       try {
-        const installed = installPatch(options.renderer.candidate, (original) => {
-          if (typeof original !== 'function') {
-            installFailure = 'renderer_invalid';
-            fail('renderer_invalid', current);
-            return original;
-          }
+        const candidate = options.renderer.candidate;
+        const original = (candidate.owner as Record<string, unknown>)[candidate.key];
+        if (typeof original !== 'function') {
+          fail('renderer_invalid', current);
+          return false;
+        }
+        const installed = installPatch(candidate, (original) => {
           return (...args: unknown[]) => {
             if (!live || generation !== current) {
               return (original as (...args: unknown[]) => unknown)(...args);
@@ -148,10 +148,6 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
             return withTabs(output, next);
           };
         });
-        if (installFailure !== undefined) {
-          installed.restore();
-          return false;
-        }
         patch = installed;
       } catch {
         fail('patch_not_writable', current);

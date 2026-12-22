@@ -4141,24 +4141,59 @@ fn qam_effective_mode(saved_mode: QamMode, saved_source: &'static str) -> (QamMo
 
 #[derive(Debug, Default)]
 struct QamRuntimeView {
+    reporting: bool,
     active_mode: Option<String>,
+    state: Option<String>,
     surface: Option<String>,
     phase: Option<String>,
 }
 
 impl QamRuntimeView {
     fn from_runtime(runtime: Option<&serde_json::Value>) -> Self {
+        let Some(runtime) = runtime else {
+            return Self::default();
+        };
+        let Some(pid) = runtime
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+        else {
+            return Self::default();
+        };
+        if !process_is_alive(pid) {
+            return Self::default();
+        }
         let field = |key: &str| {
             runtime
-                .and_then(|value| value.get(key))
+                .get(key)
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         };
         Self {
+            reporting: true,
             active_mode: field("mode"),
+            state: field("state"),
             surface: field("surface"),
             phase: field("phase"),
         }
+    }
+
+    fn pending(&self, mode: QamMode) -> bool {
+        !self.reporting
+            || self.active_mode.as_deref() != Some(mode.as_str())
+            || self.state.as_deref() != Some("active")
+    }
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new("/proc").join(pid.to_string()).is_dir()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -4170,13 +4205,14 @@ fn print_qam_status(
     runtime: &QamRuntimeView,
     json: bool,
 ) -> Result<(), UpdateError> {
-    let pending = runtime.active_mode.as_deref() != Some(mode.as_str());
+    let pending = runtime.pending(mode);
     if json {
-        let active = runtime.active_mode.as_ref().map(|active_mode| {
+        let active = runtime.reporting.then(|| {
             serde_json::json!({
-                "mode": active_mode,
+                "mode": runtime.active_mode,
                 "surface": runtime.surface,
                 "phase": runtime.phase,
+                "state": runtime.state,
             })
         });
         println!(
@@ -4197,8 +4233,11 @@ fn print_qam_status(
     }
     println!("qam mode: {} ({source})", mode.as_str());
     println!("saved preference: {} ({saved_source})", saved_mode.as_str());
-    if let Some(active_mode) = &runtime.active_mode {
-        println!("active mode: {active_mode}");
+    if runtime.reporting {
+        match runtime.active_mode.as_deref() {
+            Some(active_mode) => println!("active mode: {active_mode}"),
+            None => println!("active mode: unknown (not confirmed)"),
+        }
         match runtime.phase.as_deref() {
             Some(phase) => println!(
                 "effective surface: {} ({phase})",
@@ -4215,11 +4254,15 @@ fn print_qam_status(
     }
     if pending {
         match runtime.active_mode.as_deref() {
-            Some(active_mode) => println!(
+            Some(active_mode) if runtime.reporting && active_mode != mode.as_str() => println!(
                 "application pending: yes (active {active_mode}, requested {})",
                 mode.as_str()
             ),
-            None => println!(
+            Some(active_mode) if runtime.reporting => println!(
+                "application pending: yes (active {active_mode}, state {})",
+                runtime.state.as_deref().unwrap_or("unknown")
+            ),
+            _ => println!(
                 "application pending: yes (requested {} not applied)",
                 mode.as_str()
             ),
@@ -5834,6 +5877,61 @@ mod tests {
             redacted.contains("<cdp-endpoint>"),
             "did not mark CDP: {redacted}"
         );
+    }
+
+    #[test]
+    fn qam_runtime_view_reports_live_mode_and_pending_state() {
+        let runtime = serde_json::json!({
+            "schema": 1,
+            "pid": std::process::id(),
+            "daemon_instance": "daemon-1",
+            "updated_at": 1_700_000_000_u64,
+            "mode": "auto",
+            "state": "active",
+            "surface": "native",
+            "phase": "ready",
+        });
+        let view = super::QamRuntimeView::from_runtime(Some(&runtime));
+        assert!(view.reporting);
+        assert_eq!(view.active_mode.as_deref(), Some("auto"));
+        assert_eq!(view.surface.as_deref(), Some("native"));
+        assert!(!view.pending(zerodeck_updater::QamMode::Auto));
+        assert!(view.pending(zerodeck_updater::QamMode::Off));
+
+        let bootstrapping = serde_json::json!({
+            "schema": 1,
+            "pid": std::process::id(),
+            "mode": "auto",
+            "state": "bootstrapping",
+        });
+        let view = super::QamRuntimeView::from_runtime(Some(&bootstrapping));
+        assert!(view.reporting);
+        assert!(view.pending(zerodeck_updater::QamMode::Auto));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn qam_runtime_view_treats_a_dead_daemon_pid_as_not_reporting() {
+        let runtime = serde_json::json!({
+            "schema": 1,
+            "pid": u32::MAX,
+            "daemon_instance": "daemon-1",
+            "updated_at": 1_700_000_000_u64,
+            "mode": "auto",
+            "state": "active",
+            "surface": "native",
+            "phase": "ready",
+        });
+        let view = super::QamRuntimeView::from_runtime(Some(&runtime));
+        assert!(!view.reporting);
+        assert!(view.active_mode.is_none());
+        assert!(view.surface.is_none());
+        assert!(view.pending(zerodeck_updater::QamMode::Auto));
+
+        let without_pid = serde_json::json!({"mode": "auto", "state": "active"});
+        let view = super::QamRuntimeView::from_runtime(Some(&without_pid));
+        assert!(!view.reporting);
+        assert!(view.pending(zerodeck_updater::QamMode::Auto));
     }
 
     #[test]

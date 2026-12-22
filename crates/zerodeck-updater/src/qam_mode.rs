@@ -80,7 +80,10 @@ impl QamModeStore {
         self.path.with_file_name("qam-mode-runtime.json")
     }
 
-    /// Reads the daemon runtime snapshot, returning `None` when it is absent or unreadable.
+    /// Reads the daemon runtime snapshot, returning `None` only when it is absent.
+    ///
+    /// A present but unreadable or malformed snapshot is an error so the CLI can distinguish a
+    /// corrupted runtime file from a daemon that is not reporting yet.
     pub fn read_runtime(&self) -> Result<Option<serde_json::Value>, UpdateError> {
         let path = self.runtime_path();
         let bytes = match std::fs::read(&path) {
@@ -88,7 +91,12 @@ impl QamModeStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(UpdateError::Io { path, source }),
         };
-        Ok(serde_json::from_slice(&bytes).ok())
+        let value =
+            serde_json::from_slice(&bytes).map_err(|error| UpdateError::InvalidQamRuntime {
+                path: path.clone(),
+                reason: error.to_string(),
+            })?;
+        Ok(Some(value))
     }
 
     /// Reads the mode, defaulting to `auto` when no file exists.
@@ -126,6 +134,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zd-qam-mode-{}", uuid::Uuid::new_v4()));
         let store = QamModeStore::new(dir.join("qam-mode.json"));
         assert_eq!(store.read().expect("read"), (QamMode::Auto, "default"));
+        assert!(store.read_runtime().expect("missing runtime").is_none());
+    }
+
+    #[test]
+    fn malformed_runtime_is_an_error_not_a_missing_snapshot() {
+        let dir = std::env::temp_dir().join(format!("zd-qam-runtime-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = QamModeStore::new(dir.join("qam-mode.json"));
+        std::fs::write(store.runtime_path(), b"{not-json").expect("write runtime");
+        let error = store.read_runtime().expect_err("malformed runtime");
+        assert!(matches!(
+            &error,
+            UpdateError::InvalidQamRuntime { path, .. } if path == &store.runtime_path()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

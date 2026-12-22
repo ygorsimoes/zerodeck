@@ -180,7 +180,7 @@ function fakeWebpackRenderer(steamTabs: Array<{ id: string }>) {
   };
 }
 
-test('finding 12: production auto -> off -> auto in the same document leaves the native surface active during off', async () => {
+test('finding 12: production auto -> off -> auto in the same document stops the native surface during off and remounts it on auto', async () => {
   const saved = snapshotGlobals();
   const scope = globalThis as unknown as Record<string, unknown>;
   const savedError = console.error;
@@ -197,6 +197,7 @@ test('finding 12: production auto -> off -> auto in the same document leaves the
       instance: 'daemon-1',
       context: 'ctx-1',
       attempt: 'attempt-1',
+      mode: 'auto',
     };
     scope.SP_REACTDOM = { createRoot: () => ({ render: () => {}, unmount: () => {} }) };
     console.error = () => {};
@@ -256,6 +257,7 @@ test('finding 12: production auto -> off -> auto in the same document leaves the
       instance: 'daemon-1',
       context: 'ctx-1',
       attempt: 'attempt-3',
+      mode: 'auto',
     };
     await loadIndex('attempt-3');
     output = renderer.render();

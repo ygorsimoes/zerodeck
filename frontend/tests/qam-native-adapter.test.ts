@@ -77,3 +77,36 @@ test('a missing renderer reports renderer_missing and does not mount', () => {
   assert.equal(adapter.mount(), false);
   assert.deepEqual(failures, ['renderer_missing']);
 });
+
+test('a non-function renderer property fails before installing a patch', () => {
+  const failures: string[] = [];
+  let writes = 0;
+  let value: unknown = 'not-a-function';
+  const target: Record<string, unknown> = {};
+  Object.defineProperty(target, 'renderer', {
+    configurable: true,
+    enumerable: true,
+    get: () => value,
+    set: (next: unknown) => {
+      writes += 1;
+      value = next;
+    },
+  });
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'renderer');
+  assert.ok(descriptor);
+  const candidate: ComponentCandidate = {
+    owner: target,
+    key: 'renderer',
+    descriptor,
+    evidence: [],
+    confidence: 'high',
+  };
+  const adapter = createNativeQamAdapter({
+    renderer: { candidate, render: () => null },
+    panel: () => null,
+    onFailure: (reason) => failures.push(reason),
+  });
+  assert.equal(adapter.mount(), false);
+  assert.deepEqual(failures, ['renderer_invalid']);
+  assert.equal(writes, 0, 'validation must fail before installPatch writes the property');
+});

@@ -52,16 +52,18 @@ class FakeCustomEvent {
   }
 }
 
-function makePage(attempt: string) {
+function makePage(attempt: string, mode = 'auto') {
   const events: string[] = [];
   const page: {
     __zerodeckCef: { instance: string; context: string; attempt: string };
     __zerodeckFrontendBase: string;
+    __zerodeckQamMode: string;
     __zerodeckBootstrap?: {
       status: string;
       attempt?: string;
       instance?: string;
       context?: string;
+      mode?: string;
     };
     document: FakeDocument;
     events: string[];
@@ -70,6 +72,7 @@ function makePage(attempt: string) {
   } = {
     __zerodeckCef: { instance: 'daemon-1', context: 'ctx-1', attempt },
     __zerodeckFrontendBase: 'http://127.0.0.1:1337/frontend/',
+    __zerodeckQamMode: mode,
     document: new FakeDocument(),
     events,
     CustomEvent: FakeCustomEvent,
@@ -121,6 +124,7 @@ test('an active mount is reused for the same context while adopting a new attemp
   assert.deepEqual(page.events, ['zerodeck:cef-attempt']);
   assert.equal(page.__zerodeckBootstrap.status, 'active');
   assert.equal(page.__zerodeckBootstrap.attempt, 'attempt-2');
+  assert.equal(page.__zerodeckBootstrap.mode, 'auto');
 });
 
 test('an active mount from another context is replaced instead of reused', () => {
@@ -137,4 +141,36 @@ test('an active mount from another context is replaced instead of reused', () =>
   assert.match(page.document.documentElement.scripts[0]?.src ?? '', /cef_attempt=attempt-2/);
   assert.equal(page.__zerodeckBootstrap.status, 'pending');
   assert.equal(page.__zerodeckBootstrap.context, 'ctx-2');
+});
+
+test('an active mount from another daemon instance is replaced instead of reused', () => {
+  const { page, bootstrap } = makePage('attempt-1');
+  bootstrap(page);
+  page.__zerodeckBootstrap = { ...page.__zerodeckBootstrap, status: 'active' };
+  page.events.length = 0;
+
+  page.__zerodeckCef = { instance: 'daemon-2', context: 'ctx-1', attempt: 'attempt-2' };
+  bootstrap(page);
+
+  assert.equal(page.document.documentElement.scripts.length, 1);
+  assert.deepEqual(page.events, ['zerodeck:bootstrap-retry']);
+  assert.match(page.document.documentElement.scripts[0]?.src ?? '', /cef_instance=daemon-2/);
+  assert.equal(page.__zerodeckBootstrap.status, 'pending');
+  assert.equal(page.__zerodeckBootstrap.instance, 'daemon-2');
+});
+
+test('an active mount with a changed QAM mode is replaced instead of reused', () => {
+  const { page, bootstrap } = makePage('attempt-1', 'auto');
+  bootstrap(page);
+  page.__zerodeckBootstrap = { ...page.__zerodeckBootstrap, status: 'active' };
+  page.events.length = 0;
+
+  page.__zerodeckQamMode = 'off';
+  page.__zerodeckCef = { instance: 'daemon-1', context: 'ctx-1', attempt: 'attempt-2' };
+  bootstrap(page);
+
+  assert.equal(page.document.documentElement.scripts.length, 1);
+  assert.deepEqual(page.events, ['zerodeck:bootstrap-retry']);
+  assert.equal(page.__zerodeckBootstrap.status, 'pending');
+  assert.equal(page.__zerodeckBootstrap.mode, 'off');
 });

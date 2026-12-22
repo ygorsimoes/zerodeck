@@ -199,6 +199,10 @@ pub enum UpdateError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 
+    /// The daemon QAM runtime snapshot is malformed.
+    #[error("invalid QAM runtime status at `{path}`: {reason}")]
+    InvalidQamRuntime { path: PathBuf, reason: String },
+
     /// A filesystem operation inside the owned update root failed.
     #[error("filesystem error at `{path}`: {source}")]
     Io {

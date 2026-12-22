@@ -1,10 +1,11 @@
-//! Regression coverage for finding 12: the daemon snapshots `qam-mode.json` at startup, so a live
-//! `zerodeck qam off|auto|on` change does not reach the running CEF supervisor or its next page
-//! injection.
+//! Regression coverage for finding 12: the running daemon re-reads `qam-mode.json`, so a live
+//! `zerodeck qam off|auto|on` change reaches the running CEF supervisor and its next page injection
+//! without a restart.
 //!
 //! The test runs the real `zerodeckd` binary against a fake loopback CDP endpoint on the default
 //! debugger port (127.0.0.1:8080). It changes the root-owned mode file between two injections and
-//! asserts the second injected bootstrap carries the new mode.
+//! asserts the second injected bootstrap carries the new mode while the runtime status names the
+//! live daemon.
 
 #![cfg(unix)]
 
@@ -163,6 +164,23 @@ fn write_qam_mode(root: &Path, mode: &str) {
     .expect("write qam mode");
 }
 
+async fn wait_for_runtime(path: &Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for QAM runtime status at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_scripts(state: &FakeCdp, count: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -180,7 +198,7 @@ async fn wait_for_scripts(state: &FakeCdp, count: usize) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn live_qam_mode_change_is_not_applied_to_the_running_supervisor() {
+async fn live_qam_mode_change_is_applied_to_the_running_supervisor() {
     let home = TempHome::new("live-mode");
     let root = home.0.join("update-root");
     write_qam_mode(&root, "auto");
@@ -204,6 +222,25 @@ async fn live_qam_mode_change_is_not_applied_to_the_running_supervisor() {
         .stderr(Stdio::null());
     let mut daemon = Daemon(cmd.spawn().expect("spawn zerodeckd"));
 
+    let runtime = wait_for_runtime(&root.join("state/qam-mode-runtime.json")).await;
+    assert_eq!(
+        runtime["pid"].as_u64(),
+        Some(u64::from(daemon.0.id())),
+        "runtime status must name the live daemon pid: {runtime}"
+    );
+    assert!(
+        runtime["daemon_instance"]
+            .as_str()
+            .is_some_and(|instance| !instance.is_empty()),
+        "runtime status must include the daemon instance: {runtime}"
+    );
+    assert!(
+        runtime["updated_at"]
+            .as_u64()
+            .is_some_and(|timestamp| timestamp > 0),
+        "runtime status must include a timestamp: {runtime}"
+    );
+
     let first = wait_for_scripts(&cdp, 1).await;
     assert!(
         first[0].contains("window.__zerodeckQamMode = \"auto\";"),
@@ -219,7 +256,7 @@ async fn live_qam_mode_change_is_not_applied_to_the_running_supervisor() {
     let scripts = wait_for_scripts(&cdp, 2).await;
     assert!(
         scripts[1].contains("window.__zerodeckQamMode = \"off\";"),
-        "running supervisor injected stale mode after qam off: {}",
+        "running supervisor did not apply qam off: {}",
         scripts[1]
     );
 

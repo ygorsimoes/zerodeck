@@ -36,12 +36,31 @@ pub struct CefSupervisorConfig {
     pub qam_mode: String,
 }
 
+/// Coherent view of the native QAM mode requested for and confirmed by the running supervisor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QamModeSnapshot {
+    /// Effective mode selected from the live source.
+    pub desired: String,
+    /// Mode confirmed by the injected frontend for the current active attempt.
+    pub active: Option<String>,
+    /// True while the desired mode is not confirmed on an active page.
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InjectionMode {
+    attempt: String,
+    mode: String,
+}
+
 type QamModeSource = Arc<dyn Fn() -> String + Send + Sync>;
 
 struct QamModeState {
     mode: String,
-    injected: Option<String>,
-    pending_injection: Option<String>,
+    version: u64,
+    injected: Option<InjectionMode>,
+    confirmed: Option<InjectionMode>,
+    pending_injection: Option<InjectionMode>,
     source: Option<QamModeSource>,
 }
 
@@ -50,7 +69,9 @@ impl fmt::Debug for QamModeState {
         formatter
             .debug_struct("QamModeState")
             .field("mode", &self.mode)
+            .field("version", &self.version)
             .field("injected", &self.injected)
+            .field("confirmed", &self.confirmed)
             .field("pending_injection", &self.pending_injection)
             .field("has_source", &self.source.is_some())
             .finish()
@@ -64,6 +85,7 @@ pub struct CefSupervisor {
     status_tx: watch::Sender<CefStatus>,
     changed: Notify,
     frontend_base_url: String,
+    daemon_instance: String,
     qam_mode: Mutex<QamModeState>,
 }
 
@@ -85,6 +107,7 @@ impl CefSupervisor {
             )));
         }
         let now = Instant::now();
+        let daemon_instance = config.daemon_instance.clone();
         let machine = CefMachine::new(config.daemon_instance, config.timing, config.enabled, now);
         let (status_tx, _) = watch::channel(machine.status(now));
         Ok(Self {
@@ -92,13 +115,22 @@ impl CefSupervisor {
             status_tx,
             changed: Notify::new(),
             frontend_base_url: config.frontend_base_url.trim_end_matches('/').to_owned(),
+            daemon_instance,
             qam_mode: Mutex::new(QamModeState {
                 mode: config.qam_mode,
+                version: 0,
                 injected: None,
+                confirmed: None,
                 pending_injection: None,
                 source: None,
             }),
         })
+    }
+
+    /// Ephemeral daemon instance id embedded in every injection attempt.
+    #[must_use]
+    pub fn daemon_instance(&self) -> String {
+        self.daemon_instance.clone()
     }
 
     /// Installs a live source for the native QAM mode. The source is evaluated by the supervisor
@@ -112,6 +144,7 @@ impl CefSupervisor {
         {
             let mut state = self.qam_state();
             state.mode = mode;
+            state.version = state.version.wrapping_add(1);
             state.source = Some(source);
         }
         self.changed.notify_waiters();
@@ -123,6 +156,7 @@ impl CefSupervisor {
         {
             let mut state = self.qam_state();
             state.mode = mode;
+            state.version = state.version.wrapping_add(1);
             state.source = None;
         }
         self.changed.notify_waiters();
@@ -135,31 +169,65 @@ impl CefSupervisor {
         self.qam_state().mode.clone()
     }
 
-    /// Returns the mode last delivered by a successful bootstrap injection, if any.
+    /// Returns the mode confirmed by the injected frontend for the current active attempt, if any.
     #[must_use]
     pub fn active_qam_mode(&self) -> Option<String> {
-        self.qam_state().injected.clone()
+        self.qam_mode_snapshot().active
+    }
+
+    /// Returns one coherent snapshot of the requested, active and pending native QAM mode.
+    #[must_use]
+    pub fn qam_mode_snapshot(&self) -> QamModeSnapshot {
+        self.refresh_qam_mode();
+        let state = self.qam_state();
+        let status = self.machine().status(Instant::now());
+        let active = state.confirmed.as_ref().and_then(|confirmed| {
+            (status.state == "active"
+                && status.attempt.as_deref() == Some(confirmed.attempt.as_str()))
+            .then(|| confirmed.mode.clone())
+        });
+        let pending = active.as_deref() != Some(state.mode.as_str()) || status.state != "active";
+        QamModeSnapshot {
+            desired: state.mode.clone(),
+            active,
+            pending,
+        }
     }
 
     fn refresh_qam_mode(&self) -> bool {
-        let source = self.qam_state().source.clone();
-        let Some(source) = source else {
-            return false;
-        };
-        let next = normalize_qam_mode(&source());
-        let mut state = self.qam_state();
-        if state.mode == next {
-            return false;
+        for _ in 0..2 {
+            let (source, version) = {
+                let state = self.qam_state();
+                (state.source.clone(), state.version)
+            };
+            let Some(source) = source else {
+                return false;
+            };
+            let next = normalize_qam_mode(&source());
+            let mut state = self.qam_state();
+            if state.version != version {
+                // Another refresh or explicit update won the race; discard this older read and
+                // retry once with the newer source state.
+                continue;
+            }
+            if state.mode == next {
+                return false;
+            }
+            state.mode = next;
+            state.version = state.version.wrapping_add(1);
+            return true;
         }
-        state.mode = next;
-        true
+        false
     }
 
-    fn prepare_qam_mode_for_injection(&self) -> String {
+    fn prepare_qam_mode_for_injection(&self, attempt: &InjectionAttempt) -> String {
         self.refresh_qam_mode();
         let mut state = self.qam_state();
         let mode = state.mode.clone();
-        state.pending_injection = Some(mode.clone());
+        state.pending_injection = Some(InjectionMode {
+            attempt: attempt.attempt.clone(),
+            mode: mode.clone(),
+        });
         mode
     }
 
@@ -184,9 +252,19 @@ impl CefSupervisor {
     /// # Errors
     /// Returns [`CefError::StaleConfirmation`] for any mismatched or expired attempt.
     pub fn confirm(&self, confirmation: &CefConfirmation) -> Result<(), CefError> {
-        {
+        let now = Instant::now();
+        let confirmed_active = {
             let mut machine = self.machine();
-            machine.confirm(confirmation, Instant::now())?;
+            machine.confirm(confirmation, now)?;
+            machine.status(now).state == "active"
+        };
+        if confirmed_active {
+            let mut state = self.qam_state();
+            if let Some(injected) = state.injected.as_ref()
+                && injected.attempt == confirmation.attempt
+            {
+                state.confirmed = Some(injected.clone());
+            }
         }
         self.publish();
         Ok(())
@@ -280,8 +358,8 @@ impl CefSupervisor {
         {
             let mut state = self.qam_state();
             if result.is_ok() {
-                if let Some(mode) = state.pending_injection.take() {
-                    state.injected = Some(mode);
+                if let Some(injection) = state.pending_injection.take() {
+                    state.injected = Some(injection);
                 }
             } else {
                 state.pending_injection = None;
@@ -296,8 +374,14 @@ impl CefSupervisor {
 
     pub(crate) fn next_decision(&self) -> Decision {
         let mode_changed = self.refresh_qam_mode();
-        let desired = self.qam_state().mode.clone();
-        let needs_reinject = self.qam_state().injected.as_deref() != Some(desired.as_str());
+        let needs_reinject = {
+            let state = self.qam_state();
+            state
+                .injected
+                .as_ref()
+                .map(|injection| injection.mode.as_str())
+                != Some(state.mode.as_str())
+        };
         let now = Instant::now();
         let mut machine = self.machine();
         let before = machine.status(now);
@@ -314,7 +398,7 @@ impl CefSupervisor {
     fn bootstrap_script(&self, attempt: &InjectionAttempt) -> String {
         let base = serde_json::to_string(&format!("{}/frontend/", self.frontend_base_url))
             .unwrap_or_else(|_| "\"/frontend/\"".to_owned());
-        let qam_mode = serde_json::to_string(&self.prepare_qam_mode_for_injection())
+        let qam_mode = serde_json::to_string(&self.prepare_qam_mode_for_injection(attempt))
             .unwrap_or_else(|_| "\"auto\"".to_owned());
         let info = serde_json::json!({
             "instance": attempt.instance,
@@ -587,9 +671,60 @@ mod tests {
         .await;
         assert_ne!(first.attempt, second.attempt);
         assert_eq!(driver.injection_count(), 2);
+        assert_eq!(
+            supervisor.active_qam_mode(),
+            None,
+            "a reinjected mode is not active before the frontend confirms it"
+        );
+        let pending = supervisor.qam_mode_snapshot();
+        assert_eq!(pending.desired, "off");
+        assert!(pending.pending);
+        supervisor
+            .confirm(&confirmation(&second, true))
+            .expect("confirm second attempt");
         assert_eq!(supervisor.active_qam_mode().as_deref(), Some("off"));
+        let confirmed = supervisor.qam_mode_snapshot();
+        assert_eq!(confirmed.active.as_deref(), Some("off"));
+        assert!(!confirmed.pending);
 
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn a_slow_stale_qam_mode_read_cannot_overwrite_a_newer_value() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let supervisor = Arc::new(supervisor(CefTiming::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let source_calls = Arc::clone(&calls);
+        let source_entered = Arc::clone(&entered);
+        let source_release = Arc::clone(&release);
+        supervisor.set_qam_mode_source(move || {
+            let call = source_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => "auto".to_owned(),
+                1 => {
+                    let _ = source_entered.wait();
+                    let _ = source_release.wait();
+                    "auto".to_owned()
+                }
+                _ => "off".to_owned(),
+            }
+        });
+        let slow_supervisor = Arc::clone(&supervisor);
+        let slow = std::thread::spawn(move || slow_supervisor.effective_qam_mode());
+        let _ = entered.wait();
+        assert_eq!(supervisor.effective_qam_mode(), "off");
+        let _ = release.wait();
+        assert_eq!(slow.join().expect("slow refresh"), "off");
+        assert_eq!(
+            supervisor.qam_state().mode,
+            "off",
+            "a stale read must not overwrite a newer mode"
+        );
     }
 
     #[tokio::test]

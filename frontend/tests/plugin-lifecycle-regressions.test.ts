@@ -58,6 +58,10 @@ interface DeckyApiBridge {
     pluginName: string,
   ): {
     addEventListener(event: string, listener: (...args: unknown[]) => unknown): unknown;
+    call?(route: string, ...args: unknown[]): Promise<unknown>;
+    callable?(route: string): (...args: unknown[]) => Promise<unknown>;
+    executeInTab?<T = unknown>(fn: (arg: unknown) => T | Promise<T>, arg?: unknown): Promise<T>;
+    fetchNoCors?(url: string, options?: RequestInit): Promise<Response>;
     openFilePicker(
       select: number,
       startPath: string,
@@ -386,10 +390,11 @@ test('a disposed or unloaded Decky API facade rejects async methods consistently
     importModule: async () => {
       const api = deckyApiBridge()?.connect(2, 'Gone');
       assert.ok(api);
+      assert.ok(api.call && api.callable);
       captured = {
         call: api.call.bind(api),
         callable: api.callable.bind(api),
-        openFilePicker: api.openFilePicker.bind(api),
+        openFilePicker: (...args: unknown[]) => api.openFilePicker(...(args as [number, string])),
       };
       return { default: () => ({ content: 'ok' }) };
     },

@@ -9,8 +9,14 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-tests_dir="${repo_root}/deploy/update/tests"
 python="${PYTHON:-python3}"
+
+release_tool() {
+    (
+        cd "${repo_root}"
+        cargo run --quiet --locked -p zerodeck-release -- "$@"
+    )
+}
 
 usage() {
     echo "usage: $0 [--validate-only] <archive>" >&2
@@ -50,10 +56,10 @@ PY
 }
 
 validate() {
-    "${python}" "${tests_dir}/archive.py" validate "$@"
+    release_tool archive validate "$@"
 }
 
-identity_output="$("${python}" "${tests_dir}/archive.py" identity "${archive}" "${mode}")" || {
+identity_output="$(release_tool archive identity "${archive}" "${mode}")" || {
     echo "release archive identity is unreadable: ${archive}" >&2
     exit 1
 }
@@ -80,7 +86,7 @@ if [[ "${mode}" == "manual" && "${current_docs}" -eq 1 ]]; then
     mkdir -p "${extract}"
     tar -xzf "${archive}" -C "${extract}"
     wrapper="$(find "${extract}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
-    "${python}" "${tests_dir}/docs-links.py" check "${wrapper}" \
+    release_tool docs-links check "${wrapper}" \
         --require README.md --require docs/README.md \
         --require docs/guides/steamdeck.md --require docs/RELEASE.md \
         --require docs/PERFORMANCE.md --require install.sh \
@@ -93,7 +99,7 @@ if [[ "${mode}" == "manual" ]]; then
     legacy_dir="${tmp}/legacy-docs"
     mkdir -p "${legacy_dir}"
     legacy_archive="${legacy_dir}/${name}"
-    "${python}" "${tests_dir}/archive.py" mutate "${archive}" "${legacy_archive}" legacy-docs manual
+    release_tool archive mutate "${archive}" "${legacy_archive}" legacy-docs manual
     write_checksums "${legacy_archive}"
     if ! validate "${legacy_archive}" manual >"${tmp}/legacy-docs.log" 2>&1; then
         echo "error: an older manual archive with legacy docs was rejected" >&2
@@ -118,7 +124,7 @@ esac
 for mutation in "${mutations[@]}"; do
     destination="${negative_dir}/${mutation}/${name}"
     mkdir -p "$(dirname "${destination}")"
-    "${python}" "${tests_dir}/archive.py" mutate "${archive}" "${destination}" "${mutation}" "${mode}"
+    release_tool archive mutate "${archive}" "${destination}" "${mutation}" "${mode}"
     write_checksums "${destination}"
     if validate "${destination}" "${mode}" >"${tmp}/${mutation}.log" 2>&1; then
         echo "error: ${mutation} archive unexpectedly passed validation" >&2

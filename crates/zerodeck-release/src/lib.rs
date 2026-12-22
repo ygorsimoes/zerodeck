@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 mod assets;
 mod channel;
+pub mod docs_links;
 mod github;
 mod package;
 mod preview;

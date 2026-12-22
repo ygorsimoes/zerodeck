@@ -133,7 +133,11 @@ pub(crate) async fn handle_plugin_relative_file(
         for scope in [PluginFileScope::Dist, PluginFileScope::Assets] {
             match manager.open_plugin_file(&plugin_name, scope, &rel_path) {
                 Ok(opened) => return Ok(Some(opened)),
-                Err(err) if err.is_path_escape() || is_permission_denied(&err) => {
+                Err(err)
+                    if err.is_path_escape()
+                        || is_permission_denied(&err)
+                        || matches!(err, CoreError::SafeMode | CoreError::PluginDisabled(_)) =>
+                {
                     return Err(err);
                 }
                 Err(_) => {}
@@ -280,6 +284,9 @@ fn core_file_error_response(err: &CoreError) -> Response {
     match err {
         CoreError::Host(HostError::PluginNotFound(_)) => {
             (StatusCode::NOT_FOUND, "Not Found").into_response()
+        }
+        CoreError::SafeMode | CoreError::PluginDisabled(_) => {
+            (StatusCode::FORBIDDEN, "Forbidden").into_response()
         }
         CoreError::Io { source, .. } => io_error_status(source).into_response(),
         CoreError::Platform(plat) => {

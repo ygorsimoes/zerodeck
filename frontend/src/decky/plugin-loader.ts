@@ -16,7 +16,10 @@ export interface PluginSummary {
   name: string;
   version?: string | null;
   load_type: number;
+  /** Persisted user preference from `loader.json`. */
   disabled: boolean;
+  /** Effective permission from the daemon; false in safe mode even when `disabled` is false. */
+  loadable: boolean;
   passive: boolean;
   state: string;
   failure_reason?: string | null;
@@ -62,6 +65,7 @@ function sameSummary(left: PluginSummary, right: PluginSummary): boolean {
     (left.version ?? null) === (right.version ?? null) &&
     left.load_type === right.load_type &&
     left.disabled === right.disabled &&
+    left.loadable === right.loadable &&
     left.passive === right.passive &&
     left.state === right.state &&
     (left.failure_reason ?? null) === (right.failure_reason ?? null) &&
@@ -95,6 +99,11 @@ export interface PluginLoaderDeps {
 }
 
 const ESMODULE_V1 = 1;
+
+/** A plugin may execute only when the user enabled it and the daemon permits loading it now. */
+function isLoadable(summary: PluginSummary): boolean {
+  return summary.loadable && !summary.disabled;
+}
 
 /**
  * Loads Decky plugin bundles without recompiling them. ESM plugins import from
@@ -192,19 +201,19 @@ export class PluginLoader {
   }
 
   /**
-   * Reconciles loaded bundles with the backend list: removes disabled/absent plugins, skips
-   * unchanged ones, and loads new or replaced versions. A failure in one plugin never prevents the
-   * others from loading.
+   * Reconciles loaded bundles with the backend list: removes disabled, non-loadable or absent
+   * plugins, skips unchanged ones, and loads new or replaced versions. A failure in one plugin never
+   * prevents the others from loading.
    */
   async sync(summaries: PluginSummary[]): Promise<void> {
     await this.applyInventory(summaries);
   }
 
   /**
-   * Applies a backend snapshot. The desired state (which plugins exist, and which are disabled)
-   * is applied synchronously, and each plugin initialises independently, so a slow import cannot
-   * delay a later disable/uninstall event. The returned promise settles when every started load
-   * did; callers that only own the inventory do not need to await it.
+   * Applies a backend snapshot. The desired state (which plugins exist, and which may load) is
+   * applied synchronously, and each plugin initialises independently, so a slow import cannot
+   * delay a later disable/uninstall or safe-mode event. The returned promise settles when every
+   * started load did; callers that only own the inventory do not need to await it.
    */
   applyInventory(summaries: PluginSummary[]): Promise<void> {
     if (this.disposed) return Promise.resolve();
@@ -224,11 +233,12 @@ export class PluginLoader {
     }
 
     const enabled = new Set(
-      summaries.filter((summary) => !summary.disabled).map((summary) => summary.name),
+      summaries.filter((summary) => isLoadable(summary)).map((summary) => summary.name),
     );
     for (const summary of summaries) {
-      if (summary.disabled) {
-        // `unload` also invalidates an in-flight import so stale plugin code never evaluates.
+      if (!isLoadable(summary)) {
+        // `unload` also invalidates an in-flight import so stale plugin code never evaluates;
+        // entering safe mode therefore dismounts every plugin already loaded on this page.
         this.unload(summary.name);
       }
     }
@@ -240,7 +250,7 @@ export class PluginLoader {
 
     const loads: Promise<void>[] = [];
     for (const summary of summaries) {
-      if (summary.disabled) continue;
+      if (!isLoadable(summary)) continue;
       const existing = this.loaded.get(summary.name);
       if (
         existing &&
@@ -275,7 +285,7 @@ export class PluginLoader {
   /** Loads or replaces one plugin, isolating failures to that plugin. */
   async loadPlugin(summary: PluginSummary): Promise<void> {
     if (this.disposed) return;
-    if (summary.disabled) {
+    if (!isLoadable(summary)) {
       this.unload(summary.name);
       return;
     }
@@ -304,7 +314,7 @@ export class PluginLoader {
       if (
         this.loadTokens.get(summary.name) !== token ||
         !desired ||
-        desired.disabled ||
+        !isLoadable(desired) ||
         desired.version !== summary.version ||
         desired.load_type !== summary.load_type ||
         desired.revision !== summary.revision
@@ -364,10 +374,16 @@ export class PluginLoader {
     this.notifyChange();
   }
 
-  /** Reloads one plugin with a fresh generation URL. */
+  /** Reloads one plugin with a fresh generation URL, only if it is currently loadable. */
   async reload(name: string): Promise<void> {
     const summary = this.summaries.get(name);
     if (!summary) return;
+    if (!isLoadable(summary)) {
+      // Reload events carry no inventory of their own: rely on the last synced effective
+      // permission so a stale event cannot re-import a plugin disabled or blocked by safe mode.
+      this.unload(name);
+      return;
+    }
     this.generation += 1;
     await this.loadPlugin(summary);
     this.notifyChange();

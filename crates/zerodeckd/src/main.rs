@@ -733,11 +733,17 @@ async fn run_daemon(
         Some((supervisor, runtime)) => (Some(supervisor), Some(runtime)),
         None => (None, None),
     };
-    let watcher = match start_debug_watcher(Arc::clone(&manager)) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            warn!(error = %err, "failed to start debug hot-reload watcher");
-            None
+    // Safe mode must not reload plugins or emit frontend reload events; skip the watcher
+    // outright (the manager also hides debug plugins while safe mode is active).
+    let watcher = if cli.safe_mode {
+        None
+    } else {
+        match start_debug_watcher(Arc::clone(&manager)) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(error = %err, "failed to start debug hot-reload watcher");
+                None
+            }
         }
     };
     let frontend_dir = config

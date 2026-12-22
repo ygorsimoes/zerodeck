@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use semver::Version;
+use zerodeck_release::archive::{self, ArchiveError, ArchiveMode};
 use zerodeck_release::{
     CandidateOptions, CutOptions, Gh, PackageMode, PackageOptions, PublishOptions, SignOptions,
     UpdateChannelsOptions, asset_table, compute_plan, cut, package, render_body, sign_release,
@@ -390,6 +391,48 @@ enum Command {
         #[arg(long)]
         image_version: String,
     },
+    /// Validate, inspect or deliberately mutate release archives.
+    Archive {
+        #[command(subcommand)]
+        command: ArchiveCommand,
+    },
+    /// Check relative Markdown links and local anchors against a tree.
+    DocsLinks {
+        #[command(subcommand)]
+        command: DocsLinksCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchiveCommand {
+    /// Validate one release archive.
+    Validate {
+        archive: PathBuf,
+        mode: ArchiveMode,
+        /// Require the current user guide and documentation map in a manual archive.
+        #[arg(long)]
+        current: bool,
+    },
+    /// Print the version and build id of one release archive.
+    Identity { archive: PathBuf, mode: ArchiveMode },
+    /// Write a deliberately broken copy of an archive for negative tests.
+    Mutate {
+        source: PathBuf,
+        destination: PathBuf,
+        kind: String,
+        mode: ArchiveMode,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DocsLinksCommand {
+    /// Check relative paths, local anchors and required pages.
+    Check {
+        root: PathBuf,
+        /// Required repository-relative path; repeat for each required file.
+        #[arg(long = "require", value_name = "PATH")]
+        required: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -430,6 +473,10 @@ enum ProvenanceCommand {
 
 fn main() {
     if let Err(error) = run(Cli::parse()) {
+        if let Some(archive_error) = error.downcast_ref::<ArchiveError>() {
+            eprintln!("release archive invalid: {archive_error}");
+            std::process::exit(1);
+        }
         eprintln!("zerodeck-release: {error}");
         let code = if error
             .downcast_ref::<zerodeck_release::Error>()
@@ -993,6 +1040,66 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             digest,
             image_version,
         } => promote_aliases(&gh, &tag, &digest, &image_version)?,
+        Command::Archive { command } => match command {
+            ArchiveCommand::Validate {
+                archive,
+                mode,
+                current,
+            } => {
+                let archive = archive::resolve_path(&archive);
+                if !archive.is_file() {
+                    return Err(ArchiveError::new(format!(
+                        "archive does not exist: {}",
+                        archive.display()
+                    ))
+                    .into());
+                }
+                let (version, build_id) = archive::validate(&archive, mode, current)?;
+                let name = archive.file_name().map_or_else(
+                    || archive.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                println!("release archive valid: {name} version={version} build_id={build_id}");
+            }
+            ArchiveCommand::Identity { archive, mode } => {
+                let archive = archive::resolve_path(&archive);
+                let (version, build_id) = archive::identity(&archive, mode)?;
+                println!("{version}");
+                println!("{build_id}");
+            }
+            ArchiveCommand::Mutate {
+                source,
+                destination,
+                kind,
+                mode,
+            } => {
+                let source = archive::resolve_path(&source);
+                let destination = archive::resolve_path(&destination);
+                archive::mutate(&source, &destination, &kind, mode)?;
+            }
+        },
+        Command::DocsLinks { command } => match command {
+            DocsLinksCommand::Check { root, required } => {
+                let root = archive::resolve_path(&root);
+                if !root.is_dir() {
+                    eprintln!("root is not a directory: {}", root.display());
+                    std::process::exit(2);
+                }
+                let report = zerodeck_release::docs_links::check(&root, &required)?;
+                if report.failures.is_empty() {
+                    println!("documentation links ok: {}", root.display());
+                } else {
+                    for failure in &report.failures {
+                        eprintln!("{failure}");
+                    }
+                    eprintln!(
+                        "documentation check failed: {} problem(s)",
+                        report.failures.len()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        },
     }
     Ok(())
 }

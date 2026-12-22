@@ -172,9 +172,9 @@ which is one reason Docker is the recommended path. Recipes that are Docker by n
 - User-facing procedures belong in the [Steam Deck guide](docs/guides/steamdeck.md); architecture,
   wire contracts and security details belong under [`docs/architecture/`](docs/architecture) and
   [`SECURITY.md`](SECURITY.md). Do not duplicate a procedure across the README, guide and runbook.
-- `deploy/update/tests/docs-links.sh` checks relative links, local anchors and required pages,
-  including the documentation packaged inside a manual archive. Run `just docs-links` after moving,
-  renaming or adding a heading referenced from another page.
+- `just docs-links` (the `crates/zerodeck-release/tests/docs_links.rs` test) checks relative links,
+  local anchors and required pages, including the documentation packaged inside a manual archive. Run
+  it after moving, renaming or adding a heading referenced from another page.
 - Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
   Do not rewrite an accepted ADR; add a new one and list it in the ADR index.
 - The published site (`website/`) is an Astro + Fumadocs build that copies the canonical markdown

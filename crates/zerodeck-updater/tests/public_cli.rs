@@ -395,7 +395,7 @@ fn dashboard_requires_a_terminal_and_does_not_call_the_controller_or_sudo() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("dashboard requer um terminal interativo"),
+        stderr.contains("dashboard requires an interactive terminal"),
         "{stderr}"
     );
     assert!(stderr.contains("zerodeck status --json"), "{stderr}");
@@ -410,7 +410,7 @@ fn dashboard_alias_tui_also_requires_a_terminal() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("dashboard requer um terminal interativo"),
+        stderr.contains("dashboard requires an interactive terminal"),
         "{stderr}"
     );
     assert_eq!(fixture.controller_args(), "");

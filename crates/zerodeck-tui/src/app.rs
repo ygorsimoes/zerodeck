@@ -1,5 +1,7 @@
 //! Dashboard state machine: tabs, selection, help, confirmation modal and pending requests.
 
+use std::cell::Cell;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::model::{Action, DoctorReport, Load, QamStatus, Status};
@@ -14,7 +16,7 @@ pub enum Tab {
     Dashboard,
     /// Doctor checks.
     Diagnostic,
-    /// Native QAM mode and probe state.
+    /// Native QAM mode.
     Qam,
     /// Service logs.
     Logs,
@@ -37,10 +39,10 @@ impl Tab {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
-            Self::Diagnostic => "Diagnóstico",
+            Self::Diagnostic => "Diagnostic",
             Self::Qam => "QAM",
             Self::Logs => "Logs",
-            Self::Actions => "Ações",
+            Self::Actions => "Actions",
         }
     }
 
@@ -83,6 +85,7 @@ impl Tab {
 
 /// Interactive dashboard application state.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct App {
     theme: Theme,
     tab: Tab,
@@ -91,14 +94,15 @@ pub struct App {
     qam: Load<QamStatus>,
     logs: Load<String>,
     logs_scroll: usize,
+    logs_viewport_height: Cell<usize>,
     action_selected: usize,
     confirm: Option<Action>,
     help_open: bool,
     message: Option<String>,
     error: Option<String>,
-    probe: Option<String>,
     pending_action: Option<Action>,
     refresh_requested: bool,
+    qam_requested: bool,
     should_quit: bool,
 }
 
@@ -109,7 +113,8 @@ impl Default for App {
 }
 
 impl App {
-    /// Builds an app with every resource loading and the brand theme resolved from `NO_COLOR`.
+    /// Builds an app with every unprivileged resource loading, QAM waiting for explicit
+    /// authorization, and the brand theme resolved from `NO_COLOR`.
     #[must_use]
     pub fn new() -> Self {
         Self::with_theme(Theme::from_env())
@@ -123,17 +128,18 @@ impl App {
             tab: Tab::Dashboard,
             status: Load::Loading,
             doctor: Load::Loading,
-            qam: Load::Loading,
+            qam: Load::NeedsAuthorization,
             logs: Load::Loading,
             logs_scroll: 0,
+            logs_viewport_height: Cell::new(1),
             action_selected: 0,
             confirm: None,
             help_open: false,
             message: None,
             error: None,
-            probe: None,
             pending_action: None,
             refresh_requested: false,
+            qam_requested: false,
             should_quit: false,
         }
     }
@@ -180,6 +186,19 @@ impl App {
         self.logs_scroll
     }
 
+    /// Records the log viewport height used to clamp scrolling.
+    ///
+    /// The renderer updates this on every frame before keys are handled.
+    pub fn set_logs_viewport_height(&self, height: usize) {
+        self.logs_viewport_height.set(height.max(1));
+    }
+
+    /// Last viewport height recorded by the renderer.
+    #[must_use]
+    pub fn logs_viewport_height(&self) -> usize {
+        self.logs_viewport_height.get()
+    }
+
     /// Selected action index.
     #[must_use]
     pub const fn action_selected(&self) -> usize {
@@ -216,12 +235,6 @@ impl App {
         self.error.as_deref()
     }
 
-    /// Last QAM probe state.
-    #[must_use]
-    pub fn probe(&self) -> Option<&str> {
-        self.probe.as_deref()
-    }
-
     /// Whether the user asked to quit.
     #[must_use]
     pub const fn should_quit(&self) -> bool {
@@ -247,11 +260,6 @@ impl App {
     pub fn set_logs(&mut self, logs: Load<String>) {
         self.logs = logs;
         self.logs_scroll = 0;
-    }
-
-    /// Records the last QAM probe state.
-    pub fn set_probe(&mut self, probe: Option<String>) {
-        self.probe = probe;
     }
 
     /// Shows an informational message and clears any error.
@@ -282,6 +290,11 @@ impl App {
         self.pending_action.take()
     }
 
+    /// Takes the pending authorized QAM load request, if any.
+    pub fn take_qam_request(&mut self) -> bool {
+        std::mem::take(&mut self.qam_requested)
+    }
+
     /// Handles one terminal key event.
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
@@ -309,7 +322,7 @@ impl App {
                 }
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     self.confirm = None;
-                    self.set_message(format!("Ação cancelada: {}", action.label()));
+                    self.set_message(format!("Action cancelled: {}", action.label()));
                 }
                 _ => {}
             }
@@ -326,7 +339,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.refresh_requested = true;
-                self.set_message("Recarregando dados...");
+                self.set_message("Reloading data...");
                 return;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -350,7 +363,8 @@ impl App {
         match self.tab {
             Tab::Actions => self.handle_actions_key(key),
             Tab::Logs => self.handle_logs_key(key),
-            Tab::Dashboard | Tab::Diagnostic | Tab::Qam => {}
+            Tab::Qam => self.handle_qam_key(key),
+            Tab::Dashboard | Tab::Diagnostic => {}
         }
     }
 
@@ -375,10 +389,18 @@ impl App {
             return;
         };
         self.clear_notice();
-        if action.destructive() {
+        if action.privileged() || action.destructive() {
             self.confirm = Some(action);
         } else {
             self.pending_action = Some(action);
+        }
+    }
+
+    fn handle_qam_key(&mut self, key: KeyEvent) {
+        if matches!(key.code, KeyCode::Enter) && !self.qam.is_loading() {
+            self.clear_notice();
+            self.qam = Load::Loading;
+            self.qam_requested = true;
         }
     }
 
@@ -389,7 +411,7 @@ impl App {
             KeyCode::PageUp => self.scroll_logs_up(LOG_PAGE),
             KeyCode::PageDown => self.scroll_logs_down(LOG_PAGE),
             KeyCode::Home => self.logs_scroll = 0,
-            KeyCode::End => self.logs_scroll = self.logs_line_count().saturating_sub(1),
+            KeyCode::End => self.logs_scroll = self.max_logs_scroll(),
             _ => {}
         }
     }
@@ -397,24 +419,32 @@ impl App {
     fn logs_line_count(&self) -> usize {
         match &self.logs {
             Load::Ready(text) => text.lines().count(),
-            Load::Loading | Load::Failed(_) => 0,
+            Load::Loading | Load::NeedsAuthorization | Load::Failed(_) => 0,
         }
     }
 
+    fn max_logs_scroll(&self) -> usize {
+        self.logs_line_count()
+            .saturating_sub(self.logs_viewport_height.get().max(1))
+    }
+
     fn scroll_logs_up(&mut self, amount: usize) {
-        self.logs_scroll = self.logs_scroll.saturating_sub(amount);
+        let max = self.max_logs_scroll();
+        let current = self.logs_scroll.min(max);
+        self.logs_scroll = current.saturating_sub(amount);
     }
 
     fn scroll_logs_down(&mut self, amount: usize) {
-        let max = self.logs_line_count().saturating_sub(1);
-        self.logs_scroll = self.logs_scroll.saturating_add(amount).min(max);
+        let max = self.max_logs_scroll();
+        let current = self.logs_scroll.min(max);
+        self.logs_scroll = current.saturating_add(amount).min(max);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{App, Tab};
-    use crate::model::{Action, Load};
+    use crate::model::{Action, Load, QamStatus};
     use crate::theme::Theme;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -443,16 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn actions_require_confirmation_only_when_destructive() {
+    fn actions_require_confirmation_before_execution() {
         let mut app = app();
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Tab));
+        }
         assert_eq!(app.tab(), Tab::Actions);
         assert_eq!(app.selected_action(), Some(Action::UpdateCheck));
 
         app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.confirm_action(), Some(Action::UpdateCheck));
+        assert_eq!(app.take_action_request(), None);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.confirm_action(), None);
+        assert_eq!(app.take_action_request(), None);
+        assert!(app.message().unwrap_or_default().contains("cancelled"));
+
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.confirm_action(), None);
         assert_eq!(app.take_action_request(), Some(Action::UpdateCheck));
         assert_eq!(app.take_action_request(), None);
@@ -461,23 +499,20 @@ mod tests {
         assert_eq!(app.selected_action(), Some(Action::Upgrade));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.confirm_action(), Some(Action::Upgrade));
-        assert_eq!(app.take_action_request(), None);
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.confirm_action(), None);
         assert_eq!(app.take_action_request(), None);
-        assert!(app.message().unwrap_or_default().contains("cancelada"));
-
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.confirm_action(), Some(Action::Upgrade));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.confirm_action(), None);
         assert_eq!(app.take_action_request(), Some(Action::Upgrade));
 
         app.handle_key(key(KeyCode::End));
-        assert_eq!(app.selected_action(), Some(Action::QamProbe));
+        assert_eq!(app.selected_action(), Some(Action::QamOn));
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.confirm_action(), None);
-        assert_eq!(app.take_action_request(), Some(Action::QamProbe));
+        assert_eq!(app.confirm_action(), Some(Action::QamOn));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.take_action_request(), Some(Action::QamOn));
 
         app.handle_key(key(KeyCode::Home));
         assert_eq!(app.selected_action(), Some(Action::UpdateCheck));
@@ -498,9 +533,9 @@ mod tests {
         app.handle_key(key(KeyCode::Char('r')));
         assert!(app.take_refresh_request());
         assert!(!app.take_refresh_request());
-        assert!(app.message().unwrap_or_default().contains("Recarregando"));
-        app.set_error("falhou");
-        assert_eq!(app.error(), Some("falhou"));
+        assert!(app.message().unwrap_or_default().contains("Reloading"));
+        app.set_error("failed");
+        assert_eq!(app.error(), Some("failed"));
         assert_eq!(app.message(), None);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.error(), None);
@@ -513,10 +548,39 @@ mod tests {
     }
 
     #[test]
+    fn qam_requires_an_explicit_authorized_request() {
+        let mut app = app();
+        assert!(app.qam().needs_authorization());
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.tab(), Tab::Qam);
+        assert!(!app.take_qam_request());
+
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.take_refresh_request());
+        assert!(!app.take_qam_request());
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.qam(), &Load::Loading);
+        assert!(app.take_qam_request());
+        assert!(!app.take_qam_request());
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.take_qam_request());
+
+        app.set_qam(Load::Ready(
+            QamStatus::parse(r#"{"mode":"auto","source":"file"}"#).expect("qam"),
+        ));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.qam(), &Load::Loading);
+        assert!(app.take_qam_request());
+    }
+
+    #[test]
     fn logs_scroll_with_pages_and_end() {
         let mut app = app();
         let lines = (0..25)
-            .map(|index| format!("linha {index}"))
+            .map(|index| format!("line {index}"))
             .collect::<Vec<_>>()
             .join("\n");
         app.set_logs(Load::Ready(lines));
@@ -537,6 +601,33 @@ mod tests {
         assert_eq!(app.logs_scroll(), 0);
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.logs_scroll(), 0);
+    }
+
+    #[test]
+    fn logs_end_then_up_moves_one_step() {
+        let mut app = app();
+        let lines = (0..60)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.set_logs(Load::Ready(lines));
+        app.set_logs_viewport_height(10);
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        assert_eq!(app.tab(), Tab::Logs);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.logs_scroll(), 50);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.logs_scroll(), 49);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.logs_scroll(), 48);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.logs_scroll(), 49);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.logs_scroll(), 50);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.logs_scroll(), 50);
     }
 
     #[test]

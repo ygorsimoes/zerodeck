@@ -1,5 +1,7 @@
 //! Ratatui rendering for the `ZeroDeck` terminal dashboard.
 
+use std::borrow::Cow;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -17,8 +19,14 @@ use crate::theme::Theme;
 
 /// Renders the whole dashboard into `area`/`buf`.
 ///
-/// This is the single rendering entry point used by the crossterm loop and by `TestBackend` tests.
-pub fn render_app(app: &App, area: Rect, buf: &mut Buffer) {
+/// `command_line` resolves the exact command shown in the confirmation modal. This is the single
+/// rendering entry point used by the crossterm loop and by `TestBackend` tests.
+pub fn render_app(
+    app: &App,
+    area: Rect,
+    buf: &mut Buffer,
+    command_line: &dyn Fn(Action) -> String,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -44,7 +52,7 @@ pub fn render_app(app: &App, area: Rect, buf: &mut Buffer) {
     if app.help_open() {
         render_help(app, area, buf);
     } else if let Some(action) = app.confirm_action() {
-        render_confirm(app, action, area, buf);
+        render_confirm(app, action, area, buf, command_line);
     }
 }
 
@@ -55,15 +63,15 @@ fn panel(title: &str, theme: Theme) -> Block<'static> {
         .title(Span::styled(title.to_owned(), theme.title()))
 }
 
-fn field_line(label: &str, value: impl Into<String>, theme: Theme) -> Line<'static> {
+fn field_line<'a>(label: &str, value: impl Into<Cow<'a, str>>, theme: Theme) -> Line<'a> {
     Line::from(vec![
         Span::styled(format!("{label}: "), theme.muted()),
         Span::styled(value.into(), Style::new()),
     ])
 }
 
-fn option_text(value: Option<&str>) -> String {
-    value.map_or_else(|| "—".to_owned(), str::to_owned)
+fn option_text(value: Option<&str>) -> Cow<'_, str> {
+    value.map_or(Cow::Borrowed("—"), Cow::Borrowed)
 }
 
 fn short_digest(value: &str) -> String {
@@ -87,6 +95,35 @@ fn is_expired(expires: u64) -> bool {
         .is_ok_and(|elapsed| elapsed.as_secs() > expires)
 }
 
+fn format_timestamp(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
+    let seconds_of_day = seconds % 86_400;
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Converts days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
 fn render_header(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     let status = app.status().ready();
@@ -100,16 +137,16 @@ fn render_header(app: &App, area: Rect, buf: &mut Buffer) {
             theme.info(),
         ),
         Span::raw("  "),
-        Span::styled("canal: ", theme.muted()),
+        Span::styled("channel: ", theme.muted()),
         Span::styled(option_text(channel), theme.header()),
         Span::raw("  "),
     ];
     let (badge, badge_style) = health_badge(app.doctor(), theme);
     spans.push(Span::styled(badge, badge_style));
     let line1 = Line::from(spans);
-    let source = status.map_or("carregando status", Status::source_label);
+    let source = status.map_or("loading status", Status::source_label);
     let line2 = Line::from(Span::styled(
-        format!("fonte: {source}  ·  dashboard ZeroDeck"),
+        format!("source: {source}  ·  ZeroDeck dashboard"),
         theme.muted(),
     ));
     Paragraph::new(Text::from(vec![line1, line2])).render(area, buf);
@@ -117,16 +154,16 @@ fn render_header(app: &App, area: Rect, buf: &mut Buffer) {
 
 fn health_badge(doctor: &Load<DoctorReport>, theme: Theme) -> (String, Style) {
     match doctor {
-        Load::Loading => ("● verificação pendente".to_owned(), theme.warn()),
-        Load::Failed(_) => ("● diagnóstico indisponível".to_owned(), theme.danger()),
+        Load::Loading | Load::NeedsAuthorization => ("● checking".to_owned(), theme.warn()),
+        Load::Failed(_) => ("● diagnostics unavailable".to_owned(), theme.danger()),
         Load::Ready(report) => {
             let (_, warn, fail) = report.counts();
             if fail > 0 {
-                ("● falha".to_owned(), theme.danger())
+                ("● failure".to_owned(), theme.danger())
             } else if warn > 0 || !report.healthy {
-                ("● atenção".to_owned(), theme.warn())
+                ("● warning".to_owned(), theme.warn())
             } else {
-                ("● saudável".to_owned(), theme.ok())
+                ("● healthy".to_owned(), theme.ok())
             }
         }
     }
@@ -146,13 +183,13 @@ fn render_notice(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     let line = if let Some(error) = app.error() {
         Line::from(vec![
-            Span::styled("Erro: ", theme.danger()),
-            Span::styled(error.to_owned(), theme.danger()),
+            Span::styled("Error: ", theme.danger()),
+            Span::styled(error, theme.danger()),
         ])
     } else if let Some(message) = app.message() {
         Line::from(vec![
             Span::styled("• ", theme.accent()),
-            Span::styled(message.to_owned(), theme.info()),
+            Span::styled(message, theme.info()),
         ])
     } else {
         Line::from("")
@@ -163,19 +200,21 @@ fn render_notice(app: &App, area: Rect, buf: &mut Buffer) {
 fn render_footer(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     let hint = if app.help_open() {
-        "Esc/? fechar ajuda · q sair"
+        "Esc/? close help · q quit"
     } else if app.confirm_action().is_some() {
-        "Enter confirmar · Esc cancelar"
+        "Enter/y confirm · Esc/n cancel"
     } else if app.tab() == Tab::Logs {
-        "Tab/←→ abas · ↑↓/j k rolar · PgUp/PgDn/End · r atualizar · ? ajuda · q sair"
+        "Tab/←→ tabs · ↑↓/j k scroll · Home/End/PgUp/PgDn · r refresh · ? help · q quit"
+    } else if app.tab() == Tab::Qam {
+        "Tab/Shift-Tab/←→ tabs · Enter load QAM via sudo · r refresh · ? help · q quit"
     } else {
-        "Tab/Shift-Tab/←→ abas · ↑↓/j k seleção · Enter confirmar · r atualizar · ? ajuda · q sair"
+        "Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit"
     };
     Paragraph::new(Line::from(Span::styled(hint, theme.muted()))).render(area, buf);
 }
 
 fn render_message_panel(title: &str, message: &str, theme: Theme, area: Rect, buf: &mut Buffer) {
-    Paragraph::new(Line::from(Span::styled(message.to_owned(), theme.info())))
+    Paragraph::new(Line::from(Span::styled(message, theme.info())))
         .block(panel(title, theme))
         .wrap(Wrap { trim: false })
         .render(area, buf);
@@ -190,8 +229,8 @@ fn render_failed_panel(
     buf: &mut Buffer,
 ) {
     Paragraph::new(Text::from(vec![
-        Line::from(Span::styled(heading.to_owned(), theme.danger())),
-        Line::from(error.to_owned()),
+        Line::from(Span::styled(heading, theme.danger())),
+        Line::from(error),
     ]))
     .block(panel(title, theme))
     .wrap(Wrap { trim: false })
@@ -202,12 +241,21 @@ fn render_dashboard(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     match app.status() {
         Load::Loading => {
-            render_message_panel("Dashboard", "Carregando status...", theme, area, buf);
+            render_message_panel("Dashboard", "Loading status...", theme, area, buf);
+        }
+        Load::NeedsAuthorization => {
+            render_message_panel(
+                "Dashboard",
+                "Status requires authorization.",
+                theme,
+                area,
+                buf,
+            );
         }
         Load::Failed(error) => {
             render_failed_panel(
                 "Dashboard",
-                "Falha ao carregar status",
+                "Failed to load status",
                 error,
                 theme,
                 area,
@@ -216,10 +264,10 @@ fn render_dashboard(app: &App, area: Rect, buf: &mut Buffer) {
         }
         Load::Ready(Status::Unavailable { detail }) => {
             Paragraph::new(Text::from(vec![
-                Line::from(Span::styled("Status indisponível", theme.warn())),
-                Line::from(detail.clone()),
+                Line::from(Span::styled("Status unavailable", theme.warn())),
+                Line::from(detail.as_str()),
                 Line::from(Span::styled(
-                    "Execute `zerodeck status --json` para tentar novamente.",
+                    "Run `zerodeck status --json` to try again.",
                     theme.muted(),
                 )),
             ]))
@@ -271,26 +319,26 @@ fn render_status_panels(status: &Status, theme: Theme, area: Rect, buf: &mut Buf
 fn render_install_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buffer) {
     let mut lines = vec![
         field_line(
-            "Versão instalada",
+            "Installed version",
             option_text(status.installed_version()),
             theme,
         ),
         field_line("Build", option_text(status.installed_build_id()), theme),
-        field_line("Canal", option_text(status.channel_label()), theme),
-        field_line("Confirmado", short_option(status.last_confirmed()), theme),
-        field_line("Ativo", short_option(status.active()), theme),
+        field_line("Channel", option_text(status.channel_label()), theme),
+        field_line("Confirmed", short_option(status.last_confirmed()), theme),
+        field_line("Active", short_option(status.active()), theme),
         field_line("Rollback", short_option(status.rollback()), theme),
     ];
     if let Some(version) = status.controller_version()
         && status.installed_version() != Some(version)
     {
-        lines.push(field_line("Controller", version.to_owned(), theme));
+        lines.push(field_line("Controller", version, theme));
     }
     if let Some(pending) = status.pending() {
         lines.push(field_line(
-            "Pendente",
+            "Pending",
             format!(
-                "{} · candidato {} · was_running={}",
+                "{} · candidate {} · was_running={}",
                 pending.phase,
                 short_option(pending.candidate.as_deref()),
                 pending.was_running
@@ -299,42 +347,42 @@ fn render_install_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buf
         ));
     }
     Paragraph::new(Text::from(lines))
-        .block(panel("Instalação", theme))
+        .block(panel("Installation", theme))
         .render(area, buf);
 }
 
 fn render_candidate_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buffer) {
     let lines = match status.candidate_state() {
         Some(CandidateState::Release(candidate)) => vec![
-            field_line("Versão", candidate.version.clone(), theme),
-            field_line("Build", candidate.build_id.clone(), theme),
-            field_line("Canal", candidate.channel.clone(), theme),
-            field_line("Tamanho", format!("{} bytes", candidate.size), theme),
+            field_line("Version", candidate.version.as_str(), theme),
+            field_line("Build", candidate.build_id.as_str(), theme),
+            field_line("Channel", candidate.channel.as_str(), theme),
+            field_line("Size", format!("{} bytes", candidate.size), theme),
             field_line("Digest", short_digest(&candidate.digest), theme),
         ],
         Some(CandidateState::Unknown) => vec![Line::from(Span::styled(
-            "Candidato desconhecido (autorização ilegível)",
+            "Unknown candidate (authorization unreadable)",
             theme.warn(),
         ))],
         Some(CandidateState::None) => vec![Line::from(Span::styled(
-            "Nenhum candidato autorizado",
+            "No authorized candidate",
             theme.muted(),
         ))],
         None => vec![Line::from(Span::styled(
-            "Snapshot público não inclui o candidato",
+            "Public snapshot does not include the candidate",
             theme.muted(),
         ))],
     };
     Paragraph::new(Text::from(lines))
-        .block(panel("Candidato", theme))
+        .block(panel("Candidate", theme))
         .render(area, buf);
 }
 
-fn preview_lines(preview: &Preview, theme: Theme) -> Vec<Line<'static>> {
+fn preview_lines(preview: &Preview, theme: Theme) -> Vec<Line<'_>> {
     let expires = if is_expired(preview.expires) {
-        format!("{} (expirado)", preview.expires)
+        format!("{} (expired)", format_timestamp(preview.expires))
     } else {
-        preview.expires.to_string()
+        format_timestamp(preview.expires)
     };
     vec![
         Line::from(vec![
@@ -342,22 +390,17 @@ fn preview_lines(preview: &Preview, theme: Theme) -> Vec<Line<'static>> {
             Span::raw("  "),
             Span::styled(format!("v{}", preview.version), theme.header()),
         ]),
-        field_line("Build", preview.build_id.clone(), theme),
-        field_line("Escopo", option_text(preview.scope.as_deref()), theme),
+        field_line("Build", preview.build_id.as_str(), theme),
+        field_line("Scope", option_text(preview.scope.as_deref()), theme),
         field_line("Anchor", short_option(preview.anchor.as_deref()), theme),
-        field_line("Expira", expires, theme),
+        field_line("Expires", expires, theme),
         field_line("Digest", short_digest(&preview.digest), theme),
     ]
 }
 
 fn render_preview_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buffer) {
     let lines = status.preview().map_or_else(
-        || {
-            vec![Line::from(Span::styled(
-                "Nenhum preview ativo",
-                theme.muted(),
-            ))]
-        },
+        || vec![Line::from(Span::styled("No active preview", theme.muted()))],
         |preview| preview_lines(preview, theme),
     );
     Paragraph::new(Text::from(lines))
@@ -370,12 +413,12 @@ fn render_quarantine_panel(status: &Status, theme: Theme, area: Rect, buf: &mut 
     let count = status.quarantine_count();
     if count == 0 {
         lines.push(Line::from(Span::styled(
-            "Nenhum digest em quarentena",
+            "No quarantined digests",
             theme.ok(),
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            format!("{count} item(ns) em quarentena"),
+            format!("{count} quarantined item(s)"),
             theme.warn(),
         )));
         let digests = status.quarantine();
@@ -387,32 +430,32 @@ fn render_quarantine_panel(status: &Status, theme: Theme, area: Rect, buf: &mut 
         }
         if digests.len() > 4 {
             lines.push(Line::from(Span::styled(
-                format!("  +{} outro(s)", digests.len() - 4),
+                format!("  +{} more", digests.len() - 4),
                 theme.muted(),
             )));
         }
     }
     Paragraph::new(Text::from(lines))
-        .block(panel("Quarentena", theme))
+        .block(panel("Quarantine", theme))
         .render(area, buf);
 }
 
-fn result_lines(status: &Status, theme: Theme) -> Vec<Line<'static>> {
+fn result_lines(status: &Status, theme: Theme) -> Vec<Line<'_>> {
     if matches!(status, Status::Public(_)) {
         return vec![Line::from(Span::styled(
-            "Não disponível no snapshot público",
+            "Not available in the public snapshot",
             theme.muted(),
         ))];
     }
     vec![
-        field_line("Resultado", option_text(status.last_result()), theme),
-        field_line("Erro", option_text(status.last_error()), theme),
+        field_line("Result", option_text(status.last_result()), theme),
+        field_line("Error", option_text(status.last_error()), theme),
     ]
 }
 
 fn render_result_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buffer) {
     Paragraph::new(Text::from(result_lines(status, theme)))
-        .block(panel("Último resultado / erro", theme))
+        .block(panel("Last result / error", theme))
         .wrap(Wrap { trim: false })
         .render(area, buf);
 }
@@ -424,28 +467,28 @@ fn render_quarantine_and_result_panel(status: &Status, theme: Theme, area: Rect,
     render_result_panel(status, theme, chunks[1], buf);
 }
 
-fn update_lines(update: &UpdateCheck, theme: Theme) -> Vec<Line<'static>> {
+fn update_lines(update: &UpdateCheck, theme: Theme) -> Vec<Line<'_>> {
     vec![
         field_line("Outcome", option_text(update.outcome.as_deref()), theme),
-        field_line("Canal", option_text(update.channel.as_deref()), theme),
+        field_line("Channel", option_text(update.channel.as_deref()), theme),
         field_line(
-            "Disponível",
+            "Available",
             option_text(update.available_version.as_deref()),
             theme,
         ),
         field_line(
-            "Válido até",
+            "Valid until",
             update
                 .valid_until
-                .map_or_else(|| "—".to_owned(), |value| value.to_string()),
+                .map_or_else(|| "—".to_owned(), format_timestamp),
             theme,
         ),
-        field_line("Falha", option_text(update.failure.as_deref()), theme),
+        field_line("Failure", option_text(update.failure.as_deref()), theme),
         field_line(
-            "Verificado em",
+            "Checked at",
             update
                 .checked_at
-                .map_or_else(|| "—".to_owned(), |value| value.to_string()),
+                .map_or_else(|| "—".to_owned(), format_timestamp),
             theme,
         ),
     ]
@@ -455,16 +498,16 @@ fn render_update_panel(status: &Status, theme: Theme, area: Rect, buf: &mut Buff
     let lines = match status.update() {
         Some(update) => update_lines(update, theme),
         None if matches!(status, Status::Public(_)) => vec![Line::from(Span::styled(
-            "Nenhum check de update registrado",
+            "No update check recorded",
             theme.muted(),
         ))],
         None => vec![Line::from(Span::styled(
-            "Documento do controller não inclui o último check de update",
+            "Controller document does not include the last update check",
             theme.muted(),
         ))],
     };
     Paragraph::new(Text::from(lines))
-        .block(panel("Último check de update", theme))
+        .block(panel("Last update check", theme))
         .render(area, buf);
 }
 
@@ -472,12 +515,21 @@ fn render_diagnostics(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     match app.doctor() {
         Load::Loading => {
-            render_message_panel("Diagnóstico", "Carregando diagnóstico...", theme, area, buf);
+            render_message_panel("Diagnostic", "Loading diagnostics...", theme, area, buf);
+        }
+        Load::NeedsAuthorization => {
+            render_message_panel(
+                "Diagnostic",
+                "Diagnostics require authorization.",
+                theme,
+                area,
+                buf,
+            );
         }
         Load::Failed(error) => {
             render_failed_panel(
-                "Diagnóstico",
-                "Falha ao carregar diagnóstico",
+                "Diagnostic",
+                "Failed to load diagnostics",
                 error,
                 theme,
                 area,
@@ -485,13 +537,13 @@ fn render_diagnostics(app: &App, area: Rect, buf: &mut Buffer) {
             );
         }
         Load::Ready(report) => {
-            let block = panel("Diagnóstico", theme);
+            let block = panel("Diagnostic", theme);
             let inner = block.inner(area);
             block.render(area, buf);
             let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
             let (ok, warn, fail) = report.counts();
             let summary = Line::from(vec![
-                Span::styled("Resumo: ", theme.muted()),
+                Span::styled("Summary: ", theme.muted()),
                 Span::styled(format!("{ok} ok"), theme.ok()),
                 Span::raw(" · "),
                 Span::styled(format!("{warn} warn"), theme.warn()),
@@ -510,9 +562,9 @@ fn render_diagnostics(app: &App, area: Rect, buf: &mut Buffer) {
                     };
                     let mut spans = vec![
                         Span::styled(format!("{} ", check.status.symbol()), style),
-                        Span::styled(check.name.clone(), theme.header()),
+                        Span::styled(check.name.as_str(), theme.header()),
                         Span::raw(": "),
-                        Span::raw(check.detail.clone()),
+                        Span::raw(check.detail.as_str()),
                     ];
                     if let Some(code) = &check.code {
                         spans.push(Span::styled(format!(" [{code}]"), theme.muted()));
@@ -528,23 +580,48 @@ fn render_diagnostics(app: &App, area: Rect, buf: &mut Buffer) {
 fn render_qam(app: &App, area: Rect, buf: &mut Buffer) {
     let theme = app.theme();
     match app.qam() {
-        Load::Loading => render_message_panel("QAM", "Carregando QAM...", theme, area, buf),
+        Load::Loading => render_message_panel("QAM", "Loading QAM...", theme, area, buf),
+        Load::NeedsAuthorization => {
+            let lines = vec![
+                Line::from(Span::styled("Authorization required", theme.warn())),
+                Line::from("QAM status reads root-owned state and is queried through sudo."),
+                Line::from(Span::styled(
+                    "Press Enter to query QAM status via sudo.",
+                    theme.header(),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Tip: use the Actions tab to switch QAM off/auto/on, or run `zerodeck qam <mode>`.",
+                    theme.muted(),
+                )),
+            ];
+            Paragraph::new(Text::from(lines))
+                .block(panel("QAM", theme))
+                .wrap(Wrap { trim: false })
+                .render(area, buf);
+        }
         Load::Failed(error) => {
-            render_failed_panel("QAM", "Falha ao carregar QAM", error, theme, area, buf);
+            let lines = vec![
+                Line::from(Span::styled("Failed to load QAM", theme.danger())),
+                Line::from(error.as_str()),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Press Enter to retry via sudo.",
+                    theme.muted(),
+                )),
+            ];
+            Paragraph::new(Text::from(lines))
+                .block(panel("QAM", theme))
+                .wrap(Wrap { trim: false })
+                .render(area, buf);
         }
         Load::Ready(qam) => {
             let lines = vec![
-                field_line("Modo", qam.mode.clone(), theme),
-                field_line("Fonte", qam.source.clone(), theme),
-                field_line(
-                    "Probe",
-                    app.probe()
-                        .map_or_else(|| "não executado".to_owned(), str::to_owned),
-                    theme,
-                ),
+                field_line("Mode", qam.mode.as_str(), theme),
+                field_line("Source", qam.source.as_str(), theme),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Dica: use a aba Ações para alternar QAM off/auto/on ou execute `zerodeck qam <modo>`.",
+                    "Tip: use the Actions tab to switch QAM off/auto/on, or run `zerodeck qam <mode>`.",
                     theme.muted(),
                 )),
             ];
@@ -562,29 +639,36 @@ fn render_logs(app: &App, area: Rect, buf: &mut Buffer) {
     let inner = block.inner(area);
     match app.logs() {
         Load::Loading => {
-            Paragraph::new(Line::from(Span::styled("Carregando logs...", theme.info())))
+            Paragraph::new(Line::from(Span::styled("Loading logs...", theme.info())))
                 .block(block)
                 .render(area, buf);
         }
+        Load::NeedsAuthorization => {
+            Paragraph::new(Line::from(Span::styled(
+                "Logs require authorization.",
+                theme.info(),
+            )))
+            .block(block)
+            .render(area, buf);
+        }
         Load::Failed(error) => {
             Paragraph::new(Text::from(vec![
-                Line::from(Span::styled("Falha ao carregar logs", theme.danger())),
-                Line::from(error.clone()),
+                Line::from(Span::styled("Failed to load logs", theme.danger())),
+                Line::from(error.as_str()),
             ]))
             .block(block)
             .wrap(Wrap { trim: false })
             .render(area, buf);
         }
         Load::Ready(text) => {
-            let lines: Vec<Line<'_>> = text
-                .lines()
-                .map(|line| Line::from(line.to_owned()))
-                .collect();
-            let max_scroll = lines.len().saturating_sub(inner.height as usize);
+            let lines: Vec<Line<'_>> = text.lines().map(Line::from).collect();
+            let viewport_height = usize::from(inner.height.max(1));
+            app.set_logs_viewport_height(viewport_height);
+            let max_scroll = lines.len().saturating_sub(viewport_height);
             let scroll = app.logs_scroll().min(max_scroll);
             let scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
             let body = if lines.is_empty() {
-                Text::from("(sem linhas)")
+                Text::from("(no lines)")
             } else {
                 Text::from(lines)
             };
@@ -607,21 +691,21 @@ fn render_actions(app: &App, area: Rect, buf: &mut Buffer) {
                 theme.ok()
             };
             let mut spans = vec![
-                Span::styled(action.label().to_owned(), theme.header()),
+                Span::styled(action.label(), theme.header()),
                 Span::raw("  ·  "),
                 Span::styled(action.command_display(), theme.muted()),
                 Span::raw("  ·  "),
-                Span::styled(action.privilege_hint().to_owned(), privilege_style),
+                Span::styled(action.privilege_hint(), privilege_style),
             ];
             if action.destructive() {
                 spans.push(Span::raw("  ·  "));
-                spans.push(Span::styled("destrutiva", theme.danger()));
+                spans.push(Span::styled("destructive", theme.danger()));
             }
             ListItem::new(Line::from(spans))
         })
         .collect();
     let list = List::new(items)
-        .block(panel("Ações", theme))
+        .block(panel("Actions", theme))
         .highlight_style(theme.selection())
         .highlight_symbol("▶ ");
     let mut state = ListState::default();
@@ -629,7 +713,13 @@ fn render_actions(app: &App, area: Rect, buf: &mut Buffer) {
     StatefulWidget::render(list, area, buf, &mut state);
 }
 
-fn render_confirm(app: &App, action: Action, area: Rect, buf: &mut Buffer) {
+fn render_confirm(
+    app: &App,
+    action: Action,
+    area: Rect,
+    buf: &mut Buffer,
+    command_line: &dyn Fn(Action) -> String,
+) {
     let theme = app.theme();
     let vertical = Layout::vertical([
         Constraint::Percentage(20),
@@ -645,31 +735,33 @@ fn render_confirm(app: &App, action: Action, area: Rect, buf: &mut Buffer) {
     .split(vertical[1]);
     let popup = horizontal[1];
     Clear.render(popup, buf);
+    let warning = if action.destructive() {
+        "This action changes the installation and ZeroDeck state."
+    } else {
+        "This read-only check runs through the privileged controller path (sudo)."
+    };
     let lines = vec![
-        field_line("Ação", action.label().to_owned(), theme),
-        field_line("Comando", action.command_display(), theme),
+        field_line("Action", action.label(), theme),
+        field_line("Command", command_line(action), theme),
         field_line(
-            "Privilégio",
+            "Privilege",
             if action.privileged() {
-                "requer sudo (autorização)".to_owned()
+                "requires sudo (authorization)"
             } else {
-                "sem sudo".to_owned()
+                "no sudo"
             },
             theme,
         ),
         Line::from(""),
-        Line::from(Span::styled(
-            "Esta ação altera a instalação e o estado do ZeroDeck.",
-            theme.warn(),
-        )),
+        Line::from(Span::styled(warning, theme.warn())),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter confirmar · Esc cancelar",
+            "Enter/y confirm · Esc/n cancel",
             theme.header(),
         )),
     ];
     Paragraph::new(Text::from(lines))
-        .block(panel("Confirmar ação", theme))
+        .block(panel("Confirm action", theme))
         .wrap(Wrap { trim: false })
         .render(popup, buf);
 }
@@ -691,36 +783,36 @@ fn render_help(app: &App, area: Rect, buf: &mut Buffer) {
     let popup = horizontal[1];
     Clear.render(popup, buf);
     let entries = [
-        ("Tab / Shift-Tab / ← →", "alternar abas"),
-        ("↑ ↓ / j k", "selecionar ação ou rolar logs"),
-        ("Enter", "confirmar ação selecionada"),
-        ("Esc", "cancelar modal ou fechar ajuda"),
-        ("PgUp / PgDn / End", "rolar logs"),
-        ("r", "recarregar dados"),
-        ("?", "abrir esta ajuda"),
-        ("q", "sair"),
+        ("Tab / Shift-Tab / ← →", "switch tabs"),
+        ("↑ ↓ / j k", "select action or scroll logs"),
+        ("Enter", "confirm action; load QAM on the QAM tab"),
+        ("Esc", "cancel modal or close help"),
+        ("Home / End / PgUp / PgDn", "scroll logs or jump in actions"),
+        ("r", "reload status, diagnostics and logs"),
+        ("?", "open this help"),
+        ("q / Ctrl-C", "quit"),
     ];
     let mut lines = Vec::new();
     for (keys, description) in entries {
         lines.push(Line::from(vec![
-            Span::styled(format!("{keys:<22}"), theme.header()),
+            Span::styled(format!("{keys:<24}"), theme.header()),
             Span::raw(description),
         ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Ações destrutivas exigem confirmação no modal antes de sair do dashboard.",
+        "Privileged actions always open a confirmation modal with the exact command before leaving the dashboard.",
         theme.muted(),
     )));
     Paragraph::new(Text::from(lines))
-        .block(panel("Ajuda — teclas", theme))
+        .block(panel("Help — keys", theme))
         .wrap(Wrap { trim: false })
         .render(popup, buf);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_app;
+    use super::{format_timestamp, render_app};
     use crate::app::App;
     use crate::model::{Action, DoctorReport, Load, QamStatus, Status};
     use crate::theme::Theme;
@@ -802,17 +894,35 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn render_buffer(app: &App, width: u16, height: u16) -> Buffer {
+    fn display_command(action: Action) -> String {
+        action.command_display()
+    }
+
+    fn render_buffer_with(
+        app: &App,
+        width: u16,
+        height: u16,
+        command_line: &dyn Fn(Action) -> String,
+    ) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal
-            .draw(|frame| render_app(app, frame.area(), frame.buffer_mut()))
+            .draw(|frame| render_app(app, frame.area(), frame.buffer_mut(), command_line))
             .expect("draw");
         terminal.backend().buffer().clone()
     }
 
-    fn render_text(app: &App, width: u16, height: u16) -> String {
-        let buffer = render_buffer(app, width, height);
+    fn render_buffer(app: &App, width: u16, height: u16) -> Buffer {
+        render_buffer_with(app, width, height, &display_command)
+    }
+
+    fn render_text_with(
+        app: &App,
+        width: u16,
+        height: u16,
+        command_line: &dyn Fn(Action) -> String,
+    ) -> String {
+        let buffer = render_buffer_with(app, width, height, command_line);
         let area = buffer.area;
         let mut output = String::new();
         for y in 0..area.height {
@@ -824,6 +934,10 @@ mod tests {
         output
     }
 
+    fn render_text(app: &App, width: u16, height: u16) -> String {
+        render_text_with(app, width, height, &display_command)
+    }
+
     fn ready_app(status: &str, doctor: &str) -> App {
         let mut app = App::with_theme(Theme::color());
         app.set_status(Load::Ready(Status::parse(status).expect("status")));
@@ -831,7 +945,7 @@ mod tests {
         app.set_qam(Load::Ready(
             QamStatus::parse(r#"{"mode":"auto","source":"file"}"#).expect("qam"),
         ));
-        app.set_logs(Load::Ready("linha 0\nlinha 1\nlinha 2".to_owned()));
+        app.set_logs(Load::Ready("line 0\nline 1\nline 2".to_owned()));
         app
     }
 
@@ -842,26 +956,27 @@ mod tests {
         for expected in [
             "ZeroDeck",
             "v0.1.7",
-            "canal: stable",
-            "saudável",
+            "channel: stable",
+            "healthy",
             "Dashboard",
-            "Diagnóstico",
+            "Diagnostic",
             "QAM",
             "Logs",
-            "Ações",
-            "Instalação",
+            "Actions",
+            "Installation",
             "build-public",
             "Preview",
             "PR #42",
             "managed",
-            "Expira",
-            "1893456000",
-            "Quarentena",
-            "2 item(ns) em quarentena",
-            "Último check de update",
+            "Expires",
+            "2030-01-01 00:00:00 UTC",
+            "Quarantine",
+            "2 quarantined item(s)",
+            "Last update check",
             "Outcome: available",
             "0.1.8",
-            "1700003600",
+            "2023-11-14 23:13:20 UTC",
+            "2023-11-14 22:13:20 UTC",
             "Tab/Shift-Tab",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
@@ -873,16 +988,16 @@ mod tests {
         let app = ready_app(CONTROLLER_JSON, DOCTOR_JSON);
         let text = render_text(&app, 120, 40);
         for expected in [
-            "fonte: controller",
-            "Candidato",
+            "source: controller",
+            "Candidate",
             "0.1.8",
             "build-candidate",
             "beta",
             "1048576 bytes",
-            "Quarentena",
-            "1 item(ns) em quarentena",
+            "Quarantine",
+            "1 quarantined item(s)",
             "PR #7",
-            "Último resultado / erro",
+            "Last result / error",
             "upgraded to 0.1.7",
             "none",
         ] {
@@ -894,20 +1009,20 @@ mod tests {
     fn renders_unavailable_loading_and_failed_states() {
         let mut app = App::with_theme(Theme::color());
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("Carregando status"));
+        assert!(text.contains("Loading status"));
 
-        app.set_status(Load::Failed("permissão negada".to_owned()));
+        app.set_status(Load::Failed("permission denied".to_owned()));
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("Falha ao carregar status"));
-        assert!(text.contains("permissão negada"));
+        assert!(text.contains("Failed to load status"));
+        assert!(text.contains("permission denied"));
 
         app.set_status(Load::Ready(
-            Status::parse(r#"{"schema":1,"available":false,"detail":"snapshot público ausente"}"#)
+            Status::parse(r#"{"schema":1,"available":false,"detail":"public snapshot missing"}"#)
                 .expect("unavailable"),
         ));
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("Status indisponível"));
-        assert!(text.contains("snapshot público ausente"));
+        assert!(text.contains("Status unavailable"));
+        assert!(text.contains("public snapshot missing"));
     }
 
     #[test]
@@ -916,7 +1031,7 @@ mod tests {
         app.handle_key(key(KeyCode::Tab));
         let text = render_text(&app, 100, 30);
         for expected in [
-            "Resumo: 1 ok · 1 warn · 1 fail",
+            "Summary: 1 ok · 1 warn · 1 fail",
             "✔",
             "!",
             "✖",
@@ -929,72 +1044,119 @@ mod tests {
     }
 
     #[test]
-    fn renders_qam_and_probe_state() {
+    fn renders_qam_authorization_ready_and_failed_states() {
         let mut app = ready_app(PUBLIC_JSON, DOCTOR_JSON);
         app.handle_key(key(KeyCode::Tab));
         app.handle_key(key(KeyCode::Tab));
         let text = render_text(&app, 100, 30);
-        for expected in ["Modo: auto", "Fonte: file", "Probe: não executado", "Dica:"] {
+        for expected in ["Mode: auto", "Source: file", "Tip:"] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
-        app.set_probe(Some("concluído".to_owned()));
+        assert!(!text.to_lowercase().contains("probe"), "{text}");
+
+        app.set_qam(Load::NeedsAuthorization);
         let text = render_text(&app, 100, 30);
-        assert!(text.contains("Probe: concluído"));
+        for expected in [
+            "Authorization required",
+            "Press Enter to query QAM status via sudo.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+
+        app.set_qam(Load::Failed("permission denied".to_owned()));
+        let text = render_text(&app, 100, 30);
+        for expected in [
+            "Failed to load QAM",
+            "permission denied",
+            "Press Enter to retry via sudo.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 
     #[test]
     fn renders_logs_with_scroll() {
         let mut app = ready_app(PUBLIC_JSON, DOCTOR_JSON);
         let lines = (0..60)
-            .map(|index| format!("linha {index}"))
+            .map(|index| format!("line {index}"))
             .collect::<Vec<_>>()
             .join("\n");
         app.set_logs(Load::Ready(lines));
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        let text = render_text(&app, 100, 24);
+        assert!(text.contains("line 0"), "{text}");
+
         app.handle_key(key(KeyCode::End));
         let text = render_text(&app, 100, 24);
-        assert!(text.contains("linha 59"), "{text}");
-        assert!(!text.contains("linha 0 "), "{text}");
+        assert!(text.contains("line 59"), "{text}");
+        assert!(!text.contains("line 0 "), "{text}");
+
+        app.handle_key(key(KeyCode::Up));
+        let text = render_text(&app, 100, 24);
+        assert!(!text.contains("line 59"), "{text}");
+        assert!(text.contains("line 58"), "{text}");
+
         app.handle_key(key(KeyCode::Home));
         let text = render_text(&app, 100, 24);
-        assert!(text.contains("linha 0"), "{text}");
+        assert!(text.contains("line 0"), "{text}");
     }
 
     #[test]
-    fn renders_actions_and_destructive_confirmation_modal() {
+    fn renders_actions_and_confirmation_modal_with_exact_command() {
         let mut app = ready_app(PUBLIC_JSON, DOCTOR_JSON);
         for _ in 0..4 {
             app.handle_key(key(KeyCode::Tab));
         }
         let text = render_text(&app, 120, 30);
         for expected in [
-            "Verificar atualização",
+            "Check for update",
             "zerodeckctl update --apply --start",
-            "requer sudo",
-            "sem sudo",
-            "destrutiva",
+            "requires sudo",
+            "destructive",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
+        assert!(!text.contains("no sudo"), "{text}");
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.confirm_action(), Some(Action::UpdateCheck));
+        let text = render_text(&app, 160, 30);
+        for expected in [
+            "Confirm action",
+            "Check for update",
+            "requires sudo (authorization)",
+            "This read-only check runs through the privileged controller path (sudo).",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        app.handle_key(key(KeyCode::Esc));
+
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.confirm_action(), Some(Action::Upgrade));
-        let text = render_text(&app, 120, 30);
+        let full_command = |action: Action| {
+            format!(
+                "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl {} --root /home/.zerodeck",
+                action.args().join(" ")
+            )
+        };
+        let text = render_text_with(&app, 160, 30, &full_command);
         for expected in [
-            "Confirmar ação",
-            "Atualizar agora (upgrade)",
-            "zerodeckctl update --apply --start",
-            "requer sudo (autorização)",
-            "Enter confirmar",
-            "Esc cancelar",
+            "Confirm action",
+            "Upgrade now",
+            "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl update --apply --start --root /home/.zerodeck",
+            "requires sudo (authorization)",
+            "This action changes the installation and ZeroDeck state.",
+            "Enter/y confirm",
+            "Esc/n cancel",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
         app.handle_key(key(KeyCode::Esc));
         let text = render_text(&app, 120, 30);
-        assert!(!text.contains("Confirmar ação"), "{text}");
+        assert!(!text.contains("Confirm action"), "{text}");
     }
 
     #[test]
@@ -1003,14 +1165,21 @@ mod tests {
         app.handle_key(key(KeyCode::Char('?')));
         let text = render_text(&app, 120, 30);
         for expected in [
-            "Ajuda — teclas",
+            "Help — keys",
             "Shift-Tab",
-            "PgUp / PgDn / End",
-            "q",
-            "sair",
+            "Home / End / PgUp / PgDn",
+            "q / Ctrl-C",
+            "quit",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn formats_timestamps_as_utc() {
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_timestamp(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_timestamp(1_893_456_000), "2030-01-01 00:00:00 UTC");
     }
 
     #[test]
@@ -1043,11 +1212,11 @@ mod tests {
         let text = render_text(&app, 72, 24);
         for expected in [
             "Dashboard",
-            "Diagnóstico",
+            "Diagnostic",
             "QAM",
             "Logs",
-            "Ações",
-            "Instalação",
+            "Actions",
+            "Installation",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }

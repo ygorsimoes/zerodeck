@@ -1,6 +1,8 @@
 //! Crossterm event loop and terminal lifecycle for the dashboard.
 
 use std::io::{IsTerminal as _, Write as _};
+use std::panic::PanicHookInfo;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,79 +16,120 @@ use ratatui::crossterm::terminal::{
 };
 
 use crate::app::App;
-use crate::model::Action;
+use crate::model::{Action, Load, QamStatus};
 use crate::ui::render_app;
 
 /// Error returned when the dashboard is started without an interactive terminal.
 pub const NOT_A_TERMINAL_MESSAGE: &str =
-    "dashboard requer um terminal interativo; use `zerodeck status --json`";
+    "dashboard requires an interactive terminal; use `zerodeck status --json`";
 
-static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Data and command bridge implemented by the binary that owns the controller.
 pub trait Backend {
-    /// Reloads status, diagnostics, QAM and logs into `app`.
+    /// Reloads status, diagnostics and logs into `app`.
+    ///
+    /// This path is unprivileged and must never run `sudo`; QAM status is loaded separately
+    /// through [`Backend::load_qam`] only after an explicit authorized request.
     fn load(&mut self, app: &mut App);
     /// Executes one confirmed action with inherited stdio.
     fn execute(&mut self, action: Action) -> Result<(), String>;
     /// Human-readable command line shown before executing an action.
     fn command_line(&self, action: Action) -> String;
+    /// Loads QAM status through the privileged controller path.
+    fn load_qam(&mut self) -> Load<QamStatus>;
+    /// Human-readable command line for the privileged QAM status query.
+    fn qam_command_line(&self) -> String;
 }
 
-struct Screen {
-    terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static;
+
+struct PanicHookGuard {
+    previous: Option<Arc<PanicHook>>,
 }
 
-impl Screen {
-    fn enter() -> Result<Self, String> {
-        install_panic_hook();
-        enable_raw_mode()
-            .map_err(|error| format!("não foi possível ativar o modo raw: {error}"))?;
-        let mut stdout = std::io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide) {
-            let _ = disable_raw_mode();
-            return Err(format!(
-                "não foi possível abrir a tela alternativa: {error}"
-            ));
-        }
-        let backend = CrosstermBackend::new(stdout);
-        match Terminal::new(backend) {
-            Ok(terminal) => Ok(Self { terminal }),
-            Err(error) => {
+impl PanicHookGuard {
+    fn install() -> Self {
+        let previous = std::panic::take_hook();
+        let previous: Arc<PanicHook> = Arc::from(previous);
+        let chained = Arc::clone(&previous);
+        std::panic::set_hook(Box::new(move |info| {
+            if ALTERNATE_SCREEN_ACTIVE.load(Ordering::SeqCst) {
                 restore_terminal();
-                Err(format!("não foi possível inicializar o terminal: {error}"))
+            } else {
+                let _ = disable_raw_mode();
             }
+            chained(info);
+        }));
+        Self {
+            previous: Some(previous),
         }
-    }
-
-    fn draw(&mut self, app: &App) -> Result<(), String> {
-        self.terminal
-            .draw(|frame| render_app(app, frame.area(), frame.buffer_mut()))
-            .map(|_| ())
-            .map_err(|error| format!("falha ao desenhar o dashboard: {error}"))
     }
 }
 
-impl Drop for Screen {
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            std::panic::set_hook(Box::new(move |info| previous(info)));
+        }
+    }
+}
+
+struct TerminalState;
+
+impl TerminalState {
+    fn enter() -> Result<Self, String> {
+        enable_raw_mode().map_err(|error| format!("failed to enable raw mode: {error}"))?;
+        let state = Self;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen)
+            .map_err(|error| format!("failed to enter alternate screen: {error}"))?;
+        ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+        execute!(stdout, Hide).map_err(|error| format!("failed to hide cursor: {error}"))?;
+        Ok(state)
+    }
+}
+
+impl Drop for TerminalState {
     fn drop(&mut self) {
         restore_terminal();
     }
 }
 
-fn restore_terminal() {
-    let _ = disable_raw_mode();
-    let _ = execute!(std::io::stdout(), LeaveAlternateScreen, Show);
+struct Screen {
+    terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+    _state: TerminalState,
 }
 
-fn install_panic_hook() {
-    if PANIC_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
+impl Screen {
+    fn enter() -> Result<Self, String> {
+        let state = TerminalState::enter()?;
+        let backend = CrosstermBackend::new(std::io::stdout());
+        let terminal = Terminal::new(backend)
+            .map_err(|error| format!("failed to initialize terminal: {error}"))?;
+        Ok(Self {
+            terminal,
+            _state: state,
+        })
     }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        previous(info);
-    }));
+
+    fn draw(&mut self, app: &App, backend: &impl Backend) -> Result<(), String> {
+        self.terminal
+            .draw(|frame| {
+                render_app(app, frame.area(), frame.buffer_mut(), &|action| {
+                    backend.command_line(action)
+                });
+            })
+            .map(|_| ())
+            .map_err(|error| format!("failed to draw dashboard: {error}"))
+    }
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    if ALTERNATE_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, Show);
+    }
 }
 
 /// Runs the interactive dashboard until the user quits.
@@ -94,7 +137,7 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err(NOT_A_TERMINAL_MESSAGE.to_owned());
     }
-    install_panic_hook();
+    let _panic_hook = PanicHookGuard::install();
     backend.load(app);
     let mut screen = Some(Screen::enter()?);
     loop {
@@ -103,16 +146,16 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
         }
         let current = screen
             .as_mut()
-            .ok_or_else(|| "terminal não inicializado".to_owned())?;
-        current.draw(app)?;
+            .ok_or_else(|| "terminal not initialized".to_owned())?;
+        current.draw(app, backend)?;
         if app.should_quit() {
             break;
         }
         if event::poll(Duration::from_millis(250))
-            .map_err(|error| format!("falha ao consultar eventos do terminal: {error}"))?
+            .map_err(|error| format!("failed to poll terminal events: {error}"))?
         {
             match event::read()
-                .map_err(|error| format!("falha ao ler eventos do terminal: {error}"))?
+                .map_err(|error| format!("failed to read terminal events: {error}"))?
             {
                 Event::Key(key) => app.handle_key(key),
                 Event::Resize(_, _)
@@ -125,29 +168,35 @@ pub fn run<B: Backend>(app: &mut App, backend: &mut B) -> Result<(), String> {
         if let Some(action) = app.take_action_request() {
             drop(screen.take());
             let command = backend.command_line(action);
-            println!("Executando: {command}");
+            println!("Running: {command}");
             let _ = std::io::stdout().flush();
             let result = backend.execute(action);
             match &result {
-                Ok(()) => {
-                    app.set_message("Ação concluída.");
-                    if action == Action::QamProbe {
-                        app.set_probe(Some("concluído".to_owned()));
-                    }
-                }
-                Err(error) => {
-                    app.set_error(format!("Ação falhou: {error}"));
-                    if action == Action::QamProbe {
-                        app.set_probe(Some(format!("falhou: {error}")));
-                    }
-                }
+                Ok(()) => app.set_message("Action completed."),
+                Err(error) => app.set_error(format!("Action failed: {error}")),
+            }
+            if matches!(action, Action::QamOff | Action::QamAuto | Action::QamOn) {
+                app.set_qam(Load::NeedsAuthorization);
             }
             println!();
-            println!("Enter para continuar");
+            println!("Press Enter to continue");
             let _ = std::io::stdout().flush();
             wait_for_enter()?;
             screen = Some(Screen::enter()?);
             backend.load(app);
+        }
+        if app.take_qam_request() {
+            drop(screen.take());
+            let command = backend.qam_command_line();
+            println!("Running: {command}");
+            let _ = std::io::stdout().flush();
+            let qam = backend.load_qam();
+            app.set_qam(qam);
+            println!();
+            println!("Press Enter to continue");
+            let _ = std::io::stdout().flush();
+            wait_for_enter()?;
+            screen = Some(Screen::enter()?);
         }
     }
     drop(screen);
@@ -158,6 +207,6 @@ fn wait_for_enter() -> Result<(), String> {
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
-        .map_err(|error| format!("falha ao aguardar Enter: {error}"))?;
+        .map_err(|error| format!("failed to wait for Enter: {error}"))?;
     Ok(())
 }

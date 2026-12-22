@@ -9,6 +9,8 @@ pub enum Load<T> {
     /// Still loading.
     #[default]
     Loading,
+    /// Waiting for an explicit, authorized request before reading protected state.
+    NeedsAuthorization,
     /// Loaded successfully.
     Ready(T),
     /// Failed with a human-readable detail.
@@ -21,7 +23,7 @@ impl<T> Load<T> {
     pub const fn ready(&self) -> Option<&T> {
         match self {
             Self::Ready(value) => Some(value),
-            Self::Loading | Self::Failed(_) => None,
+            Self::Loading | Self::NeedsAuthorization | Self::Failed(_) => None,
         }
     }
 
@@ -30,7 +32,7 @@ impl<T> Load<T> {
     pub fn failed(&self) -> Option<&str> {
         match self {
             Self::Failed(detail) => Some(detail),
-            Self::Loading | Self::Ready(_) => None,
+            Self::Loading | Self::NeedsAuthorization | Self::Ready(_) => None,
         }
     }
 
@@ -38,6 +40,12 @@ impl<T> Load<T> {
     #[must_use]
     pub const fn is_loading(&self) -> bool {
         matches!(self, Self::Loading)
+    }
+
+    /// Whether the resource needs an explicit authorized request.
+    #[must_use]
+    pub const fn needs_authorization(&self) -> bool {
+        matches!(self, Self::NeedsAuthorization)
     }
 }
 
@@ -206,15 +214,15 @@ impl Status {
     /// Parses the JSON emitted by `zerodeckctl status --json`.
     pub fn parse(input: &str) -> Result<Self, String> {
         let value: serde_json::Value =
-            serde_json::from_str(input).map_err(|error| format!("JSON inválido: {error}"))?;
+            serde_json::from_str(input).map_err(|error| format!("invalid JSON: {error}"))?;
         let object = value
             .as_object()
-            .ok_or_else(|| "documento JSON não é um objeto".to_owned())?;
+            .ok_or_else(|| "JSON document is not an object".to_owned())?;
         if object.get("available").and_then(serde_json::Value::as_bool) == Some(false) {
             let detail = object
                 .get("detail")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("status indisponível")
+                .unwrap_or("status unavailable")
                 .to_owned();
             return Ok(Self::Unavailable { detail });
         }
@@ -223,7 +231,7 @@ impl Status {
             || object.contains_key("installed_version")
         {
             let public = serde_json::from_value(value)
-                .map_err(|error| format!("status público inválido: {error}"))?;
+                .map_err(|error| format!("invalid public status: {error}"))?;
             return Ok(Self::Public(public));
         }
         if object.contains_key("active")
@@ -233,10 +241,10 @@ impl Status {
             || object.contains_key("last_error")
         {
             let controller = serde_json::from_value(value)
-                .map_err(|error| format!("status do controller inválido: {error}"))?;
+                .map_err(|error| format!("invalid controller status: {error}"))?;
             return Ok(Self::Controller(controller));
         }
-        Err("formato de status desconhecido".to_owned())
+        Err("unknown status format".to_owned())
     }
 
     /// Detail of an unavailable snapshot.
@@ -252,9 +260,9 @@ impl Status {
     #[must_use]
     pub const fn source_label(&self) -> &'static str {
         match self {
-            Self::Public(_) => "snapshot público",
+            Self::Public(_) => "public snapshot",
             Self::Controller(_) => "controller",
-            Self::Unavailable { .. } => "indisponível",
+            Self::Unavailable { .. } => "unavailable",
         }
     }
 
@@ -451,14 +459,11 @@ where
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     match value {
         None | Some(serde_json::Value::Null) => Ok(CandidateState::None),
-        Some(serde_json::Value::String(marker)) if marker == "unknown" => {
-            Ok(CandidateState::Unknown)
-        }
         Some(serde_json::Value::String(_)) => Ok(CandidateState::Unknown),
         Some(value @ serde_json::Value::Object(_)) => serde_json::from_value(value)
             .map(CandidateState::Release)
             .map_err(de::Error::custom),
-        Some(_) => Err(de::Error::custom("candidate inválido")),
+        Some(_) => Err(de::Error::custom("invalid candidate")),
     }
 }
 
@@ -520,7 +525,7 @@ pub struct DoctorReport {
 impl DoctorReport {
     /// Parses the doctor JSON report.
     pub fn parse(input: &str) -> Result<Self, String> {
-        serde_json::from_str(input).map_err(|error| format!("doctor JSON inválido: {error}"))
+        serde_json::from_str(input).map_err(|error| format!("invalid doctor JSON: {error}"))
     }
 
     /// Counts of `(ok, warn, fail)` checks.
@@ -552,7 +557,7 @@ pub struct QamStatus {
 impl QamStatus {
     /// Parses the QAM status JSON.
     pub fn parse(input: &str) -> Result<Self, String> {
-        serde_json::from_str(input).map_err(|error| format!("qam JSON inválido: {error}"))
+        serde_json::from_str(input).map_err(|error| format!("invalid qam JSON: {error}"))
     }
 }
 
@@ -577,13 +582,11 @@ pub enum Action {
     QamAuto,
     /// Force native QAM (`qam on`).
     QamOn,
-    /// Probe Steam's loopback CEF targets (`qam probe`).
-    QamProbe,
 }
 
 impl Action {
     /// Every action, in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::UpdateCheck,
         Self::Upgrade,
         Self::SwitchStable,
@@ -593,7 +596,6 @@ impl Action {
         Self::QamOff,
         Self::QamAuto,
         Self::QamOn,
-        Self::QamProbe,
     ];
 
     /// Controller arguments for the action.
@@ -609,7 +611,6 @@ impl Action {
             Self::QamOff => &["qam", "off"],
             Self::QamAuto => &["qam", "auto"],
             Self::QamOn => &["qam", "on"],
-            Self::QamProbe => &["qam", "probe"],
         }
     }
 
@@ -617,24 +618,25 @@ impl Action {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::UpdateCheck => "Verificar atualização",
-            Self::Upgrade => "Atualizar agora (upgrade)",
-            Self::SwitchStable => "Mudar para stable",
-            Self::SwitchBeta => "Mudar para beta",
-            Self::SwitchBack => "Voltar (switch back)",
-            Self::Rollback => "Rollback offline",
+            Self::UpdateCheck => "Check for update",
+            Self::Upgrade => "Upgrade now",
+            Self::SwitchStable => "Switch to stable",
+            Self::SwitchBeta => "Switch to beta",
+            Self::SwitchBack => "Switch back",
+            Self::Rollback => "Offline rollback",
             Self::QamOff => "QAM off",
             Self::QamAuto => "QAM auto",
             Self::QamOn => "QAM on",
-            Self::QamProbe => "QAM probe",
         }
     }
 
     /// Whether the action uses the privileged controller path (`sudo`).
+    ///
+    /// Every action maps to a `zerodeck` subcommand that `needs_privilege()` marks as
+    /// privileged: they read root-owned state and/or mutate the installation.
     #[must_use]
     pub const fn privileged(self) -> bool {
         match self {
-            Self::QamProbe => false,
             Self::UpdateCheck
             | Self::Upgrade
             | Self::SwitchStable
@@ -651,7 +653,7 @@ impl Action {
     #[must_use]
     pub const fn destructive(self) -> bool {
         match self {
-            Self::UpdateCheck | Self::QamProbe => false,
+            Self::UpdateCheck => false,
             Self::Upgrade
             | Self::SwitchStable
             | Self::SwitchBeta
@@ -667,9 +669,9 @@ impl Action {
     #[must_use]
     pub const fn privilege_hint(self) -> &'static str {
         if self.privileged() {
-            "requer sudo"
+            "requires sudo"
         } else {
-            "sem sudo"
+            "no sudo"
         }
     }
 
@@ -754,7 +756,7 @@ mod tests {
     #[test]
     fn parses_the_public_status_snapshot() {
         let status = Status::parse(PUBLIC_JSON).expect("public status");
-        assert_eq!(status.source_label(), "snapshot público");
+        assert_eq!(status.source_label(), "public snapshot");
         assert_eq!(status.controller_version(), Some("0.1.7"));
         assert_eq!(status.installed_version(), Some("0.1.7"));
         assert_eq!(status.installed_build_id(), Some("build-public"));
@@ -858,6 +860,11 @@ mod tests {
         assert!(load.is_loading());
         assert!(load.ready().is_none());
         assert!(load.failed().is_none());
+        assert!(!load.needs_authorization());
+        let load: Load<u8> = Load::NeedsAuthorization;
+        assert!(load.needs_authorization());
+        assert!(load.ready().is_none());
+        assert!(load.failed().is_none());
         let load: Load<u8> = Ok(3).into();
         assert_eq!(load.ready(), Some(&3));
         let load: Load<u8> = Err("denied".to_owned()).into();
@@ -878,18 +885,16 @@ mod tests {
         assert_eq!(Action::QamOff.args(), ["qam", "off"]);
         assert_eq!(Action::QamAuto.args(), ["qam", "auto"]);
         assert_eq!(Action::QamOn.args(), ["qam", "on"]);
-        assert_eq!(Action::QamProbe.args(), ["qam", "probe"]);
         assert_eq!(
             Action::Upgrade.command_display(),
             "zerodeckctl update --apply --start"
         );
+        assert_eq!(Action::Upgrade.label(), "Upgrade now");
 
         for action in Action::ALL {
-            assert_eq!(action.privileged(), action != Action::QamProbe);
-            assert_eq!(
-                action.destructive(),
-                action != Action::UpdateCheck && action != Action::QamProbe
-            );
+            assert!(action.privileged());
+            assert_eq!(action.destructive(), action != Action::UpdateCheck);
+            assert_eq!(action.privilege_hint(), "requires sudo");
         }
     }
 }

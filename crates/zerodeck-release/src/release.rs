@@ -1513,9 +1513,9 @@ fn compose_body(
         "> This is a Beta. It is not a Stable release, never moves the Stable channel, and is not recommended for daily use.\n"
     };
     let update = if channel == "stable" {
-        "## Update\n\n```bash\nsudo zerodeck update\n```\n\nStable follows the signed `stable` channel; rollback stays offline.\n"
+        "## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck update --check` reports the signed candidate without changing anything; `zerodeck upgrade` checks, downloads, verifies and activates it. Stable follows the signed `stable` channel; rollback stays offline.\n"
     } else {
-        "## Opt in\n\n```bash\nzerodeck switch beta\n```\n"
+        "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck switch beta` opts into the prerelease channel; `zerodeck update --check` reports the candidate and `zerodeck upgrade` activates it.\n"
     };
     let mut parts = vec![header];
     if !warning.is_empty() {

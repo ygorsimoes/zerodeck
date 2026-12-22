@@ -102,8 +102,9 @@ enum CommandKind {
         #[arg(long, default_value_t = 100)]
         lines: u16,
     },
-    /// Export plugin settings and data.
+    /// Export plugin settings and data to a new verified archive.
     Backup {
+        /// Output archive path; must not already exist.
         #[arg(long)]
         output: PathBuf,
         #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
@@ -221,14 +222,7 @@ fn supports_json(command: &CommandKind) -> bool {
 fn supports_check(command: &CommandKind) -> bool {
     matches!(
         command,
-        CommandKind::Update { .. }
-            | CommandKind::Upgrade { .. }
-            | CommandKind::Repair
-            | CommandKind::Status
-            | CommandKind::Doctor
-            | CommandKind::Logs { .. }
-            | CommandKind::Backup { .. }
-            | CommandKind::Completions { .. }
+        CommandKind::Update { .. } | CommandKind::Upgrade { .. } | CommandKind::Repair
     )
 }
 
@@ -248,12 +242,12 @@ fn supports_offline(command: &CommandKind) -> bool {
 fn needs_privilege(cli: &Cli) -> bool {
     match &cli.command {
         CommandKind::Update { .. }
+        | CommandKind::Upgrade { .. }
         | CommandKind::Switch { .. }
         | CommandKind::Rollback
         | CommandKind::Restore { .. }
         | CommandKind::Uninstall
         | CommandKind::Qam { .. } => true,
-        CommandKind::Upgrade { .. } => !cli.check,
         CommandKind::Restart
         | CommandKind::ResetCef
         | CommandKind::Repair
@@ -283,6 +277,11 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--json is not supported by this command".into());
     }
     if cli.check && !supports_check(&cli.command) {
+        if matches!(cli.command, CommandKind::Backup { .. }) {
+            return Err(
+                "--check is not supported by `backup`; export always writes a new archive".into(),
+            );
+        }
         return Err("--check is not supported by this command; use `--help`".into());
     }
     if cli.offline && !supports_offline(&cli.command) {

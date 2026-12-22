@@ -935,36 +935,55 @@ async fn run_update(
         && let zerodeck_updater::Selection::Pinned(identity) = &confirmed.selection
     {
         if check_only {
-            if !quiet {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "pinned": identity.version.to_string(),
-                            "build_id": identity.build_id,
-                            "available": serde_json::Value::Null,
-                        }))?
-                    );
-                } else {
-                    println!(
-                        "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
-                        identity.version, identity.build_id
-                    );
-                }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "kind": "pinned",
+                        "pinned": identity.version.to_string(),
+                        "build_id": identity.build_id,
+                        "available": serde_json::Value::Null,
+                    }))?
+                );
+            } else if !quiet {
+                println!(
+                    "zerodeckctl: pinned to {} ({}); upgrades do not move a pinned selection",
+                    identity.version, identity.build_id
+                );
             }
             return Ok(None);
         }
         return Err(UpdateError::PinnedSelection);
     }
     let channel = resolve_channel(channel, &persisted)?;
-    if persisted.preview.is_some() {
+    if let Some(preview) = &persisted.preview {
         if check_only {
             // A timer check may report the last verified channel candidate, but it must not fetch
             // metadata, move a sequence floor or supersede the preview authorization.
-            if !quiet {
-                match Catalog::open_offline(root)
-                    .and_then(|catalog| catalog.persisted_authorization())
-                {
+            let candidate =
+                Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization());
+            if json {
+                let value = match &candidate {
+                    Ok(Some(release)) => serde_json::json!({
+                        "kind": "preview",
+                        "preview": preview_json(preview),
+                        "available": offline_release_json(release),
+                    }),
+                    Ok(None) => serde_json::json!({
+                        "kind": "preview",
+                        "preview": preview_json(preview),
+                        "available": serde_json::Value::Null,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "kind": "error",
+                        "preview": preview_json(preview),
+                        "available": serde_json::Value::Null,
+                        "error": error.to_string(),
+                    }),
+                };
+                println!("{}", serde_json::to_string(&value)?);
+            } else if !quiet {
+                match candidate {
                     Ok(Some(release)) => print_release("available (preview active)", &release),
                     _ => println!(
                         "zerodeckctl: a development preview is active; no channel candidate"
@@ -984,8 +1003,11 @@ async fn run_update(
         match Catalog::open_offline(root).and_then(|catalog| catalog.persisted_authorization()) {
             Ok(Some(release)) => {
                 if json {
-                    println!("{}", serde_json::to_string(&release)?);
-                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&offline_release_json(&release))?
+                    );
+                } else if !quiet {
                     print_release("available (offline)", &release);
                 }
             }
@@ -993,9 +1015,12 @@ async fn run_update(
                 if json {
                     println!(
                         "{}",
-                        serde_json::json!({"available": serde_json::Value::Null})
+                        serde_json::json!({
+                            "kind": "unavailable",
+                            "available": serde_json::Value::Null,
+                        })
                     );
-                } else {
+                } else if !quiet {
                     println!(
                         "zerodeckctl: no persisted channel authorization; run an online check"
                     );
@@ -1005,9 +1030,13 @@ async fn run_update(
                 if json {
                     println!(
                         "{}",
-                        serde_json::json!({"available": serde_json::Value::Null, "error": error.to_string()})
+                        serde_json::json!({
+                            "kind": "error",
+                            "available": serde_json::Value::Null,
+                            "error": error.to_string(),
+                        })
                     );
-                } else {
+                } else if !quiet {
                     println!("zerodeckctl: offline check failed: {error}");
                 }
             }
@@ -1059,26 +1088,19 @@ async fn run_update(
             // A check-only run does not write durable state, so refresh the public sidecar here.
             zerodeck_updater::public_status::write_best_effort(state.path(), &persisted);
         }
-        if !quiet {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "channel": channel.as_str(),
-                        "available": candidate.as_ref().map(|release| {
-                            serde_json::json!({
-                                "version": release.version.to_string(),
-                                "digest": release.digest,
-                                "build_id": release.build_id,
-                            })
-                        }),
-                    }))?
-                );
-            } else {
-                match candidate {
-                    Some(release) => print_release("available", &release),
-                    None => print_no_update_message(&catalog, &policy, channel),
-                }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "kind": if candidate.is_some() { "available" } else { "unavailable" },
+                    "channel": channel.as_str(),
+                    "available": candidate.as_ref().map(release_summary_json),
+                }))?
+            );
+        } else if !quiet {
+            match candidate {
+                Some(release) => print_release("available", &release),
+                None => print_no_update_message(&catalog, &policy, channel),
             }
         }
         return Ok(None);
@@ -5449,6 +5471,38 @@ fn enforce_min_controller(persisted: &zerodeck_updater::UpdateState) -> Result<(
 
 fn crate_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer")
+}
+
+fn release_summary_json(release: &AuthorizedRelease) -> serde_json::Value {
+    serde_json::json!({
+        "version": release.version.to_string(),
+        "digest": release.digest,
+        "build_id": release.build_id,
+    })
+}
+
+fn offline_release_json(release: &AuthorizedRelease) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "available",
+        "channel": release.channel.as_str(),
+        "version": release.version.to_string(),
+        "digest": release.digest,
+        "size": release.size,
+        "build_id": release.build_id,
+        "min_updater": release.min_updater.to_string(),
+        "target": release.target,
+    })
+}
+
+fn preview_json(preview: &zerodeck_updater::PreviewSession) -> serde_json::Value {
+    serde_json::json!({
+        "pr": preview.pr,
+        "version": preview.version,
+        "build_id": preview.build_id,
+        "digest": preview.digest,
+        "scope": preview.scope.as_str(),
+        "expires": preview.expires,
+    })
 }
 
 fn print_release(label: &str, release: &AuthorizedRelease) {

@@ -968,6 +968,69 @@ HOST_PYTHONPATH = str(Path(__file__).resolve().parents[1])
 
 
 class SyncMainLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_finite_result_returns_valid_json_error_with_original_id(self) -> None:
+        def reject_non_finite(token: str) -> object:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            entrypoint = self._write_plugin(
+                Path(tmp),
+                [
+                    "class Plugin:",
+                    "    async def nan(self):",
+                    "        return float('nan')",
+                    "    async def pos_inf(self):",
+                    "        return float('inf')",
+                    "    async def neg_inf(self):",
+                    "        return float('-inf')",
+                    "    async def nested(self):",
+                    "        return {'items': [1, {'value': float('nan')}], 'inf': float('inf')}",
+                    "    async def echo(self, value):",
+                    "        return value",
+                ],
+            )
+
+            async def sink(_payload: dict[str, object]) -> None:
+                return None
+
+            runner = PluginRunner(
+                entrypoint=entrypoint, plugin_name="FiniteDemo", api_version=1, emit_sink=sink
+            )
+            runner.load()
+
+            failures: list[str] = []
+            for method in ("nan", "pos_inf", "neg_inf", "nested"):
+                call_id = f"non-finite-{method}"
+                raw_reply = await runner.handle_message(
+                    json.dumps({"type": 0, "id": call_id, "method": method, "args": []})
+                )
+                assert raw_reply is not None
+                try:
+                    reply = json.loads(raw_reply, parse_constant=reject_non_finite)
+                except ValueError as exc:
+                    failures.append(
+                        f"{method} emitted a non-JSON IPC line ({exc}): {raw_reply!r}"
+                    )
+                    continue
+                if reply.get("id") != call_id:
+                    failures.append(f"{method} lost call id {call_id}: {reply!r}")
+                if reply.get("success") is not False:
+                    failures.append(f"{method} reported success: {reply!r}")
+                if "JSON" not in str(reply.get("res", "")):
+                    failures.append(f"{method} error does not mention JSON: {reply!r}")
+
+            raw_echo = await runner.handle_message(
+                json.dumps({"type": 0, "id": "after-non-finite", "method": "echo", "args": ["ok"]})
+            )
+            assert raw_echo is not None
+            echo_reply = json.loads(raw_echo, parse_constant=reject_non_finite)
+            if echo_reply.get("id") != "after-non-finite" or echo_reply.get("res") != "ok":
+                failures.append(
+                    f"worker did not answer echo after non-finite results: {echo_reply!r}"
+                )
+
+            self.assertEqual(failures, [], "\n".join(failures))
+
     def _write_plugin(self, root: Path, body: list[str]) -> Path:
         plugin_dir = root / "plugin"
         plugin_dir.mkdir(parents=True)

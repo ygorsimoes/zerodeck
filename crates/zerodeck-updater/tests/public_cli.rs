@@ -289,6 +289,35 @@ fn switch_rejects_check_before_running_the_controller() {
 }
 
 #[test]
+fn backup_rejects_yes_before_running_the_controller() {
+    let fixture = Fixture::new("backup-yes");
+    let output = fixture.output(&[
+        "--yes",
+        "backup",
+        "--output",
+        "new-backup.tar.gz",
+        "--homebrew",
+        fixture.root.to_str().expect("root"),
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--yes is not supported"), "{stderr}");
+    assert_eq!(fixture.controller_args(), "");
+    assert!(fixture.sudo().is_empty(), "{}", fixture.sudo());
+}
+
+#[test]
+fn backup_help_documents_the_new_output_and_mode() {
+    let fixture = Fixture::new("backup-help");
+    let output = fixture.output(&["backup", "--help"]);
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("new verified archive"), "{stdout}");
+    assert!(stdout.contains("must not already exist"), "{stdout}");
+    assert!(stdout.contains("0600"), "{stdout}");
+}
+
+#[test]
 fn repair_checks_and_forwards_installed_endpoints() {
     let fixture = Fixture::new("repair");
     let output = fixture.output(&["--check", "repair"]);

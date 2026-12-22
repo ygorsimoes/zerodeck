@@ -231,6 +231,9 @@ fn publish_backup(
     parent: &Path,
     output: &Path,
 ) -> Result<(), UpdateError> {
+    // `RENAME_NOREPLACE` requires Linux >= 3.15 and filesystem support. ext4, btrfs and tmpfs on
+    // SteamOS support it; older FUSE or overlay mounts can return `EINVAL`/`EOPNOTSUPP`, which is
+    // reported as an error instead of silently falling back to an overwriting rename.
     if let Err(error) = rustix::fs::renameat_with(
         rustix::fs::CWD,
         temporary,
@@ -250,16 +253,13 @@ fn publish_backup(
             source,
         });
     }
-    sync_directory(parent)
-}
-
-fn sync_directory(path: &Path) -> Result<(), UpdateError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| UpdateError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+    if let Err(error) = sync_dir(parent) {
+        return Err(UpdateError::BackupInvalid(format!(
+            "backup archive was published at {} but syncing its parent directory failed: {error}",
+            output.display()
+        )));
+    }
+    Ok(())
 }
 
 struct TemporaryBackupGuard(PathBuf);
@@ -447,11 +447,9 @@ fn plan_schema_two_root(
             Ok(_) => Err(UpdateError::BackupInvalid(format!(
                 "archive root `{root}` is not a directory"
             ))),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                Err(UpdateError::BackupInvalid(format!(
-                    "archive is missing the contents of present root `{root}`"
-                )))
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Err(UpdateError::BackupInvalid(
+                format!("archive is missing the contents of present root `{root}`"),
+            )),
             Err(source) => Err(UpdateError::Io {
                 path: staged,
                 source,
@@ -528,9 +526,8 @@ fn transact_restore(
     if let Err(error) = remove_path(&marker) {
         cleanup_errors.push(error.to_string());
     }
-    if let Err(error) = cleanup_paths(&staged_paths) {
-        cleanup_errors.push(error.to_string());
-    }
+    // Every staged replacement has already been renamed onto its target on this path, so the
+    // staged path list is empty here; there is nothing left to clean up.
     if let Err(error) = sync_dir(homebrew) {
         cleanup_errors.push(error.to_string());
     }

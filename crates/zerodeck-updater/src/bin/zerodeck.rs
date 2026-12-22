@@ -102,9 +102,10 @@ enum CommandKind {
         #[arg(long, default_value_t = 100)]
         lines: u16,
     },
-    /// Export plugin settings and data to a new verified archive.
+    /// Export plugin settings and data to a new verified archive (mode 0600).
     Backup {
-        /// Output archive path; must not already exist.
+        /// Output archive path; must not already exist (existing files, symlinks and directories
+        /// are refused).
         #[arg(long)]
         output: PathBuf,
         #[arg(long, env = "UNPRIVILEGED_PATH", default_value = "/home/deck/homebrew")]
@@ -156,7 +157,7 @@ fn repair(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     if !cli.check && !cli.yes {
         return Err(
-            "repair reinstalls the currently installed build; rerun with --yes after reviewing              `zerodeck repair --check`"
+            "repair reinstalls the currently installed build; rerun with --yes after reviewing `zerodeck repair --check`"
                 .into(),
         );
     }
@@ -215,8 +216,9 @@ fn supports_json(command: &CommandKind) -> bool {
         CommandKind::Status
             | CommandKind::Doctor
             | CommandKind::Update { .. }
+            | CommandKind::Upgrade { .. }
             | CommandKind::Qam { .. }
-    ) || matches!(command, CommandKind::Upgrade { .. })
+    )
 }
 
 fn supports_check(command: &CommandKind) -> bool {
@@ -286,6 +288,11 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     if cli.offline && !supports_offline(&cli.command) {
         return Err("--offline is not supported by this command".into());
+    }
+    if cli.yes && matches!(cli.command, CommandKind::Backup { .. }) {
+        return Err(
+            "--yes is not supported by `backup`; export always writes a new archive".into(),
+        );
     }
     if matches!(cli.command, CommandKind::Upgrade { .. }) && cli.json && !cli.check {
         return Err("--json with `upgrade` requires --check".into());

@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
+use semver::Version;
+use zerodeck_updater::{
+    AuthorizedRelease, CATALOG_STATE_SCHEMA, CatalogState, CatalogStateStore, Channel,
+    GenerationId, PREVIEW_SESSION_SCHEMA, PreviewScope, PreviewSession, SelectionRecord,
+    StateStore, UpdateState,
+};
+
 struct Temp(PathBuf);
 
 impl Temp {
@@ -58,6 +65,90 @@ fn render_output(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn write_preview_state(root: &Path) {
+    let digest = GenerationId::new("d".repeat(64)).expect("digest");
+    let mut state = UpdateState::new();
+    state.preview = Some(PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr: 11,
+        tested_sha: "e".repeat(40),
+        scope: PreviewScope::Managed,
+        version: "0.1.4".to_owned(),
+        build_id: "build".to_owned(),
+        digest,
+        assets: None,
+        anchor: None,
+        anchor_host: None,
+        anchor_host_backup: None,
+        previous_preview: None,
+        entered_at: 1,
+        expires: u64::MAX,
+    });
+    StateStore::new(root.join("state/update.json"))
+        .write(&state)
+        .expect("write preview state");
+}
+
+fn write_catalog_authorization(root: &Path) {
+    let digest = GenerationId::new("a".repeat(64)).expect("digest");
+    let version = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
+    let release = AuthorizedRelease {
+        channel: Channel::Stable,
+        version: Version::parse("0.2.0").expect("release version"),
+        digest,
+        size: 4096,
+        build_id: "offline-build".to_owned(),
+        min_updater: version.clone(),
+        target: "v0.2.0/zerodeck-release.tar.gz".to_owned(),
+        url: None,
+    };
+    CatalogStateStore::new(root.join("state/catalog.json"))
+        .write(&CatalogState {
+            schema: CATALOG_STATE_SCHEMA,
+            last_verified_at: Some(1),
+            expires_at: Some(u64::MAX),
+            authorization: Some(release),
+            selection: Some(SelectionRecord {
+                channel: Channel::Stable,
+                updater_version: version,
+                installed_version: None,
+                installed_digest: None,
+            }),
+        })
+        .expect("write catalog state");
+}
+
+fn run_offline_check(root: &Path, extra: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"));
+    command.arg("--root").arg(root).args([
+        "update",
+        "--check-only",
+        "--read-only",
+        "--offline",
+        "--json",
+    ]);
+    command.args(extra);
+    command.output().expect("run zerodeckctl update")
+}
+
+fn assert_report_keys(document: &serde_json::Value, expected: &[&str], rendered: &str) {
+    let object = document.as_object().unwrap_or_else(|| {
+        panic!(
+            "expected one JSON object, got {document}:
+{rendered}"
+        )
+    });
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        keys, expected,
+        "unexpected report keys:
+{rendered}"
+    );
 }
 
 fn backup_command(root: &Path, output: &Path, homebrew: &Path) -> Command {
@@ -273,7 +364,7 @@ if [ "${ZERODECK_VIA_SUDO:-}" != "1" ]; then
   echo "zerodeckctl: cannot read state/update.json: Permission denied (os error 13)" >&2
   exit 1
 fi
-echo '{"available":null}'
+echo '{"kind":"unavailable","channel":"stable","available":null}'
 "#,
         0o755,
     );
@@ -307,14 +398,26 @@ echo '{"available":null}'
         serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
             panic!("upgrade --check --json did not print JSON ({error}):\n{sudo}\n{rendered}")
         });
-    assert!(
-        document.is_object(),
-        "expected a JSON object, got {document}"
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "kind": "unavailable",
+            "channel": "stable",
+            "available": null,
+        }),
+        "unexpected upgrade --check JSON report:\n{rendered}"
     );
+    assert_report_keys(&document, &["kind", "channel", "available"], &rendered);
     assert!(
         sudo.contains("zerodeckctl"),
         "the controller was not invoked through sudo:\n{sudo}\n{rendered}"
     );
+    let args = fs::read_to_string(&args_log).expect("controller args");
+    assert!(
+        args.contains("update\n--check-only\n--read-only\n"),
+        "upgrade --check did not forward the advisory check:\n{args}"
+    );
+    assert!(args.contains("--json\n"), "{args}");
 }
 
 #[test]
@@ -322,40 +425,9 @@ fn finding_11b_update_check_offline_json_with_preview_active_emits_json() {
     let temp = Temp::new("preview-offline-json");
     let root = temp.0.join("root");
     fs::create_dir_all(root.join("state")).expect("state");
-    let digest = zerodeck_updater::GenerationId::new("d".repeat(64)).expect("digest");
-    let mut state = zerodeck_updater::UpdateState::new();
-    state.preview = Some(zerodeck_updater::PreviewSession {
-        schema: zerodeck_updater::PREVIEW_SESSION_SCHEMA,
-        pr: 11,
-        tested_sha: "e".repeat(40),
-        scope: zerodeck_updater::PreviewScope::Managed,
-        version: "0.1.4".to_owned(),
-        build_id: "build".to_owned(),
-        digest,
-        assets: None,
-        anchor: None,
-        anchor_host: None,
-        anchor_host_backup: None,
-        previous_preview: None,
-        entered_at: 1,
-        expires: u64::MAX,
-    });
-    zerodeck_updater::StateStore::new(root.join("state/update.json"))
-        .write(&state)
-        .expect("write state");
+    write_preview_state(&root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
-        .arg("--root")
-        .arg(&root)
-        .args([
-            "update",
-            "--check-only",
-            "--read-only",
-            "--offline",
-            "--json",
-        ])
-        .output()
-        .expect("run zerodeckctl update --check-only --read-only --offline --json");
+    let output = run_offline_check(&root, &[]);
     let rendered = render_output(&output);
     assert!(
         output.status.success(),
@@ -366,8 +438,172 @@ fn finding_11b_update_check_offline_json_with_preview_active_emits_json() {
             "update --check-only --read-only --offline --json emitted non-JSON stdout ({error}):\n{rendered}"
         )
     });
+    assert_eq!(document["kind"], "preview", "{rendered}");
+    assert_eq!(document["preview"]["pr"], 11, "{rendered}");
+    assert_eq!(document["preview"]["version"], "0.1.4", "{rendered}");
+    assert_eq!(document["preview"]["build_id"], "build", "{rendered}");
+    assert_eq!(document["preview"]["scope"], "managed", "{rendered}");
     assert!(
-        document.is_object(),
-        "expected one JSON object, got {document}:\n{rendered}"
+        document["available"].is_null(),
+        "preview without a persisted authorization must report available=null:\n{rendered}"
+    );
+    assert_report_keys(&document, &["kind", "preview", "available"], &rendered);
+}
+
+#[test]
+fn preview_report_with_authorized_candidate_embeds_a_summary_without_nested_kind() {
+    let temp = Temp::new("preview-available-json");
+    let root = temp.0.join("root");
+    fs::create_dir_all(root.join("state")).expect("state");
+    write_preview_state(&root);
+    write_catalog_authorization(&root);
+
+    let output = run_offline_check(&root, &[]);
+    let rendered = render_output(&output);
+    assert!(
+        output.status.success(),
+        "preview JSON check with a persisted candidate failed:\n{rendered}"
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("preview JSON report was not valid JSON ({error}):\n{rendered}")
+        });
+    assert_eq!(document["kind"], "preview", "{rendered}");
+    assert_eq!(document["preview"]["pr"], 11, "{rendered}");
+    assert_eq!(
+        document["available"],
+        serde_json::json!({
+            "version": "0.2.0",
+            "digest": "a".repeat(64),
+            "build_id": "offline-build",
+        }),
+        "preview available summary must not repeat a nested kind:\n{rendered}"
+    );
+    assert!(
+        document["available"].get("kind").is_none(),
+        "preview available must not nest another kind discriminator:\n{rendered}"
+    );
+    assert_report_keys(&document, &["kind", "preview", "available"], &rendered);
+}
+
+#[test]
+fn offline_report_uses_the_same_channel_and_available_shape_as_online_checks() {
+    let temp = Temp::new("offline-available-json");
+    let root = temp.0.join("root");
+    fs::create_dir_all(root.join("state")).expect("state");
+    StateStore::new(root.join("state/update.json"))
+        .write(&UpdateState::new())
+        .expect("write update state");
+    write_catalog_authorization(&root);
+
+    let output = run_offline_check(&root, &[]);
+    let rendered = render_output(&output);
+    assert!(
+        output.status.success(),
+        "offline JSON check with a persisted candidate failed:\n{rendered}"
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("offline available JSON report was not valid JSON ({error}):\n{rendered}")
+        });
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "kind": "available",
+            "channel": "stable",
+            "available": {
+                "version": "0.2.0",
+                "digest": "a".repeat(64),
+                "build_id": "offline-build",
+            },
+        }),
+        "offline available report diverged from the channel check shape:\n{rendered}"
+    );
+    assert_report_keys(&document, &["kind", "channel", "available"], &rendered);
+}
+
+#[test]
+fn offline_report_without_authorization_is_unavailable() {
+    let temp = Temp::new("offline-unavailable-json");
+    let root = temp.0.join("root");
+    fs::create_dir_all(root.join("state")).expect("state");
+    StateStore::new(root.join("state/update.json"))
+        .write(&UpdateState::new())
+        .expect("write update state");
+
+    let output = run_offline_check(&root, &[]);
+    let rendered = render_output(&output);
+    assert!(
+        output.status.success(),
+        "offline JSON check without authorization failed:\n{rendered}"
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("offline unavailable JSON report was not valid JSON ({error}):\n{rendered}")
+        });
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "kind": "unavailable",
+            "channel": "stable",
+            "available": null,
+        }),
+        "unexpected offline unavailable report:\n{rendered}"
+    );
+    assert_report_keys(&document, &["kind", "channel", "available"], &rendered);
+}
+
+#[test]
+fn preview_catalog_error_is_reported_in_json_and_text_with_a_non_zero_exit() {
+    let temp = Temp::new("preview-error");
+    let root = temp.0.join("root");
+    fs::create_dir_all(root.join("state")).expect("state");
+    write_preview_state(&root);
+    fs::write(root.join("state/catalog.json"), b"not json").expect("corrupt catalog");
+
+    let json_output = run_offline_check(&root, &[]);
+    let json_rendered = render_output(&json_output);
+    assert!(
+        !json_output.status.success(),
+        "preview catalog error must exit non-zero in JSON mode:\n{json_rendered}"
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&json_output.stdout).unwrap_or_else(|error| {
+            panic!("preview error JSON report was not valid JSON ({error}):\n{json_rendered}")
+        });
+    assert_eq!(document["kind"], "error", "{json_rendered}");
+    assert_eq!(document["preview"]["pr"], 11, "{json_rendered}");
+    assert!(document["available"].is_null(), "{json_rendered}");
+    assert!(
+        document["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "preview error report must include the error text:\n{json_rendered}"
+    );
+    assert_report_keys(
+        &document,
+        &["kind", "preview", "available", "error"],
+        &json_rendered,
+    );
+
+    let text_output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .arg("--root")
+        .arg(&root)
+        .args(["update", "--check-only", "--read-only", "--offline"])
+        .output()
+        .expect("run zerodeckctl update text mode");
+    let text_rendered = render_output(&text_output);
+    assert!(
+        !text_output.status.success(),
+        "preview catalog error must exit non-zero in text mode:\n{text_rendered}"
+    );
+    let stderr = String::from_utf8_lossy(&text_output.stderr);
+    assert!(
+        stderr.contains("zerodeckctl:") && !stderr.contains("no channel candidate"),
+        "text mode swallowed the preview catalog error:\n{text_rendered}"
+    );
+    assert!(
+        String::from_utf8_lossy(&text_output.stdout).is_empty(),
+        "text mode should not print the no-candidate message:\n{text_rendered}"
     );
 }

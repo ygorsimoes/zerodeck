@@ -70,9 +70,8 @@ fn commit(cwd: &Path, message: &str) {
     );
 }
 
-#[test]
-fn finding_11c_stable_release_notes_document_the_public_update_and_upgrade_commands() {
-    let temp = Temp::new("notes");
+fn cut_release_notes(channel: &str, expected_tag: &str) -> String {
+    let temp = Temp::new(&format!("notes-{channel}"));
     let repo = temp.0.join("repo");
     fs::create_dir_all(&repo).expect("repo");
 
@@ -166,6 +165,7 @@ esac
 
     let payload = temp.0.join("created-release.json");
     let fake_gh = temp.0.join("fake-gh");
+    let prerelease = channel == "beta";
     write_file(
         &fake_gh,
         &format!(
@@ -173,7 +173,7 @@ esac
 set -eu
 args="$*"
 case "$args" in
-  *"contents/stable.json?ref=channels"*)
+  *"contents/stable.json?ref=channels"*|*"contents/beta.json?ref=channels"*)
     echo "HTTP 404: Not Found" >&2
     exit 1
     ;;
@@ -181,7 +181,7 @@ case "$args" in
     printf '[]'
     ;;
   *"git/ref/tags/"*)
-    printf '{{"ref":"refs/tags/v0.2.0"}}'
+    printf '{{"ref":"refs/tags/{expected_tag}"}}'
     ;;
   *"actions/workflows/release-pipeline.yml/dispatches"*)
     cat >/dev/null
@@ -189,7 +189,7 @@ case "$args" in
     ;;
   *"--method POST repos/o/r/releases"*)
     cat > "{}"
-    printf '{{"id":42,"tag_name":"v0.2.0","draft":true,"prerelease":false}}'
+    printf '{{"id":42,"tag_name":"{expected_tag}","draft":true,"prerelease":{prerelease}}}'
     ;;
   *)
     echo "unexpected gh invocation: $args" >&2
@@ -207,7 +207,7 @@ esac
         &gh,
         &CutOptions {
             root: repo.clone(),
-            channel: "stable".to_owned(),
+            channel: channel.to_owned(),
             operation: "release".to_owned(),
             sha: Some(source),
             version: None,
@@ -218,33 +218,65 @@ esac
     );
     let outcome = outcome.unwrap_or_else(|error| {
         panic!(
-            "stable cut did not reach release-note composition: {error}\npayload exists: {}",
+            "{channel} cut did not reach release-note composition: {error}\npayload exists: {}",
             payload.exists()
         )
     });
-    assert_eq!(outcome.tag, "v0.2.0");
+    assert_eq!(outcome.tag, expected_tag);
 
     // The fake gh captured the release creation payload; its body is the generated note.
     let payload_text = fs::read_to_string(&payload).expect("captured release payload");
     let payload: serde_json::Value =
         serde_json::from_str(&payload_text).expect("release payload JSON");
-    let body = payload
+    assert_eq!(
+        payload
+            .get("prerelease")
+            .and_then(serde_json::Value::as_bool),
+        Some(channel == "beta"),
+        "unexpected prerelease flag for {channel}: {payload_text}"
+    );
+    payload
         .get("body")
         .and_then(serde_json::Value::as_str)
-        .expect("release body");
+        .expect("release body")
+        .to_owned()
+}
 
+fn assert_public_update_commands(channel: &str, body: &str) {
     assert!(
         body.contains("zerodeck update --check"),
-        "stable release notes do not document `zerodeck update --check`:\n{body}"
+        "{channel} release notes do not document `zerodeck update --check`:\n{body}"
     );
     assert!(
         body.contains("zerodeck upgrade"),
-        "stable release notes do not document `zerodeck upgrade`:\n{body}"
+        "{channel} release notes do not document `zerodeck upgrade`:\n{body}"
     );
     assert!(
         !body
             .lines()
             .any(|line| line.trim() == "sudo zerodeck update"),
-        "stable release notes still instruct `sudo zerodeck update`:\n{body}"
+        "{channel} release notes still instruct `sudo zerodeck update`:\n{body}"
+    );
+}
+
+#[test]
+fn finding_11c_stable_release_notes_document_the_public_update_and_upgrade_commands() {
+    let body = cut_release_notes("stable", "v0.2.0");
+    assert_public_update_commands("stable", &body);
+    assert!(
+        body.contains("## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```"),
+        "stable release notes do not show the public update commands together:\n{body}"
+    );
+}
+
+#[test]
+fn finding_11c_beta_release_notes_document_the_public_opt_in_update_and_upgrade_commands() {
+    let body = cut_release_notes("beta", "v0.2.0-beta.1");
+    assert_public_update_commands("beta", &body);
+    assert!(
+        body.contains(
+            "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```"
+        ),
+        "beta release notes do not show the public opt-in update commands together:\n{body}"
     );
 }

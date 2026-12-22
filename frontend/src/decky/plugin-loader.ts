@@ -4,8 +4,9 @@ import {
   type FilePickerResult,
 } from '../qam/file-picker.ts';
 import {
+  activateDeckyApi,
   createLegacyPluginApi,
-  disposeDeckyApi,
+  type DeckyApiActivation,
   type LegacyPluginApi,
   type LoaderApiOptions,
   type RouterLike,
@@ -100,6 +101,15 @@ export interface PluginLoaderDeps {
 
 const ESMODULE_V1 = 1;
 
+interface LoadAttempt {
+  readonly token: number;
+  readonly name: string;
+  /** Picker ownership identity for this activation, independent from older attempts. */
+  readonly owner: object;
+  api?: DeckyApiActivation;
+  released: boolean;
+}
+
 /** A plugin may execute only when the user enabled it and the daemon permits loading it now. */
 function isLoadable(summary: PluginSummary): boolean {
   return summary.loadable && !summary.disabled;
@@ -120,8 +130,9 @@ export class PluginLoader {
   private readonly staleListeners = new Set<() => void>();
   private readonly loadTokens = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<void>>();
+  private readonly attempts = new Map<number, LoadAttempt>();
+  private readonly generations = new Map<string, number>();
   private nextLoadToken = 0;
-  private generation = 0;
   private disposed = false;
   private snapshotDirty = true;
   private cachedSnapshot: PluginSnapshot | null = null;
@@ -139,8 +150,11 @@ export class PluginLoader {
    */
   snapshot(): PluginSnapshot {
     if (!this.snapshotDirty && this.cachedSnapshot) return this.cachedSnapshot;
-    const plugins = [...this.loaded.values()];
     const summaries = [...this.summaries.values()];
+    const plugins = summaries.flatMap((summary) => {
+      const loaded = this.loaded.get(summary.name);
+      return loaded ? [loaded] : [];
+    });
     const errors = [...this.errors.entries()].map(([name, error]) => ({ name, error }));
     const previous = this.cachedSnapshot;
     const equal =
@@ -217,13 +231,20 @@ export class PluginLoader {
    */
   applyInventory(summaries: PluginSummary[]): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    const currentSummaries = [...this.summaries.values()];
+    const previousSummaries = [...this.summaries.values()];
     const changed =
-      currentSummaries.length !== summaries.length ||
+      previousSummaries.length !== summaries.length ||
       summaries.some((summary, index) => {
-        const current = currentSummaries[index];
+        const current = previousSummaries[index];
         return !current || !sameSummary(current, summary);
       });
+    const previousNames = new Set<string>([
+      ...previousSummaries.map((summary) => summary.name),
+      ...this.loaded.keys(),
+      ...this.errors.keys(),
+      ...[...this.attempts.values()].map((attempt) => attempt.name),
+    ]);
+    const desired = new Set(summaries.map((summary) => summary.name));
     if (changed) {
       this.summaries.clear();
       for (const summary of summaries) {
@@ -232,9 +253,6 @@ export class PluginLoader {
       this.snapshotDirty = true;
     }
 
-    const enabled = new Set(
-      summaries.filter((summary) => isLoadable(summary)).map((summary) => summary.name),
-    );
     for (const summary of summaries) {
       if (!isLoadable(summary)) {
         // `unload` also invalidates an in-flight import so stale plugin code never evaluates;
@@ -242,8 +260,19 @@ export class PluginLoader {
         this.unload(summary.name);
       }
     }
+    for (const name of previousNames) {
+      if (!desired.has(name)) {
+        this.unload(name);
+      }
+    }
+    for (const name of [...this.errors.keys()]) {
+      if (!desired.has(name)) {
+        this.errors.delete(name);
+        this.snapshotDirty = true;
+      }
+    }
     for (const name of [...this.loaded.keys()]) {
-      if (!enabled.has(name)) {
+      if (!desired.has(name)) {
         this.unload(name);
       }
     }
@@ -296,11 +325,19 @@ export class PluginLoader {
     this.nextLoadToken += 1;
     const token = this.nextLoadToken;
     this.loadTokens.set(summary.name, token);
+    const attempt: LoadAttempt = {
+      token,
+      name: summary.name,
+      owner: {},
+      released: false,
+    };
+    this.attempts.set(token, attempt);
+    let published = false;
     try {
       const definition =
         summary.load_type === ESMODULE_V1
-          ? await this.loadEsm(summary, token)
-          : await this.loadLegacy(summary, token);
+          ? await this.loadEsm(summary, token, attempt)
+          : await this.loadLegacy(summary, token, attempt);
       // The token moved while the module was imported or the legacy bundle was fetched: do not
       // evaluate stale plugin code, and never let it register listeners over a newer instance.
       if (!definition || this.disposed) {
@@ -309,16 +346,8 @@ export class PluginLoader {
       if (typeof definition !== 'object') {
         throw new Error('plugin entry did not return an object');
       }
-      // The desired state may have changed while an import or a legacy fetch was in flight.
-      const desired = this.summaries.get(summary.name);
-      if (
-        this.loadTokens.get(summary.name) !== token ||
-        !desired ||
-        !isLoadable(desired) ||
-        desired.version !== summary.version ||
-        desired.load_type !== summary.load_type ||
-        desired.revision !== summary.revision
-      ) {
+      // The desired state may have changed while an import, fetch or factory was in flight.
+      if (!this.isAttemptCurrent(summary, token, attempt)) {
         definition.onDismount?.();
         return;
       }
@@ -329,12 +358,13 @@ export class PluginLoader {
         revision: summary.revision ?? null,
         definition,
       });
+      published = true;
       this.snapshotDirty = true;
       // Publish this plugin now: a slower sibling import must not delay a panel that can already
       // render it.
       this.notifyChange();
     } catch (err: unknown) {
-      if (this.loadTokens.get(summary.name) === token) {
+      if (!this.disposed && this.loadTokens.get(summary.name) === token) {
         const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
         if (this.errors.get(summary.name) !== message) {
           this.errors.set(summary.name, message);
@@ -342,6 +372,11 @@ export class PluginLoader {
         }
         this.deps.onError?.({ name: summary.name, error: message });
         this.notifyChange();
+      }
+    } finally {
+      if (!published) {
+        this.releaseAttempt(attempt);
+        this.attempts.delete(token);
       }
     }
   }
@@ -352,26 +387,33 @@ export class PluginLoader {
     this.loadTokens.set(name, this.nextLoadToken);
     // A load still in flight belongs to the token just invalidated. Drop its dedupe entry so a
     // later enable starts a fresh import instead of joining the discarded one.
-    for (const key of this.inflight.keys()) {
+    for (const key of [...this.inflight.keys()]) {
       if (key.startsWith(`${name}\u0000`)) {
         this.inflight.delete(key);
       }
     }
     const existing = this.loaded.get(name);
-    if (!existing) return;
-    try {
-      existing.definition.onDismount?.();
-    } catch (err: unknown) {
-      console.warn(`[ZeroDeck] onDismount failed for ${name}`, err);
+    if (existing) {
+      try {
+        existing.definition.onDismount?.();
+      } catch (err: unknown) {
+        console.warn(`[ZeroDeck] onDismount failed for ${name}`, err);
+      }
+      if (this.loaded.delete(name)) {
+        this.snapshotDirty = true;
+      }
     }
-    disposeDeckyApi(name);
-    // The picker is a modal overlay: one open dialog blocks everything else, so it can only belong
-    // to the plugin being retired. Reject it instead of letting it resolve into stale code.
-    cancelActivePickers();
-    if (this.loaded.delete(name)) {
-      this.snapshotDirty = true;
+    // Release API bindings and pickers owned by this plugin's attempt even when no definition was
+    // published yet (failed or still-pending loads must not leak listeners or modal dialogs).
+    for (const attempt of [...this.attempts.values()]) {
+      if (attempt.name === name) {
+        this.releaseAttempt(attempt);
+        this.attempts.delete(attempt.token);
+      }
     }
-    this.notifyChange();
+    if (existing) {
+      this.notifyChange();
+    }
   }
 
   /** Reloads one plugin with a fresh generation URL, only if it is currently loadable. */
@@ -384,14 +426,18 @@ export class PluginLoader {
       this.unload(name);
       return;
     }
-    this.generation += 1;
+    this.generations.set(name, (this.generations.get(name) ?? 0) + 1);
     await this.loadPlugin(summary);
     this.notifyChange();
   }
 
   /** Unloads everything, used when Steam navigates or the loader shuts down. */
   unloadAll(): void {
-    for (const name of [...this.loaded.keys()]) {
+    const names = new Set<string>([
+      ...this.loaded.keys(),
+      ...[...this.attempts.values()].map((attempt) => attempt.name),
+    ]);
+    for (const name of names) {
       this.unload(name);
     }
   }
@@ -402,18 +448,20 @@ export class PluginLoader {
    */
   dispose(): void {
     this.disposed = true;
-    for (const name of [
+    const names = new Set<string>([
       ...this.summaries.keys(),
       ...this.loaded.keys(),
       ...this.loadTokens.keys(),
-    ]) {
-      this.nextLoadToken += 1;
-      this.loadTokens.set(name, this.nextLoadToken);
-    }
-    this.inflight.clear();
-    for (const name of [...this.loaded.keys()]) {
+      ...[...this.attempts.values()].map((attempt) => attempt.name),
+    ]);
+    for (const name of names) {
       this.unload(name);
     }
+    for (const attempt of [...this.attempts.values()]) {
+      this.releaseAttempt(attempt);
+      this.attempts.delete(attempt.token);
+    }
+    this.inflight.clear();
     this.errors.clear();
     this.summaries.clear();
     this.snapshotDirty = true;
@@ -421,10 +469,32 @@ export class PluginLoader {
     this.staleListeners.clear();
   }
 
+  private isAttemptCurrent(summary: PluginSummary, token: number, attempt: LoadAttempt): boolean {
+    if (this.disposed || attempt.released) return false;
+    if (this.loadTokens.get(summary.name) !== token) return false;
+    const desired = this.summaries.get(summary.name);
+    return Boolean(
+      desired &&
+        isLoadable(desired) &&
+        desired.version === summary.version &&
+        desired.load_type === summary.load_type &&
+        desired.revision === summary.revision,
+    );
+  }
+
+  private releaseAttempt(attempt: LoadAttempt): void {
+    if (attempt.released) return;
+    attempt.released = true;
+    attempt.api?.dispose();
+    cancelActivePickers(attempt.owner);
+  }
+
   private async loadEsm(
     summary: PluginSummary,
     token: number,
+    attempt: LoadAttempt,
   ): Promise<PluginDefinition | undefined> {
+    attempt.api = activateDeckyApi(summary.name, attempt.owner);
     const moduleUrl = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/dist/index.js?generation=${encodeURIComponent(
       this.generationKey(summary),
     )}`;
@@ -432,12 +502,16 @@ export class PluginLoader {
       this.deps.importModule ??
       ((url: string) => import(/* @vite-ignore */ url) as Promise<{ default?: unknown }>);
     const module = await importModule(moduleUrl);
-    if (this.loadTokens.get(summary.name) !== token) {
+    if (!this.isAttemptCurrent(summary, token, attempt)) {
       return undefined;
     }
     const factory = module.default;
     if (typeof factory !== 'function') {
       throw new Error('ES module default export is not a plugin factory');
+    }
+    attempt.api.ensureBound();
+    if (!this.isAttemptCurrent(summary, token, attempt)) {
+      return undefined;
     }
     return (await factory()) as PluginDefinition;
   }
@@ -445,6 +519,7 @@ export class PluginLoader {
   private async loadLegacy(
     summary: PluginSummary,
     token: number,
+    attempt: LoadAttempt,
   ): Promise<PluginDefinition | undefined> {
     const url = `${this.deps.origin}/plugins/${encodeURIComponent(summary.name)}/frontend_bundle`;
     const fetchText =
@@ -456,7 +531,7 @@ export class PluginLoader {
       });
     const token_header = this.deps.getToken() ?? '';
     const source = await fetchText(url, { 'X-Decky-Auth': token_header });
-    if (this.loadTokens.get(summary.name) !== token) {
+    if (!this.isAttemptCurrent(summary, token, attempt)) {
       return undefined;
     }
     // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
@@ -469,10 +544,14 @@ export class PluginLoader {
     if (typeof factory !== 'function') {
       throw new Error('legacy bundle did not evaluate to a plugin factory');
     }
+    if (!this.isAttemptCurrent(summary, token, attempt)) {
+      return undefined;
+    }
     const options: LoaderApiOptions = {
       origin: this.deps.origin,
       getToken: this.deps.getToken,
       openPicker: this.deps.openPicker,
+      pickerOwner: attempt.owner,
     };
     return factory(createLegacyPluginApi(this.deps.router, summary.name, options));
   }
@@ -481,7 +560,8 @@ export class PluginLoader {
     // A revision identifies the installed artifact, so reinstalling the same version still busts
     // the dynamic-import cache. Plugins installed before revisions keep the version-based key.
     const identity = summary.revision ?? `${summary.version ?? '0'}-${summary.load_type}`;
-    return `${identity}-${this.generation}`;
+    const generation = this.generations.get(summary.name) ?? 0;
+    return `${identity}-${generation}`;
   }
 
   private notifyChange(): void {

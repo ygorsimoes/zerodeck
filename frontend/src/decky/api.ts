@@ -633,11 +633,7 @@ function createStableApiFacade(state: StableApiState): DeckyApi {
             if (property === 'callable') {
               return (..._lateArgs: unknown[]) => unavailable(state.pluginName);
             }
-            if (
-              property === 'call' ||
-              property === 'executeInTab' ||
-              property === 'fetchNoCors'
-            ) {
+            if (property === 'call' || property === 'executeInTab' || property === 'fetchNoCors') {
               return unavailable(state.pluginName);
             }
             return undefined;

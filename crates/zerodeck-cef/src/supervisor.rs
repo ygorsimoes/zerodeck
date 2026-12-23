@@ -117,7 +117,7 @@ impl CefSupervisor {
             frontend_base_url: config.frontend_base_url.trim_end_matches('/').to_owned(),
             daemon_instance,
             qam_mode: Mutex::new(QamModeState {
-                mode: config.qam_mode,
+                mode: normalize_qam_mode(&config.qam_mode),
                 version: 0,
                 injected: None,
                 confirmed: None,

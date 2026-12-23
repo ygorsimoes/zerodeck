@@ -165,10 +165,15 @@ fn write_qam_mode(root: &Path, mode: &str) {
 }
 
 async fn wait_for_runtime(path: &Path) -> Value {
+    wait_for_runtime_matching(path, |_| true).await
+}
+
+async fn wait_for_runtime_matching(path: &Path, predicate: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(bytes) = fs::read(path)
-            && let Ok(value) = serde_json::from_slice(&bytes)
+            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+            && predicate(&value)
         {
             return value;
         }
@@ -178,6 +183,110 @@ async fn wait_for_runtime(path: &Path) -> Value {
             path.display()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn fetch_auth_token(client: &reqwest::Client, port: u16) -> String {
+    client
+        .get(format!("http://127.0.0.1:{port}/auth/token"))
+        .send()
+        .await
+        .expect("GET /auth/token")
+        .error_for_status()
+        .expect("token status")
+        .text()
+        .await
+        .expect("token text")
+        .trim()
+        .to_owned()
+}
+
+async fn fetch_cef_status(client: &reqwest::Client, port: u16, token: &str) -> Value {
+    client
+        .get(format!("http://127.0.0.1:{port}/cef/status"))
+        .header("X-Decky-Auth", token)
+        .send()
+        .await
+        .expect("GET /cef/status")
+        .error_for_status()
+        .expect("status code")
+        .json()
+        .await
+        .expect("status json")
+}
+
+async fn wait_for_attempt(
+    client: &reqwest::Client,
+    port: u16,
+    token: &str,
+    context: &str,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = fetch_cef_status(client, port, token).await;
+        if status["state"] == "bootstrapping"
+            && status["context"] == context
+            && status["attempt"].is_string()
+        {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bootstrapping attempt on {context}: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn confirm_active(port: u16, token: &str, daemon_instance: &str, status: &Value) {
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?auth={token}"))
+            .await
+            .expect("connect ws");
+    ws.send(Message::Text(
+        json!({
+            "type": 0,
+            "id": 1,
+            "route": "zerodeck/cef/confirm",
+            "args": [{
+                "instance": daemon_instance,
+                "context": status["context"],
+                "attempt": status["attempt"],
+                "qam_ready": true,
+                "qam": {
+                    "surface": "native",
+                    "phase": "ready",
+                    "registered": true,
+                    "mounted": true,
+                    "visible": false,
+                },
+            }],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send confirm");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("confirm frame timeout")
+            .expect("ws open")
+            .expect("confirm frame");
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let parsed: Value = serde_json::from_str(&text).expect("confirm reply json");
+        if parsed["type"] == json!(1) && parsed["id"] == json!(1) {
+            assert_eq!(
+                parsed["result"],
+                json!(true),
+                "confirmation rejected: {parsed}"
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "confirmation reply timed out");
     }
 }
 
@@ -240,6 +349,10 @@ async fn live_qam_mode_change_is_applied_to_the_running_supervisor() {
             .is_some_and(|timestamp| timestamp > 0),
         "runtime status must include a timestamp: {runtime}"
     );
+    assert!(
+        runtime["state"].is_string(),
+        "runtime status must include the CEF state: {runtime}"
+    );
 
     let first = wait_for_scripts(&cdp, 1).await;
     assert!(
@@ -270,6 +383,29 @@ async fn live_qam_mode_change_is_applied_to_the_running_supervisor() {
         "running supervisor did not apply auto after qam auto: {}",
         scripts[2]
     );
+
+    // Confirm the active attempt so the runtime snapshot reflects the daemon's confirmed state.
+    let client = reqwest::Client::new();
+    let token = fetch_auth_token(&client, port).await;
+    let cef_status = wait_for_attempt(&client, port, &token, "ctx-3").await;
+    confirm_active(
+        port,
+        &token,
+        runtime["daemon_instance"]
+            .as_str()
+            .expect("daemon instance"),
+        &cef_status,
+    )
+    .await;
+    let runtime_path = root.join("state/qam-mode-runtime.json");
+    let confirmed = wait_for_runtime_matching(&runtime_path, |value| {
+        value["state"] == "active" && value["pending"] == false
+    })
+    .await;
+    assert_eq!(confirmed["mode"], "auto", "{confirmed}");
+    assert_eq!(confirmed["desired"], "auto", "{confirmed}");
+    assert_eq!(confirmed["surface"], "native", "{confirmed}");
+    assert_eq!(confirmed["phase"], "ready", "{confirmed}");
 
     let status = Command::new("kill")
         .args(["-TERM", &daemon.0.id().to_string()])

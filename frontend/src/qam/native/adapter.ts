@@ -123,11 +123,12 @@ export function createNativeQamAdapter(options: NativeQamAdapterOptions): Native
           return false;
         }
         const installed = installPatch(candidate, (original) => {
-          return (...args: unknown[]) => {
+          return function (this: unknown, ...args: unknown[]): unknown {
+            const render = original as (this: unknown, ...values: unknown[]) => unknown;
             if (!live || generation !== current) {
-              return (original as (...args: unknown[]) => unknown)(...args);
+              return render.apply(this, args);
             }
-            const output = (original as (...args: unknown[]) => unknown)(...args);
+            const output = render.apply(this, args);
             const tabs = readTabs(output);
             if (!tabs) {
               fail('shape_unknown', current);

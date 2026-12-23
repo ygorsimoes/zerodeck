@@ -291,6 +291,11 @@ test('finding 12: the guard requires a build identifier to bound failures', () =
   unidentified.recordFailure(undefined);
   unidentified.recordFailure(undefined);
   assert.equal(unidentified.canAttempt(undefined), true);
+
+  // A transient missing identifier must not erase the failure history of the observed build.
+  identified.canAttempt(undefined);
+  identified.recordFailure('steam-build-1');
+  assert.equal(identified.canAttempt('steam-build-1'), false);
 });
 
 test('finding 12: the host binds its guard to the supplied build identity across remounts', () => {

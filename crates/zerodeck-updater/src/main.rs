@@ -5880,6 +5880,33 @@ mod tests {
     }
 
     #[test]
+    fn qam_runtime_view_accepts_the_daemon_payload_and_clears_pending() {
+        let daemon = zerodeck_protocol::QamRuntimeStatus {
+            schema: 1,
+            pid: std::process::id(),
+            daemon_instance: "daemon-1".to_owned(),
+            updated_at: 1_700_000_000,
+            mode: Some("auto".to_owned()),
+            desired: "auto".to_owned(),
+            pending: false,
+            surface: "native".to_owned(),
+            phase: "ready".to_owned(),
+            state: "active".to_owned(),
+        };
+        let runtime = serde_json::to_value(&daemon).expect("serialize daemon payload");
+        let view = super::QamRuntimeView::from_runtime(Some(&runtime));
+        assert!(view.reporting);
+        assert_eq!(view.active_mode.as_deref(), Some("auto"));
+        assert_eq!(view.state.as_deref(), Some("active"));
+        assert_eq!(view.surface.as_deref(), Some("native"));
+        assert_eq!(view.phase.as_deref(), Some("ready"));
+        assert!(
+            !view.pending(zerodeck_updater::QamMode::Auto),
+            "a confirmed active mode from the daemon payload must not stay pending"
+        );
+    }
+
+    #[test]
     fn qam_runtime_view_reports_live_mode_and_pending_state() {
         let runtime = serde_json::json!({
             "schema": 1,

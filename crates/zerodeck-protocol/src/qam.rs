@@ -62,6 +62,32 @@ pub struct QamStatus {
     pub reason: Option<String>,
 }
 
+/// Runtime status persisted by the daemon for `zerodeck qam status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QamRuntimeStatus {
+    /// Schema version of the runtime snapshot.
+    pub schema: u32,
+    /// PID of the daemon that wrote the snapshot.
+    pub pid: u32,
+    /// Ephemeral instance id of the reporting daemon.
+    pub daemon_instance: String,
+    /// Unix timestamp of the last status change.
+    pub updated_at: u64,
+    /// Mode confirmed on the active page, when one is confirmed.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Mode currently requested by the configured source.
+    pub desired: String,
+    /// True while the desired mode is not confirmed on an active page.
+    pub pending: bool,
+    /// Effective surface reported by the active page.
+    pub surface: String,
+    /// Lifecycle phase reported by the active page.
+    pub phase: String,
+    /// CEF machine state (`waiting_for_steam`, `bootstrapping`, `active`, ...).
+    pub state: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,7 +16,7 @@ export class QamGuard {
 
   /** Resets bounded history whenever the observed Steam build identity changes. */
   private observeBuild(build: string | undefined): void {
-    if (build === this.build) return;
+    if (build === undefined || build === this.build) return;
     this.build = build;
     this.failures = 0;
     this.blockedBuild = undefined;

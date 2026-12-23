@@ -78,6 +78,40 @@ test('a missing renderer reports renderer_missing and does not mount', () => {
   assert.deepEqual(failures, ['renderer_missing']);
 });
 
+test('the patched renderer preserves the caller receiver', () => {
+  const receiver = { marker: 'steam-renderer' };
+  let observed: unknown;
+  const target: Record<string, unknown> = {
+    renderer: function (this: unknown, value: unknown): unknown {
+      observed = this;
+      return value;
+    },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'renderer');
+  assert.ok(descriptor);
+  const candidate: ComponentCandidate = {
+    owner: target,
+    key: 'renderer',
+    descriptor,
+    evidence: [],
+    confidence: 'high',
+  };
+  const adapter = createNativeQamAdapter({
+    renderer: { candidate, render: () => null },
+    panel: () => null,
+  });
+  assert.equal(adapter.mount(), true);
+  const patched = target.renderer as (this: unknown, value: unknown) => unknown;
+  const output = patched.call(receiver, { props: { tabs: [] } }) as {
+    props: { tabs: Array<{ id: string }> };
+  };
+  assert.deepEqual(
+    output.props.tabs.map((tab) => tab.id),
+    ['zerodeck-qam'],
+  );
+  assert.equal(observed, receiver);
+});
+
 test('a non-function renderer property fails before installing a patch', () => {
   const failures: string[] = [];
   let writes = 0;

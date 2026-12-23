@@ -139,6 +139,7 @@ export class QamHost {
         mountedByChoice = true;
       } else {
         this.retireSurface(active.id);
+        this.nativeVisibility = undefined;
         adapter = this.overlaySurface(context, true).adapter;
       }
     } else {

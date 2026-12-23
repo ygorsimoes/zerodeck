@@ -159,31 +159,35 @@ function createToaster(pluginName: string): DeckyApi['toaster'] {
   };
 }
 
-function createRouterHook(): RouterHook {
-  const routes = new Map<string, ComponentType<never>>();
-  const patches = new Map<string, Set<unknown>>();
-  const globals = new Map<string, ComponentType<never>>();
+function createRouterHook(pluginName: string): RouterHook {
+  const unavailable = (method: string): never => {
+    throw new UnsupportedFeatureError(`routerHook.${method} for plugin ${pluginName}`);
+  };
   return {
     addRoute(path, component) {
-      routes.set(path, component);
+      void path;
+      void component;
+      unavailable('addRoute');
     },
     addPatch(path, patch) {
-      const set = patches.get(path) ?? new Set();
-      set.add(patch);
-      patches.set(path, set);
-      return patch;
+      void path;
+      void patch;
+      return unavailable('addPatch');
     },
     addGlobalComponent(name, component) {
-      globals.set(name, component);
+      void name;
+      void component;
+      unavailable('addGlobalComponent');
     },
     removeRoute(path) {
-      routes.delete(path);
+      void path;
     },
     removePatch(path, patch) {
-      patches.get(path)?.delete(patch);
+      void path;
+      void patch;
     },
     removeGlobalComponent(name) {
-      globals.delete(name);
+      void name;
     },
     async waitForUnlock() {
       // The clean-room loader does not patch Steam's router, so nothing can be locked there.
@@ -341,7 +345,7 @@ export function createLoaderApi(
     removeEventListener(event, listener) {
       listeners.get(event)?.delete(listener);
     },
-    routerHook: createRouterHook(),
+    routerHook: createRouterHook(pluginName),
     toaster: createToaster(pluginName),
     openFilePicker: (
       select,
@@ -438,7 +442,7 @@ export function createLegacyPluginApi(
   options: LoaderApiOptions,
 ): LegacyPluginApi {
   return {
-    routerHook: createRouterHook(),
+    routerHook: createRouterHook(pluginName),
     toaster: createToaster(pluginName),
     callPluginMethod(method, args = {}) {
       return router.call('loader/call_legacy_plugin_method', pluginName, method, args);

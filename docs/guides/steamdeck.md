@@ -140,8 +140,7 @@ Use the public `zerodeck` command in Konsole. `zerodeckctl` remains the administ
 | `zerodeck status`, `zerodeck status --json` | No | Read-only summary; private state is reported as not verified instead of guessed. |
 | `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only diagnostics; exits `1` only when a check fails. |
 | `zerodeck dashboard`, `zerodeck tui` | No (QAM status and actions use `sudo` on demand) | Interactive terminal dashboard: status, diagnostics, QAM, logs and actions. Requires an interactive terminal. |
-| `zerodeck update`, `zerodeck update --json` | Authorized | Advisory signed-channel check; reads root-owned state but changes nothing. |
-| `zerodeck update --offline` | Authorized | Reports persisted authorization without network access. |
+| `zerodeck update`, `zerodeck update --json`, `zerodeck update --offline` | Authorized | Advisory signed-channel check; reads root-owned state but changes nothing. `--json` prints one object with `kind` `pinned`, `available`, `unavailable`, `preview` or `error`; `--quiet` keeps the JSON object and suppresses human text. |
 | `zerodeck upgrade` | Yes | One-shot check, download and activation of the selected channel. |
 | `zerodeck switch ...`, `zerodeck rollback` | Yes | Changes selection or restores a generation. `switch pr N --full` requires a full-scope preview. |
 | `zerodeck qam status` | Authorized | Reads native QAM mode: `off`, `auto` or `on`. |
@@ -171,22 +170,25 @@ you created yourself is left alone.
 **Dashboard**, **Diagnostic**, **QAM**, **Logs** and **Actions**. It requires an interactive terminal;
 without one it fails with a pointer to `zerodeck status --json`.
 
-Status, diagnostics and logs load without `sudo`. QAM status reads root-owned state, so the QAM tab
-starts in an authorization-required state and only runs `sudo <controller> qam status --json` after
-you press `Enter` on that tab; failure details stay visible and `Enter` retries. Every action opens
-a confirmation modal showing the exact command (including `sudo`, `--preserve-env=NO_COLOR` when
-set, and `--root`) and runs through the same privileged controller path as the commands above. An
-interactive terminal is required for any `sudo` prompt.
+Status and diagnostics load asynchronously without `sudo`, so the dashboard paints its loading state
+immediately; logs load on demand when you open the **Logs** tab, and automatic controller queries have
+a bounded timeout. QAM status reads root-owned state, so the QAM tab starts in an
+authorization-required state and only runs `sudo <controller> qam status --json` after you press
+`Enter` on that tab; failure details stay visible and `Enter` retries. Every action opens a
+confirmation modal showing the exact command (including `sudo`, `--preserve-env=NO_COLOR` when set,
+and `--root`) and runs through the same privileged controller path as the commands above without
+leaving and re-entering the alternate screen. An interactive terminal is required for any `sudo`
+prompt.
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift-Tab` / `←` `→` | Switch tabs. |
+| `Tab` / `Shift-Tab` / `←` `→` | Switch tabs (no mouse required; redraws immediately). |
 | `↑` `↓` / `j` `k` | Select an action or scroll logs. |
 | `Home` / `End` / `PgUp` / `PgDn` | Scroll the logs tab; `Home`/`End` jump in the Actions tab. |
 | `Enter` | Open the confirmation modal for the selected action; on the QAM tab, load QAM status via `sudo`. |
 | `y` / `n` | Confirm or cancel the open confirmation modal (`Enter`/`Esc` also work). |
 | `Esc` | Cancel the modal or close help. |
-| `r` | Reload status, diagnostics and logs. |
+| `r` | Reload status and diagnostics (and logs when the Logs tab is open). |
 | `?` | Toggle the key help overlay. |
 | `q` / `Ctrl-C` | Quit the dashboard. |
 

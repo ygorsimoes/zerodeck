@@ -263,7 +263,8 @@ export interface WSRouterOptions {
   handshakeTimeoutMs?: number;
   /**
    * Rejects a call that has not been answered within this many milliseconds. Defaults to
-   * `30_000` ms (`0` disables the default timeout).
+   * `65_000` ms (`0` disables the default timeout). The server `rpc_timeout` is 60 s, so the page
+   * deadline stays above the daemon budget and lets the server answer before the client aborts.
    */
   callTimeoutMs?: number;
   /**
@@ -329,10 +330,16 @@ interface ReconnectTimer {
 }
 
 const WS_OPEN = 1;
-const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+// The daemon owns the real budgets (`ServerConfig`: 60 s RPC, 30 min install/uninstall). Page
+// deadlines stay above them so a slow server reply is not turned into an indeterminate outcome by
+// the client aborting first.
+const SERVER_RPC_TIMEOUT_MS = 60_000;
+const SERVER_INSTALL_TIMEOUT_MS = 30 * 60_000;
+const CLIENT_DEADLINE_GRACE_MS = 5_000;
+const DEFAULT_CALL_TIMEOUT_MS = SERVER_RPC_TIMEOUT_MS + CLIENT_DEADLINE_GRACE_MS;
 const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
-const DEFAULT_ADMIN_CALL_TIMEOUT_MS = 600_000;
+const DEFAULT_ADMIN_CALL_TIMEOUT_MS = SERVER_INSTALL_TIMEOUT_MS + CLIENT_DEADLINE_GRACE_MS;
 const DEFAULT_MAX_PENDING_CALLS = 256;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
 
@@ -340,16 +347,16 @@ export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'loader/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'utilities/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'loader/uninstall_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
-  'zerodeck/cef/confirm': 15_000,
-  'zerodeck/cef/heartbeat': 10_000,
-  // The controller may run a signed check, fetch a preview descriptor or wait for the root
-  // oneshot to record its operation. Keep the page deadline above those budgets.
-  'zerodeck/system/status': 15_000,
-  'zerodeck/system/check': 180_000,
-  'zerodeck/system/plan': 120_000,
-  'zerodeck/system/apply': 30_000,
-  'zerodeck/system/cancel': 30_000,
-  'zerodeck/system/operation': 15_000,
+  // These routes use the generic 60 s server RPC budget.
+  'zerodeck/cef/confirm': DEFAULT_CALL_TIMEOUT_MS,
+  'zerodeck/cef/heartbeat': DEFAULT_CALL_TIMEOUT_MS,
+  'zerodeck/system/status': DEFAULT_CALL_TIMEOUT_MS,
+  'zerodeck/system/apply': DEFAULT_CALL_TIMEOUT_MS,
+  'zerodeck/system/cancel': DEFAULT_CALL_TIMEOUT_MS,
+  'zerodeck/system/operation': DEFAULT_CALL_TIMEOUT_MS,
+  // The server grants explicit longer budgets to these routes; keep the page above them too.
+  'zerodeck/system/check': 180_000 + CLIENT_DEADLINE_GRACE_MS,
+  'zerodeck/system/plan': 120_000 + CLIENT_DEADLINE_GRACE_MS,
 };
 
 interface ActiveAuthRefresh {

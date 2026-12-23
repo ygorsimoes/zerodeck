@@ -356,7 +356,7 @@ async fn run_watcher_loop(
             }
             ev = loader_events.recv() => {
                 match ev {
-                    Ok(LoaderEvent::PluginsChanged(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(LoaderEvent::PluginsChanged { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         sync_state_and_watches(
                             &mut state,
                             false,

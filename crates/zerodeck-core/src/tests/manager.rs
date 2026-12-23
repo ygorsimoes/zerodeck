@@ -306,7 +306,9 @@ class Plugin:
         .await
         .expect("install event")
         .expect("broadcast ok");
-    assert!(matches!(ev, crate::LoaderEvent::PluginsChanged(ref list) if list.len() == 1));
+    assert!(
+        matches!(ev, crate::LoaderEvent::PluginsChanged { summaries, .. } if summaries.len() == 1)
+    );
     assert_eq!(
         call_plugin_ok(&manager, "AlphaPlug", "ping").await,
         serde_json::json!("alpha-v1")
@@ -689,8 +691,8 @@ async fn debug_reload_runs_preflight() {
         "{err}"
     );
     wait_for_loader_event(&mut events, std::time::Duration::from_secs(5), |ev| {
-        matches!(ev, crate::LoaderEvent::PluginsChanged(list)
-                if list.iter().any(|p| p.name == "Hot" && p.failure_reason.is_some()))
+        matches!(ev, crate::LoaderEvent::PluginsChanged { summaries, .. }
+                if summaries.iter().any(|p| p.name == "Hot" && p.failure_reason.is_some()))
     })
     .await;
 
@@ -890,8 +892,8 @@ async fn plugin_manager_migrates_legacy_disabled_plugins_and_watcher_refreshes_m
     wait_for_loader_event(&mut events, Duration::from_secs(5), |ev| {
         matches!(
             ev,
-            crate::LoaderEvent::PluginsChanged(list)
-            if list.iter().any(|item| {
+            crate::LoaderEvent::PluginsChanged { summaries, .. }
+            if summaries.iter().any(|item| {
                 item.name == "LegacyTarget" && item.version.as_deref() == Some("1.0.1")
             })
         )
@@ -1010,6 +1012,53 @@ async fn failed_upgrade_restores_the_previous_plugin_and_keeps_it_running() {
         parked_plugin_dirs(&paths.plugins_dir()).is_empty(),
         "the failed replacement must not leave a parked tree behind"
     );
+
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inventory_snapshot_reflects_live_worker_state_and_allocates_new_revision() {
+    let dir = TestDir::new("mgr-inventory-snapshot");
+    let paths = manager_test_paths(&dir.0);
+    write_watcher_plugin(&paths.plugins_dir().join("live"), "Live", &[], "ok");
+    let manager = test_manager_open(&paths);
+
+    let mut events = manager.subscribe_loader_events();
+    manager
+        .set_plugin_order(vec!["Live".to_owned()])
+        .await
+        .expect("emit initial snapshot");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("loader event")
+        .expect("broadcast ok");
+    let (emitted_revision, emitted) = match event {
+        crate::LoaderEvent::PluginsChanged {
+            revision,
+            summaries,
+        } => (revision, summaries),
+        other => panic!("unexpected loader event: {other:?}"),
+    };
+    assert_eq!(emitted[0].state, zerodeck_plugin_host::PluginState::Stopped);
+
+    manager.start_all().await.expect("start_all");
+    assert_eq!(
+        call_plugin_ok(&manager, "Live", "version_tag").await,
+        serde_json::json!("ok"),
+        "worker must be ready before checking the live snapshot"
+    );
+    let (revision, snapshot) = manager.inventory_snapshot();
+    assert!(
+        revision > emitted_revision,
+        "on-demand snapshot must allocate a fresh revision"
+    );
+    assert_eq!(
+        snapshot[0].state,
+        zerodeck_plugin_host::PluginState::Running,
+        "snapshot must read the live worker state instead of a stale cached state"
+    );
+    assert_eq!(snapshot[0].failure_reason, None);
 
     manager.shutdown_all().await;
 }

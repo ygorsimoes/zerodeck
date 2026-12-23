@@ -138,7 +138,7 @@ impl PluginSupervisor {
         let host_user = HostUserIdentity::resolve(&paths)?;
         #[cfg(not(unix))]
         let fallback_home = paths.user_home().to_path_buf();
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(1024);
         Ok(Self {
             paths,
             config,

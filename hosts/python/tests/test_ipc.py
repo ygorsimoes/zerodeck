@@ -138,6 +138,21 @@ class JsonLineTransportConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(serve_task, timeout=1)
         self.assertEqual(writer.writes, [b'{"id": "slow"}\n'])
 
+    async def test_send_json_rejects_non_finite_values_without_writing(self) -> None:
+        payloads = [
+            {"type": 2, "event": "tick", "args": [float("nan")]},
+            {"type": 2, "event": "tick", "args": [float("inf")]},
+            {"type": 2, "event": "tick", "args": [float("-inf")]},
+            {"type": 2, "event": "nested", "args": [{"values": [1, float("nan")]}]},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                writer = _FakeWriter()
+                transport = _transport(_FakeReader([]), writer)
+                with self.assertRaises(ValueError):
+                    await transport.send_json(payload)
+                self.assertEqual(writer.writes, [])
+
     async def test_dispatch_failure_is_logged_and_reader_keeps_reading(self) -> None:
         reader = _FakeReader(["boom", "ok"])
         writer = _FakeWriter()

@@ -729,8 +729,13 @@ impl PendingReplacement {
     /// The confirmation is written before cleanup, so a crash during cleanup leaves a durable
     /// record that startup recovery finishes instead of rolling the confirmed plugin back.
     ///
+    /// Once the durable `confirmed` journal has been written, the installation is committed:
+    /// cleanup failures are logged and left in the journal for idempotent startup reconciliation
+    /// instead of being reported as a failed install.
+    ///
     /// # Errors
-    /// Returns [`CoreError::Io`] when the journal or parked tree cannot be written or removed.
+    /// Returns [`CoreError::Io`] or [`CoreError::Platform`] only when the confirmation journal
+    /// itself cannot be written. The caller's pending replacement then still rolls back.
     pub fn confirm(mut self) -> Result<(), CoreError> {
         self.finalized = true;
         if let Err(err) = write_install_journal(
@@ -753,6 +758,17 @@ impl PendingReplacement {
             self.finalized = false;
             return Err(err);
         }
+        if let Err(err) = self.cleanup_confirmed() {
+            warn!(
+                error = %err,
+                target = %self.target.display(),
+                "confirmed plugin replacement cleanup is pending; startup recovery will retry"
+            );
+        }
+        Ok(())
+    }
+
+    fn cleanup_confirmed(&self) -> Result<(), CoreError> {
         if let Some(previous) = &self.previous {
             remove_tree(previous)?;
         }
@@ -1041,7 +1057,10 @@ fn reconcile_journal(
                 warn!(path = %previous.display(), error = %err, "failed to clean up a confirmed plugin replacement");
                 return Ok(());
             }
-            remove_file_if_exists(journal_path)
+            if let Err(err) = remove_file_if_exists(journal_path) {
+                warn!(path = %journal_path.display(), error = %err, "failed to remove a confirmed plugin install journal");
+            }
+            Ok(())
         }
         InstallJournalState::Prepared | InstallJournalState::Published => rollback_unconfirmed(
             &target,

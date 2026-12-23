@@ -332,6 +332,40 @@ impl AppState {
         let _ = self.inner.shutdown_tx.send(true);
     }
 
+    /// Whether shutdown has begun; new admissions are refused while this is true.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.inner.shutdown_tx.borrow()
+    }
+
+    /// Returns the current inventory revision and plugin summaries.
+    ///
+    /// The revision is monotonic within the live manager; static mode has no mutations and uses
+    /// revision 0.
+    pub(crate) fn inventory_snapshot(&self) -> (u64, Vec<zerodeck_protocol::PluginSummary>) {
+        match &self.inner.backend {
+            PluginBackend::Live(manager) => {
+                let (revision, summaries) = manager.inventory_snapshot();
+                (
+                    revision,
+                    summaries
+                        .iter()
+                        .map(crate::ws::dispatch::plugin_summary_dto)
+                        .collect(),
+                )
+            }
+            PluginBackend::Static(plugins) => {
+                let safe_mode = self.inner.config.safe_mode;
+                (
+                    0,
+                    plugins
+                        .iter()
+                        .map(|plugin| crate::ws::dispatch::static_plugin_summary(plugin, safe_mode))
+                        .collect(),
+                )
+            }
+        }
+    }
+
     /// Subscribe to server shutdown signals.
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.inner.shutdown_tx.subscribe()

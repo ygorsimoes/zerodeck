@@ -845,7 +845,7 @@ async fn run_daemon(
         format!("http://{}", probe_target(addr)),
         &config.cef,
     );
-    let (cef_supervisor, mut cef_runtime) = match cef {
+    let (cef_supervisor, cef_runtime) = match cef {
         Some((supervisor, runtime)) => (Some(supervisor), Some(runtime)),
         None => (None, None),
     };
@@ -872,25 +872,96 @@ async fn run_daemon(
     if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
         warn!(error = %error, "failed to notify systemd that the daemon is ready");
     }
-    let serve_result = serve(listener, state.clone(), shutdown_signal())
-        .await
-        .context("serve HTTP/WS");
+    serve_until_shutdown(listener, state, Arc::clone(&manager), cef_runtime, watcher).await
+}
+
+/// Drains the server, active calls and administrative operations under one deadline that leaves
+/// margin below the systemd unit's 15 s `TimeoutStopSec`, then tears down workers and helpers.
+async fn serve_until_shutdown(
+    listener: TcpListener,
+    state: AppState,
+    manager: Arc<PluginManager>,
+    mut cef_runtime: Option<CefRuntime>,
+    watcher: Option<zerodeck_core::DebugWatcherHandle>,
+) -> Result<()> {
+    // Stop admissions as soon as the termination signal arrives, then give the server, RPCs,
+    // operations and teardown one shared budget instead of sequential timeouts that can exceed
+    // the systemd stop deadline.
+    let (shutdown_started_tx, shutdown_started_rx) = watch::channel(false);
+    let mut shutdown_signal_rx = shutdown_started_tx.subscribe();
+    let shutdown_state = state.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        shutdown_state.begin_shutdown();
+        let _ = shutdown_started_tx.send(true);
+    });
+    let axum_shutdown = async move {
+        let mut rx = shutdown_started_rx;
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    let mut serve_future = Box::pin(serve(listener, state.clone(), axum_shutdown));
+    let (serve_result, deadline) = tokio::select! {
+        result = &mut serve_future => (
+            result.context("serve HTTP/WS"),
+            tokio::time::Instant::now() + Duration::from_secs(12),
+        ),
+        () = async {
+            while !*shutdown_signal_rx.borrow() {
+                if shutdown_signal_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            let result = if let Ok(result) =
+                tokio::time::timeout_at(deadline, &mut serve_future).await
+            {
+                result.context("serve HTTP/WS")
+            } else {
+                warn!("HTTP/WebSocket server did not drain within the shutdown budget");
+                Ok(())
+            };
+            (result, deadline)
+        }
+    };
+    signal_task.abort();
 
     state.begin_shutdown();
-    let _ = state.wait_for_tasks(Duration::from_secs(5)).await;
-    if !manager.wait_for_operations(Duration::from_secs(10)).await {
+    let tasks_finished =
+        tokio::time::timeout_at(deadline, state.wait_for_tasks(Duration::from_secs(4)))
+            .await
+            .unwrap_or(false);
+    if !tasks_finished {
+        warn!("daemon shutting down with in-flight server calls still running");
+    }
+    let operations_finished = tokio::time::timeout_at(
+        deadline,
+        manager.wait_for_operations(Duration::from_secs(4)),
+    )
+    .await
+    .unwrap_or(false);
+    if !operations_finished {
         warn!("daemon shutting down with active plugin administrative operations still running");
     }
-    if let Some(runtime) = cef_runtime.take() {
-        runtime.handle.shutdown().await;
-        runtime.persistence.abort();
-        runtime.qam_status.abort();
-        let _ = tokio::fs::remove_file(qam_runtime_path()).await;
+    let teardown = async {
+        if let Some(runtime) = cef_runtime.take() {
+            runtime.handle.shutdown().await;
+            runtime.persistence.abort();
+            runtime.qam_status.abort();
+            let _ = tokio::fs::remove_file(qam_runtime_path()).await;
+        }
+        if let Some(watcher) = watcher {
+            watcher.stop().await;
+        }
+        manager.shutdown_all().await;
+    };
+    if tokio::time::timeout_at(deadline, teardown).await.is_err() {
+        warn!("daemon shutdown exceeded its common deadline; exiting with teardown pending");
     }
-    if let Some(watcher) = watcher {
-        watcher.stop().await;
-    }
-    manager.shutdown_all().await;
     serve_result
 }
 

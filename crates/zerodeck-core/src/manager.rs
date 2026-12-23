@@ -60,9 +60,18 @@ pub enum PluginFileScope {
 /// Top-level lifecycle and hot-reload events broadcast by [`PluginManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoaderEvent {
-    PluginsChanged(Vec<PluginSummary>),
-    PluginReloaded { plugin: String, directory: String },
-    FrontendReloaded { plugin: String, directory: String },
+    PluginsChanged {
+        revision: u64,
+        summaries: Vec<PluginSummary>,
+    },
+    PluginReloaded {
+        plugin: String,
+        directory: String,
+    },
+    FrontendReloaded {
+        plugin: String,
+        directory: String,
+    },
 }
 
 /// Kind of tracked administrative plugin operation.
@@ -128,7 +137,7 @@ impl Drop for OperationGuard {
 #[derive(Debug)]
 pub struct PluginManager {
     paths: PlatformPaths,
-    settings: Mutex<SettingsManager>,
+    settings: Arc<Mutex<SettingsManager>>,
     plugins: Mutex<Vec<DiscoveredPlugin>>,
     supervisor: PluginSupervisor,
     loader_version: String,
@@ -136,13 +145,17 @@ pub struct PluginManager {
     installer_limits: InstallerLimits,
     lifecycle_lock: tokio::sync::Mutex<()>,
     /// Serializes `loader.json` writes so they reach disk in order; never held by readers.
-    settings_writer: tokio::sync::Mutex<()>,
+    settings_writer: Arc<tokio::sync::Mutex<()>>,
     loader_events_tx: broadcast::Sender<LoaderEvent>,
     python_host_missing: Mutex<Option<String>>,
     /// Spawn preflight refusals by `manifest.name`, cleared when a later preflight passes.
     failure_reasons: Mutex<HashMap<String, String>>,
     /// In-flight administrative mutations keyed by plugin target.
     operations: Arc<OperationRegistry>,
+    /// Monotonic inventory snapshot revision. Every emitted or on-demand snapshot allocates the
+    /// next revision while holding this lock, so `(revision, snapshot)` is an ordered, consistent
+    /// pair and on-demand resyncs reflect current worker state instead of a stale cache.
+    inventory_revision: Mutex<u64>,
     /// Recovery mode: discovered plugins are listed but never executed.
     safe_mode: bool,
 }
@@ -257,21 +270,24 @@ impl PluginManager {
             None => CheckedHttpClient::new(OutboundHttpPolicy::production())?,
         };
         let supervisor = PluginSupervisor::new(paths.clone(), config)?;
-        let (loader_events_tx, _) = broadcast::channel(256);
+        // Large enough to absorb a slow WebSocket client's event burst without dropping
+        // intermediate inventory transitions; lagged receivers resynchronize via snapshot.
+        let (loader_events_tx, _) = broadcast::channel(1024);
         Ok(Self {
             paths,
-            settings: Mutex::new(settings),
+            settings: Arc::new(Mutex::new(settings)),
             plugins: Mutex::new(plugins),
             supervisor,
             loader_version,
             http_client,
             installer_limits,
             lifecycle_lock: tokio::sync::Mutex::new(()),
-            settings_writer: tokio::sync::Mutex::new(()),
+            settings_writer: Arc::new(tokio::sync::Mutex::new(())),
             loader_events_tx,
             python_host_missing: Mutex::new(None),
             failure_reasons: Mutex::new(HashMap::new()),
             operations: Arc::new(OperationRegistry::default()),
+            inventory_revision: Mutex::new(0),
             safe_mode,
         })
     }
@@ -829,9 +845,10 @@ impl PluginManager {
             .find_plugin(plugin_name)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_name.to_owned())))?;
 
-        self.mutate_disabled_plugins(|list| {
+        let plugin_name = plugin.manifest.name.clone();
+        self.mutate_disabled_plugins(move |list| {
             let before = list.len();
-            list.retain(|entry| entry != &plugin.manifest.name);
+            list.retain(|entry| entry != &plugin_name);
             list.len() != before
         })
         .await?;
@@ -858,11 +875,12 @@ impl PluginManager {
             .find_plugin(plugin_name)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_name.to_owned())))?;
 
-        self.mutate_disabled_plugins(|list| {
-            if list.iter().any(|entry| entry == &plugin.manifest.name) {
+        let plugin_name = plugin.manifest.name.clone();
+        self.mutate_disabled_plugins(move |list| {
+            if list.iter().any(|entry| entry == &plugin_name) {
                 false
             } else {
-                list.push(plugin.manifest.name.clone());
+                list.push(plugin_name);
                 true
             }
         })
@@ -908,8 +926,9 @@ impl PluginManager {
                 "setting `{dotted_key}` is managed by loader lifecycle methods; use set_plugin_order / enable_plugin / disable_plugin"
             )));
         }
-        self.persist_settings(|map| {
-            insert_dotted(map, dotted_key, value)?;
+        let dotted_key = dotted_key.to_owned();
+        self.persist_settings(move |map| {
+            insert_dotted(map, &dotted_key, value)?;
             Ok(true)
         })
         .await
@@ -1103,9 +1122,26 @@ impl PluginManager {
     }
 
     fn emit_plugins_changed(&self) {
-        let _ = self
-            .loader_events_tx
-            .send(LoaderEvent::PluginsChanged(self.list_plugins()));
+        let (revision, summaries) = self.inventory_snapshot();
+        let _ = self.loader_events_tx.send(LoaderEvent::PluginsChanged {
+            revision,
+            summaries,
+        });
+    }
+
+    /// Allocates the next inventory revision and captures the current plugin inventory as a
+    /// consistent pair.
+    ///
+    /// The revision lock is held while reading `list_plugins()` so concurrent emitters, resync
+    /// snapshots and `loader/get_plugins` reads each receive a distinct, strictly increasing
+    /// revision paired with the state observed under the lock. Reading live worker status on every
+    /// call avoids serving stale `state` or `failure_reason` values from an earlier snapshot.
+    #[must_use]
+    pub fn inventory_snapshot(&self) -> (u64, Vec<PluginSummary>) {
+        let mut revision = lock_unpoisoned(&self.inventory_revision);
+        *revision = revision.saturating_add(1);
+        let summaries = self.list_plugins();
+        (*revision, summaries)
     }
 
     /// Runs the spawn preflight and, when it passes, starts the plugin's worker.
@@ -1287,33 +1323,48 @@ impl PluginManager {
     /// current. Writes are ordered by `settings_writer`; readers keep seeing the previous values
     /// until the write succeeds and never wait on `fsync`.
     ///
-    /// Not cancel-safe: if this future is dropped while the write runs, the file may hold the
-    /// new values while memory keeps the old ones until the next write. Call it only from tasks
-    /// that run to completion (every caller today runs in a detached WebSocket or lifecycle
-    /// task).
+    /// The admitted write runs in its own task that owns `settings_writer` and applies the result
+    /// to memory only after the disk write succeeds. Dropping the caller future (for example when
+    /// a client deadline expires) cannot leave disk and memory divergent: the owner task keeps the
+    /// serialization lock and finishes or reports the failure.
     async fn persist_settings<F>(&self, mutate: F) -> Result<(), CoreError>
     where
-        F: FnOnce(&mut Map<String, Value>) -> Result<bool, CoreError>,
+        F: FnOnce(&mut Map<String, Value>) -> Result<bool, CoreError> + Send + 'static,
     {
-        let _writer = self.settings_writer.lock().await;
-        let pending = lock_unpoisoned(&self.settings).prepare_update(mutate)?;
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let pending = run_blocking(move || {
-            pending.write()?;
-            Ok(pending)
+        let settings = Arc::clone(&self.settings);
+        let settings_writer = Arc::clone(&self.settings_writer);
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let _writer = settings_writer.lock().await;
+                let pending = lock_unpoisoned(&settings).prepare_update(mutate)?;
+                let Some(pending) = pending else {
+                    return Ok(());
+                };
+                let pending = run_blocking(move || {
+                    pending.write()?;
+                    Ok(pending)
+                })
+                .await?;
+                lock_unpoisoned(&settings).apply(pending);
+                Ok(())
+            }
+            .await;
+            let _ = result_tx.send(result);
+        });
+        result_rx.await.unwrap_or_else(|_| {
+            Err(CoreError::Io {
+                path: PathBuf::from("loader.json"),
+                source: std::io::Error::other("settings writer task failed"),
+            })
         })
-        .await?;
-        lock_unpoisoned(&self.settings).apply(pending);
-        Ok(())
     }
 
     async fn mutate_disabled_plugins<F>(&self, update: F) -> Result<(), CoreError>
     where
-        F: FnOnce(&mut Vec<String>) -> bool,
+        F: FnOnce(&mut Vec<String>) -> bool + Send + 'static,
     {
-        self.persist_settings(|map| {
+        self.persist_settings(move |map| {
             let mut list = read_disabled_list(map);
             let list_changed = update(&mut list);
             let had_legacy = map.remove(LEGACY_DISABLED_PLUGINS_KEY).is_some();
@@ -1331,11 +1382,12 @@ impl PluginManager {
         &self,
         manifest_name: &str,
     ) -> Result<(), CoreError> {
-        self.persist_settings(|map| {
+        let manifest_name = manifest_name.to_owned();
+        self.persist_settings(move |map| {
             let mut changed = false;
-            changed |= strip_name_from_array_key(map, PLUGIN_ORDER_KEY, manifest_name);
-            changed |= strip_name_from_array_key(map, DISABLED_PLUGINS_KEY, manifest_name);
-            changed |= strip_name_from_array_key(map, LEGACY_DISABLED_PLUGINS_KEY, manifest_name);
+            changed |= strip_name_from_array_key(map, PLUGIN_ORDER_KEY, &manifest_name);
+            changed |= strip_name_from_array_key(map, DISABLED_PLUGINS_KEY, &manifest_name);
+            changed |= strip_name_from_array_key(map, LEGACY_DISABLED_PLUGINS_KEY, &manifest_name);
             Ok(changed)
         })
         .await

@@ -263,8 +263,11 @@ class PluginRunner:
             response["error"] = _error_detail(exc)
 
         try:
-            return json.dumps(response, ensure_ascii=False)
+            return json.dumps(response, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
+            # Non-finite floats (NaN/Infinity) are rejected by strict JSON. Report them as a
+            # serialization failure carrying the original call id instead of emitting an invalid
+            # line the host would drop until the caller times out.
             return json.dumps(
                 {
                     "type": 1,
@@ -274,6 +277,7 @@ class PluginRunner:
                     "error": _error_detail(exc),
                 },
                 ensure_ascii=False,
+                allow_nan=False,
             )
 
 

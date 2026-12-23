@@ -59,7 +59,13 @@ class JsonLineTransport:
         return cls(reader, writer, max_in_flight=max_in_flight)
 
     async def send_json(self, payload: dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        """Sends one JSON line, rejecting non-finite numbers before taking the write lock.
+
+        Event payloads with NaN/Infinity raise ValueError to `decky.emit`, which fails the plugin
+        call that emitted them with a normal error response carrying its original id instead of
+        emitting a line the host would silently drop.
+        """
+        line = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
         async with self._write_lock:
             self._writer.write(line.encode("utf-8"))
             await self._writer.drain()

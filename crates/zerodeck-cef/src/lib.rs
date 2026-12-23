@@ -15,7 +15,9 @@ pub use state::{
     BootstrapOutcome, BootstrapReport, CefClientStatus, CefConfirmation, CefFailure, CefStatus,
     CefTiming,
 };
-pub use supervisor::{CefHandle, CefSupervisor, CefSupervisorConfig, spawn_supervisor};
+pub use supervisor::{
+    CefHandle, CefSupervisor, CefSupervisorConfig, QamModeSnapshot, spawn_supervisor,
+};
 pub use tab::{
     CdpTabDescriptor, CefConfig, connect_cdp, fetch_tabs, is_gamepadui_tab, is_loopback_http_url,
     is_loopback_ws_url,

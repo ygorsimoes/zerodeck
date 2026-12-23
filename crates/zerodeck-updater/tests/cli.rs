@@ -6,7 +6,7 @@ use std::process::Command;
 use zerodeck_updater::public_status::{
     PUBLIC_STATUS_SCHEMA, PublicStatus, root_public_path, write_status,
 };
-use zerodeck_updater::{GenerationId, UpdateState};
+use zerodeck_updater::{GenerationId, QamMode, QamModeStore, UpdateState};
 
 struct TempRoot(PathBuf);
 
@@ -305,4 +305,60 @@ fn logs_queries_daemon_apply_and_recovery_units() {
             "missing unit `{unit}` in `{recorded}`"
         );
     }
+}
+
+#[test]
+fn qam_status_reports_a_confirmed_daemon_state_without_pending() {
+    let root = TempRoot::new("qam-status");
+    let store = QamModeStore::for_root(&root.0);
+    store.write(QamMode::Auto).expect("write qam mode");
+    let runtime = zerodeck_protocol::QamRuntimeStatus {
+        schema: 1,
+        pid: std::process::id(),
+        daemon_instance: "daemon-1".to_owned(),
+        updated_at: 1_700_000_000,
+        mode: Some("auto".to_owned()),
+        desired: "auto".to_owned(),
+        pending: false,
+        surface: "native".to_owned(),
+        phase: "ready".to_owned(),
+        state: "active".to_owned(),
+    };
+    fs::write(
+        store.runtime_path(),
+        serde_json::to_vec(&runtime).expect("runtime json"),
+    )
+    .expect("write runtime");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env_remove("ZERODECK_QAM_NATIVE")
+        .args([
+            "--root",
+            root.0.to_str().expect("path"),
+            "qam",
+            "status",
+            "--json",
+        ])
+        .output()
+        .expect("run qam status --json");
+    assert!(
+        output.status.success(),
+        "qam status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("qam status json");
+    assert_eq!(document["pending"], false, "{document}");
+    assert_eq!(document["active"]["mode"], "auto", "{document}");
+    assert_eq!(document["active"]["state"], "active", "{document}");
+    assert_eq!(document["effective_surface"], "native", "{document}");
+
+    let text = Command::new(env!("CARGO_BIN_EXE_zerodeckctl"))
+        .env_remove("ZERODECK_QAM_NATIVE")
+        .args(["--root", root.0.to_str().expect("path"), "qam", "status"])
+        .output()
+        .expect("run qam status");
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("application pending: no"), "{stdout}");
 }

@@ -486,6 +486,36 @@ impl CefMachine {
         self.record_failure(reason.into(), CefReasonCode::BootstrapFailed, now);
     }
 
+    /// Re-injects the active context with a fresh attempt so a changed QAM mode reaches the page.
+    ///
+    /// Only a healthy active mount is refreshed; bootstrapping or failed states pick up the new
+    /// mode on their next normal injection instead of creating an extra attempt.
+    pub(crate) fn force_reinject(&mut self, now: Instant) -> bool {
+        if self.phase != Phase::Active {
+            return false;
+        }
+        let Some(attempt) = &self.attempt else {
+            return false;
+        };
+        let next = InjectionAttempt {
+            instance: attempt.instance.clone(),
+            context: attempt.context.clone(),
+            attempt: Uuid::new_v4().to_string(),
+            websocket_url: attempt.websocket_url.clone(),
+        };
+        self.attempt = Some(next);
+        self.phase = Phase::Attaching;
+        self.reason = None;
+        self.reason_code = None;
+        self.qam_ready = false;
+        self.qam = QamStatus::default();
+        self.confirm_deadline = None;
+        self.last_heartbeat = None;
+        self.injection_in_flight = false;
+        self.next_discovery_at = now;
+        true
+    }
+
     pub(crate) fn on_discovery_error(&mut self, error: &str, now: Instant) {
         self.on_discovery_failure(error, CefReasonCode::DebuggerUnavailable, now);
     }

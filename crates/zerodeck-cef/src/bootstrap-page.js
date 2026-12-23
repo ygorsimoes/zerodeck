@@ -7,15 +7,19 @@
 function zerodeckBootstrap(page) {
   const info = page.__zerodeckCef || {};
   const state = page.__zerodeckBootstrap;
+  const mode = typeof page.__zerodeckQamMode === 'string' ? page.__zerodeckQamMode : '';
   const sameContext = (state?.context ?? '') === (info.context ?? '');
+  const sameInstance = (state?.instance ?? '') === (info.instance ?? '');
+  const sameMode = (state?.mode ?? '') === mode;
 
-  // Reuse an active mount only when the injection targets the same CEF context. A newer attempt
-  // for that context is adopted by the live mount without tearing it down; another context must
-  // replace the mount instead of pointing its attempt at an unrelated document.
-  if (state && state.status === 'active' && sameContext) {
+  // Reuse an active mount only when the injection targets the same CEF context, daemon instance
+  // and effective mode. Any other change replaces the mount so a restarted daemon or a live
+  // `qam off|auto|on` transition cannot leave the old surface active.
+  if (state && state.status === 'active' && sameContext && sameInstance && sameMode) {
     state.instance = info.instance ?? state.instance;
     state.context = info.context ?? state.context;
     state.attempt = info.attempt ?? state.attempt;
+    state.mode = mode || state.mode;
     page.dispatchEvent(new page.CustomEvent('zerodeck:cef-attempt', { detail: info }));
     return;
   }
@@ -25,9 +29,10 @@ function zerodeckBootstrap(page) {
     instance: info.instance,
     context: info.context,
     attempt: info.attempt,
+    mode,
   };
-  // Lets the current loader instance release its socket, listeners, timers and React root before
-  // the replacement module runs.
+  // Lets the current loader instance release its socket, listeners, timers, React root and native
+  // patch before the replacement module runs; teardown completes synchronously inside this event.
   page.dispatchEvent(new page.CustomEvent('zerodeck:bootstrap-retry', { detail: info }));
 
   const stale = page.document.querySelectorAll('script[data-zerodeck-bootstrap]');

@@ -180,7 +180,7 @@ function fakeWebpackRenderer(steamTabs: Array<{ id: string }>) {
   };
 }
 
-test('finding 12: production auto -> off -> auto in the same document stops the native surface during off and remounts it on auto', async () => {
+test('finding 12: production auto -> off -> auto in the same document remounts the native surface after a real off transition', async () => {
   const saved = snapshotGlobals();
   const scope = globalThis as unknown as Record<string, unknown>;
   const savedError = console.error;

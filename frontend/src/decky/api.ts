@@ -1,9 +1,11 @@
 import type { ComponentType, ReactNode } from 'react';
 import {
+  bindPickerRequestOwner,
   FILE_SELECTION,
   type FilePickerRequest,
   type FilePickerResult,
   FOLDER_SELECTION,
+  runWithPickerOwner,
 } from '../qam/file-picker.ts';
 import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
@@ -25,6 +27,8 @@ export interface LoaderApiOptions {
   getToken: () => string | undefined;
   /** Opens the clean-room picker; injected by the page entry and by tests. */
   openPicker?: (request: FilePickerRequest) => Promise<FilePickerResult>;
+  /** Plugin activation that owns picker dialogs opened through this API. */
+  pickerOwner?: object;
 }
 
 export interface ToastData {
@@ -96,6 +100,17 @@ export class UnsupportedFeatureError extends Error {
     super(`[ZeroDeck] ${feature} is not available in this loader build`);
     this.name = 'UnsupportedFeatureError';
     this.feature = feature;
+  }
+}
+
+/** Raised when a plugin calls into an API surface after its activation was unloaded or disposed. */
+export class PluginUnavailableError extends Error {
+  readonly pluginName: string;
+
+  constructor(pluginName: string) {
+    super(`[ZeroDeck] plugin "${pluginName}" is not loaded`);
+    this.name = 'PluginUnavailableError';
+    this.pluginName = pluginName;
   }
 }
 
@@ -277,10 +292,15 @@ function openFilePickerWith(
   options: LoaderApiOptions,
   request: FilePickerRequest,
 ): Promise<FilePickerResult> {
-  if (!options.openPicker) {
+  const openPicker = options.openPicker;
+  if (!openPicker) {
     return Promise.reject(new UnsupportedFeatureError('openFilePicker'));
   }
-  return options.openPicker(request);
+  bindPickerRequestOwner(request, options.pickerOwner);
+  if (options.pickerOwner) {
+    return runWithPickerOwner(options.pickerOwner, () => openPicker(request));
+  }
+  return openPicker(request);
 }
 
 /**
@@ -516,32 +536,222 @@ declare global {
   }
 }
 
-const apiDisposers = new Map<string, () => void>();
+interface StableApiBinding {
+  readonly connection: { api: DeckyApi; dispose: () => void };
+}
+
+interface StableApiActivation {
+  readonly id: number;
+  readonly pluginName: string;
+  readonly pickerOwner?: object;
+  binding: StableApiBinding | null;
+  disposed: boolean;
+}
+
+interface StableApiState {
+  pluginName: string;
+  requestedVersion: number;
+  /** Set once a module calls `connect`; cached reactivations then rebind the same facade. */
+  usesDeckyApi: boolean;
+  /** Loader activations own router bindings; a late connect after disposal must not create one. */
+  managedByLoader: boolean;
+  activation: StableApiActivation | null;
+  api: DeckyApi;
+}
+
+/** Handle to one plugin activation's connection to the stable API facade. */
+export interface DeckyApiActivation {
+  /** Creates the underlying connection when a cached module did not evaluate `connect` again. */
+  ensureBound(): void;
+  /** Releases only this activation's router listener and picker ownership. */
+  dispose(): void;
+}
+
+/** Bridges module evaluation to the stable per-plugin facade without leaking old listeners. */
+type DeckyApiFactory = (
+  version: number,
+  pluginName: string,
+) => { api: DeckyApi; dispose: () => void };
 
 type LoaderGlobal = typeof globalThis & {
   __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit?: DeckyApiConnection;
 };
 
+const pluginApiStates = new Map<string, StableApiState>();
+let activeApiFactory: DeckyApiFactory | undefined;
+let nextActivationId = 0;
+
+function disposeActivationBinding(activation: StableApiActivation): void {
+  const binding = activation.binding;
+  if (!binding) return;
+  activation.binding = null;
+  binding.connection.dispose();
+}
+
+function unavailable(pluginName: string): Promise<never> {
+  return Promise.reject(new PluginUnavailableError(pluginName));
+}
+
+/**
+ * Stable facade returned to a plugin module. The module may capture it during evaluation once;
+ * each activation points it at a fresh listener map and the current router via `activation`.
+ */
+function createStableApiFacade(state: StableApiState): DeckyApi {
+  const methods = new Map<PropertyKey, (...args: never[]) => unknown>();
+  return new Proxy({} as DeckyApi, {
+    get(_target, property) {
+      const activation = state.activation;
+      const api = activation?.binding?.connection.api;
+      if (property === '_version') {
+        return api?._version ?? Math.min(state.requestedVersion, 2);
+      }
+      if (property === 'openFilePicker') {
+        let opener = methods.get(property);
+        if (!opener) {
+          opener = (...args: never[]) => {
+            const current = state.activation;
+            const target = current?.binding?.connection.api;
+            if (!target) return unavailable(state.pluginName);
+            const open = target.openFilePicker.bind(target) as (
+              ...pickerArgs: unknown[]
+            ) => Promise<FilePickerResult>;
+            return runWithPickerOwner(current?.pickerOwner, () => open(...args));
+          };
+          methods.set(property, opener);
+        }
+        return opener;
+      }
+      const value = api ? (Reflect.get(api, property, api) as unknown) : undefined;
+      if (typeof value !== 'function') {
+        return value;
+      }
+      let wrapper = methods.get(property);
+      if (!wrapper) {
+        wrapper = (...args: never[]) => {
+          const target = state.activation?.binding?.connection.api;
+          if (!target) {
+            if (property === 'callable') {
+              return (..._lateArgs: unknown[]) => unavailable(state.pluginName);
+            }
+            if (property === 'call' || property === 'executeInTab' || property === 'fetchNoCors') {
+              return unavailable(state.pluginName);
+            }
+            return undefined;
+          }
+          const method = Reflect.get(target, property, target) as unknown;
+          if (typeof method !== 'function') return method;
+          return (method as (...methodArgs: unknown[]) => unknown).apply(target, args);
+        };
+        methods.set(property, wrapper);
+      }
+      return wrapper;
+    },
+  });
+}
+
+function stableApiState(pluginName: string): StableApiState {
+  let state = pluginApiStates.get(pluginName);
+  if (!state) {
+    state = {
+      pluginName,
+      requestedVersion: 2,
+      usesDeckyApi: false,
+      managedByLoader: false,
+      activation: null,
+      api: undefined as unknown as DeckyApi,
+    };
+    state.api = createStableApiFacade(state);
+    pluginApiStates.set(pluginName, state);
+  }
+  return state;
+}
+
+function createStableBinding(
+  state: StableApiState,
+  activation: StableApiActivation,
+  version: number,
+): void {
+  if (activation.disposed || state.activation !== activation || !activeApiFactory) return;
+  if (activation.binding) {
+    const previous = activation.binding;
+    activation.binding = null;
+    previous.connection.dispose();
+  }
+  const connection = activeApiFactory(version, activation.pluginName);
+  activation.binding = { connection };
+}
+
 /**
  * Installs the global `@decky/api` connection hook. It must be present before any plugin module is
  * imported, because `@decky/api` reads it during module evaluation.
  */
-export function installDeckyApi(
-  factory: (version: number, pluginName: string) => { api: DeckyApi; dispose: () => void },
-): void {
+export function installDeckyApi(factory: DeckyApiFactory): void {
+  activeApiFactory = factory;
   const scope = globalThis as LoaderGlobal;
   scope.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit = {
     connect(version, pluginName) {
-      apiDisposers.get(pluginName)?.();
-      const connection = factory(version, pluginName);
-      apiDisposers.set(pluginName, connection.dispose);
-      return connection.api;
+      const state = stableApiState(pluginName);
+      state.requestedVersion = version;
+      state.usesDeckyApi = true;
+      if (!state.activation || state.activation.disposed) {
+        if (state.managedByLoader) return state.api;
+        state.activation = {
+          id: ++nextActivationId,
+          pluginName,
+          binding: null,
+          disposed: false,
+        };
+      }
+      createStableBinding(state, state.activation, version);
+      return state.api;
     },
   };
 }
 
-/** Releases the API listeners registered by one plugin. */
+/**
+ * Starts an API activation for one plugin load. A cached ESM module keeps the same facade object,
+ * but receives a fresh router binding and listener map; the returned handle conditionally releases
+ * only this activation so late cleanup from an older attempt cannot detach a newer one.
+ */
+export function activateDeckyApi(pluginName: string, pickerOwner?: object): DeckyApiActivation {
+  const state = stableApiState(pluginName);
+  state.managedByLoader = true;
+  const previous = state.activation;
+  if (previous) {
+    previous.disposed = true;
+    disposeActivationBinding(previous);
+  }
+  const activation: StableApiActivation = {
+    id: ++nextActivationId,
+    pluginName,
+    pickerOwner,
+    binding: null,
+    disposed: false,
+  };
+  state.activation = activation;
+  return {
+    ensureBound() {
+      if (activation.disposed || activation.binding || !state.usesDeckyApi) return;
+      createStableBinding(state, activation, state.requestedVersion);
+    },
+    dispose() {
+      if (activation.disposed) return;
+      activation.disposed = true;
+      disposeActivationBinding(activation);
+      if (state.activation === activation) {
+        state.activation = null;
+      }
+    },
+  };
+}
+
+/** Releases the API listeners registered by one plugin's current activation. */
 export function disposeDeckyApi(pluginName: string): void {
-  apiDisposers.get(pluginName)?.();
-  apiDisposers.delete(pluginName);
+  const state = pluginApiStates.get(pluginName);
+  if (!state) return;
+  const activation = state.activation;
+  if (!activation) return;
+  activation.disposed = true;
+  disposeActivationBinding(activation);
+  state.activation = null;
 }

@@ -43,20 +43,27 @@ that threw before the panel committed, therefore cannot pin the page: the next i
 
 ## Bundle loading
 
-- ESM: `GET /plugins/<manifest.name>/dist/index.js?generation=<version>-<load_type>-<reload>`.
-  The module's default export is called as a factory; its return value is the `Plugin` object.
-- Legacy IIFE: `GET /plugins/<manifest.name>/frontend_bundle` with `X-Decky-Auth`. The bundle is
-  evaluated as an expression and the resulting function receives the legacy API object.
+- ESM: `GET /plugins/<manifest.name>/dist/index.js?generation=<identity>-<reload>`, where
+  `<identity>` is the installed artifact `revision` when present (or `<version>-<load_type>` for
+  plugins installed before revisions). The module's default export is called as a factory; its
+  return value is the `Plugin` object.
+- Legacy IIFE: `GET /plugins/<manifest.name>/frontend_bundle`. The bundle is evaluated as an
+  expression and the resulting function receives the legacy API object.
 - Assets: `GET /plugins/<manifest.name>/dist/<file>` and the Rollup public path
   `GET /plugins/<manifest.name>/<file>` (resolved inside `dist/` then `assets/`). Both are public
   GET routes behind the plugin `SafePath` jail; `data/` stays public for Decky parity.
-- The generation segment changes on plugin version, load type and explicit debug reload, so a
-  replaced entry is never served from the dynamic-import cache. Relative chunks keep their
-  content-hashed names (`chunk-[hash].js` in the Vite profile); the strict harness rejects a plugin
-  that ships unhashed relative chunks because a stale chunk could survive an update.
+- The bundle and dist/asset routes return `403 Forbidden` when the plugin is not loadable (disabled
+  in `loader.json` or blocked by safe mode); `data/` remains available through its own route.
+- The generation segment changes on artifact identity (revision/version/load type) and explicit
+  debug reload, so a replaced or reinstalled entry is never served from the dynamic-import cache.
+  Relative chunks keep their content-hashed names (`chunk-[hash].js` in the Vite profile); the
+  strict harness rejects a plugin that ships unhashed relative chunks because a stale chunk could
+  survive an update.
 - A plugin failure is isolated: the loader records it, keeps other plugins loaded, and exposes the
-  error through `DeckyPluginLoader.loadErrors()`. A load that finishes after its plugin was disabled
-  is discarded and dismounted instead of being inserted into the active list.
+  error through `DeckyPluginLoader.loadErrors()`. The error is cleared when the plugin is no longer
+  loadable (disabled or blocked by safe mode) or is removed from the inventory. A load that finishes
+  after its plugin was disabled is discarded and dismounted instead of being inserted into the
+  active list.
 - Legacy bundles are evaluated with indirect `eval` to preserve the completion value of an IIFE,
   including a trailing semicolon and a source-map comment, matching the published Decky contract.
 

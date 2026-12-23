@@ -8,7 +8,14 @@ import {
 } from '../protocol/validation.ts';
 import type { ConnectionMonitor, WSRouter } from '../wsrouter.ts';
 import type { QamContext } from './context.ts';
-import { FILE_SELECTION, type FilePickerRequest, type FilePickerResult } from './file-picker.ts';
+import {
+  bindPickerRequestOwner,
+  cancelActivePickers,
+  FILE_SELECTION,
+  type FilePickerRequest,
+  type FilePickerResult,
+  runWithPickerOwner,
+} from './file-picker.ts';
 import { focusFirst, handleGamepadKey, restoreFocus } from './focus.ts';
 import type { QamVisibilityStore } from './native/visibility-store.ts';
 import type { QamSurface } from './native.ts';
@@ -147,6 +154,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   );
   const [systemState, setSystemState] = useState(() => systemController.getState());
   const opener = useRef<HTMLElement | null>(null);
+  const pickerOwner = useRef({}).current;
   const wasOpen = useRef(false);
 
   useEffect(() => {
@@ -173,10 +181,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   onUnmounted.current = props.onUnmounted;
   useEffect(
     () => () => {
+      cancelActivePickers(pickerOwner);
       setQuickAccessVisible(false);
       onUnmounted.current?.();
     },
-    [],
+    [pickerOwner],
   );
 
   useEffect(() => {
@@ -472,18 +481,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   };
 
   const installLocal = async () => {
-    if (!props.openPicker) return;
+    const openPicker = props.openPicker;
+    if (!openPicker) return;
     setBusy('__install__');
     setActionError(null);
     systemController.clearError();
     try {
-      const picked = await props.openPicker({
+      const request: FilePickerRequest = {
         select: FILE_SELECTION,
         startPath: props.home ?? '/home/deck',
         includeFiles: true,
         includeFolders: false,
         extensions: ['.zip'],
-      });
+      };
+      bindPickerRequestOwner(request, pickerOwner);
+      const picked = await runWithPickerOwner(pickerOwner, () => openPicker(request));
       await installLocalPlugin({ path: picked.realpath, router: props.router });
     } catch (err: unknown) {
       console.error('[ZeroDeck] failed to install a local plugin', err);

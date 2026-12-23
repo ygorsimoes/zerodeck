@@ -52,6 +52,8 @@ export interface FilePickerDeps {
   document?: Document;
   /** Injected in tests; defaults to `window`. */
   window?: Window;
+  /** Instance that opened the dialog; lets teardown cancel only its own dialogs. */
+  owner?: object;
 }
 
 /** Builds the wire query for one directory, preserving the caller's options. */
@@ -108,13 +110,45 @@ function abortError(): Error {
   return error;
 }
 
-/** Open dialogs, so a loader teardown can dismiss them instead of leaving a blocking overlay. */
-const activePickers = new Set<() => void>();
+interface ActivePicker {
+  readonly owner: object | undefined;
+  readonly cancel: () => void;
+}
 
-/** Cancels every open picker; the pending promise rejects once with `AbortError`. */
-export function cancelActivePickers(): void {
-  for (const cancel of [...activePickers]) {
-    cancel();
+/** Open dialogs, so their owner or a host teardown can dismiss them. */
+const activePickers = new Set<ActivePicker>();
+const requestOwners = new WeakMap<FilePickerRequest, object>();
+let currentPickerOwner: object | undefined;
+
+/**
+ * Associates an owner with the picker call to follow, including async wrappers that open the
+ * picker after an await but still forward the same request object.
+ */
+export function bindPickerRequestOwner(request: FilePickerRequest, owner?: object): void {
+  const resolved = owner ?? currentPickerOwner;
+  if (resolved) requestOwners.set(request, resolved);
+}
+
+/** Runs a picker-opening call with an owner, restoring the previous owner on return. */
+export function runWithPickerOwner<T>(owner: object | undefined, run: () => T): T {
+  const previous = currentPickerOwner;
+  currentPickerOwner = owner;
+  try {
+    return run();
+  } finally {
+    currentPickerOwner = previous;
+  }
+}
+
+/**
+ * Cancels open pickers. With an owner, only that plugin/instance's dialogs are dismissed; without
+ * an owner (host teardown), every open picker is dismissed.
+ */
+export function cancelActivePickers(owner?: object): void {
+  for (const picker of [...activePickers]) {
+    if (owner === undefined || picker.owner === owner) {
+      picker.cancel();
+    }
   }
 }
 
@@ -128,6 +162,7 @@ export function openFilePicker(
 ): Promise<FilePickerResult> {
   const document = deps.document ?? surfaceDocument();
   const window = deps.window ?? surfaceWindow();
+  const owner = deps.owner ?? requestOwners.get(request) ?? currentPickerOwner;
 
   return new Promise<FilePickerResult>((resolve, reject) => {
     let settled = false;
@@ -135,6 +170,7 @@ export function openFilePicker(
     let listing: PickerListing | undefined;
     let loadId = 0;
     let navigating = false;
+    let registration: ActivePicker | undefined;
     const folderMode = request.select === FOLDER_SELECTION;
     const previousFocus = document.activeElement as HTMLElement | null;
 
@@ -208,7 +244,7 @@ export function openFilePicker(
     const close = (result?: FilePickerResult, error?: Error) => {
       if (settled) return;
       settled = true;
-      activePickers.delete(cancelDialog);
+      if (registration) activePickers.delete(registration);
       window.removeEventListener('keydown', onKeyDown, true);
       overlay.remove();
       previousFocus?.focus?.();
@@ -301,7 +337,8 @@ export function openFilePicker(
       close({ path: confirmed.path, realpath: confirmed.realpath });
     });
 
-    activePickers.add(cancelDialog);
+    registration = { owner, cancel: cancelDialog };
+    activePickers.add(registration);
     document.body.append(overlay);
     window.addEventListener('keydown', onKeyDown, true);
     panel.focus();

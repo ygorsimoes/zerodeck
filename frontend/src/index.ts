@@ -8,8 +8,8 @@ import { createLoaderApi, installDeckyApi } from './decky/api.ts';
 import { DFL } from './decky/dfl.ts';
 import { PluginLoader } from './decky/plugin-loader.ts';
 import { renderFallback } from './fallback-banner.ts';
+import { InventorySync, resyncFromMeta, revisionFromMeta } from './inventory-sync.ts';
 import { daemonOrigin, webSocketBase } from './origin.ts';
-import { parsePluginSummaries } from './protocol/validation.ts';
 import { discoverVisibleContext } from './qam/context.ts';
 import { cancelActivePickers, openFilePicker, type PickerListing } from './qam/file-picker.ts';
 import { QamHost } from './qam/host.ts';
@@ -233,14 +233,19 @@ function start(): void {
       }
     }
 
+    // Assigned after the loader exists; `onOpen` only runs after `router.start()`.
+    let inventorySync: InventorySync | undefined;
+
     // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
     // loads before the daemon is listening.
     const router = new WSRouter({
       baseUrl: webSocketBase(origin),
       refreshAuthToken: fetchAuthToken,
       onOpen: () => {
+        // A reconnect may follow a daemon restart, whose inventory revision starts over at 0.
+        inventorySync?.reset();
         void confirmCef(router);
-        // A reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
+        // Reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
         requestInventoryRefresh();
       },
     });
@@ -389,32 +394,18 @@ function start(): void {
     // Events and refreshes share one serialised chain so an older snapshot can never overwrite a
     // newer event. The chain awaits the read only: applying a snapshot and initialising plugins
     // happen without blocking the next event.
-    let inventoryChain: Promise<void> = Promise.resolve();
+    const inventory = new InventorySync({
+      apply: (plugins) => {
+        void loader.applyInventory(plugins);
+      },
+      onError: (err) => {
+        console.warn('[ZeroDeck] failed to refresh plugins', err);
+      },
+    });
+    inventorySync = inventory;
+    cleanups.push(() => inventory.stop());
     let refreshQueued = false;
     let refreshPending = false;
-    let lastInventoryRevision = -1;
-
-    function revisionFromMeta(meta: unknown): number | undefined {
-      if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined;
-      const revision = (meta as { revision?: unknown }).revision;
-      return typeof revision === 'number' && Number.isFinite(revision) ? revision : undefined;
-    }
-
-    function applyInventory(read: () => Promise<unknown>, revision?: number): Promise<void> {
-      inventoryChain = inventoryChain
-        .then(async () => {
-          if (revision !== undefined && revision <= lastInventoryRevision) return;
-          const plugins = parsePluginSummaries(await read());
-          if (stopped) return;
-          if (revision !== undefined && revision <= lastInventoryRevision) return;
-          if (revision !== undefined) lastInventoryRevision = revision;
-          void loader.applyInventory(plugins);
-        })
-        .catch((err: unknown) => {
-          console.warn('[ZeroDeck] failed to refresh plugins', err);
-        });
-      return inventoryChain;
-    }
 
     function requestInventoryRefresh(): void {
       if (refreshQueued) {
@@ -424,18 +415,25 @@ function start(): void {
         return;
       }
       refreshQueued = true;
-      void applyInventory(() => router.call<[], unknown>('loader/get_plugins')).finally(() => {
-        refreshQueued = false;
-        if (refreshPending && !stopped) {
-          refreshPending = false;
-          requestInventoryRefresh();
-        }
-      });
+      void inventory
+        .apply(() =>
+          router.call<[Record<string, unknown>], unknown>('loader/get_plugins', {
+            include_revision: true,
+          }),
+        )
+        .finally(() => {
+          refreshQueued = false;
+          if (refreshPending && !stopped) {
+            refreshPending = false;
+            requestInventoryRefresh();
+          }
+        });
     }
 
     router.addEventListener('loader/plugins_changed', (...args: unknown[]) => {
       const revision = revisionFromMeta(args[1]);
-      applyInventory(async () => args[0], revision);
+      const force = resyncFromMeta(args[1]);
+      void inventory.apply(async () => args[0], { revision, force });
     });
     router.addEventListener('zerodeck/resync', (...args: unknown[]) => {
       const payload = args[0];
@@ -443,7 +441,7 @@ function start(): void {
       const record = payload as { revision?: unknown; plugins?: unknown };
       const revision = revisionFromMeta(record);
       if (revision === undefined || !('plugins' in record)) return;
-      applyInventory(async () => record.plugins, revision);
+      void inventory.apply(async () => record.plugins, { revision, force: true });
     });
     const reloadTarget = (payload: unknown): string | undefined => {
       if (typeof payload !== 'object' || payload === null || Array.isArray(payload))

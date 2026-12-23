@@ -50,7 +50,10 @@ pub use admin::{
     mark_authorized, operation_for, prepare_apply, record_operation, resolve_admin_plan,
     resolve_explicit_plan, terminal_operation_path,
 };
-pub use backup::{BackupManifest, BackupOutcome, RestoreOutcome, create_backup, restore_backup};
+pub use backup::{
+    BackupManifest, BackupOutcome, BackupRootEntry, BackupRootState, RestoreOutcome, create_backup,
+    restore_backup,
+};
 pub use boot::BootRecoveryMarker;
 pub use bootstrap::{BootstrapOutcome, bootstrap_generation, confirm_bootstrap, prepare_bootstrap};
 pub use catalog::{

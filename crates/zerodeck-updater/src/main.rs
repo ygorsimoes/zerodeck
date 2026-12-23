@@ -5157,8 +5157,12 @@ fn restore_owner(homebrew: &Path) -> Option<(u32, u32)> {
     }
     ["data", "settings"]
         .iter()
-        .find_map(|root| fs::metadata(homebrew.join(root)).ok())
-        .or_else(|| fs::metadata(homebrew).ok())
+        .find_map(|root| {
+            fs::symlink_metadata(homebrew.join(root))
+                .ok()
+                .filter(|meta| meta.file_type().is_dir())
+        })
+        .or_else(|| fs::symlink_metadata(homebrew).ok())
         .map(|meta| (meta.uid(), meta.gid()))
 }
 

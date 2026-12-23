@@ -30,6 +30,12 @@ path.
   sudo /home/.zerodeck/bin/zerodeckctl backup --output ~/zerodeck-settings-$(date +%F).tar.gz
   ```
 
+  The archive is always written with mode `0600` because settings can contain tokens. Under
+  `sudo` it is owned by `root:root` and is not readable by the `deck` user; change its ownership
+  (`sudo chown deck: ~/zerodeck-settings-*.tar.gz`) if you need to copy it as `deck`. Existing
+  destinations are refused, including symlinks and directories, so choose a new file name for
+  every backup (for example with a timestamp).
+
 ## Install
 
 ### One command (Konsole)

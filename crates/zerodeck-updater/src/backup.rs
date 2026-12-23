@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -77,6 +78,11 @@ pub struct RestoreOutcome {
 
 /// Writes `settings/` and `data/` under `homebrew` to `output` and returns its digest.
 ///
+/// The destination must be new: an existing file, symlink or directory is refused instead of being
+/// overwritten. The archive is written to an exclusive sibling temporary file, fsynced and
+/// published without replacing another entry, with mode `0600` because plugin settings can carry
+/// tokens.
+///
 /// This is not a consistent snapshot against concurrent writers: each root is classified before
 /// its tree is walked, so a daemon or plugin mutating the trees while the backup runs can produce
 /// a partial capture. If a `present` root becomes empty between classification and traversal,
@@ -87,11 +93,7 @@ pub fn create_backup(homebrew: &Path, output: &Path) -> Result<BackupOutcome, Up
         path: homebrew.to_path_buf(),
         source,
     })?;
-    let Some(name) = output.file_name() else {
-        return Err(UpdateError::BackupInvalid(
-            "the output path has no file name".to_owned(),
-        ));
-    };
+    let (parent, target) = validate_backup_target(&homebrew, output)?;
 
     let mut root_states = Vec::with_capacity(BACKUP_ROOTS.len());
     for root in BACKUP_ROOTS {
@@ -102,11 +104,9 @@ pub fn create_backup(homebrew: &Path, output: &Path) -> Result<BackupOutcome, Up
         });
     }
 
-    let partial = output.with_file_name(format!("{}.partial", name.to_string_lossy()));
-    let file = File::create(&partial).map_err(|source| UpdateError::Io {
-        path: partial.clone(),
-        source,
-    })?;
+    let temporary = parent.join(format!(".zerodeck-backup-{}.tmp", Uuid::new_v4()));
+    let guard = TemporaryBackupGuard(temporary.clone());
+    let file = create_temporary_backup_file(&temporary)?;
     let encoder = GzEncoder::new(DigestFile::new(file), Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -153,20 +153,121 @@ pub fn create_backup(homebrew: &Path, output: &Path) -> Result<BackupOutcome, Up
         source,
     })?;
     let (file, sha256, bytes) = digest_file.finish().map_err(|source| UpdateError::Io {
-        path: partial.clone(),
+        path: temporary.clone(),
         source,
     })?;
+    // `DigestFile::finish` already fsyncs the archive bytes before publication.
     drop(file);
-    fs::rename(&partial, output).map_err(|source| UpdateError::Io {
-        path: output.to_path_buf(),
-        source,
-    })?;
+    publish_backup(&temporary, &target, &parent, output)?;
+    drop(guard);
 
     Ok(BackupOutcome {
         path: output.to_path_buf(),
         sha256,
         bytes,
     })
+}
+
+fn validate_backup_target(
+    homebrew: &Path,
+    output: &Path,
+) -> Result<(PathBuf, PathBuf), UpdateError> {
+    let Some(name) = output.file_name() else {
+        return Err(UpdateError::BackupInvalid(
+            "the output path has no file name".to_owned(),
+        ));
+    };
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent).map_err(|source| UpdateError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let target = parent.join(name);
+    for root in BACKUP_ROOTS {
+        let archived = homebrew.join(root);
+        if target.starts_with(&archived) {
+            return Err(UpdateError::BackupInvalid(format!(
+                "the backup output {} must be outside the archived {} tree",
+                output.display(),
+                root
+            )));
+        }
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(_) => Err(UpdateError::BackupInvalid(format!(
+            "the backup output {} already exists; choose a new path or remove the existing file first",
+            output.display()
+        ))),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok((parent, target)),
+        Err(source) => Err(UpdateError::Io {
+            path: target,
+            source,
+        }),
+    }
+}
+
+fn create_temporary_backup_file(path: &Path) -> Result<File, UpdateError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let file = options.open(path).map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // `OpenOptions::mode` is filtered by the process umask; set the final mode explicitly.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|source| UpdateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(file)
+}
+
+fn publish_backup(
+    temporary: &Path,
+    target: &Path,
+    parent: &Path,
+    output: &Path,
+) -> Result<(), UpdateError> {
+    // `RENAME_NOREPLACE` requires Linux >= 3.15 and filesystem support. ext4, btrfs and tmpfs on
+    // SteamOS support it; older FUSE or overlay mounts can return `EINVAL`/`EOPNOTSUPP`, which is
+    // reported as an error instead of silently falling back to an overwriting rename.
+    if let Err(error) = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        temporary,
+        rustix::fs::CWD,
+        target,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        let source: std::io::Error = error.into();
+        if source.kind() == ErrorKind::AlreadyExists {
+            return Err(UpdateError::BackupInvalid(format!(
+                "the backup output {} already exists; refusing to overwrite it",
+                output.display()
+            )));
+        }
+        return Err(UpdateError::Io {
+            path: target.to_path_buf(),
+            source,
+        });
+    }
+    if let Err(error) = sync_dir(parent) {
+        return Err(UpdateError::BackupInvalid(format!(
+            "backup archive was published at {} but syncing its parent directory failed: {error}",
+            output.display()
+        )));
+    }
+    Ok(())
+}
+
+struct TemporaryBackupGuard(PathBuf);
+
+impl Drop for TemporaryBackupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Restores a verified backup over `homebrew`, optionally chowning to `owner`.
@@ -288,7 +389,7 @@ fn plan_restore(
                         "archive root `{root}` is not a directory"
                     )));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     eprintln!(
                         "warning: legacy backup does not record whether `{root}` was absent or \
                          empty; preserving the existing `{root}` tree"
@@ -346,11 +447,9 @@ fn plan_schema_two_root(
             Ok(_) => Err(UpdateError::BackupInvalid(format!(
                 "archive root `{root}` is not a directory"
             ))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(UpdateError::BackupInvalid(format!(
-                    "archive is missing the contents of present root `{root}`"
-                )))
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Err(UpdateError::BackupInvalid(
+                format!("archive is missing the contents of present root `{root}`"),
+            )),
             Err(source) => Err(UpdateError::Io {
                 path: staged,
                 source,
@@ -427,9 +526,8 @@ fn transact_restore(
     if let Err(error) = remove_path(&marker) {
         cleanup_errors.push(error.to_string());
     }
-    if let Err(error) = cleanup_paths(&staged_paths) {
-        cleanup_errors.push(error.to_string());
-    }
+    // Every staged replacement has already been renamed onto its target on this path, so the
+    // staged path list is empty here; there is nothing left to clean up.
     if let Err(error) = sync_dir(homebrew) {
         cleanup_errors.push(error.to_string());
     }
@@ -947,7 +1045,7 @@ fn remove_path(path: &Path) -> Result<(), UpdateError> {
             path: path.to_path_buf(),
             source,
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(source) => Err(UpdateError::Io {
             path: path.to_path_buf(),
             source,
@@ -958,7 +1056,7 @@ fn remove_path(path: &Path) -> Result<(), UpdateError> {
 fn path_exists(path: &Path) -> Result<bool, UpdateError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(source) => Err(UpdateError::Io {
             path: path.to_path_buf(),
             source,
@@ -1019,7 +1117,7 @@ fn classify_root(homebrew: &Path, root: &str) -> Result<BackupRootState, UpdateE
             "{} is not a directory",
             dir.display()
         ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BackupRootState::Absent),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BackupRootState::Absent),
         Err(source) => Err(UpdateError::Io { path: dir, source }),
     }
 }

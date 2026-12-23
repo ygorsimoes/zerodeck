@@ -160,3 +160,129 @@ async fn lagged_websocket_client_receives_every_inventory_event() {
         SENT_EVENTS.saturating_sub(received)
     );
 }
+
+type TestWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_send_call(ws: &mut TestWs, id: u64, route: &str, args: Value) {
+    use futures_util::SinkExt as _;
+
+    let frame = serde_json::json!({
+        "type": 0,
+        "id": id,
+        "route": route,
+        "args": args,
+    });
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .expect("send ws call");
+}
+
+async fn ws_next_json(ws: &mut TestWs) -> Value {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                return serde_json::from_str::<Value>(&text).expect("json frame");
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("unexpected ws frame: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_plugins_can_return_a_revisioned_snapshot_and_events_advance_it() {
+    let temp = TempDir::new("revision");
+    let paths = test_paths(&temp.0);
+    write_plugin(&temp.0, "a", "A", "1.0.0");
+    write_plugin(&temp.0, "b", "B", "1.0.0");
+    let manager = std::sync::Arc::new(
+        PluginManager::open(paths, SupervisorConfig::default(), "validation")
+            .expect("open plugin manager"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::builder(ServerConfig {
+        ws_ping_interval: Duration::from_secs(60),
+        ..ServerConfig::default()
+    })
+    .manager(manager.clone())
+    .build()
+    .expect("build app state");
+    let token = state.csrf_token().to_owned();
+    tokio::spawn(serve(listener, state, std::future::pending()));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?auth={token}&session=validation-revision"
+    ))
+    .await
+    .expect("ws handshake");
+
+    ws_send_call(
+        &mut ws,
+        1,
+        "loader/get_plugins",
+        serde_json::json!([{"include_revision": true}]),
+    )
+    .await;
+    let mut revisioned = None;
+    for _ in 0..8 {
+        let frame = ws_next_json(&mut ws).await;
+        if frame["type"] == serde_json::json!(1) && frame["id"] == serde_json::json!(1) {
+            revisioned = Some(frame);
+            break;
+        }
+    }
+    let revisioned = revisioned.expect("get_plugins reply");
+    let revision = revisioned["result"]["revision"]
+        .as_u64()
+        .expect("revisioned reply carries an integer revision");
+    assert!(revision >= 1, "live snapshot revision must be positive");
+    assert_eq!(
+        revisioned["result"]["plugins"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    ws_send_call(&mut ws, 2, "loader/get_plugins", serde_json::json!([])).await;
+    let mut legacy = None;
+    for _ in 0..8 {
+        let frame = ws_next_json(&mut ws).await;
+        if frame["type"] == serde_json::json!(1) && frame["id"] == serde_json::json!(2) {
+            legacy = Some(frame);
+            break;
+        }
+    }
+    let legacy = legacy.expect("legacy get_plugins reply");
+    assert_eq!(
+        legacy["result"].as_array().map(Vec::len),
+        Some(2),
+        "default loader/get_plugins must remain a PluginSummary array"
+    );
+
+    ws_send_call(
+        &mut ws,
+        3,
+        "loader/set_plugin_order",
+        serde_json::json!([["B", "A"]]),
+    )
+    .await;
+    let mut event_revision = None;
+    for _ in 0..8 {
+        let frame = ws_next_json(&mut ws).await;
+        if frame["type"] == serde_json::json!(5)
+            && frame["event"] == serde_json::json!("loader/plugins_changed")
+        {
+            event_revision = frame["args"][1]["revision"].as_u64();
+            break;
+        }
+    }
+    let event_revision = event_revision.expect("plugins_changed revision metadata");
+    assert!(
+        event_revision > revision,
+        "event revision {event_revision} must advance past snapshot revision {revision}"
+    );
+
+    manager.shutdown_all().await;
+    let _ = ws.close(None).await;
+}

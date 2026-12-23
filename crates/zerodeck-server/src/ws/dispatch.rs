@@ -53,7 +53,7 @@ pub(crate) async fn dispatch_call(state: AppState, call: WsCallPayload) -> WsSer
         "utilities/filepicker" => dispatch_filepicker(&state, &call).await,
         "loader/get_plugins" => WsServerMessage::Reply {
             id: call.id,
-            result: serialize_plugins_list(&state),
+            result: get_plugins_result(&state, &call),
         },
         "loader/call_plugin_method" => dispatch_plugin_rpc(&state, &call, false).await,
         "loader/call_legacy_plugin_method" => dispatch_plugin_rpc(&state, &call, true).await,
@@ -170,6 +170,27 @@ pub(crate) fn plugins_changed_event_from_snapshot(
             Value::Object(meta),
         ],
     }
+}
+
+/// Returns the inventory reply for `loader/get_plugins`.
+///
+/// The default shape stays the legacy `PluginSummary[]` array for compatibility. Passing
+/// `{ "include_revision": true }` returns `{ "revision": u64, "plugins": PluginSummary[] }` so a
+/// client refresh can order its result against revisioned events and drop a snapshot that is older
+/// than an event already applied.
+fn get_plugins_result(state: &AppState, call: &WsCallPayload) -> Value {
+    let include_revision = call
+        .args
+        .first()
+        .and_then(Value::as_object)
+        .and_then(|options| options.get("include_revision"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !include_revision {
+        return serialize_plugins_list(state);
+    }
+    let (revision, plugins) = state.inventory_snapshot();
+    json!({ "revision": revision, "plugins": plugins })
 }
 
 fn serialize_plugins_list(state: &AppState) -> Value {

@@ -595,6 +595,7 @@ export function parsePluginSummary(value: unknown, path = '$'): PluginSummary {
   };
   result = assignOptional(result, 'version', optional(input, 'version', path, string));
   result.disabled = bool(required(input, 'disabled', path), `${path}.disabled`);
+  result.loadable = bool(required(input, 'loadable', path), `${path}.loadable`);
   result.passive = bool(required(input, 'passive', path), `${path}.passive`);
   result.state = parsePluginState(required(input, 'state', path), `${path}.state`);
   result = assignOptional(

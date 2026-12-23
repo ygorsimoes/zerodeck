@@ -342,6 +342,10 @@ test('missing required fields and wrong nested shapes are rejected', () => {
   delete summary.passive;
   rejects(() => parsePluginSummary(summary));
 
+  const missingLoadable = cloneFixture<Record<string, unknown>>('plugin_summary_running.json');
+  delete missingLoadable.loadable;
+  rejects(() => parsePluginSummary(missingLoadable));
+
   const reply = cloneFixture<Record<string, unknown>>('update_status_reply.json');
   delete (reply.installed as Record<string, unknown>).build_id;
   rejects(() => parseUpdateStatusReply(reply));

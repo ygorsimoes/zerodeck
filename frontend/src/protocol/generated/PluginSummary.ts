@@ -20,9 +20,14 @@ version?: string | null,
  */
 load_type: PluginLoadType, 
 /**
- * Whether the plugin is disabled in `loader.json`.
+ * Whether the plugin is disabled in `loader.json` (the persisted user preference).
  */
 disabled: boolean, 
+/**
+ * Effective permission to load this plugin's frontend/backend code now. False in safe mode
+ * even when `disabled` is false; safe mode never changes the persisted preference.
+ */
+loadable: boolean, 
 /**
  * Whether the plugin has no backend worker.
  */

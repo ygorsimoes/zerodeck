@@ -38,9 +38,13 @@ pub struct PluginSummary {
     pub version: Option<String>,
     /// Frontend bundle loading mode (0 legacy IIFE, 1 ES module v1).
     pub load_type: PluginLoadType,
-    /// Whether the plugin is disabled in `loader.json`.
+    /// Whether the plugin is disabled in `loader.json` (the persisted user preference).
     #[serde(default)]
     pub disabled: bool,
+    /// Effective permission to load this plugin's frontend/backend code now. False in safe mode
+    /// even when `disabled` is false; safe mode never changes the persisted preference.
+    #[serde(default)]
+    pub loadable: bool,
     /// Whether the plugin has no backend worker.
     #[serde(default)]
     pub passive: bool,

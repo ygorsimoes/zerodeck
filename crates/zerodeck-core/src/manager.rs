@@ -35,7 +35,11 @@ pub struct PluginSummary {
     pub directory: String,
     pub version: Option<String>,
     pub load_type: PluginLoadType,
+    /// User preference persisted in `loader.json`.
     pub disabled: bool,
+    /// Effective permission to load frontend/backend code now. False in safe mode even when the
+    /// persisted `disabled` preference is false.
+    pub loadable: bool,
     pub passive: bool,
     pub state: PluginState,
     /// Why the plugin's worker was refused at spawn; `state` is `Failed` while this is set.
@@ -971,6 +975,14 @@ impl PluginManager {
         let plugin = self
             .find_plugin_by_id(plugin_id)
             .ok_or_else(|| CoreError::Host(HostError::PluginNotFound(plugin_id.to_owned())))?;
+        if scope != PluginFileScope::Data {
+            if self.safe_mode {
+                return Err(CoreError::SafeMode);
+            }
+            if self.disabled_set().contains(&plugin.manifest.name) {
+                return Err(CoreError::PluginDisabled(plugin.manifest.name));
+            }
+        }
 
         let (base_root, scope_root, effective_rel) = match scope {
             PluginFileScope::Dist => {
@@ -1010,6 +1022,7 @@ impl PluginManager {
             .into_iter()
             .map(|plugin| {
                 let is_disabled = disabled.contains(&plugin.manifest.name);
+                let loadable = !is_disabled && !self.safe_mode;
                 let (state, failure_reason) = match self.failure_reason(&plugin.manifest.name) {
                     Some(reason) => (PluginState::Failed, Some(reason)),
                     None => self
@@ -1023,6 +1036,7 @@ impl PluginManager {
                     version: plugin.package.and_then(|pkg| pkg.version),
                     load_type: plugin.load_type,
                     disabled: is_disabled,
+                    loadable,
                     passive: plugin.passive,
                     state,
                     failure_reason,
@@ -1064,6 +1078,9 @@ impl PluginManager {
     }
 
     pub(crate) fn debug_plugins_snapshot(&self) -> Vec<DiscoveredPlugin> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         let disabled = self.disabled_set();
         let guard = lock_unpoisoned(&self.plugins);
         guard
@@ -1076,6 +1093,9 @@ impl PluginManager {
     }
 
     pub(crate) fn emit_frontend_reloaded(&self, plugin: &str, directory: &str) {
+        if self.safe_mode {
+            return;
+        }
         let _ = self.loader_events_tx.send(LoaderEvent::FrontendReloaded {
             plugin: plugin.to_owned(),
             directory: directory.to_owned(),

@@ -3,6 +3,7 @@
   "version": null,
   "load_type": 0,
   "disabled": false,
+  "loadable": true,
   "passive": false,
   "state": "Stopped",
   "failure_reason": null,

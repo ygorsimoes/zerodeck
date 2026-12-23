@@ -1630,3 +1630,553 @@ async fn safe_mode_lists_plugins_without_running_them() {
     let status = wait_for_exit(&mut daemon, Duration::from_secs(10));
     assert!(status.success(), "daemon exited with {status}");
 }
+
+// ── Safe-mode frontend-loading validation (finding 02) ─────────────────────────────────────────
+
+// A real `PluginLoader` from the frontend package runs in Node against the exact summaries the
+// daemon serves over WebSocket. The probe reports how many ESM imports, legacy fetches, factories
+// and dismounts happened, so the tests assert the daemon -> wire -> loader contract rather than a
+// single field name.
+//
+// The probe imports frontend source files directly, so bare package imports like `react` must
+// resolve even when `frontend/node_modules` is absent (the `rust` CI job does not install pnpm).
+// Register a hook that serves minimal stubs for those packages; the loader code paths exercised
+// here never execute React, they only need the module graph to load.
+const LOADER_PROBE: &str = r#"
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { registerHooks } from 'node:module';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'react' || specifier === 'react/jsx-runtime' || specifier === 'react-dom') {
+      return { url: 'zerodeck-test:stub:' + specifier, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith('zerodeck-test:stub:')) {
+      const name = url.slice('zerodeck-test:stub:'.length);
+      const source = name === 'react/jsx-runtime'
+        ? "export const jsx=(t,p)=>({type:t,props:p});export const jsxs=jsx;export const Fragment='fragment';"
+        : name === 'react-dom'
+        ? "export const createPortal=(n)=>n;export default {};"
+        : "export const useState=(v)=>[typeof v==='function'?v():v,()=>{}];export const useEffect=()=>{};export const useRef=(v)=>({current:v});export const useCallback=(f)=>f;export const useMemo=(f)=>f();export const createElement=(t,p,...c)=>({type:t,props:{...p,children:c}});export const Component=class Component{constructor(p){this.props=p;this.state={};}setState(s){this.state={...this.state,...(typeof s==='function'?s(this.state):s)};}};export default {useState,useEffect,useRef,useCallback,useMemo,createElement,Component};";
+      return { format: 'module', source, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const config = JSON.parse(await readFile('/dev/stdin', 'utf8'));
+const root = process.cwd();
+const { parsePluginSummaries } = await import(
+  pathToFileURL(path.join(root, 'frontend/src/protocol/validation.ts')).href
+);
+const { PluginLoader } = await import(
+  pathToFileURL(path.join(root, 'frontend/src/decky/plugin-loader.ts')).href
+);
+const router = {
+  calls: [],
+  async call() {
+    return undefined;
+  },
+  addEventListener() {},
+  removeEventListener() {},
+};
+let imports = 0;
+let factories = 0;
+let dismounts = 0;
+let legacyFetches = 0;
+globalThis.__zdLegacyDismounts = 0;
+const loader = new PluginLoader({
+  origin: 'http://127.0.0.1:1337',
+  router,
+  getToken: () => 'tok',
+  importModule: async () => {
+    imports += 1;
+    return {
+      default: () => {
+        factories += 1;
+        return {
+          content: 'panel',
+          onDismount: () => {
+            dismounts += 1;
+          },
+        };
+      },
+    };
+  },
+  fetchText: async () => {
+    legacyFetches += 1;
+    return '((api) => ({ content: "panel", onDismount: () => { globalThis.__zdLegacyDismounts += 1; } }))';
+  },
+  openPicker: async () => ({ cancelled: true }),
+});
+for (const inventory of config.inventories) {
+  await loader.applyInventory(parsePluginSummaries(inventory));
+}
+if (config.reload) {
+  await loader.reload(config.reload);
+}
+console.log(
+  JSON.stringify({
+    loaded: loader.plugins().map((plugin) => plugin.name),
+    summaries: loader.pluginSummaries(),
+    imports,
+    factories,
+    dismounts,
+    legacyFetches,
+    legacyDismounts: globalThis.__zdLegacyDismounts,
+    errors: loader.loadErrors(),
+  }),
+);
+"#;
+
+fn write_frontend_plugin(
+    home: &TempHome,
+    directory: &str,
+    name: &str,
+    esm: bool,
+    flags: &[&str],
+    backend_marker: Option<&Path>,
+) {
+    let plugin = home.0.join("plugins").join(directory);
+    std::fs::create_dir_all(plugin.join("dist")).expect("create plugin dist");
+    let flags_json = serde_json::json!(flags);
+    std::fs::write(
+        plugin.join("plugin.json"),
+        format!(r#"{{"name":"{name}","author":"Tester","flags":{flags_json},"api_version":1}}"#),
+    )
+    .expect("write plugin.json");
+    if esm {
+        std::fs::write(
+            plugin.join("package.json"),
+            r#"{"version":"1.0.0","type":"module"}"#,
+        )
+        .expect("write package.json");
+    }
+    if let Some(marker) = backend_marker {
+        std::fs::write(
+            plugin.join("main.py"),
+            format!(
+                "from pathlib import Path\nPath({:?}).write_text('ran', encoding='utf-8')\nclass Plugin:\n    async def ping(self):\n        return 'pong'\n",
+                marker.display().to_string()
+            ),
+        )
+        .expect("write main.py");
+    }
+    std::fs::write(
+        plugin.join("dist/index.js"),
+        "export default () => ({ content: 'panel' });\n",
+    )
+    .expect("write dist/index.js");
+}
+
+fn run_loader_probe(inventories: &[serde_json::Value], reload: Option<&str>) -> serde_json::Value {
+    use std::io::Write as _;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve repository root");
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "--eval", LOADER_PROBE])
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node loader probe");
+    let payload = serde_json::json!({ "inventories": inventories, "reload": reload });
+    child
+        .stdin
+        .take()
+        .expect("node stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("write probe payload");
+    let output = child.wait_with_output().expect("run node loader probe");
+    assert!(
+        output.status.success(),
+        "node loader probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse loader probe result")
+}
+
+async fn get_plugin_list(port: u16) -> Vec<serde_json::Value> {
+    let token = fetch_auth_token(&reqwest::Client::new(), port).await;
+    let session = NEXT_PLUGIN_QUERY.fetch_add(1, Ordering::Relaxed);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws?auth={token}&session=plugin-list-{session}"
+    ))
+    .await
+    .expect("connect ws");
+    let reply = ws_call_reply(
+        &mut ws,
+        1,
+        "loader/get_plugins",
+        serde_json::json!([]),
+        Duration::from_secs(5),
+    )
+    .await;
+    reply["result"]
+        .as_array()
+        .expect("get_plugins returns an array")
+        .clone()
+}
+
+async fn loader_probe_after_daemon_start(
+    home: &TempHome,
+    port: u16,
+    extra_args: &[&str],
+) -> (Daemon, Vec<serde_json::Value>) {
+    let mut command = daemon_command(home, "127.0.0.1", port);
+    command.args(extra_args);
+    let daemon = Daemon(command.spawn().expect("spawn zerodeckd"));
+    wait_until_healthy(home, "127.0.0.1", port);
+    let list = get_plugin_list(port).await;
+    (daemon, list)
+}
+
+#[tokio::test]
+async fn safe_mode_refuses_executable_frontend_bundles() {
+    use serde_json::json;
+
+    let home = TempHome::new("safe-bundles");
+    write_frontend_plugin(&home, "ci_echo_ui", "CI Echo UI", true, &[], None);
+    write_frontend_plugin(&home, "ci_legacy_ui", "CI Legacy UI", false, &[], None);
+    let port = free_port("127.0.0.1");
+    let (mut daemon, _) = loader_probe_after_daemon_start(&home, port, &["--safe-mode"]).await;
+
+    let client = reqwest::Client::new();
+    let token = fetch_auth_token(&client, port).await;
+    let ready: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/readyz"))
+        .header("X-Decky-Auth", &token)
+        .send()
+        .await
+        .expect("GET /readyz")
+        .json()
+        .await
+        .expect("readyz json");
+    assert_eq!(ready["safe_mode"], json!(true));
+
+    let uris = [
+        "/plugins/CI%20Echo%20UI/frontend_bundle",
+        "/plugins/load_main/CI%20Echo%20UI",
+        "/plugins/CI%20Echo%20UI/dist/index.js",
+        "/plugins/CI%20Legacy%20UI/frontend_bundle",
+        "/plugins/load_main/CI%20Legacy%20UI",
+        "/plugins/CI%20Legacy%20UI/dist/index.js",
+    ];
+    let mut served = Vec::new();
+    for uri in uris {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}{uri}"))
+            .header("X-Decky-Auth", &token)
+            .send()
+            .await
+            .expect("GET plugin bundle");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        served.push((uri, status, body));
+    }
+    let exposed: Vec<String> = served
+        .iter()
+        .filter(|(_, status, _)| status.is_success())
+        .map(|(uri, status, body)| format!("{uri} -> {status} ({body:?})"))
+        .collect();
+    assert!(
+        exposed.is_empty(),
+        "safe mode must not serve executable plugin frontends, but served: {exposed:#?}"
+    );
+
+    sigterm(&daemon);
+    let status = wait_for_exit(&mut daemon, Duration::from_secs(10));
+    assert!(status.success(), "daemon exited with {status}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn safe_mode_inventory_events_reconnect_and_reload_never_initialize_frontends() {
+    use serde_json::json;
+
+    let home = TempHome::new("safe-loader-contract");
+    let backend_marker = home.0.join("ci-echo-ran");
+    write_frontend_plugin(
+        &home,
+        "ci_echo_ui",
+        "CI Echo UI",
+        true,
+        &[],
+        Some(&backend_marker),
+    );
+    write_frontend_plugin(&home, "ci_legacy_ui", "CI Legacy UI", false, &[], None);
+    let port = free_port("127.0.0.1");
+    let (mut daemon, initial) =
+        loader_probe_after_daemon_start(&home, port, &["--safe-mode"]).await;
+    assert_eq!(
+        initial.len(),
+        2,
+        "safe mode must keep the diagnostic inventory"
+    );
+    for entry in &initial {
+        assert_eq!(entry["state"], json!("Stopped"));
+    }
+
+    // Trigger a `loader/plugins_changed` event without changing disabled state.
+    let token = fetch_auth_token(&reqwest::Client::new(), port).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws?auth={token}&session=safe-loader-events"
+    ))
+    .await
+    .expect("connect ws");
+    let pong = ws_call_reply(
+        &mut ws,
+        1,
+        "utilities/ping",
+        json!([]),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(pong["result"], json!("pong"));
+    {
+        use futures_util::SinkExt;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": 0,
+                "id": 2,
+                "route": "loader/set_plugin_order",
+                "args": [["CI Legacy UI", "CI Echo UI"]],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send loader/set_plugin_order");
+    }
+    let mut reply_seen = false;
+    let mut event_inventory = None;
+    for _ in 0..12 {
+        let frame = ws_next_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["type"] == json!(1) && frame["id"] == json!(2) {
+            reply_seen = true;
+        }
+        if frame["type"] == json!(5) && frame["event"] == json!("loader/plugins_changed") {
+            event_inventory = Some(frame["args"][0].clone());
+        }
+        if reply_seen && event_inventory.is_some() {
+            break;
+        }
+    }
+    assert!(
+        reply_seen,
+        "set_plugin_order did not reply: {event_inventory:?}"
+    );
+    let event_inventory = event_inventory.expect("loader/plugins_changed event payload");
+    assert_eq!(event_inventory.as_array().map(Vec::len), Some(2));
+
+    let cases = [
+        (
+            "initial inventory",
+            vec![serde_json::Value::Array(initial.clone())],
+            None,
+        ),
+        (
+            "reconnect inventory",
+            vec![
+                serde_json::Value::Array(initial.clone()),
+                serde_json::Value::Array(initial.clone()),
+            ],
+            None,
+        ),
+        (
+            "plugins_changed event",
+            vec![
+                serde_json::Value::Array(Vec::new()),
+                event_inventory.clone(),
+            ],
+            None,
+        ),
+        (
+            "reload event",
+            vec![serde_json::Value::Array(initial.clone())],
+            Some("CI Echo UI"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, inventories, reload) in cases {
+        let result = run_loader_probe(&inventories, reload);
+        let loaded = result["loaded"].as_array().cloned().unwrap_or_default();
+        let summaries = result["summaries"].as_array().cloned().unwrap_or_default();
+        let initialized =
+            result["imports"].as_u64().unwrap_or(0) + result["legacyFetches"].as_u64().unwrap_or(0);
+        if !loaded.is_empty()
+            || initialized != 0
+            || result["factories"].as_u64().unwrap_or(0) != 0
+            || summaries.len() != 2
+        {
+            failures.push(format!("{label}: {result}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "safe mode must not initialize frontend code from inventory, events, reconnect or reload; failures: {failures:#?}"
+    );
+    assert!(
+        !backend_marker.exists(),
+        "safe mode must not execute the plugin backend"
+    );
+
+    sigterm(&daemon);
+    let status = wait_for_exit(&mut daemon, Duration::from_secs(10));
+    assert!(status.success(), "daemon exited with {status}");
+}
+
+#[tokio::test]
+async fn safe_mode_recovery_unloads_frontends_loaded_before_restart() {
+    // Passive plugins keep `state=Stopped` even when legitimately running in normal mode: a safe-mode
+    // fix must gate effective load permission, not treat `Stopped` as the signal.
+    let home = TempHome::new("safe-recovery-unmount");
+    write_frontend_plugin(&home, "ci_echo_ui", "CI Echo UI", true, &[], None);
+
+    let normal_port = free_port("127.0.0.1");
+    let (mut normal, normal_inventory) =
+        loader_probe_after_daemon_start(&home, normal_port, &[]).await;
+    assert_eq!(normal_inventory.len(), 1);
+    assert_eq!(normal_inventory[0]["passive"], serde_json::json!(true));
+    assert_eq!(normal_inventory[0]["state"], serde_json::json!("Stopped"));
+    sigterm(&normal);
+    let status = wait_for_exit(&mut normal, Duration::from_secs(10));
+    assert!(status.success(), "normal daemon exited with {status}");
+
+    let safe_port = free_port("127.0.0.1");
+    let (mut safe, safe_inventory) =
+        loader_probe_after_daemon_start(&home, safe_port, &["--safe-mode"]).await;
+    assert_eq!(safe_inventory.len(), 1);
+
+    let after_safe = run_loader_probe(
+        &[
+            serde_json::Value::Array(normal_inventory.clone()),
+            serde_json::Value::Array(safe_inventory.clone()),
+        ],
+        None,
+    );
+    let after_reload = run_loader_probe(
+        &[
+            serde_json::Value::Array(normal_inventory.clone()),
+            serde_json::Value::Array(safe_inventory.clone()),
+        ],
+        Some("CI Echo UI"),
+    );
+    let failures = [
+        ("apply safe inventory", &after_safe),
+        ("reload while in safe mode", &after_reload),
+    ]
+    .into_iter()
+    .filter_map(|(label, result)| {
+        let loaded = result["loaded"].as_array().cloned().unwrap_or_default();
+        let imports = result["imports"].as_u64().unwrap_or(0);
+        let dismounts = result["dismounts"].as_u64().unwrap_or(0);
+        let summaries = result["summaries"].as_array().cloned().unwrap_or_default();
+        (!loaded.is_empty() || imports != 1 || dismounts != 1 || summaries.len() != 1)
+            .then(|| format!("{label}: {result}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "entering safe mode must unload already-loaded frontends and reject reloads; failures: {failures:#?}"
+    );
+
+    sigterm(&safe);
+    let status = wait_for_exit(&mut safe, Duration::from_secs(10));
+    assert!(status.success(), "safe daemon exited with {status}");
+}
+
+#[tokio::test]
+async fn safe_mode_preserves_persisted_disabled_preference_across_restart() {
+    let home = TempHome::new("safe-preference");
+    let enabled_marker = home.0.join("enabled-ran");
+    let disabled_marker = home.0.join("disabled-ran");
+    write_frontend_plugin(
+        &home,
+        "enabled_ui",
+        "EnabledUI",
+        true,
+        &[],
+        Some(&enabled_marker),
+    );
+    write_frontend_plugin(
+        &home,
+        "disabled_ui",
+        "DisabledUI",
+        true,
+        &[],
+        Some(&disabled_marker),
+    );
+    std::fs::create_dir_all(home.0.join("settings")).expect("create settings dir");
+    std::fs::write(
+        home.0.join("settings/loader.json"),
+        r#"{"disabledPlugins":["DisabledUI"]}"#,
+    )
+    .expect("seed loader.json");
+
+    let safe_port = free_port("127.0.0.1");
+    let (mut safe, safe_inventory) =
+        loader_probe_after_daemon_start(&home, safe_port, &["--safe-mode"]).await;
+    let disabled = safe_inventory
+        .iter()
+        .find(|entry| entry["name"] == "DisabledUI")
+        .expect("disabled plugin listed");
+    assert_eq!(disabled["disabled"], serde_json::json!(true));
+    assert_eq!(disabled["state"], serde_json::json!("Stopped"));
+    assert!(!enabled_marker.exists());
+    assert!(!disabled_marker.exists());
+    sigterm(&safe);
+    let status = wait_for_exit(&mut safe, Duration::from_secs(10));
+    assert!(status.success(), "safe daemon exited with {status}");
+
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.0.join("settings/loader.json"))
+            .expect("read loader.json after safe mode"),
+    )
+    .expect("parse loader.json");
+    assert_eq!(
+        persisted["disabledPlugins"],
+        serde_json::json!(["DisabledUI"]),
+        "safe mode must not rewrite the user's disabled preference"
+    );
+
+    let normal_port = free_port("127.0.0.1");
+    let (mut normal, normal_inventory) =
+        loader_probe_after_daemon_start(&home, normal_port, &[]).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !enabled_marker.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        enabled_marker.exists(),
+        "restarting without --safe-mode must run the enabled backend"
+    );
+    assert!(
+        !disabled_marker.exists(),
+        "the originally disabled plugin must stay disabled after leaving safe mode"
+    );
+    let disabled = normal_inventory
+        .iter()
+        .find(|entry| entry["name"] == "DisabledUI")
+        .expect("disabled plugin listed");
+    assert_eq!(disabled["disabled"], serde_json::json!(true));
+    assert_eq!(disabled["state"], serde_json::json!("Stopped"));
+    let enabled = normal_inventory
+        .iter()
+        .find(|entry| entry["name"] == "EnabledUI")
+        .expect("enabled plugin listed");
+    assert_eq!(enabled["disabled"], serde_json::json!(false));
+
+    sigterm(&normal);
+    let status = wait_for_exit(&mut normal, Duration::from_secs(10));
+    assert!(status.success(), "normal daemon exited with {status}");
+}

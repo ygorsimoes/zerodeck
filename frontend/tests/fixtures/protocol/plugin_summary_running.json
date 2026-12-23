@@ -3,6 +3,7 @@
   "version": "1.2.3",
   "load_type": 1,
   "disabled": false,
+  "loadable": true,
   "passive": false,
   "state": "Running",
   "failure_reason": null,

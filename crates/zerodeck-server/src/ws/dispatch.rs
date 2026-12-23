@@ -104,6 +104,7 @@ fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
         version: plugin.version.clone(),
         load_type: plugin.load_type,
         disabled: plugin.disabled,
+        loadable: plugin.loadable,
         passive: plugin.passive,
         state: wire_plugin_state(plugin.state),
         failure_reason: plugin.failure_reason.clone(),
@@ -111,7 +112,10 @@ fn plugin_summary_dto(plugin: &CorePluginSummary) -> PluginSummary {
     }
 }
 
-fn static_plugin_summary_dto(plugin: &zerodeck_core::DiscoveredPlugin) -> PluginSummary {
+fn static_plugin_summary_dto(
+    plugin: &zerodeck_core::DiscoveredPlugin,
+    safe_mode: bool,
+) -> PluginSummary {
     PluginSummary {
         name: plugin.manifest.name.clone(),
         version: plugin
@@ -120,6 +124,7 @@ fn static_plugin_summary_dto(plugin: &zerodeck_core::DiscoveredPlugin) -> Plugin
             .and_then(|package| package.version.clone()),
         load_type: plugin.load_type,
         disabled: false,
+        loadable: !safe_mode,
         passive: plugin.passive,
         // Static mode has no live supervisor: the plugin is not running.
         state: PluginState::Stopped,
@@ -136,8 +141,11 @@ pub(crate) fn serialize_plugin_summaries(plugins: &[CorePluginSummary]) -> Value
 fn serialize_plugins_list(state: &AppState) -> Value {
     match state.backend() {
         PluginBackend::Static(plugins) => {
-            let summaries: Vec<PluginSummary> =
-                plugins.iter().map(static_plugin_summary_dto).collect();
+            let safe_mode = state.config().safe_mode;
+            let summaries: Vec<PluginSummary> = plugins
+                .iter()
+                .map(|plugin| static_plugin_summary_dto(plugin, safe_mode))
+                .collect();
             serde_json::to_value(summaries).unwrap_or_else(|_| Value::Array(Vec::new()))
         }
         PluginBackend::Live(manager) => serialize_plugin_summaries(&manager.list_plugins()),
@@ -549,7 +557,8 @@ mod tests {
             backend: None,
             revision: Some("rev-1".to_owned()),
         };
-        let summary = static_plugin_summary_dto(&plugin);
+        let summary = static_plugin_summary_dto(&plugin, false);
+        assert!(summary.loadable);
         assert_eq!(summary.state, PluginState::Stopped);
         assert_ne!(summary.state, PluginState::Running);
         assert!(summary.passive);
@@ -563,6 +572,7 @@ mod tests {
             "version",
             "load_type",
             "disabled",
+            "loadable",
             "passive",
             "state",
             "failure_reason",

@@ -617,6 +617,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_plugin_bundles_are_forbidden_while_data_stays_available() {
+        let dir = std::env::temp_dir().join(format!("zd-srv-disabled-{}", uuid::Uuid::new_v4()));
+        let (frontend, mgr) = seed_static_and_plugin_routes(&dir);
+        mgr.disable_plugin("Demo").await.expect("disable plugin");
+        let cfg = ServerConfig {
+            frontend_dir: Some(frontend),
+            ..ServerConfig::default()
+        };
+        let app = build_router(
+            AppState::builder(cfg)
+                .manager(mgr)
+                .build()
+                .expect("build app state"),
+        );
+        for uri in [
+            "/plugins/Demo/frontend_bundle",
+            "/plugins/load_main/Demo",
+            "/plugins/Demo/dist/index.js",
+            "/plugins/Demo/assets/icon.svg",
+            "/plugins/Demo/icon.svg",
+        ] {
+            let (st, _, _) = call_get(&app, "GET", uri).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}");
+        }
+        let (st, _, body) = call_get(&app, "GET", "/plugins/Demo/data/cache.json").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, r#"{"n":1}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_paths_with_home(root: &std::path::Path) -> zerodeck_platform::PlatformPaths {
         let root_str = root.display().to_string();
         let home_str = root.join("home").display().to_string();

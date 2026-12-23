@@ -27,6 +27,7 @@ function summary(overrides: Partial<PluginSummary> = {}): PluginSummary {
     version: '1.2.3',
     load_type: 1,
     disabled: false,
+    loadable: true,
     passive: false,
     state: 'Running',
     ...overrides,
@@ -482,4 +483,53 @@ test('plugin snapshot reflects load errors and recovers without redundant maps',
   assert.notEqual(fixed, broken);
   assert.deepEqual(fixed.plugins.map((plugin) => plugin.name).sort(), ['Broken', 'Good']);
   assert.deepEqual(fixed.errors, []);
+});
+
+test('a non-loadable plugin never imports, dismounts when blocked, and ignores reload', async () => {
+  let imports = 0;
+  let dismounts = 0;
+  const { loader } = loaderFor(async () => {
+    imports += 1;
+    return {
+      default: () => ({
+        content: 'panel',
+        onDismount: () => {
+          dismounts += 1;
+        },
+      }),
+    };
+  });
+
+  await loader.sync([summary()]);
+  assert.equal(loader.plugins().length, 1);
+  assert.equal(imports, 1);
+
+  await loader.sync([summary({ loadable: false })]);
+  assert.equal(loader.plugins().length, 0);
+  assert.equal(dismounts, 1);
+  assert.equal(loader.pluginSummaries()[0]?.loadable, false);
+
+  await loader.reload('Demo');
+  assert.equal(imports, 1, 'reload must not import a non-loadable plugin');
+  await loader.sync([summary({ loadable: false })]);
+  assert.equal(imports, 1);
+});
+
+test('a safe-mode inventory from an empty state never imports or runs factories', async () => {
+  let imports = 0;
+  let factories = 0;
+  const { loader } = loaderFor(async () => {
+    imports += 1;
+    return {
+      default: () => {
+        factories += 1;
+        return { content: 'panel' };
+      },
+    };
+  });
+  await loader.sync([summary({ loadable: false })]);
+  assert.equal(imports, 0);
+  assert.equal(factories, 0);
+  assert.deepEqual(loader.plugins(), []);
+  assert.equal(loader.pluginSummaries().length, 1);
 });

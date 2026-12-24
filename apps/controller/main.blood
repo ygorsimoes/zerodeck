@@ -412,8 +412,11 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         return .Err(main_usage("a subcommand is required; use `zerodeckctl --help`"))
     }
     if cli.subcommand == "dashboard" || cli.subcommand == "tui" {
-        if cli.json {
+        if cli.json && cli.json_before {
             return .Err(op_fail("--json is not supported by this command"))
+        }
+        if cli.json {
+            return .Ok(())
         }
         return .Err(op_fail("dashboard requires an interactive terminal; use `zerodeck status --json`"))
     }
@@ -561,7 +564,7 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
     }
 }
 
-fn main_dispatch(cli: Cli) -> OpOutcome needs {
+pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
 } {
     match cli.subcommand.clone() {
@@ -648,6 +651,13 @@ fn main_dispatch(cli: Cli) -> OpOutcome needs {
             }
             op_qam(cli.root.clone(), action, cli.json)
         }
+        "dashboard" | "tui" => {
+            if cli.json {
+                main_status(cli.root.clone(), true)
+            } else {
+                op_from_result(.Err(op_fail("dashboard requires an interactive terminal; use `zerodeck status --json`")))
+            }
+        }
         "reset-cef" => op_reset_cef(cli.quiet, cli.json),
         "logs" => {
             if cli.install {
@@ -716,9 +726,24 @@ fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn main() needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Tty
 } {
     let args = std.os.args()
-    let outcome = run_cli(args.view_of())
-    main_emit(outcome)
+    let handled = false
+    match parse_cli(args.view_of()) {
+        .Ok(cli) => {
+            if (cli.subcommand == "dashboard" || cli.subcommand == "tui") && !cli.json {
+                if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+                    let outcome = run_controller_dashboard(cli)
+                    main_emit(outcome)
+                    handled = true
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    if !handled {
+        let outcome = run_cli(args.view_of())
+        main_emit(outcome)
+    }
 }

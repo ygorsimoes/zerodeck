@@ -8,9 +8,10 @@ Package {
     name: "cli"
     version: "0.1.7"
     entry: "zerodeck_cli.main"
-    caps: [.Stdio, .Env, .Fs, .Process]
-    test_caps: [.Fs, .Env, .Process, .Stdio]
+    caps: [.Stdio, .Env, .Fs, .Process, .Tty]
+    test_caps: [.Fs, .Env, .Process, .Stdio, .Tty]
     deps: [
         Dep { name: "contracts", caps: [] }
+        Dep { name: "terminal", caps: [] }
     ]
 }

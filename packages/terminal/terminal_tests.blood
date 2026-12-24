@@ -1,0 +1,408 @@
+/// Pure state-machine, input decoder, parser and formatting tests for `packages/terminal`.
+namespace terminal
+
+const PUBLIC_JSON: str = r#"{
+  "schema": 1,
+  "controller_version": "0.1.7",
+  "current": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "last_confirmed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "rollback": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "installed_version": "0.1.7",
+  "installed_build_id": "build-public",
+  "installed_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "selected_channel": "stable",
+  "pinned": false,
+  "pending": {
+    "phase": "verifying",
+    "candidate": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "was_running": true
+  },
+  "preview": {
+    "pr": 42,
+    "version": "0.1.8-preview",
+    "build_id": "build-preview",
+    "digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "scope": "managed",
+    "anchor": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expires": 1893456000
+  },
+  "update": {
+    "checked_at": 1700000000,
+    "channel": "stable",
+    "outcome": "available",
+    "available_version": "0.1.8",
+    "available_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "valid_until": 1700003600,
+    "failure": null
+  },
+  "quarantined": 2,
+  "updated_at": 1700000100
+}"#
+
+const CONTROLLER_JSON: str = r#"{
+  "active": "1111111111111111111111111111111111111111111111111111111111111111",
+  "rollback": "2222222222222222222222222222222222222222222222222222222222222222",
+  "candidate": {
+    "version": "0.1.8",
+    "build_id": "build-candidate",
+    "digest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "channel": "beta",
+    "size": 1048576
+  },
+  "quarantine": ["4444444444444444444444444444444444444444444444444444444444444444"],
+  "pending": null,
+  "preview": {
+    "pr": 7,
+    "version": "0.1.8-rc.1",
+    "build_id": "build-preview",
+    "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+    "anchor": {
+      "generation": "1111111111111111111111111111111111111111111111111111111111111111",
+      "selection": "unknown",
+      "data_schema": 1
+    },
+    "expires": 1893456000
+  },
+  "last_result": "upgraded to 0.1.7",
+  "last_error": "none"
+}"#
+
+const DOCTOR_JSON: str = r#"{
+  "healthy": false,
+  "checks": [
+    {"name": "update root", "status": "ok", "detail": "/home/.zerodeck"},
+    {"name": "steam", "status": "warn", "detail": "not running", "code": "steam_stopped"},
+    {"name": "daemon", "status": "fail", "detail": "unreachable"}
+  ]
+}"#
+
+test "tabs cycle with Tab, arrows and BackTab" {
+    let m = Machine.new()
+    assert m.tab() == .Dashboard
+    let e1 = m.handle_event(.Key(.Tab))
+    assert e1.redraw && m.tab() == .Diagnostic
+    let _ = m.handle_event(.Key(.Right))
+    assert m.tab() == .Qam
+    let _ = m.handle_event(.Key(.Left))
+    assert m.tab() == .Diagnostic
+    let _ = m.handle_event(.Key(.BackTab))
+    assert m.tab() == .Dashboard
+    let _ = m.handle_event(.Key(.Left))
+    assert m.tab() == .Actions
+    let _ = m.handle_event(.Key(.Tab))
+    assert m.tab() == .Dashboard
+}
+
+test "logs tab requests a load once and scrolling clamps on resize" {
+    let m = Machine.with_theme_size(Theme.color(), 100u64, 30u64)
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    assert m.tab() == .Logs
+    assert m.logs_generation() == 1u64
+    let lines = std.text.repeat("line\n", 60u64)
+    let applied = m.apply_update(.Logs { generation: 1u64, load: .Ready(lines.trim_end().clone()) })
+    assert applied
+    let max = m.max_logs_scroll()
+    assert max == 60u64 - m.logs_viewport_height()
+    let _ = m.handle_event(.Key(.PageDown))
+    assert m.logs_scroll() == 10u64
+    let _ = m.handle_event(.Key(.End))
+    assert m.logs_scroll() == max
+    let _ = m.handle_event(.Key(.Up))
+    assert m.logs_scroll() == max - 1u64
+    let _ = m.handle_event(.Key(.Home))
+    assert m.logs_scroll() == 0u64
+    let _ = m.handle_event(.Key(.End))
+    assert m.logs_scroll() == max
+    // Shrinking the terminal clamps the scroll offset to the new maximum.
+    let _ = m.handle_event(.Resize { width: 100u64, height: 40u64 })
+    assert m.logs_scroll() == m.max_logs_scroll()
+    assert m.logs_scroll() < max
+}
+
+test "refresh bumps generations and counters and rejects stale results" {
+    let m = Machine.new()
+    assert m.status_generation() == 1u64
+    assert m.apply_update(.Status { generation: 1u64, load: .Ready(StatusView.empty()) })
+    assert m.status().is_ready()
+    let fx = m.handle_event(.Key(.Char(114u8)))
+    assert fx.reload.status && fx.reload.doctor && !fx.reload.logs
+    assert m.refresh_count() == 1u64
+    assert m.status_generation() == 2u64
+    assert m.status().is_loading()
+    assert m.message() is .Some(msg) && msg.contains("Reloading")
+    let stale = m.apply_update(.Status { generation: 1u64, load: .Ready(StatusView.empty()) })
+    assert !stale && m.status().is_loading()
+    let applied = m.apply_update(.Status { generation: 2u64, load: .Failed("permission denied".clone()) })
+    assert applied
+    match m.status() {
+        .Failed(detail) => assert detail == "permission denied",
+        _ => assert false,
+    }
+    let source = render_plain(m, CommandContext.default())
+    assert source.contains("Failed to load status")
+    assert source.contains("permission denied")
+}
+
+test "empty data renders explicit empty placeholders" {
+    let m = Machine.with_theme_size(Theme.color(), 120u64, 40u64)
+    let empty_status = StatusView.empty()
+    empty_status.candidate.kind = .None
+    m.set_status(.Ready(empty_status))
+    m.set_doctor(.Ready(DoctorView.empty()))
+    m.set_qam(.Ready(QamView { mode: "off".clone(), source: "file".clone() }))
+    m.set_logs(.Ready("".clone()))
+    let text = render_plain(m.clone(), CommandContext.default())
+    for expected in [
+        "No active preview",
+        "No quarantined digests",
+        "No update check recorded",
+        "No authorized candidate",
+    ] {
+        assert text.contains(expected)
+    }
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    let gen = m.logs_generation()
+    let _ = m.apply_update(.Logs { generation: gen, load: .Ready("".clone()) })
+    let text = render_plain(m, CommandContext.default())
+    assert text.contains("(no lines)")
+}
+
+test "qam requires explicit Enter and keeps failure details visible" {
+    let m = Machine.new()
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    assert m.tab() == .Qam
+    assert m.qam().needs_authorization()
+    let fx = m.handle_event(.Key(.Enter))
+    assert fx.load_qam
+    assert m.qam().is_loading()
+    let again = m.handle_event(.Key(.Enter))
+    assert !again.load_qam
+    let _ = m.apply_update(.Qam { load: .Failed("sudo denied".clone()) })
+    match m.qam() {
+        .Failed(detail) => assert detail == "sudo denied",
+        _ => assert false,
+    }
+    let retry = m.handle_event(.Key(.Enter))
+    assert retry.load_qam && m.qam().is_loading()
+}
+
+test "actions open confirmation, cancel, confirm and clamp selection" {
+    let m = Machine.new()
+    for _ in 0..4u64 {
+        let _ = m.handle_event(.Key(.Tab))
+    }
+    assert m.tab() == .Actions
+    assert m.action_selected() == 0u64
+    let _ = m.handle_event(.Key(.Up))
+    assert m.action_selected() == 0u64
+    let _ = m.handle_event(.Key(.End))
+    assert m.action_selected() == 8u64
+    let _ = m.handle_event(.Key(.Down))
+    assert m.action_selected() == 8u64
+    let _ = m.handle_event(.Key(.Home))
+    assert m.action_selected() == 0u64
+    let open = m.handle_event(.Key(.Enter))
+    assert m.confirm_action() == .Some(.UpdateCheck)
+    assert open.action is .None
+    let cancel = m.handle_event(.Key(.Esc))
+    assert m.confirm_action() is .None
+    assert cancel.action is .None
+    assert m.message() is .Some(msg) && msg.contains("cancelled")
+    let _ = m.handle_event(.Key(.Char(106u8)))
+    let _ = m.handle_event(.Key(.Enter))
+    assert m.confirm_action() == .Some(.Upgrade)
+    let confirmed = m.handle_event(.Key(.Char(121u8)))
+    assert confirmed.action == .Some(.Upgrade)
+    assert m.confirm_action() is .None
+    let _ = m.handle_event(.Key(.Enter))
+    let denied = m.handle_event(.Key(.Char(110u8)))
+    assert denied.action is .None
+    assert m.confirm_action() is .None
+    // Enter confirms too.
+    let _ = m.handle_event(.Key(.Enter))
+    let confirmed2 = m.handle_event(.Key(.Enter))
+    assert confirmed2.action == .Some(.Upgrade)
+}
+
+test "help blocks dashboard keys and toggles, Ctrl-C always quits" {
+    let m = Machine.new()
+    let _ = m.handle_event(.Key(.Char(63u8)))
+    assert m.help_open()
+    let ignored = m.handle_event(.Key(.Tab))
+    assert ignored.redraw && m.tab() == .Dashboard
+    let _ = m.handle_event(.Key(.Char(63u8)))
+    assert !m.help_open()
+    let _ = m.handle_event(.Key(.Char(63u8)))
+    let _ = m.handle_event(.Key(.Esc))
+    assert !m.help_open()
+    let _ = m.handle_event(.Key(.Char(63u8)))
+    let quit = m.handle_event(.Key(.Char(113u8)))
+    assert quit.quit && m.should_quit()
+    let m2 = Machine.new()
+    let _ = m2.handle_event(.Key(.Char(63u8)))
+    let ctrlc = m2.handle_event(.Key(.CtrlC))
+    assert ctrlc.quit && m2.should_quit()
+}
+
+test "tick, tick resize zero clamping and notice clearing" {
+    let m = Machine.new()
+    let fx = m.handle_event(.Tick { now: 1700000000u64 })
+    assert fx.redraw
+    assert m.ticks() == 1u64
+    assert m.now_unix == 1700000000u64
+    let _ = m.handle_event(.Resize { width: 0u64, height: 0u64 })
+    assert m.width() == 1u64 && m.height() == 1u64
+    m.set_error("boom")
+    assert m.error() is .Some(e) && e == "boom"
+    let _ = m.handle_event(.Key(.Esc))
+    assert m.error() is .None
+    m.set_message("hi")
+    assert m.message() is .Some(msg) && msg == "hi"
+    m.set_error("again")
+    assert m.message() is .None
+    m.set_message("back")
+    assert m.error() is .None
+}
+
+test "input decoder handles split CSI, navigation and printable keys" {
+    let d = KeyDecoder.new()
+    let first = d.feed(b"\x1b[")
+    assert first.len() == 0u64
+    assert d.has_pending()
+    let rest = d.feed(b"A\tq")
+    assert rest.len() == 3u64
+    assert rest[0u64] == .Up
+    assert rest[1u64] == .Tab
+    assert rest[2u64] == .Char(113u8)
+    let keys = d.feed(b"\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[H\x1b[F\x1b[5~\x1b[6~\x03?r")
+    assert keys.len() == 11u64
+    assert keys[0u64] == .Down
+    assert keys[1u64] == .Right
+    assert keys[2u64] == .Left
+    assert keys[3u64] == .BackTab
+    assert keys[4u64] == .Home
+    assert keys[5u64] == .End
+    assert keys[6u64] == .PageUp
+    assert keys[7u64] == .PageDown
+    assert keys[8u64] == .CtrlC
+    assert keys[9u64] == .Char(63u8)
+    assert keys[10u64] == .Char(114u8)
+    let esc = d.feed(b"\x1b")
+    assert esc[0u64] == .Esc
+}
+
+test "status and diagnostic parsers cover public, controller, unavailable and malformed" {
+    let public = match parse_status(PUBLIC_JSON.clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert public.source == .Public
+    assert public.header_version() == .Some("0.1.7")
+    assert public.installed_build_id == .Some("build-public")
+    assert public.channel_label() == .Some("stable")
+    assert public.quarantine_count() == 2u64
+    assert public.candidate.kind == .NotIncluded
+    assert public.preview is .Some(_)
+    let .Some(preview) = public.preview.clone() else {
+        assert false
+        return
+    }
+    assert preview.pr == 42u64
+    let .Some(update) = public.update.clone() else {
+        assert false
+        return
+    }
+    assert update.outcome == .Some("available")
+    assert update.available_version == .Some("0.1.8")
+
+    let controller = match parse_status(CONTROLLER_JSON.clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert controller.source == .Controller
+    assert controller.quarantine_count() == 1u64
+    assert controller.quarantine_digests.len() == 1u64
+    assert controller.candidate.kind == .Release
+    assert controller.candidate.version == "0.1.8"
+    assert controller.candidate.size == 1048576u64
+    assert controller.last_result == .Some("upgraded to 0.1.7")
+    assert controller.last_error == .Some("none")
+    assert controller.preview is .Some(_)
+
+    let unavailable = match parse_status(r#"{"schema":1,"available":false,"detail":"no readable public status snapshot"}"#) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert unavailable.source == .Unavailable
+    assert unavailable.unavailable_detail == "no readable public status snapshot"
+    assert parse_status("not json").is_err()
+    assert parse_status("{}").is_err()
+
+    let doctor = match parse_doctor(DOCTOR_JSON.clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !doctor.healthy
+    let (ok, warn, fail) = doctor.counts()
+    assert ok == 1u64 && warn == 1u64 && fail == 1u64
+    assert doctor.checks[1u64].code == .Some("steam_stopped")
+    assert doctor.checks[2u64].status == .Fail
+    assert parse_doctor("[]").is_err()
+
+    let qam = match parse_qam(r#"{"mode":"auto","source":"file"}"#) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert qam.mode == "auto" && qam.source == "file"
+    let plugins = match parse_plugins(r#"[{"name":"a","state":"running","pid":12,"rss_bytes":99},{"name":"b","state":"failed","pid":null}]"#) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert plugins.len() == 2u64
+    assert plugins[0u64].pid == .Some(12u32)
+    assert plugins[1u64].pid is .None
+}
+
+test "action invocations match sudo, NO_COLOR, root and root-restore rules" {
+    let ctx = CommandContext.default()
+    assert action_invocation(ctx.clone(), .Upgrade) == "sudo /home/.zerodeck/bin/zerodeckctl update --apply --start --root /home/.zerodeck"
+    assert action_invocation(ctx.clone(), .UpdateCheck) == "sudo /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --root /home/.zerodeck"
+    let colored = CommandContext { no_color: true, ..CommandContext.default() }
+    let with_color = action_invocation(colored.clone(), .QamOn)
+    assert with_color == "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl qam on --root /home/.zerodeck"
+    let root = CommandContext { euid: 0u32, ..CommandContext.default() }
+    assert action_invocation(root.clone(), .Rollback) == "/home/.zerodeck/bin/zerodeckctl rollback --root /home/.zerodeck"
+    assert qam_status_invocation(root) == "/home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+    assert qam_status_invocation(CommandContext.default()) == "sudo /home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+    assert Action.Upgrade.command_display() == "zerodeckctl update --apply --start"
+}
+
+test "timestamps format UTC dates matching the Rust formatter" {
+    assert format_timestamp(0u64) == "1970-01-01 00:00:00 UTC"
+    assert format_timestamp(1700000000u64) == "2023-11-14 22:13:20 UTC"
+    assert format_timestamp(1893456000u64) == "2030-01-01 00:00:00 UTC"
+}

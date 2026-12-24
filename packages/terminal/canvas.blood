@@ -1,0 +1,295 @@
+/// Fixed-size cell canvas for deterministic headless UI snapshots and ANSI frames.
+namespace terminal
+
+@derive(Copy, Eq)
+pub struct Cell {
+    pub cp: u32,
+    pub style: Style,
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+const SPACE: u32 = 32u32
+const BOX_H: u32 = 0x2500u32 // ─
+const BOX_V: u32 = 0x2502u32 // │
+const BOX_TL: u32 = 0x256Du32 // ╭
+const BOX_TR: u32 = 0x256Eu32 // ╮
+const BOX_BL: u32 = 0x2570u32 // ╰
+const BOX_BR: u32 = 0x256Fu32 // ╯
+const BULLET_DOT: u32 = 0x25CFu32 // ●
+const BULLET_SMALL: u32 = 0x2022u32 // •
+const MIDDLE_DOT: u32 = 0x00B7u32 // ·
+const EM_DASH: u32 = 0x2014u32 // —
+const ELLIPSIS: u32 = 0x2026u32 // …
+const ARROW_RIGHT: u32 = 0x25B6u32 // ▶
+
+/// Decodes one UTF-8 scalar at `at` in `s`, clamping malformed bytes to U+FFFD.
+pub fn utf8_next(s: str, at: u64) -> (u32, u64) {
+    if at >= s.len {
+        return (0xFFFDu32, at)
+    }
+    let b0: u8 = s.byte(at)
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), at + 1u64)
+    }
+    let need: u64 = if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+        else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+        else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+        else { 1u64 }
+    if need == 1u64 || at + need > s.len {
+        return (0xFFFDu32, at + 1u64)
+    }
+    let cp: u32 = match need {
+        2u64 => (b0 & 0x1Fu8).to_u32(),
+        3u64 => (b0 & 0x0Fu8).to_u32(),
+        4u64 => (b0 & 0x07u8).to_u32(),
+        _ => 0xFFFDu32,
+    }
+    let acc: u32 = cp
+    let j: u64 = 1u64
+    while j < need {
+        let b: u8 = s.byte(at + j)
+        if (b & 0xC0u8) != 0x80u8 {
+            return (0xFFFDu32, at + 1u64)
+        }
+        acc = (acc << 6u32) | (b & 0x3Fu8).to_u32()
+        j = j + 1u64
+    }
+    (acc, at + need)
+}
+
+/// Number of UTF-8 scalars in `s`.
+pub fn scalar_count(s: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len {
+        let (_cp, next) = utf8_next(s.clone(), i)
+        i = next
+        n = n + 1u64
+    }
+    n
+}
+
+/// First `max` scalars of `s`.
+pub fn take_scalars(s: str, max: u64) -> str {
+    if max == 0u64 {
+        return "".clone()
+    }
+    let n = 0u64
+    let i = 0u64
+    while i < s.len && n < max {
+        let (_cp, next) = utf8_next(s.clone(), i)
+        i = next
+        n = n + 1u64
+    }
+    s[0u64..i].clone()
+}
+
+/// Drops the first `skip` scalars of `s`.
+pub fn skip_scalars(s: str, skip: u64) -> str {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len && n < skip {
+        let (_cp, next) = utf8_next(s.clone(), i)
+        i = next
+        n = n + 1u64
+    }
+    s[i..s.len].clone()
+}
+
+/// A fixed cell grid.
+pub struct Canvas {
+    pub cols: u64,
+    pub rows: u64,
+    pub cells: Vec<Cell>,
+}
+
+pub fn Canvas.new(cols: u64, rows: u64) -> Canvas {
+    let cells = Vec.with_capacity(cols * rows)
+    let i = 0u64
+    while i < cols * rows {
+        cells.push(Cell { cp: SPACE, style: .Normal })
+        i = i + 1u64
+    }
+    Canvas { cols, rows, cells }
+}
+
+pub fn Canvas.empty() -> Canvas {
+    Canvas { cols: 0u64, rows: 0u64, cells: Vec.new<Cell>() }
+}
+
+pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
+    if x >= c.cols || y >= c.rows {
+        return
+    }
+    let idx = y * c.cols + x
+    c.cells[idx] = Cell { cp, style }
+}
+
+pub fn Canvas.get(c: Canvas, x: u64, y: u64) -> Cell {
+    if x >= c.cols || y >= c.rows {
+        return Cell { cp: SPACE, style: .Normal }
+    }
+    c.cells[y * c.cols + x]
+}
+
+/// Overwrites `rect` with spaces.
+pub fn Canvas.clear_rect(mut c: Canvas, r: Rect) {
+    let y = r.y
+    while y < r.y + r.h && y < c.rows {
+        let x = r.x
+        while x < r.x + r.w && x < c.cols {
+            c.set(x, y, SPACE, .Normal)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+/// Writes `text` starting at `(x, y)` clipped to at most `max_w` cells; returns the next cursor x.
+pub fn Canvas.put_line(mut c: Canvas, x: u64, y: u64, max_w: u64, text: str, style: Style) -> u64 {
+    let used = 0u64
+    let at = 0u64
+    while at < text.len && used < max_w {
+        let (cp, next) = utf8_next(text.clone(), at)
+        let glyph: u32 = if cp == 10u32 || cp == 13u32 || cp == 9u32 { SPACE } else { cp }
+        c.set(x + used, y, glyph, style)
+        used = used + 1u64
+        at = next
+    }
+    x + used
+}
+
+/// Writes a label + value field clipped to `max_w`; returns cells used.
+pub fn Canvas.put_field(
+    mut c: Canvas,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    label: str,
+    value: str,
+    label_style: Style,
+    value_style: Style,
+) -> u64 {
+    let next_x: u64 = c.put_line(x, y, max_w, label, label_style)
+    if next_x < x + max_w {
+        c.put_line(next_x, y, max_w - (next_x - x), value, value_style)
+    } else {
+        next_x
+    }
+}
+
+/// Writes a single glyph at `(x, y)`.
+pub fn Canvas.put_glyph(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
+    c.set(x, y, cp, style)
+}
+
+/// Draws a rounded panel border at `r` with an optional title embedded in the top edge.
+pub fn Canvas.panel(mut c: Canvas, r: Rect, title: str) {
+    if r.w < 2u64 || r.h < 2u64 {
+        return
+    }
+    let right = r.x + r.w - 1u64
+    let bottom = r.y + r.h - 1u64
+    c.set(r.x, r.y, BOX_TL, .Border)
+    c.set(right, r.y, BOX_TR, .Border)
+    c.set(r.x, bottom, BOX_BL, .Border)
+    c.set(right, bottom, BOX_BR, .Border)
+    let x = r.x + 1u64
+    while x < right {
+        c.set(x, r.y, BOX_H, .Border)
+        c.set(x, bottom, BOX_H, .Border)
+        x = x + 1u64
+    }
+    let y = r.y + 1u64
+    while y < bottom {
+        c.set(r.x, y, BOX_V, .Border)
+        c.set(right, y, BOX_V, .Border)
+        y = y + 1u64
+    }
+    if title.len > 0u64 && r.w >= 6u64 {
+        let label = " ${title} "
+        let max_t = r.w - 4u64
+        let avail = max_t
+        if avail > 0u64 {
+            let _ = c.put_line(r.x + 2u64, r.y, avail, label, .Title)
+        }
+    }
+}
+
+/// Inner content rect of a panel.
+pub fn panel_inner(r: Rect) -> Rect {
+    if r.w < 2u64 || r.h < 2u64 {
+        return Rect { x: r.x, y: r.y, w: 0u64, h: 0u64 }
+    }
+    Rect { x: r.x + 1u64, y: r.y + 1u64, w: r.w - 2u64, h: r.h - 2u64 }
+}
+
+/// Splits `total` by integer percentages; the last bucket absorbs rounding remainder.
+pub fn split_percent(total: u64, p1: u64, p2: u64) -> (u64, u64, u64) {
+    let a = total * p1 / 100u64
+    let b = total * p2 / 100u64
+    let c = total - a - b
+    (a, b, c)
+}
+
+/// Plain text (no ANSI), one row per line terminated by `\n`.
+pub fn Canvas.to_plain(c: Canvas) -> str {
+    let out: str = ""
+    let y = 0u64
+    while y < c.rows {
+        let x = 0u64
+        while x < c.cols {
+            let cell = c.get(x, y)
+            out.push(std.text.from_scalar(cell.cp))
+            x = x + 1u64
+        }
+        out.push("\n")
+        y = y + 1u64
+    }
+    out
+}
+
+/// Full-frame ANSI output (no cursor positioning; the host prints `\x1b[H` before it).
+pub fn Canvas.to_ansi(c: Canvas, theme: Theme) -> str {
+    let out: str = ""
+    let y = 0u64
+    while y < c.rows {
+        let current: Style = .Normal
+        let x = 0u64
+        while x < c.cols {
+            let cell = c.get(x, y)
+            if cell.style != current {
+                if current != .Normal {
+                    out.push(RESET)
+                }
+                let sgr = theme.sgr(cell.style)
+                if sgr.len > 0u64 {
+                    out.push(sgr)
+                }
+                current = cell.style
+            }
+            out.push(std.text.from_scalar(cell.cp))
+            x = x + 1u64
+        }
+        if current != .Normal {
+            out.push(RESET)
+        }
+        out.push("\n")
+        y = y + 1u64
+    }
+    out
+}
+
+pub fn glyph_bullet_dot() -> u32 { BULLET_DOT }
+pub fn glyph_bullet_small() -> u32 { BULLET_SMALL }
+pub fn glyph_middle_dot() -> u32 { MIDDLE_DOT }
+pub fn glyph_em_dash() -> u32 { EM_DASH }
+pub fn glyph_ellipsis() -> u32 { ELLIPSIS }
+pub fn glyph_arrow_right() -> u32 { ARROW_RIGHT }

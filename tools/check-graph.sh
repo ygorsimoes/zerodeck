@@ -414,9 +414,10 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "notify",
         "processes",
     },
-    "apps/cli": {"contracts"},
+    "apps/cli": {"contracts", "terminal"},
     "apps/controller": {
         "contracts",
+        "terminal",
         "selection",
         "trust",
         "trust_crypto",
@@ -501,6 +502,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "packages/runtime/plugins": {"contracts"},
     "packages/runtime/replay": {"contracts"},
     "packages/runtime/steam": {"contracts"},
+    "packages/terminal": set(),
     "packages/runtime/steam_bundle": {"contracts", "steam"},
     "packages/runtime/ws_session": {"contracts"},
 }
@@ -512,7 +514,7 @@ EXTRA_TEST_DEPS: dict[str, set[str]] = {
 CAP_CEILING: dict[str, set[str]] = {
     "apps/daemon": {"Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty"},
     "apps/cli": {"Stdio", "Env", "Fs", "Process", "Clock", "Tty"},
-    "apps/controller": {"Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random"},
+    "apps/controller": {"Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random", "Tty"},
     "apps/installer": {"Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net"},
     "apps/recover": {"Fs", "Stdio", "Env", "Process", "Clock"},
     "apps/release": {"Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler"},

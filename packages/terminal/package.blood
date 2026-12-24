@@ -1,0 +1,12 @@
+/// `terminal`: pure dashboard state machine, data models, key decoding and ANSI/text renderer.
+///
+/// This package MUST stay pure (`caps: []`): no terminal, filesystem, clock, process or network
+/// access. Hosts inject terminal size, keyboard/tick/resize events and loaded data (status,
+/// diagnostics, QAM, logs, plugin health); the package decides what to render and reload and
+/// produces deterministic frame text/ANSI strings. `test_caps: [.Fs]` is only for golden fixtures.
+Package {
+    name: "terminal"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+}

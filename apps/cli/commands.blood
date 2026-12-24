@@ -206,6 +206,7 @@ pub fn EnvDefaults.default() -> EnvDefaults {
 @derive(Eq)
 pub struct GlobalFlags {
     pub json: bool,
+    pub json_before: bool,
     pub quiet: bool,
     pub no_color: bool,
     pub check: bool,
@@ -218,6 +219,7 @@ pub struct GlobalFlags {
 pub fn GlobalFlags.from_defaults(defaults: EnvDefaults) -> GlobalFlags {
     GlobalFlags {
         json: false,
+        json_before: false,
         quiet: false,
         no_color: false,
         check: false,

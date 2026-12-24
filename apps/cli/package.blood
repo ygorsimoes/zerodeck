@@ -1,7 +1,13 @@
+/// `cli`: public `zerodeck` executable.
+///
+/// `Process` is required only for fixed-argv delegation to the controller (`zerodeckctl`),
+/// the pinned installer (`zerodeck-install`) and systemd (`systemctl`); `Env` resolves the
+/// documented environment defaults (`ZERODECK_*`, `UNPRIVILEGED_PATH`, `HOME`/`XDG_STATE_HOME`);
+/// `Fs` is used for local install-report reads and installer presence checks. No `Net`/`ffi`.
 Package {
     name: "cli"
     version: "0.1.7"
     entry: "zerodeck_cli.main"
     caps: [.Stdio, .Env, .Fs, .Process]
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Env, .Process, .Stdio]
 }

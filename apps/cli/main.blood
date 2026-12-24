@@ -1,8 +1,7 @@
-/// `zerodeck` entry point — contract-only phase (block 09a).
+/// `zerodeck` entry point.
 ///
-/// Serves `--help`, `help [SUBCOMMAND]` and `--version` (reading `VERSION` from disk).
-/// Every other command parses through `zerodeck_cli.parse_with_env` and exits `2` with "not wired yet"
-/// until block 09b attaches the controller executor.
+/// Serves `--help`, `help [SUBCOMMAND]` and `--version` (reading `VERSION` from disk) and
+/// delegates every other command through `zerodeck_cli.execute_command`.
 namespace zerodeck_cli
 
 fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -13,6 +12,30 @@ fn write_stdout_line(s: str) needs { std.sys.Stdio } {
         std.sys.Stdio.write_out(b.view_of())?
     } catch {
         std.sys.IoError { .. } => {}
+    }
+}
+
+fn emit_outcome(outcome: ExecOutcome) needs { std.sys.Stdio, std.sys.Process } {
+    if outcome.stdout.len > 0u64 {
+        try {
+            std.sys.Stdio.write_out(outcome.stdout)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    if outcome.stderr.len > 0u64 {
+        try {
+            std.sys.Stdio.write_err_bytes(outcome.stderr)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    match outcome.error_message {
+        .Some(message) => std.sys.Stdio.eprintln("zerodeck: ${message}"),
+        .None => {}
+    }
+    if outcome.exit_code != 0u8 {
+        std.sys.Process.exit(outcome.exit_code)
     }
 }
 
@@ -52,8 +75,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } 
             }
         }
         .Ok(cmd) => {
-            std.sys.Stdio.eprintln("zerodeck: ${cmd.name()}: not wired yet")
-            std.sys.Process.exit(exit_code_for(.NotWiredYet).code())
+            let paths: TargetPaths = load_target_paths()
+            let env: TargetEnv = load_target_env(paths)
+            let outcome: ExecOutcome = execute_command(cmd, paths, env)
+            emit_outcome(outcome)
         }
         .Err(err) => {
             std.sys.Stdio.eprintln(usage_error(err))

@@ -1,0 +1,314 @@
+/// Loopback tests for `gateway_http` (no external network, no TLS).
+///
+/// Covers `/healthz`, `/readyz` auth & payload parity, `/auth/token` headers, 404/405 closed
+/// routing, CORS & preflight for `https://steamloopback.host`, `Host` DNS-rebinding guard, path
+/// traversal rejection, pure Blood constant-time token comparison, log redaction, RFC 6455
+/// upgrade handshake, and a ping + close exchange driving `ws_session.Session` over `http.Duplex`.
+namespace gateway_http
+
+fn test_config() -> GatewayConfig {
+    GatewayConfig {
+        version: "1.2.3",
+        build_id: "build-abc",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "invocation-test",
+        auth_token: "super-secret-token-xyz",
+    }
+}
+
+fn body_as_str(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.bytes.to_str(b.view_of()) ?? "",
+        .Empty => "",
+        .SizedEmpty(_) => "",
+    }
+}
+
+test "healthz returns 200 ok json without auth token" {
+    provide { GatewayApp(test_config()) } {
+        let resp = http.call(.Get, "/healthz")
+        assert resp.status == 200u16
+        assert resp.content_type == "application/json"
+        assert body_as_str(resp) == r#"{"status":"ok"}"#
+    }
+}
+
+test "auth token returns configured token and capabilities without auth" {
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        let resp = http.call(.Get, "/auth/token", "Origin: https://steamloopback.host")
+        assert resp.status == 200u16
+        assert body_as_str(resp) == "super-secret-token-xyz"
+        assert resp.header(CAPABILITIES_HEADER) == .Some(CAPABILITIES_VALUE)
+        assert resp.header("Access-Control-Expose-Headers") == .Some(CAPABILITIES_HEADER)
+        assert resp.header("Access-Control-Allow-Origin") == .Some(STEAM_ORIGIN)
+        assert resp.header("Access-Control-Allow-Credentials") == .Some("true")
+    }
+}
+
+test "readyz enforces X-Decky-Auth or query auth and returns exact rust fields" {
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        // Missing token -> 403.
+        let unauth = http.call(.Get, "/readyz")
+        assert unauth.status == 403u16
+
+        // Wrong token -> 403.
+        let wrong_hdr = http.call(.Get, "/readyz", "X-Decky-Auth: wrong-token")
+        assert wrong_hdr.status == 403u16
+
+        let wrong_q = http.call(.Get, "/readyz?auth=wrong-token")
+        assert wrong_q.status == 403u16
+
+        // Valid X-Decky-Auth header -> 200 with exact readiness JSON.
+        let ok_hdr = http.call(.Get, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert ok_hdr.status == 200u16
+        assert ok_hdr.content_type == "application/json"
+        let text = body_as_str(ok_hdr)
+        assert text == r#"{"version":"1.2.3","build_id":"build-abc","python_host_ready":true,"safe_mode":false,"invocation_id":"invocation-test"}"#
+        assert !text.contains("super-secret-token-xyz")
+
+        // Valid ?auth= query param -> 200.
+        let ok_q = http.call(.Get, "/readyz?auth=super-secret-token-xyz")
+        assert ok_q.status == 200u16
+        assert body_as_str(ok_q) == text
+
+        // HEAD /readyz is NOT exempt without a token.
+        let head_unauth = http.call(.Head, "/readyz")
+        assert head_unauth.status == 403u16
+        let head_auth = http.call(.Head, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert head_auth.status == 200u16
+    }
+}
+
+test "unknown routes close with 403/404 and wrong methods return 405" {
+    provide { GatewayApp(test_config()) } {
+        // Unauthenticated unknown route -> 403 (closed, matches Rust csrf_middleware).
+        let unauth_404 = http.call(.Get, "/does/not/exist")
+        assert unauth_404.status == 403u16
+
+        // Authenticated unknown route -> 404.
+        let auth_404 = http.call(.Get, "/does/not/exist", "X-Decky-Auth: super-secret-token-xyz")
+        assert auth_404.status == 404u16
+
+        // Wrong method on known routes -> 405 with Allow header.
+        let post_health = http.call(.Post, "/healthz")
+        assert post_health.status == 405u16
+        assert post_health.header("Allow") is .Some(_)
+
+        let post_ready = http.call(.Post, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert post_ready.status == 405u16
+        assert post_ready.header("Allow") is .Some(_)
+    }
+}
+
+test "CORS allows only steamloopback.host and handles OPTIONS preflight without token" {
+    provide { GatewayApp(test_config()) } {
+        // Allowed origin preflight -> 204 with CORS headers.
+        let ok_pre = http.call(
+            .Options,
+            "/readyz",
+            "Origin: https://steamloopback.host\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: X-Decky-Auth",
+        )
+        assert ok_pre.status == 204u16
+        assert ok_pre.header("Access-Control-Allow-Origin") == .Some(STEAM_ORIGIN)
+        assert ok_pre.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert ok_pre.header("Access-Control-Allow-Headers") is .Some(_)
+        assert ok_pre.header("Access-Control-Allow-Methods") is .Some(_)
+        assert ok_pre.header("Vary") == .Some("Origin")
+
+        // Disallowed origin preflight -> 204 with NO ACAO header.
+        let bad_pre = http.call(.Options, "/readyz", "Origin: https://evil.example")
+        assert bad_pre.status == 204u16
+        assert bad_pre.header("Access-Control-Allow-Origin") is .None
+
+        // Disallowed origin on GET /healthz -> no ACAO header.
+        let bad_get = http.call(.Get, "/healthz", "Origin: https://evil.example")
+        assert bad_get.status == 200u16
+        assert bad_get.header("Access-Control-Allow-Origin") is .None
+    }
+}
+
+test "host guard allows loopback hosts and rejects DNS rebinding" {
+    provide { GatewayApp(test_config()) } {
+        for good in ["127.0.0.1:1337", "127.0.0.1", "localhost:1337", "LOCALHOST:8080", "[::1]:1337", "[::1]"] {
+            let hdr = "Host: "
+            hdr.push(good)
+            let resp = http.call(.Get, "/healthz", hdr)
+            assert resp.status == 200u16
+        }
+        for bad in ["attacker.example:1337", "192.168.1.20:1337", "localhost.attacker.example", "127.0.0.1.nip.io"] {
+            let hdr = "Host: "
+            hdr.push(bad)
+            let resp = http.call(.Get, "/healthz", hdr)
+            assert resp.status == 403u16
+        }
+    }
+}
+
+test "traversal tokens are rejected with 403" {
+    provide { GatewayApp(test_config()) } {
+        for path in [
+            "/healthz/../auth/token",
+            "/readyz/%2e%2e/auth/token",
+            "/healthz/%2E%2e/x",
+            "/healthz/%5cfoo",
+            "/healthz/%00bad",
+        ] {
+            let resp = http.call(.Get, path)
+            assert resp.status == 403u16
+        }
+    }
+}
+
+test "tokens_match is exact and log redaction hides auth token" {
+    assert tokens_match("abc-123", "abc-123")
+    assert !tokens_match("abc-123", "abc-124")
+    assert !tokens_match("abc-123", "abc-1234")
+    assert !tokens_match("", "abc")
+    assert tokens_match("", "")
+
+    let redacted = redacted_target("/ws?foo=1&auth=super-secret-token-xyz&bar=2")
+    assert redacted == "/ws?foo=1&auth=[redacted]&bar=2"
+    assert !redacted.contains("super-secret-token-xyz")
+
+    let log_line = format_request_log(.Get, "/readyz?auth=super-secret-token-xyz", 200u16)
+    assert log_line == "GET /readyz?auth=[redacted] -> 200"
+    assert !log_line.contains("super-secret-token-xyz")
+}
+
+test "ws upgrade handshake validates RFC 6455 headers and auth via call_stream" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    provide { std.sys.Host, GatewayStreamApp(test_config()) } {
+        // Missing auth -> 403.
+        let unauth_req = http.TestReq.get("/ws")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let unauth_res = http.call_stream(unauth_req, http.Config {})
+        assert unauth_res.status == 403u16
+
+        // Invalid key -> 400.
+        let bad_key_req = http.TestReq.get("/ws?auth=super-secret-token-xyz")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "not-a-valid-key")
+        let bad_key_res = http.call_stream(bad_key_req, http.Config {})
+        assert bad_key_res.status == 400u16
+
+        // Valid upgrade with RFC 6455 §1.3 test vector -> 101 Switching Protocols.
+        let ok_req = http.TestReq.get("/ws?auth=super-secret-token-xyz")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let ok_res = http.call_stream(ok_req, http.Config {})
+        assert ok_res.status == 101u16
+        let saw_accept = false
+        for pair in ok_res.headers {
+            if eq_ascii_ci(pair.0, "sec-websocket-accept") {
+                assert pair.1 == expected_accept
+                saw_accept = true
+            }
+        }
+        assert saw_accept
+    }
+}
+
+test "ws duplex bridge handles ping and close handshake against ws_session" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move client_fd) }
+
+        let duplex = http.Duplex.from_fd(
+            http.ConnId { slot: 1u32, gen: 1u32 },
+            move server_fd,
+            std.bytes.Bytes.new(),
+        )
+        let session = ws_session.Session.new(ws_session.Config.default())
+        let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+        // Client sends masked Ping("hi").
+        let .Ok(ping_frame) = ws_session.encode_masked_frame(.Ping, true, mask, "hi") else {
+            duplex.close()
+            assert false
+            return
+        }
+        let sent_ping = (try std.sys.Net.send_vectored2(client_fd, ping_frame.view_of(), b"")) is .Ok(_)
+        assert sent_ping
+
+        let rx_buf = std.bytes.Bytes.new()
+        let (duplex2, ping_res) = pump_ws_step(move duplex, mut session, 1_000u64, mut rx_buf, DEFAULT_WS_READ_BYTES)
+        match ping_res {
+            .Progressed { events, write_status: .Sent } => {
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Ping { payload } => assert std.bytes.eq(payload.view_of(), "hi"),
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Verify server wrote unmasked Pong("hi") to the socket.
+        let client_rx = std.bytes.Bytes.new()
+        let got_pong: u64 = match (try std.sys.Net.recv_upto(client_fd, mut client_rx, 64u64)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        assert got_pong == 4u64
+        let pong_bytes = client_rx.view_of()
+        assert pong_bytes[0u64] == 0x8Au8
+        assert pong_bytes[1u64] == 2u8
+        assert std.bytes.eq(pong_bytes[2u64..4u64], "hi")
+
+        // Client sends masked Close(1000, "bye").
+        let close_payload = std.bytes.Bytes.new()
+        close_payload.push_u16_be(ws_session.CLOSE_NORMAL)
+        close_payload.push_str("bye")
+        let .Ok(close_frame) = ws_session.encode_masked_frame(.Close, true, mask, close_payload.view_of()) else {
+            duplex2.close()
+            assert false
+            return
+        }
+        let sent_close = (try std.sys.Net.send_vectored2(client_fd, close_frame.view_of(), b"")) is .Ok(_)
+        assert sent_close
+
+        let (duplex3, close_res) = pump_ws_step(move duplex2, mut session, 2_000u64, mut rx_buf, DEFAULT_WS_READ_BYTES)
+        duplex3.close()
+        match close_res {
+            .Closed { events } => {
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Close { code, reason } => {
+                        assert code == ws_session.CLOSE_NORMAL
+                        assert reason == "bye"
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert session.state() == .Closed
+
+        // Verify server echoed unmasked Close(1000, "bye").
+        let close_rx = std.bytes.Bytes.new()
+        let got_close: u64 = match (try std.sys.Net.recv_upto(client_fd, mut close_rx, 64u64)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        assert got_close == 7u64
+        let cbytes = close_rx.view_of()
+        assert cbytes[0u64] == 0x88u8
+        assert cbytes[1u64] == 5u8
+        assert cbytes[2u64] == 0x03u8
+        assert cbytes[3u64] == 0xE8u8
+        assert std.bytes.eq(cbytes[4u64..7u64], "bye")
+    }
+}

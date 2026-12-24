@@ -5,7 +5,12 @@
 #   1. Le cada package.blood e exige que o pacote declare `caps:` (sem caps => o teto e tudo).
 #   2. Confere a lista de raizes (apps/*) e o que cada uma pode conhecer.
 #   3. Confere que o grafo e aciclico (blood map ja falha em ciclo, mas o script nao confia nisso).
-#   4. Bloqueia `pkg/tls` e `std.crypto` em qualquer dependencia de producao (cripto nao auditada).
+#   4. Bloqueia `pkg/tls`, `pkg/jwt`, `pkg/bls` e `pkg/secp256k1` como dependencia direta em
+#      qualquer pacote de producao (cripto nao auditada).
+#      Excecao documentada: apenas `packages/runtime/gateway*` pode depender de `pkg/http`
+#      (para reaproveitar o parser HTTP/1.1 e evitar reimplementacao sujeita a smuggling).
+#      TLS nao e usado ali: nenhum arquivo `.blood` em `packages/runtime/gateway*` pode
+#      referenciar `http.Tls`, `tls.` ou `TlsTransport`.
 #   5. Reporta ffi/allow_ffi fora de packages/platform/* como erro.
 #
 # Uso: tools/check-graph.sh [workspace-root]
@@ -35,13 +40,29 @@ for f in "${pkgfiles[@]}"; do
   if ! grep -q '^ *caps:' "$f"; then
     fail "$dir ($name) nao declara caps: (sem caps o teto e tudo); declare caps: [] ou a lista exata"
   fi
-  # cripto nao auditada fora de producao
-  if grep -qE 'name: "(tls|http)"' "$f"; then
-    case "$name" in
-      http|tls) ;;
-      *) fail "$dir ($name) depende de $name: pkg/http usa pkg/tls e std.crypto nao auditados; use o provedor nativo" ;;
+  # cripto nao auditada bloqueada como dependencia direta em qualquer pacote
+  if bad_dep="$(grep -oE 'name: "(tls|tls\.io|jwt|bls|secp256k1)"' "$f" | head -1)"; then
+    if [ -n "$bad_dep" ]; then
+      fail "$dir ($name) depende diretamente de $bad_dep (cripto nao auditada; use o provedor nativo)"
+    fi
+  fi
+  # `pkg/http` so e permitido nos adaptadores `packages/runtime/gateway*`
+  if grep -qE 'name: "http"' "$f"; then
+    case "$dir" in
+      packages/runtime/gateway*) ;;
+      *) fail "$dir ($name) depende de http: pkg/http so e permitido em packages/runtime/gateway*" ;;
     esac
   fi
+  # dentro de `packages/runtime/gateway*`, e proibido referenciar TLS do pkg/http em codigo
+  case "$dir" in
+    packages/runtime/gateway*)
+      while IFS= read -r src; do
+        if grep -vE '^[[:space:]]*//' "$src" | grep -qE 'http\.Tls|tls\.|TlsTransport'; then
+          fail "$src referencia TLS nao auditado (http.Tls, tls. ou TlsTransport)"
+        fi
+      done < <(find "$dir" -maxdepth 2 -name '*.blood' ! -name 'package.blood' | sort)
+      ;;
+  esac
   # ffi so em packages/platform/*
   if grep -qE 'allow_ffi: true|ffi: Ffi' "$f"; then
     case "$dir" in

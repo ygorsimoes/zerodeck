@@ -1,0 +1,170 @@
+/// Minimal loopback HTTP/1.1 router and `http.App` adapter for the ZeroDeck daemon.
+///
+/// Routes in this slice:
+/// - `GET /healthz`    -> 200 `{"status":"ok"}` (no token required, matches Rust `handle_healthz`)
+/// - `GET /readyz`     -> 200 readiness JSON (requires `X-Decky-Auth` or `?auth=`)
+/// - `GET /auth/token` -> 200 token body + capability headers (no token required)
+/// - `OPTIONS *`       -> 204 CORS preflight for `https://steamloopback.host`
+/// - unmatched path    -> 404; wrong method -> 405 with `Allow`
+///
+/// Loopback HTTP only: outbound/inbound TLS will be provided by the native `tls_native` provider
+/// in a later block, never by `pkg/http`'s unaudited TLS layer.
+namespace gateway_http
+
+pub const ROUTE_HEALTHZ: u32 = 0u32
+pub const ROUTE_READYZ: u32 = 1u32
+pub const ROUTE_AUTH_TOKEN: u32 = 2u32
+pub const ROUTE_WS: u32 = 3u32
+
+/// Runtime configuration injected into the HTTP gateway.
+///
+/// `auth_token` is supplied by the caller; this adapter never generates or logs it.
+pub struct GatewayConfig {
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub safe_mode: bool,
+    pub invocation_id: str,
+    pub auth_token: str,
+}
+
+/// JSON payload returned by `GET /healthz` (matches `crates/zerodeck-server/src/routes/mod.rs`).
+@derive(std.Json, Eq)
+pub struct HealthPayload {
+    pub status: str,
+}
+
+/// JSON payload returned by `GET /readyz` (matches `handle_readyz` and `tests/readiness.rs`).
+@derive(std.Json, Eq)
+pub struct ReadinessPayload {
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub safe_mode: bool,
+    pub invocation_id: str,
+}
+
+/// Strict CORS policy restricted to `https://steamloopback.host`.
+pub fn steam_cors_config() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: [STEAM_ORIGIN],
+        allow_methods: "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+        allow_headers: "content-type, authorization, x-decky-auth",
+        allow_credentials: true,
+        max_age_secs: .None,
+    }
+}
+
+/// Registers the plain HTTP routes (`/healthz`, `/readyz`, `/auth/token`).
+pub fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+    b.add(.Get, "/readyz", ROUTE_READYZ)?
+    b.add(.Get, "/auth/token", ROUTE_AUTH_TOKEN)?
+}
+
+/// Builds the `200 OK` response for `GET /healthz`.
+pub fn healthz_response() -> http.Response {
+    http.Response.json<HealthPayload>(200u16, HealthPayload { status: "ok" })
+}
+
+/// Builds the `200 OK` response for `GET /readyz`.
+pub fn readyz_response(cfg: GatewayConfig) -> http.Response {
+    let payload = ReadinessPayload {
+        version: cfg.version.clone(),
+        build_id: cfg.build_id.clone(),
+        python_host_ready: cfg.python_host_ready,
+        safe_mode: cfg.safe_mode,
+        invocation_id: cfg.invocation_id.clone(),
+    }
+    http.Response.json<ReadinessPayload>(200u16, payload)
+}
+
+/// Builds the `200 OK` response for `GET /auth/token` with capability advertisement headers.
+pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
+    http.Response.text(200u16, cfg.auth_token.clone())
+        .with_added_header(CAPABILITIES_HEADER, CAPABILITIES_VALUE)
+        .with_added_header("Access-Control-Expose-Headers", CAPABILITIES_HEADER)
+}
+
+/// Handles one routed HTTP request against the minimal ZeroDeck route table.
+///
+/// Enforces path safety, loopback `Host` guard, strict CORS (including `OPTIONS` preflight),
+/// `404`/`405` closed defaults, and `X-Decky-Auth`/`?auth=` enforcement on `/readyz`.
+pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
+    let cors = steam_cors_config()
+    if has_unsafe_path_tokens(req.path()) {
+        let resp = http.Response.text(403u16, "Forbidden")
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    if req.header("Host") is .Some(host) {
+        if !is_loopback_host(host) {
+            let resp = http.Response.text(403u16, "Forbidden")
+            req.apply_cors(mut resp, cors)
+            return resp
+        }
+    }
+    if req.cors_preflight(cors.clone()) is .Some(preflight) {
+        return preflight
+    }
+    if req.method() is .Options {
+        let resp = http.Response.no_content()
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    if http.unmatched_response(req) is .Some(unmatched) {
+        // Mirror Rust `csrf_middleware`: unauthenticated requests to unknown routes return 403
+        // unless exempted; authenticated unknown routes return 404; wrong method returns 405.
+        let resp = if unmatched.status == 404u16 && authorize_request(req, cfg.auth_token, false) != .Allow {
+            http.Response.text(403u16, "Forbidden")
+        } else {
+            unmatched
+        }
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    let resp = match req.route_id {
+        ROUTE_HEALTHZ => healthz_response(),
+        ROUTE_AUTH_TOKEN => auth_token_response(cfg),
+        ROUTE_READYZ => {
+            if authorize_request(req, cfg.auth_token, true) != .Allow {
+                http.Response.text(403u16, "Forbidden")
+            } else {
+                readyz_response(cfg)
+            }
+        }
+        _ => http.Response.status(404u16),
+    }
+    req.apply_cors(mut resp, cors)
+    resp
+}
+
+/// `http.App` layer backed by `GatewayConfig`.
+pub layer GatewayApp(cfg: GatewayConfig): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_http_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request(cfg, mut req)
+    }
+}
+
+/// Listens on `127.0.0.1:port` and serves the minimal loopback HTTP gateway.
+pub fn serve_gateway(port: u16, cfg: GatewayConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { GatewayApp(cfg) } {
+        http.serve(port)?
+    }
+}
+
+/// Listens on `options.addr:port` with a caller-supplied shutdown callback.
+pub fn serve_gateway_with(
+    port: u16,
+    cfg: GatewayConfig,
+    options: http.ServeOptions,
+    on_tick: |u64| -> http.TickAction,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { GatewayApp(cfg) } {
+        http.serve_with(port, options, on_tick)?
+    }
+}

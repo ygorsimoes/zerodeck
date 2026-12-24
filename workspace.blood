@@ -2,4 +2,12 @@
 Workspace {
     toolchain: "0.0.22"
     members: ["apps/*", "packages/**"]
+    grants: [
+        // Exists only because pkg/http declares schedule; gateway must not call tls.
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        // Exists only because pkg/http declares tls; gateway must not call tls.
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        // Exists only because pkg/http declares tls.io; gateway must not call tls.
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

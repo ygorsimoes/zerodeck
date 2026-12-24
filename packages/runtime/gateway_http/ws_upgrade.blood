@@ -1,0 +1,258 @@
+/// RFC 6455 WebSocket upgrade handshake and `http.Duplex` <-> `ws_session.Session` bridge.
+///
+/// Validates `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, and
+/// `Sec-WebSocket-Key` (deriving `Sec-WebSocket-Accept` with `http.websocket_accept_key`), writes
+/// the `101 Switching Protocols` response, and pumps raw socket bytes through the pure
+/// `ws_session.Session` state machine.
+///
+/// Note on `http.StreamApp.on_upgrade_detach`: `pkg/http` invokes `on_upgrade_detach`
+/// synchronously on the reactor thread with a non-blocking `DetachedConn` -> `http.Duplex`.
+/// This slice exposes single-step non-blocking `pump_ws_step` for Poller-driven loops and
+/// loopback tests; `GatewayStreamApp.on_upgrade_detach` drains any pipelined bytes immediately
+/// and cleanly closes the detached connection without blocking the reactor thread.
+namespace gateway_http
+
+pub const WS_VERSION: str = "13"
+pub const DEFAULT_WS_READ_BYTES: u64 = 16u64 * 1024u64
+
+/// True when comma-separated HTTP header `value` contains `token` (ASCII case-insensitive).
+pub fn header_has_token(value: str, token: str) -> bool {
+    let n = value.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || value.byte(i) == 44u8 {
+            let lo = start
+            let hi = i
+            while lo < hi && (value.byte(lo) == 32u8 || value.byte(lo) == 9u8) {
+                lo = lo + 1u64
+            }
+            while hi > lo && (value.byte(hi - 1u64) == 32u8 || value.byte(hi - 1u64) == 9u8) {
+                hi = hi - 1u64
+            }
+            if eq_ascii_ci(value[lo..hi], token) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Validates RFC 6455 §4.1 upgrade request headers and returns the derived
+/// `Sec-WebSocket-Accept` value on success.
+pub fn validate_ws_upgrade_headers(req: http.Request) -> Result<str, str> {
+    let .Some(upgrade) = req.header("Upgrade") else {
+        return .Err("missing Upgrade header")
+    }
+    if !header_has_token(upgrade, "websocket") {
+        return .Err("Upgrade header must contain websocket")
+    }
+    let .Some(connection) = req.header("Connection") else {
+        return .Err("missing Connection header")
+    }
+    if !header_has_token(connection, "upgrade") {
+        return .Err("Connection header must contain Upgrade")
+    }
+    let .Some(version) = req.header("Sec-WebSocket-Version") else {
+        return .Err("missing Sec-WebSocket-Version header")
+    }
+    if version != WS_VERSION {
+        return .Err("unsupported Sec-WebSocket-Version")
+    }
+    let .Some(key) = req.header("Sec-WebSocket-Key") else {
+        return .Err("missing Sec-WebSocket-Key header")
+    }
+    let accept = http.websocket_accept_key(key)
+    if accept.len() == 0u64 {
+        return .Err("invalid Sec-WebSocket-Key")
+    }
+    .Ok(accept)
+}
+
+/// Appends the canonical HTTP/1.1 `101 Switching Protocols` response head into `tx`.
+pub fn write_ws_101_response(mut tx: std.bytes.Bytes, accept_key: str) {
+    tx.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    tx.push_str("Upgrade: websocket\r\n")
+    tx.push_str("Connection: Upgrade\r\n")
+    tx.push_str("Sec-WebSocket-Accept: ")
+    tx.push_str(accept_key)
+    tx.push_str("\r\n\r\n")
+}
+
+/// Outcome of writing outbound frame bytes into a non-blocking `http.Duplex`.
+pub enum WsWriteStatus {
+    Sent,
+    Blocked,
+    Closed,
+    Failed { error: http.DuplexError },
+}
+
+/// Writes `data` to `d` and flushes it, handling partial non-blocking writes.
+pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+    let cur = move d
+    let off: u64 = 0u64
+    while off < data.len() {
+        let (next, flow) = http.Duplex.write(move cur, data[off..data.len()])
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 {
+                    return (move cur, .Blocked)
+                }
+                off = off + n
+            }
+            .Blocked => return (move cur, .Blocked),
+            .Ended => return (move cur, .Closed),
+            .Failed { error } => return (move cur, .Failed { error }),
+        }
+    }
+    let (next, flushed) = http.Duplex.flush(move cur)
+    cur = move next
+    match flushed {
+        .Done => (move cur, .Sent),
+        .Pending => (move cur, .Blocked),
+        .Failed { .. } => (move cur, .Closed),
+    }
+}
+
+/// Writes a batch of encoded RFC 6455 frames sequentially to `d`.
+pub fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+    let cur = move d
+    for frame in frames {
+        let (next, status) = write_all_duplex(move cur, frame.view_of())
+        cur = move next
+        match status {
+            .Sent => {}
+            other => return (move cur, move other),
+        }
+    }
+    (move cur, .Sent)
+}
+
+/// Outcome of one non-blocking `pump_ws_step` turn.
+pub enum WsPumpResult {
+    /// Bytes were read and/or actions processed; session remains open (or awaiting close echo).
+    Progressed { events: Vec<ws_session.Event>, write_status: WsWriteStatus },
+    /// Socket would block (`EAGAIN`); wait for `.Readable` and call again.
+    Blocked { events: Vec<ws_session.Event>, write_status: WsWriteStatus },
+    /// Peer reached EOF or session completed close handshake.
+    Closed { events: Vec<ws_session.Event> },
+    /// Underlying socket error.
+    Failed { error: http.DuplexError },
+}
+
+/// Executes one non-blocking I/O turn bridging `http.Duplex` and `ws_session.Session`:
+/// reads up to `max_read` raw bytes, feeds them into `session.feed`, evaluates `session.poll`,
+/// and writes all immediate outbound frames (pong, close echo, ping, close-idle) to `d`.
+pub fn pump_ws_step(
+    move d: http.Duplex,
+    mut session: ws_session.Session,
+    now_ns: u64,
+    mut rx_buf: std.bytes.Bytes,
+    max_read: u64,
+) -> (http.Duplex, WsPumpResult) needs { std.sys.Net } {
+    rx_buf.clear()
+    let (cur, rflow) = http.Duplex.read(move d, mut rx_buf, max_read)
+    let events = Vec.new<ws_session.Event>()
+    let outbound = Vec.new<Vec<u8>>()
+    let eof: bool = false
+    let blocked: bool = false
+
+    match rflow {
+        .Moved { n } => {
+            if n > 0u64 {
+                let outcome = session.feed(now_ns, rx_buf.view_of())
+                for ev in move outcome.events {
+                    events.push(move ev)
+                }
+                for raw in move outcome.outbound {
+                    outbound.push(move raw)
+                }
+            }
+        }
+        .Blocked => { blocked = true }
+        .Ended => { eof = true }
+        .Failed { error } => return (move cur, .Failed { error }),
+    }
+
+    let actions = session.poll(now_ns)
+    for act in move actions {
+        match move act {
+            .SendPing { frame } => outbound.push(move frame),
+            .CloseIdle { frame, .. } => outbound.push(move frame),
+            .ExpireAwaiting { .. } => {}
+        }
+    }
+
+    let (cur2, wstatus) = write_frames_duplex(move cur, outbound)
+    if eof || session.state() == .Closed {
+        return (move cur2, .Closed { events: move events })
+    }
+    if blocked {
+        return (move cur2, .Blocked { events: move events, write_status: move wstatus })
+    }
+    (move cur2, .Progressed { events: move events, write_status: move wstatus })
+}
+
+/// Registers both plain HTTP routes and the `GET /ws` upgrade route.
+pub fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_http_routes(mut b)?
+    b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
+}
+
+/// `http.StreamApp` layer serving `/healthz`, `/readyz`, `/auth/token`, and `GET /ws`.
+///
+/// The `/ws` route validates auth (`X-Decky-Auth` or `?auth=`) and RFC 6455 headers before
+/// returning `StreamAction.UpgradeDetach` with a `101 Switching Protocols` response.
+pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.Net, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_stream_routes(mut b)?
+    }
+
+    fn check_head(_req: http.Request) -> http.HeadVerdict {
+        .Proceed
+    }
+
+    fn handle(
+        _id: http.ConnId,
+        mut req: http.Request,
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
+        if req.route_id == ROUTE_WS {
+            if authorize_request(req, cfg.auth_token, true) != .Allow {
+                http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
+                return .Respond
+            }
+            match validate_ws_upgrade_headers(req) {
+                .Err(reason) => {
+                    http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
+                    return .Respond
+                }
+                .Ok(accept) => {
+                    write_ws_101_response(mut tx, accept)
+                    return .UpgradeDetach
+                }
+            }
+        }
+        let resp = handle_http_request(cfg, mut req)
+        http.write_response(mut tx, move resp, date, close, mode)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        let duplex = http.Duplex.from_detached(move detached)
+        let session = ws_session.Session.new(ws_session.Config.default())
+        let now_ns: u64 = std.sys.Clock.now()
+        let rx_buf = std.bytes.Bytes.new()
+        // Drain any already-buffered pipelined WebSocket bytes without blocking the reactor thread.
+        let (done_duplex, _res) = pump_ws_step(move duplex, mut session, now_ns, mut rx_buf, DEFAULT_WS_READ_BYTES)
+        done_duplex.close()
+    }
+}

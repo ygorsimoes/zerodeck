@@ -1,4 +1,4 @@
-/// `zerodeckctl` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeckctl` — bootstrap placeholder until the controller executor is wired.
 namespace controller
 
 pub fn main() needs { std.sys.Stdio } {

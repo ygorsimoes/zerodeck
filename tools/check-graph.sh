@@ -108,7 +108,7 @@ for f in "${pkgfiles[@]}"; do
   done < <(grep 'allow_ffi: true' "$f" || true)
 done
 
-# raizes: exatamente as seis apps e os dois auxiliares
+# raizes: exatamente as sete apps
 for app in daemon cli controller installer recover release signer; do
   [ -f "apps/$app/package.blood" ] || fail "app ausente: apps/$app/package.blood"
 done

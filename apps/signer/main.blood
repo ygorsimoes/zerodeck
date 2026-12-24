@@ -1,4 +1,4 @@
-/// `zerodeck-sign` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeck-sign` — bootstrap placeholder until the offline release signer lands.
 namespace signer
 
 pub fn main() needs { std.sys.Stdio } {

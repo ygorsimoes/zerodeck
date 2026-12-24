@@ -1,0 +1,813 @@
+/// End-to-end vertical-slice tests for `zerodeckd`: real loopback TCP/HTTP/WebSocket clients,
+/// real Python `ci-echo` worker over `spawn_c --fd`, replay scenario ID 41, and SIGTERM shutdown.
+namespace daemon
+
+priv const IT_AUTH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const CI_ECHO_SOURCE: str = "class Plugin:\n    async def echo(self, value):\n        return {\"plugin\": \"CI Echo\", \"value\": value}\n"
+priv const WS_MASK: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+priv linear struct TestClient {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+}
+
+priv fn TestClient.close(move c: TestClient) needs { std.sys.Net } {
+    let TestClient { fd, rx: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn open_client(port: u16) -> TestClient needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    match (try std.sys.Net.set_nonblocking(fd, true)) {
+        .Ok(_) => TestClient { fd, rx: std.bytes.Bytes.new() },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn TestClient.send_nb(mut c: TestClient, data: [u8]) -> bool needs { std.sys.Net } {
+    let off = 0u64
+    while off < data.len() {
+        match (try std.sys.Net.send_vectored2(c.fd, data[off..data.len()], b"")) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn TestClient.recv_available(mut c: TestClient, max_bytes: u64) -> u64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, max_bytes)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn TestClient.send_ws_text(mut c: TestClient, text: str) -> bool needs { std.sys.Net } {
+    let .Ok(frame) = ws_session.encode_masked_frame(.Text, true, WS_MASK, text) else {
+        return false
+    }
+    c.send_nb(frame.view_of())
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    try {
+        std.bytes.to_str(data)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+/// Parses the next unmasked server text frame, consuming control frames it skips.
+priv fn TestClient.next_text_frame(mut c: TestClient) -> Option<str> {
+    loop {
+        let n = c.rx.len()
+        if n < 2u64 {
+            return .None
+        }
+        let b0 = c.rx.view_of()[0u64]
+        let b1 = c.rx.view_of()[1u64]
+        let op = b0 & 15u8
+        if (b1 & 128u8) != 0u8 {
+            return .None
+        }
+        let len7 = (b1 & 127u8).to_u64()
+        if len7 == 127u64 {
+            return .None
+        }
+        let header_len: u64 = if len7 == 126u64 { 4u64 } else { 2u64 }
+        let payload_len: u64 = if len7 == 126u64 {
+            if n < 4u64 {
+                return .None
+            }
+            let v = c.rx.view_of()
+            (v[2u64].to_u64() << 8u64) | v[3u64].to_u64()
+        } else {
+            len7
+        }
+        if n < header_len + payload_len {
+            return .None
+        }
+        if op == 1u8 {
+            let text = bytes_to_str(c.rx.view_range(header_len, header_len + payload_len))
+            c.rx.consume(header_len + payload_len)
+            return .Some(text)
+        }
+        c.rx.consume(header_len + payload_len)
+        if op == 8u8 {
+            return .None
+        }
+    }
+}
+
+priv fn make_upgrade_request(path_and_query: str, extra_headers: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path_and_query)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    b.push_str(extra_headers)
+    b.push_str("\r\n")
+    b
+}
+
+priv fn bytes_to_str_or_empty(text: str) -> str {
+    text.clone()
+}
+
+priv fn parse_json_or_null(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn json_i64(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn json_error_name(v: std.json.Value) -> str {
+    match v.get_view("error") {
+        .Some(ev) => json_str(ev.clone(), "name"),
+        .None => "",
+    }
+}
+
+priv fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
+    let plugins_dir = "${root}/plugins"
+    DaemonConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir,
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: "integration-test",
+        invocation_id: "it-invocation",
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+    }
+}
+
+priv fn write_ci_echo(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plugins = "${root}/plugins"
+    let plugin_dir = "${plugins}/ci-echo"
+    std.sys.Fs.create_dir(plugins)?
+    std.sys.Fs.create_dir(plugin_dir)?
+    std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(CI_ECHO_SOURCE))?
+    plugin_dir
+}
+
+priv fn test_gateway_config() -> gateway_http.GatewayConfig {
+    gateway_http.GatewayConfig {
+        version: "0.1.7",
+        build_id: "integration-test",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "it-invocation",
+        auth_token: IT_AUTH,
+    }
+}
+
+priv fn test_server_config() -> gateway_http.GatewayServerConfig {
+    gateway_http.GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        max_conns: 16u64,
+        drain_ms: 12000u64,
+        tick_ms: 5u64,
+    }
+}
+
+/// Pumps the real HTTP reactor, WS loop, coordinator, and (optionally) Python workers.
+priv fn pump_daemon(
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    turns: u64,
+    drain_workers: bool,
+) needs {
+    gateway_http.PluginAssetLoader,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+} {
+    let t = 0u64
+    while t < turns {
+        let _ = match (try server.step()) {
+            .Ok(k) => k,
+            .Err(_) => false,
+        }
+        let now_ns = std.sys.Clock.now()
+        let _ = queue.drain_into(mut ws_loop, now_ns)
+        let ws_wait: Option<u64> = if ws_loop.active_count() > 0u64 || coord.pending.len() > 0u64 {
+            .Some(1_000_000u64)
+        } else {
+            .Some(0u64)
+        }
+        match (try ws_loop.step_at(now_ns, ws_wait)) {
+            .Ok(report) => {
+                for closed in report.closed {
+                    coord.on_disconnect(closed.token.raw)
+                }
+                for ev in report.events {
+                    if ev.event is .Message { text } {
+                        process_ws_message(mut ws_loop, mut workers, mut coord, now_ns, ev.token, text)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        if drain_workers {
+            poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+        }
+        t = t + 1u64
+    }
+}
+
+/// Sends `text` and pumps `spin` turns, returning all WS text frames received by `client`.
+priv fn roundtrip_ws(
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut client: TestClient,
+    text: str,
+    spins: u64,
+) -> Vec<str> needs {
+    gateway_http.PluginAssetLoader,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+} {
+    let _ = client.send_ws_text(text)
+    let received = Vec.new<str>()
+    let i = 0u64
+    while i < spins {
+        let _ = client.recv_available(65536u64)
+        let frame = client.next_text_frame()
+        if frame is .Some(text_out) {
+            received.push(text_out)
+        }
+        pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+        i = i + 1u64
+    }
+    let _ = client.recv_available(65536u64)
+    loop {
+        match client.next_text_frame() {
+            .Some(text_out) => received.push(text_out),
+            .None => break,
+        }
+    }
+    received
+}
+
+priv fn upgrade_ws(
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut client: TestClient,
+    path_and_query: str,
+    extra_headers: str,
+    drain_workers: bool,
+) -> str needs {
+    gateway_http.PluginAssetLoader,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+} {
+    let req = make_upgrade_request(path_and_query, extra_headers)
+    let _ = client.send_nb(req.view_of())
+    let spins = 0u64
+    while spins < 40u64 {
+        pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, drain_workers)
+        let _ = client.recv_available(65536u64)
+        if find_header_end(client.rx.view_of()) is .Some(_) {
+            break
+        }
+        spins = spins + 1u64
+    }
+    match find_header_end(client.rx.view_of()) {
+        .Some(end) => {
+            let text = bytes_to_str(client.rx.view_range(0u64, end))
+            client.rx.consume(end)
+            text
+        }
+        .None => "",
+    }
+}
+
+priv fn open_test_server(
+    queue: gateway_http.WsDetachQueue,
+) -> Option<gateway_http.GatewayServer> needs {
+    gateway_http.PluginAssetLoader,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} {
+    let opened: Option<gateway_http.GatewayServer> = try {
+        let s = gateway_http.GatewayServer.open(test_server_config(), test_gateway_config(), queue)?
+        .Some(move s)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        _ => .None,
+    }
+    opened
+}
+
+test "daemon HTTP routes, auth token, readiness and plugin asset with real loopback client" {
+    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let _ = write_ci_echo(root)?
+        let cfg = integration_config(root)
+        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            defer stop_all_workers(move workers)
+            let coord = CallCoordinator.new()
+            let .Some(server) = move open_test_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+
+            // /healthz: no auth, exact JSON body.
+            let h = open_client(port)?
+            defer h.close()
+            let req_health = std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert h.send_nb(req_health.view_of())
+            let spins = 0u64
+            while spins < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = h.recv_available(65536u64)
+                if bytes_to_str(h.rx.view_of()).contains(r#"{"status":"ok"}"#) {
+                    break
+                }
+                spins = spins + 1u64
+            }
+            let health_text = bytes_to_str(h.rx.view_of())
+            assert health_text.contains("200 OK")
+            assert health_text.contains(r#"{"status":"ok"}"#)
+
+            // /auth/token: 200 with the ephemeral token and capability headers.
+            let t = open_client(port)?
+            defer t.close()
+            let req_token = std.bytes.of_str("GET /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert t.send_nb(req_token.view_of())
+            let spins2 = 0u64
+            while spins2 < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = t.recv_available(65536u64)
+                if bytes_to_str(t.rx.view_of()).contains(IT_AUTH) {
+                    break
+                }
+                spins2 = spins2 + 1u64
+            }
+            let token_text = bytes_to_str(t.rx.view_of())
+            assert token_text.contains("200 OK")
+            assert token_text.contains(IT_AUTH)
+            assert token_text.contains("x-zerodeck-capabilities")
+
+            // /readyz: 403 without token, 200 with X-Decky-Auth and readiness payload.
+            let r1 = open_client(port)?
+            defer r1.close()
+            let req_ready_denied = std.bytes.of_str("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert r1.send_nb(req_ready_denied.view_of())
+            let spins3 = 0u64
+            while spins3 < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = r1.recv_available(65536u64)
+                if bytes_to_str(r1.rx.view_of()).contains("403") {
+                    break
+                }
+                spins3 = spins3 + 1u64
+            }
+            assert bytes_to_str(r1.rx.view_of()).contains("403")
+
+            let r2 = open_client(port)?
+            defer r2.close()
+            let req_ready = std.bytes.of_str("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Decky-Auth: ${IT_AUTH}\r\nConnection: close\r\n\r\n")
+            assert r2.send_nb(req_ready.view_of())
+            let spins4 = 0u64
+            while spins4 < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = r2.recv_available(65536u64)
+                if bytes_to_str(r2.rx.view_of()).contains("python_host_ready") {
+                    break
+                }
+                spins4 = spins4 + 1u64
+            }
+            let ready_text = bytes_to_str(r2.rx.view_of())
+            assert ready_text.contains("200 OK")
+            assert ready_text.contains("\"version\":\"0.1.7\"")
+            assert ready_text.contains("\"python_host_ready\":true")
+            assert ready_text.contains("\"invocation_id\":\"it-invocation\"")
+
+            // /plugins/{name}/*path served through SafePath from the plugin dir.
+            let p = open_client(port)?
+            defer p.close()
+            let req_asset = std.bytes.of_str("GET /plugins/ci-echo/main.py HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert p.send_nb(req_asset.view_of())
+            let spins5 = 0u64
+            while spins5 < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = p.recv_available(65536u64)
+                if bytes_to_str(p.rx.view_of()).contains("class Plugin") {
+                    break
+                }
+                spins5 = spins5 + 1u64
+            }
+            let asset_text = bytes_to_str(p.rx.view_of())
+            assert asset_text.contains("200 OK")
+            assert asset_text.contains("text/plain")
+            assert asset_text.contains("class Plugin")
+
+            // /plugins traversal stays jailed (404/403, never leaks secret.txt).
+            let tr = open_client(port)?
+            defer tr.close()
+            let req_traversal = std.bytes.of_str("GET /plugins/ci-echo/../secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert tr.send_nb(req_traversal.view_of())
+            let spins6 = 0u64
+            while spins6 < 40u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = tr.recv_available(65536u64)
+                if bytes_to_str(tr.rx.view_of()).contains("HTTP/1.1") {
+                    break
+                }
+                spins6 = spins6 + 1u64
+            }
+            assert !bytes_to_str(tr.rx.view_of()).contains("class Plugin")
+        }
+    }
+}
+
+test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo worker" {
+    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-ws")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugin_dir = write_ci_echo(root)?
+        let cfg = integration_config(root)
+        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            let plugin = DiscoveredPlugin {
+                name: "ci-echo",
+                dir: plugin_dir,
+                entrypoint: "${plugin_dir}/main.py",
+                version: .None,
+                api_version: 1i64,
+                passive: false,
+                root_flag: false,
+            }
+            let spawned = spawn_plugin_worker(cfg, plugin, 1u64)
+            let w = match spawned {
+                .Ok(worker) => worker,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            workers.push_linear(move w)
+            defer stop_all_workers(move workers)
+            let coord = CallCoordinator.new()
+            let .Some(server) = move open_test_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+
+            // 1) Missing auth and wrong auth are rejected before the upgrade on the real socket.
+            let unauth = open_client(port)?
+            defer unauth.close()
+            let req_unauth = std.bytes.of_str("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            assert unauth.send_nb(req_unauth.view_of())
+            let spins = 0u64
+            while spins < 30u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = unauth.recv_available(65536u64)
+                if bytes_to_str(unauth.rx.view_of()).contains("HTTP/1.1") {
+                    break
+                }
+                spins = spins + 1u64
+            }
+            assert bytes_to_str(unauth.rx.view_of()).contains("403")
+
+            let wrong = open_client(port)?
+            defer wrong.close()
+            let req_wrong = make_upgrade_request("/ws?auth=wrong-token", "")
+            assert wrong.send_nb(req_wrong.view_of())
+            let spins_bad = 0u64
+            while spins_bad < 30u64 {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                let _ = wrong.recv_available(65536u64)
+                if bytes_to_str(wrong.rx.view_of()).contains("HTTP/1.1") {
+                    break
+                }
+                spins_bad = spins_bad + 1u64
+            }
+            assert bytes_to_str(wrong.rx.view_of()).contains("403")
+
+            // 2) Valid ?auth= + session upgrades with RFC 6455 accept.
+            let client = open_client(port)?
+            defer client.close()
+            let head = upgrade_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "/ws?auth=${IT_AUTH}&session=it-session", "", true)
+            assert head.starts_with("HTTP/1.1 101 ")
+            assert head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+            // 3) X-Decky-Auth header also authenticates a second real connection.
+            let client2 = open_client(port)?
+            defer client2.close()
+            let head2 = upgrade_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client2, "/ws", "X-Decky-Auth: ${IT_AUTH}\r\n", true)
+            assert head2.starts_with("HTTP/1.1 101 ")
+
+            // 4) utilities/ping -> type 1 envelope with result "pong".
+            let ping = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":1,\"route\":\"utilities/ping\",\"args\":[]}", 25u64)
+            assert ping.len() >= 1u64
+            let ping_v = parse_json_or_null(ping[0u64])
+            assert json_i64(ping_v.clone(), "type") == 1i64
+            assert json_i64(ping_v.clone(), "id") == 1i64
+            assert json_str(ping_v, "result") == "pong"
+
+            // 5) zerodeck/health reports the live worker.
+            let health = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":2,\"route\":\"zerodeck/health\",\"args\":[]}", 25u64)
+            assert health.len() >= 1u64
+            let health_v = parse_json_or_null(health[0u64])
+            assert json_i64(health_v.clone(), "type") == 1i64
+            assert health[0u64].contains("ci-echo")
+            assert health[0u64].contains("\"state\":\"running\"")
+
+            // 6) loader/get_plugins lists the worker.
+            let plugins = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":3,\"route\":\"loader/get_plugins\",\"args\":[]}", 25u64)
+            assert plugins.len() >= 1u64
+            assert plugins[0u64].contains("ci-echo")
+            assert plugins[0u64].contains("\"loadable\":true")
+
+            // 7) loader/call_plugin_method forwards to the real Python worker and returns its result.
+            let call = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":4,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"hello\"]}", 60u64)
+            assert call.len() >= 1u64
+            let call_v = parse_json_or_null(call[0u64])
+            assert json_i64(call_v.clone(), "type") == 1i64
+            assert json_i64(call_v.clone(), "id") == 4i64
+            assert call[0u64].contains("CI Echo")
+            assert call[0u64].contains("hello")
+
+            // 8) ACK is accepted (no response emitted).
+            let ack = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":3,\"id\":4}", 5u64)
+            assert ack.len() == 0u64
+
+            // 9) Unknown route fails closed with error envelope type -1 and RouteNotFoundError.
+            let unknown = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":5,\"route\":\"nope/route\",\"args\":[]}", 25u64)
+            assert unknown.len() >= 1u64
+            let unknown_v = parse_json_or_null(unknown[0u64])
+            assert json_i64(unknown_v.clone(), "type") == -1i64
+            assert json_error_name(unknown_v) == "RouteNotFoundError"
+
+            // 10) Known but unimplemented route returns wire BackendError, never panic.
+            let unimpl = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":6,\"route\":\"loader/get_settings\",\"args\":[]}", 25u64)
+            assert unimpl.len() >= 1u64
+            let unimpl_v = parse_json_or_null(unimpl[0u64])
+            assert json_i64(unimpl_v.clone(), "type") == -1i64
+            assert json_error_name(unimpl_v) == "BackendError"
+        }
+    }
+}
+
+test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC indeterminate" {
+    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-id41")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugin_dir = write_ci_echo(root)?
+        let cfg = integration_config(root)
+        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            let plugin = DiscoveredPlugin {
+                name: "ci-echo",
+                dir: plugin_dir,
+                entrypoint: "${plugin_dir}/main.py",
+                version: .None,
+                api_version: 1i64,
+                passive: false,
+                root_flag: false,
+            }
+            let spawned = spawn_plugin_worker(cfg, plugin, 1u64)
+            let w = match spawned {
+                .Ok(worker) => worker,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            workers.push_linear(move w)
+            defer stop_all_workers(move workers)
+            // Single execution permit: the mutation is admitted while call 1 owns the permit,
+            // so it stays InFlight with has_permit=false when the connection drops.
+            let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+            let .Some(server) = move open_test_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+
+            // Connection 1 first holds the only permit, then admits mutation id 41.
+            let c1 = open_client(port)?
+            let head1 = upgrade_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut c1, "/ws?auth=${IT_AUTH}&session=id41-session", "", false)
+            assert head1.starts_with("HTTP/1.1 101 ")
+            assert c1.send_ws_text("{\"type\":0,\"id\":1,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"hold\"]}")
+            // Deliver CALL 1 to the worker without polling replies; it keeps the permit.
+            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 12u64, false)
+            assert coord.pending.len() == 1u64
+            assert coord.cache.in_flight_count() == 1u64
+            assert coord.cache.conn_executing == 1u64
+            assert coord.cache.conn_waiting == 0u64
+
+            let call_text = "{\"type\":0,\"id\":41,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"mutate-41\"]}"
+            assert c1.send_ws_text(call_text)
+            // ID 41 is admitted InFlight but queued waiting for a permit (has_permit=false).
+            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 12u64, false)
+            assert coord.pending.len() == 2u64
+            assert coord.cache.in_flight_count() == 2u64
+            assert coord.cache.conn_executing == 1u64
+            assert coord.cache.conn_waiting == 1u64
+            let waiting = 0u64
+            for i in 0u64..coord.pending.len() {
+                if coord.pending[i].ipc_id.len() == 0u64 {
+                    waiting = waiting + 1u64
+                }
+            }
+            assert waiting == 1u64
+
+            // Drop connection 1 before ID 41 acquires the permit; the record stays InFlight.
+            c1.close()
+            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 8u64, false)
+            assert coord.pending.len() == 2u64
+            assert coord.cache.in_flight_count() == 2u64
+
+            // Connection 2 reconnects on the same session and sends FULL_SYNC for id 41.
+            let c2 = open_client(port)?
+            defer c2.close()
+            let head2 = upgrade_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut c2, "/ws?auth=${IT_AUTH}&session=id41-session", "", false)
+            assert head2.starts_with("HTTP/1.1 101 ")
+            let sync_text = "{\"type\":4,\"messages\":[{\"id\":41,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"mutate-41\"]}]}"
+            assert c2.send_ws_text(sync_text)
+            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 10u64, false)
+            // Join reattaches connection 2 to the queued InFlight record; no duplicate execution.
+            assert coord.pending.len() == 2u64
+            assert coord.cache.in_flight_count() == 2u64
+
+            // Now poll workers: call 1 finishes, releases the only permit, promotes ID 41 once,
+            // and the single reply reaches connection 2.
+            let got = Vec.new<str>()
+            let spins = 0u64
+            while spins < 80u64 && got.len() == 0u64 {
+                let _ = c2.recv_available(65536u64)
+                match c2.next_text_frame() {
+                    .Some(t) => got.push(t),
+                    .None => {}
+                }
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                spins = spins + 1u64
+            }
+            let _ = c2.recv_available(65536u64)
+            match c2.next_text_frame() {
+                .Some(t) => got.push(t),
+                .None => {}
+            }
+            assert got.len() == 1u64
+            assert got[0u64].contains("mutate-41")
+            assert coord.cache.completed_count() == 2u64
+            assert coord.cache.in_flight_count() == 0u64
+
+            // ACK (type 3) evicts only the completed ID 41 entry.
+            assert c2.send_ws_text("{\"type\":3,\"id\":41}")
+            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 8u64, true)
+            assert coord.cache.completed_count() == 1u64
+
+            // Second FULL_SYNC after ACK cannot replay a non-safe mutation -> IndeterminateCallOutcome.
+            assert c2.send_ws_text(sync_text)
+            let err_frames = Vec.new<str>()
+            let spins2 = 0u64
+            while spins2 < 30u64 && err_frames.len() == 0u64 {
+                let _ = c2.recv_available(65536u64)
+                match c2.next_text_frame() {
+                    .Some(t) => err_frames.push(t),
+                    .None => {}
+                }
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                spins2 = spins2 + 1u64
+            }
+            let _ = c2.recv_available(65536u64)
+            match c2.next_text_frame() {
+                .Some(t) => err_frames.push(t),
+                .None => {}
+            }
+            assert err_frames.len() == 1u64
+            let err_v = parse_json_or_null(err_frames[0u64])
+            assert json_i64(err_v.clone(), "type") == -1i64
+            assert json_i64(err_v.clone(), "id") == 41i64
+            assert json_error_name(err_v) == "IndeterminateCallOutcome"
+            assert coord.cache.in_flight_count() == 0u64
+        }
+    }
+}
+
+test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker" {
+    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let _ = write_ci_echo(root)?
+        let cfg = integration_config(root)
+        let sig_path = "${root}/sig.ns"
+
+        // Helper child records CLOCK_MONOTONIC at the signal and sends SIGTERM to its parent
+        // (this test process running run_daemon).
+        let req = processes.SpawnRequest.new("/usr/bin/python3")
+        req.arg("-c")
+        req.arg("import os, signal, sys, time\ntime.sleep(1.2)\nopen(sys.argv[1], 'w').write(str(time.monotonic_ns()))\nos.kill(os.getppid(), signal.SIGTERM)\n")
+        req.arg(sig_path.clone())
+        req.env("PATH", "/usr/bin:/bin")
+        let child = req.spawn()?
+        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+
+        let exit_code = run_daemon(cfg)
+        let after_ns = std.sys.Clock.now()
+        let _ = processes.wait_kill(child.pid, 0i32)?
+        assert exit_code == 0i32
+
+        let sig_text = std.sys.Fs.read_text(sig_path)?
+        let sig_ns = std.text.parse_i64(sig_text.trim()) ?? -1i64
+        assert sig_ns > 0i64
+        let elapsed_ns = if after_ns > sig_ns.to_u64() { after_ns - sig_ns.to_u64() } else { 0u64 }
+        let elapsed_ms = elapsed_ns / 1_000_000u64
+        assert elapsed_ms <= 12000u64
+    }
+}

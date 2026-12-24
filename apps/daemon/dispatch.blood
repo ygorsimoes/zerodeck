@@ -156,11 +156,14 @@ pub fn parse_ws_inbound(text: str) -> ParsedInbound {
             return .Invalid { id, code: 4i16, message: "FULL_SYNC missing messages array" }
         }
         let calls = Vec.new<ParsedCall>()
-        for it in items {
-            match parse_call_object(it) {
+        let count = items.len()
+        let i = 0u64
+        while i < count {
+            match parse_call_object(items[i].clone()) {
                 .Ok(c) => calls.push(c),
                 .Err(msg) => return .Invalid { id, code: 4i16, message: msg },
             }
+            i = i + 1u64
         }
         return .FullSync { calls }
     }
@@ -173,18 +176,30 @@ pub struct OutboundWs {
     pub text: str,
 }
 
-/// One admitted call currently executing inside a Python worker (or waiting for a permit).
+/// One admitted call currently executing inside a Python worker (or waiting for a permit
+/// when `ipc_id` is empty).
 pub struct PendingCall {
     pub ipc_id: str,
     pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
     pub key: replay.DedupKey,
     pub subscribers: Vec<u64>,
+}
+
+/// One promoted call ready to be written to its plugin worker.
+pub struct PluginInvocation {
+    pub ipc_id: str,
+    pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
 }
 
 /// Daemon-side replay cache + pending IPC call table.
 pub struct CallCoordinator {
     pub cache: replay.ReplayCache,
     pub pending: Vec<PendingCall>,
+    pub ready_invocations: Vec<PluginInvocation>,
     pub next_ipc_id: u64,
     pub shutting_down: bool,
     pub inventory_revision: u64,
@@ -195,6 +210,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
     CallCoordinator {
         cache: replay.ReplayCache.default(),
         pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
         next_ipc_id: 1u64,
         shutting_down: false,
         inventory_revision: 1u64,
@@ -212,6 +228,7 @@ pub fn CallCoordinator.with_limits(
     CallCoordinator {
         cache: replay.ReplayCache.with_limits(capacity, ttl_ns, max_executing, max_waiting, max_global_executing),
         pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
         next_ipc_id: 1u64,
         shutting_down: false,
         inventory_revision: 1u64,
@@ -232,6 +249,9 @@ pub enum DispatchAction {
     },
     /// Joined an existing `InFlight` call; reply will arrive when that call completes.
     Joined,
+    /// Admitted as `InFlight` without an execution permit yet; will be promoted on completion
+    /// of an earlier call (or still reattach via `FULL_SYNC` after disconnect).
+    Queued,
 }
 
 priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
@@ -261,7 +281,7 @@ priv fn wants_include_revision(args_json: str) -> bool {
     }
     if parsed is .List(items) {
         if items.len() > 0u64 {
-            if items[0u64] is .Object { keys, values } {
+            if items[0u64].clone() is .Object { keys, values } {
                 for i in 0u64..keys.len() {
                     if keys[i] == "include_revision" {
                         if values[i] is .Bool(b) {
@@ -287,13 +307,13 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
     if items.len() < 1u64 {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
-    let .Str(plugin_name) = items[0u64] else {
+    let .Str(plugin_name) = items[0u64].clone() else {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
     if items.len() < 2u64 {
         return .Err(("ValueError", "missing method_name argument"))
     }
-    let .Str(method_name) = items[1u64] else {
+    let .Str(method_name) = items[1u64].clone() else {
         return .Err(("ValueError", "missing method_name argument"))
     }
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
@@ -305,7 +325,7 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
         if i > 2u64 {
             rest.push_byte(44u8) // ','
         }
-        rest.push_str(std.json.encode(items[i]))
+        rest.push_str(std.json.encode(items[i].clone()))
     }
     rest.push_byte(93u8) // ']'
     let rest_json = try {
@@ -366,15 +386,15 @@ pub fn CallCoordinator.handle_call(
                 return .SendNow { frame }
             }
             if call.route == "zerodeck/health" {
-                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: health_json }
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: health_json.clone() }
                 let _ = coord.cache.complete(now_ns, key, frame.clone())
                 return .SendNow { frame }
             }
             if call.route == "loader/get_plugins" {
-                let result_json = if wants_include_revision(call.args_json) {
+                let result_json: str = if wants_include_revision(call.args_json) {
                     "{\"revision\":${coord.inventory_revision},\"plugins\":${plugins_json}}"
                 } else {
-                    plugins_json
+                    plugins_json.clone()
                 }
                 let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
                 let _ = coord.cache.complete(now_ns, key, frame.clone())
@@ -388,21 +408,26 @@ pub fn CallCoordinator.handle_call(
                         return .SendNow { frame }
                     }
                     .Ok((plugin_name, method_name, forward_args)) => {
-                        if replay.acquire_or_rollback(mut coord.cache, key.clone()) is .Err(reason) {
-                            let frame = replay.ReplyFrame.Error {
-                                id: call.id,
-                                name: reason.error_name(),
-                                message: "too many concurrent calls",
-                            }
-                            return .SendNow { frame }
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        if !coord.cache.try_acquire_permit(key.clone()) {
+                            coord.pending.push(PendingCall {
+                                ipc_id: "",
+                                plugin_name: plugin_name.clone(),
+                                method_name: method_name.clone(),
+                                args_json: forward_args.clone(),
+                                key: key.clone(),
+                                subscribers: subs,
+                            })
+                            return .Queued
                         }
                         let ipc_id = "${coord.next_ipc_id}"
                         coord.next_ipc_id = coord.next_ipc_id + 1u64
-                        let subs = Vec.new<u64>()
-                        subs.push(token_raw)
                         coord.pending.push(PendingCall {
                             ipc_id: ipc_id.clone(),
                             plugin_name: plugin_name.clone(),
+                            method_name: method_name.clone(),
+                            args_json: forward_args.clone(),
                             key: key.clone(),
                             subscribers: subs,
                         })
@@ -434,6 +459,34 @@ pub fn CallCoordinator.handle_call(
             .SendNow { frame }
         }
     }
+}
+
+/// Promotes waiting admitted calls (FIFO) as execution permits become available.
+pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
+    let n = coord.pending.len()
+    let i = 0u64
+    while i < n {
+        if coord.pending[i].ipc_id.len() == 0u64 {
+            if !coord.cache.try_acquire_permit(coord.pending[i].key.clone()) {
+                return
+            }
+            let ipc_id = "${coord.next_ipc_id}"
+            coord.next_ipc_id = coord.next_ipc_id + 1u64
+            coord.pending[i].ipc_id = ipc_id.clone()
+            coord.ready_invocations.push(PluginInvocation {
+                ipc_id,
+                plugin_name: coord.pending[i].plugin_name.clone(),
+                method_name: coord.pending[i].method_name.clone(),
+                args_json: coord.pending[i].args_json.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+/// Drains invocations promoted by permit release so the caller can dispatch them to workers.
+pub fn CallCoordinator.take_invocations(mut coord: CallCoordinator) -> Vec<PluginInvocation> {
+    std.mem.replace<Vec<PluginInvocation>>(mut coord.ready_invocations, Vec.new<PluginInvocation>())
 }
 
 /// Handles `RECEIVED_RESPONSE` (`type: 3` / ACK), evicting matching completed entries in `scope`.
@@ -501,16 +554,17 @@ pub fn CallCoordinator.complete_ipc(
     let frame = if reply.success {
         replay.ReplyFrame.Reply {
             id: call_entry.key.id,
-            result_json: reply.res_json,
+            result_json: reply.res_json.clone(),
         }
     } else {
         replay.ReplyFrame.Error {
             id: call_entry.key.id,
-            name: reply.error_name,
-            message: reply.error_message,
+            name: reply.error_name.clone(),
+            message: reply.error_message.clone(),
         }
     }
     let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    coord.promote_waiting()
     let wire = encode_reply_frame(frame)
     for tok in call_entry.subscribers {
         out.push(OutboundWs { token_raw: tok, text: wire.clone() })
@@ -549,10 +603,11 @@ pub fn CallCoordinator.fail_ipc(
 
     let frame = replay.ReplyFrame.Error {
         id: call_entry.key.id,
-        name: error_name,
-        message: error_message,
+        name: error_name.clone(),
+        message: error_message.clone(),
     }
     let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    coord.promote_waiting()
     let wire = encode_reply_frame(frame)
     for tok in call_entry.subscribers {
         out.push(OutboundWs { token_raw: tok, text: wire.clone() })
@@ -568,10 +623,11 @@ pub fn CallCoordinator.discard_plugin_calls(
 ) -> Vec<OutboundWs> {
     let out = Vec.new<OutboundWs>()
     let kept = Vec.new<PendingCall>()
-    for entry in coord.pending {
+    let old = std.mem.replace<Vec<PendingCall>>(mut coord.pending, Vec.new<PendingCall>())
+    for entry in move old {
         if entry.plugin_name == plugin_name {
             let frame = replay.ReplyFrame.Discard { id: entry.key.id }
-            let _ = coord.cache.complete(now_ns, entry.key, frame.clone())
+            let _ = coord.cache.complete(now_ns, entry.key.clone(), frame.clone())
             let wire = encode_reply_frame(frame)
             for tok in entry.subscribers {
                 out.push(OutboundWs { token_raw: tok, text: wire.clone() })

@@ -7,8 +7,8 @@ Package {
     deps: [
         Dep { name: "contracts", caps: [] }
         Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "notify", caps: [] }
-        Dep { name: "processes", caps: [] }
+        Dep { name: "notify", caps: [], allow_ffi: true }
+        Dep { name: "processes", caps: [], allow_ffi: true }
         Dep { name: "replay", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env] }
         Dep { name: "ws_session", caps: [] }

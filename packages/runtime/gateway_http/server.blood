@@ -144,12 +144,13 @@ pub linear struct GatewayServer {
     priv listener: std.os.Fd,
     priv bound_port: u16,
     priv router: http.Router,
-    priv cycle: http.SignalCycle,
     priv reactor: http.Reactor,
     priv transport: http.SocketTransport,
     priv signals: std.sys.SignalWatcher,
     priv gw_cfg: GatewayConfig,
     priv queue: WsDetachQueue,
+    priv drain_ms: u64,
+    priv tick_ms: u64,
 }
 
 /// Opens the listener, registers `SIGTERM`/`SIGINT` watcher, compiles the daemon router,
@@ -183,37 +184,38 @@ pub fn GatewayServer.open(
             fail err
         }
     }
-    let opts = http.ServeOptions {
-        addr: bind_ip,
-        max_conns: srv_cfg.max_conns,
-        drain_ms: srv_cfg.drain_ms,
-        tick_ms: .Some(srv_cfg.tick_ms),
-        config: http.Config {
-            max_body: 1048576u64,
-            idle_ms: 60000u64,
-            write_ms: 30000u64,
-            linger_ms: 2000u64,
-        },
+    let config = http.Config {
+        max_body: 1048576u64,
+        idle_ms: 60000u64,
+        write_ms: 30000u64,
+        linger_ms: 2000u64,
     }
-    let (cycle, reactor, transport) = try {
-        http.SignalCycle.open(listener, signals, opts)?
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+        let reactor = http.Reactor.open(config, lraw, srv_cfg.max_conns)?
+        GatewayServer {
+            listener,
+            bound_port,
+            router,
+            reactor,
+            transport: http.SocketTransport { listener: lraw },
+            signals,
+            gw_cfg: gw_cfg.clone(),
+            queue: queue.share(),
+            drain_ms: srv_cfg.drain_ms,
+            tick_ms: srv_cfg.tick_ms,
+        }
     } catch {
         err => {
-            std.sys.Signals.close(move signals) ?? ()
+            try {
+                std.sys.Signals.close(move signals)?
+            } catch {
+                std.sys.IoError { .. } => ()
+            }
             std.sys.Net.close_quiet(move listener)
             fail err
         }
-    }
-    GatewayServer {
-        listener,
-        bound_port,
-        router,
-        cycle,
-        reactor,
-        transport,
-        signals,
-        gw_cfg,
-        queue,
     }
 }
 
@@ -241,11 +243,22 @@ pub fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { st
     s.reactor.begin_drain_sockets(s.transport, now_ms, drain_ms)
 }
 
-/// Runs one `SignalCycle.begin` + `Reactor.dispatch_stream_service_sockets` turn.
-///
-/// Returns `false` when draining has finished (or its deadline expired).
+/// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
+/// dispatches stream I/O, and returns `false` once draining has finished.
 pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
-    let now = s.cycle.begin(mut s.reactor, mut s.transport, s.signals)?
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let now = http.Now {
+        ms: now_ms,
+        date: http.date_header(std.time.Timestamp { ns: now_ms.to_i64() * 1_000_000i64 }),
+    }
+    let sig: Option<std.sys.Signal> = match (try std.sys.Signals.try_recv(s.signals)) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if sig is .Some(_) && !s.reactor.is_draining() {
+        s.reactor.begin_drain_sockets(s.transport, now_ms, s.drain_ms)
+    }
+    s.reactor.wait_capped(now_ms, s.tick_ms)?
     provide { GatewayDaemonStreamApp(s.gw_cfg, s.queue) } {
         http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
     }
@@ -261,16 +274,20 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { std.sys.Net, std.sys.P
         listener,
         bound_port: _,
         router: _,
-        cycle,
         reactor,
         transport,
         signals,
         gw_cfg: _,
         queue,
+        drain_ms: _,
+        tick_ms: _,
     } = move s
-    cycle.close(mut reactor)
     reactor.close_sockets(transport)
-    std.sys.Signals.close(move signals) ?? ()
+    try {
+        std.sys.Signals.close(move signals)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
     std.sys.Net.close_quiet(move listener)
     queue.release()
 }

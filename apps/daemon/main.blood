@@ -124,6 +124,7 @@ priv fn process_ws_message(
                     }
                 }
                 .Joined => {}
+                .Queued => {}
             }
         }
         .FullSync { calls } => {
@@ -149,8 +150,24 @@ priv fn process_ws_message(
                         }
                     }
                     .Joined => {}
+                    .Queued => {}
                 }
             }
+        }
+    }
+}
+
+priv fn dispatch_promoted(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let invs = coord.take_invocations()
+    for inv in invs {
+        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json)
+        for item in errs {
+            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
         }
     }
 }
@@ -171,6 +188,7 @@ priv fn poll_workers(
             for item in outs {
                 enqueue_to_token(mut ws_loop, item.token_raw, item.text)
             }
+            dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
         }
         if !was_dead && workers.items[i].dead {
             let outs = coord.discard_plugin_calls(now_ns, pname)
@@ -189,7 +207,18 @@ priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.Spaw
 
 priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
     let addr = "${host}:${port}"
-    let fd = match (try std.sys.Net.connect(addr)) {
+    let target: std.sys.SocketAddr = if host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        match (try std.sys.SocketAddr.parse_ip(host, port)) {
+            .Ok(a) => a,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("healthcheck failed: invalid address ${addr}")
+                return 1i32
+            }
+        }
+    }
+    let fd = match (try std.sys.Net.connect(target, .None)) {
         .Ok(f) => f,
         .Err(_) => {
             std.sys.Stdio.eprintln("healthcheck failed: connect ${addr}")
@@ -203,7 +232,11 @@ priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sy
     let _ = try std.sys.Net.send_from(fd, buf, 0u64)
     let rx = std.bytes.Bytes.new()
     let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
-    let text = (try rx.to_str()) ?? ""
+    let text = try {
+        rx.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
     if text.contains("200") && text.contains("ok") {
         return 0i32
     }
@@ -219,6 +252,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.Signals,
+    std.sys.Unix,
     processes.SpawnHost,
     notify.NotifyHost,
 } {
@@ -290,14 +324,16 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     }
 
     let server_opt: Option<gateway_http.GatewayServer> = provide { FsPluginAssetLoader(cfg.plugins_dir) } {
-        match (try gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue.share())) {
-            .Ok(s) => .Some(move s),
-            .Err(err) => {
-                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}: ${storage.io_error_detail(err)}")
+        try {
+            let s = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
+            .Some(move s)
+        } catch {
+            std.sys.IoError { path: _, kind: _ } => {
+                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}")
                 .None
             }
-            http.RouteConflict { reason, .. } => {
-                std.sys.Stdio.eprintln("zerodeckd route conflict: ${reason}")
+            _ => {
+                std.sys.Stdio.eprintln("zerodeckd route conflict while starting server")
                 .None
             }
         }
@@ -389,13 +425,15 @@ pub fn main() needs {
     std.sys.Random,
     std.sys.Signals,
     std.sys.Process,
+    std.sys.Unix,
 } {
     let raw_args = std.os.args()
     let cli_args = Vec.new<str>()
-    if raw_args.len() > 1u64 {
-        for i in 1u64..raw_args.len() {
-            cli_args.push(raw_args[i].clone())
-        }
+    let argn = raw_args.len()
+    let ai = 0u64
+    while ai < argn {
+        cli_args.push(raw_args[ai].clone())
+        ai = ai + 1u64
     }
     let cfg = match load_config(cli_args.view_of()) {
         .Ok(c) => c,

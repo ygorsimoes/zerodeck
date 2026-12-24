@@ -12,33 +12,37 @@ test "parse_port accepts valid ports and rejects out-of-range or non-numeric inp
 }
 
 test "generate_auth_token produces distinct 64-char hex tokens" {
-    let t1 = generate_auth_token()?
-    let t2 = generate_auth_token()?
-    assert t1.len() == 64u64
-    assert t2.len() == 64u64
-    assert t1 != t2
+    provide { std.sys.Host } {
+        let t1 = generate_auth_token()?
+        let t2 = generate_auth_token()?
+        assert t1.len() == 64u64
+        assert t2.len() == 64u64
+        assert t1 != t2
+    }
 }
 
 test "load_plugin_asset serves files inside jail and blocks traversal" {
-    let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
-    defer std.r#test.TempDir.close_quiet(move td)
-    let plugins_dir = td.path()
-    let plugin_dir = "${plugins_dir}/ci-echo"
-    std.sys.Fs.create_dir(plugin_dir)?
-    std.sys.Fs.write("${plugin_dir}/index.js", std.bytes.of_str("console.log('ok')"))?
-    std.sys.Fs.write("${plugins_dir}/secret.txt", std.bytes.of_str("nope"))?
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let plugins_dir = td.path()
+        let plugin_dir = "${plugins_dir}/ci-echo"
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write("${plugin_dir}/index.js", std.bytes.of_str("console.log('ok')"))?
+        std.sys.Fs.write("${plugins_dir}/secret.txt", std.bytes.of_str("nope"))?
 
-    let ok = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
-    assert ok is .Some(_)
-    if ok is .Some(asset) {
-        assert asset.content_type == "application/javascript; charset=utf-8"
-        let text = std.bytes.to_str(asset.body.view_of()) ?? ""
-        assert text == "console.log('ok')"
+        let ok = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
+        assert ok is .Some(_)
+        if ok is .Some(asset) {
+            assert asset.content_type == "application/javascript; charset=utf-8"
+            let text = std.bytes.to_str(asset.body.view_of()) ?? ""
+            assert text == "console.log('ok')"
+        }
+
+        assert load_plugin_asset(plugins_dir, "ci-echo", "../secret.txt") is .None
+        assert load_plugin_asset(plugins_dir, "../etc", "passwd") is .None
+        assert load_plugin_asset(plugins_dir, "ci-echo", "missing.js") is .None
     }
-
-    assert load_plugin_asset(plugins_dir, "ci-echo", "../secret.txt") is .None
-    assert load_plugin_asset(plugins_dir, "../etc", "passwd") is .None
-    assert load_plugin_asset(plugins_dir, "ci-echo", "missing.js") is .None
 }
 
 test "all 25 WS routes dispatch cleanly without panic" {
@@ -136,6 +140,8 @@ test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts
     coord.pending.push(PendingCall {
         ipc_id: "41",
         plugin_name: "ci-echo",
+        method_name: "echo",
+        args_json: "[\"mutate-41\"]",
         key: key41.clone(),
         subscribers: subs41,
     })

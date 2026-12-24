@@ -79,9 +79,10 @@ priv fn parse_plugin_json(dir_name: str, plugin_dir: str, entrypoint: str) -> Di
         passive: false,
         root_flag: false,
     }
-    let text = match (try std.sys.Fs.read_text(manifest_path)) {
-        .Ok(t) => t,
-        .Err(_) => return fallback,
+    let text = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => return fallback,
         std.Malformed { .. } => return fallback,
     }
     let parsed = match (try std.json.Value.parse(text)) {
@@ -110,10 +111,13 @@ priv fn parse_plugin_json(dir_name: str, plugin_dir: str, entrypoint: str) -> Di
                 }
             } else if k == "flags" {
                 if v is .List(items) {
-                    for it in items {
-                        if it is .Str(flag) && flag == "root" {
+                    let mc = items.len()
+                    let mi = 0u64
+                    while mi < mc {
+                        if items[mi].clone() is .Str(flag) && flag == "root" {
                             root_flag = true
                         }
+                        mi = mi + 1u64
                     }
                 }
             }
@@ -121,8 +125,8 @@ priv fn parse_plugin_json(dir_name: str, plugin_dir: str, entrypoint: str) -> Di
     }
     DiscoveredPlugin {
         name,
-        dir: plugin_dir,
-        entrypoint,
+        dir: plugin_dir.clone(),
+        entrypoint: entrypoint.clone(),
         version,
         api_version,
         passive: false,
@@ -138,13 +142,14 @@ pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.s
         .Err(_) => return out,
     }
     for entry in entries {
-        if entry.len() == 0u64 || entry.byte(0u64) == 46u8 {
+        let entry_name = entry.name.clone()
+        if entry_name.len() == 0u64 || entry_name.byte(0u64) == 46u8 {
             continue
         }
-        let dir = "${plugins_dir}/${entry}"
+        let dir = "${plugins_dir}/${entry_name}"
         let main_py = "${dir}/main.py"
         if (try std.sys.Fs.exists(main_py)) is .Ok(true) {
-            out.push(parse_plugin_json(entry, dir, main_py))
+            out.push(parse_plugin_json(entry_name, dir, main_py))
         }
     }
     out
@@ -248,10 +253,10 @@ priv fn parse_ipc_reply(line: str) -> Option<IpcReply> {
                     error_message = s.clone()
                 }
             } else if k == "error" {
-                if v is .Object { ekeys, evalues } {
-                    for j in 0u64..ekeys.len() {
-                        if ekeys[j] == "name" {
-                            if evalues[j] is .Str(en) {
+                if v is .Object { keys, values } {
+                    for j in 0u64..keys.len() {
+                        if keys[j] == "name" {
+                            if values[j] is .Str(en) {
                                 error_name = en.clone()
                             }
                         }
@@ -314,10 +319,11 @@ pub fn spawn_plugin_worker(
     plugin: DiscoveredPlugin,
     gen_seq: u64,
 ) -> Result<PluginWorker, str> needs { processes.SpawnHost, std.sys.Net, std.sys.Unix, std.sys.Clock } {
-    let (parent_fd, child_fd) = match (try std.sys.Unix.pair_nonblocking()) {
-        .Ok(pair) => pair,
+    let pair = match (try std.sys.Unix.pair_nonblocking()) {
+        .Ok(p) => move p,
         .Err(e) => return .Err("socketpair failed: ${e.path}"),
     }
+    let (parent_fd, child_fd) = move pair
     let child_raw = child_fd.borrow().raw_fd()
     let pass_fd = if child_raw <= 2i32 { 3i32 } else { child_raw }
     let generation = make_generation_id(plugin.name, gen_seq)
@@ -368,7 +374,7 @@ pub fn spawn_plugin_worker(
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
 
     let worker = PluginWorker {
-        info: plugin,
+        info: plugin.clone(),
         pid: spawned.pid,
         generation,
         state: "starting",
@@ -386,7 +392,7 @@ pub fn spawn_plugin_worker(
     worker.tx_buf.push_str(probe_line)
     let deadline = std.sys.Clock.now() + STARTUP_PROBE_TIMEOUT_NS
     loop {
-        let (next_off, send_dead) = send_all_nonblock(worker.sock, mut worker.tx_buf, worker.tx_off)
+        let (next_off, send_dead) = send_all_nonblock(worker.sock, mut worker.tx_buf, mut worker.tx_off)
         worker.tx_off = next_off
         if send_dead {
             worker.dead = true
@@ -420,7 +426,7 @@ pub fn spawn_plugin_worker(
                 .Ok(false) => {}
                 .Err(reason) => {
                     let _ = worker.stop()
-                    return .Err(reason)
+                    return .Err(reason.clone())
                 }
             }
         }
@@ -428,7 +434,7 @@ pub fn spawn_plugin_worker(
             let _ = worker.stop()
             return .Err("startup probe timed out")
         }
-        std.sys.Clock.sleep(5_000_000u64)
+        std.sys.Clock.sleep(std.time.millis(5i64))
     }
 }
 
@@ -444,7 +450,7 @@ pub fn PluginWorker.enqueue_call(
     }
     let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}}\n"
     w.tx_buf.push_str(line)
-    let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, w.tx_off)
+    let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
     w.tx_off = next_off
     if send_dead {
         w.dead = true
@@ -467,7 +473,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
     let _ = try std.sys.Net.recv_upto(w.err_fd, mut tmp, 4096u64)
 
     if w.tx_off < w.tx_buf.len() {
-        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, w.tx_off)
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
         w.tx_off = next_off
         if send_dead {
             w.dead = true
@@ -526,7 +532,10 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
     }
     match (try processes.wait_kill(pid, SIGTERM)) {
         .Ok(code) => code,
-        .Err(_) => (try processes.wait_kill(pid, SIGKILL)) ?? -1i32,
+        .Err(_) => match (try processes.wait_kill(pid, SIGKILL)) {
+            .Ok(code) => code,
+            .Err(_) => -1i32,
+        },
     }
 }
 
@@ -535,9 +544,10 @@ pub fn sample_rss_bytes(pid: i32) -> Option<u64> needs { std.sys.Fs } {
     if pid <= 0i32 {
         return .None
     }
-    let text = match (try std.sys.Fs.read_text("/proc/${pid}/statm")) {
-        .Ok(t) => t,
-        .Err(_) => return .None,
+    let text = try {
+        std.sys.Fs.read_text("/proc/${pid}/statm")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
     }
     // Format: "<size> <resident> ..." (in 4096-byte pages on Linux x86_64/arm64).
@@ -591,7 +601,7 @@ pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.F
     } else {
         .None
     }
-    let rss_opt = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
+    let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
     PluginHealthDto {
         name: w.info.name.clone(),
         state: w.state.clone(),

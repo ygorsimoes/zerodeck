@@ -81,7 +81,7 @@ fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
 pub fn resolve_python_host_dir(override_dir: Option<str>) -> str needs { std.sys.Fs } {
     if override_dir is .Some(d) {
         if d.len() > 0u64 {
-            return d
+            return d.clone()
         }
     }
     let candidates: [str; 3] = [
@@ -102,7 +102,7 @@ pub fn resolve_python_host_dir(override_dir: Option<str>) -> str needs { std.sys
 pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs } {
     if override_bin is .Some(b) {
         if b.len() > 0u64 {
-            return b
+            return b.clone()
         }
     }
     let candidates: [str; 2] = ["/usr/bin/python3", "/bin/python3"]

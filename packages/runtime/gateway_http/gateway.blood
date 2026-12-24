@@ -166,8 +166,8 @@ pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request
             } else {
                 match PluginAssetLoader.load(name, rel) {
                     .Some(asset) => {
-                        let out = http.Response.bytes(200u16, asset.content_type, std.bytes.Bytes.from_vec(move asset.body))
-                        out
+                        let out = http.Response.bytes(200u16, move asset.body)
+                        out.with_content_type(asset.content_type)
                     }
                     .None => http.Response.text(404u16, "Not Found"),
                 }

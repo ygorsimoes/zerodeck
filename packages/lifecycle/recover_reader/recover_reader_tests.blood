@@ -1,0 +1,247 @@
+/// Tests for the independent recovery parser and decision precedence.
+///
+/// This suite includes the whole journal corpus and compares the controller parser's result with
+/// the independent recovery reader, then exercises abort/confirmation precedence and idempotent
+/// reconciliation.
+namespace recover_reader
+
+struct FixtureCase {
+    name: str,
+    expected: str,
+}
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path = "tests/fixtures/journal/$name"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    return bytes
+}
+
+fn read_marker_str(name: str) -> str needs { std.sys.Fs } {
+    let path = "tests/fixtures/journal/$name"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return ""
+        }
+        std.Malformed { .. } => {
+            assert false
+            return ""
+        }
+    }
+    return text.trim()
+}
+
+fn corpus_cases() -> Vec<FixtureCase> {
+    let cases = Vec.new<FixtureCase>()
+    cases.push(FixtureCase { name: "valid_prepared.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_published.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_confirmed.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_defaults.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_large_ok.json", expected: "ok" })
+    cases.push(FixtureCase { name: "invalid_missing_id.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_schema.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_backups.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_path.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_backup.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_uuid.json", expected: "invalid_uuid" })
+    cases.push(FixtureCase { name: "invalid_noncanonical_uuid.json", expected: "noncanonical_uuid" })
+    cases.push(FixtureCase { name: "invalid_schema_future.json", expected: "unsupported_schema" })
+    cases.push(FixtureCase { name: "invalid_phase.json", expected: "invalid_phase" })
+    cases.push(FixtureCase { name: "invalid_duplicate_entry.json", expected: "duplicate_entry" })
+    cases.push(FixtureCase { name: "invalid_truncated.json", expected: "malformed_json" })
+    cases.push(FixtureCase { name: "invalid_empty.json", expected: "malformed_json" })
+    cases.push(FixtureCase { name: "invalid_bad_path.json", expected: "invalid_path" })
+    cases.push(FixtureCase { name: "invalid_trust_target.json", expected: "forbidden_path" })
+    cases
+}
+
+fn phase_tag(phase: Phase) -> u8 {
+    match phase {
+        .Prepared => 1u8,
+        .Published => 2u8,
+        .Confirmed => 3u8,
+    }
+}
+
+fn journal_phase_tag(phase: journal.Phase) -> u8 {
+    match phase {
+        .Prepared => 1u8,
+        .Published => 2u8,
+        .Confirmed => 3u8,
+    }
+}
+
+test "the whole journal corpus agrees with the controller parser" {
+    provide { std.sys.Host } {
+        let cases = corpus_cases()
+        assert cases.len() >= 12u64
+        for case in cases {
+            let bytes = fixture(case.name)
+            let controller = journal.parse(bytes.view_of(), journal.MAX_JOURNAL_BYTES)
+            let recovery = parse(bytes.view_of(), MAX_JOURNAL_BYTES)
+            match (controller, recovery) {
+                (.Ok(a), .Ok(b)) => {
+                    assert case.expected == "ok"
+                    assert a.id == b.id
+                    assert a.schema == b.schema
+                    assert journal_phase_tag(a.phase) == phase_tag(b.phase)
+                    assert a.created_at == b.created_at
+                    assert a.backups.len() == b.backups.len()
+                    assert a.entries.len() == b.entries.len()
+                    for i in 0u64..a.backups.len() {
+                        assert a.backups[i].path == b.backups[i].path
+                        assert a.backups[i].backup == b.backups[i].backup
+                        assert a.backups[i].mode == b.backups[i].mode
+                        assert a.backups[i].existed == b.backups[i].existed
+                        assert a.backups[i].directory == b.backups[i].directory
+                    }
+                }
+                (.Err(a), .Err(b)) => {
+                    assert case.expected != "ok"
+                    assert a.code() == b.code()
+                    assert b.code() == case.expected
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "parse round-trips and enforces the explicit max_bytes parameter" {
+    provide { std.sys.Host } {
+        let bytes = fixture("valid_published.json")
+        let .Ok(j) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        let encoded = to_bytes(j)
+        assert encoded == to_bytes(j)
+        let .Ok(decoded) = parse(encoded.view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert decoded == j
+
+        let large = fixture("valid_large_ok.json")
+        assert parse(large.view_of(), 1024u64).err().is_some()
+        assert parse(large.view_of(), large.len()).is_ok()
+    }
+}
+
+test "precedence: abort marker wins over confirmation" {
+    provide { std.sys.Host } {
+        let .Ok(prepared) = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        let marker = read_marker_str("marker_matching.txt")
+        assert decide_recovery(RecoveryState {
+            journal: prepared.clone(),
+            marker: .Some(marker.clone()),
+            aborted: false,
+        }) == .CleanupOnly
+
+        // Even with a matching confirmation marker, an abort marker forces rollback.
+        let aborted = decide_recovery(RecoveryState {
+            journal: prepared.clone(),
+            marker: .Some(marker),
+            aborted: true,
+        })
+        match aborted {
+            .RestoreBackups { paths } => {
+                assert paths.len() == 1u64
+                assert paths[0u64] == "/home/.zerodeck/state/update.json"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "precedence: missing marker restores, different UUID does not confirm, and trust is never touched" {
+    provide { std.sys.Host } {
+        let .Ok(published) = parse(fixture("valid_published.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        let restore = decide_recovery(RecoveryState {
+            journal: published.clone(),
+            marker: .None,
+            aborted: false,
+        })
+        match restore {
+            .RestoreBackups { paths } => {
+                assert paths.len() == 2u64
+                for path in paths {
+                    assert !path.ends_with("/state/trust.json")
+                    assert !path.ends_with("/trust.json")
+                }
+            }
+            _ => assert false,
+        }
+
+        let different = read_marker_str("marker_different.txt")
+        let not_confirmed = decide_recovery(RecoveryState {
+            journal: published.clone(),
+            marker: .Some(different),
+            aborted: false,
+        })
+        match not_confirmed {
+            .RestoreBackups { paths } => assert paths.len() == 2u64,
+            _ => assert false,
+        }
+
+        let matching = read_marker_str("marker_matching_published.txt")
+        assert decide_recovery(RecoveryState {
+            journal: published.clone(),
+            marker: .Some(matching),
+            aborted: false,
+        }) == .CleanupOnly
+
+        let noncanonical = read_marker_str("marker_noncanonical.txt")
+        assert decide_recovery(RecoveryState {
+            journal: published.clone(),
+            marker: .Some(noncanonical),
+            aborted: false,
+        }) == .Nothing
+
+        // A confirmed journal permits cleanup when no marker remains.
+        let .Ok(confirmed) = parse(fixture("valid_confirmed.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert decide_recovery(RecoveryState {
+            journal: confirmed,
+            marker: .None,
+            aborted: false,
+        }) == .CleanupOnly
+    }
+}
+
+test "reconcile twice returns the same recovery action" {
+    provide { std.sys.Host } {
+        let .Ok(j) = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        let matching = read_marker_str("marker_matching.txt")
+        let restore_state = RecoveryState { journal: j.clone(), marker: .None, aborted: false }
+        assert reconcile(restore_state) == reconcile(restore_state)
+
+        let cleanup_state = RecoveryState {
+            journal: j,
+            marker: .Some(matching),
+            aborted: false,
+        }
+        assert reconcile(cleanup_state) == reconcile(cleanup_state)
+        assert reconcile(cleanup_state) == .CleanupOnly
+    }
+}

@@ -79,7 +79,7 @@ pub fn is_under(path: str, root: str) -> bool {
     let p = trim_seps(path)
     let r = trim_seps(root)
     if r.len() == 0u64 {
-        return p.len() > 0u64
+        return std.text.starts_with(path, "/")
     }
     if p == r {
         return true
@@ -335,17 +335,18 @@ pub fn normalize_current_reference(raw: str) -> str {
 }
 
 /// Deduped quarantine list (`crates/zerodeck-updater/src/state.rs:262-266`).
-pub fn quarantine_add(move list: Vec<str>, generation: str) -> Vec<str> {
+pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let found = false
     for item in list {
         if item == generation {
-            return list
+            found = true
         }
-    }
-    let out = Vec.new<str>()
-    for item in list {
         out.push(item.clone())
     }
-    out.push(generation.clone())
+    if !found {
+        out.push(generation.clone())
+    }
     out
 }
 

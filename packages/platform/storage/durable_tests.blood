@@ -1,0 +1,128 @@
+/// Tests for durable writes, mode `0600` secrets, parent-dir sync, exclusive creation, and
+/// `create_dir_mode`.
+///
+/// Covers `crates/zerodeck-platform/src/lib.rs:232-270, 376-439` (cases 8, 9, 15-17) and
+/// `crates/zerodeck-platform/src/fs.rs:101-166`.
+namespace storage
+
+fn dbytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.into_vec()
+}
+
+fn dstr(v: Vec<u8>) -> str fails { std.Malformed } {
+    std.bytes.to_str(v.view_of())?
+}
+
+test "write_durable replaces existing file without leaving temp files (MemFs and TempDir)" {
+    provide { std.sys.MemFs } {
+        let target = "/cfg/loader.json"
+        assert write_durable(target, dbytes("{\"v\":1}").view_of(), .Stable) is .Ok(())
+        assert write_durable(target, dbytes("{\"v\":2}").view_of(), .Ordered) is .Ok(())
+        assert dstr(std.sys.Fs.read(target)?)? == "{\"v\":2}"
+
+        let entries = std.sys.Fs.list("/cfg")?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "loader.json"
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("loader.json")?
+        assert write_durable(target, dbytes("{\"v\":1}").view_of(), .Stable) is .Ok(())
+        assert write_durable(target, dbytes("{\"v\":2}").view_of(), .Ordered) is .Ok(())
+        assert dstr(std.sys.Fs.read(target)?)? == "{\"v\":2}"
+
+        let entries = std.sys.Fs.list(dir.path())?
+        for e in entries {
+            assert !std.text.contains(e.name, ".tmp.")
+        }
+        assert entries.len() == 1u64
+        assert sync_dir(dir.path()) is .Ok(())
+    }
+}
+
+test "write_secret_durable sets mode 0600 and leaves no temp files on real TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("secret.json")?
+        assert write_secret_durable(target, dbytes("{\"token\":\"x\"}").view_of()) is .Ok(())
+
+        let st = std.sys.Fs.lstat(target)?
+        let mode = st.mode.to_u32() & 0o777u32
+        assert mode == 0o600u32
+        assert dstr(std.sys.Fs.read(target)?)? == "{\"token\":\"x\"}"
+
+        // Overwrite keeps mode 0600 and leaves no sibling temp files.
+        assert write_secret_durable(target, dbytes("{\"token\":\"y\"}").view_of()) is .Ok(())
+        let st2 = std.sys.Fs.lstat(target)?
+        assert (st2.mode.to_u32() & 0o777u32) == 0o600u32
+        assert dstr(std.sys.Fs.read(target)?)? == "{\"token\":\"y\"}"
+        assert std.sys.Fs.list(dir.path())?.len() == 1u64
+    }
+}
+
+test "write_new_exclusive creates file once and refuses existing targets and dangling symlinks" {
+    provide { std.sys.MemFs } {
+        let target = "/excl/once.bin"
+        assert write_new_exclusive(target, dbytes("first").view_of(), 0o600u32, .Stable) is .Ok(())
+        assert dstr(std.sys.Fs.read(target)?)? == "first"
+
+        // Second call must fail because target already exists.
+        assert write_new_exclusive(target, dbytes("second").view_of(), 0o600u32, .Stable)
+            is .Err(.Io { .. })
+        assert dstr(std.sys.Fs.read(target)?)? == "first"
+
+        // Dangling symlink must also block `CreateNew` (`O_EXCL`).
+        std.sys.Fs.symlink("/excl/nonexistent", "/excl/dangling")?
+        assert write_new_exclusive("/excl/dangling", dbytes("boom").view_of(), 0o600u32, .Stable)
+            is .Err(.Io { .. })
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("once.secret")?
+        assert write_new_exclusive(target, dbytes("s1").view_of(), 0o600u32, .Stable) is .Ok(())
+        let st = std.sys.Fs.lstat(target)?
+        assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+        assert write_new_exclusive(target, dbytes("s2").view_of(), 0o600u32, .Stable)
+            is .Err(.Io { .. })
+        assert dstr(std.sys.Fs.read(target)?)? == "s1"
+    }
+}
+
+test "write_atomic_no_sync writes and replaces cleanly" {
+    provide { std.sys.MemFs } {
+        let target = "/fast/cache.json"
+        assert write_atomic_no_sync(target, dbytes("a").view_of()) is .Ok(())
+        assert write_atomic_no_sync(target, dbytes("b").view_of()) is .Ok(())
+        assert dstr(std.sys.Fs.read(target)?)? == "b"
+    }
+}
+
+test "create_dir_mode creates nested dirs with mode and rejects symlink targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let nested = dir.join("ipc/1000")?
+        let parent = dir.join("ipc")?
+        assert create_dir_mode(nested, 0o700u32) is .Ok(())
+        let st_parent = std.sys.Fs.lstat(parent)?
+        let st_nested = std.sys.Fs.lstat(nested)?
+        assert (st_parent.mode.to_u32() & 0o777u32) == 0o700u32
+        assert (st_nested.mode.to_u32() & 0o777u32) == 0o700u32
+
+        // Symlink target must be rejected without touching the symlink's target permissions.
+        let outside = dir.join("outside")?
+        assert create_dir_mode(outside, 0o755u32) is .Ok(())
+        let outside_mode = std.sys.Fs.lstat(outside)?.mode.to_u32() & 0o777u32
+        let link = dir.join("evil-link")?
+        std.sys.Fs.symlink(outside, link)?
+        assert create_dir_mode(link, 0o700u32) is .Err(.Io { .. })
+        assert (std.sys.Fs.lstat(outside)?.mode.to_u32() & 0o777u32) == outside_mode
+    }
+}

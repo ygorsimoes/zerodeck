@@ -1,0 +1,48 @@
+/// TODO(libsodium): Replace this single-file backend with audited libsodium
+/// (`crypto_sign_verify_detached` + canonical/small-order checks matching `ed25519_dalek`'s
+/// `verify_strict`) once the native static library is wired into the build.
+///
+/// Until then, `std.crypto.ed25519_verify_bytes` is EARLY PRE-ALPHA and UNAUDITED.
+/// Keeping it strictly isolated in this one file makes the swap a single-boundary change:
+/// nothing else in the ZeroDeck Blood dependency graph may import or call `std.crypto`.
+///
+/// Contract mapped from:
+/// - `crates/zerodeck-updater/src/catalog.rs:703-726` (`parse_trusted_keys`, `signature_matches`,
+///   `verify_signature` using `VerifyingKey::verify_strict`)
+/// - `crates/zerodeck-updater/src/preview.rs:212-235,289-307` (verify exact raw bytes before
+///   parsing any descriptor or index field)
+/// - `docs/migration/zerodeck-blood-analysis.md` §5.6 (crypto boundary decision)
+///
+/// Strict verification rules enforced by `std.crypto.ed25519_verify_bytes`:
+/// - `signature.len == 64` and `pubkey.len == 32` (fail closed otherwise)
+/// - canonical scalar `S < L` (`ed_scalar_canonical_words`)
+/// - canonical curve point `R` (`ed_y_canonical` and `x == 0 && sign == 1` rejected)
+/// - canonical non-identity prime-order public key (rejects `y >= p`, identity, order-2/4/8
+///   small-order points via `ed_decode_prime_order`)
+namespace trust_crypto
+
+/// Outcome of verifying a detached Ed25519 signature over exact raw bytes.
+@derive(Copy, Eq)
+pub enum CheckResult {
+    Valid,
+    Invalid,
+}
+
+/// Verifies a detached 64-byte Ed25519 signature over `descriptor_bytes` under `pubkey`
+/// (32 raw bytes) with `verify_strict` semantics.
+///
+/// Callers must pass the exact wire bytes before any JSON parsing or re-serialization
+/// (`docs/migration/zerodeck-blood-analysis.md` §6.1).
+pub fn verify(descriptor_bytes: [u8], signature: [u8], pubkey: [u8]) -> CheckResult {
+    if pubkey.len != 32u64 || signature.len != 64u64 {
+        return .Invalid
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = pubkey[i]
+    }
+    match std.crypto.ed25519_verify_bytes(key, descriptor_bytes, signature) {
+        std.crypto.SignatureCheck.Valid => .Valid,
+        std.crypto.SignatureCheck.Invalid => .Invalid,
+    }
+}

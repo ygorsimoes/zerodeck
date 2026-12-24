@@ -1,0 +1,11 @@
+/// Isolated Ed25519 signature verification boundary (`verify_strict` semantics).
+///
+/// Pure calculation (`caps: []`, no filesystem, clock, network, or RNG).
+/// Only `trust_crypto.blood` may reference `std.crypto`; see the narrow exception in
+/// `tools/check-graph.sh`.
+Package {
+    name: "trust_crypto"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

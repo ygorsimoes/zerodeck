@@ -1,0 +1,13 @@
+/// Pure release-channel, pin, and preview selection rules plus offline anchor/switch-back state.
+///
+/// Reuses the monotonic trust floor package (`trust`); performs no network, clock, or filesystem
+/// I/O (`caps: []`).
+Package {
+    name: "selection"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "trust", caps: [] }
+    ]
+}

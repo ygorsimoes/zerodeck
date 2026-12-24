@@ -7,10 +7,14 @@
 #   3. Confere que o grafo e aciclico (blood map ja falha em ciclo, mas o script nao confia nisso).
 #   4. Bloqueia `pkg/tls`, `pkg/jwt`, `pkg/bls` e `pkg/secp256k1` como dependencia direta em
 #      qualquer pacote de producao (cripto nao auditada).
-#      Excecao documentada: apenas `packages/runtime/gateway*` pode depender de `pkg/http`
+#      Excecao documentada (1): apenas `packages/runtime/gateway*` pode depender de `pkg/http`
 #      (para reaproveitar o parser HTTP/1.1 e evitar reimplementacao sujeita a smuggling).
 #      TLS nao e usado ali: nenhum arquivo `.blood` em `packages/runtime/gateway*` pode
 #      referenciar `http.Tls`, `tls.` ou `TlsTransport`.
+#      Excecao documentada (2): `std.crypto` so e permitido no adaptador isolado
+#      `packages/lifecycle/trust_crypto/trust_crypto.blood` (fronteira unica ate libsodium);
+#      nenhum outro arquivo `.blood` de producao ou teste pode referenciar `std.crypto`.
+#      `pkg/tls` continua proibido em todo o grafo.
 #   5. Reporta ffi/allow_ffi fora de packages/platform/* como erro.
 #
 # Uso: tools/check-graph.sh [workspace-root]
@@ -63,6 +67,15 @@ for f in "${pkgfiles[@]}"; do
       done < <(find "$dir" -maxdepth 2 -name '*.blood' ! -name 'package.blood' | sort)
       ;;
   esac
+  # `std.crypto` e restrito ao adaptador isolado `packages/lifecycle/trust_crypto/trust_crypto.blood`
+  while IFS= read -r src; do
+    if [ "$src" = "packages/lifecycle/trust_crypto/trust_crypto.blood" ]; then
+      continue
+    fi
+    if grep -vE '^[[:space:]]*//' "$src" | grep -qE 'std\.crypto'; then
+      fail "$src referencia std.crypto fora do adaptador isolado packages/lifecycle/trust_crypto/trust_crypto.blood"
+    fi
+  done < <(find "$dir" -maxdepth 3 -name '*.blood' ! -name 'package.blood' | sort)
   # ffi so em packages/platform/*
   if grep -qE 'allow_ffi: true|ffi: Ffi' "$f"; then
     case "$dir" in

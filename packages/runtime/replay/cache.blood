@@ -174,35 +174,17 @@ pub fn ReplayCache.in_flight_count(cache: ReplayCache) -> u64 {
     count
 }
 
-/// Removes entry at `idx` from `entries`.
-priv fn remove_at(entries: Vec<CacheEntry>, idx: u64) -> Vec<CacheEntry> {
-    let n = entries.len()
-    let next = Vec.with_capacity<CacheEntry>(n - 1u64)
-    let j = 0u64
-    while j < n {
-        if j != idx {
-            next.push(entries[j].clone())
-        }
-        j = j + 1u64
-    }
-    next
-}
-
 /// Removes `Completed` entries whose age at `now_ns` is `>= ttl_ns`
 /// (`crates/zerodeck-server/src/ws_sync.rs:317-324`).
-/// `InFlight` entries never expire.
+/// `InFlight` entries never expire. Compacts in place with zero entry clones.
 pub fn ReplayCache.prune_expired(mut cache: ReplayCache, now_ns: u64) {
-    let kept = Vec.new<CacheEntry>()
-    for entry in cache.entries {
-        let keep = match entry.state {
+    let ttl_ns = cache.ttl_ns
+    cache.entries.retain(|entry: CacheEntry| -> bool {
+        match entry.state {
             .InFlight { .. } => true,
-            .Completed { stored_at_ns, .. } => sat_sub(now_ns, stored_at_ns) < cache.ttl_ns,
+            .Completed { stored_at_ns, .. } => sat_sub(now_ns, stored_at_ns) < ttl_ns,
         }
-        if keep {
-            kept.push(entry.clone())
-        }
-    }
-    cache.entries = kept
+    })
 }
 
 /// Finds the index of `key` in `cache.entries`, if present.
@@ -253,7 +235,7 @@ pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
         if completed <= cache.capacity || !found_oldest {
             break
         }
-        cache.entries = remove_at(cache.entries, oldest_idx)
+        let _ = cache.entries.try_remove(oldest_idx)
     }
 }
 
@@ -377,7 +359,7 @@ pub fn ReplayCache.abort_in_flight(mut cache: ReplayCache, key: DedupKey) -> boo
                 cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
             }
             cache.conn_waiting = sat_sub(cache.conn_waiting, joined_waiters)
-            cache.entries = remove_at(cache.entries, idx)
+            let _ = cache.entries.try_remove(idx)
             true
         }
         .Completed { .. } => false,
@@ -397,7 +379,7 @@ pub fn ReplayCache.complete(
 ) -> CompleteOutcome {
     cache.prune_expired(now_ns)
 
-    let maybe_idx = cache.find_index(key.clone())
+    let maybe_idx = cache.find_index(key)
     match maybe_idx {
         .Some(idx) => match cache.entries[idx].state {
             .InFlight { has_permit, leader_waiting, joined_waiters } => {
@@ -413,7 +395,7 @@ pub fn ReplayCache.complete(
                 }
                 cache.conn_waiting = sat_sub(cache.conn_waiting, joined_waiters)
                 if cache.capacity == 0u64 {
-                    cache.entries = remove_at(cache.entries, idx)
+                    let _ = cache.entries.try_remove(idx)
                     return CompleteOutcome {
                         retained: false,
                         had_in_flight: true,
@@ -496,20 +478,17 @@ pub fn ReplayCache.complete(
 /// (`crates/zerodeck-server/src/ws_sync.rs:241-246`).
 /// Returns the count of evicted entries.
 pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -> u64 {
-    let kept = Vec.new<CacheEntry>()
     let evicted = 0u64
-    for entry in cache.entries {
+    cache.entries.retain(|entry: CacheEntry| -> bool {
         let should_evict = match entry.state {
             .Completed { .. } => entry.key.scope == scope && entry.key.id == id,
             .InFlight { .. } => false,
         }
         if should_evict {
             evicted = evicted + 1u64
-        } else {
-            kept.push(entry.clone())
         }
-    }
-    cache.entries = kept
+        !should_evict
+    })
     evicted
 }
 

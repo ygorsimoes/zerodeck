@@ -151,6 +151,8 @@ pub linear struct GatewayServer {
     priv queue: WsDetachQueue,
     priv drain_ms: u64,
     priv tick_ms: u64,
+    priv date_sec: u64,
+    priv date_buf: [u8; 37],
 }
 
 /// Opens the listener, registers `SIGTERM`/`SIGINT` watcher, compiles the daemon router,
@@ -205,6 +207,8 @@ pub fn GatewayServer.open(
             queue: queue.share(),
             drain_ms: srv_cfg.drain_ms,
             tick_ms: srv_cfg.tick_ms,
+            date_sec: 18446744073709551615u64,
+            date_buf: [0u8; 37],
         }
     } catch {
         err => {
@@ -247,10 +251,12 @@ pub fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { st
 /// dispatches stream I/O, and returns `false` once draining has finished.
 pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    let now = http.Now {
-        ms: now_ms,
-        date: http.date_header(std.time.Timestamp { ns: now_ms.to_i64() * 1_000_000i64 }),
+    let sec = now_ms / 1_000u64
+    if sec != s.date_sec {
+        s.date_sec = sec
+        s.date_buf = http.date_header(std.time.Timestamp { ns: sec.to_i64() * 1_000_000_000i64 })
     }
+    let now = http.Now { ms: now_ms, date: s.date_buf }
     let sig: Option<std.sys.Signal> = match (try std.sys.Signals.try_recv(s.signals)) {
         .Ok(v) => v,
         .Err(_) => .None,
@@ -281,6 +287,8 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { std.sys.Net, std.sys.P
         queue,
         drain_ms: _,
         tick_ms: _,
+        date_sec: _,
+        date_buf: _,
     } = move s
     reactor.close_sockets(transport)
     try {

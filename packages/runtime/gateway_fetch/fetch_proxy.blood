@@ -213,17 +213,10 @@ priv fn read_client_some(
     let dl = if timeout_ms == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ms * 1_000_000u64 }
     let raw_fd = fd.borrow().raw_fd()
     let tok = std.sys.Token { raw: CLIENT_POLL_TOKEN }
-    let scratch = std.bytes.Bytes.with_capacity(max_bytes)
     loop {
-        scratch.clear()
-        let res = try std.sys.Net.recv_upto(fd, mut scratch, max_bytes)
+        let res = try std.sys.Net.recv_upto(fd, mut out, max_bytes)
         match res {
-            .Ok(n) => {
-                if n > 0u64 {
-                    out.push_bytes(scratch.view_of())
-                }
-                return .Some(n)
-            }
+            .Ok(n) => return .Some(n),
             .Err(err) => {
                 if !is_retryable_io(err) {
                     return .None
@@ -490,7 +483,7 @@ pub fn handle_fetch_fd(
     }
 
     // 5. Open pinned multi-hop upstream stream.
-    let upstream = match (try open_upstream_pinned(cfg, policy_method, fetch_url, req_headers, body)) {
+    let upstream = match (try open_upstream_pinned(cfg, policy_method, fetch_url, req_headers, move body)) {
         .Ok(u) => move u,
         .Err(err) => {
             let st = fetch_error_status(err)
@@ -532,10 +525,11 @@ pub fn handle_fetch_fd(
     let total_streamed: u64 = 0u64
     let ok = true
     if has_body {
+        let frame = std.bytes.Bytes.new()
         loop {
             match (try upstream.read_chunk()) {
                 .Ok(.Some(chunk)) => {
-                    let frame = std.bytes.Bytes.with_capacity(chunk.len() + 24u64)
+                    frame.clear()
                     http.write_chunk(mut frame, chunk_writer, chunk.view_of())
                     if !write_client_all(client_fd, mut poller, mut events, frame.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS) {
                         ok = false

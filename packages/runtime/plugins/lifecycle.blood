@@ -247,38 +247,37 @@ priv fn lc_sort_entries_by_dir(entries: Vec<PluginEntry>) -> Vec<PluginEntry> {
     for e in entries {
         out.push(e.clone())
     }
-    let n = out.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if lc_str_less(out[j].directory, out[i].directory) {
-                let tmp = out[i].clone()
-                out[i] = out[j].clone()
-                out[j] = tmp
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
+    out.sort_by(|a: PluginEntry, b: PluginEntry| -> std.Ordering {
+        std.text.cmp(a.directory, b.directory)
+    })
     out
 }
 
 /// Reads the effective disabled list preferring `disabledPlugins` over legacy `disabled_plugins`,
 /// preserving order and removing duplicates (`manager.rs:1453-1461,1551-1567`).
 pub fn resolve_disabled_list(primary: Option<Vec<str>>, legacy: Option<Vec<str>>) -> Vec<str> {
-    let source = match primary {
-        .Some(list) => list.clone(),
-        .None => match legacy {
-            .Some(list) => list.clone(),
-            .None => return Vec.new<str>(),
-        },
-    }
-    let out = Vec.with_capacity<str>(source.len())
-    for name in source {
-        if !lc_contains_str(out.clone(), name) {
-            out.push(name.clone())
+    let out = Vec.new<str>()
+    let seen = std.Set.new<str>()
+    match primary {
+        .Some(list) => {
+            for name in list {
+                if !seen.contains_str(name) {
+                    let _ = seen.insert_str_view(name)
+                    out.push(name.clone())
+                }
+            }
         }
+        .None => match legacy {
+            .Some(list) => {
+                for name in list {
+                    if !seen.contains_str(name) {
+                        let _ = seen.insert_str_view(name)
+                        out.push(name.clone())
+                    }
+                }
+            }
+            .None => {}
+        },
     }
     out
 }
@@ -287,15 +286,15 @@ pub fn resolve_disabled_list(primary: Option<Vec<str>>, legacy: Option<Vec<str>>
 /// manifest name (`discovery.rs:64-82`). Returns `(kept, skipped_directories)`.
 pub fn dedup_discovered_plugins(entries: Vec<PluginEntry>) -> (Vec<PluginEntry>, Vec<str>) {
     let sorted = lc_sort_entries_by_dir(entries)
-    let seen_names = Vec.new<str>()
+    let seen_names = std.Set.new<str>()
     let kept = Vec.with_capacity<PluginEntry>(sorted.len())
     let skipped = Vec.new<str>()
-    for entry in sorted {
-        if lc_contains_str(seen_names.clone(), entry.name) {
+    for entry in move sorted {
+        if seen_names.contains_str(entry.name) {
             skipped.push(entry.directory.clone())
         } else {
-            seen_names.push(entry.name.clone())
-            kept.push(entry.clone())
+            let _ = seen_names.insert_str_view(entry.name)
+            kept.push(move entry)
         }
     }
     (kept, skipped)
@@ -326,18 +325,18 @@ pub fn order_plugins(entries: Vec<PluginEntry>, configured_order: Vec<str>) -> V
         return sorted
     }
     let result = Vec.with_capacity<PluginEntry>(sorted.len())
-    let used_dirs = Vec.with_capacity<str>(sorted.len())
+    let used_dirs = std.Set.new<str>()
     for name in configured_order {
-        for entry in sorted.clone() {
-            if entry.name == name && !lc_contains_str(used_dirs.clone(), entry.directory) {
-                used_dirs.push(entry.directory.clone())
+        for entry in sorted {
+            if entry.name == name && !used_dirs.contains_str(entry.directory) {
+                let _ = used_dirs.insert_str_view(entry.directory)
                 result.push(entry.clone())
                 break
             }
         }
     }
     for entry in sorted {
-        if !lc_contains_str(used_dirs.clone(), entry.directory) {
+        if !used_dirs.contains_str(entry.directory) {
             result.push(entry.clone())
         }
     }
@@ -366,9 +365,9 @@ pub fn next_inventory_snapshot(
     let ordered = order_plugins(entries, configured_order)
     let summaries = Vec.with_capacity<PluginSummary>(ordered.len())
     for p in ordered {
-        let disabled = lc_contains_str(disabled_list.clone(), p.name)
+        let disabled = lc_contains_str(disabled_list, p.name)
         let loadable = is_loadable(disabled, safe_mode)
-        let (raw_state, raw_reason) = lc_find_status(statuses.clone(), p.name)
+        let (raw_state, raw_reason) = lc_find_status(statuses, p.name)
         let state: PluginState = match raw_reason {
             .Some(_) => .Failed,
             .None => raw_state,
@@ -453,7 +452,7 @@ pub fn debug_plugins_for_watch(
     }
     let out = Vec.new<PluginEntry>()
     for p in entries {
-        if p.is_debug && !lc_contains_str(disabled_list.clone(), p.name) {
+        if p.is_debug && !lc_contains_str(disabled_list, p.name) {
             out.push(p.clone())
         }
     }
@@ -627,7 +626,7 @@ pub fn begin_operation(
     target: str,
     operation_id: str,
 ) -> Result<Vec<ActiveOperation>, LifecycleError> {
-    for op in active.clone() {
+    for op in active {
         if op.target == target {
             return .Err(.OperationConflict {
                 target: target.clone(),

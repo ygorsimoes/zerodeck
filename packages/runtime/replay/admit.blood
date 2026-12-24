@@ -147,14 +147,19 @@ pub fn admit(
         return .Indeterminate { reason: .TooManyPendingCalls }
     }
 
-    // Check existing entry for `(scope, id, route, args_key)`.
-    match cache.get(key.clone()) {
-        .Some(.Completed { reply, .. }) => {
-            return .Replay { reply }
-        }
-        .Some(.InFlight { .. }) => {
-            let _ = cache.add_waiter(key.clone())
-            return .Join { key }
+    // Check existing entry for `(scope, id, route, args_key)` without cloning the key for a
+    // lookup; only a Replay hit clones its reply frame.
+    match cache.find_index(key) {
+        .Some(idx) => {
+            match cache.entries[idx].state {
+                .Completed { reply, .. } => {
+                    return .Replay { reply: reply.clone() }
+                }
+                .InFlight { .. } => {
+                    let _ = cache.add_waiter(key)
+                    return .Join { key }
+                }
+            }
         }
         .None => {}
     }
@@ -190,7 +195,7 @@ pub fn acquire_or_rollback(
     mut cache: ReplayCache,
     key: DedupKey,
 ) -> Result<(), IndeterminateReason> {
-    if cache.try_acquire_permit(key.clone()) {
+    if cache.try_acquire_permit(key) {
         return .Ok(())
     }
     let _ = cache.abort_in_flight(key)

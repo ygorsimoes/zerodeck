@@ -6,7 +6,7 @@
 /// produces deterministic frame text/ANSI strings. `test_caps: [.Fs]` is only for golden fixtures.
 Package {
     name: "terminal"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: [.Fs]
 }

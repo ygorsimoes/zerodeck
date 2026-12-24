@@ -117,11 +117,6 @@ check-blood:
     just _dto-check
     just _blood-build
 
-# Retained alias for callers of the old `rust` check recipe while branch protection migrates
-[group('checks')]
-check-rust:
-    just check-blood
-
 # Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
 [group('checks')]
 check-protocol:
@@ -217,7 +212,7 @@ browser-smoke base="http://127.0.0.1:1337":
 browser-e2e base="http://127.0.0.1:1337":
     ZERODECK_E2E_URL="{{ base }}" pnpm --dir frontend exec playwright test
 
-# Declared version markers across VERSION, Cargo.toml, Python and frontend
+# Declared version markers across VERSION, Blood manifests, Python and frontend
 [group('checks')]
 check-release-versions:
     {{ dev }} just _check-release-versions
@@ -700,10 +695,6 @@ _dto-check:
     {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
     {{ blood }} ./.blood/bin/zerodeck-dto-gen
     {{ blood }} bash -lc 'set -euo pipefail; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = 44; test "${generated}" = 44; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
-
-# Kept as an internal alias for older callers of the removed Rust protocol recipe.
-[private]
-_protocol-contracts: _dto-check
 
 [private]
 _dto-update:

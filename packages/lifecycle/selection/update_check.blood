@@ -1,0 +1,66 @@
+/// Public update-check snapshot codes and recording helpers.
+namespace selection
+
+/// Maps a `Reason` to a coarse public code that never leaks paths or URLs (`update_check.rs:117-149`).
+pub fn failure_code(reason: Reason) -> CheckFailureCode {
+    match reason {
+        .ChannelMismatch { .. }
+        | .UnsafeTarget { .. }
+        | .InvalidDigest { .. }
+        | .InvalidBuildId
+        | .VersionConflict { .. } => .Rejected,
+        .TrustRejected { reason: tr } => match tr {
+            trust.RejectReason.MetadataExpired { .. }
+            | trust.RejectReason.ClockRollback { .. } => .Expired,
+            _ => .Rejected,
+        },
+        _ => .Invalid,
+    }
+}
+
+/// Records the public outcome of an advisory check (`update_check.rs:39-64`).
+pub fn record_update_check(
+    channel: trust.Channel,
+    result: ChooseResult,
+    verified_at_s: u64,
+    expires_at_s: u64,
+) -> UpdateCheckSnapshot {
+    let ch_name = channel.as_str()
+    match result {
+        .Target(t) => {
+            let (ver, dig, ch) = match t {
+                .ChannelRelease { version, digest, channel: c, .. } => (version.clone(), digest.clone(), c.as_str()),
+                .PinnedRelease { version, digest, .. } => (version.clone(), digest.clone(), ch_name.clone()),
+            }
+            UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .Available,
+                available: .Some(AvailableSummary { version: ver, digest: dig, channel: ch }),
+                valid_until: .Some(expires_at_s),
+                failure: .None,
+            }
+        }
+        .Reason(r) => match r {
+            .NoRelease { .. } | .AlreadyInstalled { .. } => UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .UpToDate,
+                available: .None,
+                valid_until: .Some(expires_at_s),
+                failure: .None,
+            },
+            _ => UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .Failed,
+                available: .None,
+                valid_until: .None,
+                failure: .Some(failure_code(r)),
+            },
+        },
+    }
+}

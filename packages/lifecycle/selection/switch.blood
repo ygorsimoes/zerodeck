@@ -1,0 +1,333 @@
+/// Offline preview switch, commit, revert, bump, and switch-back transitions.
+namespace selection
+
+// --- Offline preview switch, bump, commit, revert, and switch-back ---
+
+/// Stages a preview switch while saving the pre-preview anchor generation, selection, host
+/// identity and host backup path (`state.rs:943-1020`, `tests/preview_switch.rs:134-260`).
+///
+/// If a preview session is already active, the ORIGINAL anchor, anchor_host, and
+/// anchor_host_backup are preserved so offline `switch_back` still returns to the real release.
+pub fn preview_switch(
+    state: SelectionState,
+    entry: PreviewEntry,
+    expected_baseline: Option<str>,
+    anchor_host_backup: Option<str>,
+    tx_id: str,
+    now_s: u64,
+) -> SwitchOutcome {
+    if state.pending.is_some() {
+        return .Error(.PendingInFlight)
+    }
+    let expires_s = entry.expires_ns / trust.NS_PER_SEC
+    if expires_s <= now_s {
+        return .Error(.PreviewExpired { expires: expires_s, now: now_s })
+    }
+    if !is_valid_sha256(entry.digest) {
+        return .Error(.InvalidDigest { value: entry.digest.clone() })
+    }
+    if str_contains(state.quarantined, entry.digest) {
+        return .Error(.Quarantined { digest: entry.digest.clone() })
+    }
+
+    let current_gen: str = match state.confirmed {
+        .Some(c) => c.generation.clone(),
+        .None => "",
+    }
+    match expected_baseline {
+        .Some(exp) => {
+            if exp != current_gen {
+                return .Error(.BaselineMismatch { expected: exp.clone(), actual: current_gen.clone() })
+            }
+        }
+        .None => {}
+    }
+
+    let (anchor, anchor_host, backup, prev_preview) = match state.preview {
+        .Some(existing) => (
+            existing.anchor.clone(),
+            existing.anchor_host.clone(),
+            existing.anchor_host_backup.clone(),
+            Option<str>.Some(existing.digest.clone()),
+        ),
+        .None => (
+            state.confirmed.clone(),
+            state.host.clone(),
+            anchor_host_backup.clone(),
+            Option<str>.None,
+        ),
+    }
+
+    let session = PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr: entry.pr,
+        tested_sha: entry.tested_sha.clone(),
+        scope: entry.scope,
+        version: entry.version.clone(),
+        build_id: entry.build_id.clone(),
+        digest: entry.digest.clone(),
+        anchor,
+        anchor_host,
+        anchor_host_backup: backup,
+        previous_preview: prev_preview,
+        entered_at: now_s,
+        expires: expires_s,
+    }
+
+    let prev_opt: Option<str> = if current_gen.is_empty() { .None } else { .Some(current_gen) }
+    let next_pending = PendingChoice {
+        id: tx_id.clone(),
+        previous: prev_opt,
+        candidate: entry.digest.clone(),
+        candidate_host: .None,
+        rollback_target: .None,
+        selection: .Unknown,
+        data_schema: CURRENT_DATA_SCHEMA,
+        preview: .Some(session),
+        preview_exit: false,
+    }
+
+    .State(SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .Some(next_pending),
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    })
+}
+
+/// Commits the pending transaction into `confirmed`, rotating rollback and managing preview
+/// entry/exit (`crates/zerodeck-updater/src/state.rs:172-261`).
+pub fn commit_pending(state: SelectionState) -> SelectionState {
+    let .Some(pending) = state.pending else {
+        return state.clone()
+    }
+    let anchor_gen: Option<str> = match state.preview {
+        .Some(session) => match session.anchor {
+            .Some(a) => .Some(a.generation.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let returning_to_anchor = match anchor_gen {
+        .Some(ag) => ag == pending.candidate,
+        .None => false,
+    }
+    let leaving_preview = match state.preview {
+        .Some(_) => pending.preview_exit || returning_to_anchor,
+        .None => false,
+    }
+
+    let prev_gen: Option<str> = match state.confirmed {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
+    let prev_sel: trust.Selection = match state.confirmed {
+        .Some(c) => c.selection.clone(),
+        .None => .Unknown,
+    }
+    let prev_schema = match state.confirmed {
+        .Some(c) => c.data_schema,
+        .None => CURRENT_DATA_SCHEMA,
+    }
+
+    let next_sel = match pending.selection {
+        .Unknown => prev_sel.clone(),
+        _ => pending.selection.clone(),
+    }
+    let next_confirmed = Option<ConfirmedGeneration>.Some(ConfirmedGeneration {
+        generation: pending.candidate.clone(),
+        selection: next_sel,
+        data_schema: pending.data_schema,
+    })
+    let next_host: Option<HostIdentity> = match pending.candidate_host {
+        .Some(h) => .Some(h.clone()),
+        .None => state.host.clone(),
+    }
+
+    let next_rollback: Option<str> = state.rollback_target.clone()
+    let next_rollback_sel: Option<trust.Selection> = state.rollback_selection.clone()
+    let next_rollback_schema = state.rollback_data_schema
+
+    match pending.rollback_target {
+        .Some(req) => {
+            if req != pending.candidate {
+                next_rollback = .Some(req.clone())
+                next_rollback_sel = .None
+            }
+        }
+        .None => {
+            if leaving_preview {
+                // Never keep the preview generation itself as a plain rollback target.
+                next_rollback = match anchor_gen {
+                    .Some(ag) => if ag != pending.candidate { .Some(ag.clone()) } else { .None },
+                    .None => .None,
+                }
+                next_rollback_sel = .None
+            } else {
+                match prev_gen {
+                    .Some(pg) => {
+                        if pg != pending.candidate {
+                            next_rollback = .Some(pg.clone())
+                            next_rollback_sel = .Some(prev_sel)
+                            next_rollback_schema = prev_schema
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    let next_preview: Option<PreviewSession> = match pending.preview {
+        .Some(session) => {
+            next_rollback = match session.anchor {
+                .Some(a) => if a.generation != pending.candidate {
+                    .Some(a.generation.clone())
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            .Some(session.clone())
+        }
+        .None => if leaving_preview { .None } else { state.preview.clone() },
+    }
+
+    SelectionState {
+        schema: state.schema,
+        confirmed: next_confirmed,
+        rollback_target: next_rollback,
+        rollback_selection: next_rollback_sel,
+        rollback_data_schema: next_rollback_schema,
+        host: next_host,
+        preview: next_preview,
+        pending: .None,
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: .Some(pending.id.clone()),
+    }
+}
+
+/// Abandons an interrupted pending transaction without changing confirmed, rollback, or preview
+/// (`crates/zerodeck-updater/src/state.rs:264-266`).
+pub fn revert_pending(state: SelectionState) -> SelectionState {
+    SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .None,
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    }
+}
+
+/// Advances the active generation and records the new selection (`bump`, `state.rs:172-240`).
+pub fn bump(
+    state: SelectionState,
+    new_generation: str,
+    next_selection: trust.Selection,
+    data_schema: u32,
+    tx_id: str,
+) -> SwitchOutcome {
+    if state.pending.is_some() {
+        return .Error(.PendingInFlight)
+    }
+    if !is_valid_sha256(new_generation) {
+        return .Error(.InvalidDigest { value: new_generation.clone() })
+    }
+    if str_contains(state.quarantined, new_generation) {
+        return .Error(.Quarantined { digest: new_generation.clone() })
+    }
+    let prev_opt: Option<str> = match state.confirmed {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
+    let staged = SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .Some(PendingChoice {
+            id: tx_id.clone(),
+            previous: prev_opt,
+            candidate: new_generation.clone(),
+            candidate_host: .None,
+            rollback_target: .None,
+            selection: next_selection.clone(),
+            data_schema,
+            preview: .None,
+            preview_exit: false,
+        }),
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    }
+    .State(commit_pending(staged))
+}
+
+/// Offline `switch_back`: restores the saved anchor generation, selection and (for `Full`
+/// previews) the anchor host identity (`ADR 0018`, `ADR 0019`, `tests/preview_switch.rs:64-130,382-452`).
+pub fn switch_back(state: SelectionState) -> SwitchOutcome {
+    match state.preview {
+        .Some(session) => {
+            let .Some(anchor) = session.anchor else {
+                return .Error(.MissingAnchor)
+            }
+            let restored_host: Option<HostIdentity> = match session.scope {
+                .Full => match session.anchor_host {
+                    .Some(h) => .Some(h.clone()),
+                    .None => return .Error(.MissingAnchorHost),
+                },
+                .Managed => state.host.clone(),
+            }
+            .State(SelectionState {
+                schema: state.schema,
+                confirmed: .Some(anchor.clone()),
+                rollback_target: .None,
+                rollback_selection: .None,
+                rollback_data_schema: CURRENT_DATA_SCHEMA,
+                host: restored_host,
+                preview: .None,
+                pending: .None,
+                quarantined: state.quarantined.clone(),
+                last_committed_tx: state.last_committed_tx.clone(),
+            })
+        }
+        .None => {
+            let .Some(rb) = state.rollback_target else {
+                return .Error(.NoRollbackTarget)
+            }
+            let rb_sel: trust.Selection = match state.rollback_selection {
+                .Some(s) => s.clone(),
+                .None => .Unknown,
+            }
+            .State(SelectionState {
+                schema: state.schema,
+                confirmed: .Some(ConfirmedGeneration {
+                    generation: rb.clone(),
+                    selection: rb_sel,
+                    data_schema: state.rollback_data_schema,
+                }),
+                rollback_target: .None,
+                rollback_selection: .None,
+                rollback_data_schema: CURRENT_DATA_SCHEMA,
+                host: state.host.clone(),
+                preview: .None,
+                pending: .None,
+                quarantined: state.quarantined.clone(),
+                last_committed_tx: state.last_committed_tx.clone(),
+            })
+        }
+    }
+}

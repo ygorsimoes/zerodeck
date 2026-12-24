@@ -1,0 +1,163 @@
+/// Channel release selection and the public `choose` dispatcher.
+namespace selection
+
+priv fn choose_channel(
+    releases: Vec<CatalogEntry>,
+    channel: trust.Channel,
+    current_version: str,
+    backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    // Look for a matching channel release; if the catalog only carries a document signed for
+    // another channel, surface `ChannelMismatch` (`catalog.rs:450`, `tests/catalog.rs:285`).
+    let found_idx = 0u64
+    let found = false
+    let other_channel: Option<trust.Channel> = .None
+    for i in 0u64..releases.len() {
+        let entry = releases[i]
+        if entry.channel == channel {
+            found_idx = i
+            found = true
+            break
+        } else if other_channel.is_none() {
+            other_channel = .Some(entry.channel)
+        }
+    }
+    if !found {
+        match other_channel {
+            .Some(other) => {
+                // Only treat as replay/mismatch when exactly one foreign entry is present.
+                if releases.len() == 1u64 {
+                    return .Reason(.ChannelMismatch { requested: channel, found: other })
+                }
+            }
+            .None => {}
+        }
+        return .Reason(.NoRelease { channel })
+    }
+
+    let rel = releases[found_idx].clone()
+    if is_blank(rel.build_id) {
+        return .Reason(.InvalidBuildId)
+    }
+    if !is_safe_target(rel.target) {
+        return .Reason(.UnsafeTarget { target: rel.target.clone() })
+    }
+    if !is_valid_sha256(rel.digest) {
+        return .Reason(.InvalidDigest { value: rel.digest.clone() })
+    }
+    let .Some(cand_ver) = parse_semver(rel.version) else {
+        return .Reason(.InvalidVersion { field: "version", value: rel.version.clone() })
+    }
+
+    // Prerelease policy (`catalog.rs:647`, `tests/catalog.rs:394-455`, `ADR 0018`):
+    // - `stable` never selects prereleases (reserved for beta/testing).
+    // - `beta`/`testing` require explicit `allow_prerelease`.
+    if !cand_ver.pre.is_empty() && (channel == .Stable || !backend.allow_prerelease) {
+        return .Reason(.BetaReserved { channel, version: rel.version.clone() })
+    }
+
+    if str_contains(backend.quarantined, rel.digest) {
+        return .Reason(.Quarantined { digest: rel.digest.clone() })
+    }
+
+    // Installed version checks (`catalog.rs:651-664`): downgrade, already-installed, conflict.
+    let installed_opt: Option<str> = if current_version.is_empty() {
+        .None
+    } else {
+        let .Some(inst_ver) = parse_semver(current_version) else {
+            return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
+        }
+        let ord = cmp_semver(cand_ver, inst_ver)
+        if ord < 0i32 && !backend.allow_downgrade {
+            return .Reason(.DowngradeBlocked {
+                candidate: rel.version.clone(),
+                installed: current_version.clone(),
+            })
+        }
+        if ord == 0i32 {
+            match backend.installed_digest {
+                .Some(inst_dig) => {
+                    if inst_dig != rel.digest {
+                        return .Reason(.VersionConflict {
+                            version: rel.version.clone(),
+                            installed_digest: inst_dig.clone(),
+                            candidate_digest: rel.digest.clone(),
+                        })
+                    }
+                    return .Reason(.AlreadyInstalled { version: rel.version.clone(), digest: rel.digest.clone() })
+                }
+                .None => {}
+            }
+        }
+        .Some(current_version.clone())
+    }
+
+    // Clear diagnosis for `min_updater > updater_version` (`catalog.rs:633-641,668-672`).
+    let .Some(req_up) = parse_semver(rel.min_updater) else {
+        return .Reason(.InvalidVersion { field: "min_updater", value: rel.min_updater.clone() })
+    }
+    let .Some(cur_up) = parse_semver(backend.updater_version) else {
+        return .Reason(.InvalidVersion { field: "updater_version", value: backend.updater_version.clone() })
+    }
+    if cmp_semver(req_up, cur_up) > 0i32 {
+        return .Reason(.UpdaterTooOld {
+            release_version: rel.version.clone(),
+            required: rel.min_updater.clone(),
+            current: backend.updater_version.clone(),
+        })
+    }
+
+    // Delegate monotonic trust floor checks to `trust.accept`.
+    let cand = trust.TrustCandidate.ChannelUpdate {
+        channel,
+        sequence: rel.sequence,
+        expires_ns: rel.expires_ns,
+        version: rel.version.clone(),
+        min_updater: rel.min_updater.clone(),
+        updater_version: backend.updater_version.clone(),
+        trusted_root: rel.trusted_root.clone(),
+        installed_version: installed_opt,
+        allow_downgrade: backend.allow_downgrade,
+    }
+    match trust.accept(floor, cand, now_ns) {
+        .Accept(next_floor) => .Target(.ChannelRelease {
+            channel,
+            tag: rel.tag,
+            version: rel.version,
+            digest: rel.digest,
+            size: rel.size,
+            build_id: rel.build_id,
+            min_updater: rel.min_updater,
+            target: rel.target,
+            sequence: rel.sequence,
+            next_floor,
+        }),
+        .Reject(reason) => .Reason(.TrustRejected { reason: reason.clone() }),
+    }
+}
+
+/// Decides which release target to install (or why none is eligible).
+///
+/// Rules:
+/// - Explicit `pin` overrides `channel`, never bypasses the monotonic trust floor.
+/// - `stable` rejects prereleases; `beta`/`testing` select prereleases when opted in.
+/// - `min_updater` newer than `current_backend.updater_version` returns `Reason.UpdaterTooOld`.
+/// - Automatic upgrades refuse downgrade; explicit switches set `allow_downgrade = true`.
+/// - Previews are deliberately NOT selected here: use `select_preview` so they stay outside
+///   channel and descriptor sequences.
+pub fn choose(
+    catalog: CatalogSnapshot,
+    channel: trust.Channel,
+    pin: Option<PinTarget>,
+    current_version: str,
+    current_backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    match pin {
+        .Some(p) => choose_pin(catalog.exact_descriptors, p, current_version, current_backend, floor, now_ns),
+        .None => choose_channel(catalog.channel_releases, channel, current_version, current_backend, floor, now_ns),
+    }
+}

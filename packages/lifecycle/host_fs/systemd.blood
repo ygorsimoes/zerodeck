@@ -1,0 +1,324 @@
+/// `systemctl` adapter via `std.sys.Process` and pure output interpretation.
+namespace host_fs
+
+@derive(Eq)
+pub struct SystemctlState {
+    pub unit: str,
+    pub active: bool,
+    pub main_pid: u32,
+    pub invocation_id: str,
+}
+
+fn shell_argv(binary: str, args: Vec<str>) -> Vec<str> {
+    let argv = Vec.with_capacity<str>(args.len() + 1u64)
+    argv.push(binary.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
+    argv
+}
+
+/// Runs `binary` with `args` and returns captured output; non-zero exits are data, not errors.
+pub fn run_captured(binary: str, args: Vec<str>) -> Result<std.sys.Output, HostFsError> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(shell_argv(binary.clone(), args))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        .Ok(out)
+    } catch {
+        e => .Err(.Systemctl {
+            unit: "",
+            operation: binary.clone(),
+            reason: io_detail(e),
+        }),
+    }
+}
+
+/// Runs `binary` with `args` and requires exit code zero.
+pub fn run_checked(binary: str, unit: str, operation: str, args: Vec<str>) -> Result<(), HostFsError> needs { std.sys.Process } {
+    let out = match run_captured(binary, args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return .Err(.Systemctl {
+                unit: unit.clone(),
+                operation: operation.clone(),
+                reason: HostFsError.message(err),
+            })
+        }
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                .Ok(())
+            } else {
+                .Err(.Systemctl {
+                    unit: unit.clone(),
+                    operation: operation.clone(),
+                    reason: "exited with code ${code}: ${out.stderr.trim()}",
+                })
+            }
+        }
+        _ => .Err(.Systemctl {
+            unit: unit.clone(),
+            operation: operation.clone(),
+            reason: "terminated by signal",
+        }),
+    }
+}
+
+/// Pure parser for human `is-active` words.
+pub fn parse_active_text(text: str) -> Option<bool> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let first = trimmed.split("\n")[0u64].trim().clone()
+    if first == "active" || first == "reloading" {
+        .Some(true)
+    } else if first == "inactive" || first == "failed" || first == "deactivating" || first == "activating" {
+        // systemd reports exit 3/4 for inactive/failed; a script printing the word is interpreted
+        // conservatively as inactive for all non-active states except explicit `active`.
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Interpret `systemctl is-active --quiet -- <unit>`: exit 0 active, 3/4 inactive/unknown,
+/// other non-zero is an error (`crates/zerodeck-updater/src/service.rs:149-165`).
+pub fn interpret_is_active(
+    status: std.sys.Exit,
+    stdout: str,
+    stderr: str,
+    unit: str,
+) -> Result<bool, HostFsError> {
+    match status {
+        .Code { code } => {
+            if code == 0u8 {
+                return .Ok(true)
+            }
+            if code == 3u8 || code == 4u8 {
+                return .Ok(false)
+            }
+            match parse_active_text(stdout) {
+                .Some(v) => .Ok(v),
+                .None => .Err(.Systemctl {
+                    unit: unit.clone(),
+                    operation: "is-active",
+                    reason: "exited with code ${code}: ${stderr.trim()}",
+                }),
+            }
+        }
+        _ => .Err(.Systemctl {
+            unit: unit.clone(),
+            operation: "is-active",
+            reason: "terminated by signal",
+        }),
+    }
+}
+
+/// Pure parser for `systemctl show --property=MainPID --value` output.
+pub fn parse_main_pid(raw: str) -> Result<u32, HostFsError> {
+    let trimmed = raw.trim()
+    let value_text = if std.text.starts_with(trimmed, "MainPID=") {
+        host.str_slice(trimmed, 8u64, trimmed.len())
+    } else {
+        trimmed
+    }
+    let value_trim = value_text.trim()
+    let parsed = try {
+        std.num.parse_u64(value_trim)?
+    } catch {
+        _ => {
+            return .Err(.InvalidOutput { operation: "main-pid", output: value_trim.clone() })
+        }
+    }
+    if parsed > 4294967295u64 {
+        return .Err(.InvalidOutput { operation: "main-pid", output: value_trim.clone() })
+    }
+    .Ok(parsed.to_u32())
+}
+
+/// Pure parser for `systemctl show --property=InvocationID --value` output.
+pub fn parse_invocation_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    if std.text.starts_with(trimmed, "InvocationID=") {
+        host.str_slice(trimmed, 13u64, trimmed.len()).trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Interpret a `show --property=MainPID --value` output object.
+pub fn interpret_main_pid(out: std.sys.Output, unit: str) -> Result<u32, HostFsError> {
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return .Err(.Systemctl {
+                    unit: unit.clone(),
+                    operation: "main-pid",
+                    reason: "exited with code ${code}: ${out.stderr.trim()}",
+                })
+            }
+        }
+        _ => return .Err(.Systemctl {
+            unit: unit.clone(),
+            operation: "main-pid",
+            reason: "terminated by signal",
+        }),
+    }
+    parse_main_pid(out.stdout)
+}
+
+/// Interpret a `show --property=InvocationID --value` output object.
+pub fn interpret_invocation_id(out: std.sys.Output, unit: str) -> Result<str, HostFsError> {
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return .Err(.Systemctl {
+                    unit: unit.clone(),
+                    operation: "invocation-id",
+                    reason: "exited with code ${code}: ${out.stderr.trim()}",
+                })
+            }
+        }
+        _ => return .Err(.Systemctl {
+            unit: unit.clone(),
+            operation: "invocation-id",
+            reason: "terminated by signal",
+        }),
+    }
+    .Ok(parse_invocation_id(out.stdout))
+}
+
+/// `systemctl is-active --quiet -- <unit>`.
+pub fn is_active(binary: str, unit: str) -> Result<bool, HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["is-active", "--quiet", "--", unit.clone()]
+    let out = match run_captured(binary, args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return .Err(.Systemctl {
+                unit: unit.clone(),
+                operation: "is-active",
+                reason: HostFsError.message(err),
+            })
+        }
+    }
+    interpret_is_active(out.status, out.stdout, out.stderr, unit)
+}
+
+/// `systemctl is-enabled <unit>`: exit 0 means enabled.
+pub fn is_enabled(binary: str, unit: str) -> Result<bool, HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["is-enabled", unit.clone()]
+    let out = match run_captured(binary, args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return .Err(.Systemctl {
+                unit: unit.clone(),
+                operation: "is-enabled",
+                reason: HostFsError.message(err),
+            })
+        }
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                .Ok(true)
+            } else if code == 1u8 {
+                .Ok(false)
+            } else {
+                .Err(.Systemctl {
+                    unit: unit.clone(),
+                    operation: "is-enabled",
+                    reason: "exited with code ${code}: ${out.stderr.trim()}",
+                })
+            }
+        }
+        _ => .Err(.Systemctl {
+            unit: unit.clone(),
+            operation: "is-enabled",
+            reason: "terminated by signal",
+        }),
+    }
+}
+
+/// `systemctl show --property=MainPID --value -- <unit>`.
+pub fn main_pid(binary: str, unit: str) -> Result<u32, HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["show", "--property=MainPID", "--value", "--", unit.clone()]
+    let out = match run_captured(binary, args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return .Err(.Systemctl {
+                unit: unit.clone(),
+                operation: "main-pid",
+                reason: HostFsError.message(err),
+            })
+        }
+    }
+    interpret_main_pid(out, unit)
+}
+
+/// `systemctl show --property=InvocationID --value -- <unit>`.
+pub fn invocation_id(binary: str, unit: str) -> Result<str, HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["show", "--property=InvocationID", "--value", "--", unit.clone()]
+    let out = match run_captured(binary, args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return .Err(.Systemctl {
+                unit: unit.clone(),
+                operation: "invocation-id",
+                reason: HostFsError.message(err),
+            })
+        }
+    }
+    interpret_invocation_id(out, unit)
+}
+
+/// Full identity snapshot used before/after service transitions.
+pub fn query_state(binary: str, unit: str) -> Result<SystemctlState, HostFsError> needs { std.sys.Process } {
+    let active = match is_active(binary.clone(), unit.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let pid = match main_pid(binary.clone(), unit.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let invocation = match invocation_id(binary, unit.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(SystemctlState {
+        unit: unit.clone(),
+        active,
+        main_pid: pid,
+        invocation_id: invocation,
+    })
+}
+
+pub fn daemon_reload(binary: str) -> Result<(), HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["daemon-reload"]
+    run_checked(binary, "", "daemon-reload", args)
+}
+
+pub fn enable(binary: str, units: Vec<str>) -> Result<(), HostFsError> needs { std.sys.Process } {
+    let args = Vec.with_capacity<str>(units.len() + 1u64)
+    args.push("enable")
+    for unit in units {
+        args.push(unit.clone())
+    }
+    run_checked(binary, "", "enable", args)
+}
+
+pub fn stop(binary: str, unit: str) -> Result<(), HostFsError> needs { std.sys.Process } {
+    let args: Vec<str> = ["stop", unit.clone()]
+    run_checked(binary, unit, "stop", args)
+}
+
+pub fn start(binary: str, unit: str) -> Result<(), HostFsError> needs { std.sys.Process } {
+    let reset: Vec<str> = ["reset-failed", unit.clone()]
+    let _ = run_captured(binary.clone(), reset)
+    let args: Vec<str> = ["start", "--no-block", unit.clone()]
+    run_checked(binary, unit, "start", args)
+}

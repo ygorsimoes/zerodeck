@@ -1,0 +1,17 @@
+/// `host_fs`: filesystem, process and clock adapters for the pure `host` transaction machine.
+///
+/// The capability ceiling is the exact set the host transaction needs: filesystem writes and
+/// metadata (`Fs`), `systemctl` execution (`Process`), and wall-clock timestamps (`Clock`).
+/// Ownership policy comes from pure `storage_pure` decisions; no crypto, network, TLS or FFI is
+/// used here.
+Package {
+    name: "host_fs"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock, .Env]
+    deps: [
+        Dep { name: "host", caps: [] }
+        Dep { name: "journal", caps: [] }
+        Dep { name: "storage_pure", caps: [] }
+    ]
+}

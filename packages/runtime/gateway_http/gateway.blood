@@ -104,7 +104,7 @@ pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Re
             return resp
         }
     }
-    if req.cors_preflight(cors.clone()) is .Some(preflight) {
+    if req.cors_preflight(cors) is .Some(preflight) {
         return preflight
     }
     if req.method() is .Options {

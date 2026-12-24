@@ -636,7 +636,7 @@ fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
 }
 
 pub fn QamGuard.can_attempt(mut g: QamGuard, build: Option<str>) -> bool {
-    g.observe_build(build.clone())
+    g.observe_build(build)
     match (g.blocked_build.clone(), build) {
         (.Some(blocked), .Some(current)) => blocked != current,
         _ => true,
@@ -644,7 +644,7 @@ pub fn QamGuard.can_attempt(mut g: QamGuard, build: Option<str>) -> bool {
 }
 
 pub fn QamGuard.record_failure(mut g: QamGuard, build: Option<str>) {
-    g.observe_build(build.clone())
+    g.observe_build(build)
     g.failures = g.failures + 1u64
     if g.failures >= g.max_failures {
         if build is .Some(b) {

@@ -35,7 +35,7 @@ priv fn fd_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
 priv fn proc_dead(pid: i32) -> bool needs { std.sys.Fs } {
     let path: str = "/proc/${pid}/stat";
     let text: str = try {
-        std.sys.Fs.read_text(path.clone())?
+        std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { .. } => return true,
         std.Malformed { .. } => return false,
@@ -66,7 +66,7 @@ priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.F
         let child: Spawned = req.spawn()?;
         close_raw(child.out_fd);
         close_raw(child.err_fd);
-        std.sys.Fs.write(pidfile.clone(), std.bytes.of_str("${child.pid}"))?;
+        std.sys.Fs.write(pidfile, std.bytes.of_str("${child.pid}"))?;
         let _ = std.sys.Process.kill(std.os.current_pid().to_u64(), 9i32)?;
         0i32
     } catch {
@@ -74,7 +74,7 @@ priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.F
         std.os.Errno { .. } => 2i32,
     };
     if outcome != 0i32 {
-        let _ = try { std.sys.Fs.write(pidfile.clone(), std.bytes.of_str("ERR"))? } catch { std.sys.IoError { .. } => () };
+        let _ = try { std.sys.Fs.write(pidfile, std.bytes.of_str("ERR"))? } catch { std.sys.IoError { .. } => () };
         std.sys.Process.exit(outcome.to_u8())
     };
     std.sys.Process.exit(3u8)
@@ -103,7 +103,7 @@ test "spawn applies cwd to the child" {
         let req: SpawnRequest = SpawnRequest.new("/bin/sh");
         req.arg("-c");
         req.arg("pwd -P");
-        req.cwd(dir.clone());
+        req.cwd(dir);
         let child: Spawned = req.spawn()?;
         let out: str = read_fd_all(child.out_fd)?;
         let _ = read_fd_all(child.err_fd)?;
@@ -250,7 +250,7 @@ test "spawn pdeathsig kills the child within one second when the auxiliary paren
         let status: i32 = std.r#test.run_child(|| -> () { pdeath_aux_parent(pid_arg.clone()) })?;
         assert (status & 127i32) == 9i32;
         let text: str = try {
-            std.sys.Fs.read_text(pidfile.clone())?
+            std.sys.Fs.read_text(pidfile)?
         } catch {
             std.sys.IoError { .. } => fail std.sys.io(std.sys.IoKind.Invalid, pidfile),
             std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, pidfile),

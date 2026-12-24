@@ -1,0 +1,197 @@
+/// Pure CLI parser for `zerodeck-sign` (flags in any order, `--flag=value` accepted).
+///
+/// Exit codes: `0` success/help/version, `1` runtime or verification failure, `2` usage error.
+namespace signer
+
+pub const VERSION_TEXT: str = "0.1.7"
+
+@derive(Eq)
+pub struct SignCli {
+    pub key: Option<str>,
+    pub input: Option<str>,
+    pub output: Option<str>,
+    pub signature: Option<str>,
+    pub keys: Option<str>,
+}
+
+@derive(Eq)
+pub enum SignerCommand {
+    Help,
+    Version,
+    Sign { cli: SignCli },
+    Verify { cli: SignCli },
+    PublicKey { cli: SignCli },
+    Keygen { output: str },
+}
+
+@derive(Eq)
+pub struct CliError {
+    pub message: str,
+}
+
+pub fn help_text() -> str {
+    "ZeroDeck offline release document signer\n\nUsage: zerodeck-sign [COMMAND] [OPTIONS]\n\nCommands:\n  sign        Sign a document with an Ed25519 private key (default)\n  verify      Verify a detached signature against a trusted-root key list\n  public-key  Print the hex public key for a private key\n  keygen      Generate a new 32-byte seed key file (mode 0600)\n\nOptions:\n  -k, --key <PATH>        Private key file (mode 0600 or stricter)\n  -i, --input <PATH>      Document to sign or verify\n  -o, --output <PATH>     Signature or key output [default: <input>.sig]\n  -s, --signature <PATH>  Detached signature to verify\n      --keys <PATH>       Trusted root JSON ({keys: [hex...]}) for verify\n  -h, --help              Print help\n  -V, --version           Print version"
+}
+
+pub fn version_text() -> str {
+    "zerodeck-sign ${VERSION_TEXT}"
+}
+
+priv fn usage(msg: str) -> CliError {
+    CliError { message: msg.clone() }
+}
+
+/// Parses CLI arguments excluding argv[0].
+pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
+    let command: str = "sign"
+    let command_set: bool = false
+    let key: Option<str> = .None
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let signature: Option<str> = .None
+    let keys: Option<str> = .None
+    let positional: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Ok(.Help)
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Ok(.Version)
+        }
+        if arg == "--key" || arg == "-k" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
+                return .Err(usage("a value is required for '--key <PATH>'"))
+            }
+            key = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--key=") {
+            let v: str = arg[6u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--key <PATH>'")) }
+            key = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg == "--input" || arg == "--document" || arg == "--in" || arg == "-i" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
+                return .Err(usage("a value is required for '--input <PATH>'"))
+            }
+            input = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--input=") {
+            let v: str = arg[8u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--input <PATH>'")) }
+            input = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--document=") {
+            let v: str = arg[11u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--document <PATH>'")) }
+            input = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--in=") {
+            let v: str = arg[5u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--in <PATH>'")) }
+            input = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg == "--output" || arg == "-o" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
+                return .Err(usage("a value is required for '--output <PATH>'"))
+            }
+            output = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--output=") {
+            let v: str = arg[9u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--output <PATH>'")) }
+            output = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg == "--signature" || arg == "-s" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
+                return .Err(usage("a value is required for '--signature <PATH>'"))
+            }
+            signature = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--signature=") {
+            let v: str = arg[12u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--signature <PATH>'")) }
+            signature = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg == "--keys" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
+                return .Err(usage("a value is required for '--keys <PATH>'"))
+            }
+            keys = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--keys=") {
+            let v: str = arg[7u64..arg.len()].clone()
+            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--keys <PATH>'")) }
+            keys = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            return .Err(usage("unexpected argument '${arg}' found"))
+        }
+        if !command_set && (arg == "sign" || arg == "verify" || arg == "public-key" || arg == "keygen") {
+            command = arg.clone()
+            command_set = true
+            i = i + 1u64
+            continue
+        }
+        if positional is .None && command != "keygen" {
+            positional = .Some(arg.clone())
+            i = i + 1u64
+            continue
+        }
+        return .Err(usage("unexpected argument '${arg}' found"))
+    }
+    if command == "keygen" {
+        let out: str = match output {
+            .Some(v) => v,
+            .None => return .Err(usage("keygen requires --output <PATH>")),
+        }
+        return .Ok(.Keygen { output: out })
+    }
+    let input_value: Option<str> = match input {
+        .Some(v) => .Some(v),
+        .None => positional,
+    }
+    let cli = SignCli { key, input: input_value, output, signature, keys }
+    if command == "sign" {
+        if cli.key is .None { return .Err(usage("sign requires --key <PATH>")) }
+        if cli.input is .None { return .Err(usage("sign requires --input <PATH>")) }
+        return .Ok(.Sign { cli })
+    }
+    if command == "verify" {
+        if cli.input is .None { return .Err(usage("verify requires --input <PATH>")) }
+        if cli.signature is .None {
+            if cli.output is .None { return .Err(usage("verify requires --signature <PATH>")) }
+        }
+        if cli.keys is .None && cli.key is .None {
+            return .Err(usage("verify requires --keys <PATH> or --key <PATH>"))
+        }
+        return .Ok(.Verify { cli })
+    }
+    if cli.key is .None { return .Err(usage("public-key requires --key <PATH>")) }
+    .Ok(.PublicKey { cli })
+}

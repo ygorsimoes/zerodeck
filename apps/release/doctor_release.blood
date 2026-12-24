@@ -1,0 +1,203 @@
+/// Filesystem/crypto adapter for `zerodeck-release doctor`: release layout, checksums, candidate
+/// consistency and detached signature checks.
+namespace release
+
+pub struct ReleaseDoctorOptions {
+    pub dist: Option<str>,
+    pub tag: Option<str>,
+    pub descriptor: Option<str>,
+    pub signature: Option<str>,
+    pub trusted_root: Option<str>,
+    pub now_secs: u64,
+}
+
+pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, str>
+    needs { std.sys.Fs }
+{
+    let checks: Vec<Check> = []
+    match opts.dist {
+        .Some(dist) => {
+            let tag: str = match opts.tag {
+                .Some(t) => t,
+                .None => return .Err("doctor --dist requires --tag"),
+            }
+            let _ = ReleaseTag.parse(tag.clone())?
+            let entries = try {
+                std.sys.Fs.list(dist.clone())?
+            } catch {
+                err => return .Err("cannot list ${dist}: ${err.kind}"),
+            }
+            let names: Vec<str> = []
+            for entry in entries {
+                if entry.kind is .File {
+                    names.push(entry.name.clone())
+                }
+            }
+            let layout: Check = check_release_layout(names.view_of(), tag.clone())
+            let layout_ok: bool = layout.status is .Ok
+            checks.push(layout)
+
+            // SHA256SUMS.txt entries and exact set.
+            let sums_path: str = path_join(dist.clone(), SUMS.clone())
+            let sums_check: Check = match read_small_text(sums_path) {
+                .Ok(text) => {
+                    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+                    match parse_checksums_text(text, manual_name) {
+                        .Ok(entries) => {
+                            let listed: Vec<str> = []
+                            for e in entries {
+                                listed.push(e.name.clone())
+                            }
+                            let set_check: Check = check_release_checksum_set(listed.view_of(), tag.clone())
+                            if !(set_check.status is .Ok) {
+                                set_check
+                            } else {
+                                let mismatch: str = ""
+                                let verified: u64 = 0u64
+                                for e in entries {
+                                    let p: str = path_join(dist.clone(), e.name.clone())
+                                    match sha256_file(p.clone()) {
+                                        .Ok(actual) => {
+                                            if actual != e.digest {
+                                                if mismatch.len == 0u64 {
+                                                    mismatch = "digest mismatch for ${e.name}"
+                                                }
+                                            } else {
+                                                verified = verified + 1u64
+                                            }
+                                        }
+                                        .Err(err) => {
+                                            if mismatch.len == 0u64 {
+                                                mismatch = "cannot hash ${e.name}: ${err}"
+                                            }
+                                        }
+                                    }
+                                }
+                                if mismatch.len > 0u64 {
+                                    Check.new("release checksums", .Fail, mismatch).with_code("digest_mismatch")
+                                } else {
+                                    Check.new("release checksums", .Ok, "${verified} digests verified")
+                                }
+                            }
+                        }
+                        .Err(err) => Check.new("release checksums", .Fail, err).with_code("invalid_checksums"),
+                    }
+                }
+                .Err(err) => Check.new("release checksums", .Fail, err).with_code("missing_checksums"),
+            }
+            checks.push(sums_check)
+
+            // install.sh.sha256 digest.
+            let install_check: Check = match read_small_text(path_join(dist.clone(), INSTALL_CHECKSUM.clone())) {
+                .Ok(text) => {
+                    let trimmed: str = text.trim().clone()
+                    let ws: u64 = 0u64
+                    while ws < trimmed.len && trimmed.byte(ws) != 32u8 && trimmed.byte(ws) != 9u8 {
+                        ws = ws + 1u64
+                    }
+                    let expected: str = trimmed[0u64..ws].clone()
+                    let rest: str = trimmed[ws..trimmed.len].trim().clone()
+                    let name: str = if rest.starts_with("*") { rest[1u64..rest.len].clone() } else { rest.clone() }
+                    if name != INSTALL {
+                        Check.new("install.sh digest", .Fail, "install.sh.sha256 names ${name}").with_code("digest_mismatch")
+                    } else {
+                        match sha256_file(path_join(dist.clone(), INSTALL.clone())) {
+                            .Ok(actual) => check_digest_match("install.sh digest", expected, actual),
+                            .Err(err) => Check.new("install.sh digest", .Fail, err).with_code("missing_asset"),
+                        }
+                    }
+                }
+                .Err(err) => Check.new("install.sh digest", .Fail, err).with_code("missing_checksum"),
+            }
+            checks.push(install_check)
+
+            // Candidate manifest consistency (tag, releaseId, exact table, digests and sizes).
+            let candidate_check: Check = match read_small_text(path_join(dist.clone(), CANDIDATE.clone())) {
+                .Ok(text) => match parse_candidate_release_id(text) {
+                    .Ok(release_id) => match validate_dist(dist.clone(), tag.clone(), release_id) {
+                        .Ok(_) => check_candidate_manifest(true, "schema 1, tag ${tag}, ${release_id}"),
+                        .Err(err) => check_candidate_manifest(false, err),
+                    },
+                    .Err(err) => check_candidate_manifest(false, err),
+                },
+                .Err(err) => check_candidate_manifest(false, err),
+            }
+            checks.push(candidate_check)
+            let _ = layout_ok
+        }
+        .None => {}
+    }
+
+    let have_sig: bool = opts.descriptor is .Some(_) || opts.signature is .Some(_) || opts.trusted_root is .Some(_)
+    if have_sig {
+        let desc: str = match opts.descriptor {
+            .Some(p) => p,
+            .None => return .Err("doctor signature check requires --descriptor <PATH>"),
+        }
+        let sig: str = match opts.signature {
+            .Some(p) => p,
+            .None => return .Err("doctor signature check requires --signature <PATH>"),
+        }
+        let root: str = match opts.trusted_root {
+            .Some(p) => p,
+            .None => return .Err("doctor signature check requires --trusted-root <PATH>"),
+        }
+        let sig_check: Check = match verify_document_file(desc.clone(), sig, root) {
+            .Ok(()) => {
+                // When the document is a ReleaseDescriptor, also apply the consumer identity checks.
+                match read_small_text(desc.clone()) {
+                    .Ok(text) => match parse_release_descriptor(text.clone()) {
+                        .Ok(d) => {
+                            let bytes_len: u64 = text.len
+                            match validate_descriptor(d, bytes_len, opts.tag.clone(), opts.now_secs, .None) {
+                                .Ok(version) => check_signature_valid("release signature", true, "descriptor ${version} verified"),
+                                .Err(err) => check_signature_valid("release signature", false, err),
+                            }
+                        }
+                        .Err(_) => check_signature_valid("release signature", true, "detached signature verified"),
+                    },
+                    .Err(err) => check_signature_valid("release signature", false, err),
+                }
+            }
+            .Err(err) => check_signature_valid("release signature", false, err),
+        }
+        checks.push(sig_check)
+    }
+
+    .Ok(DoctorReport { checks })
+}
+
+priv fn read_small_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
+    } catch {
+        err => return .Err("cannot read ${path}: ${err.kind}"),
+    }
+    try {
+        .Ok(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("${path} is not UTF-8"),
+    }
+}
+
+priv fn parse_candidate_release_id(text: str) -> Result<u64, str> {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("candidate.json is not valid JSON"),
+    }
+    match doc.get_view("releaseId") {
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text.clone())?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => .Ok(n),
+                .None => .Err("candidate.json has no numeric releaseId"),
+            }
+        }
+        _ => .Err("candidate.json has no numeric releaseId"),
+    }
+}

@@ -211,7 +211,7 @@ pub fn check_units_present(present_units: [str]) -> Check {
         }
     }
     if missing.len() == 0u64 {
-        Check.new("systemd units", .Ok, "${required.len} units")
+        Check.new("systemd units", .Ok, "${required.len()} units")
     } else {
         let joined: str = std.text.join(missing, ", ")
         Check.new("systemd units", .Warn, "missing: ${joined}")
@@ -247,5 +247,82 @@ pub fn check_plugin_leftover_names(entry_names: [str]) -> Check {
             .Warn,
             "interrupted replacements: ${replacements}; staging trees: ${staging}; abandoned downloads: ${downloads}",
         ).with_code("plugin_leftovers")
+    }
+}
+
+/// Pure check: verifies the complete canonical release asset layout is present in `dist`
+/// (`release.json` and `release.json.sig` are optional signed-descriptor extras).
+pub fn check_release_layout(entry_names: [str], tag: str) -> Check {
+    let required: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+    let missing: Vec<str> = []
+    for req in required {
+        if !doctor_contains_str(entry_names, req.clone()) {
+            missing.push(req.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        Check.new("release layout", .Ok, "${required.len()} assets")
+    } else {
+        let joined: str = std.text.join(missing, ", ")
+        Check.new("release layout", .Fail, "missing: ${joined}").with_code("missing_assets")
+    }
+}
+
+priv fn doctor_contains_str(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure check: `SHA256SUMS.txt` lists exactly the expected checksummed release assets.
+pub fn check_release_checksum_set(listed_names: [str], tag: str) -> Check {
+    let expected: Vec<str> = checksum_assets(tag, "x86_64")
+    let missing: Vec<str> = []
+    let unexpected: Vec<str> = []
+    for name in expected {
+        if !doctor_contains_str(listed_names, name.clone()) {
+            missing.push(name.clone())
+        }
+    }
+    for name in listed_names {
+        if !doctor_contains_str(expected.view_of(), name.clone()) {
+            unexpected.push(name.clone())
+        }
+    }
+    if missing.len() == 0u64 && unexpected.len() == 0u64 {
+        Check.new("release checksum set", .Ok, "${expected.len()} checksums")
+    } else {
+        let detail: str = ""
+        if missing.len() > 0u64 {
+            detail = "missing: ${std.text.join(missing, ", ")}"
+        }
+        if unexpected.len() > 0u64 {
+            if detail.len() > 0u64 {
+                detail = "${detail}; "
+            }
+            detail = "${detail}unexpected: ${std.text.join(unexpected, ", ")}"
+        }
+        Check.new("release checksum set", .Fail, detail).with_code("checksum_set_mismatch")
+    }
+}
+
+/// Pure check: outcome of a detached signature verification step.
+pub fn check_signature_valid(label: str, valid: bool, detail: str) -> Check {
+    if valid {
+        Check.new(label, .Ok, if detail.len == 0u64 { "signature verified" } else { detail })
+    } else {
+        Check.new(label, .Fail, detail).with_code("invalid_signature")
+    }
+}
+
+/// Pure check: outcome of a candidate manifest consistency step.
+pub fn check_candidate_manifest(ok: bool, detail: str) -> Check {
+    if ok {
+        Check.new("candidate manifest", .Ok, detail)
+    } else {
+        Check.new("candidate manifest", .Fail, detail).with_code("invalid_candidate")
     }
 }

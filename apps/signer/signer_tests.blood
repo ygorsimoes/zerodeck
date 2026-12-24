@@ -1,0 +1,222 @@
+/// CLI parser, secure key-file policy, and end-to-end Ed25519 signing/verification tests.
+namespace signer
+
+priv fn write_doc(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs, std.test.Asserts } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => {
+            std.test.fail_msg("open ${path}: ${e.kind}")
+            return
+        },
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    match res {
+        .Ok(()) => {}
+        .Err(e) => std.test.fail_msg("chmod ${path}: ${e.kind}"),
+    }
+}
+
+test "CLI parses help, version, sign, verify and usage errors" {
+    assert parse_cli(["--help".clone()]) is .Ok(.Help)
+    assert parse_cli(["-V".clone()]) is .Ok(.Version)
+    let sign_env = parse_cli([
+        "sign".clone(),
+        "--key".clone(),
+        "/k".clone(),
+        "--input".clone(),
+        "/doc".clone(),
+        "--output".clone(),
+        "/sig".clone(),
+    ])
+    match sign_env {
+        .Ok(.Sign { cli }) => {
+            assert cli.key == .Some("/k".clone())
+            assert cli.input == .Some("/doc".clone())
+            assert cli.output == .Some("/sig".clone())
+        }
+        _ => assert false,
+    }
+    let default_cmd = parse_cli(["-k".clone(), "/k".clone(), "/doc".clone()])
+    match default_cmd {
+        .Ok(.Sign { cli }) => {
+            assert cli.input == .Some("/doc".clone())
+            assert cli.output is .None
+        }
+        _ => assert false,
+    }
+    assert parse_cli(["--bogus".clone()]) is .Err(_)
+    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone()]) is .Err(_)
+    assert parse_cli(["verify".clone(), "--input".clone(), "/a".clone()]) is .Err(_)
+}
+
+test "signer signs and verifies exact document bytes with generated keys" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-sign-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let key_path = "${dir}/key.hex"
+        let other_key_path = "${dir}/other.hex"
+        let pk_hex = match generate_key_file(key_path.clone()) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                ""
+            },
+        }
+        let _other_pk = match generate_key_file(other_key_path.clone()) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                ""
+            },
+        }
+        // keygen writes mode 0600.
+        let st: std.sys.Stat = std.sys.Fs.lstat(key_path.clone())?
+        assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+
+        let doc_path = "${dir}/release.json"
+        write_doc(doc_path.clone(), "{\"schema\":1,\"tag\":\"v1.2.3\"}\n")
+        let sig_path = match sign_document(doc_path.clone(), key_path.clone(), .None) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                ""
+            },
+        }
+        assert sig_path == "${doc_path}.sig"
+        let keys_path = "${dir}/trusted-root.json"
+        write_doc(keys_path.clone(), "{\"keys\":[\"${pk_hex}\"]}\n")
+        let keys = match load_trusted_keys(keys_path) {
+            .Ok(k) => k,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                Vec.new<[u8; 32]>()
+            },
+        }
+        assert keys.len() == 1u64
+        match verify_document(doc_path.clone(), sig_path.clone(), keys.clone()) {
+            .Ok(valid) => assert valid,
+            .Err(e) => std.test.fail_msg(e.format()),
+        }
+
+        // Altered document bytes fail.
+        write_doc(doc_path.clone(), "{\"schema\":1,\"tag\":\"v1.2.4\"}\n")
+        match verify_document(doc_path.clone(), sig_path.clone(), keys) {
+            .Ok(valid) => assert !valid,
+            .Err(e) => std.test.fail_msg(e.format()),
+        }
+        // Restore exact bytes and verify with the wrong key fails.
+        write_doc(doc_path.clone(), "{\"schema\":1,\"tag\":\"v1.2.3\"}\n")
+        let wrong_seed = match read_private_key(other_key_path.clone()) {
+            .Ok(s) => s,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                [0u8; 32]
+            },
+        }
+        let wrong_pk = match trust_crypto.public_key(wrong_seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let wrong_keys: Vec<[u8; 32]> = [wrong_pk]
+        match verify_document(doc_path, sig_path, wrong_keys) {
+            .Ok(valid) => assert !valid,
+            .Err(e) => std.test.fail_msg(e.format()),
+        }
+    }
+}
+
+test "private key reader refuses wide permissions, symlinks and malformed keys" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-sign-mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let key_path = "${dir}/wide.hex"
+        let _ = match generate_key_file(key_path.clone()) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                ""
+            },
+        }
+        let good = match read_private_key(key_path.clone()) {
+            .Ok(s) => s,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                [0u8; 32]
+            },
+        }
+        // Seed public key derivation works on the generated raw seed.
+        assert trust_crypto.public_key(good) is .Some(_)
+
+        chmod_path(key_path.clone(), 0o644u32)
+        match read_private_key(key_path.clone()) {
+            .Err(.InsecureKeyMode { mode, .. }) => assert (mode & 0o077u32) != 0u32,
+            _ => assert false,
+        }
+        chmod_path(key_path.clone(), 0o400u32)
+        match read_private_key(key_path.clone()) {
+            .Ok(_) => {}
+            .Err(e) => std.test.fail_msg(e.format()),
+        }
+
+        // A symlink to the key is refused.
+        let link_path = "${dir}/link.hex"
+        try { std.sys.Fs.symlink(key_path.clone(), link_path.clone())? }
+        match read_private_key(link_path) {
+            .Err(_) => {}
+            .Ok(_) => assert false,
+        }
+
+        let bad_path = "${dir}/bad.hex"
+        write_doc(bad_path.clone(), "not-a-key")
+        chmod_path(bad_path.clone(), 0o600u32)
+        match read_private_key(bad_path) {
+            .Err(.InvalidKey { .. }) => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "sign rejects a key whose permissions are too wide and public_key_hex matches" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-sign-public")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let key_path = "${dir}/key.hex"
+        let doc_path = "${dir}/doc"
+        let pk_hex = match generate_key_file(key_path.clone()) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.test.fail_msg(e.format())
+                ""
+            },
+        }
+        write_doc(doc_path.clone(), "hello")
+        match public_key_hex(key_path.clone()) {
+            .Ok(p) => assert p == pk_hex,
+            .Err(e) => std.test.fail_msg(e.format()),
+        }
+        chmod_path(key_path.clone(), 0o660u32)
+        match sign_document(doc_path, key_path, .None) {
+            .Err(.InsecureKeyMode { .. }) => {}
+            _ => assert false,
+        }
+    }
+}

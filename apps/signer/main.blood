@@ -1,6 +1,127 @@
-/// `zerodeck-sign` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeck-sign` — offline Ed25519 document signer backed by `trust_crypto`.
 namespace signer
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeck-sign (blood bootstrap)")
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let cmd = match parse_cli(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeck-sign: ${err.message}\n\nRun 'zerodeck-sign --help' for usage.")
+            return 2u8
+        },
+    }
+    match cmd {
+        .Help => {
+            write_stdout_line(help_text())
+            0u8
+        }
+        .Version => {
+            write_stdout_line(version_text())
+            0u8
+        }
+        .Sign { cli } => {
+            let .Some(key) = cli.key else { return 2u8 }
+            let .Some(input) = cli.input else { return 2u8 }
+            match sign_document(input, key, cli.output) {
+                .Ok(path) => {
+                    write_stdout_line(path)
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    1u8
+                }
+            }
+        }
+        .Verify { cli } => {
+            let .Some(input) = cli.input else { return 2u8 }
+            let sig_path: str = match cli.signature {
+                .Some(s) => s,
+                .None => match cli.output {
+                    .Some(s) => s,
+                    .None => return 2u8,
+                },
+            }
+            let keys: Result<Vec<[u8; 32]>, SignerError> = match cli.keys {
+                .Some(keys_path) => load_trusted_keys(keys_path),
+                .None => match cli.key {
+                    .Some(key_path) => match read_private_key(key_path.clone()) {
+                        .Ok(seed) => match trust_crypto.public_key(seed) {
+                            .Some(pk) => .Ok([[pk[0u8], pk[1u8], pk[2u8], pk[3u8], pk[4u8], pk[5u8], pk[6u8], pk[7u8], pk[8u8], pk[9u8], pk[10u8], pk[11u8], pk[12u8], pk[13u8], pk[14u8], pk[15u8], pk[16u8], pk[17u8], pk[18u8], pk[19u8], pk[20u8], pk[21u8], pk[22u8], pk[23u8], pk[24u8], pk[25u8], pk[26u8], pk[27u8], pk[28u8], pk[29u8], pk[30u8], pk[31u8]]])
+                            .None => .Err(.InvalidKey { path: key_path }),
+                        },
+                        .Err(err) => .Err(err),
+                    },
+                    .None => .Err(.NoTrustedKey),
+                },
+            }
+            match keys {
+                .Ok(list) => match verify_document(input, sig_path, list) {
+                    .Ok(true) => {
+                        write_stdout_line("zerodeck-sign: signature is valid")
+                        0u8
+                    }
+                    .Ok(false) => {
+                        std.sys.Stdio.eprintln("zerodeck-sign: no trusted key verifies the document")
+                        1u8
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                        1u8
+                    }
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    1u8
+                }
+            }
+        }
+        .PublicKey { cli } => {
+            let .Some(key) = cli.key else { return 2u8 }
+            match public_key_hex(key) {
+                .Ok(hex) => {
+                    write_stdout_line(hex)
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    1u8
+                }
+            }
+        }
+        .Keygen { output } => match generate_key_file(output) {
+            .Ok(pk) => {
+                write_stdout_line(pk)
+                0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                1u8
+            }
+        },
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let args = std.os.args()
+    let argv: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        argv.push(args[i].clone())
+        i = i + 1u64
+    }
+    let code = run(argv.view_of())
+    if code != 0u8 {
+        std.sys.Process.exit(code)
+    }
 }

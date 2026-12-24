@@ -185,3 +185,212 @@ fn fmt_octal_mode(mode: u32) -> str {
     }
     digits
 }
+
+// ---------------------------------------------------------------------------
+// Tree / ancestor ownership policies over injected facts
+// (`crates/zerodeck-platform/src/ownership.rs:70-176`)
+// ---------------------------------------------------------------------------
+
+/// First unsafe entry/path found by the root-only ownership policies.
+@derive(Eq)
+pub struct OwnershipViolation {
+    pub path: str
+    pub kind: storage_pure.ViolationKind,
+}
+
+/// One injected tree node fact (`lstat` metadata plus directory listing readability).
+pub enum TreeFact {
+    Present {
+        path: str,
+        meta: storage_pure.EntryMeta,
+        is_dir: bool,
+        readable: bool,
+        children: Vec<str>,
+    }
+    Unreadable {
+        path: str,
+        detail: str,
+    }
+}
+
+/// One injected `lstat` fact for an absolute path component/ancestor.
+pub enum PathFact {
+    Present {
+        path: str,
+        meta: storage_pure.EntryMeta,
+    }
+    Unreadable {
+        path: str,
+        detail: str,
+    }
+}
+
+/// Walks the injected tree without following symlinks and returns the first entry that fails
+/// `check_entry`, an unreadable directory/file, or a missing node fact
+/// (`ownership.rs:70-90`).
+pub fn check_root_only_tree(root: str, facts: Vec<TreeFact>) -> Result<(), OwnershipViolation> {
+    let pending: Vec<str> = Vec.new<str>()
+    pending.push(root.clone())
+    while pending.len() > 0u64 {
+        let path: str = match (try { pending.pop()? } catch { std.NotFound { .. } => "" }) {
+            "" => break,
+            p => p,
+        }
+        let found = false
+        for fact in facts {
+            match fact {
+                .Unreadable { path: p, detail } => {
+                    if p == path {
+                        return .Err(OwnershipViolation {
+                            path: p.clone(),
+                            kind: .Unreadable { detail: detail.clone() },
+                        })
+                    }
+                }
+                .Present { path: p, meta, is_dir, readable, children } => {
+                    if p == path {
+                        found = true
+                        if check_entry(meta) is .Some(kind) {
+                            return .Err(OwnershipViolation { path: p.clone(), kind: kind })
+                        }
+                        if is_dir {
+                            if !readable {
+                                return .Err(OwnershipViolation {
+                                    path: p.clone(),
+                                    kind: .Unreadable { detail: "directory could not be read".clone() },
+                                })
+                            }
+                            for child in children {
+                                pending.push(child.clone())
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return .Err(OwnershipViolation {
+                path: path.clone(),
+                kind: .Unreadable { detail: "not found".clone() },
+            })
+        }
+    }
+    .Ok(())
+}
+
+fn path_fact_violation(prefix: str, facts: Vec<PathFact>) -> Option<OwnershipViolation> {
+    for fact in facts {
+        match fact {
+            .Unreadable { path, detail } => {
+                if path == prefix {
+                    return .Some(OwnershipViolation {
+                        path: path.clone(),
+                        kind: .Unreadable { detail: detail.clone() },
+                    })
+                }
+            }
+            .Present { path, meta } => {
+                if path == prefix {
+                    match check_entry(meta) {
+                        .Some(kind) => {
+                            return .Some(OwnershipViolation { path: path.clone(), kind: kind })
+                        }
+                        .None => return .None,
+                    }
+                }
+            }
+        }
+    }
+    .Some(OwnershipViolation {
+        path: prefix.clone(),
+        kind: .Unreadable { detail: "not found".clone() },
+    })
+}
+
+/// Checks `path` and every ancestor from `/` down without following symlinks, failing closed on
+/// parent traversal (`..`) or unreadable/missing entries (`ownership.rs:104-130`).
+pub fn check_secure_ancestors(path: str, facts: Vec<PathFact>) -> Result<(), OwnershipViolation> {
+    for raw in std.text.split(path, "/") {
+        if raw == ".." {
+            return .Err(OwnershipViolation {
+                path: path.clone(),
+                kind: .Unreadable { detail: "parent components are not allowed".clone() },
+            })
+        }
+    }
+    let absolute: str = if std.text.starts_with(path, "/") {
+        path.clone()
+    } else {
+        let b = std.text.with_capacity(path.len() + 1u64)
+        std.text.push(mut b, "/")
+        std.text.push(mut b, path)
+        b
+    }
+    let prefixes = Vec.new<str>()
+    if absolute == "/" {
+        prefixes.push("/".clone())
+    } else {
+        let cur = "/".clone()
+        for raw in std.text.split(absolute, "/") {
+            if raw.len() == 0u64 || raw == "." {
+                continue
+            }
+            cur = std.path.join_in(.Posix, cur, raw)
+            prefixes.push(cur.clone())
+        }
+    }
+    for prefix in prefixes {
+        match path_fact_violation(prefix, facts) {
+            .Some(v) => return .Err(v),
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Root-only form of `check_secure_ancestors`: a non-root caller (`euid != 0`) is a no-op
+/// (`ownership.rs:134-146`).
+pub fn ensure_root_owned_ancestors(
+    path: str,
+    facts: Vec<PathFact>,
+    euid: u32,
+) -> Result<(), OwnershipViolation> {
+    if euid != 0u32 {
+        return .Ok(())
+    }
+    check_secure_ancestors(path, facts)
+}
+
+/// Lists the injected ancestors of the already-resolved `resolved_path` (leaf upward) that are
+/// non-root-owned or group/world writable; unreadable/missing entries are skipped
+/// (`ownership.rs:151-176`).
+pub fn non_root_writable_ancestors(resolved_path: str, facts: Vec<PathFact>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur: str = if resolved_path.len() == 0u64 { "/".clone() } else { resolved_path.clone() }
+    loop {
+        for fact in facts {
+            match fact {
+                .Present { path, meta } => {
+                    if path == cur && (meta.uid != 0u32 || meta.mode & 0o022u32 != 0u32) {
+                        out.push(cur.clone())
+                    }
+                }
+                .Unreadable { .. } => {}
+            }
+        }
+        if cur == "/" {
+            break
+        }
+        let parent: str = try {
+            std.path.parent_in(.Posix, cur)?
+        } catch {
+            _ => "",
+        };
+        if parent.len() == 0u64 || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    out
+}

@@ -126,3 +126,44 @@ test "create_dir_mode creates nested dirs with mode and rejects symlink targets"
         assert (std.sys.Fs.lstat(outside)?.mode.to_u32() & 0o777u32) == outside_mode
     }
 }
+
+test "write_durable preserves an existing 0600 secret mode when the mode is omitted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("secrets.json")?
+        assert write_secret_durable(target, dbytes("{\"token\":\"x\"}").view_of()) is .Ok(())
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777u32) == 0o600u32
+
+        // Mode-less replacement must not widen the existing secret under umask 022.
+        assert write_durable(target, dbytes("{\"token\":\"y\"}").view_of(), .Stable) is .Ok(())
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert dstr(std.sys.Fs.read(target)?)? == "{\"token\":\"y\"}"
+    }
+}
+
+test "explicit file and directory modes survive umask 077" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let old_mask: u32 = set_process_umask(0o077u32);
+        defer { let _ = set_process_umask(old_mask); }
+
+        let public_target = dir.join("public-status.json")?
+        assert write_durable_mode(public_target, dbytes("{}\n").view_of(), 0o644u32, .Stable) is .Ok(())
+        assert (std.sys.Fs.lstat(public_target)?.mode.to_u32() & 0o777u32) == 0o644u32
+
+        // An explicit wider mode also replaces a narrower existing mode under umask 077.
+        let narrow = dir.join("narrow.json")?
+        assert write_durable_mode(narrow, dbytes("a").view_of(), 0o600u32, .Stable) is .Ok(())
+        assert write_durable_mode(narrow, dbytes("b").view_of(), 0o644u32, .Stable) is .Ok(())
+        assert (std.sys.Fs.lstat(narrow)?.mode.to_u32() & 0o777u32) == 0o644u32
+
+        let private_dir = dir.join("private")?
+        assert create_dir_mode(private_dir, 0o700u32) is .Ok(())
+        assert (std.sys.Fs.lstat(private_dir)?.mode.to_u32() & 0o777u32) == 0o700u32
+        let public_dir = dir.join("public")?
+        assert create_dir_mode(public_dir, 0o755u32) is .Ok(())
+        assert (std.sys.Fs.lstat(public_dir)?.mode.to_u32() & 0o777u32) == 0o755u32
+    }
+}

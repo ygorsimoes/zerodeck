@@ -10,7 +10,7 @@ Package {
         Dep { name: "notify", caps: [], allow_ffi: true }
         Dep { name: "processes", caps: [], allow_ffi: true }
         Dep { name: "replay", caps: [] }
-        Dep { name: "storage", caps: [.Fs, .Clock, .Env] }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
         Dep { name: "ws_session", caps: [] }
     ]
 }

@@ -1,0 +1,30 @@
+/// Narrow native descriptor-relative open boundary for `SafePath.open`.
+///
+/// Exposes only `openat` for one path component (never a full path) and a test-only `umask`
+/// helper. Policy, validation, and error classification stay in Blood.
+namespace storage
+
+/// Public bundle for root wiring; consumers write `provide { storage.SafeFsHost }` without
+/// naming the package-private extern service.
+pub bundle SafeFsHost = { SafeFsSys }
+
+/// `AT_FDCWD` on Linux, used only for opening the pinned root path itself.
+priv const AT_FDCWD_LINUX: i32 = -100i32
+
+@target(os = "linux")
+priv extern service SafeFsSys {
+    /// Returns the new descriptor (`>= 0`) or `-errno` on failure.
+    fn open_component(dirfd: i32, name: [u8], is_last: i32) -> i32 = "zc_storage_open_component";
+    fn set_umask(mask: u32) -> u32 = "zc_storage_umask";
+}
+
+/// Opens one path component relative to `dirfd`, returning a descriptor or a negative errno.
+priv fn open_component_raw(dirfd: i32, name: str, is_last: bool) -> i32 needs { SafeFsSys } {
+    let bytes: [u8] = name;
+    SafeFsSys.open_component(dirfd, bytes, if is_last { 1i32 } else { 0i32 })
+}
+
+/// Test helper to set the process umask while checking explicit mode application.
+priv fn set_process_umask(mask: u32) -> u32 needs { SafeFsSys } {
+    SafeFsSys.set_umask(mask)
+}

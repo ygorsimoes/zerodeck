@@ -9,18 +9,20 @@
 ///   `fsync`/`F_FULLFSYNC`), **closes the descriptor before rename**, atomically renames the temp
 ///   over `path` (replacing a symlink without following it), and flushes the parent directory via
 ///   `Fs.sync_dir_os`. Any failure before rename removes the temp; a failed parent sync leaves the
-///   published target in place. On POSIX `SystemFs`, the new file gets mode `0644` masked by
-///   `umask` (it does not accept an explicit `mode: u32`).
+///   published target in place. Existing regular files keep their POSIX mode bits; new files use
+///   the layer default.
 ///
 /// - `std.sys.Fs.write_atomic(path, bytes)` / `write_atomic_os`:
 ///   Same exclusive temp (`O_EXCL`) + write + close-before-rename + unlink-on-error, **without**
 ///   `fsync` or parent-directory sync. Use only when power-loss durability is not required.
 ///
 /// - `std.sys.Fs.open_mode_os(path, how, mode)`:
-///   Opens a lossless `OsPath` with explicit POSIX permission bits `mode` (masked by `umask` on
-///   `SystemFs`; ignored on virtual layers such as `MemFs`). Combined with `OpenHow.CreateNew`
-///   (`O_WRONLY | O_CREAT | O_EXCL`), the temp or target file never exists with wider permissions
-///   than `mode` — not even briefly — and refuses to open a planted symlink.
+///   Opens a lossless `OsPath` with explicit POSIX permission bits `mode` (still filtered by
+///   `umask` on `SystemFs`; ignored on virtual layers such as `MemFs`). Combined with
+///   `OpenHow.CreateNew` (`O_WRONLY | O_CREAT | O_EXCL`), the temp or target file never exists
+///   with wider permissions than `mode` — not even briefly — and refuses to open a planted
+///   symlink. `std.sys.set_file_mode(fd, mode)` then applies the exact mode before any byte is
+///   written, so the requested bits survive a restrictive `umask`.
 ///
 /// - `std.sys.Fs.sync(fd, mode)`:
 ///   Flushes file data (`Ordered`) or data + metadata (`Stable`) on the open descriptor.
@@ -38,14 +40,17 @@
 ///
 /// - `std.sys.Fs.create_dir_mode_os(path, mode)`:
 ///   Creates a directory with POSIX mode bits `mode` (masked by `umask`; ignored on `MemFs`).
+///   The created directory is opened and `std.sys.set_file_mode(fd, mode)` applies the exact mode
+///   so it survives `umask` as well.
 ///
-/// ## Umask caveat vs Rust `crates/zerodeck-platform/src/fs.rs:58-63`
+/// ## Mode fidelity vs Rust `crates/zerodeck-platform/src/fs.rs:58-63`
 ///
 /// Rust's `atomic_write_mode` calls `fchmod` on the open descriptor so a requested `0644` survives
-/// `umask 077`. In Blood 0.0.22, `std.os.fchmod` requires `std.os.Libc` (not `std.sys.Fs`). To
-/// keep `storage` free of `Libc`/FFI, `write_durable_mode` passes `file_mode` directly to
-/// `open_mode_os` (which guarantees `0600` for secrets is never widened even under `umask 022` or
-/// `umask 077`).
+/// `umask 077`, and mode-less `atomic_write` preserves an existing target's mode. Blood 0.0.22
+/// provides `std.sys.set_file_mode(fd, mode)` under `.Fs`; this file uses it on native
+/// descriptors (virtual layers have no POSIX mode bits and are left to `open_mode_os`). Explicit
+/// modes are applied before the first write, and a mode-less `write_durable` recomputes the
+/// existing regular file mode and writes with it.
 ///
 /// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
 /// this is a clean-room Blood restatement of the public contracts.
@@ -83,6 +88,44 @@ fn ensure_parent_dir(parent: str) -> Result<(), PlatformError> needs { std.sys.F
     }
 }
 
+/// Applies `mode` to a native descriptor without depending on process `umask`. Virtual layers
+/// (`MemFs`, `SimFs`) do not track POSIX permission bits and return `None` from `native_fd`.
+fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        return .Ok(())
+    }
+    try {
+        std.sys.set_file_mode(fd, mode)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path, e))
+    }
+}
+
+/// Mode of an existing target regular file, or `None` when absent/non-regular/virtual.
+fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return .None
+            }
+            let mode: u32 = st.mode.to_u32() & 0o7777u32
+            if mode == 0u32 {
+                // Virtual layers do not track POSIX mode bits.
+                .None
+            } else {
+                .Some(mode)
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
 /// Flushes directory metadata at `dir` so newly created or renamed directory entries survive a
 /// power loss (`crates/zerodeck-platform/src/fs.rs:84-91`).
 pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
@@ -106,6 +149,10 @@ pub fn write_durable(
     bytes: [u8],
     sync_mode: std.os.SyncMode,
 ) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    match existing_file_mode(path) {
+        .Some(mode) => return write_durable_mode(path, bytes, mode, sync_mode),
+        .None => {}
+    }
     let parent = parent_dir(path)
     match ensure_parent_dir(parent) {
         .Ok(()) => {}
@@ -127,7 +174,7 @@ pub fn write_durable(
 /// 1. `make_dir_all(parent)` so the sibling temp can be created.
 /// 2. `open_mode_os(tmp, .CreateNew, file_mode)` (`O_EXCL`, never follows a symlink, sets
 ///    `file_mode` masked by `umask` before any byte is written).
-/// 3. `write_all(fd, bytes)`.
+/// 3. `set_file_mode(fd, file_mode)` so the exact mode survives `umask`, then `write_all(fd, bytes)`.
 /// 4. `sync(fd, sync_mode)` (`Ordered` or `Stable`).
 /// 5. `close(move fd)` **before** renaming (so Windows can rename and descriptors never leak).
 /// 6. `rename_os(tmp, path)` (atomic replace, never follows a trailing symlink).
@@ -171,8 +218,14 @@ fn write_sync_close_fd(
     move fd: std.os.Fd,
     path: str,
     bytes: [u8],
+    file_mode: u32,
     sync_mode: std.os.SyncMode,
 ) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let mode_res: Result<(), PlatformError> = apply_file_mode(fd, file_mode, path)
+    if mode_res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(err)
+    }
     let io_err: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
         std.sys.Fs.sync(fd, sync_mode)?
@@ -215,7 +268,7 @@ pub fn write_durable_mode(
     }
     let tmp_os = std.path.OsPath.from_str(tmp_path)
 
-    let write_res = write_sync_close_fd(move fd, tmp_path, bytes, sync_mode)
+    let write_res = write_sync_close_fd(move fd, tmp_path, bytes, file_mode, sync_mode)
     if write_res is .Err(err) {
         let _ = try std.sys.Fs.remove_os(tmp_os)
         return .Err(err)
@@ -265,7 +318,7 @@ pub fn write_new_exclusive(
         e => return .Err(io_error(path, e)),
     }
 
-    let write_res = write_sync_close_fd(move fd, path, bytes, sync_mode)
+    let write_res = write_sync_close_fd(move fd, path, bytes, file_mode, sync_mode)
     if write_res is .Err(err) {
         let _ = try std.sys.Fs.remove_os(path_os)
         return .Err(err)
@@ -288,6 +341,18 @@ pub fn write_atomic_no_sync(path: str, bytes: [u8]) -> Result<(), PlatformError>
     } catch {
         e => .Err(io_error(path, e)),
     }
+}
+
+/// Applies the exact mode to a newly created directory through its descriptor (native layers).
+fn apply_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?
+    } catch {
+        e => return .Err(io_error(path.clone(), e)),
+    }
+    let res = apply_file_mode(fd, mode, path)
+    std.sys.Fs.close_quiet(move fd)
+    res
 }
 
 /// Creates `path` (and any missing intermediate directories) with explicit POSIX `mode`, refusing
@@ -371,6 +436,10 @@ pub fn create_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs 
             }
         }
         if created is .Err(err) {
+            return .Err(err)
+        }
+        let mode_res = apply_dir_mode(dir, mode)
+        if mode_res is .Err(err) {
             return .Err(err)
         }
     }

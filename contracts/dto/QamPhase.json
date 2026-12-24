@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "QamPhase",
+  "source": "crates/zerodeck-protocol/src/qam.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Startup lifecycle of the QAM integration."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Waiting",
+      "name": "waiting",
+      "doc": [
+        "The integration is waiting for Steam or a renderer."
+      ],
+      "default": true
+    },
+    {
+      "rust_name": "Prepared",
+      "name": "prepared",
+      "doc": [
+        "A patch or mount is prepared but the tab has not been observed."
+      ]
+    },
+    {
+      "rust_name": "Ready",
+      "name": "ready",
+      "doc": [
+        "The tab is registered and the integration is healthy."
+      ]
+    },
+    {
+      "rust_name": "Degraded",
+      "name": "degraded",
+      "doc": [
+        "A fallback surface is operational."
+      ]
+    },
+    {
+      "rust_name": "Failed",
+      "name": "failed",
+      "doc": [
+        "No usable surface exists."
+      ]
+    }
+  ]
+}

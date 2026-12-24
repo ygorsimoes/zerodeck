@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "name": "UpdateCheckReport",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "untagged_enum",
+  "doc": [
+    "Shape of the `update` field returned by `zerodeck/update_status`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": true,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Checked",
+      "type": "UpdateStatus",
+      "doc": [
+        "A readable persisted check."
+      ]
+    },
+    {
+      "rust_name": "Never",
+      "type": "UpdateStatusNever",
+      "doc": [
+        "No check has been recorded yet."
+      ]
+    },
+    {
+      "rust_name": "Unreadable",
+      "type": "UpdateStatusUnreadable",
+      "doc": [
+        "The persisted check was malformed or has an unknown schema."
+      ]
+    }
+  ]
+}

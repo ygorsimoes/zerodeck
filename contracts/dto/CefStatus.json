@@ -1,0 +1,150 @@
+{
+  "schema": 1,
+  "name": "CefStatus",
+  "source": "crates/zerodeck-protocol/src/cef.rs",
+  "kind": "struct",
+  "doc": [
+    "Public snapshot of the Steam integration, independent from daemon health."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "state",
+      "name": "state",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Machine phase: `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,",
+        "`backoff`, `safe_mode`, or `disabled`."
+      ]
+    },
+    {
+      "rust_name": "reason",
+      "name": "reason",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Most recent reason for the current phase, when one exists."
+      ]
+    },
+    {
+      "rust_name": "reason_code",
+      "name": "reason_code",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Stable machine-readable category for `reason`, so clients never parse the message."
+      ]
+    },
+    {
+      "rust_name": "attempt",
+      "name": "attempt",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Identifier of the injection attempt the frontend must confirm, when one is outstanding."
+      ]
+    },
+    {
+      "rust_name": "context",
+      "name": "context",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "CEF target id of the current attempt."
+      ]
+    },
+    {
+      "rust_name": "qam_ready",
+      "name": "qam_ready",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the injected frontend confirmed that the Quick Access Menu is mounted."
+      ]
+    },
+    {
+      "rust_name": "qam",
+      "name": "qam",
+      "type": "QamStatus",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Structured lifecycle reported by the injected frontend."
+      ]
+    },
+    {
+      "rust_name": "consecutive_failures",
+      "name": "consecutive_failures",
+      "type": "usize",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Failures still inside the rolling failure window."
+      ]
+    },
+    {
+      "rust_name": "retry_in_ms",
+      "name": "retry_in_ms",
+      "type": "u64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Milliseconds until the next automatic attempt while in `backoff`."
+      ]
+    },
+    {
+      "rust_name": "client",
+      "name": "client",
+      "type": "CefClientStatus",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "What the injected bootstrap reported about the page runtime."
+      ]
+    },
+    {
+      "rust_name": "last_failure",
+      "name": "last_failure",
+      "type": "CefFailure",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Structured last failure, preserved separately from the `safe_mode` reason text."
+      ]
+    }
+  ]
+}

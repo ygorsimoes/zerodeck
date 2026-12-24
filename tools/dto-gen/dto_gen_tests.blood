@@ -1,0 +1,198 @@
+/// Golden byte-for-byte parity tests for `tools/dto-gen/`.
+///
+/// Compares the generator output from `contracts/dto/*.json` against every file in
+/// `frontend/src/protocol/generated/` (43 DTOs + `index.ts` = 44 files).
+namespace dto_gen
+
+priv fn find_file_index(files: [GeneratedFile], name: str) -> Option<u64> {
+    for i in 0u64..files.len() {
+        if files[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn list_golden_ts_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<str>()
+        }
+    }
+    let names = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        let n = entries[i].name
+        if n.ends_with(".ts") {
+            names.push(n.clone())
+        }
+    }
+    sort_strings(mut names)
+    names
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "all 44 generated TypeScript files match golden byte-for-byte" {
+    provide { std.sys.SystemFs } {
+        let golden_dir = "frontend/src/protocol/generated"
+        let generated = match generate_all("contracts/dto") {
+            .Ok(files) => files,
+            .Err(_err) => {
+                assert false
+                return
+            }
+        }
+        let golden_names = list_golden_ts_names(golden_dir)
+        std.test.assert_eq("golden file count", golden_names.len(), 44)
+        std.test.assert_eq("generated file count", generated.len(), 44)
+
+        for i in 0u64..golden_names.len() {
+            let name = golden_names[i]
+            std.test.assert_eq("sorted file name at index", generated[i].name, name)
+            let golden_bytes = read_file_bytes("$golden_dir/$name")
+            let gen_bytes = std.bytes.of_str(generated[i].content)
+            if !bytes_equal(gen_bytes.view_of(), golden_bytes.view_of()) {
+                assert false
+            }
+        }
+    }
+}
+
+test "two runs are byte-for-byte deterministic" {
+    provide { std.sys.SystemFs } {
+        let run1 = match generate_all("contracts/dto") {
+            .Ok(files) => files,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let run2 = match generate_all("contracts/dto") {
+            .Ok(files) => files,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        std.test.assert_eq("same count", run1.len(), run2.len())
+        for i in 0u64..run1.len() {
+            std.test.assert_eq("same name", run1[i].name, run2[i].name)
+            let b1 = std.bytes.of_str(run1[i].content)
+            let b2 = std.bytes.of_str(run2[i].content)
+            std.test.assert_eq("same bytes", bytes_equal(b1.view_of(), b2.view_of()), true)
+        }
+    }
+}
+
+test "input order does not affect generated output" {
+    let child_json = "{\"schema\":1,\"name\":\"Inner\",\"source\":\"test.rs\",\"kind\":\"struct\",\"doc\":[\"Inner doc.\"],\"rename_all\":null,\"tag\":null,\"untagged\":false,\"deny_unknown_fields\":true,\"optional_fields_nullable\":true,\"flatten\":[],\"fields\":[{\"rust_name\":\"id\",\"name\":\"id\",\"type\":\"Uuid\",\"optional\":false,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false,\"doc\":[\"Id.\"]}]}"
+    let outer_json = "{\"schema\":1,\"name\":\"Outer\",\"source\":\"test.rs\",\"kind\":\"struct\",\"doc\":[\"Outer doc.\"],\"rename_all\":\"camelCase\",\"tag\":null,\"untagged\":false,\"deny_unknown_fields\":false,\"optional_fields_nullable\":true,\"flatten\":[\"Inner\"],\"fields\":[{\"rust_name\":\"item_list\",\"name\":\"itemList\",\"type\":\"Array<string>\",\"optional\":true,\"nullable\":true,\"default\":true,\"skip_serializing_if_none\":false,\"doc\":[\"Items.\"]}]}"
+
+    let child = match parse_dto(child_json, "Inner.json") {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let outer = match parse_dto(outer_json, "Outer.json") {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    std.test.assert_eq("deny_unknown_fields preserved", child.deny_unknown_fields, true)
+
+    let forward = Vec.new<DtoSpec>()
+    forward.push(clone_dto(child))
+    forward.push(clone_dto(outer))
+
+    let reverse = Vec.new<DtoSpec>()
+    reverse.push(clone_dto(outer))
+    reverse.push(clone_dto(child))
+
+    let g1 = match generate_from_dtos(forward.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let g2 = match generate_from_dtos(reverse.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    std.test.assert_eq("count", g1.len(), 3)
+    std.test.assert_eq("count matches", g1.len(), g2.len())
+    for i in 0u64..g1.len() {
+        std.test.assert_eq("name matches", g1[i].name, g2[i].name)
+        std.test.assert_eq("content matches", g1[i].content, g2[i].content)
+    }
+    let .Some(outer_idx) = find_file_index(g1.view_of(), "Outer.ts") else {
+        assert false
+        return
+    }
+    std.test.assert_eq("flattened field present", g1[outer_idx].content.contains("id: string,"), true)
+    std.test.assert_eq("optional nullable Array present", g1[outer_idx].content.contains("itemList?: Array<string> | null,"), true)
+}
+
+test "parse_dto rejects future schema and unknown kind" {
+    let bad_schema = "{\"schema\":99,\"name\":\"Bad\",\"kind\":\"struct\",\"fields\":[]}"
+    let res1 = parse_dto(bad_schema, "Bad.json")
+    std.test.assert_eq("future schema rejected", res1.is_err(), true)
+
+    let bad_kind = "{\"schema\":1,\"name\":\"Bad\",\"kind\":\"tuple_enum\",\"variants\":[]}"
+    let res2 = parse_dto(bad_kind, "Bad.json")
+    std.test.assert_eq("unknown kind rejected", res2.is_err(), true)
+}
+
+test "write_all writes all 44 files to target dir" {
+    provide { std.sys.SystemFs } {
+        let out_dir = ".blood/dto-gen-test-out"
+        let written = match write_all("contracts/dto", out_dir) {
+            .Ok(n) => n,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        std.test.assert_eq("wrote 44 files", written, 44)
+        let out_names = list_golden_ts_names(out_dir)
+        std.test.assert_eq("out dir has 44 ts files", out_names.len(), 44)
+        let golden_dir = "frontend/src/protocol/generated"
+        for i in 0u64..out_names.len() {
+            let name = out_names[i]
+            let a = read_file_bytes("$out_dir/$name")
+            let b = read_file_bytes("$golden_dir/$name")
+            std.test.assert_eq("written file matches golden", bytes_equal(a.view_of(), b.view_of()), true)
+        }
+    }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "PluginLoadType",
+  "source": "crates/zerodeck-protocol/src/manifest.rs",
+  "kind": "number_enum",
+  "doc": [
+    "Frontend module loading mode matching Decky's `PluginLoadType` enum."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "LegacyEvalIife",
+      "value": 0,
+      "doc": []
+    },
+    {
+      "rust_name": "EsModuleV1",
+      "value": 1,
+      "doc": []
+    }
+  ]
+}

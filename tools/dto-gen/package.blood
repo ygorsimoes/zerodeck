@@ -1,0 +1,7 @@
+Package {
+    name: "dto_gen"
+    version: "0.1.0"
+    entry: "dto_gen.main"
+    caps: [.Fs]
+    test_caps: [.Fs]
+}

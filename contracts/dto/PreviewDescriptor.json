@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "name": "PreviewDescriptor",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "struct",
+  "doc": [
+    "Signed development preview descriptor."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Schema 1 or 2."
+      ]
+    },
+    {
+      "rust_name": "pr",
+      "name": "pr",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Pull request number."
+      ]
+    },
+    {
+      "rust_name": "head_sha",
+      "name": "head_sha",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "PR head commit when frozen."
+      ]
+    },
+    {
+      "rust_name": "tested_sha",
+      "name": "tested_sha",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Commit CI tested."
+      ]
+    },
+    {
+      "rust_name": "base_sha",
+      "name": "base_sha",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Base commit."
+      ]
+    },
+    {
+      "rust_name": "run_id",
+      "name": "run_id",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Workflow run id."
+      ]
+    },
+    {
+      "rust_name": "run_attempt",
+      "name": "run_attempt",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Run attempt."
+      ]
+    },
+    {
+      "rust_name": "artifact_id",
+      "name": "artifact_id",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Artifact id."
+      ]
+    },
+    {
+      "rust_name": "scope",
+      "name": "scope",
+      "type": "PreviewScope",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Scope."
+      ]
+    },
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Release version."
+      ]
+    },
+    {
+      "rust_name": "build_id",
+      "name": "build_id",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Build identity."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive digest (schema 1 compatibility)."
+      ]
+    },
+    {
+      "rust_name": "size",
+      "name": "size",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive size."
+      ]
+    },
+    {
+      "rust_name": "assets",
+      "name": "assets",
+      "type": "PreviewAssets",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "Full asset set for schema 2."
+      ]
+    },
+    {
+      "rust_name": "qualification",
+      "name": "qualification",
+      "type": "PreviewAsset",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "Qualification evidence bound into the descriptor, for importable bundles."
+      ]
+    },
+    {
+      "rust_name": "expires",
+      "name": "expires",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix expiry."
+      ]
+    }
+  ]
+}

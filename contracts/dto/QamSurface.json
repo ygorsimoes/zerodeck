@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "QamSurface",
+  "source": "crates/zerodeck-protocol/src/qam.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Which surface currently owns the panel."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "None",
+      "name": "none",
+      "doc": [
+        "No surface is mounted."
+      ],
+      "default": true
+    },
+    {
+      "rust_name": "Native",
+      "name": "native",
+      "doc": [
+        "The panel is registered inside Steam's Quick Access Menu."
+      ]
+    },
+    {
+      "rust_name": "Overlay",
+      "name": "overlay",
+      "doc": [
+        "The panel is mounted as a page overlay."
+      ]
+    }
+  ]
+}

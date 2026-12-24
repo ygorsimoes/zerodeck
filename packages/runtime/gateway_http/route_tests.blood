@@ -1,0 +1,300 @@
+/// Contract parity and end-to-end HTTP route tests for the frozen 18-route surface.
+namespace gateway_http
+
+priv fn route_listen_local() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    match (try std.sys.Net.local_port(l)) {
+        .Ok(p) => (move l, p),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+}
+
+fn route_cfg() -> GatewayConfig {
+    GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-test",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-invocation",
+        auth_token: "route-secret-token",
+        now_secs: .Some(1_800_000_000u64),
+    }
+}
+
+fn route_body(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.bytes.to_str(b.view_of()) ?? "",
+        .Empty => "",
+        .SizedEmpty(_) => "",
+    }
+}
+
+fn route_test_plugin_asset(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
+    if name == "missing" || rel_path == "missing.js" {
+        return .None
+    }
+    let body_text = match scope {
+        .FrontendBundle => "bundle:${name}",
+        .Dist => "dist:${rel_path}",
+        .Assets => "asset:${rel_path}",
+        .Data => "data:${rel_path}",
+        .Relative => "relative:${rel_path}",
+    }
+    .Some(AssetBody {
+        content_type: "text/javascript; charset=utf-8",
+        body: std.bytes.of_str(body_text),
+        modified_ns: .Some(1_700_000_000_000_000_000i64),
+    })
+}
+
+layer TestRouteAssets: PluginAssetLoader {
+    fn load(name: str, rel_path: str) -> Option<AssetBody> {
+        route_test_plugin_asset(name, .Relative, rel_path)
+    }
+
+    fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody> {
+        if rel_path == "missing.js" {
+            return .None
+        }
+        let ct = match root {
+            .Frontend => "application/javascript",
+            .Static => "text/css",
+            .Locales => "application/json",
+        }
+        .Some(AssetBody {
+            content_type: ct,
+            body: std.bytes.of_str("asset:${rel_path}"),
+            modified_ns: .Some(1_700_000_000_000_000_000i64),
+        })
+    }
+
+    fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
+        route_test_plugin_asset(name, scope, rel_path)
+    }
+
+    fn plugin_names() -> Vec<str> {
+        let v = Vec.new<str>()
+        v.push("ci-echo")
+        v.push("demo")
+        v
+    }
+}
+
+test "declared HTTP route table matches frozen contract exactly" {
+    assert DECLARED_HTTP_ROUTES.len() == 18u64
+    assert contracts.routes.HTTP_ROUTES.len() == 18u64
+    for i in 0u64..18u64 {
+        let d = DECLARED_HTTP_ROUTES[i]
+        let c = contracts.routes.HTTP_ROUTES[i]
+        assert d.pattern == c.pattern
+        assert d.method == c.method
+        assert d.auth == c.auth
+        assert d.handler_kind == c.handlerKind
+        assert contracts.routes.http_route(c.pattern, c.method) is .Some(_)
+    }
+}
+
+test "full daemon router compiles all 18 routes and serves health, readyz and auth token" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let h = http.call(.Get, "/healthz")
+        assert h.status == 200u16
+        assert route_body(h) == "{\"status\":\"ok\"}"
+
+        let post_h = http.call(.Post, "/healthz")
+        assert post_h.status == 405u16
+
+        let r_unauth = http.call(.Get, "/readyz")
+        assert r_unauth.status == 403u16
+        let r = http.call(.Get, "/readyz", "X-Decky-Auth: route-secret-token")
+        assert r.status == 200u16
+        assert route_body(r).contains("\"build_id\":\"route-test\"")
+
+        let t = http.call(.Get, "/auth/token")
+        assert t.status == 200u16
+        assert route_body(t) == "route-secret-token"
+
+        let unknown = http.call(.Get, "/no/such/route", "X-Decky-Auth: route-secret-token")
+        assert unknown.status == 404u16
+    }
+}
+
+test "cef HTTP routes require auth and report unavailable supervisor" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let unauth = http.call(.Get, "/cef/status")
+        assert unauth.status == 403u16
+        let status = http.call(.Get, "/cef/status", "X-Decky-Auth: route-secret-token")
+        assert status.status == 503u16
+        assert route_body(status) == "CEF supervisor is not running"
+
+        let boot_unauth = http.call(.Post, "/cef/bootstrap", "", "{}")
+        assert boot_unauth.status == 403u16
+        let boot = http.call(.Post, "/cef/bootstrap", "X-Decky-Auth: route-secret-token", "{}")
+        assert boot.status == 503u16
+
+        let reset = http.call(.Post, "/cef/reset", "X-Decky-Auth: route-secret-token", "")
+        assert reset.status == 503u16
+        let reset_wrong_method = http.call(.Get, "/cef/reset", "X-Decky-Auth: route-secret-token")
+        assert reset_wrong_method.status == 405u16
+    }
+}
+
+test "legacy methods route serves ping and get_plugins and validates call_plugin_method" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let unauth = http.call(.Post, "/methods/ping", "", "")
+        assert unauth.status == 403u16
+        let ping = http.call(.Post, "/methods/ping", "X-Decky-Auth: route-secret-token", "")
+        assert ping.status == 200u16
+        assert ping.content_type == "application/json"
+        assert route_body(ping) == "{\"success\":true,\"result\":\"pong\"}"
+
+        let plugins = http.call(.Post, "/methods/get_plugins", "X-Decky-Auth: route-secret-token", "")
+        assert plugins.status == 200u16
+        assert route_body(plugins).contains("ci-echo")
+
+        let unknown = http.call(.Post, "/methods/nope", "X-Decky-Auth: route-secret-token", "")
+        assert unknown.status == 404u16
+        assert route_body(unknown).contains("unknown method: nope")
+
+        let bad_json = http.call(.Post, "/methods/call_plugin_method", "X-Decky-Auth: route-secret-token", "{")
+        assert bad_json.status == 400u16
+        assert route_body(bad_json).contains("invalid call_plugin_method JSON body")
+
+        let private_call = http.call(.Post, "/methods/call_plugin_method", "X-Decky-Auth: route-secret-token", "{\"plugin_name\":\"ci-echo\",\"method_name\":\"_private\"}")
+        assert private_call.status == 400u16
+        assert route_body(private_call).contains("invalid or private plugin method name")
+
+        let missing_plugin = http.call(.Post, "/methods/call_plugin_method", "X-Decky-Auth: route-secret-token", "{\"plugin_name\":\"absent\",\"method_name\":\"echo\"}")
+        assert missing_plugin.status == 404u16
+        assert route_body(missing_plugin).contains("plugin `absent` not found")
+
+        let known = http.call(.Post, "/methods/call_plugin_method", "X-Decky-Auth: route-secret-token", "{\"plugin_name\":\"ci-echo\",\"method_name\":\"echo\"}")
+        assert known.status == 503u16
+        assert route_body(known).contains("plugin manager is not initialized")
+    }
+}
+
+test "static file routes serve assets with validators and block traversal" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let fe = http.call(.Get, "/frontend/app.js")
+        assert fe.status == 200u16
+        assert fe.content_type == "application/javascript"
+        assert route_body(fe) == "asset:app.js"
+        assert fe.header("X-Content-Type-Options") == .Some("nosniff")
+        assert fe.header("Last-Modified") is .Some(_)
+        let etag = fe.header("ETag") ?? ""
+        assert etag.len() > 0u64
+
+        let st = http.call(.Get, "/static/app.css")
+        assert st.status == 200u16
+        assert st.content_type == "text/css"
+        let loc = http.call(.Get, "/locales/en.json")
+        assert loc.status == 200u16
+        assert loc.content_type == "application/json"
+
+        let missing = http.call(.Get, "/frontend/missing.js")
+        assert missing.status == 404u16
+        let traversal = http.call(.Get, "/frontend/%2e%2e/secret.txt")
+        assert traversal.status == 403u16
+        let traversal2 = http.call(.Get, "/static/../secret.txt")
+        assert traversal2.status == 403u16
+
+        let not_mod = http.call(.Get, "/frontend/app.js", "If-None-Match: ${etag}")
+        assert not_mod.status == 304u16
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Sun, 01 Jan 2100 00:00:00 GMT")
+        assert future.status == 200u16
+        let old = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT")
+        assert old.status == 304u16
+        let post = http.call(.Post, "/frontend/app.js")
+        assert post.status == 403u16
+    }
+}
+
+test "plugin asset scope routes serve bundles dist assets data relative and reject traversal" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let main = http.call(.Get, "/plugins/load_main/ci-echo")
+        assert main.status == 200u16
+        assert route_body(main) == "bundle:ci-echo"
+        assert main.header("Cache-Control") == .Some("no-store")
+
+        let bundle = http.call(.Get, "/plugins/ci-echo/frontend_bundle")
+        assert bundle.status == 200u16
+        assert route_body(bundle) == "bundle:ci-echo"
+
+        let dist = http.call(.Get, "/plugins/ci-echo/dist/index.js")
+        assert dist.status == 200u16
+        assert route_body(dist) == "dist:index.js"
+
+        let assets = http.call(.Get, "/plugins/ci-echo/assets/logo.svg")
+        assert assets.status == 200u16
+        assert route_body(assets) == "asset:logo.svg"
+
+        let data = http.call(.Get, "/plugins/ci-echo/data/settings.json")
+        assert data.status == 200u16
+        assert route_body(data) == "data:settings.json"
+
+        let relative = http.call(.Get, "/plugins/ci-echo/index.js")
+        assert relative.status == 200u16
+        assert route_body(relative) == "relative:index.js"
+
+        let missing = http.call(.Get, "/plugins/missing/dist/app.js")
+        assert missing.status == 404u16
+        let traversal = http.call(.Get, "/plugins/ci-echo/dist/%2e%2e/secret.txt")
+        assert traversal.status == 403u16
+        let traversal2 = http.call(.Get, "/plugins/ci-echo/../secret.txt")
+        assert traversal2.status == 403u16
+    }
+}
+
+test "fetch route requires query auth and rejects missing or invalid fetch_url" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, TestRouteAssets, GatewayFullApp(cfg) } {
+        let unauth = http.call(.Get, "/fetch?fetch_url=http%3A%2F%2F127.0.0.1%3A1%2F")
+        assert unauth.status == 403u16
+        let missing = http.call(.Get, "/fetch?auth=route-secret-token")
+        assert missing.status == 400u16
+        assert route_body(missing).contains("missing fetch_url query parameter")
+        let invalid = http.call(.Get, "/fetch?auth=route-secret-token&fetch_url=ftp%3A%2F%2Fexample")
+        assert invalid.status == 403u16
+        let loopback = http.call(.Get, "/fetch?auth=route-secret-token&fetch_url=http%3A%2F%2F127.0.0.1%3A9%2F")
+        assert loopback.status == 403u16
+        let wrong_method = http.call(.Post, "/fetch?auth=route-secret-token")
+        assert wrong_method.status == 400u16
+    }
+}
+
+test "fetch route proxies an approved loopback upstream end to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, up_port) = route_listen_local()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let srv = fork {
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    let rx = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(conn, mut rx, 4096u64)
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Upstream: yes\r\nContent-Length: 10\r\nConnection: close\r\n\r\nproxied-ok"
+                    let _ = try std.sys.Net.send(conn, resp)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let cfg = route_cfg()
+            cfg.fetch_config = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port]))
+            provide { TestRouteAssets, GatewayFullApp(cfg) } {
+                let resp = http.call(.Get, "/fetch?auth=route-secret-token&fetch_url=http%3A%2F%2F127.0.0.1%3A${up_port}%2Fecho")
+                assert resp.status == 200u16
+                assert resp.content_type == "text/plain"
+                assert route_body(resp) == "proxied-ok"
+                assert resp.header("X-Upstream") == .Some("yes")
+            }
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+        }
+    }
+}

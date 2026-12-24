@@ -110,8 +110,8 @@ priv fn parse_request_headers(rx: [u8], head: http.RequestHead) -> Vec<network_p
 priv fn cors_origin_if_allowed(headers: Vec<network_policy.HeaderPair>) -> Option<str> {
     match network_policy.find_header(headers, "origin") {
         .Some(origin) => {
-            if gateway_http.eq_ascii_ci(origin, gateway_http.STEAM_ORIGIN) {
-                .Some(gateway_http.STEAM_ORIGIN)
+            if http_policy.eq_ascii_ci(origin, http_policy.STEAM_ORIGIN) {
+                .Some(http_policy.STEAM_ORIGIN)
             } else {
                 .None
             }
@@ -127,25 +127,25 @@ priv fn authorize_fetch_request(
     headers: Vec<network_policy.HeaderPair>,
     is_options: bool,
 ) -> bool {
-    if gateway_http.has_unsafe_path_tokens(path) {
+    if http_policy.has_unsafe_path_tokens(path) {
         return false
     }
     if network_policy.find_header(headers, "host") is .Some(host) {
-        if !gateway_http.is_loopback_host(host) {
+        if !http_policy.is_loopback_host(host) {
             return false
         }
     }
     if is_options || !cfg.enforce_auth {
         return true
     }
-    if network_policy.find_header(headers, gateway_http.AUTH_HEADER) is .Some(provided) {
-        if gateway_http.tokens_match(provided, cfg.auth_token) {
+    if network_policy.find_header(headers, http_policy.AUTH_HEADER) is .Some(provided) {
+        if http_policy.tokens_match(provided, cfg.auth_token) {
             return true
         }
     }
-    if gateway_http.is_query_auth_path(path) {
-        if gateway_http.query_auth_token(query) is .Some(provided) {
-            if gateway_http.tokens_match(provided, cfg.auth_token) {
+    if http_policy.is_query_auth_path(path) {
+        if http_policy.query_auth_token(query) is .Some(provided) {
+            if http_policy.tokens_match(provided, cfg.auth_token) {
                 return true
             }
         }

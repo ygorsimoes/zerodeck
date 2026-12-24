@@ -70,9 +70,67 @@ pub fn parse_bind_ipv4(host: str) -> Option<u32> {
     .Some(acc)
 }
 
+priv fn fetch_loopback_config(cfg: GatewayConfig) -> gateway_fetch.FetchConfig {
+    match cfg.fetch_config {
+        .Some(c) => c.clone(),
+        .None => {
+            let base = gateway_fetch.FetchConfig.default()
+            base.auth_token = cfg.auth_token.clone()
+            base.enforce_auth = false
+            base
+        }
+    }
+}
+
+/// Handles a routed `/fetch` request through the pinned `gateway_fetch` client.
+pub fn handle_fetch_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cors = steam_cors_config()
+    if authorize_request(req, cfg.auth_token, true) != .Allow {
+        let resp = http.Response.text(403u16, "Forbidden")
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    if req.cors_preflight(cors) is .Some(preflight) {
+        return preflight
+    }
+    let fetch_cfg = fetch_loopback_config(cfg)
+    let outcome = if cfg.fetch_resolver_entries.len() == 0u64 {
+        provide { gateway_fetch.LiteralResolver } {
+            gateway_fetch.handle_fetch_buffered(fetch_cfg, req)
+        }
+    } else {
+        provide { gateway_fetch.StaticResolver(cfg.fetch_resolver_entries.clone()) } {
+            gateway_fetch.handle_fetch_buffered(fetch_cfg, req)
+        }
+    }
+    let resp: http.Response = if outcome.is_error {
+        let text = std.text.from_utf8_lossy(outcome.body.view_of())
+        http.Response.text(outcome.status, move text).with_content_type("text/plain; charset=utf-8")
+    } else {
+        let content_type = "application/octet-stream"
+        let inner = outcome.headers
+        let out_headers = Vec.new<(str, str)>()
+        for h in inner {
+            if h.name == "content-type" {
+                content_type = h.value.clone()
+            } else {
+                out_headers.push((h.name.clone(), h.value.clone()))
+            }
+        }
+        let built = http.Response.bytes(outcome.status, outcome.body).with_content_type(content_type)
+        for pair in out_headers {
+            built = built.with_added_header(pair.0, pair.1)
+        }
+        built
+    }
+    req.apply_cors(mut resp, cors)
+    resp
+}
+
 /// Request handler for the daemon `StreamApp`: handles `/healthz`, `/readyz`, `/auth/token`,
-/// `GET /plugins/{name}/*path` (via `PluginAssetLoader`), and `GET /ws` (validating auth,
-/// RFC 6455 upgrade headers, and optional `?session=` before recording it into `queue`).
+/// the full static/plugin asset route surface (via `PluginAssetLoader`), `/fetch`, and `GET /ws`
+/// (validating auth, RFC 6455 upgrade headers, and optional `?session=` before recording it into
+/// `queue`).
 pub fn handle_daemon_stream_request(
     cfg: GatewayConfig,
     queue: WsDetachQueue,
@@ -81,7 +139,7 @@ pub fn handle_daemon_stream_request(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) -> http.StreamAction needs { PluginAssetLoader } {
+) -> http.StreamAction needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
         if authorize_request(req, cfg.auth_token, true) != .Allow {
@@ -108,13 +166,18 @@ pub fn handle_daemon_stream_request(
             }
         }
     }
+    if is_fetch_route_id(req.route_id) {
+        let resp = handle_fetch_request(cfg, mut req)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
     let resp = handle_http_request_with_assets(cfg, mut req)
     http.write_response(mut tx, move resp, date, close, mode)
     .Respond
 }
 
 /// `http.StreamApp` layer serving all vertical-slice daemon HTTP routes plus `GET /ws`.
-pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader } {
+pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }

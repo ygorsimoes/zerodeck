@@ -65,6 +65,7 @@ priv fn dispatch_invoke_plugin(
     plugin_name: str,
     method_name: str,
     args_json: str,
+    legacy: bool = false,
 ) -> Vec<OutboundWs> needs { std.sys.Net } {
     let found = false
     let n = workers.len_linear()
@@ -74,7 +75,7 @@ priv fn dispatch_invoke_plugin(
             if workers.items[i].dead {
                 return coord.fail_ipc(now_ns, ipc_id, "PluginFailedError", "plugin `${plugin_name}` worker is stopped")
             }
-            if !workers.items[i].enqueue_call(ipc_id, method_name, args_json) {
+            if !workers.items[i].enqueue_call(ipc_id, method_name, args_json, legacy) {
                 return coord.fail_ipc(now_ns, ipc_id, "WorkerStopped", "failed to write IPC call to `${plugin_name}`")
             }
             break
@@ -113,12 +114,13 @@ priv fn process_ws_message(
             } else {
                 "[]"
             }
-            match coord.handle_call(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json) {
+            let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
+            match coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, fp_json, fp_err) {
                 .SendNow { frame } => {
                     enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                 }
-                .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _ } => {
-                    let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json)
+                .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
+                    let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json, legacy)
                     for item in errs {
                         enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                     }
@@ -139,12 +141,13 @@ priv fn process_ws_message(
                 } else {
                     "[]"
                 }
-                match coord.handle_call(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json) {
+                let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
+                match coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, fp_json, fp_err) {
                     .SendNow { frame } => {
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
-                    .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _ } => {
-                        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json)
+                    .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
+                        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json, legacy)
                         for item in errs {
                             enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                         }
@@ -165,7 +168,7 @@ priv fn dispatch_promoted(
 ) needs { std.sys.Net, std.sys.Poll } {
     let invs = coord.take_invocations()
     for inv in invs {
-        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json)
+        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
         for item in errs {
             enqueue_to_token(mut ws_loop, item.token_raw, item.text)
         }
@@ -244,6 +247,66 @@ priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sy
     1i32
 }
 
+priv fn filepicker_roots_for(cfg: DaemonConfig) -> Vec<str> {
+    let roots = Vec.new<str>()
+    let candidates: [str; 3] = [cfg.user_home.clone(), "/run/media".clone(), cfg.unprivileged_path.clone()]
+    for candidate in candidates {
+        if candidate.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for existing in roots.clone() {
+            if existing == candidate {
+                exists = true
+            }
+        }
+        if !exists {
+            roots.push(candidate.clone())
+        }
+    }
+    roots
+}
+
+priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${settings_dir}/loader.json"
+    let text: str = try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => return "{}"
+    }
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => if v is .Object { .. } { std.json.encode(v) } else { "{}" },
+        .Err(_) => "{}",
+    }
+}
+
+priv fn load_update_status_raw(path_opt: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = path_opt else {
+        return .None
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => return .None
+    }
+    .Some(text)
+}
+
+priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str) needs { std.sys.Fs } {
+    if !coord.settings_dirty {
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(settings_dir)
+    let path = "${settings_dir}/loader.json"
+    let res = try std.sys.Fs.write_durable(path, coord.settings_json, .Stable)
+    match res {
+        .Ok(()) => {
+            coord.settings_dirty = false
+        }
+        .Err(_) => {}
+    }
+}
+
 priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -315,6 +378,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
         auth_token,
+        now_secs: .Some(std.sys.Clock.now() / 1_000_000_000u64),
     }
     let srv_cfg = gateway_http.GatewayServerConfig {
         host: cfg.host.clone(),
@@ -324,7 +388,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
         tick_ms: 5u64,
     }
 
-    let server_opt: Option<gateway_http.GatewayServer> = provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
         try {
             let s = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
             .Some(move s)
@@ -351,10 +415,19 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     let _ = notify.ready()
 
     let coord = CallCoordinator.new()
+    coord.version = cfg.version.clone()
+    coord.build_id = cfg.build_id.clone()
+    coord.safe_mode = cfg.safe_mode
+    coord.python_host_ready = python_host_ready
+    coord.invocation_id = cfg.invocation_id.clone()
+    coord.settings_json = load_settings_json(cfg.settings_dir)
+    coord.update_status_raw = load_update_status_raw(cfg.update_status_path)
+    coord.filepicker_home = cfg.user_home.clone()
+    coord.filepicker_roots = filepicker_roots_for(cfg)
     let notified_stopping = false
     let shutdown_deadline_ns: u64 = 0u64
 
-    provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+    provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
@@ -392,6 +465,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
 
             // Poll Python workers for completed IPC replies and route them to attached WS clients.
             poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+            persist_settings_if_dirty(mut coord, cfg.settings_dir)
 
             // Exit promptly once draining finishes or the 12 s budget elapses.
             if notified_stopping {

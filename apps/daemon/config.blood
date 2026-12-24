@@ -27,6 +27,8 @@ pub struct DaemonConfig {
     pub safe_mode: bool,
     pub check_config: bool,
     pub healthcheck: bool,
+    pub frontend_dir: Option<str> = Option<str>.None,
+    pub update_status_path: Option<str> = Option<str>.None,
 }
 
 /// Parses a decimal `u16` port (`0`..=`65535`).
@@ -112,6 +114,27 @@ pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs }
         }
     }
     "/usr/bin/python3"
+}
+
+priv fn resolve_frontend_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_nonempty("ZERODECK_FRONTEND_DIR") is .Some(dir) {
+        if (try std.sys.Fs.stat(dir)) is .Ok(st) && (st.kind is .Dir) {
+            return .Some(dir)
+        }
+        return .None
+    }
+    let candidates: [str; 2] = ["frontend/dist", "/workspace/frontend/dist"]
+    for candidate in candidates {
+        if (try std.sys.Fs.stat(candidate)) is .Ok(st) && (st.kind is .Dir) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_update_status_path() -> Option<str> needs { std.sys.Env } {
+    let root = env_nonempty("ZERODECK_UPDATE_ROOT") ?? "/home/.zerodeck"
+    .Some("${root}/state/update-check.json")
 }
 
 /// Loads daemon configuration from environment variables and CLI arguments (excluding `argv[0]`).
@@ -203,6 +226,8 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let log_dir = join_path(unpriv, "logs")
     let python_bin = resolve_python_bin(py_bin_opt)
     let python_host_dir = resolve_python_host_dir(py_host_opt)
+    let frontend_dir = resolve_frontend_dir()
+    let update_status_path = resolve_update_status_path()
 
     .Ok(DaemonConfig {
         host,
@@ -222,6 +247,8 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
         safe_mode,
         check_config,
         healthcheck,
+        frontend_dir,
+        update_status_path,
     })
 }
 

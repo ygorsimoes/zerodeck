@@ -1,0 +1,1030 @@
+/// Pure argument parser and delegation/privilege contract for the public `zerodeck` CLI.
+///
+/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` without performing any process,
+/// filesystem, network or terminal I/O. Execution is wired in a later block.
+namespace zerodeck_cli
+
+/// True if the command accepts `--json`.
+pub fn supports_json(cmd: Command) -> bool {
+    match cmd {
+        .Status { .. }
+        | .Doctor { .. }
+        | .Update { .. }
+        | .Upgrade { .. }
+        | .Qam { .. } => true,
+        _ => false,
+    }
+}
+
+/// True if the command accepts `--check`.
+pub fn supports_check(cmd: Command) -> bool {
+    match cmd {
+        .Update { .. } | .Upgrade { .. } | .Repair { .. } => true,
+        _ => false,
+    }
+}
+
+/// True if the command accepts `--offline`.
+pub fn supports_offline(cmd: Command) -> bool {
+    match cmd {
+        .Update { .. }
+        | .Status { .. }
+        | .Doctor { .. }
+        | .Logs { .. }
+        | .Rollback { .. }
+        | .Completions { .. } => true,
+        .Switch { target, .. } => target.len() == 1u64 && target[0u64] == "back",
+        _ => false,
+    }
+}
+
+/// True if delegating the command to the controller must go through `sudo` when `euid != 0`.
+///
+/// Note: `zerodeck qam status` and `zerodeck upgrade --check` both return `true` because they
+/// read root-owned state.
+pub fn needs_privilege(cmd: Command) -> bool {
+    match cmd {
+        .Update { .. }
+        | .Upgrade { .. }
+        | .Switch { .. }
+        | .Rollback { .. }
+        | .Restore { .. }
+        | .Uninstall { .. }
+        | .Qam { .. } => true,
+        .Restart { .. }
+        | .ResetCef { .. }
+        | .Repair { .. }
+        | .Status { .. }
+        | .Doctor { .. }
+        | .Dashboard { .. }
+        | .Logs { .. }
+        | .Backup { .. }
+        | .Completions { .. }
+        | .Help { .. }
+        | .Version { .. } => false,
+    }
+}
+
+/// True if `--quiet` must NOT silence stdout (machine-consumed streams).
+pub fn keeps_stdout(cmd: Command) -> bool {
+    match cmd {
+        .Status { .. }
+        | .Doctor { .. }
+        | .Logs { .. }
+        | .Backup { .. }
+        | .Completions { .. } => true,
+        _ => false,
+    }
+}
+
+/// True if `zerodeck repair` is allowed to run (requires `--check` or `--yes`).
+pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
+    if !flags.check && !flags.yes {
+        return .Err(CliError.new(
+            .RepairRequiresYes,
+            "repair reinstalls the currently installed build; rerun with --yes after reviewing `zerodeck repair --check`",
+            .Error,
+        ))
+    }
+    .Ok(())
+}
+
+/// True if `zerodeck uninstall` satisfies the confirmation requirement.
+pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
+    if !flags.yes {
+        return .Err(CliError.new(
+            .UninstallRequiresConfirmation,
+            "uninstall requires confirmation; rerun with --yes",
+            .Usage,
+        ))
+    }
+    .Ok(())
+}
+
+/// Returns the argument vector forwarded to `zerodeckctl`, or `None` for commands handled
+/// directly by `zerodeck` (`dashboard`, `completions`, `restart`, `reset-cef`, `repair`,
+/// `logs --install`, `help`, `version`).
+pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
+    let args = Vec.new<str>()
+    let flags = cmd.flags()
+    match cmd {
+        .Dashboard { .. }
+        | .Completions { .. }
+        | .Restart { .. }
+        | .ResetCef { .. }
+        | .Repair { .. }
+        | .Help { .. }
+        | .Version { .. } => return .None,
+        .Qam { action, .. } => {
+            args.push("qam")
+            args.push(action.as_str())
+            if flags.json {
+                args.push("--json")
+            }
+        }
+        .Status { .. } => {
+            args.push("status")
+            if flags.json {
+                args.push("--json")
+            }
+        }
+        .Update { channel, .. } => {
+            // Public `update` is always advisory; `upgrade` performs the one-shot update.
+            args.push("update")
+            args.push("--check-only")
+            args.push("--read-only")
+            if flags.offline {
+                args.push("--offline")
+            }
+            if flags.json {
+                args.push("--json")
+            }
+            if flags.quiet {
+                args.push("--quiet")
+            }
+            match channel {
+                .Some(ch) => {
+                    args.push("--channel")
+                    args.push(ch.as_str())
+                }
+                .None => {}
+            }
+        }
+        .Upgrade { channel, .. } => {
+            if flags.check {
+                args.push("update")
+                args.push("--check-only")
+                args.push("--read-only")
+                if flags.json {
+                    args.push("--json")
+                }
+                if flags.quiet {
+                    args.push("--quiet")
+                }
+            } else {
+                args.push("update")
+                args.push("--apply")
+                args.push("--start")
+            }
+            match channel {
+                .Some(ch) => {
+                    args.push("--channel")
+                    args.push(ch.as_str())
+                }
+                .None => {}
+            }
+        }
+        .Switch { target, full, .. } => {
+            args.push("switch")
+            for item in target {
+                args.push(item.clone())
+            }
+            args.push("--start")
+            if full {
+                args.push("--full")
+            }
+        }
+        .Rollback { .. } => {
+            args.push("rollback")
+        }
+        .Doctor { .. } => {
+            args.push("doctor")
+            if flags.json {
+                args.push("--json")
+            }
+        }
+        .Logs { install, follow, lines, .. } => {
+            if install {
+                return .None
+            }
+            args.push("logs")
+            args.push("--lines")
+            args.push("${lines}")
+            if follow {
+                args.push("--follow")
+            }
+        }
+        .Backup { output, homebrew, .. } => {
+            args.push("backup")
+            args.push("--output")
+            args.push(output.clone())
+            args.push("--homebrew")
+            args.push(homebrew.clone())
+        }
+        .Restore { archive, sha256, homebrew, .. } => {
+            args.push("restore")
+            args.push("--archive")
+            args.push(archive.clone())
+            args.push("--sha256")
+            args.push(sha256.clone())
+            args.push("--homebrew")
+            args.push(homebrew.clone())
+        }
+        .Uninstall { .. } => {
+            args.push("uninstall")
+            if flags.yes {
+                args.push("--yes")
+            }
+        }
+    }
+    args.push("--root")
+    args.push(flags.root.clone())
+    .Some(move args)
+}
+
+/// Builds the concrete `sudo`/`zerodeckctl` invocation matching `zerodeck.rs`'s helper.
+pub fn invocation_for(cmd: Command, euid: u32) -> Option<Invocation> {
+    let .Some(cargs) = controller_args(cmd) else {
+        return .None
+    }
+    let flags = cmd.flags()
+    let use_sudo = needs_privilege(cmd) && euid != 0u32
+    let program = if use_sudo {
+        "sudo"
+    } else {
+        flags.controller.clone()
+    }
+    let full = Vec.new<str>()
+    if use_sudo {
+        if flags.no_color {
+            full.push("--preserve-env=NO_COLOR")
+        }
+        full.push(flags.controller.clone())
+    }
+    for arg in move cargs {
+        full.push(move arg)
+    }
+    .Some(Invocation {
+        program,
+        args: move full,
+    })
+}
+
+/// Builds the exact `sudo`/controller invocation for `dashboard`'s QAM status probe.
+pub fn qam_status_invocation(controller: str, root: str, euid: u32, no_color: bool) -> Invocation {
+    let use_sudo = euid != 0u32
+    let program = if use_sudo { "sudo" } else { controller.clone() }
+    let full = Vec.new<str>()
+    if use_sudo {
+        if no_color {
+            full.push("--preserve-env=NO_COLOR")
+        }
+        full.push(controller.clone())
+    }
+    full.push("qam")
+    full.push("status")
+    full.push("--json")
+    full.push("--root")
+    full.push(root.clone())
+    Invocation {
+        program,
+        args: move full,
+    }
+}
+
+/// Splits `--flag=value` into `(name, Some(value))` or `--flag` into `(name, None)`.
+fn split_long_flag(arg: str) -> (str, Option<str>) {
+    try {
+        let eq = arg.find("=")?
+        (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+    } catch {
+        NotFound => (arg.clone(), .None),
+    }
+}
+
+fn reject_bool_value(flag: str, value: Option<str>) -> Result<(), CliError> {
+    match value {
+        .Some(v) => .Err(CliError.new(
+            .UnexpectedValue,
+            "unexpected value '${v}' for '${flag}' found; no more were expected",
+            .Usage,
+        )),
+        .None => .Ok(()),
+    }
+}
+
+fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), CliError> {
+    match inline {
+        .Some(v) => .Ok((v.clone(), i)),
+        .None => {
+            if i >= args.len() {
+                return .Err(CliError.new(
+                    .MissingValue,
+                    "a value is required for '${flag}' but none was supplied",
+                    .Usage,
+                ))
+            }
+            let val = args[i].clone()
+            .Ok((val, i + 1u64))
+        }
+    }
+}
+
+fn parse_u16_strict(raw: str, flag: str) -> Result<u16, CliError> {
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err(CliError.new(
+                .InvalidValue,
+                "invalid value '${raw}' for '${flag}': invalid digit found in string",
+                .Usage,
+            ))
+        }
+    }
+    if parsed > 65535u64 {
+        return .Err(CliError.new(
+            .InvalidValue,
+            "invalid value '${raw}' for '${flag}': number too large to fit in target type",
+            .Usage,
+        ))
+    }
+    .Ok(parsed.to_u16())
+}
+
+fn validate_command(cmd: Command) -> Result<(), CliError> {
+    let flags = cmd.flags()
+    match cmd {
+        .Help { .. } | .Version { .. } => return .Ok(()),
+        _ => {}
+    }
+    if flags.json && !supports_json(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--json is not supported by this command",
+            .Error,
+        ))
+    }
+    if flags.check && !supports_check(cmd) {
+        match cmd {
+            .Backup { .. } => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--check is not supported by `backup`; export always writes a new archive",
+                .Error,
+            )),
+            _ => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--check is not supported by this command; use `--help`",
+                .Error,
+            )),
+        }
+    }
+    if flags.offline && !supports_offline(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--offline is not supported by this command",
+            .Error,
+        ))
+    }
+    if flags.yes {
+        match cmd {
+            .Backup { .. } => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--yes is not supported by `backup`; export always writes a new archive",
+                .Error,
+            )),
+            _ => {}
+        }
+    }
+    match cmd {
+        .Upgrade { .. } => {
+            if flags.json && !flags.check {
+                return .Err(CliError.new(
+                    .UpgradeJsonRequiresCheck,
+                    "--json with `upgrade` requires --check",
+                    .Error,
+                ))
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Parses `args` (excluding `argv[0]`) using the shipped default environment paths.
+pub fn parse(args: [str]) -> Result<Command, CliError> {
+    parse_with_env(args, EnvDefaults.default())
+}
+
+/// Parses `args` (excluding `argv[0]`) using caller-supplied environment defaults.
+pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError> {
+    let flags = GlobalFlags.from_defaults(env)
+    let sub_name: Option<str> = .None
+    let sub_tokens = Vec.new<str>()
+    let saw_double_dash = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i].clone()
+        i = i + 1u64
+
+        if saw_double_dash {
+            match sub_name {
+                .Some(_) => sub_tokens.push(raw),
+                .None => {
+                    return .Err(CliError.new(
+                        .UnknownCommand,
+                        "unrecognized subcommand '${raw}'",
+                        .Usage,
+                    ))
+                }
+            }
+            continue
+        }
+
+        if raw == "--" {
+            saw_double_dash = true
+            match sub_name {
+                .Some(_) => sub_tokens.push("--"),
+                .None => {}
+            }
+            continue
+        }
+
+        if raw == "-h" || raw == "--help" {
+            let target: HelpTarget = match sub_name {
+                .None => .Root,
+                .Some(name) => match HelpTarget.parse(name) {
+                    .Some(t) => t,
+                    .None => .Root,
+                },
+            }
+            return .Ok(.Help { flags, target })
+        }
+
+        if (raw == "-V" || raw == "--version") && sub_name.is_none() {
+            return .Ok(.Version { flags })
+        }
+
+        if raw.starts_with("--") {
+            let (name, inline) = split_long_flag(raw)
+            match name {
+                "--json" => {
+                    reject_bool_value("--json", inline)?
+                    flags.json = true
+                    continue
+                }
+                "--quiet" => {
+                    reject_bool_value("--quiet", inline)?
+                    flags.quiet = true
+                    continue
+                }
+                "--no-color" => {
+                    reject_bool_value("--no-color", inline)?
+                    flags.no_color = true
+                    continue
+                }
+                "--check" => {
+                    reject_bool_value("--check", inline)?
+                    flags.check = true
+                    continue
+                }
+                "--yes" => {
+                    reject_bool_value("--yes", inline)?
+                    flags.yes = true
+                    continue
+                }
+                "--offline" => {
+                    reject_bool_value("--offline", inline)?
+                    flags.offline = true
+                    continue
+                }
+                "--root" => {
+                    let (v, next_i) = take_value(args, i, "--root", inline)?
+                    flags.root = v
+                    i = next_i
+                    continue
+                }
+                "--controller" => {
+                    let (v, next_i) = take_value(args, i, "--controller", inline)?
+                    flags.controller = v
+                    i = next_i
+                    continue
+                }
+                _ => {
+                    match sub_name {
+                        .Some(_) => {
+                            // Defer subcommand-specific flag parsing.
+                            sub_tokens.push(raw)
+                            continue
+                        }
+                        .None => {
+                            return .Err(CliError.new(
+                                .UnknownFlag,
+                                "unexpected argument '${name}' found",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        if raw.starts_with("-") && raw.len() > 1u64 {
+            match sub_name {
+                .Some(_) => {
+                    sub_tokens.push(raw)
+                    continue
+                }
+                .None => {
+                    return .Err(CliError.new(
+                        .UnknownFlag,
+                        "unexpected argument '${raw}' found",
+                        .Usage,
+                    ))
+                }
+            }
+        }
+
+        match sub_name {
+            .None => sub_name = .Some(raw),
+            .Some(_) => sub_tokens.push(raw),
+        }
+    }
+
+    let .Some(name) = sub_name else {
+        return .Err(CliError.new(
+            .MissingSubcommand,
+            "a subcommand is required but one was not provided",
+            .Usage,
+        ))
+    }
+
+    let cmd = parse_subcommand(name, sub_tokens.view_of(), move flags, env)?
+    validate_command(cmd)?
+    .Ok(cmd)
+}
+
+fn parse_no_args(name: str, tokens: [str]) -> Result<(), CliError> {
+    if !tokens.is_empty() {
+        let tok = tokens[0u64].clone()
+        let kind: CliErrorKind = if tok.starts_with("-") {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(
+            kind,
+            "unexpected argument '${tok}' found for '${name}'",
+            .Usage,
+        ))
+    }
+    .Ok(())
+}
+
+fn parse_subcommand(
+    name: str,
+    tokens: [str],
+    move flags: GlobalFlags,
+    env: EnvDefaults,
+) -> Result<Command, CliError> {
+    match name {
+        "help" => {
+            if tokens.len() > 1u64 {
+                let extra = tokens[1u64].clone()
+                return .Err(CliError.new(
+                    .UnexpectedArgument,
+                    "unexpected argument '${extra}' found",
+                    .Usage,
+                ))
+            }
+            if tokens.is_empty() {
+                return .Ok(.Help { flags, target: .Root })
+            }
+            let target_name = tokens[0u64].clone()
+            match HelpTarget.parse(target_name) {
+                .Some(target) => .Ok(.Help { flags, target }),
+                .None => .Err(CliError.new(
+                    .UnknownCommand,
+                    "unrecognized subcommand '${target_name}'",
+                    .Usage,
+                )),
+            }
+        }
+        "qam" => parse_qam(tokens, flags),
+        "status" => {
+            parse_no_args("status", tokens)?
+            .Ok(.Status { flags })
+        }
+        "restart" => {
+            parse_no_args("restart", tokens)?
+            .Ok(.Restart { flags })
+        }
+        "reset-cef" => {
+            parse_no_args("reset-cef", tokens)?
+            .Ok(.ResetCef { flags })
+        }
+        "update" => parse_update(tokens, flags),
+        "upgrade" => parse_upgrade(tokens, flags),
+        "switch" => parse_switch(tokens, flags),
+        "rollback" => {
+            parse_no_args("rollback", tokens)?
+            .Ok(.Rollback { flags })
+        }
+        "repair" => {
+            parse_no_args("repair", tokens)?
+            .Ok(.Repair { flags })
+        }
+        "doctor" => {
+            parse_no_args("doctor", tokens)?
+            .Ok(.Doctor { flags })
+        }
+        "dashboard" | "tui" => {
+            parse_no_args("dashboard", tokens)?
+            .Ok(.Dashboard { flags })
+        }
+        "logs" => parse_logs(tokens, flags),
+        "backup" => parse_backup(tokens, flags, env),
+        "restore" => parse_restore(tokens, flags, env),
+        "uninstall" => {
+            parse_no_args("uninstall", tokens)?
+            .Ok(.Uninstall { flags })
+        }
+        "completions" => parse_completions(tokens, flags),
+        _ => .Err(CliError.new(
+            .UnknownCommand,
+            "unrecognized subcommand '${name}'",
+            .Usage,
+        )),
+    }
+}
+
+fn parse_qam(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let action: Option<QamAction> = .None
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        match action {
+            .Some(_) => {
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+            }
+            .None => match QamAction.parse(tok) {
+                .Some(a) => action = .Some(a),
+                .None => {
+                    return .Err(CliError.new(
+                        .InvalidValue,
+                        "invalid value '${tok}' for '<ACTION>' [possible values: status, off, auto, on]",
+                        .Usage,
+                    ))
+                }
+            },
+        }
+    }
+    match action {
+        .Some(a) => .Ok(.Qam { flags: flags.clone(), action: a }),
+        .None => .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: <ACTION>",
+            .Usage,
+        )),
+    }
+}
+
+fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let channel: Option<Channel> = .None
+    let check_only = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--channel" => {
+                    let (v, next_i) = take_value(tokens, i, "--channel", inline)?
+                    i = next_i
+                    match Channel.parse(v) {
+                        .Some(ch) => channel = .Some(ch),
+                        .None => {
+                            return .Err(CliError.new(
+                                .InvalidValue,
+                                "invalid value '${v}' for '--channel <CHANNEL>' [possible values: stable, beta, testing]",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+                "--check-only" => {
+                    reject_bool_value("--check-only", inline)?
+                    check_only = true
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    .Ok(.Update { flags: flags.clone(), channel, check_only })
+}
+
+fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let channel: Option<Channel> = .None
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--channel" => {
+                    let (v, next_i) = take_value(tokens, i, "--channel", inline)?
+                    i = next_i
+                    match Channel.parse(v) {
+                        .Some(ch) => channel = .Some(ch),
+                        .None => {
+                            return .Err(CliError.new(
+                                .InvalidValue,
+                                "invalid value '${v}' for '--channel <CHANNEL>' [possible values: stable, beta, testing]",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    .Ok(.Upgrade { flags: flags.clone(), channel })
+}
+
+fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let target = Vec.new<str>()
+    let full = false
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--full" => {
+                    reject_bool_value("--full", inline)?
+                    full = true
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        if target.len() >= 2u64 {
+            return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+        }
+        target.push(tok)
+    }
+    if target.is_empty() {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: <TARGET>...",
+            .Usage,
+        ))
+    }
+    .Ok(.Switch { flags: flags.clone(), target: move target, full })
+}
+
+fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let install = false
+    let follow = false
+    let lines: u16 = DEFAULT_LOG_LINES
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--install" => {
+                    reject_bool_value("--install", inline)?
+                    install = true
+                }
+                "--follow" => {
+                    reject_bool_value("--follow", inline)?
+                    follow = true
+                }
+                "--lines" => {
+                    let (v, next_i) = take_value(tokens, i, "--lines", inline)?
+                    i = next_i
+                    lines = parse_u16_strict(v, "--lines <LINES>")?
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    if install && follow {
+        return .Err(CliError.new(
+            .Conflict,
+            "the argument '--install' cannot be used with '--follow'",
+            .Usage,
+        ))
+    }
+    .Ok(.Logs { flags: flags.clone(), install, follow, lines })
+}
+
+fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
+    let output: Option<str> = .None
+    let homebrew = env.homebrew.clone()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--output" => {
+                    let (v, next_i) = take_value(tokens, i, "--output", inline)?
+                    i = next_i
+                    output = .Some(v)
+                }
+                "--homebrew" => {
+                    let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
+                    i = next_i
+                    homebrew = v
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    match output {
+        .Some(out) => .Ok(.Backup { flags: flags.clone(), output: out, homebrew }),
+        .None => .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --output <OUTPUT>",
+            .Usage,
+        )),
+    }
+}
+
+fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
+    let archive: Option<str> = .None
+    let sha256: Option<str> = .None
+    let homebrew = env.homebrew.clone()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--archive" => {
+                    let (v, next_i) = take_value(tokens, i, "--archive", inline)?
+                    i = next_i
+                    archive = .Some(v)
+                }
+                "--sha256" => {
+                    let (v, next_i) = take_value(tokens, i, "--sha256", inline)?
+                    i = next_i
+                    sha256 = .Some(v)
+                }
+                "--homebrew" => {
+                    let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
+                    i = next_i
+                    homebrew = v
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    let .Some(arch) = archive else {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --archive <ARCHIVE>",
+            .Usage,
+        ))
+    }
+    let .Some(sum) = sha256 else {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --sha256 <SHA256>",
+            .Usage,
+        ))
+    }
+    .Ok(.Restore { flags: flags.clone(), archive: arch, sha256: sum, homebrew })
+}
+
+fn parse_completions(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let shell: Option<Shell> = .None
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        match shell {
+            .Some(_) => {
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+            }
+            .None => match Shell.parse(tok) {
+                .Some(s) => shell = .Some(s),
+                .None => {
+                    return .Err(CliError.new(
+                        .InvalidValue,
+                        "invalid value '${tok}' for '[SHELL]' [possible values: bash, elvish, fish, powershell, zsh]",
+                        .Usage,
+                    ))
+                }
+            },
+        }
+    }
+    .Ok(.Completions { flags: flags.clone(), shell: shell.unwrap_or(.Bash) })
+}

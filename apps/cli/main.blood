@@ -1,6 +1,63 @@
-/// `zerodeck` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
-namespace cli
+/// `zerodeck` entry point — contract-only phase (block 09a).
+///
+/// Serves `--help`, `help [SUBCOMMAND]` and `--version` (reading `VERSION` from disk).
+/// Every other command parses through `zerodeck_cli.parse_with_env` and exits `2` with "not wired yet"
+/// until block 09b attaches the controller executor.
+namespace zerodeck_cli
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeck (blood bootstrap)")
+fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
+    let d = EnvDefaults.default()
+    EnvDefaults {
+        root: std.sys.Env.var("ZERODECK_UPDATE_ROOT").unwrap_or(d.root),
+        controller: std.sys.Env.var("ZERODECK_CONTROLLER").unwrap_or(d.controller),
+        homebrew: std.sys.Env.var("UNPRIVILEGED_PATH").unwrap_or(d.homebrew),
+    }
+}
+
+fn read_version() -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_text("VERSION")?
+        .Ok(raw.trim())
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot read VERSION"),
+        std.Malformed { .. } => .Err("VERSION is not valid UTF-8"),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    let env = read_env_defaults()
+    match parse_with_env(args.view_of(), env) {
+        .Ok(.Help { target, .. }) => {
+            write_stdout_line(help_text(target))
+        }
+        .Ok(.Version { .. }) => {
+            match read_version() {
+                .Ok(v) => write_stdout_line(version_text(v)),
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("zerodeck: ${msg}")
+                    std.sys.Process.exit(ExitCode.Usage.code())
+                }
+            }
+        }
+        .Ok(cmd) => {
+            std.sys.Stdio.eprintln("zerodeck: ${cmd.name()}: not wired yet")
+            std.sys.Process.exit(exit_code_for(.NotWiredYet).code())
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln(usage_error(err))
+            std.sys.Process.exit(err.exit_code.code())
+        }
+    }
 }

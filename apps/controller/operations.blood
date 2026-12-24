@@ -135,6 +135,15 @@ fn ops_uuid_from_hex(hex_text: str) -> Result<std.Uuid, OpError> {
     }
 }
 
+fn ops_str_vec_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
 fn ops_text_find(s: str, needle: str) -> Option<u64> {
     let res: Result<u64, std.NotFound> = try {
         .Ok(std.text.find(s, needle)?)
@@ -1235,7 +1244,6 @@ fn ops_backup_manifest(homebrew: str, created_unix: u64) -> Result<backup.Manife
         states.push(backup.RootEntry {
             root: root.clone(),
             state,
-            files: Vec.new<backup.FileEntry>(),
         })
     }
     let manifest = backup.Manifest {
@@ -1484,6 +1492,7 @@ fn ops_restore_from_archive(
     defer archives.TarReader.close(move reader)
     let manifest_bytes: Option<Vec<u8>> = .None
     let file_entries = Vec.new<backup.FileEntry>()
+    let staged_roots = Vec.new<str>()
     let total = 0u64
     loop {
         let next_entry: Result<Option<archives.TarEntry>, str> = try {
@@ -1520,6 +1529,9 @@ fn ops_restore_from_archive(
         let dest = host.path_join(staging.clone(), entry.path.clone())
         let mode = entry.mode & 0o777u32
         if entry.kind is .Directory {
+            if !ops_str_vec_has(staged_roots.clone(), top.clone()) {
+                staged_roots.push(top.clone())
+            }
             let created = host_fs.create_dir_mode(dest.clone(), if mode == 0u32 { 0o755u32 } else { mode })
             match created {
                 .Ok(()) => {}
@@ -1563,6 +1575,7 @@ fn ops_restore_from_archive(
     let plan = match backup.plan_restore(
         manifest.clone(),
         file_entries,
+        staged_roots.clone(),
         expected_sha.clone(),
         actual_sha.clone(),
         archive_bytes,

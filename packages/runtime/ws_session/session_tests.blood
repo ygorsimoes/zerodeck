@@ -530,3 +530,44 @@ test "fragmented overflow, protocol edge cases, zero-length frames, and byte quo
     assert sb.bytes_retained() == 60u64
     assert sb.poll(DEFAULT_PING_INTERVAL_NS).len() == 1u64
 }
+
+test "next_deadline_ns reports earliest keepalive, pong, or awaiting deadline" {
+    let cfg = Config.default()
+    cfg.ping_interval_ns = 30u64
+    cfg.pong_timeout_ns = 10u64
+    cfg.awaiting_timeout_ns = 50u64
+
+    let s = Session.new(cfg)
+    assert s.next_deadline_ns() is .None
+
+    // First poll anchors keepalive at t = 100 -> next ping at 130.
+    assert s.poll(100u64).is_empty()
+    assert s.next_deadline_ns() == .Some(130u64)
+
+    // Firing ping at 130 arms pong deadline at 140.
+    let ping_actions = s.poll(130u64)
+    assert ping_actions.len() == 1u64
+    assert s.next_deadline_ns() == .Some(140u64)
+
+    // Awaiting call with deadline earlier than pong takes priority.
+    let s2 = Session.new(Config {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_frame_payload: DEFAULT_MAX_MESSAGE_BYTES,
+        max_executing: 1u64,
+        max_awaiting: 4u64,
+        ping_interval_ns: 100u64,
+        pong_timeout_ns: 100u64,
+        awaiting_timeout_ns: 20u64,
+        max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+        require_mask: true,
+    })
+    assert s2.begin_call(10u64, 1u64, "r", 0u64) == .Admit { leader: true }
+    assert s2.begin_call(10u64, 2u64, "r", 0u64) == .Admit { leader: false }
+    assert s2.next_deadline_ns() == .Some(30u64)
+
+    // Closed session has no deadline.
+    let _ = s.close(131u64, CLOSE_NORMAL, "bye")
+    let _ = s.feed(132u64, masked_frame(.Close, true, b"").view_of())
+    assert s.state() == .Closed
+    assert s.next_deadline_ns() is .None
+}

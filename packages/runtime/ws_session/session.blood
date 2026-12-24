@@ -516,6 +516,29 @@ fn Session.fail_protocol(
     }
 }
 
+/// Returns the earliest upcoming timer deadline (ping send, pong timeout, or awaiting-call
+/// expiration) in nanoseconds, or `None` when closed or no timer is armed yet.
+pub fn Session.next_deadline_ns(s: Session) -> Option<u64> {
+    if s.state == .Closed {
+        return .None
+    }
+    let earliest: Option<u64> = .None
+    for entry in s.awaiting.view_of() {
+        earliest = match earliest {
+            .None => .Some(entry.deadline_ns),
+            .Some(cur) => .Some(if entry.deadline_ns < cur { entry.deadline_ns } else { cur }),
+        }
+    }
+    if s.state == .Open && s.clock_started {
+        let keepalive = if s.awaiting_pong { s.pong_deadline_ns } else { s.next_ping_at_ns }
+        earliest = match earliest {
+            .None => .Some(keepalive),
+            .Some(cur) => .Some(if keepalive < cur { keepalive } else { cur }),
+        }
+    }
+    earliest
+}
+
 /// Evaluates timer deadlines at `now_ns`. Idempotent when called repeatedly at the same instant.
 pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
     s.ensure_clock(now_ns)

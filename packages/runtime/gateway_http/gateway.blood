@@ -2,7 +2,7 @@
 ///
 /// Routes in this slice:
 /// - `GET /healthz`    -> 200 `{"status":"ok"}` (no token required, matches Rust `handle_healthz`)
-/// - `GET /readyz`     -> 200 readiness JSON (requires `X-Decky-Auth` or `?auth=`)
+/// - `GET /readyz`     -> 200 readiness JSON (requires `X-Decky-Auth` header only)
 /// - `GET /auth/token` -> 200 token body + capability headers (no token required)
 /// - `OPTIONS *`       -> 204 CORS preflight for `https://steamloopback.host`
 /// - unmatched path    -> 404; wrong method -> 405 with `Allow`
@@ -89,7 +89,7 @@ pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
 /// Handles one routed HTTP request against the minimal ZeroDeck route table.
 ///
 /// Enforces path safety, loopback `Host` guard, strict CORS (including `OPTIONS` preflight),
-/// `404`/`405` closed defaults, and `X-Decky-Auth`/`?auth=` enforcement on `/readyz`.
+/// `404`/`405` closed defaults, and `X-Decky-Auth`-only enforcement on `/readyz`.
 pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
     let cors = steam_cors_config()
     if has_unsafe_path_tokens(req.path()) {
@@ -114,8 +114,10 @@ pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Re
     }
     if http.unmatched_response(req) is .Some(unmatched) {
         // Mirror Rust `csrf_middleware`: unauthenticated requests to unknown routes return 403
-        // unless exempted; authenticated unknown routes return 404; wrong method returns 405.
-        let resp = if unmatched.status == 404u16 && authorize_request(req, cfg.auth_token, false) != .Allow {
+        // unless exempted; query auth is permitted only on `/ws` and `/fetch`; authenticated
+        // unknown routes return 404; wrong method returns 405.
+        let allow_q = is_query_auth_path(req.path())
+        let resp = if unmatched.status == 404u16 && authorize_request(req, cfg.auth_token, allow_q) != .Allow {
             http.Response.text(403u16, "Forbidden")
         } else {
             unmatched
@@ -127,7 +129,7 @@ pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Re
         ROUTE_HEALTHZ => healthz_response(),
         ROUTE_AUTH_TOKEN => auth_token_response(cfg),
         ROUTE_READYZ => {
-            if authorize_request(req, cfg.auth_token, true) != .Allow {
+            if authorize_request(req, cfg.auth_token, false) != .Allow {
                 http.Response.text(403u16, "Forbidden")
             } else {
                 readyz_response(cfg)

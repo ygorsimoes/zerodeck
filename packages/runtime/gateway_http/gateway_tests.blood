@@ -48,7 +48,7 @@ test "auth token returns configured token and capabilities without auth" {
     }
 }
 
-test "readyz enforces X-Decky-Auth or query auth and returns exact rust fields" {
+test "readyz enforces X-Decky-Auth header only and rejects query auth" {
     let cfg = test_config()
     provide { GatewayApp(cfg) } {
         // Missing token -> 403.
@@ -62,6 +62,10 @@ test "readyz enforces X-Decky-Auth or query auth and returns exact rust fields" 
         let wrong_q = http.call(.Get, "/readyz?auth=wrong-token")
         assert wrong_q.status == 403u16
 
+        // Valid ?auth= query param on /readyz MUST be rejected with 403.
+        let ok_q_denied = http.call(.Get, "/readyz?auth=super-secret-token-xyz")
+        assert ok_q_denied.status == 403u16
+
         // Valid X-Decky-Auth header -> 200 with exact readiness JSON.
         let ok_hdr = http.call(.Get, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
         assert ok_hdr.status == 200u16
@@ -70,16 +74,66 @@ test "readyz enforces X-Decky-Auth or query auth and returns exact rust fields" 
         assert text == r#"{"version":"1.2.3","build_id":"build-abc","python_host_ready":true,"safe_mode":false,"invocation_id":"invocation-test"}"#
         assert !text.contains("super-secret-token-xyz")
 
-        // Valid ?auth= query param -> 200.
-        let ok_q = http.call(.Get, "/readyz?auth=super-secret-token-xyz")
-        assert ok_q.status == 200u16
-        assert body_as_str(ok_q) == text
-
-        // HEAD /readyz is NOT exempt without a token.
+        // HEAD /readyz is NOT exempt without a token, and rejects ?auth=.
         let head_unauth = http.call(.Head, "/readyz")
         assert head_unauth.status == 403u16
+        let head_q = http.call(.Head, "/readyz?auth=super-secret-token-xyz")
+        assert head_q.status == 403u16
         let head_auth = http.call(.Head, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
         assert head_auth.status == 200u16
+    }
+}
+
+layer QueryAuthProbeApp(token: str, allow_flag: bool): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/readyz", 1u32)?
+        b.add(.Get, "/ws", 2u32)?
+        b.add(.Get, "/fetch", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match authorize_request(req, token, allow_flag) {
+            .Allow => http.Response.text(200u16, "ok"),
+            .DenyForbidden => http.Response.text(403u16, "Forbidden"),
+        }
+    }
+}
+
+test "query auth is restricted strictly to /ws and /fetch" {
+    assert is_query_auth_path("/ws")
+    assert is_query_auth_path("/fetch")
+    assert !is_query_auth_path("/readyz")
+    assert !is_query_auth_path("/healthz")
+    assert !is_query_auth_path("/auth/token")
+    assert !is_query_auth_path("/ws/extra")
+    assert !is_query_auth_path("/fetch/extra")
+
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        // /fetch?auth=<valid> passes CSRF auth (returns 404 since route is not yet registered).
+        let fetch_ok = http.call(.Get, "/fetch?auth=super-secret-token-xyz")
+        assert fetch_ok.status == 404u16
+
+        // /fetch?auth=<wrong> fails closed with 403.
+        let fetch_bad = http.call(.Get, "/fetch?auth=wrong-token")
+        assert fetch_bad.status == 403u16
+
+        // Unknown route with valid ?auth= fails closed with 403.
+        let other_q = http.call(.Get, "/does/not/exist?auth=super-secret-token-xyz")
+        assert other_q.status == 403u16
+    }
+
+    // Even when a caller passes allow_query_auth = true, authorize_request rejects /readyz?auth=.
+    provide { QueryAuthProbeApp("super-secret-token-xyz", true) } {
+        assert http.call(.Get, "/readyz?auth=super-secret-token-xyz").status == 403u16
+        assert http.call(.Get, "/ws?auth=super-secret-token-xyz").status == 200u16
+        assert http.call(.Get, "/fetch?auth=super-secret-token-xyz").status == 200u16
+    }
+
+    // When allow_query_auth = false, /ws and /fetch also reject ?auth=.
+    provide { QueryAuthProbeApp("super-secret-token-xyz", false) } {
+        assert http.call(.Get, "/ws?auth=super-secret-token-xyz").status == 403u16
+        assert http.call(.Get, "/fetch?auth=super-secret-token-xyz").status == 403u16
     }
 }
 
@@ -310,5 +364,303 @@ test "ws duplex bridge handles ping and close handshake against ws_session" {
         assert cbytes[2u64] == 0x03u8
         assert cbytes[3u64] == 0xE8u8
         assert std.bytes.eq(cbytes[4u64..7u64], "bye")
+    }
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+fn make_ws_upgrade_bytes(path_and_query: str, key: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path_and_query)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    b.push_str(key)
+    b.push_str("\r\n\r\n")
+    b
+}
+
+fn send_all_nb(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn recv_available(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut buf, max_bytes)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+fn make_close_frame(mask: [u8; 4], code: u16, reason: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    let .Ok(frame) = ws_session.encode_masked_frame(.Close, true, mask, payload.view_of()) else {
+        return Vec.new<u8>()
+    }
+    frame
+}
+
+fn test_now(ms: u64) -> http.Now {
+    http.Now { ms, date: http.date_header(std.time.Timestamp { ns: ms.to_i64() * 1_000_000i64 }) }
+}
+
+test "ws_loop enforces ping and idle-close deadlines and drains pipelined bytes" {
+    provide { std.sys.Host } {
+        let cfg = ws_session.Config {
+            max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_executing: 4u64,
+            max_awaiting: 4u64,
+            ping_interval_ns: 1000u64,
+            pong_timeout_ns: 500u64,
+            awaiting_timeout_ns: 5000u64,
+            max_queued_bytes: ws_session.DEFAULT_MAX_QUEUED_BYTES,
+            require_mask: true,
+        }
+        let ws_loop = WsLoop.open(cfg, DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move client_fd) }
+
+        let mask = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let .Ok(pipe_ping) = ws_session.encode_masked_frame(.Ping, true, mask, "early") else {
+            std.sys.Net.close_quiet(move server_fd)
+            assert false
+            return
+        }
+        let pre_buf = std.bytes.Bytes.from_vec(move pipe_ping)
+        let duplex = http.Duplex.from_fd(http.ConnId { slot: 1u32, gen: 1u32 }, move server_fd, move pre_buf)
+
+        // Adopt at t = 100 -> pipelined ping drained immediately and pong sent; next ping at 1100.
+        let tok = ws_loop.adopt_duplex(move duplex, 100u64)?
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.next_deadline_ns() == .Some(1100u64)
+        assert !ws_loop.is_watching_write(tok)
+        assert ws_loop.total_bytes_in() > 0u64
+
+        let c_rx = std.bytes.Bytes.new()
+        let got_pong = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_pong == 7u64
+        assert c_rx.view_of()[0u64] == 0x8Au8
+        assert std.bytes.eq(c_rx.view_of()[2u64..7u64], "early")
+
+        // Advance to t = 1100 -> deadline triggers server Ping frame; pong deadline = 1600.
+        let r1 = ws_loop.step_at(1100u64, .Some(0u64))?
+        assert r1.pings_sent == 1u64
+        assert ws_loop.total_pings_sent() == 1u64
+        assert ws_loop.next_deadline_ns() == .Some(1600u64)
+
+        c_rx.clear()
+        let got_srv_ping = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_srv_ping == 2u64
+        assert c_rx.view_of()[0u64] == 0x89u8
+        assert c_rx.view_of()[1u64] == 0u8
+
+        // Advance past pong timeout (t = 1600) with no Pong -> CloseIdle sent, conn closed & deregistered.
+        let r2 = ws_loop.step_at(1600u64, .Some(0u64))?
+        assert r2.close_idle == 1u64
+        assert r2.closed.len() == 1u64
+        assert r2.closed[0u64].reason == .IdleTimeout
+        assert r2.closed[0u64].token.raw == tok.raw
+        assert ws_loop.active_count() == 0u64
+        assert ws_loop.total_closed() == 1u64
+        assert ws_loop.total_bytes_out() > 0u64
+
+        c_rx.clear()
+        let got_close = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_close >= 4u64
+        assert c_rx.view_of()[0u64] == 0x88u8
+        assert c_rx.view_of()[2u64] == 0x03u8
+        assert c_rx.view_of()[3u64] == 0xE9u8 // 1001 Going Away
+    }
+}
+
+test "loopback server multiplexes two simultaneous WS clients with ping/pong and mid-session close" {
+    let gw_cfg = test_config()
+    let ws_cfg = ws_session.Config {
+        max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+        max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+        max_executing: 4u64,
+        max_awaiting: 4u64,
+        ping_interval_ns: 40_000_000u64,    // 40 ms so real Poller deadline fires fast
+        pong_timeout_ns: 500_000_000u64,    // 500 ms
+        awaiting_timeout_ns: 1_000_000_000u64,
+        max_queued_bytes: ws_session.DEFAULT_MAX_QUEUED_BYTES,
+        require_mask: true,
+    }
+    let key1 = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept1 = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let key2 = "x3JJHMbDL1EzLkh9GBhXDw=="
+    let accept2 = "HSmrc0sMlYUkAGmm5OPpG2HaGWk="
+    let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let queue_for_app = queue.share()
+        defer queue_for_app.release()
+
+        let ws_loop = WsLoop.open(ws_cfg, DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let reactor = http.Reactor.open(http.Config {}, lraw, 16u64)?
+        let transport = http.SocketTransport { listener: lraw }
+        defer reactor.close_sockets(transport)
+
+        // Open two simultaneous loopback TCP clients and send HTTP/1.1 WS upgrade requests.
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+
+        let req1 = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz", key1)
+        let req2 = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz", key2)
+        assert send_all_nb(c1, req1.view_of())
+        assert send_all_nb(c2, req2.view_of())
+
+        provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
+            let router = http.compile_stream_app()?
+            // Pump reactor until both clients are detached into WsLoop.
+            let turns: u64 = 0u64
+            while ws_loop.active_count() < 2u64 && turns < 100u64 {
+                let now_ns = std.sys.Clock.now()
+                let now_ms = now_ns / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+                turns = turns + 1u64
+            }
+        }
+        assert ws_loop.active_count() == 2u64
+
+        // Verify both clients received HTTP 101 with valid RFC 6455 Sec-WebSocket-Accept.
+        let c1_rx = std.bytes.Bytes.new()
+        let c2_rx = std.bytes.Bytes.new()
+        let _ = recv_available(c1, mut c1_rx, 1024u64)
+        let _ = recv_available(c2, mut c2_rx, 1024u64)
+        let .Some(h1_end) = find_header_end(c1_rx.view_of()) else { assert false; return }
+        let .Some(h2_end) = find_header_end(c2_rx.view_of()) else { assert false; return }
+        let h1 = std.bytes.to_str(c1_rx.view_range(0u64, h1_end)) ?? ""
+        let h2 = std.bytes.to_str(c2_rx.view_range(0u64, h2_end)) ?? ""
+        assert h1.starts_with("HTTP/1.1 101 ")
+        assert h1.contains(accept1)
+        assert h2.starts_with("HTTP/1.1 101 ")
+        assert h2.contains(accept2)
+
+        // Client 1 sends masked Ping("c1-a"); Client 2 sends masked Ping("c2-a").
+        let .Ok(p1) = ws_session.encode_masked_frame(.Ping, true, mask, "c1-a") else { assert false; return }
+        let .Ok(p2) = ws_session.encode_masked_frame(.Ping, true, mask, "c2-a") else { assert false; return }
+        assert send_all_nb(c1, p1.view_of())
+        assert send_all_nb(c2, p2.view_of())
+
+        let c1_pong_a = std.bytes.Bytes.new()
+        let c2_pong_a = std.bytes.Bytes.new()
+        let ping_turns: u64 = 0u64
+        while (c1_pong_a.len() < 6u64 || c2_pong_a.len() < 6u64) && ping_turns < 50u64 {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c1, mut c1_pong_a, 64u64)
+            let _ = recv_available(c2, mut c2_pong_a, 64u64)
+            ping_turns = ping_turns + 1u64
+        }
+        assert std.bytes.eq(c1_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 49u8, 45u8, 97u8])
+        assert std.bytes.eq(c2_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 50u8, 45u8, 97u8])
+
+        // Client 2 closes mid-session with Close(1000, "mid").
+        let close2 = make_close_frame(mask, ws_session.CLOSE_NORMAL, "mid")
+        assert send_all_nb(c2, close2.view_of())
+
+        let c2_close_rx = std.bytes.Bytes.new()
+        let c2_turns: u64 = 0u64
+        while ws_loop.active_count() > 1u64 && c2_turns < 50u64 {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c2, mut c2_close_rx, 64u64)
+            c2_turns = c2_turns + 1u64
+        }
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.total_closed() == 1u64
+        let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        assert c2_close_rx.len() == 7u64
+        assert c2_close_rx.view_of()[0u64] == 0x88u8
+        assert std.bytes.eq(c2_close_rx.view_of()[4u64..7u64], "mid")
+
+        // Wait for the real Poller deadline (40 ms ping_interval_ns) to fire server Ping on Client 1.
+        let c1_srv_ping = std.bytes.Bytes.new()
+        let dl_turns: u64 = 0u64
+        while ws_loop.total_pings_sent() == 0u64 && dl_turns < 30u64 {
+            let _ = ws_loop.step(.Some(100_000_000u64))?
+            dl_turns = dl_turns + 1u64
+        }
+        assert ws_loop.total_pings_sent() >= 1u64
+        let p_turns: u64 = 0u64
+        while c1_srv_ping.len() < 2u64 && p_turns < 20u64 {
+            let _ = recv_available(c1, mut c1_srv_ping, 64u64)
+            p_turns = p_turns + 1u64
+        }
+        assert c1_srv_ping.len() == 2u64
+        assert c1_srv_ping.view_of()[0u64] == 0x89u8
+
+        // Client 1 answers server Ping with masked Pong, then sends another Ping after Client 2 closed.
+        let .Ok(c1_pong) = ws_session.encode_masked_frame(.Pong, true, mask, b"") else { assert false; return }
+        let .Ok(c1_p2) = ws_session.encode_masked_frame(.Ping, true, mask, "still-up") else { assert false; return }
+        assert send_all_nb(c1, c1_pong.view_of())
+        assert send_all_nb(c1, c1_p2.view_of())
+
+        let c1_pong2 = std.bytes.Bytes.new()
+        let c1_turns: u64 = 0u64
+        while c1_pong2.len() < 10u64 && c1_turns < 50u64 {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c1, mut c1_pong2, 64u64)
+            c1_turns = c1_turns + 1u64
+        }
+        assert c1_pong2.len() == 10u64
+        assert c1_pong2.view_of()[0u64] == 0x8Au8
+        assert std.bytes.eq(c1_pong2.view_of()[2u64..10u64], "still-up")
+
+        // Finally Client 1 closes cleanly; byte counters reflect both sessions.
+        let close1 = make_close_frame(mask, ws_session.CLOSE_NORMAL, "done")
+        assert send_all_nb(c1, close1.view_of())
+        let end_turns: u64 = 0u64
+        while ws_loop.active_count() > 0u64 && end_turns < 50u64 {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            end_turns = end_turns + 1u64
+        }
+        assert ws_loop.active_count() == 0u64
+        assert ws_loop.total_closed() == 2u64
+        assert ws_loop.total_bytes_in() > 0u64
+        assert ws_loop.total_bytes_out() > 0u64
     }
 }

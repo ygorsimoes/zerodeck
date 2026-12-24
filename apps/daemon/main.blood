@@ -329,6 +329,31 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     notify.NotifyHost,
     storage.SafeFs,
 } {
+    run_daemon_with_ready(cfg, -1i32)
+}
+
+/// Runs the daemon and, when `ready_raw` is open, writes `READY\n` to it and closes it right after
+/// `sd_notify("READY=1")`. Tests pass one end of an inherited socketpair so the helper sends
+/// SIGTERM only after the signal watcher and listener are live, instead of racing a startup sleep.
+priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+} {
+    let ready_raw = ready_raw_in
+    defer {
+        if ready_raw >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
+        }
+    }
     let python_host_ready = probe_python_host(cfg.python_bin, cfg.python_host_dir)
     let discovered = discover_plugins(cfg.plugins_dir)
     std.sys.Stdio.eprintln(
@@ -422,6 +447,18 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     let bound_port = server.port()
     std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
     let _ = notify.ready()
+    if ready_raw >= 0i32 {
+        let fd = std.os.from_raw(ready_raw)
+        ready_raw = -1i32
+        let ready_msg: [u8] = "READY\n"
+        let _ = try {
+            std.sys.Fs.write_all(fd, ready_msg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
 
     let coord = CallCoordinator.new()
     coord.version = cfg.version.clone()

@@ -6,6 +6,8 @@
 /// upgrade handshake, and a ping + close exchange driving `ws_session.Session` over `http.Duplex`.
 namespace gateway_http
 
+const TEST_WAIT_BUDGET_NS: u64 = 10_000_000_000u64
+
 fn test_config() -> GatewayConfig {
     GatewayConfig {
         version: "1.2.3",
@@ -649,14 +651,13 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
             let router = http.compile_stream_app()?
             // Pump reactor until both clients are detached into WsLoop.
-            let turns: u64 = 0u64
-            while ws_loop.active_count() < 2u64 && turns < 100u64 {
+            let deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while ws_loop.active_count() < 2u64 && std.sys.Clock.now() < deadline {
                 let now_ns = std.sys.Clock.now()
                 let now_ms = now_ns / 1_000_000u64
                 let _ = reactor.wait_capped(now_ms, 20u64)?
                 reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
                 let _ = queue.drain_into(mut ws_loop, now_ns)
-                turns = turns + 1u64
             }
         }
         assert ws_loop.active_count() == 2u64
@@ -664,8 +665,12 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         // Verify both clients received HTTP 101 with valid RFC 6455 Sec-WebSocket-Accept.
         let c1_rx = std.bytes.Bytes.new()
         let c2_rx = std.bytes.Bytes.new()
-        let _ = recv_available(c1, mut c1_rx, 1024u64)
-        let _ = recv_available(c2, mut c2_rx, 1024u64)
+        let rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while (find_header_end(c1_rx.view_of()) is .None || find_header_end(c2_rx.view_of()) is .None)
+            && std.sys.Clock.now() < rx_deadline {
+            let _ = recv_available(c1, mut c1_rx, 1024u64)
+            let _ = recv_available(c2, mut c2_rx, 1024u64)
+        }
         let .Some(h1_end) = find_header_end(c1_rx.view_of()) else { assert false; return }
         let .Some(h2_end) = find_header_end(c2_rx.view_of()) else { assert false; return }
         let h1 = std.bytes.to_str(c1_rx.view_range(0u64, h1_end)) ?? ""
@@ -683,12 +688,11 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
 
         let c1_pong_a = std.bytes.Bytes.new()
         let c2_pong_a = std.bytes.Bytes.new()
-        let ping_turns: u64 = 0u64
-        while (c1_pong_a.len() < 6u64 || c2_pong_a.len() < 6u64) && ping_turns < 50u64 {
+        let ping_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while (c1_pong_a.len() < 6u64 || c2_pong_a.len() < 6u64) && std.sys.Clock.now() < ping_deadline {
             let _ = ws_loop.step(.Some(20_000_000u64))?
             let _ = recv_available(c1, mut c1_pong_a, 64u64)
             let _ = recv_available(c2, mut c2_pong_a, 64u64)
-            ping_turns = ping_turns + 1u64
         }
         assert std.bytes.eq(c1_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 49u8, 45u8, 97u8])
         assert std.bytes.eq(c2_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 50u8, 45u8, 97u8])
@@ -698,31 +702,32 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         assert send_all_nb(c2, close2.view_of())
 
         let c2_close_rx = std.bytes.Bytes.new()
-        let c2_turns: u64 = 0u64
-        while ws_loop.active_count() > 1u64 && c2_turns < 50u64 {
+        let c2_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.active_count() > 1u64 && std.sys.Clock.now() < c2_deadline {
             let _ = ws_loop.step(.Some(20_000_000u64))?
             let _ = recv_available(c2, mut c2_close_rx, 64u64)
-            c2_turns = c2_turns + 1u64
         }
         assert ws_loop.active_count() == 1u64
         assert ws_loop.total_closed() == 1u64
-        let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        let c2_rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c2_close_rx.len() < 7u64 && std.sys.Clock.now() < c2_rx_deadline {
+            let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        }
         assert c2_close_rx.len() == 7u64
         assert c2_close_rx.view_of()[0u64] == 0x88u8
         assert std.bytes.eq(c2_close_rx.view_of()[4u64..7u64], "mid")
 
         // Wait for the real Poller deadline (40 ms ping_interval_ns) to fire server Ping on Client 1.
         let c1_srv_ping = std.bytes.Bytes.new()
-        let dl_turns: u64 = 0u64
-        while ws_loop.total_pings_sent() == 0u64 && dl_turns < 30u64 {
+        let dl_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.total_pings_sent() == 0u64 && std.sys.Clock.now() < dl_deadline {
             let _ = ws_loop.step(.Some(100_000_000u64))?
-            dl_turns = dl_turns + 1u64
         }
         assert ws_loop.total_pings_sent() >= 1u64
-        let p_turns: u64 = 0u64
-        while c1_srv_ping.len() < 2u64 && p_turns < 20u64 {
+        let p_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c1_srv_ping.len() < 2u64 && std.sys.Clock.now() < p_deadline {
             let _ = recv_available(c1, mut c1_srv_ping, 64u64)
-            p_turns = p_turns + 1u64
+            let _ = ws_loop.step(.Some(1_000_000u64))?
         }
         assert c1_srv_ping.len() == 2u64
         assert c1_srv_ping.view_of()[0u64] == 0x89u8
@@ -734,11 +739,10 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         assert send_all_nb(c1, c1_p2.view_of())
 
         let c1_pong2 = std.bytes.Bytes.new()
-        let c1_turns: u64 = 0u64
-        while c1_pong2.len() < 10u64 && c1_turns < 50u64 {
+        let pong2_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c1_pong2.len() < 10u64 && std.sys.Clock.now() < pong2_deadline {
             let _ = ws_loop.step(.Some(20_000_000u64))?
             let _ = recv_available(c1, mut c1_pong2, 64u64)
-            c1_turns = c1_turns + 1u64
         }
         assert c1_pong2.len() == 10u64
         assert c1_pong2.view_of()[0u64] == 0x8Au8
@@ -747,10 +751,9 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         // Finally Client 1 closes cleanly; byte counters reflect both sessions.
         let close1 = make_close_frame(mask, ws_session.CLOSE_NORMAL, "done")
         assert send_all_nb(c1, close1.view_of())
-        let end_turns: u64 = 0u64
-        while ws_loop.active_count() > 0u64 && end_turns < 50u64 {
+        let end_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.active_count() > 0u64 && std.sys.Clock.now() < end_deadline {
             let _ = ws_loop.step(.Some(20_000_000u64))?
-            end_turns = end_turns + 1u64
         }
         assert ws_loop.active_count() == 0u64
         assert ws_loop.total_closed() == 2u64

@@ -150,9 +150,9 @@ test "proxy approves pinned host, translates headers, strips hop-by-hop and resp
             policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port]),
             max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
             max_redirects: 5u64,
-            connect_timeout_ms: 2000u64,
-            header_timeout_ms: 2000u64,
-            idle_timeout_ms: 2000u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
             stream_chunk_bytes: 4096u64,
             auth_token: "tok-123",
             enforce_auth: true,
@@ -224,9 +224,9 @@ test "proxy enforces redirect limit, SSRF blocks, DNS rebinding, and cross-origi
             policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([orig_port, tgt_port]),
             max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
             max_redirects: 5u64,
-            connect_timeout_ms: 2000u64,
-            header_timeout_ms: 2000u64,
-            idle_timeout_ms: 2000u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
             stream_chunk_bytes: 4096u64,
             auth_token: "",
             enforce_auth: false,
@@ -364,9 +364,9 @@ test "proxy streams response chunks immediately without buffering whole body" {
             policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port]),
             max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
             max_redirects: 5u64,
-            connect_timeout_ms: 2000u64,
-            header_timeout_ms: 2000u64,
-            idle_timeout_ms: 2000u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
             stream_chunk_bytes: 16u64,
             auth_token: "",
             enforce_auth: false,
@@ -379,7 +379,7 @@ test "proxy streams response chunks immediately without buffering whole body" {
                 if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
                     let _ = read_http_head_blocking(conn)
                     assert send_all_blocking(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npart-1\n\r\n")
-                    let woke = std.sync.WaitFlag.wait_timeout(client_got_first, 3_000_000_000u64)
+                    let woke = std.sync.WaitFlag.wait_timeout(client_got_first, 10_000_000_000u64)
                     assert woke
                     assert send_all_blocking(conn, "7\r\npart-2\n\r\n0\r\n\r\n")
                     std.sys.Net.close_quiet(move conn)
@@ -491,12 +491,14 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
             enforce_auth: false,
         }
 
-        // 1. Slow upstream headers -> 504 Gateway Timeout.
+        // 1. Slow upstream headers -> 504 Gateway Timeout. The upstream holds the connection open
+        // until the proxy times out, then the test releases it and joins.
+        let header_release = std.sync.WaitFlag.new()
         let (o1, r1): (FetchOutcome, str) = scope {
             let up_task = fork {
                 if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
                     let _ = read_http_head_blocking(conn)
-                    std.sys.Clock.sleep(std.time.Duration { ns: 350_000_000i64 })
+                    let _ = std.sync.WaitFlag.wait_timeout(header_release, 10_000_000_000u64)
                     std.sys.Net.close_quiet(move conn)
                 }
             }
@@ -506,9 +508,11 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
             let pair = provide { LiteralResolver } {
                 run_proxy_case(px_l, px_port, cfg, req1)
             }
+            std.sync.WaitFlag.notify_all(header_release)
             let _ = std.tasks.Task.join_ok<()>(move up_task)
             pair
         }
+        std.sync.WaitFlag.close(move header_release)
         assert o1.status == 504u16
         assert r1.starts_with("HTTP/1.1 504 ")
 
@@ -534,13 +538,15 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
             assert r3.contains("TODO(tls_native)")
         }
 
-        // 4. Mid-body idle stall aborts stream without emitting terminating `0\r\n\r\n`.
+        // 4. Mid-body idle stall aborts stream without emitting terminating `0\r\n\r\n`. The
+        // upstream stays open until the proxy's idle timeout has already returned.
+        let stall_release = std.sync.WaitFlag.new()
         let (o4, r4): (FetchOutcome, str) = scope {
             let stall_task = fork {
                 if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
                     let _ = read_http_head_blocking(conn)
                     let _ = send_all_blocking(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
-                    std.sys.Clock.sleep(std.time.Duration { ns: 350_000_000i64 })
+                    let _ = std.sync.WaitFlag.wait_timeout(stall_release, 10_000_000_000u64)
                     std.sys.Net.close_quiet(move conn)
                 }
             }
@@ -550,9 +556,11 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
             let pair = provide { LiteralResolver } {
                 run_proxy_case(px_l, px_port, cfg, req4)
             }
+            std.sync.WaitFlag.notify_all(stall_release)
             let _ = std.tasks.Task.join_ok<()>(move stall_task)
             pair
         }
+        std.sync.WaitFlag.close(move stall_release)
         assert o4.status == 200u16
         assert !o4.completed
         assert r4.contains("hello")

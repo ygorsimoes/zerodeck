@@ -1,0 +1,223 @@
+/// Official RFC 8032 §7.1 Ed25519 test vectors (positive and negative strictness checks)
+/// plus a realistic detached-signed channel document.
+///
+/// Note: this test file deliberately does NOT touch `std.crypto`; all signatures are embedded
+/// from RFC 8032 or generated offline with OpenSSL 3 so `trust_crypto.blood` remains the sole
+/// file in the entire workspace referencing `std.crypto`.
+namespace trust_crypto
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    assert (s.len() % 2u64) == 0u64
+    let n = s.len() / 2u64
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        let hi = hex_nibble(s.byte(i * 2u64))
+        let lo = hex_nibble(s.byte(i * 2u64 + 1u64))
+        out.push((hi << 4u8) | lo)
+    }
+    out
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_vec()
+}
+
+// RFC 8032 §7.1 TEST 1: empty message
+const RFC_PK1: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const RFC_SIG1: str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+// RFC 8032 §7.1 TEST 2: message = 0x72
+const RFC_PK2: str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+const RFC_SIG2: str = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+
+// RFC 8032 §7.1 TEST 3: message = 0xaf82
+const RFC_PK3: str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+const RFC_SIG3: str = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+
+// Group order L in little-endian: 2^252 + 27742317777372353535851937790883648493
+const L_LE: str = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+// Malleable TEST 2 signature with S' = S + L (satisfies S'B = R + kA but violates S < L).
+const RFC_SIG2_S_PLUS_L: str = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69daf52db7415978abc61b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10"
+
+// Non-canonical field elements mod p = 2^255 - 19 (little-endian).
+const P_LE: str = "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+const P_PLUS_1_LE: str = "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+const NEG_ZERO_LE: str = "0000000000000000000000000000000000000000000000000000000000000080"
+
+// Small-order Curve25519/Edwards points (identity, order 2, order 8).
+const IDENTITY_PT: str = "0100000000000000000000000000000000000000000000000000000000000000"
+const ORDER_2_PT: str = "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+const ORDER_8_PT: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+test "rfc8032 test vector 1 (empty message) verifies" {
+    let pk = from_hex(RFC_PK1)
+    let sig = from_hex(RFC_SIG1)
+    let msg = Vec.new<u8>()
+    assert verify(msg.view_of(), sig.view_of(), pk.view_of()) == .Valid
+}
+
+test "rfc8032 test vector 2 (single byte 0x72) verifies" {
+    let pk = from_hex(RFC_PK2)
+    let sig = from_hex(RFC_SIG2)
+    let msg = from_hex("72")
+    assert verify(msg.view_of(), sig.view_of(), pk.view_of()) == .Valid
+}
+
+test "rfc8032 test vector 3 (two bytes 0xaf82) verifies" {
+    let pk = from_hex(RFC_PK3)
+    let sig = from_hex(RFC_SIG3)
+    let msg = from_hex("af82")
+    assert verify(msg.view_of(), sig.view_of(), pk.view_of()) == .Valid
+}
+
+test "negative: altered signature or altered message is rejected" {
+    let pk = from_hex(RFC_PK2)
+    let msg = from_hex("72")
+
+    // Flip 1 bit in R.
+    let bad_r = from_hex(RFC_SIG2)
+    bad_r[0] = bad_r[0] ^ 1u8
+    assert verify(msg.view_of(), bad_r.view_of(), pk.view_of()) == .Invalid
+
+    // Flip 1 bit in S.
+    let bad_s = from_hex(RFC_SIG2)
+    bad_s[63] = bad_s[63] ^ 1u8
+    assert verify(msg.view_of(), bad_s.view_of(), pk.view_of()) == .Invalid
+
+    // Alter message byte.
+    let bad_msg = from_hex("73")
+    let sig = from_hex(RFC_SIG2)
+    assert verify(bad_msg.view_of(), sig.view_of(), pk.view_of()) == .Invalid
+}
+
+test "negative: small-order public keys are rejected" {
+    let msg = Vec.new<u8>()
+    let zero_sig = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..64u64 {
+        zero_sig.push(0u8)
+    }
+
+    // Identity point with S = 0, R = identity.
+    let id_sig = from_hex(IDENTITY_PT)
+    for _ in 0u64..32u64 {
+        id_sig.push(0u8)
+    }
+    let id_pk = from_hex(IDENTITY_PT)
+    assert verify(msg.view_of(), id_sig.view_of(), id_pk.view_of()) == .Invalid
+    assert verify(msg.view_of(), zero_sig.view_of(), id_pk.view_of()) == .Invalid
+
+    // Order-2 point (y = p - 1).
+    let o2_pk = from_hex(ORDER_2_PT)
+    let o2_sig = from_hex(ORDER_2_PT)
+    for _ in 0u64..32u64 {
+        o2_sig.push(0u8)
+    }
+    assert verify(msg.view_of(), o2_sig.view_of(), o2_pk.view_of()) == .Invalid
+
+    // Order-8 point (y = 0).
+    let o8_pk = from_hex(ORDER_8_PT)
+    assert verify(msg.view_of(), zero_sig.view_of(), o8_pk.view_of()) == .Invalid
+}
+
+test "negative: non-canonical scalar S >= L is rejected (including S + L)" {
+    let pk = from_hex(RFC_PK2)
+    let msg = from_hex("72")
+
+    // Exact malleable pair (R, S + L) for RFC 8032 TEST 2.
+    let sig_malleable = from_hex(RFC_SIG2_S_PLUS_L)
+    assert verify(msg.view_of(), sig_malleable.view_of(), pk.view_of()) == .Invalid
+
+    // S == L with valid R from TEST 1.
+    let pk1 = from_hex(RFC_PK1)
+    let empty = Vec.new<u8>()
+    let base_sig = from_hex(RFC_SIG1)
+    let l_bytes = from_hex(L_LE)
+    for i in 0u64..32u64 {
+        base_sig[32u64 + i] = l_bytes[i]
+    }
+    assert verify(empty.view_of(), base_sig.view_of(), pk1.view_of()) == .Invalid
+}
+
+test "negative: non-canonical R encoding is rejected" {
+    let pk = from_hex(RFC_PK1)
+    let empty = Vec.new<u8>()
+
+    // R.y == p
+    let r_eq_p = from_hex(P_LE)
+    let sig1 = from_hex(RFC_SIG1)
+    for i in 0u64..32u64 {
+        sig1[i] = r_eq_p[i]
+    }
+    assert verify(empty.view_of(), sig1.view_of(), pk.view_of()) == .Invalid
+
+    // R.y == p + 1
+    let r_gt_p = from_hex(P_PLUS_1_LE)
+    let sig2 = from_hex(RFC_SIG1)
+    for i in 0u64..32u64 {
+        sig2[i] = r_gt_p[i]
+    }
+    assert verify(empty.view_of(), sig2.view_of(), pk.view_of()) == .Invalid
+
+    // R with x == 0 and negative sign bit set (non-canonical zero encoding)
+    let r_neg_zero = from_hex(NEG_ZERO_LE)
+    let sig3 = from_hex(RFC_SIG1)
+    for i in 0u64..32u64 {
+        sig3[i] = r_neg_zero[i]
+    }
+    assert verify(empty.view_of(), sig3.view_of(), pk.view_of()) == .Invalid
+}
+
+test "negative: wrong pubkey or signature length fails closed" {
+    let pk = from_hex(RFC_PK1)
+    let sig = from_hex(RFC_SIG1)
+    let empty = Vec.new<u8>()
+
+    let short_pk = Vec.with_capacity<u8>(31u64)
+    for i in 0u64..31u64 { short_pk.push(pk[i]) }
+    assert verify(empty.view_of(), sig.view_of(), short_pk.view_of()) == .Invalid
+
+    let long_pk = pk.clone()
+    long_pk.push(0u8)
+    assert verify(empty.view_of(), sig.view_of(), long_pk.view_of()) == .Invalid
+
+    let short_sig = Vec.with_capacity<u8>(63u64)
+    for i in 0u64..63u64 { short_sig.push(sig[i]) }
+    assert verify(empty.view_of(), short_sig.view_of(), pk.view_of()) == .Invalid
+
+    let long_sig = sig.clone()
+    long_sig.push(0u8)
+    assert verify(empty.view_of(), long_sig.view_of(), pk.view_of()) == .Invalid
+}
+
+test "signed channel document verifies raw bytes and rejects tampering or wrong key" {
+    let doc = "{\"schema\":1,\"channel\":\"stable\",\"sequence\":1,\"expires\":1800086400,\"version\":\"0.2.0\",\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1234,\"build_id\":\"build-0.2.0\",\"min_updater\":\"0.1.0\",\"target\":\"v0.2.0/zerodeck-v0.2.0-linux-x86_64.managed.tar.gz\"}"
+    let doc_sig = "fcc56b211649162ecc5e5d5278a9b43d9fe72893c5b687e82bba3736e29b1fd9766fcfa528012fb9f224065e4f049941683dec0dc4f3ffebf4ba92e318f0190a"
+    let bytes = str_bytes(doc)
+    let sig = from_hex(doc_sig)
+    let pk = from_hex(RFC_PK1)
+    assert verify(bytes.view_of(), sig.view_of(), pk.view_of()) == .Valid
+
+    // Wrong key (RFC TEST 2 pubkey) fails closed.
+    let other_pk = from_hex(RFC_PK2)
+    assert verify(bytes.view_of(), sig.view_of(), other_pk.view_of()) == .Invalid
+
+    // Trailing whitespace / re-serialized bytes fail closed (must verify original bytes).
+    let tampered = str_bytes("$doc\n")
+    assert verify(tampered.view_of(), sig.view_of(), pk.view_of()) == .Invalid
+}

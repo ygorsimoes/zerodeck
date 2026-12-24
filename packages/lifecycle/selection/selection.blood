@@ -1,0 +1,1297 @@
+/// Pure channel, pin, and preview selection plus offline anchor/rollback transitions.
+///
+/// Rewritten in Blood from the contracts documented in:
+/// - `crates/zerodeck-updater/src/catalog.rs:38-151,154-201,450-498,633-680,733-748,849-880`
+///   (channels `stable`/`beta`/`testing`, selection policy, `min_updater`, downgrade policy,
+///   version conflict, quarantine, target validation)
+/// - `crates/zerodeck-updater/src/state.rs:23-74,172-267` (`ConfirmedGeneration`, `HostIdentity`,
+///   `Selection`, `UpdateState::confirm` and `revert`, preview entry/exit/replacement semantics)
+/// - `crates/zerodeck-updater/src/preview.rs:48-115,314-325` (`PreviewSession`, `select_preview`)
+/// - `crates/zerodeck-updater/src/update_check.rs:39-149` (update-check snapshot & coarse codes)
+/// - `docs/architecture/adr/0018-channel-selection-and-pinning.md` (channel selection, pinning,
+///   offline rollback, Beta never silently returns to Stable)
+/// - `docs/architecture/adr/0019-preview-publication.md` (preview index outside channel sequence,
+///   local authoritative revocations, offline return with host anchor)
+///
+/// All monotonic trust floor checks (clock rollback, expiry, pinned root, strict sequence
+/// progression, permanent revocations, `min_updater`) delegate directly to `trust.accept`.
+/// Note: `trust.accept` enforces strict forward progress (`sequence > floor`), tighter than
+/// `catalog.rs:465` (`<`).
+///
+/// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
+namespace selection
+
+/// Schema of a durable preview session (`crates/zerodeck-updater/src/preview.rs:50`).
+pub const PREVIEW_SESSION_SCHEMA: u32 = 1u32
+/// Schema of `UpdateState` v2 (`crates/zerodeck-updater/src/state.rs:11`).
+pub const UPDATE_STATE_SCHEMA: u32 = 2u32
+/// Default data schema (`crates/zerodeck-updater/src/state.rs:19`).
+pub const CURRENT_DATA_SCHEMA: u32 = 1u32
+/// Update check snapshot schema (`crates/zerodeck-protocol/src/update.rs`).
+pub const UPDATE_STATUS_SCHEMA: u32 = 1u32
+
+// --- Core data shapes ---
+
+/// What a preview replaces (`crates/zerodeck-protocol/src/preview.rs:14-20`).
+@derive(Copy, Eq)
+pub enum PreviewScope {
+    Managed,
+    Full,
+}
+
+/// Signed channel release entry presented to `choose` (`catalog.rs:155-201`).
+@derive(Eq)
+pub struct CatalogEntry {
+    pub channel: trust.Channel,
+    pub sequence: u64,
+    pub expires_ns: u64,
+    pub tag: str,
+    pub version: str,
+    pub digest: str,
+    pub size: u64,
+    pub build_id: str,
+    pub min_updater: str,
+    pub target: str,
+    pub trusted_root: str,
+}
+
+/// Signed exact-release descriptor for explicit pinning (`ADR 0013`, `ADR 0018`).
+@derive(Eq)
+pub struct DescriptorEntry {
+    pub tag: str,
+    pub sequence: u64,
+    pub expires_ns: u64,
+    pub version: str,
+    pub digest: str,
+    pub size: u64,
+    pub build_id: str,
+    pub min_updater: str,
+    pub target: str,
+    pub trusted_root: str,
+}
+
+/// Signed preview index entry (`crates/zerodeck-protocol/src/preview.rs:120-165`).
+/// Previews live strictly outside channel and exact-descriptor sequences (`ADR 0019`).
+@derive(Eq)
+pub struct PreviewEntry {
+    pub pr: u64,
+    pub tag: str,
+    pub release_id: u64,
+    pub scope: PreviewScope,
+    pub tested_sha: str,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub size: u64,
+    pub expires_ns: u64,
+    pub index_sequence: u64,
+    pub index_expires_ns: u64,
+    pub preview_root: str,
+}
+
+/// Read-only snapshot of verified/available catalog metadata passed to `choose`.
+@derive(Eq)
+pub struct CatalogSnapshot {
+    pub channel_releases: Vec<CatalogEntry>,
+    pub exact_descriptors: Vec<DescriptorEntry>,
+    pub preview_revocations: Vec<str>,
+    pub previews: Vec<PreviewEntry>,
+}
+
+/// Explicit release pin requested by the operator (`ADR 0018`).
+@derive(Eq)
+pub struct PinTarget {
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+}
+
+/// Currently installed backend/updater context (`catalog.rs:88-100`).
+@derive(Eq)
+pub struct BackendContext {
+    pub updater_version: str,
+    pub installed_digest: Option<str>,
+    pub quarantined: Vec<str>,
+    pub allow_prerelease: bool,
+    pub allow_downgrade: bool,
+    pub trusted_root: str,
+    pub preview_root: str,
+}
+
+/// Selected release target plus the advanced monotonic trust floor.
+@derive(Eq)
+pub enum Target {
+    ChannelRelease {
+        channel: trust.Channel,
+        tag: str,
+        version: str,
+        digest: str,
+        size: u64,
+        build_id: str,
+        min_updater: str,
+        target: str,
+        sequence: u64,
+        next_floor: trust.TrustState,
+    },
+    PinnedRelease {
+        tag: str,
+        version: str,
+        digest: str,
+        size: u64,
+        build_id: str,
+        min_updater: str,
+        target: str,
+        sequence: u64,
+        next_floor: trust.TrustState,
+    },
+}
+
+/// Typed refusal or no-op reason returned by `choose`.
+@derive(Eq)
+pub enum Reason {
+    NoRelease { channel: trust.Channel },
+    ChannelMismatch { requested: trust.Channel, found: trust.Channel },
+    BetaReserved { channel: trust.Channel, version: str },
+    UpdaterTooOld { release_version: str, required: str, current: str },
+    PinNotFound { tag: str },
+    PinIdentityMismatch { tag: str, field: str, expected: str, actual: str },
+    DowngradeBlocked { candidate: str, installed: str },
+    AlreadyInstalled { version: str, digest: str },
+    VersionConflict { version: str, installed_digest: str, candidate_digest: str },
+    Quarantined { digest: str },
+    UnsafeTarget { target: str },
+    InvalidDigest { value: str },
+    InvalidVersion { field: str, value: str },
+    InvalidBuildId,
+    TrustRejected { reason: trust.RejectReason },
+}
+
+/// Outcome of `choose(...)`.
+@derive(Eq)
+pub enum ChooseResult {
+    Target(Target),
+    Reason(Reason),
+}
+
+// --- Offline anchor, host identity, preview session & switch-back state ---
+
+/// Installed host transaction identity (`crates/zerodeck-updater/src/state.rs:63-73`).
+@derive(Eq)
+pub struct HostIdentity {
+    pub version: str,
+    pub digest: str,
+    pub units_digest: str,
+    pub min_controller: str,
+}
+
+/// One confirmed generation plus the operator selection policy (`state.rs:23-31`).
+@derive(Eq)
+pub struct ConfirmedGeneration {
+    pub generation: str,
+    pub selection: trust.Selection,
+    pub data_schema: u32,
+}
+
+/// Durable preview session retaining anchor generation, selection, host and backup (`preview.rs:53-83`).
+@derive(Eq)
+pub struct PreviewSession {
+    pub schema: u32,
+    pub pr: u64,
+    pub tested_sha: str,
+    pub scope: PreviewScope,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub anchor: Option<ConfirmedGeneration>,
+    pub anchor_host: Option<HostIdentity>,
+    pub anchor_host_backup: Option<str>,
+    pub previous_preview: Option<str>,
+    pub entered_at: u64,
+    pub expires: u64,
+}
+
+/// Pending activation transaction subset (`state.rs:463-485`).
+@derive(Eq)
+pub struct PendingChoice {
+    pub id: str,
+    pub previous: Option<str>,
+    pub candidate: str,
+    pub candidate_host: Option<HostIdentity>,
+    pub rollback_target: Option<str>,
+    pub selection: trust.Selection,
+    pub data_schema: u32,
+    pub preview: Option<PreviewSession>,
+    pub preview_exit: bool,
+}
+
+/// Pure subset of `UpdateState` governing selection, generation, host, rollback, and previews
+/// (`crates/zerodeck-updater/src/state.rs:76-112`).
+@derive(Eq)
+pub struct SelectionState {
+    pub schema: u32,
+    pub confirmed: Option<ConfirmedGeneration>,
+    pub rollback_target: Option<str>,
+    pub rollback_selection: Option<trust.Selection>,
+    pub rollback_data_schema: u32,
+    pub host: Option<HostIdentity>,
+    pub preview: Option<PreviewSession>,
+    pub pending: Option<PendingChoice>,
+    pub quarantined: Vec<str>,
+    pub last_committed_tx: Option<str>,
+}
+
+/// Errors produced by `preview_switch`, `switch_back`, or `bump`.
+@derive(Eq)
+pub enum SwitchError {
+    BaselineMismatch { expected: str, actual: str },
+    InvalidDigest { value: str },
+    Quarantined { digest: str },
+    PreviewExpired { expires: u64, now: u64 },
+    MissingAnchor,
+    MissingAnchorHost,
+    NoRollbackTarget,
+    PendingInFlight,
+}
+
+/// Outcome of a state transition (`preview_switch`, `switch_back`, `bump`).
+@derive(Eq)
+pub enum SwitchOutcome {
+    State(SelectionState),
+    Error(SwitchError),
+}
+
+/// Outcome of `select_preview(...)` (kept outside channel sequences).
+@derive(Eq)
+pub enum PreviewChoice {
+    Selected { entry: PreviewEntry, next_floor: trust.TrustState },
+    NoneAvailable,
+    Rejected { reason: trust.RejectReason },
+}
+
+// --- Public update-check snapshot (`crates/zerodeck-updater/src/update_check.rs`) ---
+
+@derive(Copy, Eq)
+pub enum CheckOutcome {
+    Available,
+    UpToDate,
+    Failed,
+}
+
+@derive(Copy, Eq)
+pub enum CheckFailureCode {
+    Unreachable,
+    Rejected,
+    Expired,
+    Invalid,
+}
+
+@derive(Eq)
+pub struct AvailableSummary {
+    pub version: str,
+    pub digest: str,
+    pub channel: str,
+}
+
+@derive(Eq)
+pub struct UpdateCheckSnapshot {
+    pub schema: u32,
+    pub checked_at: u64,
+    pub channel: str,
+    pub outcome: CheckOutcome,
+    pub available: Option<AvailableSummary>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<CheckFailureCode>,
+}
+
+// --- Pure helper utilities ---
+
+/// Creates an empty v2 `SelectionState` (`state.rs:116-133`).
+pub fn empty_selection_state() -> SelectionState {
+    SelectionState {
+        schema: UPDATE_STATE_SCHEMA,
+        confirmed: .None,
+        rollback_target: .None,
+        rollback_selection: .None,
+        rollback_data_schema: CURRENT_DATA_SCHEMA,
+        host: .None,
+        preview: .None,
+        pending: .None,
+        quarantined: Vec.new<str>(),
+        last_committed_tx: .None,
+    }
+}
+
+/// Returns the active confirmed generation (`select_generation`, `state.rs:137-142`).
+pub fn select_generation(state: SelectionState) -> Option<ConfirmedGeneration> {
+    state.confirmed.clone()
+}
+
+/// Whether `switch <channel>` is an offline no-op because the confirmed generation already
+/// follows `channel` (`tests/preview_switch.rs:285-315`).
+pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channel) -> bool {
+    match state.preview {
+        .Some(_) => return false,
+        .None => {}
+    }
+    match state.confirmed {
+        .Some(c) => match c.selection {
+            .Follow { channel: active } => active == channel,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Automatic upgrades refuse a pinned selection (`ADR 0018`, `tests/preview_switch.rs:356-380`).
+pub fn can_auto_upgrade(state: SelectionState) -> bool {
+    match state.confirmed {
+        .Some(c) => match c.selection {
+            .Pinned { .. } => false,
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates `<tag>/<asset>` with no traversal or special bytes (`catalog.rs:733-745`).
+priv fn is_safe_target(target: str) -> bool {
+    let slash_idx = 0u64
+    let slashes = 0u64
+    for i in 0u64..target.len() {
+        if target.byte(i) == 47u8 {
+            slash_idx = i
+            slashes = slashes + 1u64
+        }
+    }
+    if slashes != 1u64 {
+        return false
+    }
+    let left = slice_str(target, 0u64, slash_idx)
+    let right = slice_str(target, slash_idx + 1u64, target.len())
+    is_safe_segment(left) && is_safe_segment(right)
+}
+
+priv fn str_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+@derive(Eq)
+priv struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str,
+}
+
+priv fn parse_semver(raw: str) -> Option<SemVer> {
+    if raw.is_empty() {
+        return .None
+    }
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let core_and_pre = slice_str(raw, 0u64, end)
+    let dash = core_and_pre.len()
+    for i in 0u64..core_and_pre.len() {
+        if core_and_pre.byte(i) == 45u8 {
+            dash = i
+            break
+        }
+    }
+    let core = slice_str(core_and_pre, 0u64, dash)
+    let pre = if dash < core_and_pre.len() {
+        let p = slice_str(core_and_pre, dash + 1u64, core_and_pre.len())
+        if p.is_empty() {
+            return .None
+        }
+        p
+    } else {
+        ""
+    }
+    let dot1 = 0u64
+    let dot2 = 0u64
+    let dots = 0u64
+    for i in 0u64..core.len() {
+        if core.byte(i) == 46u8 {
+            if dots == 0u64 {
+                dot1 = i
+            } else if dots == 1u64 {
+                dot2 = i
+            } else {
+                return .None
+            }
+            dots = dots + 1u64
+        }
+    }
+    if dots != 2u64 {
+        return .None
+    }
+    let .Some(major) = parse_u64_strict(slice_str(core, 0u64, dot1)) else { return .None }
+    let .Some(minor) = parse_u64_strict(slice_str(core, dot1 + 1u64, dot2)) else { return .None }
+    let .Some(patch) = parse_u64_strict(slice_str(core, dot2 + 1u64, core.len())) else { return .None }
+    .Some(SemVer { major, minor, patch, pre })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    if a.is_empty() { return 1i32 }
+    if b.is_empty() { return -1i32 }
+    let pa = Vec.new<str>()
+    for part in a.split(".") { pa.push(part.clone()) }
+    let pb = Vec.new<str>()
+    for part in b.split(".") { pb.push(part.clone()) }
+    let min_len = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..min_len {
+        let ia = pa[i]
+        let ib = pb[i]
+        if ia == ib { continue }
+        let na = parse_u64_strict(ia)
+        let nb = parse_u64_strict(ib)
+        match na {
+            .Some(va) => match nb {
+                .Some(vb) => return cmp_u64(va, vb),
+                .None => return -1i32,
+            },
+            .None => match nb {
+                .Some(_) => return 1i32,
+                .None => return if str_less(ia, ib) { -1i32 } else { 1i32 },
+            },
+        }
+    }
+    cmp_u64(pa.len(), pb.len())
+}
+
+priv fn cmp_semver(a: SemVer, b: SemVer) -> i32 {
+    let c = cmp_u64(a.major, b.major)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.minor, b.minor)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.patch, b.patch)
+    if c != 0i32 { return c }
+    cmp_prerelease(a.pre, b.pre)
+}
+
+// --- Release selection (`choose`) ---
+
+priv fn find_descriptor(descriptors: Vec<DescriptorEntry>, tag: str) -> Option<DescriptorEntry> {
+    for d in descriptors {
+        if d.tag == tag {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn choose_pin(
+    descriptors: Vec<DescriptorEntry>,
+    pin: PinTarget,
+    current_version: str,
+    backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    // Explicit pin overrides channel selection (never consults channel_releases),
+    // but NEVER bypasses the monotonic trust floor (`ADR 0018`, `trust.accept`).
+    let .Some(desc) = find_descriptor(descriptors, pin.tag) else {
+        return .Reason(.PinNotFound { tag: pin.tag.clone() })
+    }
+    if !pin.version.is_empty() && pin.version != desc.version {
+        return .Reason(.PinIdentityMismatch {
+            tag: pin.tag.clone(),
+            field: "version",
+            expected: pin.version.clone(),
+            actual: desc.version.clone(),
+        })
+    }
+    if !pin.build_id.is_empty() && pin.build_id != desc.build_id {
+        return .Reason(.PinIdentityMismatch {
+            tag: pin.tag.clone(),
+            field: "build_id",
+            expected: pin.build_id.clone(),
+            actual: desc.build_id.clone(),
+        })
+    }
+    if is_blank(desc.build_id) {
+        return .Reason(.InvalidBuildId)
+    }
+    if !is_safe_target(desc.target) {
+        return .Reason(.UnsafeTarget { target: desc.target.clone() })
+    }
+    if !is_valid_sha256(desc.digest) {
+        return .Reason(.InvalidDigest { value: desc.digest.clone() })
+    }
+    let .Some(cand_ver) = parse_semver(desc.version) else {
+        return .Reason(.InvalidVersion { field: "version", value: desc.version.clone() })
+    }
+    if str_contains(backend.quarantined, desc.digest) {
+        return .Reason(.Quarantined { digest: desc.digest.clone() })
+    }
+    if !current_version.is_empty() {
+        let .Some(inst_ver) = parse_semver(current_version) else {
+            return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
+        }
+        if cmp_semver(cand_ver, inst_ver) == 0i32 {
+            match backend.installed_digest {
+                .Some(inst_dig) => {
+                    if inst_dig != desc.digest {
+                        return .Reason(.VersionConflict {
+                            version: desc.version.clone(),
+                            installed_digest: inst_dig.clone(),
+                            candidate_digest: desc.digest.clone(),
+                        })
+                    }
+                    return .Reason(.AlreadyInstalled { version: desc.version.clone(), digest: desc.digest.clone() })
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let cand = trust.TrustCandidate.ExactDescriptor {
+        tag: desc.tag.clone(),
+        sequence: desc.sequence,
+        expires_ns: desc.expires_ns,
+        version: desc.version.clone(),
+        min_updater: desc.min_updater.clone(),
+        updater_version: backend.updater_version.clone(),
+        trusted_root: desc.trusted_root.clone(),
+        pinned: true,
+    }
+    match trust.accept(floor, cand, now_ns) {
+        .Accept(next_floor) => .Target(.PinnedRelease {
+            tag: desc.tag,
+            version: desc.version,
+            digest: desc.digest,
+            size: desc.size,
+            build_id: desc.build_id,
+            min_updater: desc.min_updater,
+            target: desc.target,
+            sequence: desc.sequence,
+            next_floor,
+        }),
+        .Reject(reason) => match reason {
+            trust.RejectReason.UpdaterTooOld { required, current } => .Reason(.UpdaterTooOld {
+                release_version: desc.version.clone(),
+                required: required.clone(),
+                current: current.clone(),
+            }),
+            _ => .Reason(.TrustRejected { reason: reason.clone() }),
+        },
+    }
+}
+
+priv fn choose_channel(
+    releases: Vec<CatalogEntry>,
+    channel: trust.Channel,
+    current_version: str,
+    backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    // Look for a matching channel release; if the catalog only carries a document signed for
+    // another channel, surface `ChannelMismatch` (`catalog.rs:450`, `tests/catalog.rs:285`).
+    let found_idx = 0u64
+    let found = false
+    let other_channel: Option<trust.Channel> = .None
+    for i in 0u64..releases.len() {
+        let entry = releases[i]
+        if entry.channel == channel {
+            found_idx = i
+            found = true
+            break
+        } else if other_channel.is_none() {
+            other_channel = .Some(entry.channel)
+        }
+    }
+    if !found {
+        match other_channel {
+            .Some(other) => {
+                // Only treat as replay/mismatch when exactly one foreign entry is present.
+                if releases.len() == 1u64 {
+                    return .Reason(.ChannelMismatch { requested: channel, found: other })
+                }
+            }
+            .None => {}
+        }
+        return .Reason(.NoRelease { channel })
+    }
+
+    let rel = releases[found_idx].clone()
+    if is_blank(rel.build_id) {
+        return .Reason(.InvalidBuildId)
+    }
+    if !is_safe_target(rel.target) {
+        return .Reason(.UnsafeTarget { target: rel.target.clone() })
+    }
+    if !is_valid_sha256(rel.digest) {
+        return .Reason(.InvalidDigest { value: rel.digest.clone() })
+    }
+    let .Some(cand_ver) = parse_semver(rel.version) else {
+        return .Reason(.InvalidVersion { field: "version", value: rel.version.clone() })
+    }
+
+    // Prerelease policy (`catalog.rs:647`, `tests/catalog.rs:394-455`, `ADR 0018`):
+    // - `stable` never selects prereleases (reserved for beta/testing).
+    // - `beta`/`testing` require explicit `allow_prerelease`.
+    if !cand_ver.pre.is_empty() && (channel == .Stable || !backend.allow_prerelease) {
+        return .Reason(.BetaReserved { channel, version: rel.version.clone() })
+    }
+
+    if str_contains(backend.quarantined, rel.digest) {
+        return .Reason(.Quarantined { digest: rel.digest.clone() })
+    }
+
+    // Installed version checks (`catalog.rs:651-664`): downgrade, already-installed, conflict.
+    let installed_opt: Option<str> = if current_version.is_empty() {
+        .None
+    } else {
+        let .Some(inst_ver) = parse_semver(current_version) else {
+            return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
+        }
+        let ord = cmp_semver(cand_ver, inst_ver)
+        if ord < 0i32 && !backend.allow_downgrade {
+            return .Reason(.DowngradeBlocked {
+                candidate: rel.version.clone(),
+                installed: current_version.clone(),
+            })
+        }
+        if ord == 0i32 {
+            match backend.installed_digest {
+                .Some(inst_dig) => {
+                    if inst_dig != rel.digest {
+                        return .Reason(.VersionConflict {
+                            version: rel.version.clone(),
+                            installed_digest: inst_dig.clone(),
+                            candidate_digest: rel.digest.clone(),
+                        })
+                    }
+                    return .Reason(.AlreadyInstalled { version: rel.version.clone(), digest: rel.digest.clone() })
+                }
+                .None => {}
+            }
+        }
+        .Some(current_version.clone())
+    }
+
+    // Clear diagnosis for `min_updater > updater_version` (`catalog.rs:633-641,668-672`).
+    let .Some(req_up) = parse_semver(rel.min_updater) else {
+        return .Reason(.InvalidVersion { field: "min_updater", value: rel.min_updater.clone() })
+    }
+    let .Some(cur_up) = parse_semver(backend.updater_version) else {
+        return .Reason(.InvalidVersion { field: "updater_version", value: backend.updater_version.clone() })
+    }
+    if cmp_semver(req_up, cur_up) > 0i32 {
+        return .Reason(.UpdaterTooOld {
+            release_version: rel.version.clone(),
+            required: rel.min_updater.clone(),
+            current: backend.updater_version.clone(),
+        })
+    }
+
+    // Delegate monotonic trust floor checks to `trust.accept`.
+    let cand = trust.TrustCandidate.ChannelUpdate {
+        channel,
+        sequence: rel.sequence,
+        expires_ns: rel.expires_ns,
+        version: rel.version.clone(),
+        min_updater: rel.min_updater.clone(),
+        updater_version: backend.updater_version.clone(),
+        trusted_root: rel.trusted_root.clone(),
+        installed_version: installed_opt,
+        allow_downgrade: backend.allow_downgrade,
+    }
+    match trust.accept(floor, cand, now_ns) {
+        .Accept(next_floor) => .Target(.ChannelRelease {
+            channel,
+            tag: rel.tag,
+            version: rel.version,
+            digest: rel.digest,
+            size: rel.size,
+            build_id: rel.build_id,
+            min_updater: rel.min_updater,
+            target: rel.target,
+            sequence: rel.sequence,
+            next_floor,
+        }),
+        .Reject(reason) => .Reason(.TrustRejected { reason: reason.clone() }),
+    }
+}
+
+/// Decides which release target to install (or why none is eligible).
+///
+/// Rules:
+/// - Explicit `pin` overrides `channel`, never bypasses the monotonic trust floor.
+/// - `stable` rejects prereleases; `beta`/`testing` select prereleases when opted in.
+/// - `min_updater` newer than `current_backend.updater_version` returns `Reason.UpdaterTooOld`.
+/// - Automatic upgrades refuse downgrade; explicit switches set `allow_downgrade = true`.
+/// - Previews are deliberately NOT selected here: use `select_preview` so they stay outside
+///   channel and descriptor sequences.
+pub fn choose(
+    catalog: CatalogSnapshot,
+    channel: trust.Channel,
+    pin: Option<PinTarget>,
+    current_version: str,
+    current_backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    match pin {
+        .Some(p) => choose_pin(catalog.exact_descriptors, p, current_version, current_backend, floor, now_ns),
+        .None => choose_channel(catalog.channel_releases, channel, current_version, current_backend, floor, now_ns),
+    }
+}
+
+// --- Preview selection (strictly outside channel sequences, `ADR 0019`) ---
+
+/// Validates a preview index against `floor` (independent `preview_sequence`, permanent local
+/// revocations) and selects the highest `release_id` unexpired, unrevoked entry for `pr`
+/// (`crates/zerodeck-updater/src/preview.rs:314-325`).
+pub fn select_preview(
+    previews: Vec<PreviewEntry>,
+    index_revocations: Vec<str>,
+    index_sequence: u64,
+    index_expires_ns: u64,
+    preview_root: str,
+    pr: u64,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> PreviewChoice {
+    let idx_cand = trust.TrustCandidate.PreviewIndex {
+        sequence: index_sequence,
+        expires_ns: index_expires_ns,
+        revocations: index_revocations.clone(),
+        preview_root: preview_root.clone(),
+    }
+    let next_floor = match trust.accept(floor.clone(), idx_cand, now_ns) {
+        .Accept(nf) => nf,
+        .Reject(reason) => return .Rejected { reason: reason.clone() },
+    }
+
+    let best_idx = 0u64
+    let best_rel = 0u64
+    let found = false
+    for i in 0u64..previews.len() {
+        let entry = previews[i]
+        if entry.pr != pr || entry.expires_ns <= now_ns {
+            continue
+        }
+        let rev_key = trust.revocation_key(entry.pr, entry.digest.clone())
+        if str_contains(next_floor.preview_revocations.clone(), rev_key) {
+            continue
+        }
+        if !found || entry.release_id > best_rel {
+            best_idx = i
+            best_rel = entry.release_id
+            found = true
+        }
+    }
+    if !found {
+        return .NoneAvailable
+    }
+    let chosen = previews[best_idx].clone()
+    let entry_cand = trust.TrustCandidate.PreviewEntry {
+        pr: chosen.pr,
+        digest: chosen.digest.clone(),
+        expires_ns: chosen.expires_ns,
+        preview_root: chosen.preview_root.clone(),
+    }
+    match trust.accept(next_floor, entry_cand, now_ns) {
+        .Accept(final_floor) => .Selected { entry: chosen, next_floor: final_floor },
+        .Reject(reason) => .Rejected { reason: reason.clone() },
+    }
+}
+
+// --- Offline preview switch, bump, commit, revert, and switch-back ---
+
+/// Stages a preview switch while saving the pre-preview anchor generation, selection, host
+/// identity and host backup path (`state.rs:943-1020`, `tests/preview_switch.rs:134-260`).
+///
+/// If a preview session is already active, the ORIGINAL anchor, anchor_host, and
+/// anchor_host_backup are preserved so offline `switch_back` still returns to the real release.
+pub fn preview_switch(
+    state: SelectionState,
+    entry: PreviewEntry,
+    expected_baseline: Option<str>,
+    anchor_host_backup: Option<str>,
+    tx_id: str,
+    now_s: u64,
+) -> SwitchOutcome {
+    if state.pending.is_some() {
+        return .Error(.PendingInFlight)
+    }
+    let expires_s = entry.expires_ns / trust.NS_PER_SEC
+    if expires_s <= now_s {
+        return .Error(.PreviewExpired { expires: expires_s, now: now_s })
+    }
+    if !is_valid_sha256(entry.digest) {
+        return .Error(.InvalidDigest { value: entry.digest.clone() })
+    }
+    if str_contains(state.quarantined, entry.digest) {
+        return .Error(.Quarantined { digest: entry.digest.clone() })
+    }
+
+    let current_gen: str = match state.confirmed {
+        .Some(c) => c.generation.clone(),
+        .None => "",
+    }
+    match expected_baseline {
+        .Some(exp) => {
+            if exp != current_gen {
+                return .Error(.BaselineMismatch { expected: exp.clone(), actual: current_gen.clone() })
+            }
+        }
+        .None => {}
+    }
+
+    let (anchor, anchor_host, backup, prev_preview) = match state.preview {
+        .Some(existing) => (
+            existing.anchor.clone(),
+            existing.anchor_host.clone(),
+            existing.anchor_host_backup.clone(),
+            Option<str>.Some(existing.digest.clone()),
+        ),
+        .None => (
+            state.confirmed.clone(),
+            state.host.clone(),
+            anchor_host_backup.clone(),
+            Option<str>.None,
+        ),
+    }
+
+    let session = PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr: entry.pr,
+        tested_sha: entry.tested_sha.clone(),
+        scope: entry.scope,
+        version: entry.version.clone(),
+        build_id: entry.build_id.clone(),
+        digest: entry.digest.clone(),
+        anchor,
+        anchor_host,
+        anchor_host_backup: backup,
+        previous_preview: prev_preview,
+        entered_at: now_s,
+        expires: expires_s,
+    }
+
+    let prev_opt: Option<str> = if current_gen.is_empty() { .None } else { .Some(current_gen) }
+    let next_pending = PendingChoice {
+        id: tx_id.clone(),
+        previous: prev_opt,
+        candidate: entry.digest.clone(),
+        candidate_host: .None,
+        rollback_target: .None,
+        selection: .Unknown,
+        data_schema: CURRENT_DATA_SCHEMA,
+        preview: .Some(session),
+        preview_exit: false,
+    }
+
+    .State(SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .Some(next_pending),
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    })
+}
+
+/// Commits the pending transaction into `confirmed`, rotating rollback and managing preview
+/// entry/exit (`crates/zerodeck-updater/src/state.rs:172-261`).
+pub fn commit_pending(state: SelectionState) -> SelectionState {
+    let .Some(pending) = state.pending else {
+        return state.clone()
+    }
+    let anchor_gen: Option<str> = match state.preview {
+        .Some(session) => match session.anchor {
+            .Some(a) => .Some(a.generation.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let returning_to_anchor = match anchor_gen {
+        .Some(ag) => ag == pending.candidate,
+        .None => false,
+    }
+    let leaving_preview = match state.preview {
+        .Some(_) => pending.preview_exit || returning_to_anchor,
+        .None => false,
+    }
+
+    let prev_gen: Option<str> = match state.confirmed {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
+    let prev_sel: trust.Selection = match state.confirmed {
+        .Some(c) => c.selection.clone(),
+        .None => .Unknown,
+    }
+    let prev_schema = match state.confirmed {
+        .Some(c) => c.data_schema,
+        .None => CURRENT_DATA_SCHEMA,
+    }
+
+    let next_sel = match pending.selection {
+        .Unknown => prev_sel.clone(),
+        _ => pending.selection.clone(),
+    }
+    let next_confirmed = Option<ConfirmedGeneration>.Some(ConfirmedGeneration {
+        generation: pending.candidate.clone(),
+        selection: next_sel,
+        data_schema: pending.data_schema,
+    })
+    let next_host: Option<HostIdentity> = match pending.candidate_host {
+        .Some(h) => .Some(h.clone()),
+        .None => state.host.clone(),
+    }
+
+    let next_rollback: Option<str> = state.rollback_target.clone()
+    let next_rollback_sel: Option<trust.Selection> = state.rollback_selection.clone()
+    let next_rollback_schema = state.rollback_data_schema
+
+    match pending.rollback_target {
+        .Some(req) => {
+            if req != pending.candidate {
+                next_rollback = .Some(req.clone())
+                next_rollback_sel = .None
+            }
+        }
+        .None => {
+            if leaving_preview {
+                // Never keep the preview generation itself as a plain rollback target.
+                next_rollback = match anchor_gen {
+                    .Some(ag) => if ag != pending.candidate { .Some(ag.clone()) } else { .None },
+                    .None => .None,
+                }
+                next_rollback_sel = .None
+            } else {
+                match prev_gen {
+                    .Some(pg) => {
+                        if pg != pending.candidate {
+                            next_rollback = .Some(pg.clone())
+                            next_rollback_sel = .Some(prev_sel)
+                            next_rollback_schema = prev_schema
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    let next_preview: Option<PreviewSession> = match pending.preview {
+        .Some(session) => {
+            next_rollback = match session.anchor {
+                .Some(a) => if a.generation != pending.candidate {
+                    .Some(a.generation.clone())
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            .Some(session.clone())
+        }
+        .None => if leaving_preview { .None } else { state.preview.clone() },
+    }
+
+    SelectionState {
+        schema: state.schema,
+        confirmed: next_confirmed,
+        rollback_target: next_rollback,
+        rollback_selection: next_rollback_sel,
+        rollback_data_schema: next_rollback_schema,
+        host: next_host,
+        preview: next_preview,
+        pending: .None,
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: .Some(pending.id.clone()),
+    }
+}
+
+/// Abandons an interrupted pending transaction without changing confirmed, rollback, or preview
+/// (`crates/zerodeck-updater/src/state.rs:264-266`).
+pub fn revert_pending(state: SelectionState) -> SelectionState {
+    SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .None,
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    }
+}
+
+/// Advances the active generation and records the new selection (`bump`, `state.rs:172-240`).
+pub fn bump(
+    state: SelectionState,
+    new_generation: str,
+    next_selection: trust.Selection,
+    data_schema: u32,
+    tx_id: str,
+) -> SwitchOutcome {
+    if state.pending.is_some() {
+        return .Error(.PendingInFlight)
+    }
+    if !is_valid_sha256(new_generation) {
+        return .Error(.InvalidDigest { value: new_generation.clone() })
+    }
+    if str_contains(state.quarantined, new_generation) {
+        return .Error(.Quarantined { digest: new_generation.clone() })
+    }
+    let prev_opt: Option<str> = match state.confirmed {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
+    let staged = SelectionState {
+        schema: state.schema,
+        confirmed: state.confirmed.clone(),
+        rollback_target: state.rollback_target.clone(),
+        rollback_selection: state.rollback_selection.clone(),
+        rollback_data_schema: state.rollback_data_schema,
+        host: state.host.clone(),
+        preview: state.preview.clone(),
+        pending: .Some(PendingChoice {
+            id: tx_id.clone(),
+            previous: prev_opt,
+            candidate: new_generation.clone(),
+            candidate_host: .None,
+            rollback_target: .None,
+            selection: next_selection.clone(),
+            data_schema,
+            preview: .None,
+            preview_exit: false,
+        }),
+        quarantined: state.quarantined.clone(),
+        last_committed_tx: state.last_committed_tx.clone(),
+    }
+    .State(commit_pending(staged))
+}
+
+/// Offline `switch_back`: restores the saved anchor generation, selection and (for `Full`
+/// previews) the anchor host identity (`ADR 0018`, `ADR 0019`, `tests/preview_switch.rs:64-130,382-452`).
+pub fn switch_back(state: SelectionState) -> SwitchOutcome {
+    match state.preview {
+        .Some(session) => {
+            let .Some(anchor) = session.anchor else {
+                return .Error(.MissingAnchor)
+            }
+            let restored_host: Option<HostIdentity> = match session.scope {
+                .Full => match session.anchor_host {
+                    .Some(h) => .Some(h.clone()),
+                    .None => return .Error(.MissingAnchorHost),
+                },
+                .Managed => state.host.clone(),
+            }
+            .State(SelectionState {
+                schema: state.schema,
+                confirmed: .Some(anchor.clone()),
+                rollback_target: .None,
+                rollback_selection: .None,
+                rollback_data_schema: CURRENT_DATA_SCHEMA,
+                host: restored_host,
+                preview: .None,
+                pending: .None,
+                quarantined: state.quarantined.clone(),
+                last_committed_tx: state.last_committed_tx.clone(),
+            })
+        }
+        .None => {
+            let .Some(rb) = state.rollback_target else {
+                return .Error(.NoRollbackTarget)
+            }
+            let rb_sel: trust.Selection = match state.rollback_selection {
+                .Some(s) => s.clone(),
+                .None => .Unknown,
+            }
+            .State(SelectionState {
+                schema: state.schema,
+                confirmed: .Some(ConfirmedGeneration {
+                    generation: rb.clone(),
+                    selection: rb_sel,
+                    data_schema: state.rollback_data_schema,
+                }),
+                rollback_target: .None,
+                rollback_selection: .None,
+                rollback_data_schema: CURRENT_DATA_SCHEMA,
+                host: state.host.clone(),
+                preview: .None,
+                pending: .None,
+                quarantined: state.quarantined.clone(),
+                last_committed_tx: state.last_committed_tx.clone(),
+            })
+        }
+    }
+}
+
+/// Maps a `Reason` to a coarse public code that never leaks paths or URLs (`update_check.rs:117-149`).
+pub fn failure_code(reason: Reason) -> CheckFailureCode {
+    match reason {
+        .ChannelMismatch { .. }
+        | .UnsafeTarget { .. }
+        | .InvalidDigest { .. }
+        | .InvalidBuildId
+        | .VersionConflict { .. } => .Rejected,
+        .TrustRejected { reason: tr } => match tr {
+            trust.RejectReason.MetadataExpired { .. }
+            | trust.RejectReason.ClockRollback { .. } => .Expired,
+            _ => .Rejected,
+        },
+        _ => .Invalid,
+    }
+}
+
+/// Records the public outcome of an advisory check (`update_check.rs:39-64`).
+pub fn record_update_check(
+    channel: trust.Channel,
+    result: ChooseResult,
+    verified_at_s: u64,
+    expires_at_s: u64,
+) -> UpdateCheckSnapshot {
+    let ch_name = channel.as_str()
+    match result {
+        .Target(t) => {
+            let (ver, dig, ch) = match t {
+                .ChannelRelease { version, digest, channel: c, .. } => (version.clone(), digest.clone(), c.as_str()),
+                .PinnedRelease { version, digest, .. } => (version.clone(), digest.clone(), ch_name.clone()),
+            }
+            UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .Available,
+                available: .Some(AvailableSummary { version: ver, digest: dig, channel: ch }),
+                valid_until: .Some(expires_at_s),
+                failure: .None,
+            }
+        }
+        .Reason(r) => match r {
+            .NoRelease { .. } | .AlreadyInstalled { .. } => UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .UpToDate,
+                available: .None,
+                valid_until: .Some(expires_at_s),
+                failure: .None,
+            },
+            _ => UpdateCheckSnapshot {
+                schema: UPDATE_STATUS_SCHEMA,
+                checked_at: verified_at_s,
+                channel: ch_name,
+                outcome: .Failed,
+                available: .None,
+                valid_until: .None,
+                failure: .Some(failure_code(r)),
+            },
+        },
+    }
+}

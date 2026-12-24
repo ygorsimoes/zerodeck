@@ -1,0 +1,532 @@
+/// Deterministic tests for `ws_session` using injected `now_ns` timestamps.
+///
+/// No sockets, no threads, no real clock. Note: `pkg/verify` is not cached offline in the
+/// pinned dev image, so the optional property test is deferred until `verify` is available.
+namespace ws_session
+
+fn client_mask() -> [u8; 4] {
+    [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+}
+
+fn masked_text(text: str) -> Vec<u8> {
+    let .Ok(bytes) = encode_masked_frame(.Text, true, client_mask(), text) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    move bytes
+}
+
+fn masked_frame(op: Opcode, fin: bool, payload: [u8]) -> Vec<u8> {
+    let .Ok(bytes) = encode_masked_frame(op, fin, client_mask(), payload) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    move bytes
+}
+
+fn raw_header(b0: u8, b1: u8, extra: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(b0)
+    b.push_byte(b1)
+    b.push_bytes(extra)
+    b.into_vec()
+}
+
+test "roundtrip small text and reject 16 MiB + 1 before buffering" {
+    let s = Session.new(Config.default())
+
+    // Small text roundtrip.
+    let encoded_small = encode_text("hello zerodeck")
+    let dec_server = FrameDecoder.new(DEFAULT_MAX_MESSAGE_BYTES, false)
+    let st0 = dec_server.step(encoded_small.view_of())
+    assert st0 is .HeaderReady { .. }
+    let .HeaderReady { consumed: c0, .. } = st0 else { assert false; return }
+    let st1 = dec_server.step(encoded_small[c0..encoded_small.len()])
+    let .FrameReady { frame, .. } = st1 else { assert false; return }
+    assert frame.opcode == .Text
+    assert frame.fin
+    let decoded = std.bytes.to_str(frame.payload.view_of())?
+    assert decoded == "hello zerodeck"
+
+    // Small client -> server masked text.
+    let out = s.feed(0u64, masked_text("ping-rpc").view_of())
+    assert out.events.len() == 1u64
+    match out.events[0u64] {
+        .Message { text } => assert text == "ping-rpc",
+        _ => assert false,
+    }
+    assert s.bytes_retained() == 0u64
+
+    // 16 MiB + 1 byte header ONLY (no payload bytes sent) must be rejected immediately with 1009.
+    let max = DEFAULT_MAX_MESSAGE_BYTES
+    let extra = std.bytes.Bytes.new()
+    extra.push_u64_be(max + 1u64)
+    extra.push_bytes(client_mask())
+    let huge_hdr = raw_header(0x81u8, 0xFFu8, extra.view_of())
+    let rej = s.feed(20u64, huge_hdr.view_of())
+    assert rej.events.len() == 1u64
+    match rej.events[0u64] {
+        .ProtocolError { kind: .MessageTooBig { length, max: got_max }, close_code } => {
+            assert length == max + 1u64
+            assert got_max == max
+            assert close_code == CLOSE_MESSAGE_TOO_BIG
+        }
+        _ => assert false,
+    }
+    assert rej.outbound.len() == 1u64
+    assert s.bytes_retained() == 0u64
+    assert s.state() == .Closing
+}
+
+test "exact 16 MiB message roundtrips without losing bytes" {
+    let max = DEFAULT_MAX_MESSAGE_BYTES
+    let s = Session.new(Config.default())
+    // Build the masked wire frame in a single allocation to keep peak memory tight.
+    // Masking 'a' (0x61) with 0x00 keeps the payload identical without an extra copy.
+    let wire = std.bytes.Bytes.with_capacity(14u64 + max)
+    wire.push_byte(0x81u8) // FIN + Text
+    wire.push_byte(0xFFu8) // MASK + 64-bit length
+    wire.push_u64_be(max)
+    wire.push_bytes([0u8, 0u8, 0u8, 0u8])
+    wire.resize(14u64 + max, 0x61u8)
+
+    let out = s.feed(0u64, wire.view_of())
+    assert out.events.len() == 1u64
+    match out.events[0u64] {
+        .Message { text } => assert text.len() == max,
+        _ => assert false,
+    }
+    assert s.bytes_retained() == 0u64
+}
+
+test "fragmented message in 3 frames with interleaved ping" {
+    let s = Session.new(Config.default())
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(masked_frame(.Text, false, b"hel").view_of())
+    wire.push_bytes(masked_frame(.Ping, true, b"hb").view_of())
+    wire.push_bytes(masked_frame(.Continuation, false, b"lo ").view_of())
+    wire.push_bytes(masked_frame(.Continuation, true, b"world").view_of())
+
+    let out = s.feed(0u64, wire.view_of())
+    assert out.events.len() == 2u64
+    match out.events[0u64] {
+        .Ping { payload } => {
+            assert payload.len() == 2u64
+            assert payload[0u64] == 0x68u8 // 'h'
+            assert payload[1u64] == 0x62u8 // 'b'
+        }
+        _ => assert false,
+    }
+    match out.events[1u64] {
+        .Message { text } => assert text == "hello world",
+        _ => assert false,
+    }
+    // Pong reply emitted automatically for the interleaved ping.
+    assert out.outbound.len() == 1u64
+    let pong_dec = FrameDecoder.new(DEFAULT_MAX_MESSAGE_BYTES, false)
+    let p0 = pong_dec.step(out.outbound[0u64].view_of())
+    let .HeaderReady { consumed: pc, .. } = p0 else { assert false; return }
+    let p1 = pong_dec.step(out.outbound[0u64][pc..out.outbound[0u64].len()])
+    let .FrameReady { frame: pf, .. } = p1 else { assert false; return }
+    assert pf.opcode == .Pong
+    assert pf.payload.len() == 2u64
+    assert s.bytes_retained() == 0u64
+}
+
+test "rejects fragmented control, reserved opcode, unmasked client, and 126-byte control frame" {
+    // 1. Fragmented Ping (FIN = 0, opcode = 9).
+    let s1 = Session.new(Config.default())
+    let f_ctrl = raw_header(0x09u8, 0x80u8, client_mask())
+    let o1 = s1.feed(0u64, f_ctrl.view_of())
+    assert o1.events.len() == 1u64
+    match o1.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .FragmentedControlFrame { .. } }, close_code } => {
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // 2. Reserved opcode (3).
+    let s2 = Session.new(Config.default())
+    let r_op = raw_header(0x83u8, 0x80u8, client_mask())
+    let o2 = s2.feed(0u64, r_op.view_of())
+    assert o2.events.len() == 1u64
+    match o2.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .ReservedOpcode { opcode } }, close_code } => {
+            assert opcode == 3u8
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // 3. Unmasked client frame.
+    let s3 = Session.new(Config.default())
+    let unmasked = encode_text("unmasked")
+    let o3 = s3.feed(0u64, unmasked.view_of())
+    assert o3.events.len() == 1u64
+    match o3.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .UnmaskedClientFrame }, close_code } => {
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // 4. Control frame with 126-byte length indicator.
+    let s4 = Session.new(Config.default())
+    let ext = std.bytes.Bytes.new()
+    ext.push_u16_be(126u16)
+    ext.push_bytes(client_mask())
+    let big_ctrl = raw_header(0x89u8, 0xFEu8, ext.view_of())
+    let o4 = s4.feed(0u64, big_ctrl.view_of())
+    assert o4.events.len() == 1u64
+    match o4.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .ControlPayloadTooLarge { .. } }, close_code } => {
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+}
+
+test "split header across two reads (1 byte then rest)" {
+    let s = Session.new(Config.default())
+    let frame = masked_text("split-header")
+    let out1 = s.feed(0u64, frame[0u64..1u64])
+    assert out1.events.is_empty()
+    assert s.bytes_retained() == 1u64
+
+    let out2 = s.feed(1u64, frame[1u64..frame.len()])
+    assert out2.events.len() == 1u64
+    match out2.events[0u64] {
+        .Message { text } => assert text == "split-header",
+        _ => assert false,
+    }
+    assert s.bytes_retained() == 0u64
+}
+
+test "invalid UTF-8 text yields 1007; binary payload passes through raw" {
+    // Invalid UTF-8 in text frame -> 1007.
+    let s1 = Session.new(Config.default())
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    let out1 = s1.feed(0u64, masked_frame(.Text, true, bad_utf8).view_of())
+    assert out1.events.len() == 1u64
+    match out1.events[0u64] {
+        .ProtocolError { kind: .InvalidUtf8, close_code } => {
+            assert close_code == CLOSE_INVALID_PAYLOAD
+        }
+        _ => assert false,
+    }
+
+    // Same invalid UTF-8 bytes in binary frame -> accepted verbatim.
+    let s2 = Session.new(Config.default())
+    let out2 = s2.feed(0u64, masked_frame(.Binary, true, bad_utf8).view_of())
+    assert out2.events.len() == 1u64
+    match out2.events[0u64] {
+        .Binary { data } => {
+            assert data.len() == 2u64
+            assert data[0u64] == 0xFFu8
+            assert data[1u64] == 0xFEu8
+        }
+        _ => assert false,
+    }
+    assert s2.bytes_retained() == 0u64
+}
+
+test "execution and awaiting quotas, FIFO promotion, TooManyPendingCalls, independent cancel" {
+    let s = Session.new(Config.default())
+
+    // First 64 calls execute immediately.
+    for id in 1u64..=64u64 {
+        let r = s.begin_call(0u64, id, "utilities/ping", 8u64)
+        assert r == .Admit { leader: true }
+    }
+    assert s.executing_count() == 64u64
+    assert s.awaiting_count() == 0u64
+
+    // Next 1024 calls enter awaiting (ids 65..=1088).
+    for id in 65u64..=1088u64 {
+        let r = s.begin_call(0u64, id, "utilities/ping", 8u64)
+        assert r == .Admit { leader: false }
+    }
+    assert s.executing_count() == 64u64
+    assert s.awaiting_count() == 1024u64
+
+    // Duplicate executing/awaiting id returns Join.
+    assert s.begin_call(0u64, 1u64, "utilities/ping", 8u64) == .Join
+    assert s.begin_call(0u64, 65u64, "utilities/ping", 8u64) == .Join
+
+    // 1025th awaiting call (id 1089) rejected with TooManyPendingCalls; keepalive still works.
+    let rej = s.begin_call(0u64, 1089u64, "utilities/ping", 8u64)
+    assert rej == .Reject { reason: .TooManyPendingCalls }
+    assert RejectReason.error_name(.TooManyPendingCalls) == "TooManyPendingCalls"
+
+    // Keepalive ping still fires at 30 s despite queue being full.
+    let ping_actions = s.poll(DEFAULT_PING_INTERVAL_NS)
+    assert ping_actions.len() == 1u64
+    assert ping_actions[0u64] is .SendPing { .. }
+
+    // Finishing an executing call promotes the oldest awaiting call (65).
+    let fin = s.finish(10u64, 1u64, 16u64)
+    assert fin.found
+    assert fin.promoted == .Some(65u64)
+    assert s.executing_count() == 64u64
+    assert s.awaiting_count() == 1023u64
+
+    // Cancelling one awaiting call (67) does not disturb 66 or 68.
+    assert s.cancel_awaiting(67u64)
+    assert s.awaiting_count() == 1022u64
+    let fin2 = s.finish(11u64, 2u64, 0u64)
+    assert fin2.promoted == .Some(66u64)
+    let fin3 = s.finish(12u64, 3u64, 0u64)
+    assert fin3.promoted == .Some(68u64)
+}
+
+test "keepalive deadlines and poll idempotency" {
+    let s = Session.new(Config.default())
+    let interval = DEFAULT_PING_INTERVAL_NS
+
+    // Anchor at t=0: no ping before 30 s.
+    assert s.poll(0u64).is_empty()
+    assert s.poll(interval - 1u64).is_empty()
+
+    // Exactly at 30 s: emit one SendPing.
+    let at30 = s.poll(interval)
+    assert at30.len() == 1u64
+    assert at30[0u64] is .SendPing { .. }
+
+    // Repeating poll at the same instant is idempotent.
+    assert s.poll(interval).is_empty()
+
+    // Pong arrives within timeout -> session stays open, next ping at 60 s.
+    let pong_out = s.feed(interval + 100u64, masked_frame(.Pong, true, b"").view_of())
+    assert pong_out.events.len() == 1u64
+    assert pong_out.events[0u64] is .Pong { .. }
+    assert s.poll((2u64 * interval) - 1u64).is_empty()
+
+    // At 60 s: second ping emitted.
+    let at60 = s.poll(2u64 * interval)
+    assert at60.len() == 1u64
+    assert at60[0u64] is .SendPing { .. }
+
+    // No pong before pong_timeout_ns (30 s later -> 90 s): CloseIdle(1001).
+    assert s.poll((3u64 * interval) - 1u64).is_empty()
+    let idle = s.poll(3u64 * interval)
+    assert idle.len() == 1u64
+    match idle[0u64] {
+        .CloseIdle { code, .. } => assert code == CLOSE_GOING_AWAY,
+        _ => assert false,
+    }
+    assert s.state() == .Closing
+    // Repeating poll does not duplicate CloseIdle.
+    assert s.poll(3u64 * interval).is_empty()
+}
+
+test "bytes_retained rises on retention, falls to zero on delivery/discard and expiry" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    cfg.awaiting_timeout_ns = 1_000_000_000u64 // 1 s
+    let s = Session.new(cfg)
+    assert s.bytes_retained() == 0u64
+
+    // Fragmented message holds bytes until completed.
+    let _ = s.feed(0u64, masked_frame(.Text, false, b"abc").view_of())
+    assert s.bytes_retained() == 3u64
+    let done_frag = s.feed(1u64, masked_frame(.Continuation, true, b"def").view_of())
+    assert done_frag.events.len() == 1u64
+    assert s.bytes_retained() == 0u64
+
+    // Executing + awaiting call args raise retained bytes.
+    assert s.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s.begin_call(0u64, 2u64, "r", 250u64) == .Admit { leader: false }
+    assert s.bytes_retained() == 350u64
+
+    // Awaiting call 2 expires at 1 s and returns its 250 bytes.
+    let expired = s.poll(1_000_000_000u64)
+    assert expired.len() == 1u64
+    match expired[0u64] {
+        .ExpireAwaiting { ids } => {
+            assert ids.len() == 1u64
+            assert ids[0u64] == 2u64
+        }
+        _ => assert false,
+    }
+    assert s.bytes_retained() == 100u64
+
+    // Finishing call 1 drops its 100 arg bytes and retains 400 output bytes.
+    let fin = s.finish(1_000_000_001u64, 1u64, 400u64)
+    assert fin.found
+    assert s.bytes_retained() == 400u64
+
+    // Delivering/discarding output brings retained bytes to zero.
+    assert s.release_output(1u64)
+    assert s.bytes_retained() == 0u64
+}
+
+test "close handshake: local close enters Closing, peer close echoes and enters Closed" {
+    // Local close(1000, "bye") emits close frame and enters Closing.
+    let s1 = Session.new(Config.default())
+    let cf = s1.close(0u64, CLOSE_NORMAL, "bye")
+    assert !cf.is_empty()
+    assert s1.state() == .Closing
+    // Second close is a no-op.
+    assert s1.close(1u64, CLOSE_NORMAL, "bye").is_empty()
+    // New calls rejected while Closing.
+    assert s1.begin_call(2u64, 1u64, "r", 0u64) == .Reject { reason: .Closed }
+
+    // Peer responds with close -> transitions to Closed, nothing emitted or processed afterwards.
+    let .Ok(peer_close) = encode_masked_frame(.Close, true, client_mask(), [0x03u8, 0xE8u8]) else {
+        assert false
+        return
+    }
+    let ack = s1.feed(3u64, peer_close.view_of())
+    assert ack.events.len() == 1u64
+    assert ack.outbound.is_empty()
+    assert s1.state() == .Closed
+    let after = s1.feed(4u64, masked_text("ignored").view_of())
+    assert after.events.is_empty()
+    assert after.outbound.is_empty()
+    assert s1.poll(DEFAULT_PING_INTERVAL_NS * 10u64).is_empty()
+
+    // Remote close while Open echoes close frame and goes straight to Closed.
+    let s2 = Session.new(Config.default())
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(CLOSE_NORMAL)
+    payload.push_str("bye")
+    let remote = masked_frame(.Close, true, payload.view_of())
+    let out = s2.feed(0u64, remote.view_of())
+    assert out.events.len() == 1u64
+    match out.events[0u64] {
+        .Close { code, reason } => {
+            assert code == CLOSE_NORMAL
+            assert reason == "bye"
+        }
+        _ => assert false,
+    }
+    assert out.outbound.len() == 1u64
+    assert s2.state() == .Closed
+    let after2 = s2.feed(1u64, masked_text("ignored").view_of())
+    assert after2.events.is_empty()
+    assert s2.begin_call(2u64, 1u64, "r", 0u64) == .Reject { reason: .Closed }
+}
+
+test "fragmented overflow, protocol edge cases, zero-length frames, and byte quota" {
+    // Fragmented message whose 2nd header pushes total to 16 MiB + 1 is rejected before buffering.
+    let s1 = Session.new(Config.default())
+    let _ = s1.feed(0u64, masked_frame(.Text, false, b"a").view_of())
+    assert s1.bytes_retained() == 1u64
+    let ext = std.bytes.Bytes.new()
+    ext.push_u64_be(DEFAULT_MAX_MESSAGE_BYTES)
+    ext.push_bytes(client_mask())
+    let cont_hdr = raw_header(0x80u8, 0xFFu8, ext.view_of())
+    let rej_frag = s1.feed(1u64, cont_hdr.view_of())
+    assert rej_frag.events.len() == 1u64
+    match rej_frag.events[0u64] {
+        .ProtocolError { kind: .MessageTooBig { length, max }, close_code } => {
+            assert length == DEFAULT_MAX_MESSAGE_BYTES + 1u64
+            assert max == DEFAULT_MAX_MESSAGE_BYTES
+            assert close_code == CLOSE_MESSAGE_TOO_BIG
+        }
+        _ => assert false,
+    }
+    assert s1.bytes_retained() == 0u64
+
+    // Exact configured limit accepted, limit + 1 rejected (VM-friendly mirror of 16 MiB test).
+    let cfg = Config.default()
+    cfg.max_message_bytes = 4096u64
+    cfg.max_frame_payload = 4096u64
+    let s_lim = Session.new(cfg)
+    let exact = std.bytes.Bytes.with_capacity(4096u64)
+    exact.resize(4096u64, 0x62u8)
+    let ok_lim = s_lim.feed(0u64, masked_frame(.Text, true, exact.view_of()).view_of())
+    assert ok_lim.events.len() == 1u64
+    match ok_lim.events[0u64] {
+        .Message { text } => assert text.len() == 4096u64,
+        _ => assert false,
+    }
+    let over = std.bytes.Bytes.new()
+    over.push_u16_be(4097u16)
+    over.push_bytes(client_mask())
+    let rej_lim = s_lim.feed(1u64, raw_header(0x81u8, 0xFEu8, over.view_of()).view_of())
+    assert rej_lim.events.len() == 1u64
+    match rej_lim.events[0u64] {
+        .ProtocolError { kind: .MessageTooBig { .. }, close_code } => {
+            assert close_code == CLOSE_MESSAGE_TOO_BIG
+        }
+        _ => assert false,
+    }
+
+    // Non-zero RSV1 rejected with 1002.
+    let s_rsv = Session.new(Config.default())
+    let rsv_out = s_rsv.feed(0u64, raw_header(0xC1u8, 0x80u8, client_mask()).view_of())
+    assert rsv_out.events.len() == 1u64
+    match rsv_out.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .NonZeroRsv { rsv } }, close_code } => {
+            assert rsv == 0x40u8
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // Non-canonical 16-bit length (< 126) rejected with 1002.
+    let s_nc = Session.new(Config.default())
+    let nc_ext = std.bytes.Bytes.new()
+    nc_ext.push_u16_be(100u16)
+    nc_ext.push_bytes(client_mask())
+    let nc_out = s_nc.feed(0u64, raw_header(0x81u8, 0xFEu8, nc_ext.view_of()).view_of())
+    assert nc_out.events.len() == 1u64
+    match nc_out.events[0u64] {
+        .ProtocolError { kind: .Frame { err: .NonCanonicalLength { length } }, close_code } => {
+            assert length == 100u64
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // Unexpected continuation frame -> 1002.
+    let s_uc = Session.new(Config.default())
+    let uc_out = s_uc.feed(0u64, masked_frame(.Continuation, true, b"x").view_of())
+    assert uc_out.events.len() == 1u64
+    match uc_out.events[0u64] {
+        .ProtocolError { kind: .UnexpectedContinuation, close_code } => {
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+
+    // New data frame while fragmented -> 1002.
+    let s_ec = Session.new(Config.default())
+    let _ = s_ec.feed(0u64, masked_frame(.Text, false, b"a").view_of())
+    let ec_out = s_ec.feed(1u64, masked_frame(.Text, true, b"b").view_of())
+    assert ec_out.events.len() == 1u64
+    match ec_out.events[0u64] {
+        .ProtocolError { kind: .ExpectedContinuation, close_code } => {
+            assert close_code == CLOSE_PROTOCOL_ERROR
+        }
+        _ => assert false,
+    }
+    assert s_ec.bytes_retained() == 0u64
+
+    // Zero-length text, binary, ping, and trailing frame after Close.
+    let s_z = Session.new(Config.default())
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(masked_frame(.Text, true, b"").view_of())
+    wire.push_bytes(masked_frame(.Binary, true, b"").view_of())
+    wire.push_bytes(masked_frame(.Ping, true, b"").view_of())
+    wire.push_bytes(masked_frame(.Close, true, b"").view_of())
+    wire.push_bytes(masked_text("after-close").view_of())
+    let z_out = s_z.feed(0u64, wire.view_of())
+    assert z_out.events.len() == 4u64
+    assert z_out.events[0u64] is .Message { .. }
+    assert z_out.events[1u64] is .Binary { .. }
+    assert z_out.events[2u64] is .Ping { .. }
+    assert z_out.events[3u64] is .Close { .. }
+    assert s_z.state() == .Closed
+
+    // Byte budget rejection leaves keepalive and existing calls intact.
+    let bcfg = Config.default()
+    bcfg.max_queued_bytes = 100u64
+    let sb = Session.new(bcfg)
+    assert sb.begin_call(0u64, 1u64, "r", 60u64) == .Admit { leader: true }
+    assert sb.begin_call(0u64, 2u64, "r", 41u64) == .Reject { reason: .TooManyQueued }
+    assert sb.bytes_retained() == 60u64
+    assert sb.poll(DEFAULT_PING_INTERVAL_NS).len() == 1u64
+}

@@ -1,0 +1,766 @@
+/// Pure per-connection WebSocket session state machine.
+///
+/// Owns RFC 6455 message reassembly, byte retention accounting, two call queues
+/// (`executing` / `awaiting`) with FIFO promotion, keepalive deadlines, and close handshake.
+///
+/// No sockets, no threads, no real clock, no `needs` (`caps: []`). The gateway socket adapter
+/// feeds raw bytes and calls `poll(now_ns)` with a monotonic timestamp.
+///
+/// Note: the cross-connection global call cap (`ws_max_in_flight_calls_global = 256`,
+/// `crates/zerodeck-server/src/state.rs:111`) is enforced above individual sessions.
+namespace ws_session
+
+// Default limits and their Rust sources:
+
+// `crates/zerodeck-server/src/state.rs:95` (`ws_max_message_bytes: 16 * 1024 * 1024`),
+// applied to both message and frame size in `crates/zerodeck-server/src/ws/mod.rs:33-35`.
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// `crates/zerodeck-server/src/state.rs:109` (`ws_max_in_flight_calls: 64`),
+// `crates/zerodeck-server/src/ws/socket.rs:121`.
+pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+
+// `crates/zerodeck-server/src/state.rs:110` (`ws_max_queued_calls: 1024`),
+// `crates/zerodeck-server/src/ws/socket.rs:122`.
+pub const DEFAULT_MAX_AWAITING: u64 = 1024u64
+
+// `crates/zerodeck-server/src/state.rs:94` (`ws_ping_interval: Duration::from_secs(30)`),
+// `crates/zerodeck-server/src/ws/socket.rs:116`.
+pub const DEFAULT_PING_INTERVAL_NS: u64 = 30_000_000_000u64
+
+// `crates/zerodeck-server/src/ws/socket.rs:163-171`: client must answer ping before the next
+// ping tick (30 s). Made explicit so tests/adapters can tune it independently.
+pub const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+// `crates/zerodeck-server/src/state.rs:112` (`rpc_timeout: Duration::from_secs(60)`),
+// `crates/zerodeck-server/src/ws/socket.rs:289-302`.
+pub const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+// Byte-retention ceiling introduced for the Blood migration
+// (`docs/migration/zerodeck-blood-analysis.md` §5.4).
+pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+// Error frame name preserved from `crates/zerodeck-server/src/ws/socket.rs:251`.
+pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+
+// Wire discriminators matching `crates/zerodeck-protocol/src/ws.rs:9-18`.
+pub const WS_MSG_ERROR: i16 = -1i16
+pub const WS_MSG_CALL: i16 = 0i16
+pub const WS_MSG_REPLY: i16 = 1i16
+pub const WS_MSG_DISCARD: i16 = 2i16
+pub const WS_MSG_RECEIVED_RESPONSE: i16 = 3i16
+pub const WS_MSG_FULL_SYNC: i16 = 4i16
+pub const WS_MSG_EVENT: i16 = 5i16
+
+/// Wire discriminators for `/ws` messages (`crates/zerodeck-protocol/src/ws.rs:9-18`).
+@derive(Copy, Eq)
+pub enum WsMessageType {
+    Error,
+    Call,
+    Reply,
+    Discard,
+    ReceivedResponse,
+    FullSync,
+    Event,
+}
+
+/// Returns the signed integer wire code (`-1/0/1/2/3/4/5`).
+pub fn WsMessageType.as_i16(t: WsMessageType) -> i16 {
+    match t {
+        .Error => WS_MSG_ERROR,
+        .Call => WS_MSG_CALL,
+        .Reply => WS_MSG_REPLY,
+        .Discard => WS_MSG_DISCARD,
+        .ReceivedResponse => WS_MSG_RECEIVED_RESPONSE,
+        .FullSync => WS_MSG_FULL_SYNC,
+        .Event => WS_MSG_EVENT,
+    }
+}
+
+/// Parses an integer wire code into a `WsMessageType`.
+pub fn WsMessageType.from_i64(code: i64) -> Option<WsMessageType> {
+    match code {
+        -1i64 => .Some(.Error),
+        0i64 => .Some(.Call),
+        1i64 => .Some(.Reply),
+        2i64 => .Some(.Discard),
+        3i64 => .Some(.ReceivedResponse),
+        4i64 => .Some(.FullSync),
+        5i64 => .Some(.Event),
+        _ => .None,
+    }
+}
+
+/// Configuration for one WebSocket session.
+@derive(Eq)
+pub struct Config {
+    pub max_message_bytes: u64,
+    pub max_frame_payload: u64,
+    pub max_executing: u64,
+    pub max_awaiting: u64,
+    pub ping_interval_ns: u64,
+    pub pong_timeout_ns: u64,
+    pub awaiting_timeout_ns: u64,
+    pub max_queued_bytes: u64,
+    pub require_mask: bool,
+}
+
+/// Production defaults aligned with `crates/zerodeck-server/src/state.rs`.
+pub fn Config.default() -> Config {
+    Config {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_frame_payload: DEFAULT_MAX_MESSAGE_BYTES,
+        max_executing: DEFAULT_MAX_EXECUTING,
+        max_awaiting: DEFAULT_MAX_AWAITING,
+        ping_interval_ns: DEFAULT_PING_INTERVAL_NS,
+        pong_timeout_ns: DEFAULT_PONG_TIMEOUT_NS,
+        awaiting_timeout_ns: DEFAULT_AWAITING_TIMEOUT_NS,
+        max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+        require_mask: true,
+    }
+}
+
+/// Lifecycle state of the session.
+@derive(Copy, Eq)
+pub enum SessionState {
+    Open,
+    Closing,
+    Closed,
+}
+
+/// Protocol violation categories emitted by `Session.feed`.
+@derive(Copy, Eq)
+pub enum ProtocolErrorKind {
+    Frame { err: FrameError },
+    UnexpectedContinuation,
+    ExpectedContinuation,
+    InvalidUtf8,
+    MessageTooBig { length: u64, max: u64 },
+}
+
+/// Returns the RFC 6455 close code associated with a session protocol error.
+pub fn ProtocolErrorKind.close_code(kind: ProtocolErrorKind) -> u16 {
+    match kind {
+        .Frame { err } => err.close_code(),
+        .UnexpectedContinuation | .ExpectedContinuation => CLOSE_PROTOCOL_ERROR,
+        .InvalidUtf8 => CLOSE_INVALID_PAYLOAD,
+        .MessageTooBig { .. } => CLOSE_MESSAGE_TOO_BIG,
+    }
+}
+
+/// Events produced by `Session.feed`.
+pub enum Event {
+    Message { text: str },
+    Binary { data: Vec<u8> },
+    Ping { payload: Vec<u8> },
+    Pong { payload: Vec<u8> },
+    Close { code: u16, reason: str },
+    ProtocolError { kind: ProtocolErrorKind, close_code: u16 },
+}
+
+/// Result of feeding a raw byte slice into the session.
+pub struct Outcome {
+    pub events: Vec<Event>,
+    /// Encoded frames the socket adapter should send right away (pong replies, close echoes,
+    /// protocol-error close frames).
+    pub outbound: Vec<Vec<u8>>,
+}
+
+/// Why `Session.begin_call` refused a call.
+@derive(Copy, Eq)
+pub enum RejectReason {
+    /// Both `executing` and `awaiting` queues are full (`TooManyPendingCalls`).
+    TooManyPendingCalls,
+    /// Admitting `args_bytes` would exceed `max_queued_bytes`.
+    TooManyQueued,
+    /// Session is closing or closed.
+    Closed,
+}
+
+/// Canonical wire error name for a rejection reason.
+pub fn RejectReason.error_name(r: RejectReason) -> str {
+    match r {
+        .TooManyPendingCalls => ERR_TOO_MANY_PENDING_CALLS,
+        .TooManyQueued => "TooManyQueuedBytes",
+        .Closed => "WorkerStopped",
+    }
+}
+
+/// Result of `Session.begin_call`.
+@derive(Copy, Eq)
+pub enum BeginResult {
+    /// Call was admitted. `leader` is true when it entered `executing` immediately, false when
+    /// it was queued in `awaiting` (it will be promoted on a subsequent `finish`).
+    Admit { leader: bool },
+    /// A call with the same `id` is already executing or awaiting; join its outcome.
+    Join,
+    /// Call was rejected without changing keepalive scheduling.
+    Reject { reason: RejectReason },
+}
+
+/// Result of `Session.finish`.
+@derive(Copy, Eq)
+pub struct FinishResult {
+    /// True if `id` was found in `executing`.
+    pub found: bool,
+    /// Oldest awaiting call id promoted into `executing`, if any.
+    pub promoted: Option<u64>,
+}
+
+/// Time-driven actions returned by `Session.poll(now_ns)`.
+pub enum Action {
+    SendPing { frame: Vec<u8> },
+    CloseIdle { code: u16, frame: Vec<u8> },
+    ExpireAwaiting { ids: Vec<u64> },
+}
+
+/// Internal record for an executing or awaiting call.
+struct CallEntry {
+    id: u64,
+    route: str,
+    args_bytes: u64,
+    deadline_ns: u64,
+}
+
+/// Internal record for a completed reply whose bytes remain retained until delivery/discard.
+@derive(Copy, Eq)
+struct OutputEntry {
+    id: u64,
+    bytes: u64,
+}
+
+/// Active fragmented message being reassembled.
+@derive(Copy, Eq)
+enum FragKind {
+    None,
+    Text,
+    Binary,
+}
+
+/// Pure per-connection WebSocket session state machine.
+pub struct Session {
+    config: Config,
+    state: SessionState,
+    decoder: FrameDecoder,
+    frag_kind: FragKind,
+    frag_buf: std.bytes.Bytes,
+    // Keepalive timers (anchored on first call carrying `now_ns`).
+    clock_started: bool,
+    next_ping_at_ns: u64,
+    awaiting_pong: bool,
+    pong_deadline_ns: u64,
+    // Call queues.
+    executing: Vec<CallEntry>,
+    awaiting: Vec<CallEntry>,
+    retained_outputs: Vec<OutputEntry>,
+    // Exact retained byte accounting.
+    executing_bytes: u64,
+    awaiting_bytes: u64,
+    output_bytes: u64,
+}
+
+/// Creates a new open session with the given configuration.
+pub fn Session.new(config: Config) -> Session {
+    Session {
+        config: config.clone(),
+        state: .Open,
+        decoder: FrameDecoder.new(config.max_frame_payload, config.require_mask),
+        frag_kind: .None,
+        frag_buf: std.bytes.Bytes.new(),
+        clock_started: false,
+        next_ping_at_ns: 0u64,
+        awaiting_pong: false,
+        pong_deadline_ns: 0u64,
+        executing: Vec.new<CallEntry>(),
+        awaiting: Vec.new<CallEntry>(),
+        retained_outputs: Vec.new<OutputEntry>(),
+        executing_bytes: 0u64,
+        awaiting_bytes: 0u64,
+        output_bytes: 0u64,
+    }
+}
+
+/// Current lifecycle state.
+pub fn Session.state(s: Session) -> SessionState {
+    s.state
+}
+
+/// Number of calls currently in the `executing` queue.
+pub fn Session.executing_count(s: Session) -> u64 {
+    s.executing.len()
+}
+
+/// Number of calls currently in the `awaiting` queue.
+pub fn Session.awaiting_count(s: Session) -> u64 {
+    s.awaiting.len()
+}
+
+/// Total bytes currently retained by this session (decoder + reassembly + queued/executing
+/// call args + undelivered replies).
+pub fn Session.bytes_retained(s: Session) -> u64 {
+    s.decoder.bytes_retained()
+        + s.frag_buf.len()
+        + s.executing_bytes
+        + s.awaiting_bytes
+        + s.output_bytes
+}
+
+/// Bytes currently retained specifically by call arguments (executing + awaiting).
+pub fn Session.queued_bytes(s: Session) -> u64 {
+    s.executing_bytes + s.awaiting_bytes
+}
+
+/// Bytes currently retained by completed replies awaiting delivery or discard.
+pub fn Session.retained_output_bytes(s: Session) -> u64 {
+    s.output_bytes
+}
+
+/// Saturating addition for `u64` timestamps.
+fn sat_add(a: u64, b: u64) -> u64 {
+    let max = 18446744073709551615u64
+    if b > max - a { max } else { a + b }
+}
+
+/// Ensures the keepalive schedule is anchored to the first observed `now_ns`.
+fn Session.ensure_clock(mut s: Session, now_ns: u64) {
+    if !s.clock_started {
+        s.clock_started = true
+        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+    }
+}
+
+/// Drops transient decode/reassembly buffers.
+fn Session.clear_buffers(mut s: Session) {
+    s.decoder.reset()
+    s.frag_kind = .None
+    s.frag_buf.clear()
+}
+
+/// Clears awaiting calls and drops their retained bytes.
+fn Session.clear_awaiting(mut s: Session) {
+    s.awaiting.clear()
+    s.awaiting_bytes = 0u64
+}
+
+/// Drops all retained output bytes (for example when closing a dead connection).
+pub fn Session.discard_all_outputs(mut s: Session) {
+    s.retained_outputs.clear()
+    s.output_bytes = 0u64
+}
+
+/// Releases the retained output bytes for a single call after delivery or discard.
+pub fn Session.release_output(mut s: Session, id: u64) -> bool {
+    let kept = Vec.with_capacity<OutputEntry>(s.retained_outputs.len())
+    let found = false
+    for entry in s.retained_outputs {
+        if entry.id == id && !found {
+            found = true
+            s.output_bytes = s.output_bytes - entry.bytes
+        } else {
+            kept.push(entry)
+        }
+    }
+    if found {
+        s.retained_outputs = move kept
+    }
+    found
+}
+
+/// Marks a completed call's output as delivered/discarded (alias of `release_output`).
+pub fn Session.mark_delivered(mut s: Session, id: u64) -> bool {
+    s.release_output(id)
+}
+
+/// Cancels a single call sitting in `awaiting` without touching any other awaiting call.
+pub fn Session.cancel_awaiting(mut s: Session, id: u64) -> bool {
+    let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
+    let found = false
+    for entry in move std.mem.take(mut s.awaiting) {
+        if entry.id == id && !found {
+            found = true
+            s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
+        } else {
+            kept.push(move entry)
+        }
+    }
+    s.awaiting = move kept
+    found
+}
+
+fn has_call_id(entries: [CallEntry], id: u64) -> bool {
+    for entry in entries {
+        if entry.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Admits a call into `executing` (up to `max_executing`) or `awaiting` (up to `max_awaiting`).
+///
+/// Rejections (including `TooManyPendingCalls`) never alter keepalive timers.
+pub fn Session.begin_call(
+    mut s: Session,
+    now_ns: u64,
+    id: u64,
+    route: str,
+    args_bytes: u64,
+) -> BeginResult {
+    s.ensure_clock(now_ns)
+    if s.state != .Open {
+        return .Reject { reason: .Closed }
+    }
+    if has_call_id(s.executing.view_of(), id) || has_call_id(s.awaiting.view_of(), id) {
+        return .Join
+    }
+    let current_queued = s.executing_bytes + s.awaiting_bytes
+    if current_queued > s.config.max_queued_bytes
+        || args_bytes > s.config.max_queued_bytes - current_queued
+    {
+        return .Reject { reason: .TooManyQueued }
+    }
+    let deadline_ns = sat_add(now_ns, s.config.awaiting_timeout_ns)
+    if s.executing.len() < s.config.max_executing {
+        s.executing.push(CallEntry {
+            id,
+            route: route.clone(),
+            args_bytes,
+            deadline_ns,
+        })
+        s.executing_bytes = s.executing_bytes + args_bytes
+        return .Admit { leader: true }
+    }
+    if s.awaiting.len() < s.config.max_awaiting {
+        s.awaiting.push(CallEntry {
+            id,
+            route: route.clone(),
+            args_bytes,
+            deadline_ns,
+        })
+        s.awaiting_bytes = s.awaiting_bytes + args_bytes
+        return .Admit { leader: false }
+    }
+    .Reject { reason: .TooManyPendingCalls }
+}
+
+/// Marks an executing call finished, retains `out_bytes` until `release_output(id)` is called,
+/// and promotes the oldest awaiting call (FIFO) if one exists.
+pub fn Session.finish(mut s: Session, now_ns: u64, id: u64, out_bytes: u64) -> FinishResult {
+    s.ensure_clock(now_ns)
+    let kept_exec = Vec.with_capacity<CallEntry>(s.executing.len())
+    let found = false
+    for entry in move std.mem.take(mut s.executing) {
+        if entry.id == id && !found {
+            found = true
+            s.executing_bytes = s.executing_bytes - entry.args_bytes
+        } else {
+            kept_exec.push(move entry)
+        }
+    }
+    s.executing = move kept_exec
+    if !found {
+        return FinishResult { found: false, promoted: .None }
+    }
+    if out_bytes > 0u64 {
+        s.retained_outputs.push(OutputEntry { id, bytes: out_bytes })
+        s.output_bytes = s.output_bytes + out_bytes
+    }
+    let promoted: Option<u64> = .None
+    if s.state == .Open && s.executing.len() < s.config.max_executing && !s.awaiting.is_empty() {
+        let kept_wait = Vec.with_capacity<CallEntry>(s.awaiting.len())
+        let did_promote = false
+        for entry in move std.mem.take(mut s.awaiting) {
+            if !did_promote {
+                did_promote = true
+                let next_id = entry.id
+                let next_bytes = entry.args_bytes
+                s.awaiting_bytes = s.awaiting_bytes - next_bytes
+                s.executing_bytes = s.executing_bytes + next_bytes
+                s.executing.push(move entry)
+                promoted = .Some(next_id)
+            } else {
+                kept_wait.push(move entry)
+            }
+        }
+        s.awaiting = move kept_wait
+    }
+    FinishResult { found: true, promoted }
+}
+
+/// Initiates a graceful close handshake, moving the session from `Open` to `Closing`.
+///
+/// Returns the encoded close frame to send (empty if already `Closing` or `Closed`).
+pub fn Session.close(mut s: Session, now_ns: u64, code: u16, reason: str) -> Vec<u8> {
+    s.ensure_clock(now_ns)
+    if s.state != .Open {
+        return Vec.new<u8>()
+    }
+    s.state = .Closing
+    s.clear_buffers()
+    encode_close_lossy(code, reason)
+}
+
+/// Emits a protocol error event, clears buffers, queues a close frame, and moves to `Closing`.
+fn Session.fail_protocol(
+    mut s: Session,
+    kind: ProtocolErrorKind,
+    mut events: Vec<Event>,
+    mut outbound: Vec<Vec<u8>>,
+) {
+    let close_code = kind.close_code()
+    s.clear_buffers()
+    events.push(.ProtocolError { kind, close_code })
+    if s.state == .Open {
+        s.state = .Closing
+        outbound.push(encode_close_lossy(close_code, ""))
+    }
+}
+
+/// Evaluates timer deadlines at `now_ns`. Idempotent when called repeatedly at the same instant.
+pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
+    s.ensure_clock(now_ns)
+    let actions = Vec.new<Action>()
+    if s.state == .Closed {
+        return move actions
+    }
+
+    // Expire awaiting calls that passed their deadline without disturbing other entries.
+    if !s.awaiting.is_empty() {
+        let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
+        let expired = Vec.new<u64>()
+        for entry in move std.mem.take(mut s.awaiting) {
+            if now_ns >= entry.deadline_ns {
+                s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
+                expired.push(entry.id)
+            } else {
+                kept.push(move entry)
+            }
+        }
+        s.awaiting = move kept
+        if !expired.is_empty() {
+            actions.push(.ExpireAwaiting { ids: move expired })
+        }
+    }
+
+    if s.state != .Open {
+        return move actions
+    }
+
+    // Check pong timeout BEFORE scheduling a new ping.
+    if s.awaiting_pong && now_ns >= s.pong_deadline_ns {
+        s.awaiting_pong = false
+        s.state = .Closing
+        s.clear_buffers()
+        actions.push(.CloseIdle {
+            code: CLOSE_GOING_AWAY,
+            frame: encode_close_lossy(CLOSE_GOING_AWAY, "keepalive timeout"),
+        })
+        return move actions
+    }
+
+    // Send at most one ping at a time when the interval elapses.
+    if !s.awaiting_pong && now_ns >= s.next_ping_at_ns {
+        s.awaiting_pong = true
+        s.pong_deadline_ns = sat_add(now_ns, s.config.pong_timeout_ns)
+        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+        actions.push(.SendPing {
+            frame: write_frame_raw(.Ping, true, false, [0u8, 0u8, 0u8, 0u8], b""),
+        })
+    }
+
+    move actions
+}
+
+/// Checks whether an incoming frame header is compatible with the current reassembly state and
+/// aggregate `max_message_bytes` limit before accumulating any payload bytes.
+fn Session.validate_header_for_message(s: Session, header: FrameHeader) -> Option<ProtocolErrorKind> {
+    if header.opcode.is_control() {
+        return .None
+    }
+    match header.opcode {
+        .Continuation => {
+            if s.frag_kind == .None {
+                return .Some(.UnexpectedContinuation)
+            }
+            let current = s.frag_buf.len()
+            if current > s.config.max_message_bytes
+                || header.payload_len > s.config.max_message_bytes - current
+            {
+                return .Some(.MessageTooBig {
+                    length: sat_add(current, header.payload_len),
+                    max: s.config.max_message_bytes,
+                })
+            }
+            .None
+        }
+        .Text | .Binary => {
+            if s.frag_kind != .None {
+                return .Some(.ExpectedContinuation)
+            }
+            if header.payload_len > s.config.max_message_bytes {
+                return .Some(.MessageTooBig {
+                    length: header.payload_len,
+                    max: s.config.max_message_bytes,
+                })
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Consumes raw bytes from the socket adapter and emits decoded events and immediate outbound
+/// control frames (pong replies, close echo, protocol-error close).
+pub fn Session.feed(mut s: Session, now_ns: u64, bytes: [u8]) -> Outcome {
+    s.ensure_clock(now_ns)
+    let events = Vec.new<Event>()
+    let outbound = Vec.new<Vec<u8>>()
+
+    if s.state == .Closed {
+        return Outcome { events: move events, outbound: move outbound }
+    }
+
+    let pos: u64 = 0u64
+    loop {
+        if pos >= bytes.len() && s.decoder.in_header() {
+            break
+        }
+        let step = s.decoder.step(bytes[pos..bytes.len()])
+        match step {
+            .NeedMore { consumed } => {
+                pos = pos + consumed
+                break
+            }
+            .Error { consumed, err } => {
+                pos = pos + consumed
+                let kind: ProtocolErrorKind = match err {
+                    .PayloadTooLarge { length, max } => .MessageTooBig { length, max },
+                    _ => .Frame { err },
+                }
+                s.fail_protocol(kind, mut events, mut outbound)
+                return Outcome { events: move events, outbound: move outbound }
+            }
+            .HeaderReady { consumed, header } => {
+                pos = pos + consumed
+                if s.state == .Open {
+                    if s.validate_header_for_message(header) is .Some(kind) {
+                        s.fail_protocol(kind, mut events, mut outbound)
+                        return Outcome { events: move events, outbound: move outbound }
+                    }
+                    // Reserve exact payload capacity only after both frame and message limits pass.
+                    if !header.opcode.is_control() {
+                        s.decoder.reserve_payload(header.payload_len)
+                    }
+                }
+                // Continue loop immediately: zero-length frames finish on the next step without
+                // waiting for additional input bytes.
+                continue
+            }
+            .FrameReady { consumed, frame } => {
+                pos = pos + consumed
+                // While Closing, only a peer Close finishes the handshake; ignore everything else.
+                if s.state == .Closing {
+                    if frame.opcode == .Close {
+                        let (code, reason) = match parse_close_payload(frame.payload.view_of()) {
+                            .Ok(pair) => pair,
+                            .Err(_) => (CLOSE_PROTOCOL_ERROR, ""),
+                        }
+                        s.state = .Closed
+                        s.clear_buffers()
+                        s.clear_awaiting()
+                        events.push(.Close { code, reason })
+                        break
+                    }
+                    continue
+                }
+
+                match frame.opcode {
+                    .Ping => {
+                        let pong_bytes = encode_pong(frame.payload.view_of())
+                        match pong_bytes {
+                            .Ok(raw) => outbound.push(move raw),
+                            .Err(_) => {}
+                        }
+                        events.push(.Ping { payload: move frame.payload })
+                    }
+                    .Pong => {
+                        s.awaiting_pong = false
+                        events.push(.Pong { payload: move frame.payload })
+                    }
+                    .Close => {
+                        match parse_close_payload(frame.payload.view_of()) {
+                            .Err(err) => {
+                                s.fail_protocol(.Frame { err }, mut events, mut outbound)
+                                return Outcome { events: move events, outbound: move outbound }
+                            }
+                            .Ok((code, reason)) => {
+                                outbound.push(encode_close_lossy(code, reason))
+                                s.state = .Closed
+                                s.clear_buffers()
+                                s.clear_awaiting()
+                                events.push(.Close { code, reason })
+                                break
+                            }
+                        }
+                    }
+                    .Text => {
+                        if frame.fin {
+                            let text_opt: Option<str> = try {
+                                .Some(std.bytes.Bytes.from_vec(move frame.payload).into_str()?)
+                            } catch {
+                                std.Malformed { .. } => .None,
+                            }
+                            let .Some(text) = move text_opt else {
+                                s.fail_protocol(.InvalidUtf8, mut events, mut outbound)
+                                return Outcome { events: move events, outbound: move outbound }
+                            }
+                            events.push(.Message { text })
+                        } else {
+                            s.frag_kind = .Text
+                            s.frag_buf.push_bytes(frame.payload.view_of())
+                        }
+                    }
+                    .Binary => {
+                        if frame.fin {
+                            events.push(.Binary { data: move frame.payload })
+                        } else {
+                            s.frag_kind = .Binary
+                            s.frag_buf.push_bytes(frame.payload.view_of())
+                        }
+                    }
+                    .Continuation => {
+                        s.frag_buf.push_bytes(frame.payload.view_of())
+                        if frame.fin {
+                            let kind = s.frag_kind
+                            s.frag_kind = .None
+                            let raw = std.mem.replace(mut s.frag_buf, std.bytes.Bytes.new())
+                            match kind {
+                                .Text => {
+                                    let text_opt: Option<str> = try {
+                                        .Some(raw.into_str()?)
+                                    } catch {
+                                        std.Malformed { .. } => .None,
+                                    }
+                                    let .Some(text) = move text_opt else {
+                                        s.fail_protocol(.InvalidUtf8, mut events, mut outbound)
+                                        return Outcome { events: move events, outbound: move outbound }
+                                    }
+                                    events.push(.Message { text })
+                                }
+                                .Binary => {
+                                    events.push(.Binary { data: raw.into_vec() })
+                                }
+                                .None => {
+                                    s.fail_protocol(.UnexpectedContinuation, mut events, mut outbound)
+                                    return Outcome { events: move events, outbound: move outbound }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Outcome { events: move events, outbound: move outbound }
+}

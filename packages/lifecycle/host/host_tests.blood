@@ -1,0 +1,1198 @@
+/// Pure unit tests for `packages/lifecycle/host`.
+///
+/// Mirrors the pure test cases from:
+/// - `crates/zerodeck-updater/tests/bootstrap.rs`
+/// - `crates/zerodeck-updater/tests/plugin_adoption.rs`
+/// - `crates/zerodeck-updater/src/{host,install_manifest,user_integration,plugin_adoption,uninstall,boot}.rs`
+/// - §6.4 full-host installation ordering and `on_failure` invariants reusing `journal`.
+namespace host
+
+fn hex64(ch: str) -> str {
+    let out = ""
+    for _ in 0u64..64u64 {
+        out.push(ch)
+    }
+    out
+}
+
+fn sample_asset(name: str, size: u64) -> InstallAsset {
+    InstallAsset { name: name.clone(), digest: hex64("a"), size }
+}
+
+fn sample_manifest() -> InstallManifest {
+    InstallManifest {
+        schema: INSTALL_MANIFEST_SCHEMA,
+        channel: "stable",
+        sequence: 10u64,
+        expires: 4000000000u64,
+        version: "0.1.4",
+        build_id: "v0.1.4-deadbeef",
+        tag: "v0.1.4",
+        manual: sample_asset("zerodeck-v0.1.4-linux-x86_64.tar.gz", 10u64),
+        managed: sample_asset("zerodeck-v0.1.4-linux-x86_64.managed.tar.gz", 20u64),
+    }
+}
+
+fn sample_exact_descriptor() -> ExactInstallDescriptor {
+    ExactInstallDescriptor {
+        schema: EXACT_INSTALL_DESCRIPTOR_SCHEMA,
+        tag: "v0.1.7",
+        version: "0.1.7",
+        build_id: "v0.1.7-deadbeef",
+        source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expires: 4000000000u64,
+        sequence: 10u64,
+        manual: sample_asset("zerodeck-v0.1.7-linux-x86_64.tar.gz", 10u64),
+        managed: sample_asset("zerodeck-v0.1.7-linux-x86_64.managed.tar.gz", 20u64),
+        installer: sample_asset("zerodeck-install-linux-x86_64", 5u64),
+        launcher: sample_asset("ZeroDeck-Install.desktop", 5u64),
+        helper: sample_asset("zerodeck-install-linux-x86_64", 5u64),
+    }
+}
+
+fn sample_identity(ver: str, build: str) -> ReleaseIdentity {
+    ReleaseIdentity { version: ver.clone(), build_id: build.clone() }
+}
+
+fn sample_work_dir() -> WorkDirFact {
+    WorkDirFact {
+        path: "/tmp/zerodeck-host-0001",
+        mode: PRIVATE_WORK_DIR_MODE,
+        is_symlink: false,
+        owner_uid: 0u32,
+        free_bytes: 1024u64 * 1024u64 * 1024u64,
+    }
+}
+
+fn sample_manual_archive() -> ArchiveFact {
+    ArchiveFact {
+        path: "/var/tmp/manual.tar.gz",
+        is_symlink: false,
+        archive_bytes: 1024u64,
+        extracted_bytes: 4096u64,
+        sha256_actual: hex64("1"),
+        sha256_expected: hex64("1"),
+        identity: .Some(sample_identity("0.2.0", "build-a")),
+        has_trusted_root: true,
+        has_required_bins: true,
+        has_units: true,
+        has_unsafe_entry: false,
+        has_duplicate_entry: false,
+        single_wrapper_dir: true,
+        entry_count: 10u64,
+        max_depth: 3u64,
+        max_entry_bytes: 2048u64,
+    }
+}
+
+fn sample_managed_archive() -> ArchiveFact {
+    ArchiveFact {
+        path: "/var/tmp/managed.tar.gz",
+        is_symlink: false,
+        archive_bytes: 2048u64,
+        extracted_bytes: 8192u64,
+        sha256_actual: hex64("2"),
+        sha256_expected: hex64("2"),
+        identity: .Some(sample_identity("0.2.0", "build-a")),
+        has_trusted_root: false,
+        has_required_bins: false,
+        has_units: false,
+        has_unsafe_entry: false,
+        has_duplicate_entry: false,
+        single_wrapper_dir: false,
+        entry_count: 20u64,
+        max_depth: 4u64,
+        max_entry_bytes: 4096u64,
+    }
+}
+
+fn sample_disk_state() -> DiskState {
+    DiskState {
+        root_exists: true,
+        root_free_bytes: 1024u64 * 1024u64 * 1024u64,
+        has_current: false,
+        has_controller_bin: false,
+        destination_exists: false,
+        destination_is_dir: false,
+        destination_is_symlink: false,
+        destination_identity: .None,
+        destination_integrity_ok: true,
+        managed_bytes: 8192u64,
+        existing_bytes: 0u64,
+        manual_bytes: 4096u64,
+        journal_existing_bytes: 1024u64,
+        has_pending_activation: false,
+        has_pending_apply_request: false,
+        has_committed_journal: false,
+        has_active_mutating_journal: false,
+        current_generation: .None,
+        confirmed_generation: .None,
+        rollback_target: .None,
+        previous_generation_valid: true,
+    }
+}
+
+fn inactive_service() -> ServiceState {
+    ServiceState {
+        zerodeck_active: false,
+        zerodeck_enabled: false,
+        recovery_enabled: false,
+        check_timer_enabled: false,
+    }
+}
+
+fn sample_install_request() -> HostInstallRequest {
+    HostInstallRequest {
+        manual: sample_manual_archive(),
+        managed: sample_managed_archive(),
+        work_dir: sample_work_dir(),
+        expected_version: .Some("0.2.0"),
+        expected_build_id: .Some("build-a"),
+        expected_generation: .None,
+        generation_id: hex64("2"),
+        convert: false,
+        check_only: false,
+        replace: false,
+        start_service: true,
+        disk: sample_disk_state(),
+        service_before: inactive_service(),
+        now_ns: 1700000000000000000u64,
+    }
+}
+
+fn make_journal(phase: journal.Phase) -> Option<journal.Journal> {
+    let id = try {
+        std.Uuid.parse("00000000-0000-4000-8000-000000000001")?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(journal.Journal {
+        id,
+        schema: journal.JOURNAL_SCHEMA,
+        entries: Vec.new<journal.Entry>(),
+        backups: Vec.new<journal.BackupRef>(),
+        phase,
+        created_at: 1700000001u64,
+    })
+}
+
+fn sample_adoption_facts() -> AdoptionFacts {
+    AdoptionFacts {
+        euid: 0u32,
+        service_active: false,
+        plugin_root: "/var/lib/zerodeck",
+        plugin_root_canonical: "/var/lib/zerodeck",
+        plugin_root_is_symlink: false,
+        plugin_root_is_dir: true,
+        plugin_root_uid: 0u32,
+        plugin_root_mode: 493u32, // 0o755
+        ancestors_secure: true,
+        loader_root_canonical: .Some("/var/lib/zerodeck-loader"),
+        plugins_dir_exists: true,
+        plugins_dir_is_symlink: false,
+        plugins_dir_is_dir: true,
+        directory: "example",
+        expected_name: "Example",
+        archive_path: "/var/lib/zerodeck/plugin.zip",
+        archive_is_regular: true,
+        archive_bytes: 4096u64,
+        archive_sha256_actual: hex64("c"),
+        archive_sha256_expected: hex64("c"),
+        archive_manifest_name: .Some("Example"),
+        archive_has_unsafe_entry: false,
+        archive_has_remote_binary: false,
+        previous_backups: Vec.new<str>(),
+        stale_staging: Vec.new<str>(),
+        target_exists: false,
+        target_manifest_name: .None,
+    }
+}
+
+fn sample_uninstall_request() -> UninstallRequest {
+    UninstallRequest {
+        euid: 0u32,
+        root: "/var/lib/zerodeck",
+        retain_requested: .None,
+        retain_exists: false,
+        systemd_dir: "/etc/systemd/system",
+        config_dir: "/etc/zerodeck",
+        keep_list: "/etc/atomic-update.conf.d/zerodeck.conf",
+        homebrew: "/home/deck/homebrew",
+        root_exists: true,
+        root_is_symlink: false,
+        is_managed_root: true,
+        has_pending_activation: false,
+        has_pending_apply_request: false,
+        has_units: true,
+        has_config: true,
+        has_keep_list: true,
+        has_polkit_policy: true,
+        sidecar_exists: false,
+        sidecar_intent: .None,
+        sidecar_retain_exists: false,
+        apply_service_active: false,
+        zerodeck_service_active: false,
+        elapsed_apply_wait_ns: 0u64,
+        confirmed_yes: true,
+        is_tty: false,
+        user_answer: .None,
+        now_secs: 1700000000u64,
+    }
+}
+
+// === install_tx tests ===
+
+test "host install happy path validates pair and enforces section 6.4 stage order" {
+    let req = sample_install_request()
+    let .Ok(plan) = validate_host_install(req) else {
+        assert false
+        return
+    }
+    assert plan.identity == sample_identity("0.2.0", "build-a")
+    assert !plan.check_only
+    assert plan.stages.len() == 11u64
+    // Journal before first protected mutation.
+    assert InstallStage.rank(.JournalPrepared) < InstallStage.rank(.GenerationStaged)
+    assert InstallStage.rank(.JournalPrepared) < InstallStage.rank(.FilesInstalled)
+    // Prepared `current` reference BEFORE stopping/reloading service (`ConditionPathExists`).
+    assert InstallStage.rank(.FilesInstalled) < InstallStage.rank(.ReferencePrepared)
+    assert InstallStage.rank(.ReferencePrepared) < InstallStage.rank(.ServiceReloaded)
+    assert InstallStage.rank(.ServiceReloaded) < InstallStage.rank(.ReadinessVerified)
+    assert InstallStage.rank(.ReadinessVerified) < InstallStage.rank(.StateRecorded)
+    assert InstallStage.rank(.StateRecorded) < InstallStage.rank(.JournalCommitting)
+    assert InstallStage.rank(.JournalCommitting) < InstallStage.rank(.Committed)
+    assert InstallStage.rank(.Committed) < InstallStage.rank(.CleanedUp)
+    assert is_stage_before_first_mutation(.Validating)
+    assert is_stage_before_first_mutation(.JournalPrepared)
+    assert !is_stage_before_first_mutation(.GenerationStaged)
+    assert !is_stage_committed(.JournalCommitting)
+    assert is_stage_committed(.Committed)
+    assert is_stage_committed(.CleanedUp)
+}
+
+test "host install rejects unsafe work dir, space shortage, digest mismatch, and identity skew" {
+    // Non-private work dir (0755 instead of 0700).
+    let r1 = sample_install_request()
+    r1.work_dir.mode = 493u32
+    assert validate_host_install(r1) == .Err(.WorkDirNotPrivate)
+
+    // Symlinked work dir.
+    let r2 = sample_install_request()
+    r2.work_dir.is_symlink = true
+    assert validate_host_install(r2) == .Err(.WorkDirSymlink)
+
+    // Non-root work dir owner.
+    let r3 = sample_install_request()
+    r3.work_dir.owner_uid = 1000u32
+    assert validate_host_install(r3) == .Err(.WorkDirWrongOwner { uid: 1000u32 })
+
+    // Not enough temp space.
+    let r4 = sample_install_request()
+    r4.work_dir.free_bytes = 1024u64
+    match validate_host_install(r4) {
+        .Err(.InsufficientTempSpace { .. }) => {}
+        _ => assert false,
+    }
+
+    // Not enough root space.
+    let r5 = sample_install_request()
+    r5.disk.root_free_bytes = 1024u64
+    match validate_host_install(r5) {
+        .Err(.InsufficientRootSpace { .. }) => {}
+        _ => assert false,
+    }
+
+    // Digest mismatch.
+    let r6 = sample_install_request()
+    r6.manual.sha256_actual = hex64("9")
+    assert validate_host_install(r6) == .Err(.DigestMismatch { label: "manual" })
+
+    // Mixed manual/managed identities (`host.rs:967-976`).
+    let r7 = sample_install_request()
+    r7.managed.identity = .Some(sample_identity("0.2.0", "build-b"))
+    assert validate_host_install(r7) == .Err(.IdentityPairMismatch)
+
+    // Expected descriptor version mismatch (`host.rs:978-984`).
+    let r8 = sample_install_request()
+    r8.expected_version = .Some("0.3.0")
+    match validate_host_install(r8) {
+        .Err(.ExpectedVersionMismatch { .. }) => {}
+        _ => assert false,
+    }
+
+    // Expected descriptor build mismatch (`host.rs:986-992`).
+    let r9 = sample_install_request()
+    r9.expected_build_id = .Some("build-z")
+    match validate_host_install(r9) {
+        .Err(.ExpectedBuildMismatch { .. }) => {}
+        _ => assert false,
+    }
+
+    // Existing installation without --convert.
+    let r10 = sample_install_request()
+    r10.disk.has_current = true
+    assert validate_host_install(r10) == .Err(.ExistingInstallRequiresConvert)
+
+    // Root space plan matches `host.rs:1244-1260`.
+    assert required_root_bytes(100u64, 0u64, false, false) == 100u64
+    assert required_root_bytes(100u64, 0u64, false, true) == 100u64
+    assert required_root_bytes(100u64, 80u64, true, false) == 0u64
+    assert required_root_bytes(100u64, 80u64, true, true) == 260u64
+}
+
+test "on_failure restores before commit marker, preserves after commit, and fails closed on ambiguity" {
+    let before = ServiceState {
+        zerodeck_active: true,
+        zerodeck_enabled: false,
+        recovery_enabled: true,
+        check_timer_enabled: false,
+    }
+    let after = ServiceState {
+        zerodeck_active: true,
+        zerodeck_enabled: true,
+        recovery_enabled: true,
+        check_timer_enabled: true,
+    }
+    let j_prep_opt = make_journal(.Prepared)
+    let j_conf_opt = make_journal(.Confirmed)
+    let .Some(j_prep) = j_prep_opt else { assert false; return }
+    let .Some(j_conf) = j_conf_opt else { assert false; return }
+    let matching_marker = "00000000-0000-4000-8000-000000000001\n"
+    let other_marker = "00000000-0000-4000-8000-000000000099"
+
+    // Failure during validation never mutates.
+    assert on_failure(.Validating, .None, .None, before, after, false) == .RefuseNoMutation
+
+    // Failure at every uncommitted stage without marker restores consistent set.
+    let stages = install_stage_order()
+    for stage in stages {
+        if stage == .Validating || is_stage_committed(stage) {
+            continue
+        }
+        let act = on_failure(stage, .Some(j_prep.clone()), .None, before, after, false)
+        match act {
+            .RestoreConsistentSet {
+                journal_action,
+                stop_service,
+                disable_zerodeck,
+                disable_recovery,
+                disable_check_timer,
+                reload_daemon,
+                restart_previous,
+            } => {
+                assert journal_action == .RestoreBackups
+                assert stop_service
+                assert disable_zerodeck
+                assert !disable_recovery
+                assert disable_check_timer
+                assert reload_daemon
+                assert restart_previous
+            }
+            _ => assert false,
+        }
+    }
+
+    // Interrupted with a different transaction marker still restores backups.
+    match on_failure(.ReadinessVerified, .Some(j_prep.clone()), .Some(other_marker), before, after, false) {
+        .RestoreConsistentSet { journal_action: .RestoreBackups, .. } => {}
+        _ => assert false,
+    }
+
+    // Interrupted AFTER commit marker (even if cleanup failed) preserves the new state!
+    match on_failure(.CleanedUp, .Some(j_prep.clone()), .Some(matching_marker), before, after, true) {
+        .PreserveNewState { journal_action: .CleanupOnly, cleanup_warning: true } => {}
+        _ => assert false,
+    }
+
+    // Confirmed journal preserves new state even without marker.
+    match on_failure(.CleanedUp, .Some(j_conf), .None, before, after, true) {
+        .PreserveNewState { journal_action: .CleanupOnly, cleanup_warning: true } => {}
+        _ => assert false,
+    }
+
+    // Ambiguous/non-canonical marker fails closed (touches nothing).
+    assert on_failure(.JournalCommitting, .Some(j_prep), .Some("00000000-0000-4000-8000-00000000000A"), before, after, false) == .FailClosedAmbiguous
+}
+
+test "journal_paths_for never includes state/trust.json and covers units and polkit" {
+    let paths = journal_paths_for(
+        "/var/lib/zerodeck",
+        "/opt/zerodeck",
+        "/etc/systemd/system",
+        "/etc/zerodeck",
+        "/etc/atomic-update.conf.d",
+        "/var/lib/zerodeck/generations/${hex64("2")}",
+        false,
+    )
+    assert str_vec_contains(paths, "/var/lib/zerodeck/state/update.json")
+    assert str_vec_contains(paths, "/var/lib/zerodeck/current")
+    assert str_vec_contains(paths, "/etc/systemd/system/zerodeck.service")
+    assert str_vec_contains(paths, "/etc/polkit-1/actions/com.zerodeck.admin.policy")
+    assert str_vec_contains(paths, "/var/lib/zerodeck/bin/zerodeckctl")
+    assert !str_vec_contains(paths, "/var/lib/zerodeck/state/trust.json")
+    for p in paths {
+        assert !is_forbidden_host_path(p)
+    }
+}
+
+test "readiness verification requires full identity match, python host, new invocation, frontend, and ping" {
+    let expected = sample_identity("0.2.0", "build-a")
+    let ok = ReadinessFact {
+        ready: true,
+        version: "0.2.0",
+        build_id: "build-a",
+        python_host_ready: true,
+        invocation_changed: true,
+        frontend_ok: true,
+        ping_ok: true,
+    }
+    assert verify_readiness_fact(expected, ok).is_ok()
+
+    let bad_inv = ok.clone()
+    bad_inv.invocation_changed = false
+    match verify_readiness_fact(expected, bad_inv) {
+        .Err(.ReadinessFailed) => {}
+        _ => assert false,
+    }
+
+    let bad_py = ok.clone()
+    bad_py.python_host_ready = false
+    match verify_readiness_fact(expected, bad_py) {
+        .Err(.ReadinessFailed) => {}
+        _ => assert false,
+    }
+
+    let bad_build = ok.clone()
+    bad_build.build_id = "build-old"
+    match verify_readiness_fact(expected, bad_build) {
+        .Err(.ReadinessFailed) => {}
+        _ => assert false,
+    }
+}
+
+// === bootstrap tests (mirrors tests/bootstrap.rs) ===
+
+test "bootstrap prepare/confirm lifecycle, idempotency, rollback retention, and refusals" {
+    let gen_a = hex64("a")
+    let gen_b = hex64("b")
+
+    // First install.
+    let first = decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_a.clone(),
+        generation_valid: true,
+        convert: false,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .None,
+        current_generation_valid: true,
+        confirmed_generation: .None,
+        confirmed_generation_valid: false,
+        existing_rollback_target: .None,
+    })
+    assert first == .Ok(BootstrapOutcome {
+        generation: gen_a.clone(),
+        previous: .None,
+        rollback_target: .None,
+        changed: true,
+        confirmed: false,
+    })
+
+    // Idempotent repeat when already confirmed.
+    let idem = decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_a.clone(),
+        generation_valid: true,
+        convert: false,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .Some(gen_a.clone()),
+        current_generation_valid: true,
+        confirmed_generation: .Some(gen_a.clone()),
+        confirmed_generation_valid: true,
+        existing_rollback_target: .None,
+    })
+    assert idem == .Ok(BootstrapOutcome {
+        generation: gen_a.clone(),
+        previous: .None,
+        rollback_target: .None,
+        changed: false,
+        confirmed: true,
+    })
+
+    // Replacement without convert is refused.
+    assert decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_b.clone(),
+        generation_valid: true,
+        convert: false,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .Some(gen_a.clone()),
+        current_generation_valid: true,
+        confirmed_generation: .Some(gen_a.clone()),
+        confirmed_generation_valid: true,
+        existing_rollback_target: .None,
+    }) == .Err(.ExistingInstallRequiresConvert)
+
+    // Replacement with convert retains previous as rollback target.
+    assert decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_b.clone(),
+        generation_valid: true,
+        convert: true,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .Some(gen_a.clone()),
+        current_generation_valid: true,
+        confirmed_generation: .Some(gen_a.clone()),
+        confirmed_generation_valid: true,
+        existing_rollback_target: .None,
+    }) == .Ok(BootstrapOutcome {
+        generation: gen_b.clone(),
+        previous: .Some(gen_a.clone()),
+        rollback_target: .Some(gen_a.clone()),
+        changed: true,
+        confirmed: false,
+    })
+
+    // Corrupt previous refuses conversion.
+    assert decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_b.clone(),
+        generation_valid: true,
+        convert: true,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .Some(gen_a.clone()),
+        current_generation_valid: false,
+        confirmed_generation: .Some(gen_a.clone()),
+        confirmed_generation_valid: false,
+        existing_rollback_target: .None,
+    }) == .Err(.CorruptPreviousGeneration)
+
+    // Pending activation and unconsumed apply request refuse bootstrap.
+    assert decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_b.clone(),
+        generation_valid: true,
+        convert: true,
+        check_only: false,
+        has_unconsumed_apply_request: false,
+        has_pending_activation: true,
+        has_committed_journal: false,
+        current_generation: .Some(gen_a.clone()),
+        current_generation_valid: true,
+        confirmed_generation: .Some(gen_a.clone()),
+        confirmed_generation_valid: true,
+        existing_rollback_target: .None,
+    }) == .Err(.PendingActivation)
+
+    assert decide_bootstrap_prepare(BootstrapPrepareInput {
+        generation_id: gen_a.clone(),
+        generation_valid: true,
+        convert: false,
+        check_only: false,
+        has_unconsumed_apply_request: true,
+        has_pending_activation: false,
+        has_committed_journal: false,
+        current_generation: .None,
+        current_generation_valid: true,
+        confirmed_generation: .None,
+        confirmed_generation_valid: false,
+        existing_rollback_target: .None,
+    }) == .Err(.PendingApplyRequest)
+
+    // Confirm refuses unconfirmed current without pending tx.
+    assert decide_bootstrap_confirm(BootstrapConfirmInput {
+        current_generation: .Some(gen_a.clone()),
+        confirmed_generation: .None,
+        pending_candidate: .None,
+        pending_previous: .None,
+        pending_phase: .None,
+        rollback_target: .None,
+    }) == .Err(.PendingActivation)
+
+    // Confirm refuses Prepared (non-Switched) phase.
+    assert decide_bootstrap_confirm(BootstrapConfirmInput {
+        current_generation: .Some(gen_b.clone()),
+        confirmed_generation: .Some(gen_a.clone()),
+        pending_candidate: .Some(gen_b.clone()),
+        pending_previous: .Some(gen_a.clone()),
+        pending_phase: .Some(.Prepared),
+        rollback_target: .Some(gen_a.clone()),
+    }) == .Err(.PendingActivation)
+
+    // Confirm succeeds in Switched phase and preserves rollback target.
+    assert decide_bootstrap_confirm(BootstrapConfirmInput {
+        current_generation: .Some(gen_b.clone()),
+        confirmed_generation: .Some(gen_a.clone()),
+        pending_candidate: .Some(gen_b.clone()),
+        pending_previous: .Some(gen_a.clone()),
+        pending_phase: .Some(.Switched),
+        rollback_target: .Some(gen_a.clone()),
+    }) == .Ok(BootstrapOutcome {
+        generation: gen_b,
+        previous: .Some(gen_a.clone()),
+        rollback_target: .Some(gen_a),
+        changed: true,
+        confirmed: true,
+    })
+}
+
+// === install_manifest tests ===
+
+test "install manifest validates signature, expiry, channel, sequence, assets, and disk plan" {
+    let m = sample_manifest()
+    let .Ok(plan) = plan_install(m.clone(), .Some("0.1.3"), 1000000000u64, .Some(1u64), 1700000000u64) else {
+        assert false
+        return
+    }
+    assert plan.download_bytes == 30u64
+    assert plan.required_disk_bytes == 30u64 + INSTALL_OVERHEAD_BYTES
+
+    // Untrusted signature rejected before inspecting fields.
+    assert validate_install_manifest(m.clone(), 100u64, false, .Stable, 1700000000u64, .Some(1u64)) == .Err(.UntrustedSignature)
+    // Oversized document rejected.
+    match validate_install_manifest(m.clone(), MAX_INSTALL_MANIFEST_BYTES + 1u64, true, .Stable, 1700000000u64, .Some(1u64)) {
+        .Err(.OversizedDocument { .. }) => {}
+        _ => assert false,
+    }
+    // Expired, channel mismatch, sequence below floor.
+    let exp = m.clone()
+    exp.expires = 100u64
+    assert validate_install_manifest(exp, 10u64, true, .Stable, 1700000000u64, .None).is_err()
+    assert validate_install_manifest(m.clone(), 10u64, true, .Beta, 1700000000u64, .None).is_err()
+    assert validate_install_manifest(m.clone(), 10u64, true, .Stable, 1700000000u64, .Some(11u64)).is_err()
+
+    // Unsafe asset names and uppercase digest rejected.
+    let bad_asset = m.clone()
+    bad_asset.manual.name = "../escape.tar.gz"
+    assert validate_install_manifest(bad_asset, 10u64, true, .Stable, 1700000000u64, .None).is_err()
+    let bad_digest = m.clone()
+    bad_digest.managed.digest = hex64("A")
+    assert validate_install_manifest(bad_digest, 10u64, true, .Stable, 1700000000u64, .None).is_err()
+
+    // Downgrade rejected, insufficient space rejected.
+    match plan_install(m.clone(), .Some("0.1.5"), 1000000000u64, .None, 1700000000u64) {
+        .Err(.DowngradeRejected { .. }) => {}
+        _ => assert false,
+    }
+    match plan_install(m, .None, 10u64, .None, 1700000000u64) {
+        .Err(.InsufficientDiskSpace { .. }) => {}
+        _ => assert false,
+    }
+
+    // Exact release descriptor rejects wrong tag and supports explicit allow_downgrade.
+    let desc = sample_exact_descriptor()
+    match validate_exact_descriptor(desc.clone(), 10u64, true, .Some("v0.1.8"), 1700000000u64, .Some(1u64)) {
+        .Err(.RequestedTagMismatch { .. }) => {}
+        _ => assert false,
+    }
+    assert plan_exact_install(desc.clone(), .Some("0.2.0"), 1000000000u64, 1700000000u64, .Some(1u64), false).is_err()
+    assert plan_exact_install(desc, .Some("0.2.0"), 1000000000u64, 1700000000u64, .Some(1u64), true).is_ok()
+}
+
+test "installed file manifest preserves foreign, user-data, modified, symlink, and trust files" {
+    let managed = InstalledFileEntry {
+        path: "/etc/systemd/system/zerodeck.service",
+        owner_uid: 0u32,
+        owner_gid: 0u32,
+        sha256: hex64("b"),
+        mode: 420u32,
+        origin: .Managed,
+    }
+    let matching_fact = FileFact {
+        path: "/etc/systemd/system/zerodeck.service",
+        exists: true,
+        owner_uid: 0u32,
+        owner_gid: 0u32,
+        sha256: hex64("b"),
+        mode: 420u32,
+        is_symlink: false,
+        is_dir: false,
+    }
+    assert validate_installed_file(managed.clone(), matching_fact.clone()) == .Match
+    assert decide_file_removal(.Some(managed.clone()), matching_fact.clone()) == .Remove
+
+    // Modified owner / mode / hash are preserved.
+    let bad_owner = matching_fact.clone()
+    bad_owner.owner_uid = 1000u32
+    assert validate_installed_file(managed.clone(), bad_owner.clone()) == .OwnerMismatch
+    assert decide_file_removal(.Some(managed.clone()), bad_owner) == .PreserveModified
+
+    let bad_mode = matching_fact.clone()
+    bad_mode.mode = 493u32
+    assert validate_installed_file(managed.clone(), bad_mode.clone()) == .ModeMismatch
+    assert decide_file_removal(.Some(managed.clone()), bad_mode) == .PreserveModified
+
+    let bad_hash = matching_fact.clone()
+    bad_hash.sha256 = hex64("f")
+    assert validate_installed_file(managed.clone(), bad_hash.clone()) == .HashMismatch
+    assert decide_file_removal(.Some(managed.clone()), bad_hash) == .PreserveModified
+
+    // Foreign (untracked) file is NEVER removed.
+    let foreign = FileFact {
+        path: "/etc/systemd/system/custom-user.service",
+        exists: true,
+        owner_uid: 0u32,
+        owner_gid: 0u32,
+        sha256: hex64("c"),
+        mode: 420u32,
+        is_symlink: false,
+        is_dir: false,
+    }
+    assert decide_file_removal(.None, foreign.clone()) == .PreserveForeign
+
+    // Monotonic trust file is NEVER removed even if listed.
+    let trust_fact = FileFact {
+        path: "/var/lib/zerodeck/state/trust.json",
+        exists: true,
+        owner_uid: 0u32,
+        owner_gid: 0u32,
+        sha256: hex64("d"),
+        mode: 384u32,
+        is_symlink: false,
+        is_dir: false,
+    }
+    assert decide_file_removal(.None, trust_fact.clone()) == .PreserveForbidden
+
+    let entries = Vec.new<InstalledFileEntry>()
+    entries.push(managed)
+    let facts = Vec.new<FileFact>()
+    facts.push(matching_fact)
+    facts.push(foreign)
+    facts.push(trust_fact)
+    let removal = plan_manifest_removal(entries, facts)
+    assert removal.remove.len() == 1u64
+    assert removal.remove[0u64] == "/etc/systemd/system/zerodeck.service"
+    assert removal.preserved.len() == 2u64
+    assert str_vec_contains(removal.preserved, "/etc/systemd/system/custom-user.service")
+    assert str_vec_contains(removal.preserved, "/var/lib/zerodeck/state/trust.json")
+}
+
+// === user_integration tests ===
+
+test "user integration removes only proven created artifacts and preserves foreign/edited data" {
+    let home = "/home/deck"
+    let link_path = "/home/deck/.local/bin/zerodeck"
+    let ctl_target = "/opt/zerodeck/bin/zerodeckctl"
+    let bashrc = "/home/deck/.bashrc"
+    let desktop = "/home/deck/.local/share/applications/zerodeck-update.desktop"
+    let block_sha = hex64("e")
+    let desk_sha = hex64("f")
+
+    let rec = IntegrationRecord {
+        schema: 2u32,
+        user: "deck",
+        home: home.clone(),
+        links: {
+            let l = Vec.new<RecordedLink>()
+            l.push(RecordedLink { path: link_path.clone(), target: ctl_target.clone(), created: true })
+            l
+        },
+        shell_files: {
+            let s = Vec.new<RecordedFile>()
+            s.push(RecordedFile { path: bashrc.clone(), sha256: block_sha.clone(), created: true })
+            s
+        },
+        desktop_entries: {
+            let d = Vec.new<RecordedFile>()
+            d.push(RecordedFile { path: desktop.clone(), sha256: desk_sha.clone(), created: true })
+            d
+        },
+    }
+
+    let link_facts = Vec.new<LinkFact>()
+    link_facts.push(LinkFact {
+        path: link_path.clone(),
+        exists: true,
+        is_symlink: true,
+        parent_within_home: true,
+        actual_target: ctl_target.clone(),
+    })
+    let file_facts = Vec.new<IntegrationFileFact>()
+    file_facts.push(IntegrationFileFact {
+        path: bashrc.clone(),
+        exists: true,
+        is_regular: true,
+        is_symlink: false,
+        parent_within_home: true,
+        size: 120u64,
+        has_complete_block: true,
+        block_sha256: block_sha.clone(),
+        full_sha256: block_sha.clone(),
+        ends_with_newline: true,
+        has_begin_marker: true,
+        has_end_marker: true,
+    })
+    file_facts.push(IntegrationFileFact {
+        path: desktop.clone(),
+        exists: true,
+        is_regular: true,
+        is_symlink: false,
+        parent_within_home: true,
+        size: 64u64,
+        has_complete_block: false,
+        block_sha256: "",
+        full_sha256: desk_sha.clone(),
+        ends_with_newline: true,
+        has_begin_marker: false,
+        has_end_marker: false,
+    })
+
+    let plan = plan_user_integration(home.clone(), .Valid { record: rec }, link_facts, file_facts.clone(), .None)
+    assert plan.remove_links.len() == 1u64
+    assert plan.remove_shell_files.len() == 1u64
+    assert plan.remove_desktop_entries.len() == 1u64
+    assert plan.preserved.is_empty()
+    assert plan.rewrite_record
+    assert decide_record_after_cleanup(true, 0u64, 0u64, 0u64, 0u64) == .Delete
+
+    // Pre-existing (created == false) and edited block are preserved, record kept.
+    let edited_facts = Vec.new<IntegrationFileFact>()
+    edited_facts.push(IntegrationFileFact {
+        path: bashrc.clone(),
+        exists: true,
+        is_regular: true,
+        is_symlink: false,
+        parent_within_home: true,
+        size: 120u64,
+        has_complete_block: true,
+        block_sha256: hex64("9"),
+        full_sha256: hex64("9"),
+        ends_with_newline: true,
+        has_begin_marker: true,
+        has_end_marker: true,
+    })
+    let preserve_rec = IntegrationRecord {
+        schema: 2u32,
+        user: "deck",
+        home: home.clone(),
+        links: {
+            let l = Vec.new<RecordedLink>()
+            l.push(RecordedLink { path: link_path.clone(), target: ctl_target.clone(), created: false })
+            l
+        },
+        shell_files: {
+            let s = Vec.new<RecordedFile>()
+            s.push(RecordedFile { path: bashrc.clone(), sha256: block_sha.clone(), created: true })
+            s
+        },
+        desktop_entries: Vec.new<RecordedFile>(),
+    }
+    let preserve_plan = plan_user_integration(home.clone(), .Valid { record: preserve_rec }, Vec.new<LinkFact>(), edited_facts, .None)
+    assert preserve_plan.remove_links.is_empty()
+    assert preserve_plan.remove_shell_files.is_empty()
+    assert preserve_plan.preserved.len() == 2u64
+    assert decide_record_after_cleanup(true, 1u64, 1u64, 0u64, 2u64) == .Rewrite
+
+    // Invalid and unsupported schemas NEVER fall back to legacy `.profile` cleanup.
+    let profile_path = "/home/deck/.profile"
+    let prof_sha = hex64("3")
+    let legacy_facts = Vec.new<IntegrationFileFact>()
+    legacy_facts.push(IntegrationFileFact {
+        path: profile_path.clone(),
+        exists: true,
+        is_regular: true,
+        is_symlink: false,
+        parent_within_home: true,
+        size: 80u64,
+        has_complete_block: true,
+        block_sha256: prof_sha.clone(),
+        full_sha256: prof_sha.clone(),
+        ends_with_newline: true,
+        has_begin_marker: true,
+        has_end_marker: true,
+    })
+    let invalid_plan = plan_user_integration(
+        home.clone(),
+        .Invalid { reason: "broken" },
+        Vec.new<LinkFact>(),
+        legacy_facts.clone(),
+        .Some(prof_sha.clone()),
+    )
+    assert invalid_plan.remove_shell_files.is_empty()
+    assert !invalid_plan.rewrite_record
+    assert decide_record_after_cleanup(false, 0u64, 0u64, 0u64, 1u64) == .PreserveUntouched
+
+    // Missing record removes ONLY exact legacy `.profile` block.
+    let missing_plan = plan_user_integration(
+        home.clone(),
+        .Missing,
+        Vec.new<LinkFact>(),
+        legacy_facts,
+        .Some(prof_sha.clone()),
+    )
+    assert missing_plan.remove_shell_files.len() == 1u64
+    assert missing_plan.remove_shell_files[0u64].path == profile_path
+
+    // Fish shell is refused by `can_integrate_shell`.
+    let clean_rc = IntegrationFileFact {
+        path: "/home/deck/.bashrc",
+        exists: true,
+        is_regular: true,
+        is_symlink: false,
+        parent_within_home: true,
+        size: 20u64,
+        has_complete_block: false,
+        block_sha256: "",
+        full_sha256: hex64("4"),
+        ends_with_newline: true,
+        has_begin_marker: false,
+        has_end_marker: false,
+    }
+    assert can_integrate_shell("bash", home, clean_rc.clone(), .Missing)
+    assert !can_integrate_shell("fish", home, clean_rc, .Missing)
+}
+
+// === adoption tests (mirrors plugin_adoption.rs & tests/plugin_adoption.rs) ===
+
+test "adoption handles fresh adopt, replace, foreign leave-intact, wrong owner, and crash reconcile" {
+    // Plain directory validation.
+    assert validate_adoption_directory("Example").is_ok()
+    assert validate_adoption_directory("").is_err()
+    assert validate_adoption_directory("..").is_err()
+    assert validate_adoption_directory(".").is_err()
+    assert validate_adoption_directory("a/b").is_err()
+    assert validate_adoption_directory("/abs").is_err()
+
+    // Case-insensitive constant-time digest comparison.
+    assert sha256_matches_ci(hex64("a"), hex64("A"))
+    assert !sha256_matches_ci(hex64("a"), hex64("b"))
+    assert !sha256_matches_ci(hex64("a"), "abc")
+
+    // Fresh adopt.
+    match decide_adoption(sample_adoption_facts()) {
+        .Adopt { directory, name, .. } => {
+            assert directory == "example"
+            assert name == "Example"
+        }
+        _ => assert false,
+    }
+
+    // Wrong owner refuses adoption.
+    let bad_owner = sample_adoption_facts()
+    bad_owner.plugin_root_uid = 1000u32
+    assert decide_adoption(bad_owner) == .Refuse { reason: .RootWrongOwner { uid: 1000u32 } }
+
+    // Non-root caller, active service, inside loader generations refused.
+    let non_root = sample_adoption_facts()
+    non_root.euid = 1000u32
+    assert decide_adoption(non_root) == .Refuse { reason: .NotRoot }
+
+    let active = sample_adoption_facts()
+    active.service_active = true
+    assert decide_adoption(active) == .Refuse { reason: .ServiceActive }
+
+    let in_loader = sample_adoption_facts()
+    in_loader.plugin_root_canonical = "/var/lib/zerodeck-loader/generations"
+    assert decide_adoption(in_loader) == .Refuse { reason: .RootInsideLoaderGenerations }
+
+    // Group/world-writable root refused.
+    let writable = sample_adoption_facts()
+    writable.plugin_root_mode = 511u32 // 0o777
+    assert decide_adoption(writable) == .Refuse { reason: .RootWritableByGroupOrWorld { mode: 511u32 } }
+
+    // Target owned by another plugin is left intact (never overwritten).
+    let foreign_plugin = sample_adoption_facts()
+    foreign_plugin.target_exists = true
+    foreign_plugin.target_manifest_name = .Some("OtherPlugin")
+    match decide_adoption(foreign_plugin) {
+        .LeaveIntact { directory, .. } => assert directory == "example",
+        _ => assert false,
+    }
+
+    // Interrupted replacement with single previous backup reconciles and replaces.
+    let crash = sample_adoption_facts()
+    crash.target_exists = false
+    crash.previous_backups.push(".example.previous-crash")
+    crash.stale_staging.push(".example.extract-staging")
+    match decide_adoption(crash) {
+        .Replace { restore_backup, remove_staging, .. } => {
+            assert restore_backup == .Some(".example.previous-crash")
+            assert remove_staging.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    // Multiple interrupted backups refuse.
+    let multi = sample_adoption_facts()
+    multi.target_exists = false
+    multi.previous_backups.push(".example.previous-1")
+    multi.previous_backups.push(".example.previous-2")
+    assert decide_adoption(multi) == .Refuse { reason: .MultipleInterruptedReplacements }
+}
+
+// === uninstall tests (mirrors uninstall.rs & main.rs) ===
+
+test "uninstall requires confirmation with exit code 2, preserves homebrew, and enforces safety checks" {
+    // Missing confirmation without --yes / non-TTY returns exit code 2.
+    let unconfirmed = sample_uninstall_request()
+    unconfirmed.confirmed_yes = false
+    unconfirmed.is_tty = false
+    match decide_uninstall(unconfirmed) {
+        .NeedsConfirmation { exit_code, plan } => {
+            assert exit_code == EXIT_REQUIRES_CONFIRMATION
+            assert exit_code == 2i32
+            assert str_vec_contains(plan.preserved, "/home/deck/homebrew")
+        }
+        _ => assert false,
+    }
+
+    // Confirmed TTY "yes" executes in exact order.
+    let tty_yes = sample_uninstall_request()
+    tty_yes.confirmed_yes = false
+    tty_yes.is_tty = true
+    tty_yes.user_answer = .Some("yes\n")
+    match decide_uninstall(tty_yes) {
+        .Execute { exit_code, plan, steps } => {
+            assert exit_code == 0i32
+            assert steps.len() == 15u64
+            assert steps[0u64] == .CleanupUserIntegrationAsDesktopUser
+            assert steps[1u64] == .RemovePublicCommandLink
+            assert steps[2u64] == .WriteSidecarIntent
+            assert steps[12u64] == .DaemonReload
+            assert steps[13u64] == .MoveRootToRetain
+            assert steps[14u64] == .RemoveSidecarIntent
+            assert plan.units.len() == 6u64
+            assert str_vec_contains(plan.preserved, "/home/deck/homebrew")
+        }
+        _ => assert false,
+    }
+
+    // TTY "no" refuses with exit code 2.
+    let tty_no = sample_uninstall_request()
+    tty_no.confirmed_yes = false
+    tty_no.is_tty = true
+    tty_no.user_answer = .Some("no\n")
+    match decide_uninstall(tty_no) {
+        .NeedsConfirmation { exit_code, .. } => assert exit_code == 2i32,
+        _ => assert false,
+    }
+
+    // Overlap with homebrew is refused.
+    let overlap = sample_uninstall_request()
+    overlap.homebrew = "/var/lib/zerodeck/homebrew"
+    match decide_uninstall(overlap) {
+        .Refuse { exit_code: 1i32, reason: .OverlapWithHomebrew { .. } } => {}
+        _ => assert false,
+    }
+
+    // Pending activation / apply request refused.
+    let pending = sample_uninstall_request()
+    pending.has_pending_apply_request = true
+    assert decide_uninstall(pending) == .Refuse { exit_code: 1i32, reason: .PendingApplyRequest }
+
+    // Nothing managed remaining is a NoOp and clears stale sidecar.
+    let empty = sample_uninstall_request()
+    empty.root_exists = false
+    empty.has_units = false
+    empty.has_config = false
+    empty.has_keep_list = false
+    empty.has_polkit_policy = false
+    empty.sidecar_exists = true
+    assert decide_uninstall(empty) == .NoOp { exit_code: 0i32, clear_stale_sidecar: true }
+
+    // Active apply past wait deadline refuses.
+    let busy = sample_uninstall_request()
+    busy.apply_service_active = true
+    busy.elapsed_apply_wait_ns = UNINSTALL_APPLY_WAIT_NS
+    assert decide_uninstall(busy) == .Refuse { exit_code: 1i32, reason: .ApplyStillRunning }
+
+    // Resume after root was moved reuses sidecar retain path.
+    let resumed = sample_uninstall_request()
+    resumed.root_exists = false
+    resumed.sidecar_exists = true
+    resumed.sidecar_intent = .Some(UninstallIntent {
+        schema: 1u32,
+        root: "/var/lib/zerodeck",
+        retain: .Some("/var/lib/zerodeck.removed-123"),
+        created_at: 123u64,
+    })
+    match decide_uninstall(resumed) {
+        .Execute { plan, .. } => assert plan.retain == .Some("/var/lib/zerodeck.removed-123"),
+        _ => assert false,
+    }
+}
+
+// === boot tests (mirrors boot.rs) ===
+
+test "boot exec-current requires current kernel boot marker and valid generation" {
+    let gen = hex64("a")
+    let good_marker = encode_boot_marker("boot-current")
+
+    // Happy path.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current\n"),
+        marker_raw: .Some(good_marker.clone()),
+        generation: .Some(gen.clone()),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Start { boot_id: "boot-current", generation: gen.clone() }
+
+    // Marker from another boot refuses.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current"),
+        marker_raw: .Some(encode_boot_marker("boot-previous")),
+        generation: .Some(gen.clone()),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Refuse {
+        reason: .BootIdMismatch {
+            marker_boot_id: "boot-previous",
+            kernel_boot_id: "boot-current",
+        },
+    }
+
+    // Missing marker refuses.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current"),
+        marker_raw: .None,
+        generation: .Some(gen.clone()),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Refuse { reason: .MarkerMissing }
+
+    // Unreadable/missing boot_id on Linux fails closed.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .None,
+        marker_raw: .Some(good_marker.clone()),
+        generation: .Some(gen.clone()),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Refuse { reason: .BootIdUnavailable }
+
+    // Invalid generation or uncommitted tx refuses even when boot marker matches.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current"),
+        marker_raw: .Some(good_marker.clone()),
+        generation: .Some("not-a-sha256"),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Refuse { reason: .GenerationInvalid { reason: "invalid generation id" } }
+
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current"),
+        marker_raw: .Some(good_marker),
+        generation: .Some(gen),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: true,
+    }) == .Refuse { reason: .UncommittedTransaction }
+}

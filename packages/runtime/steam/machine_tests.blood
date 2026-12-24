@@ -113,7 +113,7 @@ test "context change starts a new attempt and rejects the old confirmation" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let first = drive_to_bootstrapping(mut m, now)
-    assert m.confirm(make_confirm(first.clone()), now) is .Ok(())
+    assert m.confirm(make_confirm(first), now) is .Ok(())
 
     let next_tabs = Vec.new<CdpTabDescriptor>()
     next_tabs.push(make_tab("ctx-2"))
@@ -351,7 +351,7 @@ test "heartbeat keeps an active context alive" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
-    assert m.confirm(make_confirm(att.clone()), now) is .Ok(())
+    assert m.confirm(make_confirm(att), now) is .Ok(())
 
     let hb_at = now + 20u64 * NS_S
     assert m.heartbeat(make_confirm(att), hb_at) is .Ok(())
@@ -420,7 +420,7 @@ test "duplicate incompatible reports are idempotent" {
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
     let first = make_report(att, .Incompatible, .Some("no bridge"))
-    assert m.report_bootstrap(first.clone(), now) is .Ok(())
+    assert m.report_bootstrap(first, now) is .Ok(())
     assert m.report_bootstrap(first, now + NS_S) is .Ok(())
     let st = m.status(now + NS_S)
     assert st.state == "incompatible"
@@ -432,7 +432,7 @@ test "late incompatible report cannot downgrade an active mount" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
-    assert m.confirm(make_confirm(att.clone()), now) is .Ok(())
+    assert m.confirm(make_confirm(att), now) is .Ok(())
     assert m.status(now).state == "active"
 
     assert m.report_bootstrap(make_report(att, .Incompatible, .Some("late")), now + NS_S) is .Ok(())
@@ -465,7 +465,7 @@ test "a new context clears the incompatible diagnosis immediately" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
-    assert m.report_bootstrap(make_report(att.clone(), .Incompatible, .Some("no bridge")), now) is .Ok(())
+    assert m.report_bootstrap(make_report(att, .Incompatible, .Some("no bridge")), now) is .Ok(())
 
     let same_tabs = Vec.new<CdpTabDescriptor>()
     same_tabs.push(make_tab("ctx-1"))
@@ -557,7 +557,7 @@ test "closing the qam is not a heartbeat failure" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
-    assert m.confirm(make_confirm_qam(att.clone(), make_qam(.Native, .Ready, true, true, true)), now) is .Ok(())
+    assert m.confirm(make_confirm_qam(att, make_qam(.Native, .Ready, true, true, true)), now) is .Ok(())
     let hb = make_confirm_qam(att, make_qam(.Native, .Ready, true, true, false))
     assert m.heartbeat(hb, now + NS_S) is .Ok(())
     let st = m.status(now + NS_S)
@@ -584,7 +584,7 @@ test "active tab recovery clears transient discovery failure reason" {
     let now = 1_000u64 * NS_S
     let m = make_machine(now)
     let att = drive_to_bootstrapping(mut m, now)
-    assert m.confirm(make_confirm(att.clone()), now) is .Ok(())
+    assert m.confirm(make_confirm(att), now) is .Ok(())
 
     let t1 = now + NS_S
     m.on_discovery_error("connection refused", t1)
@@ -651,7 +651,7 @@ test "happy sequence through apply with exact timings" {
 
     // Confirmation arrives at t1 + 2 s -> Active.
     let t2 = t1 + 2u64 * NS_S
-    let d5 = m.apply(.Confirm { confirmation: make_confirm(att1.clone()) }, t2)
+    let d5 = m.apply(.Confirm { confirmation: make_confirm(att1) }, t2)
     assert d5.len() == 1u64
     assert d5[0u64] == .Confirmed { attempt: att1.attempt.clone(), qam_ready: true }
     assert m.phase() == .Active
@@ -785,7 +785,7 @@ test "qam mode normalize parse and live auto off auto transition separates desir
     let _ = m.apply(.TabsObserved { tabs }, t0)
     let .Inject { attempt: att1 } = m.next_decision(t0) else { assert false; return }
     let _ = m.apply(.EvaluateFinished { ok: true, detail: "" }, t0)
-    let _ = m.apply(.Confirm { confirmation: make_confirm(att1.clone()) }, t0)
+    let _ = m.apply(.Confirm { confirmation: make_confirm(att1) }, t0)
 
     let snap1 = m.qam_mode_snapshot()
     assert snap1.desired == .Auto

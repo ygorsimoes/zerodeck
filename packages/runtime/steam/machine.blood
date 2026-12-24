@@ -730,7 +730,7 @@ pub fn CefMachine.report_bootstrap(
         }
         .Incompatible => {
             // Duplicated incompatible reports for the same page are idempotent.
-            if report.outcome == .Incompatible && m.client == client_incompatible(report.clone()) {
+            if report.outcome == .Incompatible && m.client == client_incompatible(report) {
                 return .Ok(())
             }
             return .Err(.StaleConfirmation)
@@ -761,7 +761,7 @@ pub fn CefMachine.report_bootstrap(
             m.client = CefClientStatus {
                 runtime: "unknown",
                 strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),
-                reason: bound_opt_str(report.reason.clone(), MAX_DIAGNOSTIC_CHARS),
+                reason: bound_opt_str(report.reason, MAX_DIAGNOSTIC_CHARS),
             }
             let reason = match bound_opt_str(report.reason, MAX_DIAGNOSTIC_CHARS) {
                 .Some(r) => r,
@@ -925,7 +925,7 @@ pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u
     let found_id: Option<str> = .None
     let found_ws: Option<str> = .None
     for tab in tabs {
-        if is_gamepadui_tab(tab.clone()) {
+        if is_gamepadui_tab(tab) {
             match tab.websocket_debugger_url {
                 .Some(ws) => {
                     if is_loopback_ws_url(ws) {
@@ -1084,7 +1084,7 @@ pub fn CefMachine.next_decision(mut m: CefMachine, now_ns: u64) -> Decision {
                 m.next_discovery_at_ns = now_ns
                 return .Discover
             }
-            let _ = m.qam_mode.prepare_injection(attempt.attempt.clone())
+            let _ = m.qam_mode.prepare_injection(attempt.attempt)
             m.injection_in_flight = true
             .Inject { attempt }
         }

@@ -61,9 +61,9 @@ test "notify sends a datagram to a real filesystem Unix socket" {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-notify-path")?;
         defer std.r#test.TempDir.close_quiet(move td)
         let sock_path: str = std.r#test.TempDir.join(td, "notify.sock")?;
-        let recv_fd: std.os.Fd = receiver(sock_path.clone())?;
+        let recv_fd: std.os.Fd = receiver(sock_path)?;
         defer std.os.close_quiet(move recv_fd)
-        set_env(sock_path.clone())?;
+        set_env(sock_path)?;
         defer unset_env()
         notify("READY=1")?;
         let got: str = recv_msg(recv_fd.borrow().raw_fd())?;
@@ -75,9 +75,9 @@ test "notify sends a datagram to a real filesystem Unix socket" {
 test "notify sends a datagram to a Linux abstract socket address" {
     provide { NotifyHost, std.os.Libc } {
         let addr: str = "@zc-notify-${std.os.current_pid()}";
-        let recv_fd: std.os.Fd = receiver(addr.clone())?;
+        let recv_fd: std.os.Fd = receiver(addr)?;
         defer std.os.close_quiet(move recv_fd)
-        set_env(addr.clone())?;
+        set_env(addr)?;
         defer unset_env()
         notify("ABSTRACT=1")?;
         let got: str = recv_msg(recv_fd.borrow().raw_fd())?;
@@ -102,9 +102,9 @@ test "notify closes its descriptor on every send and failure" {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-notify-fd")?;
         defer std.r#test.TempDir.close_quiet(move td)
         let sock_path: str = std.r#test.TempDir.join(td, "notify.sock")?;
-        let recv_fd: std.os.Fd = receiver(sock_path.clone())?;
+        let recv_fd: std.os.Fd = receiver(sock_path)?;
         defer std.os.close_quiet(move recv_fd)
-        set_env(sock_path.clone())?;
+        set_env(sock_path)?;
         defer unset_env()
         let before: u64 = fd_count()?;
         for _i in 0u64..100u64 {
@@ -115,7 +115,7 @@ test "notify closes its descriptor on every send and failure" {
         let after_send: u64 = fd_count()?;
         assert after_send == before;
         let missing: str = std.r#test.TempDir.join(td, "missing.sock")?;
-        set_env(missing.clone())?;
+        set_env(missing)?;
         for _i in 0u64..100u64 {
             let failed: bool = try {
                 notify("FAIL=1")?;

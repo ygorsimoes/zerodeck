@@ -44,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         clang \
         curl \
+        git \
         libc6-dev \
         lld \
         python3 \
@@ -74,10 +75,10 @@ RUN arch="$(dpkg --print-architecture)" \
     && if [ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" /opt/blood/THIRD-PARTY-NOTICES.md; fi \
     && chmod -R a+rX /opt/blood \
     && BLOOD_STD_STORE=/opt/blood/std-store /opt/blood/bin/blood --version \
-    && clang --version | head -n 1 \
-    && ld.lld --version | head -n 1 \
+    && clang --version | sed -n '1p' \
+    && ld.lld --version | sed -n '1p' \
     && python3 --version \
-    && ldd --version | head -n 1
+    && ldd --version | sed -n '1p'
 
 # Login shells (`sh -lc`, `bash -l`) reset PATH via /etc/profile before sourcing profile.d.
 RUN printf '%s\n' \

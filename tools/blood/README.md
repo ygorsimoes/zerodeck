@@ -11,6 +11,7 @@ used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's
     compatibility; emitted binaries are inspected with `ldd` and `objdump -T` / `readelf -V`
     to confirm their `GLIBC_` symbol floor)
   - **Python 3.12** (`>= 3.10` for Python host integration tests)
+  - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
 - **Blood compiler:** `0.0.22` (`blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 verified fail-closed
   before extraction)
   - Installed at `/opt/blood/bin/blood`
@@ -60,6 +61,11 @@ If your host user has a different UID/GID than `1000:1000`, pass `--user "$(id -
 Blood stores its incremental store and build cache in `.blood/` inside the mounted worktree
 (`/workspace/.blood`). This directory is ignored by `.gitignore` and stays on the host between
 `docker run --rm` invocations so repeated checks, tests, and builds reuse cached artifacts.
+
+Fetched Blood packages (e.g. `pkg/http` from `package.lock`) live under `$HOME/.cache/blood`.
+Run `blood pkg fetch` once inside the container or mount your host cache (e.g.
+`-v "$HOME/.cache/blood:/home/dev/.cache/blood"`, or `/root/.cache/blood` with `--user 0:0`) so
+`blood check` and `blood map` can verify `package.lock` offline.
 
 ## Re-pinning the Toolchain
 

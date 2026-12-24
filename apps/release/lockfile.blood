@@ -1,0 +1,94 @@
+/// Cargo.lock local crate version checking and synchronization.
+namespace release
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks local crate versions inside a `Cargo.lock` text.
+pub fn check_lockfile_text(label: str, text: str, local_names: [str], expected: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let current: Option<str> = .None
+    let found: bool = false
+    for line in split_lines(text) {
+        if line.starts_with("name = \"") {
+            let rest: str = line[8u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            let name: str = if end < rest.len { rest[0u64..end].clone() } else { rest.clone() }
+            if contains_str(local_names, name) {
+                current = .Some(name)
+                found = true
+            } else {
+                current = .None
+            }
+            continue
+        }
+        if line.starts_with("version = \"") {
+            let rest: str = line[11u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            if end < rest.len {
+                let declared: str = rest[0u64..end]
+                if current is .Some(crate_name) {
+                    if declared != expected {
+                        problems.push("${label}: local crate ${crate_name} is ${declared}, expected ${expected}")
+                    }
+                    current = .None
+                }
+            }
+        }
+    }
+    if !found {
+        problems.push("${label} has no local crate entries")
+    }
+    problems
+}
+
+/// Rewrites local crate versions inside a `Cargo.lock` text. Returns `(updated_text, changed)`.
+pub fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str, bool) {
+    let lines: Vec<str> = split_lines(text)
+    // Preserve trailing-newline behavior like `versions.rs`: drop final empty slot from split.
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let out: Vec<str> = []
+    let current: bool = false
+    let changed: bool = false
+    for line in lines {
+        if line.starts_with("name = \"") {
+            let rest: str = line[8u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            let name: str = if end < rest.len { rest[0u64..end].clone() } else { rest.clone() }
+            current = contains_str(local_names, name)
+            out.push(line.clone())
+            continue
+        }
+        if current && line.starts_with("version = \"") {
+            let rest: str = line[11u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            if end < rest.len {
+                let declared: str = rest[0u64..end]
+                if declared != expected {
+                    out.push("version = \"${expected}\"")
+                    changed = true
+                } else {
+                    out.push(line.clone())
+                }
+                current = false
+                continue
+            }
+        }
+        out.push(line.clone())
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    (rebuilt, changed)
+}

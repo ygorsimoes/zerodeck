@@ -1,0 +1,80 @@
+/// Tests for `boot_fs` using `TempDir`.
+namespace boot_fs
+
+test "missing and stale markers refuse exec-current; matching boot marker passes" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let bid_path: str = std.r#test.TempDir.join(td, "boot_id")?
+        std.sys.Fs.write(bid_path, std.bytes.of_str("11111111-2222-3333-4444-555555555555\n"))?
+
+        assert require_exec_current(root, bid_path) is .Err(.BootRecoveryRequired)
+
+        assert record_boot_id(root, "a-different-boot").is_ok()
+        assert verify_with_boot_id_path(root, bid_path) is .Err(.BootRecoveryRequired)
+        assert require_exec_current(root, bid_path) is .Err(.BootRecoveryRequired)
+
+        assert record_with_boot_id_path(root, bid_path).is_ok()
+        let st: std.sys.Stat = std.sys.Fs.stat(marker_path(root))?
+        assert (st.mode & 511u16) == 384u16
+        assert verify_with_boot_id_path(root, bid_path).is_ok()
+        assert require_exec_current(root, bid_path).is_ok()
+    }
+}
+
+test "unreadable or empty boot_id fails closed" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let missing: str = std.r#test.TempDir.join(td, "no-such-boot-id")?
+
+        match verify_with_boot_id_path(root, missing) {
+            .Err(.BootIdUnavailable { path }) => assert path == missing,
+            _ => assert false,
+        }
+
+        let empty_id: str = std.r#test.TempDir.join(td, "empty-boot-id")?
+        std.sys.Fs.write(empty_id, std.bytes.of_str("   \n"))?
+        match verify_with_boot_id_path(root, empty_id) {
+            .Err(.BootIdUnavailable { path }) => assert path == empty_id,
+            _ => assert false,
+        }
+    }
+}
+
+test "future schema marker is rejected without overwriting" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-schema")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let mpath: str = marker_path(root)
+        let parent: str = std.path.parent(mpath)?
+        std.sys.Fs.make_dir_all(parent)?
+        let future: str = "{\"schema\":9,\"boot_id\":\"future-boot\"}\n"
+        std.sys.Fs.write(mpath, std.bytes.of_str(future))?
+
+        let bid_path: str = std.r#test.TempDir.join(td, "boot_id")?
+        std.sys.Fs.write(bid_path, std.bytes.of_str("future-boot\n"))?
+        match verify_with_boot_id_path(root, bid_path) {
+            .Err(.UnsupportedSchema { schema }) => assert schema == 9u64,
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(mpath)? == future
+    }
+}
+
+test "real kernel boot_id works when present on Linux" {
+    provide { std.sys.SystemFs } {
+        if !std.sys.Fs.exists(BOOT_ID_PATH)? {
+            return
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-real")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        assert verify(root) is .Err(.BootRecoveryRequired)
+        assert record(root).is_ok()
+        assert verify(root).is_ok()
+    }
+}

@@ -325,7 +325,7 @@ test "plugin and error DTOs match wire names" {
     std.test.assert_eq("BackendError code", contracts.error.is_wire_error_code("BackendError"), true)
     std.test.assert_eq("unknown code", contracts.error.is_wire_error_code("NoSuchError"), false)
     std.test.assert_eq("error code count", contracts.error.WIRE_ERROR_CODES.len(), 29)
-    std.test.assert_eq("declared version placeholder", contracts.version.DECLARED_VERSION, "")
-    std.test.assert_eq("declared python version placeholder", contracts.version.DECLARED_PYTHON_VERSION, "")
+    std.test.assert_eq("declared version generated", contracts.version.DECLARED_VERSION.len > 0u64, true)
+    std.test.assert_eq("declared python version generated", contracts.version.DECLARED_PYTHON_VERSION.len > 0u64, true)
     std.test.assert_eq("declared build id placeholder", contracts.version.DECLARED_BUILD_ID, "")
 }

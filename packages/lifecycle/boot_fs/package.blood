@@ -4,7 +4,7 @@
 /// can verify the kernel `boot_id` without pulling in controller state parsers.
 Package {
     name: "boot_fs"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: [.Fs]
     test_caps: [.Fs]
 }

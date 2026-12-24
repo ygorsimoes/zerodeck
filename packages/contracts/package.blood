@@ -1,5 +1,6 @@
 Package {
     name: "contracts"
+    version: "0.1.7"
     caps: []
     test_caps: []
     batches: [

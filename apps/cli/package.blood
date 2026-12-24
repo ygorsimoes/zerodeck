@@ -10,4 +10,7 @@ Package {
     entry: "zerodeck_cli.main"
     caps: [.Stdio, .Env, .Fs, .Process]
     test_caps: [.Fs, .Env, .Process, .Stdio]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+    ]
 }

@@ -4,7 +4,7 @@
 /// I/O (`caps: []`).
 Package {
     name: "selection"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: []
     deps: [

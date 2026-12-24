@@ -29,7 +29,10 @@ pub struct Build {
     pub build_id: str
 }
 
-/// Left empty for the version generator (commit 05b) to populate; never hardcoded here.
-pub const DECLARED_VERSION: str = ""
-pub const DECLARED_PYTHON_VERSION: str = ""
+/// Generated from the root `VERSION` file by `tools/gen-version.sh`. Do not edit by hand.
+// x-zerodeck-version-start
+pub const DECLARED_VERSION: str = "0.1.7"
+pub const DECLARED_PYTHON_VERSION: str = "0.1.7"
+// x-zerodeck-version-end
+/// Build identity is supplied by CI; an empty value is the declared default.
 pub const DECLARED_BUILD_ID: str = ""

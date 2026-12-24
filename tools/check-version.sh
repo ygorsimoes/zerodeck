@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Conferencia da versao declarada: VERSION e a fonte unica para o Blood.
+# Conferencia da versao declarada: VERSION e a fonte unica.
 #
-# Ele continua conferindo os marcadores rust/ml/host ate o PR de remocao do Rust, depois
-# passa a conferir apenas VERSION e Python. Sai 1 em qualquer divergencia.
+# Confere o workspace Rust/Python/frontend (enquanto existirem) e o workspace Blood:
+# todos os package.blood, `packages/contracts/version.blood` e a constante gerada do
+# `apps/recover` devem derivar de VERSION via `tools/gen-version.sh --check`.
 #
 # Uso: tools/check-version.sh [workspace-root]
 
 set -euo pipefail
-ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+ROOT="${1:-$(cd "$script_dir/.." && pwd)}"
 cd "$ROOT"
 
 if [ ! -f VERSION ]; then
@@ -22,6 +24,11 @@ fi
 
 fail=0
 say() { echo "check-version: $*" >&2; fail=1; }
+
+# Blood: package.blood versions, generated contracts/version.blood and recover constant.
+if ! bash "$script_dir/gen-version.sh" --check "$ROOT"; then
+  say "Blood gerado/declarado diverge de VERSION ($v)"
+fi
 
 # Rust workspace (fica ate o commit de remocao do Rust)
 if [ -f Cargo.toml ]; then

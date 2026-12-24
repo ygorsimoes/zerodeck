@@ -110,8 +110,7 @@ pub struct AssetRecord {
 
 /// SHA-256 of an in-memory byte slice, encoded as 64 lowercase hex characters.
 pub fn sha256_hex(bytes: [u8]) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(bytes)
-    std.enc.hex_str(digest)
+    hash.sha256_hex(bytes)
 }
 
 /// Returns `true` for OS junk paths (`__MACOSX` anywhere or `.DS_Store` leaf).

@@ -11,7 +11,7 @@
 /// use no capabilities, and the package capability ceiling is `.Fs`.
 Package {
     name: "archives"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: [.Fs]
     test_caps: [.Fs]
 }

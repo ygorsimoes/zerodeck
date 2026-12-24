@@ -7,7 +7,7 @@
 /// `verify` models for the admin window/consumption remain deferred.
 Package {
     name: "activation"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: []
 }

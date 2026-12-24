@@ -6,6 +6,7 @@
 /// the test bind/recv/setenv helpers); it does not need the broader `.Net` service capability.
 /// `ffi` is the package's raw host authority, as for every platform adapter.
 Package {
+    version: "0.1.7"
     name: "notify"
     src: "."
     caps: []

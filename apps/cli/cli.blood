@@ -89,15 +89,11 @@ pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
     .Ok(())
 }
 
-/// True if `zerodeck uninstall` satisfies the confirmation requirement.
+/// Public `uninstall` never demands a local confirmation flag: like Rust `zerodeck.rs`, it
+/// forwards the plain command to `zerodeckctl`, which owns the prompt/confirmation check and
+/// returns exit code 2 when the operator has not confirmed.
 pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
-    if !flags.yes {
-        return .Err(CliError.new(
-            .UninstallRequiresConfirmation,
-            "uninstall requires confirmation; rerun with --yes",
-            .Usage,
-        ))
-    }
+    let _ = flags.yes
     .Ok(())
 }
 
@@ -303,6 +299,14 @@ fn reject_bool_value(flag: str, value: Option<str>) -> Result<(), CliError> {
     }
 }
 
+priv fn duplicate_arg(flag: str) -> CliError {
+    CliError.new(
+        .DuplicateArgument,
+        "the argument '${flag}' cannot be used multiple times",
+        .Usage,
+    )
+}
+
 fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), CliError> {
     match inline {
         .Some(v) => .Ok((v.clone(), i)),
@@ -315,6 +319,13 @@ fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(st
                 ))
             }
             let val = args[i].clone()
+            if val.starts_with("-") && val.len() > 1u64 {
+                return .Err(CliError.new(
+                    .MissingValue,
+                    "a value is required for '${flag}' but none was supplied",
+                    .Usage,
+                ))
+            }
             .Ok((val, i + 1u64))
         }
     }
@@ -412,6 +423,14 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
     let sub_name: Option<str> = .None
     let sub_tokens = Vec.new<str>()
     let saw_double_dash = false
+    let seen_json = false
+    let seen_quiet = false
+    let seen_no_color = false
+    let seen_check = false
+    let seen_yes = false
+    let seen_offline = false
+    let seen_root = false
+    let seen_controller = false
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -460,43 +479,59 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
             let (name, inline) = split_long_flag(raw)
             match name {
                 "--json" => {
+                    if seen_json { return .Err(duplicate_arg("--json")) }
                     reject_bool_value("--json", inline)?
+                    seen_json = true
                     flags.json = true
                     continue
                 }
                 "--quiet" => {
+                    if seen_quiet { return .Err(duplicate_arg("--quiet")) }
                     reject_bool_value("--quiet", inline)?
+                    seen_quiet = true
                     flags.quiet = true
                     continue
                 }
                 "--no-color" => {
+                    if seen_no_color { return .Err(duplicate_arg("--no-color")) }
                     reject_bool_value("--no-color", inline)?
+                    seen_no_color = true
                     flags.no_color = true
                     continue
                 }
                 "--check" => {
+                    if seen_check { return .Err(duplicate_arg("--check")) }
                     reject_bool_value("--check", inline)?
+                    seen_check = true
                     flags.check = true
                     continue
                 }
                 "--yes" => {
+                    if seen_yes { return .Err(duplicate_arg("--yes")) }
                     reject_bool_value("--yes", inline)?
+                    seen_yes = true
                     flags.yes = true
                     continue
                 }
                 "--offline" => {
+                    if seen_offline { return .Err(duplicate_arg("--offline")) }
                     reject_bool_value("--offline", inline)?
+                    seen_offline = true
                     flags.offline = true
                     continue
                 }
                 "--root" => {
+                    if seen_root { return .Err(duplicate_arg("--root")) }
                     let (v, next_i) = take_value(args, i, "--root", inline)?
+                    seen_root = true
                     flags.root = v
                     i = next_i
                     continue
                 }
                 "--controller" => {
+                    if seen_controller { return .Err(duplicate_arg("--controller")) }
                     let (v, next_i) = take_value(args, i, "--controller", inline)?
+                    seen_controller = true
                     flags.controller = v
                     i = next_i
                     continue
@@ -556,9 +591,16 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
 }
 
 fn parse_no_args(name: str, tokens: [str]) -> Result<(), CliError> {
-    if !tokens.is_empty() {
-        let tok = tokens[0u64].clone()
-        let kind: CliErrorKind = if tok.starts_with("-") {
+    let saw_double_dash = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_double_dash && tok == "--" {
+            saw_double_dash = true
+            continue
+        }
+        let kind: CliErrorKind = if !saw_double_dash && tok.starts_with("-") && tok.len() > 1u64 {
             .UnknownFlag
         } else {
             .UnexpectedArgument
@@ -692,6 +734,8 @@ fn parse_qam(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
 fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let channel: Option<Channel> = .None
     let check_only = false
+    let seen_channel = false
+    let seen_check_only = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -707,8 +751,10 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--channel" => {
+                    if seen_channel { return .Err(duplicate_arg("--channel")) }
                     let (v, next_i) = take_value(tokens, i, "--channel", inline)?
                     i = next_i
+                    seen_channel = true
                     match Channel.parse(v) {
                         .Some(ch) => channel = .Some(ch),
                         .None => {
@@ -721,7 +767,9 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
                     }
                 }
                 "--check-only" => {
+                    if seen_check_only { return .Err(duplicate_arg("--check-only")) }
                     reject_bool_value("--check-only", inline)?
+                    seen_check_only = true
                     check_only = true
                 }
                 _ => {
@@ -742,6 +790,7 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
 
 fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let channel: Option<Channel> = .None
+    let seen_channel = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -757,8 +806,10 @@ fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError>
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--channel" => {
+                    if seen_channel { return .Err(duplicate_arg("--channel")) }
                     let (v, next_i) = take_value(tokens, i, "--channel", inline)?
                     i = next_i
+                    seen_channel = true
                     match Channel.parse(v) {
                         .Some(ch) => channel = .Some(ch),
                         .None => {
@@ -789,6 +840,7 @@ fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError>
 fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let target = Vec.new<str>()
     let full = false
+    let seen_full = false
     let saw_dd = false
     let i: u64 = 0u64
     while i < tokens.len() {
@@ -802,7 +854,9 @@ fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--full" => {
+                    if seen_full { return .Err(duplicate_arg("--full")) }
                     reject_bool_value("--full", inline)?
+                    seen_full = true
                     full = true
                 }
                 _ => {
@@ -833,6 +887,9 @@ fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let install = false
     let follow = false
     let lines: u16 = DEFAULT_LOG_LINES
+    let seen_install = false
+    let seen_follow = false
+    let seen_lines = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -848,16 +905,22 @@ fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--install" => {
+                    if seen_install { return .Err(duplicate_arg("--install")) }
                     reject_bool_value("--install", inline)?
+                    seen_install = true
                     install = true
                 }
                 "--follow" => {
+                    if seen_follow { return .Err(duplicate_arg("--follow")) }
                     reject_bool_value("--follow", inline)?
+                    seen_follow = true
                     follow = true
                 }
                 "--lines" => {
+                    if seen_lines { return .Err(duplicate_arg("--lines")) }
                     let (v, next_i) = take_value(tokens, i, "--lines", inline)?
                     i = next_i
+                    seen_lines = true
                     lines = parse_u16_strict(v, "--lines <LINES>")?
                 }
                 _ => {
@@ -886,6 +949,8 @@ fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
 fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
     let output: Option<str> = .None
     let homebrew = env.homebrew.clone()
+    let seen_output = false
+    let seen_homebrew = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -901,13 +966,17 @@ fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<C
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--output" => {
+                    if seen_output { return .Err(duplicate_arg("--output")) }
                     let (v, next_i) = take_value(tokens, i, "--output", inline)?
                     i = next_i
+                    seen_output = true
                     output = .Some(v)
                 }
                 "--homebrew" => {
+                    if seen_homebrew { return .Err(duplicate_arg("--homebrew")) }
                     let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
                     i = next_i
+                    seen_homebrew = true
                     homebrew = v
                 }
                 _ => {
@@ -937,6 +1006,9 @@ fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<
     let archive: Option<str> = .None
     let sha256: Option<str> = .None
     let homebrew = env.homebrew.clone()
+    let seen_archive = false
+    let seen_sha256 = false
+    let seen_homebrew = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -952,18 +1024,24 @@ fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--archive" => {
+                    if seen_archive { return .Err(duplicate_arg("--archive")) }
                     let (v, next_i) = take_value(tokens, i, "--archive", inline)?
                     i = next_i
+                    seen_archive = true
                     archive = .Some(v)
                 }
                 "--sha256" => {
+                    if seen_sha256 { return .Err(duplicate_arg("--sha256")) }
                     let (v, next_i) = take_value(tokens, i, "--sha256", inline)?
                     i = next_i
+                    seen_sha256 = true
                     sha256 = .Some(v)
                 }
                 "--homebrew" => {
+                    if seen_homebrew { return .Err(duplicate_arg("--homebrew")) }
                     let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
                     i = next_i
+                    seen_homebrew = true
                     homebrew = v
                 }
                 _ => {

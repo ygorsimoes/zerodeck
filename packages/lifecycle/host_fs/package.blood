@@ -6,7 +6,7 @@
 /// used here.
 Package {
     name: "host_fs"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: [.Fs, .Process, .Clock]
     test_caps: [.Fs, .Process, .Clock, .Env]
     deps: [

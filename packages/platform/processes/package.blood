@@ -7,6 +7,7 @@
 /// buffers, and the public `SpawnRequest`/`Spawned` API. This package and `platform/notify` are
 /// the only packages allowed to declare `ffi`.
 Package {
+    version: "0.1.7"
     name: "processes"
     src: "."
     caps: []

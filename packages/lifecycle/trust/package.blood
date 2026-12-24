@@ -1,6 +1,6 @@
 Package {
     name: "trust"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: []
 }

@@ -1,0 +1,122 @@
+/// Neutral ZeroDeck resource and timeout limits, with authoritative source citations.
+/// Byte limits are plain integers in bytes; durations are nanoseconds (`_NS`).
+/// Data only: no parsing, no timers, no `caps`.
+namespace contracts.limits
+
+/// WebSocket maximum message and frame size: 16 MiB.
+/// `crates/zerodeck-server/src/state.rs:95`, `crates/zerodeck-server/src/ws/mod.rs:33-35`.
+pub const WS_MAX_MESSAGE_BYTES: u64 = 16777216
+
+/// Per-connection in-flight `CALL` cap: 64.
+/// `crates/zerodeck-server/src/state.rs:109`, `crates/zerodeck-server/src/ws/socket.rs:116,121`.
+pub const WS_MAX_IN_FLIGHT_CALLS: u64 = 64
+
+/// Per-connection queued `CALL` cap: 1024.
+/// `crates/zerodeck-server/src/state.rs:110`, `crates/zerodeck-server/src/ws/socket.rs:122`.
+pub const WS_MAX_QUEUED_CALLS: u64 = 1024
+
+/// Global in-flight `CALL` cap across all connections: 256.
+/// `crates/zerodeck-server/src/state.rs:111`, `crates/zerodeck-server/src/ws/socket.rs:163-171`.
+pub const WS_MAX_IN_FLIGHT_CALLS_GLOBAL: u64 = 256
+
+/// WebSocket keepalive ping interval: 30 s.
+/// `crates/zerodeck-server/src/state.rs:94`.
+pub const WS_PING_INTERVAL_NS: u64 = 30000000000
+
+/// `FULL_SYNC` reply cache capacity: 256 entries.
+/// `crates/zerodeck-server/src/state.rs:107`.
+pub const WS_SYNC_CACHE_CAPACITY: u64 = 256
+
+/// `FULL_SYNC` reply cache TTL: 300 s.
+/// `crates/zerodeck-server/src/state.rs:108`.
+pub const WS_SYNC_CACHE_TTL_NS: u64 = 300000000000
+
+/// Supervisor maximum concurrent plugin calls: 16.
+/// `crates/zerodeck-plugin-host/src/supervisor.rs:102`.
+pub const WORKER_MAX_CONCURRENT_CALLS: u64 = 16
+
+/// Supervisor maximum queued call payload bytes: 8 MiB.
+/// `crates/zerodeck-plugin-host/src/supervisor.rs:108`, `crates/zerodeck-plugin-host/src/lib.rs:97`.
+pub const WORKER_MAX_QUEUED_CALL_BYTES: u64 = 8388608
+
+/// Maximum single newline-delimited plugin IPC line: 4 MiB.
+/// `crates/zerodeck-plugin-host/src/supervisor.rs:30`, `hosts/python/zerodeck_py_host/ipc.py:11`.
+pub const WORKER_MAX_IPC_LINE_BYTES: u64 = 4194304
+
+/// Python host maximum in-flight requests per worker: 32.
+/// `hosts/python/zerodeck_py_host/ipc.py:12`.
+pub const WORKER_MAX_IN_FLIGHT: u64 = 32
+
+/// Server-side RPC call deadline: 60 s.
+/// `crates/zerodeck-server/src/state.rs:112`, `crates/zerodeck-plugin-host/src/supervisor.rs:103`.
+pub const RPC_TIMEOUT_NS: u64 = 60000000000
+
+/// Client-side deadline grace added to every server timeout: 5 s.
+/// `frontend/src/wsrouter.ts:338`.
+pub const CLIENT_DEADLINE_GRACE_NS: u64 = 5000000000
+
+/// Client-side default call deadline (60 s + 5 s = 65 s).
+/// `frontend/src/wsrouter.ts:336,338-339`.
+pub const CLIENT_DEFAULT_CALL_TIMEOUT_NS: u64 = 65000000000
+
+/// Server-side install/uninstall call deadline: 30 min.
+/// `crates/zerodeck-server/src/state.rs:113`, `crates/zerodeck-server/src/ws/socket.rs:302`.
+pub const INSTALL_TIMEOUT_NS: u64 = 1800000000000
+
+/// Client-side install/uninstall deadline (30 min + 5 s).
+/// `frontend/src/wsrouter.ts:337-338,342,346-349`.
+pub const CLIENT_ADMIN_CALL_TIMEOUT_NS: u64 = 1805000000000
+
+/// Server-side `zerodeck/system/check` deadline: 180 s.
+/// `crates/zerodeck-server/src/ws/socket.rs:303`, `frontend/src/wsrouter.ts:358`.
+pub const SYSTEM_CHECK_TIMEOUT_NS: u64 = 180000000000
+
+/// Server-side `zerodeck/system/plan` deadline: 120 s.
+/// `crates/zerodeck-server/src/ws/socket.rs:304-305`, `frontend/src/wsrouter.ts:358`.
+pub const SYSTEM_PLAN_TIMEOUT_NS: u64 = 120000000000
+
+/// Daemon graceful shutdown budget: 12 s, below the systemd unit's 15 s `TimeoutStopSec`.
+/// `crates/zerodeckd/src/main.rs:910,919`, `deploy/systemd/zerodeck.service:25`.
+pub const DAEMON_SHUTDOWN_BUDGET_NS: u64 = 12000000000
+pub const SYSTEMD_TIMEOUT_STOP_NS: u64 = 15000000000
+
+/// Admin plan lifetime: 300 s (`PLAN_LIFETIME_SECS`).
+/// `crates/zerodeck-updater/src/admin/check.rs:17`.
+pub const ADMIN_PLAN_LIFETIME_NS: u64 = 300000000000
+
+/// Live admin operation lease: 900 s (`OPERATION_LEASE_SECS`).
+/// `crates/zerodeck-updater/src/admin/operation.rs:14`.
+pub const ADMIN_OPERATION_LEASE_NS: u64 = 900000000000
+
+/// Maximum downloaded plugin ZIP size: 128 MiB.
+/// `crates/zerodeck-core/src/installer.rs:27` (`DEFAULT_MAX_ZIP_DOWNLOAD_BYTES`).
+pub const PLUGIN_MAX_ZIP_BYTES: u64 = 134217728
+
+/// Maximum remote plugin binary size: 256 MiB.
+/// `crates/zerodeck-core/src/installer.rs:30` (`DEFAULT_MAX_REMOTE_BINARY_BYTES`).
+pub const PLUGIN_MAX_REMOTE_BINARY_BYTES: u64 = 268435456
+
+/// Maximum entry count in a plugin archive: 10.000.
+/// `crates/zerodeck-core/src/archive.rs:16` (`DEFAULT_MAX_ARCHIVE_ENTRIES`).
+pub const PLUGIN_MAX_ARCHIVE_ENTRIES: u64 = 10000
+
+/// Maximum total extracted bytes of a plugin archive: 512 MiB.
+/// `crates/zerodeck-core/src/archive.rs:13` (`DEFAULT_MAX_ARCHIVE_BYTES`).
+pub const PLUGIN_MAX_EXTRACTED_BYTES: u64 = 536870912
+
+/// Maximum size of a state backup archive: 256 MiB.
+/// `crates/zerodeck-updater/src/backup.rs:33` (`MAX_BACKUP_BYTES`).
+pub const BACKUP_MAX_BYTES: u64 = 268435456
+
+/// Maximum size of a signed channel/catalog response: 16 KiB.
+/// `crates/zerodeck-updater/src/catalog.rs:31` (`MAX_CHANNEL_BYTES`).
+pub const CATALOG_MAX_BYTES: u64 = 16384
+
+/// Maximum bytes for a staged download (same default as plugin archive cap): 512 MiB.
+/// `crates/zerodeck-updater/src/stage.rs:24-25` (`DEFAULT_MAX_DOWNLOAD_BYTES`),
+/// `crates/zerodeck-core/src/archive.rs:13`.
+pub const STAGING_MAX_DOWNLOAD_BYTES: u64 = 536870912
+
+/// Staging idle timeout: 30 s.
+/// `crates/zerodeck-updater/src/stage.rs:27` (`DEFAULT_IDLE_TIMEOUT`).
+pub const STAGING_IDLE_TIMEOUT_NS: u64 = 30000000000

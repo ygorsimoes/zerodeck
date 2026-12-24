@@ -22,7 +22,7 @@ test "generate_auth_token produces distinct 64-char hex tokens" {
 }
 
 test "load_plugin_asset serves files inside jail and blocks traversal" {
-    provide { std.sys.Host } {
+    provide { storage.SafeFsHost, std.sys.Host } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
         defer std.r#test.TempDir.close_quiet(move td)
         let plugins_dir = td.path()

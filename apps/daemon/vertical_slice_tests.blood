@@ -367,7 +367,7 @@ priv fn open_test_server(
 }
 
 test "daemon HTTP routes, auth token, readiness and plugin asset with real loopback client" {
-    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -499,7 +499,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
 }
 
 test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo worker" {
-    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-ws")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -635,7 +635,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
 }
 
 test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC indeterminate" {
-    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-id41")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -779,7 +779,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 }
 
 test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker" {
-    provide { std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

@@ -7,13 +7,14 @@
 /// - `docs/architecture/adr/0008-cef-runtime-diagnostics.md` (typed diagnostics & incompatible probe)
 ///
 /// Security & capability invariants:
-/// - `caps: [.Net, .Clock]`; no `Fs`, no `Process`, no `Random`, no `pkg/http`, no TLS.
+/// - `caps: [.Net, .Clock, .Random]`; no `Fs`, no `Process`, no `pkg/http`, no TLS.
 /// - Only loopback `http://` and loopback `ws://` on the configured debugger host and port.
 /// - Client WS frames are always masked via `ws_session.encode_masked_frame`; masked server
 ///   frames are rejected per RFC 6455 §5.1.
-/// - Non-secret deterministic masking keys and upgrade nonces are derived from monotonic counter
-///   + `Clock.now()` so no `Random` capability is required (CDP is loopback-only).
-/// - SHA-1 + Base64 is used strictly for the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` framing check.
+/// - The 16-byte `Sec-WebSocket-Key` nonce and each frame's 4-byte masking key come from
+///   `std.sys.Random`, matching RFC 6455 §4.2.1/§5.3 unpredictability requirements.
+/// - Local RFC 3174 SHA-1 (`sha1.blood`) + Base64 is used strictly for the RFC 6455 §4.2.2
+///   `Sec-WebSocket-Accept` framing check; no `std.crypto` dependency.
 namespace cef_cdp
 
 pub const DEFAULT_DISCOVERY_TIMEOUT_NS: u64 = 5_000_000_000u64
@@ -83,31 +84,34 @@ pub fn ws_accept_key(client_key: str) -> str {
     std.bytes.to_str(out) ?? ""
 }
 
-/// Derives a deterministic 4-byte client masking key from `seq` and `now_ns`.
-/// CDP runs strictly on loopback, so this avoids requiring the `Random` capability.
-pub fn derive_mask_key(seq: u64, now_ns: u64) -> [u8; 4] {
-    let seed = std.bytes.Bytes.with_capacity(16u64)
-    seed.push_u64_be(seq)
-    seed.push_u64_be(now_ns)
-    let digest: [u8; 20] = sha1(seed.view_of())
-    [digest[0u64], digest[1u64], digest[2u64], digest[3u64]]
+/// Draws a fresh unpredictable 4-byte client masking key from `std.sys.Random`.
+pub fn random_mask_key() -> Result<[u8; 4], steam.CefError> needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(4u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random mask key failed" }),
+    };
+    if raw.len() != 4u64 {
+        return .Err(.CdpResponse { detail: "CDP WS random mask key length mismatch" })
+    }
+    .Ok([raw[0u64], raw[1u64], raw[2u64], raw[3u64]])
 }
 
-/// Derives a canonical 24-char Base64 `Sec-WebSocket-Key` (16 octets) without `Random`.
-pub fn derive_ws_key(seq: u64, now_ns: u64) -> str {
-    let seed = std.bytes.Bytes.with_capacity(16u64)
-    seed.push_u64_be(seq)
-    seed.push_u64_be(now_ns)
-    let digest: [u8; 20] = sha1(seed.view_of())
-    let nonce = [0u8; 16]
-    let i: u64 = 0u64
-    while i < 16u64 {
-        nonce[i] = digest[i]
-        i = i + 1u64
+/// Draws a fresh canonical 24-char Base64 `Sec-WebSocket-Key` (16 octets) from `std.sys.Random`.
+pub fn generate_ws_key() -> Result<str, steam.CefError> needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random key failed" }),
+    };
+    if raw.len() != 16u64 {
+        return .Err(.CdpResponse { detail: "CDP WS random key length mismatch" })
+    }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        nonce[i] = raw[i]
     }
     let out = [0u8; 24]
     let _ = std.enc.base64_encode_into(nonce, std.enc.Base64.Standard, mut out)
-    std.bytes.to_str(out) ?? ""
+    .Ok(std.bytes.to_str(out) ?? "")
 }
 
 // --- Minimal non-blocking socket helpers ---
@@ -757,7 +761,6 @@ priv struct WsCdpState {
     assembling: bool,
     frag_buf: std.bytes.Bytes,
     max_message_bytes: u64,
-    mask_seq: u64,
     deadline_ns: u64,
     pongs_sent: u64,
     events_skipped: u64,
@@ -777,10 +780,11 @@ priv fn queue_masked_frame(
     mut st: WsCdpState,
     opcode: ws_session.Opcode,
     payload: [u8],
-    now_ns: u64,
-) -> Result<(), steam.CefError> {
-    st.mask_seq = st.mask_seq + 1u64
-    let mask = derive_mask_key(st.mask_seq, now_ns)
+) -> Result<(), steam.CefError> needs { std.sys.Random } {
+    let mask: [u8; 4] = match random_mask_key() {
+        .Ok(m) => m,
+        .Err(err) => return .Err(err),
+    };
     match ws_session.encode_masked_frame(opcode, true, mask, payload) {
         .Ok(frame) => {
             if st.tx_off >= st.tx.len() {
@@ -826,9 +830,8 @@ pub fn WsCdpClient.open(
     command_id: u64,
     method: str,
     expression: str,
-    seq: u64,
     now_ns: u64,
-) -> Result<WsCdpClient, steam.CefError> needs { std.sys.Net } {
+) -> Result<WsCdpClient, steam.CefError> needs { std.sys.Net, std.sys.Random } {
     cfg.validate()?
     if !steam_bundle.allows_websocket_url(cfg.debugger_base_url, ws_url) {
         return .Err(.InvalidConfig {
@@ -854,7 +857,13 @@ pub fn WsCdpClient.open(
         return .Err(.CdpResponse { detail: "CDP WS set_nonblocking failed: ${io_error_desc(err)}" })
     }
 
-    let ws_key = derive_ws_key(seq, now_ns)
+    let ws_key: str = match generate_ws_key() {
+        .Ok(k) => k,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(err)
+        }
+    };
     let expected_accept = ws_accept_key(ws_key)
     let req = std.bytes.Bytes.with_capacity(ep.path.len() + ep.authority.len() + 192u64)
     req.push_str("GET ")
@@ -880,7 +889,6 @@ pub fn WsCdpClient.open(
             assembling: false,
             frag_buf: std.bytes.Bytes.new(),
             max_message_bytes: cfg.max_ws_message_bytes,
-            mask_seq: seq,
             deadline_ns: now_ns + cfg.command_timeout_ns,
             pongs_sent: 0u64,
             events_skipped: 0u64,
@@ -940,11 +948,11 @@ priv fn flush_tx(fd: std.os.Fd, mut st: WsCdpState) -> Result<bool, steam.CefErr
 priv fn handle_server_frame(
     mut st: WsCdpState,
     frame: ws_session.Frame,
-    now_ns: u64,
-) -> Result<Option<Result<(), steam.CefError>>, steam.CefError> {
+    _now_ns: u64,
+) -> Result<Option<Result<(), steam.CefError>>, steam.CefError> needs { std.sys.Random } {
     match frame.opcode {
         .Ping => {
-            queue_masked_frame(mut st, .Pong, frame.payload.view_of(), now_ns)?
+            queue_masked_frame(mut st, .Pong, frame.payload.view_of())?
             st.pongs_sent = st.pongs_sent + 1u64
             .Ok(.None)
         }
@@ -956,7 +964,7 @@ priv fn handle_server_frame(
             st.close_received = true
             let echo = std.bytes.Bytes.with_capacity(2u64)
             echo.push_u16_be(code)
-            let _ = queue_masked_frame(mut st, .Close, echo.view_of(), now_ns)
+            let _ = queue_masked_frame(mut st, .Close, echo.view_of())
             st.phase = .Closing
             .Ok(.Some(.Err(.CdpResponse { detail: "CDP socket closed (${code}): ${reason}" })))
         }
@@ -1009,7 +1017,7 @@ priv fn handle_server_frame(
 }
 
 /// Advances the WebSocket CDP client state machine without blocking.
-pub fn WsCdpClient.step(mut c: WsCdpClient, now_ns: u64) -> WsEvalStep needs { std.sys.Net } {
+pub fn WsCdpClient.step(mut c: WsCdpClient, now_ns: u64) -> WsEvalStep needs { std.sys.Net, std.sys.Random } {
     let .Some(fd) = std.mem.replace(mut c.fd, .None) else {
         return .Failed { err: .CdpResponse { detail: "WS CDP client already closed" } }
     }
@@ -1074,7 +1082,7 @@ pub fn WsCdpClient.step(mut c: WsCdpClient, now_ns: u64) -> WsEvalStep needs { s
                             .Ok(()) => {
                                 st.phase = .Open
                                 let cmd = st.command_json.clone()
-                                match queue_masked_frame(mut st, .Text, cmd, now_ns) {
+                                match queue_masked_frame(mut st, .Text, cmd) {
                                     .Ok(()) => {
                                         let _ = flush_tx(fd, mut st)
                                     }
@@ -1179,7 +1187,7 @@ pub fn cdp_evaluate(
     ws_url: str,
     expression: str,
     command_id: u64,
-) -> Result<(), steam.CefError> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<(), steam.CefError> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let start = std.sys.Clock.now()
     let client = WsCdpClient.open(
         cfg,
@@ -1187,7 +1195,6 @@ pub fn cdp_evaluate(
         command_id,
         steam_bundle.CDP_ALLOWED_METHOD,
         expression,
-        command_id,
         start,
     )?
     loop {
@@ -1284,7 +1291,7 @@ pub fn CdpAdapter.execute_inject(
     attempt: steam.InjectionAttempt,
     qam_mode: steam.QamMode,
     now_ns: u64,
-) -> Vec<steam.Decision> needs { std.sys.Net, std.sys.Clock } {
+) -> Vec<steam.Decision> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let spec = steam_bundle.InjectionSpec {
         frontend_base_url: a.cfg.frontend_base_url.clone(),
         qam_mode,

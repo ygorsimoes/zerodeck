@@ -97,7 +97,8 @@ pub struct SpawnRequest {
 }
 
 /// Creates a request for `path`, with `argv[0]` already set to `path`, an empty environment, the
-/// caller's process id as the expected parent, and no optional isolation enabled.
+/// caller's process id as the expected parent, and the worker isolation defaults enabled: its own
+/// process group and `PR_SET_PDEATHSIG(SIGTERM)`. Call `no_new_pgroup` / `pdeathsig(0)` to opt out.
 pub fn SpawnRequest.new(path: str) -> SpawnRequest {
     let argv: Vec<str> = [path.clone()];
     SpawnRequest {
@@ -108,8 +109,8 @@ pub fn SpawnRequest.new(path: str) -> SpawnRequest {
         groups: Vec.new<u32>(),
         uid: 0u32,
         gid: 0u32,
-        new_pgroup: false,
-        pdeathsig: 0i32,
+        new_pgroup: true,
+        pdeathsig: 15i32,
         inherit_fd: -1i32,
         drop_privs: false,
         daemon_pid: std.os.current_pid().to_i64(),
@@ -145,12 +146,18 @@ pub fn SpawnRequest.cwd(mut req: SpawnRequest, path: str) {
     req.cwd = path.clone();
 }
 
-/// Places the child in its own process group (`setpgid(0, 0)`).
+/// Places the child in its own process group (`setpgid(0, 0)`); already enabled by default.
 pub fn SpawnRequest.new_pgroup(mut req: SpawnRequest) {
     req.new_pgroup = true;
 }
 
-/// Arms `PR_SET_PDEATHSIG` with `signal` after the credential change (0 disables it).
+/// Explicitly keeps the child in the caller's process group.
+pub fn SpawnRequest.no_new_pgroup(mut req: SpawnRequest) {
+    req.new_pgroup = false;
+}
+
+/// Arms `PR_SET_PDEATHSIG` with `signal` after the credential change (`SIGTERM` by default;
+/// `0` disables it).
 pub fn SpawnRequest.pdeathsig(mut req: SpawnRequest, signal: i32) {
     req.pdeathsig = signal;
 }

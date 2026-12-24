@@ -1,7 +1,8 @@
 /// Canonical path-jail abstractions (`SafePath`, `SafePathSet`, `OpenedPath`) and `enclosed`.
 ///
-/// Built strictly on `std.sys.Fs` (`caps: [.Fs, .Clock, .Env]`, no `std.os.Libc` or FFI) and
-/// delegates pure component validation to `storage_pure`.
+/// Built on `std.sys.Fs` (`caps: [.Fs, .Clock, .Env]`) plus the narrow descriptor-relative
+/// `openat` helper in `safe_open.c` for native layers; delegates pure component validation to
+/// `storage_pure`.
 ///
 /// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
 /// this is a clean-room Blood restatement of the public contracts.
@@ -159,12 +160,11 @@ pub fn OpenedPath.close(move o: OpenedPath) needs { std.sys.Fs } {
 /// Canonicalized single-root directory jail that prevents traversal and symlink escapes.
 ///
 /// Records `(dev, inode, inode_hi)` of the canonical root at construction (`safe_path.rs:45-64`).
-/// Note on `open`: `std.sys.Fs` does not expose `openat(dirfd, ...)` without `std.os.Libc` (which
-/// would widen `caps` outside `.Fs`). Instead, `open` verifies the root `(dev, inode)` via
-/// `lstat`, walks every intermediate component with `lstat` rejecting symlinks and non-directories,
-/// opens the leaf with `OpenHow.ReadNonBlockNoFollow` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
-/// O_CLOEXEC`), verifies `stat_fd` is a regular file, and checks the opened descriptor matches the
-/// pre-open `lstat` identity.
+/// On native filesystems `open` opens the root with `O_DIRECTORY | O_NOFOLLOW`, checks
+/// `fstat` device/inode against the recorded root, and walks every component with `openat`
+/// relative to the previous directory descriptor (`O_DIRECTORY | O_NOFOLLOW` for parents,
+/// `O_NOFOLLOW | O_NONBLOCK` for the leaf), matching `safe_path.rs:165-245`. Virtual layers
+/// (`MemFs`, whose descriptors are not kernel descriptors) keep the pure `lstat` path walk.
 @derive(Eq)
 pub struct SafePath {
     canonical_root: str
@@ -240,13 +240,116 @@ pub fn SafePath.resolve(j: SafePath, relative: str) -> Result<str, PlatformError
     .Ok(canonical)
 }
 
+/// True when the active `std.sys.Fs` layer exposes real kernel descriptors for `root`.
+/// The probe never serves bytes; virtual layers fall back to the `lstat` walk below.
+fn root_layer_is_native(root: str) -> Result<bool, PlatformError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(root, .Read)?
+    } catch {
+        e => return .Err(io_error(root.clone(), e)),
+    }
+    let native: bool = std.sys.Fs.native_fd(fd) is .Some(_);
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(native)
+}
+
+/// Classifies an `openat` failure like `safe_path.rs:185-201`: a broken symlink is `Io`
+/// (`NotFound`), while a live symlink or non-directory component is `PathEscape`.
+fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs { std.sys.Fs } {
+    if code == std.os.ELOOP {
+        let broken: bool = try {
+            let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            false
+        } catch {
+            e => e.kind is .NotFound,
+        };
+        if broken {
+            return .Io { path: path.clone(), detail: "not found" }
+        }
+        return .PathEscape { candidate: path.clone(), root: root.clone() }
+    }
+    if code == std.os.ENOTDIR {
+        return .PathEscape { candidate: path.clone(), root: root.clone() }
+    }
+    .Io { path: path.clone(), detail: io_error_detail(std.sys.io_of(code, path)) }
+}
+
+/// Race-free descriptor-relative walk for native layers (`safe_path.rs:165-245`).
+fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError>
+    needs { std.sys.Fs, SafeFs }
+{
+    let root_raw: i32 = open_root_raw(j.canonical_root.clone())
+    if root_raw < 0i32 {
+        return .Err(open_component_error(-root_raw, j.canonical_root.clone(), j.canonical_root.clone()))
+    }
+    let cur_fd: std.os.Fd = std.os.from_raw(root_raw)
+    let root_st = try {
+        std.sys.Fs.stat_fd(cur_fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move cur_fd)
+            return .Err(io_error(j.canonical_root.clone(), e))
+        }
+    }
+    if !(root_st.kind is .Dir)
+        || root_st.dev != j.root_dev
+        || root_st.inode != j.root_inode
+        || root_st.inode_hi != j.root_inode_hi
+    {
+        std.sys.Fs.close_quiet(move cur_fd)
+        return .Err(.PathEscape {
+            candidate: j.canonical_root.clone(),
+            root: j.canonical_root.clone(),
+        })
+    }
+
+    let directory: std.os.Fd = move cur_fd
+    let cur_path: str = j.canonical_root.clone()
+    let count: u64 = parts.len()
+    for i in 0u64..count {
+        let is_last: bool = i + 1u64 == count
+        let full: str = join_posix(cur_path, parts[i])
+        let raw: i32 = open_component_raw(directory.borrow().raw_fd(), parts[i], is_last)
+        if raw < 0i32 {
+            std.sys.Fs.close_quiet(move directory)
+            return .Err(open_component_error(-raw, full, j.canonical_root.clone()))
+        }
+        let next_fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move directory)
+        if is_last {
+            let fd_st = try {
+                std.sys.Fs.stat_fd(next_fd)?
+            } catch {
+                e => {
+                    std.sys.Fs.close_quiet(move next_fd)
+                    return .Err(io_error(full, e))
+                }
+            }
+            if !(fd_st.kind is .File) {
+                std.sys.Fs.close_quiet(move next_fd)
+                return .Err(.Io { path: full, detail: "path is not a regular file" })
+            }
+            return .Ok(OpenedPath { fd: next_fd, stat: fd_st, path: full })
+        }
+        directory = move next_fd
+        cur_path = full
+    }
+    std.sys.Fs.close_quiet(move directory)
+    .Err(.Io {
+        path: j.canonical_root.clone(),
+        detail: "a file path inside the jail is required",
+    })
+}
+
 /// Opens `relative` inside this jail and returns the exact validated regular file descriptor
 /// (`safe_path.rs:116-247`).
 ///
 /// Rejects traversal, absolute paths, NUL bytes, Windows prefixes, symlinked roots, symlinked
 /// parent components, and live leaf symlinks with `PlatformError.PathEscape`. A dangling
 /// symlink, missing file, directory, or FIFO/non-regular file returns `PlatformError.Io`.
-pub fn SafePath.open(j: SafePath, relative: str) -> Result<OpenedPath, PlatformError> needs { std.sys.Fs } {
+pub fn SafePath.open(j: SafePath, relative: str) -> Result<OpenedPath, PlatformError>
+    needs { std.sys.Fs, SafeFs }
+{
     if is_only_dot_or_slash(relative) {
         return .Err(.Io {
             path: j.canonical_root.clone(),
@@ -256,7 +359,16 @@ pub fn SafePath.open(j: SafePath, relative: str) -> Result<OpenedPath, PlatformE
     let .Some(parts) = storage_pure.relative_components(relative) else {
         return .Err(.PathEscape { candidate: relative.clone(), root: j.canonical_root.clone() })
     }
+    match root_layer_is_native(j.canonical_root) {
+        .Ok(true) => return open_native(j, parts),
+        .Ok(false) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    open_virtual(j, parts)
+}
 
+/// Path walk used only by virtual layers (`MemFs`) that have no kernel descriptor to `openat`.
+fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError> needs { std.sys.Fs } {
     // Verify the jail root itself was not replaced or turned into a symlink
     // (`safe_path.rs:189-203`).
     let root_st = try {

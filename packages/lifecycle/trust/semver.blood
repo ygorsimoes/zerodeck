@@ -1,0 +1,148 @@
+/// Minimal SemVer 2.0.0 parser and comparator for trust checks.
+namespace trust
+
+// --- Minimal SemVer 2.0.0 parser and comparator (`major.minor.patch[-pre][+build]`) ---
+
+@derive(Eq)
+struct ParsedSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str,
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
+    if raw.is_empty() {
+        return .None
+    }
+    // Strip optional build metadata (+...).
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let core_and_pre = slice_str(raw, 0u64, end)
+
+    // Split optional prerelease (-...).
+    let dash = core_and_pre.len()
+    for i in 0u64..core_and_pre.len() {
+        if core_and_pre.byte(i) == 45u8 {
+            dash = i
+            break
+        }
+    }
+    let core = slice_str(core_and_pre, 0u64, dash)
+    let pre = if dash < core_and_pre.len() {
+        let p = slice_str(core_and_pre, dash + 1u64, core_and_pre.len())
+        if p.is_empty() {
+            return .None
+        }
+        p
+    } else {
+        ""
+    }
+
+    // Parse major.minor.patch.
+    let dot1 = 0u64
+    let dot2 = 0u64
+    let dots = 0u64
+    for i in 0u64..core.len() {
+        if core.byte(i) == 46u8 {
+            if dots == 0u64 {
+                dot1 = i
+            } else if dots == 1u64 {
+                dot2 = i
+            } else {
+                return .None
+            }
+            dots = dots + 1u64
+        }
+    }
+    if dots != 2u64 {
+        return .None
+    }
+    let .Some(major) = parse_u64_strict(slice_str(core, 0u64, dot1)) else { return .None }
+    let .Some(minor) = parse_u64_strict(slice_str(core, dot1 + 1u64, dot2)) else { return .None }
+    let .Some(patch) = parse_u64_strict(slice_str(core, dot2 + 1u64, core.len())) else { return .None }
+    .Some(ParsedSemVer { major, minor, patch, pre })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    if a == b {
+        return 0i32
+    }
+    if str_less(a, b) { -1i32 } else { 1i32 }
+}
+
+priv fn split_dots(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in s.split(".") {
+        out.push(part.clone())
+    }
+    out
+}
+
+/// SemVer 2.0.0 prerelease precedence: numeric < non-numeric, shorter < longer.
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    if a == b {
+        return 0i32
+    }
+    if a.is_empty() {
+        return 1i32
+    }
+    if b.is_empty() {
+        return -1i32
+    }
+    let pa = split_dots(a)
+    let pb = split_dots(b)
+    let min_len = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..min_len {
+        let ia = pa[i]
+        let ib = pb[i]
+        if ia == ib {
+            continue
+        }
+        let na = parse_u64_strict(ia)
+        let nb = parse_u64_strict(ib)
+        match na {
+            .Some(va) => match nb {
+                .Some(vb) => return cmp_u64(va, vb),
+                .None => return -1i32,
+            },
+            .None => match nb {
+                .Some(_) => return 1i32,
+                .None => return cmp_str_lex(ia, ib),
+            },
+        }
+    }
+    cmp_u64(pa.len(), pb.len())
+}
+
+/// Returns -1 if `a < b`, 0 if equal, 1 if `a > b`.
+priv fn cmp_semver(a: ParsedSemVer, b: ParsedSemVer) -> i32 {
+    let c = cmp_u64(a.major, b.major)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.minor, b.minor)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.patch, b.patch)
+    if c != 0i32 { return c }
+    cmp_prerelease(a.pre, b.pre)
+}

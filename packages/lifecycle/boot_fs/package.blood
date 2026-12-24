@@ -1,10 +1,11 @@
 /// `boot_fs`: per-boot recovery marker adapter (`crates/zerodeck-updater/src/boot.rs`).
 ///
-/// Standalone leaf adapter with `caps: [.Fs]` so launchers (`exec-current`) and `recover-boot`
-/// can verify the kernel `boot_id` without pulling in controller state parsers.
+/// I/O adapter with `caps: [.Fs]`; boot-marker parsing is delegated to the single pure parser in
+/// `host.boot.parse_boot_marker` so launchers and recovery cannot drift.
 Package {
     name: "boot_fs"
     version: "0.1.0"
     caps: [.Fs]
     test_caps: [.Fs]
+    deps: [Dep { name: "host", caps: [] }]
 }

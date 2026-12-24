@@ -1,4 +1,4 @@
-/// Pure activation checkpoint machine and recovery decision.
+/// Pure activation checkpoint machine and recovery decision over the durable `UpdateState` model.
 ///
 /// Reimplemented in Blood from the contracts in:
 /// - `crates/zerodeck-updater/src/activation.rs` (10 durable checkpoints, apply/rollback flow,
@@ -11,8 +11,10 @@
 ///   recovery, externally changed `current`, quarantined candidate, stale readiness, stopped
 ///   rollback).
 ///
-/// No clock, filesystem, process or network capability is used (`caps: []`): the caller reads
-/// state, invokes these total functions, and persists the resulting action/state.
+/// Recovery operates directly on the pure `state.UpdateState` schema-v2 model: generation ids,
+/// pending operations/phases, selection, preview sessions and confirmation are preserved rather
+/// than reduced to strings or opaque digests. No clock, filesystem, process or network capability
+/// is used (`caps: []`).
 namespace activation
 
 /// Apply-request schema (`crates/zerodeck-updater/src/request.rs:13`).
@@ -74,16 +76,16 @@ pub enum ApplyKind {
     Preview,
 }
 
-/// Single-slot apply request (`request.rs:34-79`).
+/// Single-slot apply request (`request.rs:34-79`), using the durable state types.
 @derive(Eq)
 pub struct Request {
     pub schema: u32,
-    pub id: str,
+    pub id: std.Uuid,
     pub kind: ApplyKind,
-    pub generation: str,
-    pub expected_active: Option<str>,
-    pub release_digest: Option<str>,
-    pub preview_digest: Option<str>,
+    pub generation: state.GenerationId,
+    pub expected_active: Option<state.GenerationId>,
+    pub release_digest: Option<state.GenerationId>,
+    pub preview: Option<state.PreviewSession>,
     pub preview_exit: bool,
     pub start_service: bool,
 }
@@ -132,7 +134,7 @@ pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
             if release != request.generation {
                 return .Err(.ReleaseDigestMismatch)
             }
-            match request.preview_digest {
+            match request.preview {
                 .Some(_) => return .Err(.UnexpectedPreview),
                 .None => {}
             }
@@ -145,10 +147,10 @@ pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
             if release != request.generation {
                 return .Err(.ReleaseDigestMismatch)
             }
-            let .Some(preview) = request.preview_digest.clone() else {
+            let .Some(session) = request.preview.clone() else {
                 return .Err(.MissingPreview)
             }
-            if preview != request.generation {
+            if session.digest != request.generation {
                 return .Err(.PreviewDigestMismatch)
             }
             if request.preview_exit {
@@ -157,7 +159,7 @@ pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
             .Ok(true)
         }
         .Rollback => {
-            match request.preview_digest {
+            match request.preview {
                 .Some(_) => return .Err(.RollbackWithPreview),
                 .None => {}
             }
@@ -176,53 +178,6 @@ pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
     }
 }
 
-/// Durable transaction phases (`state.rs:576-602`).
-@derive(Copy, Eq)
-pub enum TransactionPhase {
-    Prepared,
-    Journaled,
-    Stopped,
-    Switched,
-    Verifying,
-    Committing,
-    Confirmed,
-    Reverting,
-}
-
-/// Pending activation intent (`PendingTransaction`, `state.rs:470-500`).
-@derive(Eq)
-pub struct Intent {
-    pub id: str,
-    pub previous: Option<str>,
-    pub candidate: str,
-    pub phase: TransactionPhase,
-    pub was_running: bool,
-    pub start_attempted: bool,
-    pub preview: Option<str>,
-    pub preview_exit: bool,
-}
-
-/// Persisted activation journal/state passed to pure recovery.
-@derive(Eq)
-pub struct Journal {
-    pub intent: Option<Intent>,
-    pub request: Option<Request>,
-    pub confirmed: Option<str>,
-    pub rollback_target: Option<str>,
-    pub quarantined: Vec<str>,
-}
-
-/// Creates an empty persisted activation state.
-pub fn Journal.empty() -> Journal {
-    Journal {
-        intent: .None,
-        request: .None,
-        confirmed: .None,
-        rollback_target: .None,
-        quarantined: Vec.new<str>(),
-    }
-}
-
 /// Recovery entry point (`activation.rs:1014-1024`).
 @derive(Copy, Eq)
 pub enum RecoveryMode {
@@ -232,13 +187,27 @@ pub enum RecoveryMode {
     AfterApply,
 }
 
+/// Persisted activation state: the full schema-v2 `UpdateState` plus the owned request slot.
+@derive(Eq)
+pub struct Journal {
+    pub state: state.UpdateState,
+    pub request: Option<Request>,
+}
+
+/// Creates an empty persisted activation state.
+pub fn Journal.empty() -> Journal {
+    Journal {
+        state: state.empty(),
+        request: .None,
+    }
+}
+
 /// Observed disk/service facts at recovery time.
 @derive(Eq)
 pub struct DiskFacts {
     pub mode: RecoveryMode,
-    pub current: Option<str>,
-    pub intact: Vec<str>,
-    pub quarantined: Vec<str>,
+    pub current: Option<state.GenerationId>,
+    pub intact: Vec<state.GenerationId>,
     pub service_active: bool,
 }
 
@@ -253,7 +222,7 @@ pub struct RecoveryState {
 @derive(Eq)
 pub enum CurrentUpdate {
     Keep,
-    Set { generation: str },
+    Set { generation: state.GenerationId },
     Clear,
 }
 
@@ -276,15 +245,25 @@ pub enum RecoveryOutcome {
 pub struct RecoveryAction {
     pub outcome: RecoveryOutcome,
     pub current: CurrentUpdate,
-    pub start_service: Option<str>,
+    pub start_service: Option<state.GenerationId>,
     pub stop_service: bool,
-    pub quarantine: Option<str>,
+    pub quarantine: Option<state.GenerationId>,
     pub clear_pending: bool,
     pub remove_request: bool,
     pub require_good_generation: bool,
 }
 
 /// True when `list` contains `value`.
+pub fn contains_generation(list: Vec<state.GenerationId>, value: state.GenerationId) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Kept for string-list checks used by callers.
 pub fn contains_str(list: Vec<str>, value: str) -> bool {
     for item in list {
         if item == value {
@@ -294,20 +273,22 @@ pub fn contains_str(list: Vec<str>, value: str) -> bool {
     false
 }
 
-priv fn is_quarantined(journal: Journal, facts: DiskFacts, generation: str) -> bool {
-    contains_str(journal.quarantined, generation)
-        || contains_str(facts.quarantined, generation)
+priv fn is_quarantined(update: state.UpdateState, generation: state.GenerationId) -> bool {
+    contains_generation(update.quarantined, generation)
 }
 
-priv fn is_intact(journal: Journal, facts: DiskFacts, generation: str) -> bool {
-    contains_str(facts.intact, generation)
-        && !is_quarantined(journal.clone(), facts.clone(), generation)
+priv fn is_intact(journal: Journal, facts: DiskFacts, generation: state.GenerationId) -> bool {
+    contains_generation(facts.intact, generation.clone())
+        && !is_quarantined(journal.state, generation)
 }
 
 /// Candidate admission guard: a quarantined generation is never selected again
 /// (`activation.rs:216-218,695-697,1466-1518`).
-pub fn generation_allowed(quarantined: Vec<str>, generation: str) -> bool {
-    !contains_str(quarantined, generation)
+pub fn generation_allowed(
+    quarantined: Vec<state.GenerationId>,
+    generation: state.GenerationId,
+) -> bool {
+    !contains_generation(quarantined, generation)
 }
 
 priv fn noop_action() -> RecoveryAction {
@@ -325,12 +306,12 @@ priv fn noop_action() -> RecoveryAction {
 
 priv fn abandon_action(
     facts: DiskFacts,
-    intent: Option<Intent>,
+    pending: Option<state.PendingTransaction>,
 ) -> RecoveryAction {
-    let quarantine: Option<str> = match intent.clone() {
+    let quarantine: Option<state.GenerationId> = match pending.clone() {
         .Some(value) => {
             if value.start_attempted {
-                .Some(value.candidate.clone())
+                value.runtime_candidate()
             } else {
                 .None
             }
@@ -338,7 +319,7 @@ priv fn abandon_action(
         .None => .None,
     }
     let stop = facts.mode == .AfterApply
-        && match intent {
+        && match pending {
             .Some(value) => facts.service_active || value.start_attempted,
             .None => facts.service_active,
         }
@@ -354,55 +335,35 @@ priv fn abandon_action(
     }
 }
 
-/// Pure recovery decision (`activation.rs:885-1215`).
+/// Pure recovery decision (`activation.rs:1057-1215`).
 ///
-/// Precedence:
-/// 1. A durable `Confirmed` intent whose candidate still equals `current`, is intact and is not
-///    quarantined commits: clear the pending intent/owned request and never restart a service.
-/// 2. Any other pending intent restores the intact, non-quarantined previous generation when
-///    one exists; a candidate that was started is quarantined; `was_running` controls restart
-///    and `BeforeBootStart` performs disk-only recovery.
-/// 3. With no intact previous (or no previous at all), the active reference is cleared and no
+/// Precedence matches `recovery_inner` exactly:
+/// 1. With no pending transaction it is always a no-op (no current cleanup, no stop, no request
+///    removal), because recovery has no ownership proof over the request slot.
+/// 2. A durable `Confirmed` pending phase commits only when `current == candidate`
+///    (`activation.rs:1087-1100`); it calls `UpdateState::confirm` and clears the owned request.
+/// 3. Any other pending intent restores the intact, non-quarantined previous generation when one
+///    exists; a candidate that was started is quarantined; `was_running` controls restart and
+///    `BeforeBootStart` performs disk-only recovery.
+/// 4. With no intact previous (or no previous at all), the active reference is cleared and no
 ///    service is started (`NoGoodGeneration`).
-/// 4. With no pending intent, recovery never deletes an unowned request; it only clears a
-///    `current` reference that is not intact and stops an invalid service if required.
 ///
 /// The function is total and deterministic; applying the action and calling `recover` again is
 /// a no-op.
 pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
-    let .Some(intent) = journal.intent.clone() else {
-        // No pending transaction: never delete the request slot without ownership proof
-        // (`activation.rs:1078-1084`), but remove an invalid `current` reference fail-closed.
-        match facts.current.clone() {
-            .Some(current) => {
-                if !is_intact(journal.clone(), facts.clone(), current) {
-                    return RecoveryAction {
-                        outcome: .StoppedWithoutGeneration,
-                        current: .Clear,
-                        start_service: .None,
-                        stop_service: facts.mode == .AfterApply && facts.service_active,
-                        quarantine: .None,
-                        clear_pending: false,
-                        remove_request: false,
-                        require_good_generation: true,
-                    }
-                }
-            }
-            .None => {}
-        }
+    let .Some(pending) = journal.state.pending.clone() else {
+        // Rust `recovery_inner`: without a pending transaction recovery returns Ok(()) without
+        // mutating `current`, the service or the request slot (`activation.rs:1078-1084`).
+        return noop_action()
+    };
+    let .Some(candidate) = pending.runtime_candidate() else {
+        // Host-only pending transactions are not owned by the runtime activation recovery path.
         return noop_action()
     };
 
-    let candidate = intent.candidate.clone()
-    let candidate_intact = is_intact(journal.clone(), facts.clone(), candidate.clone())
-        && !is_quarantined(journal.clone(), facts.clone(), candidate.clone())
-
-    // Durable confirmation only commits when the active reference still names the candidate
-    // (`activation.rs:1087-1100`); a quarantined/non-intact candidate is never confirmed.
-    if intent.phase == .Confirmed
-        && facts.current == .Some(candidate.clone())
-        && candidate_intact
-    {
+    // `Confirmed` only commits when the active reference still names the candidate; intactness
+    // and quarantine are not rechecked by the oracle (`activation.rs:1087-1100`).
+    if pending.phase == .Confirmed && facts.current == .Some(candidate.clone()) {
         return RecoveryAction {
             outcome: .Confirmed,
             current: .Keep,
@@ -415,7 +376,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
         }
     }
 
-    let previous: Option<str> = match intent.previous.clone() {
+    let previous: Option<state.GenerationId> = match pending.runtime_previous() {
         .Some(value) => {
             if is_intact(journal.clone(), facts.clone(), value.clone()) {
                 .Some(value)
@@ -429,7 +390,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     let .Some(previous_generation) = previous else {
         // No healthy previous generation: stop, clear the reference and never start
         // (`activation.rs:967-997,1205-1223`).
-        return abandon_action(facts, .Some(intent))
+        return abandon_action(facts, .Some(pending))
     };
 
     let current_needs_switch = match facts.current.clone() {
@@ -438,11 +399,11 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     };
     let stop_service = facts.mode == .AfterApply
         && current_needs_switch
-        && (facts.service_active || intent.start_attempted || intent.was_running);
+        && (facts.service_active || pending.start_attempted || pending.was_running);
     let should_start = facts.mode == .AfterApply
-        && intent.was_running
+        && pending.was_running
         && (current_needs_switch || !facts.service_active);
-    let start_service: Option<str> = if should_start {
+    let start_service: Option<state.GenerationId> = if should_start {
         .Some(previous_generation.clone())
     } else {
         .None
@@ -452,7 +413,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     } else {
         CurrentUpdate.Keep
     };
-    let quarantine: Option<str> = if intent.start_attempted {
+    let quarantine: Option<state.GenerationId> = if pending.start_attempted {
         .Some(candidate)
     } else {
         .None
@@ -475,10 +436,17 @@ pub fn reconcile(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     recover(journal, facts)
 }
 
-/// Applies a recovery action to the pure journal and disk facts.
+/// Applies a recovery action to the pure state and disk facts.
 ///
-/// This is the testable model of the effects the privileged caller performs. Calling `recover`
-/// on the returned state yields a `NoOp` action, so a second recovery pass is idempotent.
+/// This is the testable model of the effects the privileged caller performs:
+/// - `Confirmed` applies `UpdateState::confirm` (schema-v2 confirmation semantics, including
+///   rollback selection/data schema, preview anchor handling and `last_committed_transaction`);
+/// - `Reverted` clears the pending transaction and quarantines a started candidate without
+///   rewriting confirmation fields;
+/// - `StoppedWithoutGeneration` clears pending/quarantine and leaves confirmation untouched.
+///
+/// Calling `recover` on the returned state yields a `NoOp` action, so a second recovery pass is
+/// idempotent.
 pub fn apply_recovery(
     journal: Journal,
     facts: DiskFacts,
@@ -487,7 +455,6 @@ pub fn apply_recovery(
     let next_journal = journal.clone()
     let next_facts = facts.clone()
 
-    let previous_intent = journal.intent.clone()
     match action.current {
         .Keep => {}
         .Set { generation } => {
@@ -508,46 +475,15 @@ pub fn apply_recovery(
     }
     match action.quarantine {
         .Some(generation) => {
-            if !contains_str(next_journal.quarantined.clone(), generation.clone()) {
-                next_journal.quarantined.push(generation.clone())
-            }
+            next_journal.state = next_journal.state.quarantine(generation)
         }
         .None => {}
     }
     if action.outcome == .Confirmed {
-        match previous_intent.clone() {
-            .Some(intent) => {
-                next_journal.confirmed = .Some(intent.candidate.clone())
-                match intent.previous {
-                    .Some(previous) => {
-                        if previous != intent.candidate {
-                            next_journal.rollback_target = .Some(previous)
-                        }
-                    }
-                    .None => {}
-                }
-            }
-            .None => {}
-        }
-    }
-    if action.outcome == .Reverted {
-        match previous_intent.clone() {
-            .Some(intent) => {
-                match intent.previous {
-                    .Some(previous) => {
-                        next_journal.confirmed = .Some(previous)
-                    }
-                    .None => {}
-                }
-            }
-            .None => {}
-        }
-    }
-    if action.outcome == .StoppedWithoutGeneration {
-        next_journal.confirmed = .None
+        next_journal.state = next_journal.state.confirm()
     }
     if action.clear_pending {
-        next_journal.intent = .None
+        next_journal.state.pending = .None
     }
     if action.remove_request {
         next_journal.request = .None

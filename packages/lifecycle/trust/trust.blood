@@ -12,11 +12,10 @@
 ///   (`descriptor_sequences` for exact-release descriptors)
 /// - `docs/architecture/adr/0018-channel-selection-and-pinning.md`
 ///
-/// Deliberate tightening vs Rust:
-/// - In Rust `catalog.rs:465` and `zerodeck-protocol/src/preview.rs:193`, sequence check uses `<`
-///   (allowing re-reads of the exact same sequence). Here `accept(existing, candidate, now_ns)`
-///   enforces STRICT forward progress (`candidate.sequence > floor`) so equal sequence is rejected
-///   as a replay, matching the block 10b invariant contract.
+/// Sequence admission matches Rust `catalog.rs:465`, `install_manifest.rs:88,244`,
+/// `zerodeck-install.rs:997` and `zerodeck-protocol/src/preview.rs:187`: only a sequence below the
+/// stored floor is rejected, while re-reading the same signed sequence is accepted.
+/// `preview_revocations` preserves the exact order and duplicates of serde on read/write.
 ///
 /// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
 namespace trust
@@ -554,30 +553,6 @@ priv fn sort_descriptor_seqs(items: Vec<DescriptorSeq>) -> Vec<DescriptorSeq> {
     out
 }
 
-priv fn sort_strings_unique(items: Vec<str>) -> Vec<str> {
-    let out = Vec.new<str>()
-    for item in items {
-        if !str_contains(out.clone(), item) {
-            out.push(item.clone())
-        }
-    }
-    let n = out.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if str_less(out[j], out[i]) {
-                let tmp = out[i].clone()
-                out[i] = out[j].clone()
-                out[j] = tmp
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
-    out
-}
-
 priv fn upsert_channel_seq(items: Vec<ChannelSeq>, channel: str, sequence: u64) -> Vec<ChannelSeq> {
     let out = Vec.new<ChannelSeq>()
     let updated = false
@@ -688,7 +663,7 @@ priv fn check_min_updater(min_updater: str, updater_version: str) -> Result<(), 
 /// 2. Trusted time only advances (clock backwards -> `Reject(.ClockRollback)`).
 /// 3. Metadata expiration fails closed (`expires_ns <= now_ns` -> `Reject(.MetadataExpired)`).
 /// 4. Pinned keyring digest (`trusted_root` / `preview_root`) cannot silently change.
-/// 5. Sequences must STRICTLY advance (`candidate > floor`); equal and lower values are rejected.
+/// 5. Sequences must not go below the floor (`candidate >= floor`); equal re-reads are accepted.
 /// 6. Channel (`stable`/`beta`/`testing`), exact descriptor, and preview floors are independent.
 /// 7. Revocations are permanent: a known revocation cannot be dropped or selected again.
 /// 8. `min_updater` is enforced against `updater_version`.
@@ -720,9 +695,8 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
             }
             let ch_name = channel.as_str()
             let floor = channel_floor(existing.clone(), channel)
-            // Strict forward progress: equal or lower sequence is rejected (tighter than
-            // `catalog.rs:465` which checks `<` for same-sequence reloads).
-            if sequence <= floor {
+            // Match Rust `catalog.rs:465`: only a sequence below the floor is rejected.
+            if sequence < floor {
                 return .Reject(.SequenceNotAdvancing {
                     scope: ch_name,
                     candidate: sequence,
@@ -785,7 +759,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Err(err) => return .Reject(err),
             }
             let floor = descriptor_floor(existing.clone(), tag)
-            if sequence <= floor {
+            if sequence < floor {
                 return .Reject(.SequenceNotAdvancing {
                     scope: tag.clone(),
                     candidate: sequence,
@@ -826,7 +800,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
-            if sequence <= existing.preview_sequence {
+            if sequence < existing.preview_sequence {
                 return .Reject(.SequenceNotAdvancing {
                     scope: "preview",
                     candidate: sequence,
@@ -844,14 +818,18 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                     return .Reject(.RevocationDropped { revocation: known.clone() })
                 }
             }
+            // Rust `main.rs:1627-1639`: existing order is preserved and only revocations not
+            // already present are appended; duplicates are never introduced or sorted away.
             let merged = Vec.new<str>()
             for known in existing.preview_revocations {
                 merged.push(known.clone())
             }
             for rev in revocations {
-                merged.push(rev.clone())
+                if !str_contains(merged.clone(), rev.clone()) {
+                    merged.push(rev.clone())
+                }
             }
-            let next_revocations = sort_strings_unique(merged)
+            let next_revocations = merged.clone()
             let next_preview_seq = if sequence > existing.preview_sequence {
                 sequence
             } else {
@@ -954,7 +932,7 @@ pub fn to_bytes(state: TrustState) -> Vec<u8> {
     w.u64(state.preview_sequence)
     w.key("preview_revocations")
     w.begin_array()
-    for rev in sort_strings_unique(state.preview_revocations) {
+    for rev in state.preview_revocations {
         w.str(rev)
     }
     w.end_array()
@@ -1065,14 +1043,10 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
                 let .Some(rev) = item.as_str() else {
                     return .Err(.InvalidField { field: "preview_revocations" })
                 }
-                if !is_valid_revocation(rev) {
-                    return .Err(.InvalidRevocation { value: rev })
-                }
                 preview_revocations.push(rev)
             }
         }
     }
-    preview_revocations = sort_strings_unique(preview_revocations)
 
     let trusted_time: Option<u64> = match value.get_view("trusted_time") {
         .None => .None,
@@ -1092,12 +1066,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
             .None
         } else {
             match v.as_str() {
-                .Some(s) => {
-                    if !is_valid_sha256(s) {
-                        return .Err(.InvalidDigest { field: "trusted_root", value: s })
-                    }
-                    .Some(s)
-                }
+                .Some(s) => .Some(s),
                 .None => return .Err(.InvalidField { field: "trusted_root" }),
             }
         },
@@ -1109,12 +1078,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
             .None
         } else {
             match v.as_str() {
-                .Some(s) => {
-                    if !is_valid_sha256(s) {
-                        return .Err(.InvalidDigest { field: "preview_root", value: s })
-                    }
-                    .Some(s)
-                }
+                .Some(s) => .Some(s),
                 .None => return .Err(.InvalidField { field: "preview_root" }),
             }
         },

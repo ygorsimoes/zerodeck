@@ -42,7 +42,7 @@ fn chan_candidate(
     }
 }
 
-test "sequence must strictly advance: equal rejected, lower rejected, higher accepted" {
+test "sequence floor: equal accepted, lower rejected, higher accepted" {
     let s0 = empty_state()
     let c5 = chan_candidate(.Stable, 5u64, "0.2.0", "0.1.0", "0.1.7", .None, false)
     let .Accept(s1) = accept(s0, c5, T0_NS) else {
@@ -52,13 +52,14 @@ test "sequence must strictly advance: equal rejected, lower rejected, higher acc
     assert channel_floor(s1.clone(), .Stable) == 5u64
     assert s1.trusted_time == .Some(T0_S)
 
-    // Equal sequence is rejected (strict forward progress against replay).
+    // Equal sequence is accepted like Rust catalog.rs:465 / preview.rs:187 (floor unchanged).
     let c5_again = chan_candidate(.Stable, 5u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
-    assert accept(s1.clone(), c5_again, T1_NS) == .Reject(.SequenceNotAdvancing {
-        scope: "stable",
-        candidate: 5u64,
-        floor: 5u64,
-    })
+    let .Accept(s1_same) = accept(s1.clone(), c5_again, T1_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s1_same.clone(), .Stable) == 5u64
+    assert s1_same.trusted_time == .Some(1800000100u64)
 
     // Lower sequence is rejected (current floor > candidate).
     let c4 = chan_candidate(.Stable, 4u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
@@ -331,7 +332,7 @@ test "explicit pin overrides channel selection but never bypasses the floor" {
     let ch_ok = chan_candidate(.Stable, 99u64, "0.9.0", "0.1.0", "0.1.7", .None, false)
     let pin_stale = TrustCandidate.ExactDescriptor {
         tag: "v0.1.7",
-        sequence: 3u64,
+        sequence: 2u64,
         expires_ns: EXP_NS,
         version: "0.1.7",
         min_updater: "0.1.0",
@@ -347,7 +348,7 @@ test "explicit pin overrides channel selection but never bypasses the floor" {
         T1_NS,
     ) == .Reject(.SequenceNotAdvancing {
         scope: "v0.1.7",
-        candidate: 3u64,
+        candidate: 2u64,
         floor: 3u64,
     })
 
@@ -430,4 +431,53 @@ test "trust state JSON roundtrips deterministically and rejects unknown schemas"
     assert parse(future.view_of(), MAX_TRUST_BYTES) == .Err(.UnsupportedSchema { schema: 2u64 })
     let zero = str_to_bytes("{\"schema\":0}")
     assert parse(zero.view_of(), MAX_TRUST_BYTES) == .Err(.UnsupportedSchema { schema: 0u64 })
+}
+
+test "preview index equal sequence accepted and revocations preserve order and duplicates" {
+    let revs = Vec.new<str>()
+    revs.push(revocation_key(7u64, DIG_1))
+    let .Accept(s1) = accept(
+        empty_state(),
+        .PreviewIndex {
+            sequence: 1u64,
+            expires_ns: EXP_NS,
+            revocations: revs.clone(),
+            preview_root: ROOT_B.clone(),
+        },
+        T0_NS,
+    ) else { assert false; return }
+
+    let .Accept(s2) = accept(
+        s1,
+        .PreviewIndex {
+            sequence: 1u64,
+            expires_ns: EXP_NS,
+            revocations: revs,
+            preview_root: ROOT_B,
+        },
+        T1_NS,
+    ) else { assert false; return }
+    assert s2.preview_sequence == 1u64
+    assert s2.preview_revocations.len() == 1u64
+
+    // TrustState serde preserves arbitrary strings, order and duplicates (no validation here;
+    // signed index processing validates and deduplicates on admission only).
+    let raw = "{\"schema\":1,\"preview_revocations\":[\"z\",\"a\",\"z\",\"0/not-a-digest\"],\"trusted_root\":\"not-a-digest\",\"preview_root\":\"also-not\"}"
+    let .Ok(parsed) = parse(str_to_bytes(raw).view_of(), MAX_TRUST_BYTES) else {
+        assert false
+        return
+    }
+    assert parsed.preview_revocations.len() == 4u64
+    assert parsed.preview_revocations[0u64] == "z"
+    assert parsed.preview_revocations[1u64] == "a"
+    assert parsed.preview_revocations[2u64] == "z"
+    assert parsed.preview_revocations[3u64] == "0/not-a-digest"
+    assert parsed.trusted_root == .Some("not-a-digest")
+    assert parsed.preview_root == .Some("also-not")
+    let encoded = to_bytes(parsed.clone())
+    let .Ok(decoded) = parse(encoded.view_of(), MAX_TRUST_BYTES) else {
+        assert false
+        return
+    }
+    assert decoded == parsed
 }

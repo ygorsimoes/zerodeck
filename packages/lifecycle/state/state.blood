@@ -1210,7 +1210,7 @@ priv fn parse_v1_preview_value(value: std.json.Value) -> Result<PreviewSession, 
         .Some(generation) => {
             let selection = match anchor_channel {
                 .Some(channel) => Selection.Follow { channel },
-                .None => .Unknown,
+                .None => Selection.Unknown,
             }
             .Some(ConfirmedGeneration {
                 generation,

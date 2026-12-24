@@ -486,3 +486,60 @@ test "recover-boot writes boot-recovery marker and fails closed without boot_id"
         }
     }
 }
+
+test "restored directory entries receive their recorded mode (0700)" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-dirmode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000007"
+        let bdir: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+
+        let target: str = std.path.join(state_dir, "private")
+        let backup: str = std.path.join(bdir, "0.backup")
+        write_file(std.path.join(target, "old.txt"), "remove-me")?
+        write_file(std.path.join(backup, "secret.txt"), "kept")?
+
+        let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":448,\"existed\":true,\"directory\":true}]}\n"
+        write_file(std.path.join(state_dir, JOURNAL_FILE), json)?
+
+        let .Ok(_) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert std.sys.Fs.read_text(std.path.join(target, "secret.txt"))? == "kept"
+        assert !std.sys.Fs.exists(std.path.join(target, "old.txt"))?
+        let st: std.sys.Stat = std.sys.Fs.lstat(target)?
+        assert (st.mode.to_u32() & 511u32) == 448u32
+    }
+}
+
+test "retained backup cleanup failures do not turn a successful restore into an error" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000008"
+        let target: str = std.path.join(state_dir, "update.json")
+        let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+        let backup: str = std.path.join(state_dir, "backup")
+        write_file(target, "new")?
+        write_file(backup, "old")?
+        // A regular file at the retained directory path makes directory cleanup fail; Rust
+        // ignores retained cleanup errors after removing the journal.
+        write_file(retained, "blocker")?
+        seed_journal(root, tx_id, "mutating", target, backup)?
+
+        let .Ok(lines) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert lines.len() == 1u64
+        assert std.sys.Fs.read_text(target)? == "old"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, JOURNAL_FILE))?
+    }
+}

@@ -1,13 +1,14 @@
 /// Tests for the independent recovery parser and decision precedence.
 ///
-/// This suite includes the whole journal corpus and compares the controller parser's result with
-/// the independent recovery reader, then exercises abort/confirmation precedence and idempotent
-/// reconciliation.
+/// The shared corpus records both the controller oracle expectation (`RecoveryJournal::read`) and
+/// the independent recoverer expectation (`zerodeck-recover`), including the fields each reader
+/// ignores or defaults. The independent reader still rejects unsafe paths/trust targets.
 namespace recover_reader
 
 struct FixtureCase {
     name: str,
-    expected: str,
+    controller_expected: str,
+    recover_expected: str,
 }
 
 fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
@@ -40,47 +41,63 @@ fn read_marker_str(name: str) -> str needs { std.sys.Fs } {
     return text.trim()
 }
 
+fn case(name: str, controller: str, recover: str) -> FixtureCase {
+    FixtureCase {
+        name: name.clone(),
+        controller_expected: controller.clone(),
+        recover_expected: recover.clone(),
+    }
+}
+
 fn corpus_cases() -> Vec<FixtureCase> {
     let cases = Vec.new<FixtureCase>()
-    cases.push(FixtureCase { name: "valid_prepared.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_published.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_confirmed.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_defaults.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_large_ok.json", expected: "ok" })
-    cases.push(FixtureCase { name: "invalid_missing_id.json", expected: "missing_field" })
-    cases.push(FixtureCase { name: "invalid_missing_schema.json", expected: "missing_field" })
-    cases.push(FixtureCase { name: "invalid_missing_backups.json", expected: "missing_field" })
-    cases.push(FixtureCase { name: "invalid_missing_path.json", expected: "missing_field" })
-    cases.push(FixtureCase { name: "invalid_missing_backup.json", expected: "missing_field" })
-    cases.push(FixtureCase { name: "invalid_uuid.json", expected: "invalid_uuid" })
-    cases.push(FixtureCase { name: "invalid_noncanonical_uuid.json", expected: "noncanonical_uuid" })
-    cases.push(FixtureCase { name: "invalid_schema_future.json", expected: "unsupported_schema" })
-    cases.push(FixtureCase { name: "invalid_phase.json", expected: "invalid_phase" })
-    cases.push(FixtureCase { name: "invalid_duplicate_entry.json", expected: "duplicate_entry" })
-    cases.push(FixtureCase { name: "invalid_truncated.json", expected: "malformed_json" })
-    cases.push(FixtureCase { name: "invalid_empty.json", expected: "malformed_json" })
-    cases.push(FixtureCase { name: "invalid_bad_path.json", expected: "invalid_path" })
-    cases.push(FixtureCase { name: "invalid_trust_target.json", expected: "forbidden_path" })
+    cases.push(case("valid_mutating.json", "ok", "ok"))
+    cases.push(case("valid_committing.json", "ok", "ok"))
+    cases.push(case("valid_defaults.json", "ok", "ok"))
+    cases.push(case("valid_large_ok.json", "ok", "ok"))
+    cases.push(case("valid_nested_state_trust.json", "ok", "ok"))
+    cases.push(case("valid_nested_data_trust.json", "ok", "ok"))
+    cases.push(case("recover_missing_phase.json", "missing_field", "ok"))
+    cases.push(case("recover_missing_created_at.json", "missing_field", "ok"))
+    cases.push(case("recover_missing_backups.json", "missing_field", "ok"))
+    cases.push(case("recover_missing_mode.json", "missing_field", "ok"))
+    cases.push(case("invalid_missing_id.json", "missing_field", "missing_field"))
+    cases.push(case("invalid_missing_schema.json", "missing_field", "missing_field"))
+    cases.push(case("invalid_missing_backups.json", "missing_field", "ok"))
+    cases.push(case("invalid_missing_created_at.json", "missing_field", "ok"))
+    cases.push(case("invalid_missing_mode.json", "missing_field", "ok"))
+    cases.push(case("invalid_missing_path.json", "missing_field", "missing_field"))
+    cases.push(case("invalid_missing_backup.json", "missing_field", "missing_field"))
+    cases.push(case("invalid_uuid.json", "invalid_uuid", "invalid_uuid"))
+    cases.push(case("invalid_noncanonical_uuid.json", "noncanonical_uuid", "noncanonical_uuid"))
+    cases.push(case("invalid_schema_future.json", "unsupported_schema", "unsupported_schema"))
+    cases.push(case("invalid_phase.json", "invalid_phase", "ok"))
+    cases.push(case("invalid_phase_confirmed.json", "invalid_phase", "ok"))
+    cases.push(case("invalid_phase_prepared.json", "invalid_phase", "ok"))
+    cases.push(case("invalid_phase_published.json", "invalid_phase", "ok"))
+    cases.push(case("invalid_duplicate_entry.json", "duplicate_entry", "duplicate_entry"))
+    cases.push(case("invalid_truncated.json", "malformed_json", "malformed_json"))
+    cases.push(case("invalid_empty.json", "malformed_json", "malformed_json"))
+    cases.push(case("invalid_bad_path.json", "invalid_path", "invalid_path"))
+    cases.push(case("invalid_trust_target.json", "forbidden_path", "forbidden_path"))
     cases
 }
 
 fn phase_tag(phase: Phase) -> u8 {
     match phase {
-        .Prepared => 1u8,
-        .Published => 2u8,
-        .Confirmed => 3u8,
+        .Mutating => 1u8,
+        .Committing => 2u8,
     }
 }
 
 fn journal_phase_tag(phase: journal.Phase) -> u8 {
     match phase {
-        .Prepared => 1u8,
-        .Published => 2u8,
-        .Confirmed => 3u8,
+        .Mutating => 1u8,
+        .Committing => 2u8,
     }
 }
 
-test "the whole journal corpus agrees with the controller parser" {
+test "the corpus matches each Rust oracle independently" {
     provide { std.sys.Host } {
         let cases = corpus_cases()
         assert cases.len() >= 12u64
@@ -88,48 +105,64 @@ test "the whole journal corpus agrees with the controller parser" {
             let bytes = fixture(case.name)
             let controller = journal.parse(bytes.view_of(), journal.MAX_JOURNAL_BYTES)
             let recovery = parse(bytes.view_of(), MAX_JOURNAL_BYTES)
-            match (controller, recovery) {
-                (.Ok(a), .Ok(b)) => {
-                    assert case.expected == "ok"
-                    assert a.id == b.id
-                    assert a.schema == b.schema
-                    assert journal_phase_tag(a.phase) == phase_tag(b.phase)
-                    assert a.created_at == b.created_at
-                    assert a.backups.len() == b.backups.len()
-                    assert a.entries.len() == b.entries.len()
-                    for i in 0u64..a.backups.len() {
-                        assert a.backups[i].path == b.backups[i].path
-                        assert a.backups[i].backup == b.backups[i].backup
-                        assert a.backups[i].mode == b.backups[i].mode
-                        assert a.backups[i].existed == b.backups[i].existed
-                        assert a.backups[i].directory == b.backups[i].directory
+            match controller {
+                .Ok(a) => {
+                    assert case.controller_expected == "ok"
+                    match recovery {
+                        .Ok(b) => {
+                            assert case.recover_expected == "ok"
+                            assert a.id == b.id
+                            assert a.schema == b.schema
+                            assert journal_phase_tag(a.phase) == phase_tag(b.phase)
+                            assert a.created_at == b.created_at
+                            assert a.backups.len() == b.backups.len()
+                            for i in 0u64..a.backups.len() {
+                                assert a.backups[i].path == b.backups[i].path
+                                assert a.backups[i].backup == b.backups[i].backup
+                                assert a.backups[i].mode == b.backups[i].mode
+                                assert a.backups[i].existed == b.backups[i].existed
+                                assert a.backups[i].directory == b.backups[i].directory
+                            }
+                        }
+                        .Err(err) => {
+                            assert case.recover_expected != "ok"
+                            assert err.code() == case.recover_expected
+                        }
                     }
                 }
-                (.Err(a), .Err(b)) => {
-                    assert case.expected != "ok"
-                    assert a.code() == b.code()
-                    assert b.code() == case.expected
+                .Err(err) => {
+                    assert case.controller_expected != "ok"
+                    assert err.code() == case.controller_expected
+                    match recovery {
+                        .Ok(_) => assert case.recover_expected == "ok",
+                        .Err(recovery_err) => {
+                            assert case.recover_expected != "ok"
+                            assert recovery_err.code() == case.recover_expected
+                        }
+                    }
                 }
-                _ => assert false,
             }
         }
     }
 }
 
-test "parse round-trips and enforces the explicit max_bytes parameter" {
+test "parse round-trips exact Rust writer bytes and enforces the explicit max_bytes parameter" {
     provide { std.sys.Host } {
-        let bytes = fixture("valid_published.json")
-        let .Ok(j) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
-            assert false
-            return
+        for name in ["valid_mutating.json", "valid_committing.json"] {
+            let bytes = fixture(name)
+            let .Ok(j) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
+                assert false
+                return
+            }
+            let encoded = to_bytes(j.clone())
+            assert encoded == to_bytes(j)
+            assert encoded == bytes
+            let .Ok(decoded) = parse(encoded.view_of(), MAX_JOURNAL_BYTES) else {
+                assert false
+                return
+            }
+            assert decoded == j
         }
-        let encoded = to_bytes(j)
-        assert encoded == to_bytes(j)
-        let .Ok(decoded) = parse(encoded.view_of(), MAX_JOURNAL_BYTES) else {
-            assert false
-            return
-        }
-        assert decoded == j
 
         let large = fixture("valid_large_ok.json")
         assert parse(large.view_of(), 1024u64).err().is_some()
@@ -137,22 +170,51 @@ test "parse round-trips and enforces the explicit max_bytes parameter" {
     }
 }
 
+test "recover defaults match zerodeck-recover: missing phase/created_at/backups/mode" {
+    provide { std.sys.Host } {
+        let .Ok(missing_phase) = parse(fixture("recover_missing_phase.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert missing_phase.phase == .Mutating
+        assert missing_phase.backups.len() == 1u64
+
+        let .Ok(missing_created) = parse(fixture("recover_missing_created_at.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert missing_created.created_at == 0u64
+
+        let .Ok(no_backups) = parse(fixture("recover_missing_backups.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert no_backups.backups.is_empty()
+        assert no_backups.entries.is_empty()
+
+        let .Ok(default_mode) = parse(fixture("recover_missing_mode.json").view_of(), MAX_JOURNAL_BYTES) else {
+            assert false
+            return
+        }
+        assert default_mode.backups[0u64].mode == 384u32
+    }
+}
+
 test "precedence: abort marker wins over confirmation" {
     provide { std.sys.Host } {
-        let .Ok(prepared) = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES) else {
+        let .Ok(mutating) = parse(fixture("valid_mutating.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }
         let marker = read_marker_str("marker_matching.txt")
         assert decide_recovery(RecoveryState {
-            journal: prepared.clone(),
+            journal: mutating.clone(),
             marker: .Some(marker.clone()),
             aborted: false,
         }) == .CleanupOnly
 
-        // Even with a matching confirmation marker, an abort marker forces rollback.
         let aborted = decide_recovery(RecoveryState {
-            journal: prepared.clone(),
+            journal: mutating.clone(),
             marker: .Some(marker),
             aborted: true,
         })
@@ -168,12 +230,12 @@ test "precedence: abort marker wins over confirmation" {
 
 test "precedence: missing marker restores, different UUID does not confirm, and trust is never touched" {
     provide { std.sys.Host } {
-        let .Ok(published) = parse(fixture("valid_published.json").view_of(), MAX_JOURNAL_BYTES) else {
+        let .Ok(committing) = parse(fixture("valid_committing.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }
         let restore = decide_recovery(RecoveryState {
-            journal: published.clone(),
+            journal: committing.clone(),
             marker: .None,
             aborted: false,
         })
@@ -190,7 +252,7 @@ test "precedence: missing marker restores, different UUID does not confirm, and 
 
         let different = read_marker_str("marker_different.txt")
         let not_confirmed = decide_recovery(RecoveryState {
-            journal: published.clone(),
+            journal: committing.clone(),
             marker: .Some(different),
             aborted: false,
         })
@@ -201,34 +263,34 @@ test "precedence: missing marker restores, different UUID does not confirm, and 
 
         let matching = read_marker_str("marker_matching_published.txt")
         assert decide_recovery(RecoveryState {
-            journal: published.clone(),
+            journal: committing.clone(),
             marker: .Some(matching),
             aborted: false,
         }) == .CleanupOnly
 
         let noncanonical = read_marker_str("marker_noncanonical.txt")
         assert decide_recovery(RecoveryState {
-            journal: published.clone(),
+            journal: committing,
             marker: .Some(noncanonical),
             aborted: false,
         }) == .Nothing
 
-        // A confirmed journal permits cleanup when no marker remains.
-        let .Ok(confirmed) = parse(fixture("valid_confirmed.json").view_of(), MAX_JOURNAL_BYTES) else {
+        // A phase spelling ignored by Rust recover never commits on its own.
+        let .Ok(confirmed_phase) = parse(fixture("invalid_phase_confirmed.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }
         assert decide_recovery(RecoveryState {
-            journal: confirmed,
+            journal: confirmed_phase,
             marker: .None,
             aborted: false,
-        }) == .CleanupOnly
+        }) == .RestoreBackups { paths: Vec.new<str>() }
     }
 }
 
 test "reconcile twice returns the same recovery action" {
     provide { std.sys.Host } {
-        let .Ok(j) = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES) else {
+        let .Ok(j) = parse(fixture("valid_mutating.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }

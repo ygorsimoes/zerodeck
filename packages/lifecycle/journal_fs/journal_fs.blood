@@ -203,26 +203,10 @@ pub fn write_private_atomic(path: str, bytes: [u8], sync_mode: std.os.SyncMode)
     sync_parent_dir(parent)
 }
 
-/// Reads a regular file via an open non-blocking `O_NOFOLLOW` descriptor with an explicit byte
-/// bound. Returns `.Ok(.None)` when the path does not exist, rejects non-regular files (including
-/// symlinks and FIFOs), and enforces `max_bytes` both before reading (`stat_fd.len`) and while
-/// reading (`read_some_max`).
-pub fn read_file_limited(path: str, max_bytes: u64)
-    -> Result<Option<Vec<u8>>, JournalFsError> needs { std.sys.Fs } {
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    } catch {
-        std.sys.IoError { path: p, kind } => {
-            if kind == .NotFound {
-                return .Ok(.None)
-            }
-            return .Err(.Io { path: p, kind })
-        }
-    }
-    defer {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
-    }
-
+/// Reads a regular file from an already-open descriptor with an explicit byte bound. The
+/// descriptor is never closed here; callers own it and close it via `defer`.
+priv fn read_fd_limited(fd: std.os.Fd, path: str, max_bytes: u64)
+    -> Result<Vec<u8>, JournalFsError> needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
     } catch {
@@ -238,8 +222,6 @@ pub fn read_file_limited(path: str, max_bytes: u64)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
     let total: u64 = 0u64
     loop {
-        // Ask for at most one byte past `max_bytes` so a concurrent file growth is detected
-        // cleanly instead of reading unbounded bytes.
         let remaining: u64 = if total > max_bytes { 0u64 } else { max_bytes - total }
         let want: u64 = if remaining < READ_CHUNK_BYTES {
             if remaining == std.sys.MAX_FILE_LEN { remaining } else { remaining + 1u64 }
@@ -259,7 +241,30 @@ pub fn read_file_limited(path: str, max_bytes: u64)
             return .Err(.OverLimit { path: path.clone(), size: total, max: max_bytes })
         }
     }
-    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads a regular file via an open non-blocking `O_NOFOLLOW` descriptor with an explicit byte
+/// bound. Returns `.Ok(.None)` when the path does not exist, rejects non-regular files (including
+/// symlinks and FIFOs), and enforces `max_bytes` both before reading (`stat_fd.len`) and while
+/// reading (`read_some_max`).
+pub fn read_file_limited(path: str, max_bytes: u64)
+    -> Result<Option<Vec<u8>>, JournalFsError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let bytes = read_fd_limited(fd, path.clone(), max_bytes)?
+    .Ok(.Some(bytes))
 }
 
 /// Reads and parses the v1 recovery journal using an explicit `max_bytes` bound.
@@ -300,19 +305,24 @@ pub fn read_journal_real_size(root: str)
             return .Err(.Io { path: p, kind })
         }
     }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
     } catch {
-        err => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
-            return .Err(map_io(err))
-        }
+        err => return .Err(map_io(err)),
     }
-    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
     if st.kind != .File {
-        return .Err(.NotRegularFile { path })
+        return .Err(.NotRegularFile { path: path.clone() })
     }
-    read_journal_with_limit(root, st.len)
+    // Read the already-sized descriptor itself; never reopen by path (no TOCTOU swap, and growth
+    // beyond the observed `st.len` is failed closed as `OverLimit`).
+    let bytes = read_fd_limited(fd, path.clone(), st.len)?
+    match journal.parse(bytes.view_of(), st.len) {
+        .Ok(j) => .Ok(.Some(j)),
+        .Err(err) => .Err(.InvalidJournal { err }),
+    }
 }
 
 /// Writes the v1 recovery journal atomically with mode `0o600` and `SyncMode.Stable`.

@@ -67,14 +67,13 @@ pub struct FileEntry {
 
 /// Per-root snapshot recorded in schema 2 manifests (`backup.rs:47-51`).
 ///
-/// The wire keys `root` and `state` match Rust exactly; `files` is optional (omitted when empty)
-/// so schema 2 archives produced by Rust round-trip without extra keys while manifests carrying
-/// per-file SHA-256 inventories are validated and encoded deterministically.
+/// The wire shape is exactly `{ root, state }`; schema 2 is frozen and has no per-file inventory.
+/// Unknown JSON fields (for example an experimental `files` key) are ignored on parse just like
+/// Rust serde, and never re-encoded.
 @derive(Eq)
 pub struct RootEntry {
     pub root: str,
     pub state: RootState,
-    pub files: Vec<FileEntry>,
 }
 
 /// Backup manifest stored at `manifest.json` (`crates/zerodeck-updater/src/backup.rs:54-62`).
@@ -251,19 +250,23 @@ pub fn previous_artifact_name(root: str, tx_id: str) -> str {
 }
 
 /// Paths that backup/restore must never touch (`journal.rs:6`, `recover/src/main.rs:4-6`,
-/// ADR 0017). Monotonic trust state (`state/trust.json`) is never restored.
+/// ADR 0017). Only the update root's monotonic `state/trust.json` is forbidden; a nested
+/// `settings/state/trust.json` or `data/state/trust.json` is ordinary plugin data.
 pub fn is_forbidden_path(path: str) -> bool {
-    if path == "trust.json" || path == "state/trust.json" {
+    if path == "state/trust.json" {
         return true
     }
-    let after_state = false
-    for part in path.split("/") {
-        if after_state && part == "trust.json" {
-            return true
-        }
-        after_state = part == "state"
+    let suffix = "/state/trust.json"
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
     }
-    false
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for part in prefix.split("/") {
+        if part == "settings" || part == "data" {
+            return false
+        }
+    }
+    true
 }
 
 /// Returns the top-level segment of a relative path, e.g. `"settings"` for `"settings/a.json"`.
@@ -402,15 +405,6 @@ priv fn find_root_entry(entries: Vec<RootEntry>, root: str) -> Option<RootEntry>
     .None
 }
 
-priv fn find_file_entry(files: Vec<FileEntry>, path: str) -> Option<FileEntry> {
-    for file in files {
-        if file.path == path {
-            return .Some(file.clone())
-        }
-    }
-    .None
-}
-
 /// Computes the deterministic canonical sort order for known roots (`settings`, `data`).
 priv fn all_known_roots() -> Vec<str> {
     let roots = Vec.with_capacity<str>(2u64)
@@ -426,17 +420,14 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
     }
     let covered = validate_root_list(manifest.roots)?
     if manifest.schema == LEGACY_BACKUP_SCHEMA {
-        // Schema 1 carries no `root_states` (`backup.rs:58-60`).
-        if !manifest.root_states.is_empty() {
-            return .Err(.InvalidField { field: "root_states" })
-        }
+        // Rust tolerates an unused/default `root_states` field on schema 1 manifests
+        // (`backup.rs:54-62`); restore ignores it for legacy schema 1.
         return .Ok(())
     }
 
     // Schema 2: exactly one state per covered root, no uncovered or repeated states
     // (`crates/zerodeck-updater/src/backup.rs:342-364`).
     let seen_roots = Vec.with_capacity<str>(manifest.root_states.len())
-    let total_size = 0u64
     for entry in manifest.root_states {
         if !str_contains(covered.clone(), entry.root) {
             return .Err(.UncoveredRootState { root: entry.root.clone() })
@@ -445,22 +436,6 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
             return .Err(.DuplicateRootState { root: entry.root.clone() })
         }
         seen_roots.push(entry.root.clone())
-
-        if entry.state != .Present && !entry.files.is_empty() {
-            return .Err(.UnexpectedContents { root: entry.root.clone(), state: entry.state })
-        }
-        let seen_paths = Vec.with_capacity<str>(entry.files.len())
-        for f in entry.files {
-            validate_file_entry(f.clone(), .Some(entry.root.clone()))?
-            if str_contains(seen_paths.clone(), f.path) {
-                return .Err(.DuplicatePath { path: f.path.clone() })
-            }
-            seen_paths.push(f.path.clone())
-            total_size = sat_add(total_size, f.size)
-            if total_size > MAX_BACKUP_BYTES {
-                return .Err(.ArchiveTooLarge { size: total_size, max: MAX_BACKUP_BYTES })
-            }
-        }
     }
     for root in covered {
         if !str_contains(seen_roots.clone(), root) {
@@ -477,53 +452,6 @@ priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, BackupError> {
         std.json.Bad { .. } => return .Err(.MalformedJson),
     }
     .Ok(value)
-}
-
-priv fn parse_file_entry_json(item: std.json.Value, root: str) -> Result<FileEntry, BackupError> {
-    if !item.is_object() {
-        return .Err(.InvalidField { field: "files" })
-    }
-    let path_v = match item.get_view("path") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "path" }),
-    }
-    let path = match path_v.as_str() {
-        .Some(s) => s,
-        .None => return .Err(.InvalidField { field: "path" }),
-    }
-    let sha_v = match item.get_view("sha256") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "sha256" }),
-    }
-    let sha256 = match sha_v.as_str() {
-        .Some(s) => s,
-        .None => return .Err(.InvalidField { field: "sha256" }),
-    }
-    let size = match item.get_view("size") {
-        .Some(v) => match v.as_u64() {
-            .Some(n) => n,
-            .None => return .Err(.InvalidField { field: "size" }),
-        },
-        .None => 0u64,
-    }
-    let mode_u64 = match item.get_view("mode") {
-        .Some(v) => match v.as_u64() {
-            .Some(n) => n,
-            .None => return .Err(.InvalidField { field: "mode" }),
-        },
-        .None => DEFAULT_FILE_MODE.to_u64(),
-    }
-    if mode_u64 > U32_MAX {
-        return .Err(.InvalidField { field: "mode" })
-    }
-    let entry = FileEntry {
-        path,
-        sha256,
-        size,
-        mode: mode_u64.to_u32(),
-    }
-    validate_file_entry(entry.clone(), .Some(root.clone()))?
-    .Ok(entry)
 }
 
 /// Parses a schema v1 or v2 backup manifest from raw bytes.
@@ -621,23 +549,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Manifest, BackupError> {
                     .Some(s) => s,
                     .None => return .Err(.InvalidRootState { value: state_str }),
                 }
-                let files = Vec.new<FileEntry>()
-                match item.get_view("files") {
-                    .None => {}
-                    .Some(files_v) => {
-                        if !files_v.is_array() {
-                            return .Err(.InvalidField { field: "files" })
-                        }
-                        for j in 0u64..files_v.len() {
-                            let .Some(fv) = files_v.at_view(j) else {
-                                return .Err(.MalformedJson)
-                            }
-                            let parsed_file = parse_file_entry_json(fv, root.clone())?
-                            files.push(parsed_file)
-                        }
-                    }
-                }
-                root_states.push(RootEntry { root, state, files })
+                root_states.push(RootEntry { root, state })
             }
         }
     }
@@ -692,9 +604,9 @@ priv fn sort_files(files: Vec<FileEntry>) -> Vec<FileEntry> {
 /// Deterministic compact JSON encoding matching Rust field names and trailing newline
 /// (`crates/zerodeck-updater/src/backup.rs:47-62`).
 ///
-/// `root_states` is omitted for schema 1 (matching `skip_serializing_if = "Vec::is_empty"`).
-/// Inside each schema 2 `root_states` entry, `files` is omitted when empty and sorted by path
-/// when present.
+/// `root_states` is omitted for schema 1 when empty (matching `skip_serializing_if =
+/// "Vec::is_empty"`). Each schema 2 entry is exactly `{ root, state }`; there is no file
+/// inventory extension.
 pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -722,23 +634,6 @@ pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
                     w.str(entry.root)
                     w.key("state")
                     w.str(entry.state.as_str())
-                    if !entry.files.is_empty() {
-                        w.key("files")
-                        w.begin_array()
-                        for f in sort_files(entry.files) {
-                            w.begin_object()
-                            w.key("path")
-                            w.str(f.path)
-                            w.key("sha256")
-                            w.str(f.sha256)
-                            w.key("size")
-                            w.u64(f.size)
-                            w.key("mode")
-                            w.u64(f.mode.to_u64())
-                            w.end_object()
-                        }
-                        w.end_array()
-                    }
                     w.end_object()
                 }
                 .None => {}
@@ -773,9 +668,12 @@ priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
 ///    cumulative size <= 256 MiB).
 /// 4. Keeps roots outside `manifest.roots` strictly untouched (`found04_06`).
 /// 5. Emits ordered steps: validate -> recover stale -> stage -> park/swap -> confirm -> cleanup.
+/// `staged_roots` lists the root directories observed to exist in the extracted staging tree
+/// (`path_exists(staging/<root>)`), including directory-only roots with no regular file entries.
 pub fn plan_restore(
     manifest: Manifest,
     archive_entries: Vec<FileEntry>,
+    staged_roots: Vec<str>,
     expected_sha256: str,
     actual_sha256: str,
     archive_bytes: u64,
@@ -837,45 +735,25 @@ pub fn plan_restore(
                 return .Err(.MissingRootState { root: root.clone() })
             }
             let files = entries_for_root(archive_entries.clone(), root)
+            // Rust `plan_schema_two_root` checks `path_exists(&staged)`; a directory-only staged
+            // root counts as contents for absent/empty and as present for a present root.
+            let staged_exists = str_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
             match root_entry.state {
                 .Absent => {
-                    if !files.is_empty() {
+                    if staged_exists {
                         return .Err(.UnexpectedContents { root: root.clone(), state: .Absent })
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .Remove })
                 }
                 .Empty => {
-                    if !files.is_empty() {
+                    if staged_exists {
                         return .Err(.UnexpectedContents { root: root.clone(), state: .Empty })
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .RecreateEmpty })
                 }
                 .Present => {
-                    if files.is_empty() {
+                    if !staged_exists {
                         return .Err(.MissingContents { root: root.clone() })
-                    }
-                    // If the manifest declared a per-file inventory, enforce exact match on
-                    // paths, sizes, and SHA-256 digests.
-                    if !root_entry.files.is_empty() {
-                        for declared in root_entry.files {
-                            let .Some(observed) = find_file_entry(files.clone(), declared.path) else {
-                                return .Err(.MissingContents { root: root.clone() })
-                            }
-                            if observed.sha256 != declared.sha256 {
-                                return .Err(.DigestMismatch {
-                                    expected: declared.sha256.clone(),
-                                    actual: observed.sha256,
-                                })
-                            }
-                            if observed.size != declared.size {
-                                return .Err(.InvalidField { field: "size" })
-                            }
-                        }
-                        for observed in files {
-                            if find_file_entry(root_entry.files.clone(), observed.path).is_none() {
-                                return .Err(.UnexpectedContents { root: root.clone(), state: .Present })
-                            }
-                        }
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .Replace { files } })
                 }
@@ -887,7 +765,8 @@ pub fn plan_restore(
         // warning instead of inferring deletion or emptying.
         for root in covered {
             let files = entries_for_root(archive_entries.clone(), root)
-            if files.is_empty() {
+            let staged_exists = str_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            if !staged_exists {
                 let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
                 warnings.push(warning.clone())
                 root_plans.push(RootPlan {

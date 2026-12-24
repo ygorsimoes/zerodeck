@@ -460,3 +460,32 @@ test "operation transitions keep terminal phases closed" {
     assert failed.error == .Some("boom")
     assert failed.finished_at_ns == .Some(T0 + 4u64)
 }
+
+test "CheckUpdates is accepted like the protocol validator" {
+    let state = current_state()
+    let check = Plan {
+        action: .CheckUpdates { channel: .Some("stable") },
+        target: .None,
+        ..upgrade_plan()
+    }
+    assert valid_plan(check.clone(), T0, state.clone()) == .Ok(true)
+    let no_channel = Plan {
+        action: .CheckUpdates { channel: .None },
+        target: .None,
+        ..upgrade_plan()
+    }
+    assert valid_plan(no_channel, T0, state.clone()) == .Ok(true)
+    let bad_channel = Plan {
+        action: .CheckUpdates { channel: .Some("nightly") },
+        target: .None,
+        ..upgrade_plan()
+    }
+    assert valid_plan(bad_channel, T0, state.clone()) == .Err(.InvalidChannel)
+    let with_source = Plan {
+        action: .CheckUpdates { channel: .Some("stable") },
+        target: .None,
+        source_generation: .Some(DIGEST_A),
+        ..upgrade_plan()
+    }
+    assert valid_plan(with_source, T0, state) == .Err(.UnexpectedSource)
+}

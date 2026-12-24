@@ -69,18 +69,20 @@ for f in "${pkgfiles[@]}"; do
   case "$dir" in
     packages/runtime/gateway*)
       while IFS= read -r src; do
-        if grep -vE '^[[:space:]]*//' "$src" | grep -qE 'http\.Tls|tls\.|TlsTransport'; then
+        if grep -vE '^[[:space:]]*//' "$src" | grep -E 'http\.Tls|tls\.|TlsTransport' >/dev/null; then
           fail "$src referencia TLS nao auditado (http.Tls, tls. ou TlsTransport)"
         fi
       done < <(find "$dir" -maxdepth 2 -name '*.blood' ! -name 'package.blood' | sort)
       ;;
   esac
-  # `std.crypto` e restrito ao adaptador isolado `packages/lifecycle/trust_crypto/trust_crypto.blood`
+  # `std.crypto.sha256`/`sha1` sao recomendados pela analise para hashes de conteudo; qualquer
+  # outra primitiva `std.crypto` (ed25519/assinatura etc.) fica restrita ao adaptador isolado
+  # `packages/lifecycle/trust_crypto/trust_crypto.blood`.
   while IFS= read -r src; do
     if [ "$src" = "packages/lifecycle/trust_crypto/trust_crypto.blood" ]; then
       continue
     fi
-    if grep -vE '^[[:space:]]*//' "$src" | grep -qE 'std\.crypto'; then
+    if grep -vE '^[[:space:]]*//' "$src" | grep -E 'std\.crypto' | grep -vE 'std\.crypto\.(sha256|sha1)([^a-zA-Z0-9_]|$)' >/dev/null; then
       fail "$src referencia std.crypto fora do adaptador isolado packages/lifecycle/trust_crypto/trust_crypto.blood"
     fi
   done < <(find "$dir" -maxdepth 3 -name '*.blood' ! -name 'package.blood' | sort)

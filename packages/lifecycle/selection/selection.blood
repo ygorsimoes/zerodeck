@@ -13,10 +13,9 @@
 /// - `docs/architecture/adr/0019-preview-publication.md` (preview index outside channel sequence,
 ///   local authoritative revocations, offline return with host anchor)
 ///
-/// All monotonic trust floor checks (clock rollback, expiry, pinned root, strict sequence
-/// progression, permanent revocations, `min_updater`) delegate directly to `trust.accept`.
-/// Note: `trust.accept` enforces strict forward progress (`sequence > floor`), tighter than
-/// `catalog.rs:465` (`<`).
+/// All monotonic trust floor checks (clock rollback, expiry, pinned root, sequence floor,
+/// permanent revocations, `min_updater`) delegate directly to `trust.accept`.
+/// Sequence admission matches Rust `catalog.rs:465` (`sequence < floor` rejected; equal accepted).
 ///
 /// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
 namespace selection

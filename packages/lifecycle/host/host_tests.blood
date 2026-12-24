@@ -191,6 +191,9 @@ fn sample_adoption_facts() -> AdoptionFacts {
         plugins_dir_exists: true,
         plugins_dir_is_symlink: false,
         plugins_dir_is_dir: true,
+        plugins_dir_uid: 0u32,
+        plugins_dir_mode: 493u32,
+        plugins_dir_ancestors_secure: true,
         directory: "example",
         expected_name: "Example",
         archive_path: "/var/lib/zerodeck/plugin.zip",
@@ -340,7 +343,7 @@ test "host install rejects unsafe work dir, space shortage, digest mismatch, and
     assert required_root_bytes(100u64, 80u64, true, true) == 260u64
 }
 
-test "on_failure restores before commit marker, preserves after commit, and fails closed on ambiguity" {
+test "on_failure restores unless the marker matches, preserves after commit" {
     let before = ServiceState {
         zerodeck_active: true,
         zerodeck_enabled: false,
@@ -353,10 +356,10 @@ test "on_failure restores before commit marker, preserves after commit, and fail
         recovery_enabled: true,
         check_timer_enabled: true,
     }
-    let j_prep_opt = make_journal(.Prepared)
-    let j_conf_opt = make_journal(.Confirmed)
+    let j_prep_opt = make_journal(.Mutating)
+    let j_commit_opt = make_journal(.Committing)
     let .Some(j_prep) = j_prep_opt else { assert false; return }
-    let .Some(j_conf) = j_conf_opt else { assert false; return }
+    let .Some(j_commit) = j_commit_opt else { assert false; return }
     let matching_marker = "00000000-0000-4000-8000-000000000001\n"
     let other_marker = "00000000-0000-4000-8000-000000000099"
 
@@ -404,14 +407,21 @@ test "on_failure restores before commit marker, preserves after commit, and fail
         _ => assert false,
     }
 
-    // Confirmed journal preserves new state even without marker.
-    match on_failure(.CleanedUp, .Some(j_conf), .None, before, after, true) {
-        .PreserveNewState { journal_action: .CleanupOnly, cleanup_warning: true } => {}
+    // Committing phase alone is not a commit proof: without a matching marker restore wins.
+    match on_failure(.CleanedUp, .Some(j_commit), .None, before, after, true) {
+        .RestoreConsistentSet { journal_action: .RestoreBackups, .. } => {}
         _ => assert false,
     }
 
-    // Ambiguous/non-canonical marker fails closed (touches nothing).
-    assert on_failure(.JournalCommitting, .Some(j_prep), .Some("00000000-0000-4000-8000-00000000000A"), before, after, false) == .FailClosedAmbiguous
+    // Readable but non-canonical/different marker also restores, like journal.restore.
+    match on_failure(.JournalCommitting, .Some(j_prep.clone()), .Some("00000000-0000-4000-8000-00000000000A"), before, after, false) {
+        .RestoreConsistentSet { journal_action: .RestoreBackups, .. } => {}
+        _ => assert false,
+    }
+    match on_failure(.CleanedUp, .Some(j_prep), .Some("not-a-uuid"), before, after, false) {
+        .RestoreConsistentSet { journal_action: .RestoreBackups, .. } => {}
+        _ => assert false,
+    }
 }
 
 test "journal_paths_for never includes state/trust.json and covers units and polkit" {
@@ -423,6 +433,7 @@ test "journal_paths_for never includes state/trust.json and covers units and pol
         "/etc/atomic-update.conf.d",
         "/var/lib/zerodeck/generations/${hex64("2")}",
         false,
+        false,
     )
     assert str_vec_contains(paths, "/var/lib/zerodeck/state/update.json")
     assert str_vec_contains(paths, "/var/lib/zerodeck/current")
@@ -433,6 +444,16 @@ test "journal_paths_for never includes state/trust.json and covers units and pol
     for p in paths {
         assert !is_forbidden_host_path(p)
     }
+}
+
+test "journal_paths_for includes destination unless it existed without replace" {
+    let dest = "/var/lib/zerodeck/generations/${hex64("2")}"
+    let fresh = journal_paths_for("/var/lib/zerodeck", "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", dest, false, false)
+    assert str_vec_contains(fresh, dest)
+    let existed_no_replace = journal_paths_for("/var/lib/zerodeck", "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", dest, false, true)
+    assert !str_vec_contains(existed_no_replace, dest)
+    let existed_replace = journal_paths_for("/var/lib/zerodeck", "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", dest, true, true)
+    assert str_vec_contains(existed_replace, dest)
 }
 
 test "readiness verification requires full identity match, python host, new invocation, frontend, and ping" {
@@ -1026,6 +1047,17 @@ test "adoption handles fresh adopt, replace, foreign leave-intact, wrong owner, 
     multi.previous_backups.push(".example.previous-1")
     multi.previous_backups.push(".example.previous-2")
     assert decide_adoption(multi) == .Refuse { reason: .MultipleInterruptedReplacements }
+
+    // Plugins directory owner/mode/ancestors are validated.
+    let plugins_owner = sample_adoption_facts()
+    plugins_owner.plugins_dir_uid = 1000u32
+    assert decide_adoption(plugins_owner) == .Refuse { reason: .PluginsDirUnsafe }
+    let plugins_writable = sample_adoption_facts()
+    plugins_writable.plugins_dir_mode = 511u32
+    assert decide_adoption(plugins_writable) == .Refuse { reason: .PluginsDirUnsafe }
+    let plugins_ancestors = sample_adoption_facts()
+    plugins_ancestors.plugins_dir_ancestors_secure = false
+    assert decide_adoption(plugins_ancestors) == .Refuse { reason: .PluginsDirUnsafe }
 }
 
 // === uninstall tests (mirrors uninstall.rs & main.rs) ===
@@ -1152,6 +1184,17 @@ test "boot exec-current requires current kernel boot marker and valid generation
             kernel_boot_id: "boot-current",
         },
     }
+
+    // Missing schema defaults to 0 -> MarkerSchemaUnsupported{0}.
+    assert decide_exec_current(BootCheckInput {
+        is_linux: true,
+        kernel_boot_id: .Some("boot-current"),
+        marker_raw: .Some("{\"boot_id\":\"boot-current\"}"),
+        generation: .Some(gen.clone()),
+        generation_valid: true,
+        generation_error: "",
+        has_uncommitted_tx: false,
+    }) == .Refuse { reason: .MarkerSchemaUnsupported { schema: 0u32 } }
 
     // Missing marker refuses.
     assert decide_exec_current(BootCheckInput {

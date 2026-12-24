@@ -301,17 +301,24 @@ pub fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
     false
 }
 
-/// Monotonic trust file is never owned by a file manifest, journal, or removable artifact list
-/// (`crates/zerodeck-updater/src/journal.rs:6`, ADR 0017).
+/// Only the update root's monotonic `state/trust.json` is never owned by a file manifest,
+/// journal, or removable artifact list (`crates/zerodeck-updater/src/journal.rs:6`, ADR 0017);
+/// nested `settings/state/trust.json` or `data/state/trust.json` trees are plugin data.
 pub fn is_forbidden_host_path(path: str) -> bool {
-    let after_state = false
-    for part in path.split("/") {
-        if after_state && part == "trust.json" {
-            return true
-        }
-        after_state = part == "state"
+    if path == "state/trust.json" {
+        return true
     }
-    false
+    let suffix = "/state/trust.json"
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
+    }
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for part in prefix.split("/") {
+        if part == "settings" || part == "data" {
+            return false
+        }
+    }
+    true
 }
 
 // --- Minimal SemVer parser and ordering (`major.minor.patch[-pre][+build]`) ---

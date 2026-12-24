@@ -14,9 +14,8 @@ namespace backup
 /// Explicit list of paths that restore must never overwrite or delete
 /// (`crates/zerodeck-updater/src/journal.rs:6`, `crates/zerodeck-recover/src/main.rs:4-6`, ADR 0017).
 pub fn forbidden_paths() -> Vec<str> {
-    let list = Vec.with_capacity<str>(2u64)
+    let list = Vec.with_capacity<str>(1u64)
     list.push("state/trust.json")
-    list.push("trust.json")
     list
 }
 
@@ -227,7 +226,7 @@ pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
                     any_mutation = true
                 }
                 .Present => {
-                    if !rm.has_entries && mut_entry.files.is_empty() {
+                    if !rm.has_entries {
                         return .Reject { error: .MissingContents { root: root.clone() } }
                     }
                     decisions.push(RootDecision { root: root.clone(), kind: .Replace })

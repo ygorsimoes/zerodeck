@@ -1,0 +1,290 @@
+/// Acceptance tests for the `processes` spawn shim: capture, cwd, exact env, exec failure,
+/// inherited descriptor, process group, parent check, credential drop, parent-death signal and
+/// descriptor leakage. Tests are Linux-only, matching the package's C boundary.
+namespace processes
+
+priv fn close_raw(raw: i32) needs { std.os.Libc } {
+    if raw >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn read_fd_all(raw: i32) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(raw);
+    defer std.os.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64);
+    loop {
+        let n: u64 = try {
+            buf.read_from_fd(fd, 4096u64)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        };
+        if n == 0u64 { break }
+    };
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+priv fn fd_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}
+
+priv fn proc_dead(pid: i32) -> bool needs { std.sys.Fs } {
+    let path: str = "/proc/${pid}/stat";
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return true,
+        std.Malformed { .. } => return false,
+    };
+    let bytes: [u8] = text;
+    let close_at: u64 = 0u64;
+    for i in 0u64..bytes.len {
+        if bytes[i] == 41u8 { close_at = i }
+    };
+    if close_at + 2u64 >= bytes.len { return false };
+    let state: u8 = bytes[close_at + 2u64];
+    state == 90u8 || state == 88u8 || state == 120u8
+}
+
+priv fn raise_fd(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let moved: i32 = std.os.Libc.fcntl(raw, 1030i32, 200i32)?;
+    std.os.close_quiet(std.os.from_raw(raw));
+    moved
+}
+
+/// Runs in an auxiliary forked parent: spawn `sleep 30` with PDEATHSIG SIGTERM, record its pid,
+/// then die by SIGKILL so the kernel delivers the parent-death signal to the child.
+priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let outcome: i32 = try {
+        let req: SpawnRequest = SpawnRequest.new("/bin/sleep");
+        req.arg("30");
+        req.pdeathsig(15i32);
+        let child: Spawned = req.spawn()?;
+        close_raw(child.out_fd);
+        close_raw(child.err_fd);
+        std.sys.Fs.write(pidfile.clone(), std.bytes.of_str("${child.pid}"))?;
+        let _ = std.sys.Process.kill(std.os.current_pid().to_u64(), 9i32)?;
+        0i32
+    } catch {
+        std.sys.IoError { .. } => 1i32,
+        std.os.Errno { .. } => 2i32,
+    };
+    if outcome != 0i32 {
+        let _ = try { std.sys.Fs.write(pidfile.clone(), std.bytes.of_str("ERR"))? } catch { std.sys.IoError { .. } => () };
+        std.sys.Process.exit(outcome.to_u8())
+    };
+    std.sys.Process.exit(3u8)
+}
+
+test "spawn captures stdout and stderr and wait_kill returns exit status 3" {
+    provide { SpawnHost, std.os.Libc } {
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("printf hi; printf err >&2; exit 3");
+        let child: Spawned = req.spawn()?;
+        let out: str = read_fd_all(child.out_fd)?;
+        let err: str = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert out == "hi";
+        assert err == "err";
+        assert status == 3i32;
+    }
+}
+
+test "spawn applies cwd to the child" {
+    provide { SpawnHost, std.os.Libc, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-spawn-cwd")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td);
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("pwd -P");
+        req.cwd(dir.clone());
+        let child: Spawned = req.spawn()?;
+        let out: str = read_fd_all(child.out_fd)?;
+        let _ = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert status == 0i32;
+        assert out == "${dir}\n";
+    }
+}
+
+test "spawn envp is exact and does not inherit the parent environment" {
+    provide { SpawnHost, std.os.Libc } {
+        let req: SpawnRequest = SpawnRequest.new("/usr/bin/env");
+        req.env("ONLY", "present");
+        let child: Spawned = req.spawn()?;
+        let out: str = read_fd_all(child.out_fd)?;
+        let _ = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert status == 0i32;
+        assert out == "ONLY=present\n";
+    }
+}
+
+test "spawn reports execve ENOENT through the error pipe and reaps the child" {
+    provide { SpawnHost, std.os.Libc, std.r#test.TrapChild } {
+        let req: SpawnRequest = SpawnRequest.new("/no/such/binary/zc-spawn-missing");
+        let kind: std.sys.IoKind = try {
+            let child: Spawned = req.spawn()?;
+            close_raw(child.out_fd);
+            close_raw(child.err_fd);
+            let _ = wait_kill(child.pid, 0i32)?;
+            fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "")
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind,
+        };
+        assert kind == std.sys.IoKind.NotFound;
+
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 };
+        let waited: Result<i32, std.os.Errno> = try {
+            Result.Ok(std.r#test.TrapChild.wait(-1i32, mut st, std.sys.WNOHANG)?)
+        } catch {
+            e => Result.Err(e),
+        };
+        match waited {
+            .Ok(_) => assert false,
+            .Err(std.os.Errno { code }) => assert code == std.os.ECHILD,
+        };
+    }
+}
+
+test "spawn inherit_fd passes exactly one socket side to python3" {
+    provide { SpawnHost, std.os.Libc } {
+        let pair: (std.os.Fd, std.os.Fd) = std.os.unix_pair()?;
+        let parent_low: i32 = std.os.into_raw(move pair.0);
+        let child_raw: i32 = std.os.into_raw(move pair.1);
+        let parent_raw: i32 = raise_fd(parent_low)?;
+        let script: str = "import os,socket,sys\na=sys.argv[1:]\nfd=int(a[a.index('--fd')+1])\nother=int(a[a.index('--other')+1])\ntry:\n os.fstat(other)\n sys.exit(11)\nexcept OSError:\n pass\ns=socket.socket(fileno=fd)\ndata=s.recv(16)\nif data:\n s.sendall(b'ok')\ns.close()\n";
+        let req: SpawnRequest = SpawnRequest.new("/usr/bin/python3");
+        req.arg("-c");
+        req.arg(script);
+        req.arg("--fd");
+        req.arg("${child_raw}");
+        req.arg("--other");
+        req.arg("${parent_raw}");
+        req.inherit_fd(child_raw);
+        let child: Spawned = req.spawn()?;
+        close_raw(child_raw);
+        let wrote: i64 = std.os.Libc.write(parent_raw, b"ping")?;
+        assert wrote == 4i64;
+        let reply: str = read_fd_all(parent_raw)?;
+        let _ = read_fd_all(child.out_fd)?;
+        let _ = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert status == 0i32;
+        assert reply == "ok";
+    }
+}
+
+test "spawn new_pgroup puts the child in its own process group" {
+    provide { SpawnHost, std.os.Libc } {
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("/usr/bin/ps -o pgid= -p $$$$");
+        req.env("PATH", "/usr/bin:/bin");
+        req.new_pgroup();
+        let child: Spawned = req.spawn()?;
+        let out: str = read_fd_all(child.out_fd)?;
+        let _ = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert status == 0i32;
+        let pgid: i64 = std.text.parse_i64(std.text.trim(out)) ?? -1i64;
+        assert pgid == child.pid.to_i64();
+        assert pgid != std.os.current_pid().to_i64();
+    }
+}
+
+test "spawn rejects a wrong daemon_pid with ESRCH before exec" {
+    provide { SpawnHost, std.os.Libc } {
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("exit 0");
+        req.daemon_pid(0i64);
+        let kind: std.sys.IoKind = try {
+            let child: Spawned = req.spawn()?;
+            close_raw(child.out_fd);
+            close_raw(child.err_fd);
+            let _ = wait_kill(child.pid, 0i32)?;
+            fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "")
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind,
+        };
+        assert kind == std.sys.IoKind.Other { code: 3i32 };
+    }
+}
+
+test "spawn drop_privs changes uid, gid and supplementary groups" {
+    let is_root: bool = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    };
+    if !is_root { return }
+    provide { SpawnHost, std.os.Libc } {
+        let script: str = "/usr/bin/id; /usr/bin/python3 -c 'import os; print(\"GROUPS\", os.getgroups())'";
+        let sh: SpawnRequest = SpawnRequest.new("/bin/sh");
+        sh.arg("-c");
+        sh.arg(script);
+        sh.drop_privs(65534u32, 65534u32, []);
+        let child: Spawned = sh.spawn()?;
+        let out: str = read_fd_all(child.out_fd)?;
+        let _ = read_fd_all(child.err_fd)?;
+        let status: i32 = wait_kill(child.pid, 0i32)?;
+        assert status == 0i32;
+        assert out.contains("uid=65534(nobody) gid=65534(nogroup)");
+        assert out.contains("GROUPS []");
+        assert !out.contains("uid=0(root)");
+    }
+}
+
+test "spawn pdeathsig kills the child within one second when the auxiliary parent dies" {
+    provide { SpawnHost, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.r#test.TrapChild } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-spawn-pdeath")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pidfile: str = std.r#test.TempDir.join(td, "child.pid")?;
+        let pid_arg: str = pidfile.clone();
+        let status: i32 = std.r#test.run_child(|| -> () { pdeath_aux_parent(pid_arg.clone()) })?;
+        assert (status & 127i32) == 9i32;
+        let text: str = try {
+            std.sys.Fs.read_text(pidfile.clone())?
+        } catch {
+            std.sys.IoError { .. } => fail std.sys.io(std.sys.IoKind.Invalid, pidfile),
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, pidfile),
+        };
+        let pid: i64 = std.text.parse_i64(text) ?? -1i64;
+        assert pid > 0i64;
+        let deadline: u64 = std.sys.Clock.now() + 1_000_000_000u64;
+        let dead: bool = false;
+        while std.sys.Clock.now() < deadline {
+            if proc_dead(pid.to_i32()) {
+                dead = true;
+                break
+            };
+            std.sys.Clock.sleep(std.time.millis(10i64));
+        };
+        if !dead {
+            let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)?; false } catch { std.os.Errno { .. } => true };
+        };
+        assert dead;
+    }
+}
+
+test "spawn leaves no descriptor leak after 200 quick children" {
+    provide { SpawnHost, std.os.Libc, std.sys.SystemFs } {
+        let before: u64 = fd_count()?;
+        for _i in 0u64..200u64 {
+            let req: SpawnRequest = SpawnRequest.new("/bin/true");
+            let child: Spawned = req.spawn()?;
+            close_raw(child.out_fd);
+            close_raw(child.err_fd);
+            let status: i32 = wait_kill(child.pid, 0i32)?;
+            assert status == 0i32;
+        };
+        let after: u64 = fd_count()?;
+        assert after == before;
+    }
+}

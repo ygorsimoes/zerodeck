@@ -1,0 +1,21 @@
+/// `processes`: the single platform shim that starts long-lived worker processes.
+///
+/// `std.sys.Process` only runs a child to completion through `posix_spawn`; the supervisor needs
+/// a process group, credential drop with supplementary groups, `PR_SET_PDEATHSIG` armed after the
+/// credential change, inherited-descriptor wiring, and a CLOEXEC error pipe from `fork` to
+/// `execve`. `spawn.c` is that Linux syscall surface; `spawn.blood` owns validation, request
+/// buffers, and the public `SpawnRequest`/`Spawned` API. This package and `platform/notify` are
+/// the only packages allowed to declare `ffi`.
+Package {
+    name: "processes"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Clock, .Process]
+    ffi: Ffi {
+        symbols: ["zc_spawn", "zc_wait_kill"]
+        linux: Link {
+            c_sources: ["spawn.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

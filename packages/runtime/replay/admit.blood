@@ -24,6 +24,7 @@ pub const WS_CODE_EVENT: i16 = 5i16
 /// Canonical wire error names (`ws_sync.rs:26`, `ws/socket.rs:251`, `packages/contracts/error.blood`).
 pub const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
 pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+pub const ERR_CALL_TIMEOUT: str = "CallTimeoutError"
 pub const ERR_INVALID_SESSION: str = "InvalidSession"
 pub const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
 pub const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
@@ -57,8 +58,10 @@ pub fn is_replay_safe(route: str) -> bool {
 pub enum IndeterminateReason {
     /// Unrecorded `FULL_SYNC` for a route not in `REPLAY_SAFE_ROUTES`.
     IndeterminateCallOutcome,
-    /// Per-connection pending queue (`max_executing + max_waiting`) or global executing quota full.
+    /// Per-connection pending queue (`max_executing + max_waiting`) is full.
     TooManyPendingCalls,
+    /// The call waited for a permit until its deadline expired (`CallTimeoutError`).
+    CallTimeoutError,
     /// Present `session` query parameter failed validation (`scope.blood`).
     InvalidSession,
     /// `args` JSON failed parsing, number normalization, or depth limit (`dedup_key.blood`).
@@ -72,6 +75,7 @@ pub fn IndeterminateReason.error_name(reason: IndeterminateReason) -> str {
     match reason {
         .IndeterminateCallOutcome => ERR_INDETERMINATE_CALL_OUTCOME,
         .TooManyPendingCalls => ERR_TOO_MANY_PENDING_CALLS,
+        .CallTimeoutError => ERR_CALL_TIMEOUT,
         .InvalidSession => ERR_INVALID_SESSION,
         .InvalidArgsJson => ERR_INVALID_ARGS_JSON,
         .UnexpectedMessageDirection { .. } => ERR_UNEXPECTED_MESSAGE_DIRECTION,
@@ -184,15 +188,52 @@ pub fn admit_with_raw_session(
     admit(mut cache, now_ns, scope, code, id, route, args_json)
 }
 
-/// Atomically acquires execution permits for an admitted `Leader`, or rolls back its `InFlight`
-/// reservation on exhaustion (so no dangling reservation or fake success result remains).
+/// Outcome of waiting for execution permits on an admitted `Leader`.
+@derive(Copy, Eq)
+pub enum AcquireOutcome {
+    /// The leader now holds both per-connection and global execution permits.
+    Acquired,
+    /// The quota is saturated; keep the `InFlight` reservation queued and retry later (or when
+    /// another call releases a permit) until `deadline_ns`.
+    Waiting,
+    /// The wait reached `deadline_ns`: the reservation was rolled back and the caller must send
+    /// `CallTimeoutError` (distinct from admission-time `TooManyPendingCalls`).
+    TimedOut { reason: IndeterminateReason },
+}
+
+/// Wire error name for a timed-out acquisition (`CallTimeoutError`), or `""` when acquired/waiting.
+pub fn AcquireOutcome.error_name(outcome: AcquireOutcome) -> str {
+    match outcome {
+        .TimedOut { reason } => reason.error_name(),
+        .Acquired | .Waiting => "",
+    }
+}
+
+/// Attempts to acquire execution permits for an admitted `Leader`, modeling Rust's
+/// deadline-bounded wait on the connection/global semaphores (`crates/zerodeck-server/src/ws/socket.rs:391-401`).
+///
+/// - Permit available before the deadline: acquires and returns `.Acquired`.
+/// - Saturated before the deadline: returns `.Waiting` and **keeps** the `InFlight` cache entry;
+///   no cancellation/eviction happens until the actual timeout.
+/// - At/after the deadline: rolls back the `InFlight` entry and returns
+///   `.TimedOut { reason: .CallTimeoutError }`.
+///
+/// Admission-time per-connection queue overflow remains `TooManyPendingCalls` in `admit`.
 pub fn acquire_or_rollback(
     mut cache: ReplayCache,
+    now_ns: u64,
     key: DedupKey,
-) -> Result<(), IndeterminateReason> {
-    if cache.try_acquire_permit(key.clone()) {
-        return .Ok(())
+    deadline_ns: u64,
+) -> AcquireOutcome {
+    if now_ns >= deadline_ns {
+        let _ = cache.abort_in_flight(key)
+        return .TimedOut { reason: .CallTimeoutError }
     }
-    let _ = cache.abort_in_flight(key)
-    .Err(.TooManyPendingCalls)
+    if cache.try_acquire_permit(key.clone()) {
+        return .Acquired
+    }
+    match cache.get(key) {
+        .Some(.InFlight { .. }) => .Waiting,
+        _ => .TimedOut { reason: .CallTimeoutError },
+    }
 }

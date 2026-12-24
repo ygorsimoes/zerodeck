@@ -10,5 +10,6 @@ Package {
         Dep { name: "host", caps: [] }
         Dep { name: "host_fs", caps: [.Fs, .Process, .Clock] }
         Dep { name: "journal", caps: [] }
+        Dep { name: "hash", caps: [] }
     ]
 }

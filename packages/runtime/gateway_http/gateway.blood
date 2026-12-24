@@ -4,8 +4,8 @@
 /// - `GET /healthz`    -> 200 `{"status":"ok"}` (no token required, matches Rust `handle_healthz`)
 /// - `GET /readyz`     -> 200 readiness JSON (requires `X-Decky-Auth` header only)
 /// - `GET /auth/token` -> 200 token body + capability headers (no token required)
-/// - `OPTIONS *`       -> 204 CORS preflight for `https://steamloopback.host`
-/// - unmatched path    -> 404; wrong method -> 405 with `Allow`
+/// - CORS preflight    -> 204 only for `OPTIONS` carrying a real `Origin` header
+/// - unmatched path    -> 404; wrong method -> 405 with `Allow` (after auth middleware)
 ///
 /// Loopback HTTP only: outbound/inbound TLS will be provided by the native `tls_native` provider
 /// in a later block, never by `pkg/http`'s unaudited TLS layer.
@@ -115,49 +115,28 @@ pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
 /// `GET /plugins/{name}/*path` via the ambient `PluginAssetLoader`.
 pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader } {
     let cors = steam_cors_config()
-    if has_unsafe_path_tokens(req.path()) {
+    // Mirror Rust `csrf_middleware` ordering: path safety and authentication run before
+    // route/method outcomes (unmatched or wrong-method requests without a token return 403, not
+    // 404/405). `OPTIONS` is exempt from the token check, so a real preflight (with Origin) is
+    // answered 204 below and a bare `OPTIONS` without Origin falls through to 405/404.
+    let allow_q = is_query_auth_path(req.path())
+    if authorize_request(req, cfg.auth_token, allow_q) != .Allow {
         let resp = http.Response.text(403u16, "Forbidden")
         req.apply_cors(mut resp, cors)
         return resp
     }
-    if req.header("Host") is .Some(host) {
-        if !is_loopback_host(host) {
-            let resp = http.Response.text(403u16, "Forbidden")
-            req.apply_cors(mut resp, cors)
-            return resp
-        }
-    }
     if req.cors_preflight(cors) is .Some(preflight) {
         return preflight
     }
-    if req.method() is .Options {
-        let resp = http.Response.no_content()
-        req.apply_cors(mut resp, cors)
-        return resp
-    }
     if http.unmatched_response(req) is .Some(unmatched) {
-        // Mirror Rust `csrf_middleware`: unauthenticated requests to unknown routes return 403
-        // unless exempted; query auth is permitted only on `/ws` and `/fetch`; authenticated
-        // unknown routes return 404; wrong method returns 405.
-        let allow_q = is_query_auth_path(req.path())
-        let resp = if unmatched.status == 404u16 && authorize_request(req, cfg.auth_token, allow_q) != .Allow {
-            http.Response.text(403u16, "Forbidden")
-        } else {
-            unmatched
-        }
+        let resp = unmatched
         req.apply_cors(mut resp, cors)
         return resp
     }
     let resp = match req.route_id {
         ROUTE_HEALTHZ => healthz_response(),
         ROUTE_AUTH_TOKEN => auth_token_response(cfg),
-        ROUTE_READYZ => {
-            if authorize_request(req, cfg.auth_token, false) != .Allow {
-                http.Response.text(403u16, "Forbidden")
-            } else {
-                readyz_response(cfg)
-            }
-        }
+        ROUTE_READYZ => readyz_response(cfg),
         ROUTE_PLUGIN_ASSET => {
             let name = req.param(0u64) ?? ""
             let rel = req.param(1u64) ?? ""

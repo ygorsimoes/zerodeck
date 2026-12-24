@@ -10,35 +10,36 @@ namespace storage_pure
 // Path-jail component classification
 // ---------------------------------------------------------------------------
 
-/// Rejects NUL bytes, POSIX absolute paths, Windows drive/UNC prefixes and `..`, then returns the
-/// normalized non-empty component names (`.` and repeated separators removed).
+/// Rejects NUL bytes, POSIX absolute paths, backslashes, Windows drive/UNC prefixes and `..`,
+/// then returns the normalized non-empty component names (`.` and repeated separators removed).
 ///
 /// Sources: `crates/zerodeck-platform/src/safe_path.rs:78-90` (`resolve`),
 /// `crates/zerodeck-platform/src/safe_path.rs:117-131` (`open`), which reject
 /// `Component::Prefix(_) | Component::RootDir | Component::ParentDir` and allow
-/// `Component::CurDir | Component::Normal(_)`.
+/// `Component::CurDir | Component::Normal(_)`. Backslashes are rejected everywhere (fail closed)
+/// so Windows-separator traversals cannot diverge between ZIP/TAR and filesystem paths.
 pub fn relative_components(rel: str) -> Option<Vec<str>> {
     if rel.len() == 0u64 || has_nul(rel) {
         return .None
     }
-    if std.text.starts_with(rel, "/") || std.text.starts_with(rel, "\\") {
+    if std.text.contains(rel, "\\") {
+        return .None
+    }
+    if std.text.starts_with(rel, "/") {
         return .None
     }
     if has_win_prefix(rel) {
         return .None
     }
     let out = Vec.new<str>()
-    for raw in std.text.split(rel, "/") {
-        // On Windows `\` is also a separator; reject it on POSIX too (fail closed, no traversal).
-        for part in std.text.split(raw, "\\") {
-            if part.len() == 0u64 || part == "." {
-                continue
-            }
-            if part == ".." {
-                return .None
-            }
-            out.push(part.clone())
+    for part in std.text.split(rel, "/") {
+        if part.len() == 0u64 || part == "." {
+            continue
         }
+        if part == ".." {
+            return .None
+        }
+        out.push(part.clone())
     }
     if out.len() == 0u64 {
         return .None

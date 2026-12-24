@@ -250,9 +250,10 @@ test "execution and awaiting quotas, FIFO promotion, TooManyPendingCalls, indepe
     assert s.executing_count() == 64u64
     assert s.awaiting_count() == 1024u64
 
-    // Duplicate executing/awaiting id returns Join.
-    assert s.begin_call(0u64, 1u64, "utilities/ping", 8u64) == .Join
-    assert s.begin_call(0u64, 65u64, "utilities/ping", 8u64) == .Join
+    // With all waiting slots occupied, duplicate executing/awaiting ids cannot reserve a join
+    // slot and are rejected rather than joining unaccounted.
+    assert s.begin_call(0u64, 1u64, "utilities/ping", 8u64) == .Reject { reason: .TooManyPendingCalls }
+    assert s.begin_call(0u64, 65u64, "utilities/ping", 8u64) == .Reject { reason: .TooManyPendingCalls }
 
     // 1025th awaiting call (id 1089) rejected with TooManyPendingCalls; keepalive still works.
     let rej = s.begin_call(0u64, 1089u64, "utilities/ping", 8u64)
@@ -358,6 +359,161 @@ test "bytes_retained rises on retention, falls to zero on delivery/discard and e
 
     // Delivering/discarding output brings retained bytes to zero.
     assert s.release_output(1u64)
+    assert s.bytes_retained() == 0u64
+}
+
+test "admission counts all retained bytes and Join waiters reserve queue slots and bytes" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    cfg.max_awaiting = 2u64
+    cfg.max_queued_bytes = 650u64
+    cfg.awaiting_timeout_ns = 1_000u64
+    let s = Session.new(cfg)
+
+    // A fragmented message retains bytes that must count against admission.
+    let _ = s.feed(0u64, masked_frame(.Text, false, b"1234567890").view_of())
+    assert s.bytes_retained() == 10u64
+
+    assert s.begin_call(0u64, 1u64, "r", 400u64) == .Admit { leader: true }
+    assert s.begin_call(0u64, 2u64, "r", 100u64) == .Admit { leader: false }
+    assert s.bytes_retained() == 510u64
+
+    // Duplicate id joins the executing call, reserving one awaiting slot and its bytes.
+    assert s.begin_call(0u64, 1u64, "r", 50u64) == .Join
+    assert s.join_count() == 1u64
+    assert s.awaiting_count() == 2u64
+    assert s.bytes_retained() == 560u64
+
+    // Waiting-slot limit counts join waiters: no room for another waiting call or join.
+    assert s.begin_call(0u64, 1u64, "r", 10u64) == .Reject { reason: .TooManyPendingCalls }
+    assert s.begin_call(0u64, 3u64, "r", 10u64) == .Reject { reason: .TooManyPendingCalls }
+
+    // Byte ceiling counts all retained bytes (fragment + executing + awaiting + join).
+    assert s.begin_call(0u64, 4u64, "r", 91u64) == .Reject { reason: .TooManyQueued }
+    assert s.bytes_retained() == 560u64
+
+    // Finishing id 1 releases its join waiter before retaining the reply within the ceiling.
+    let fin = s.finish(100u64, 1u64, 90u64)
+    assert fin.found
+    assert fin.promoted == .Some(2u64)
+    assert fin.joined_released == 1u64
+    assert fin.retained_output
+    assert s.join_count() == 0u64
+    assert s.bytes_retained() == 200u64 // 10 fragment + 100 promoted args + 90 output
+
+    assert s.release_output(1u64)
+    assert s.bytes_retained() == 110u64
+}
+
+test "finish applies the byte ceiling before retaining output and closes release everything" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    cfg.max_awaiting = 4u64
+    cfg.max_queued_bytes = 500u64
+    let s = Session.new(cfg)
+
+    assert s.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s.begin_call(0u64, 2u64, "r", 200u64) == .Admit { leader: false }
+    assert s.begin_call(0u64, 2u64, "r", 50u64) == .Join
+    assert s.bytes_retained() == 350u64
+
+    // 200 bytes for the promoted awaiting call leave 300 for the output; 301 must not be retained.
+    let too_big = s.finish(10u64, 1u64, 301u64)
+    assert too_big.found
+    assert too_big.promoted == .Some(2u64)
+    assert !too_big.retained_output
+    assert s.retained_output_bytes() == 0u64
+    assert s.bytes_retained() == 250u64 // 200 executing + 50 join waiter
+
+    // Exact remaining budget is accepted.
+    let exact = s.finish(20u64, 2u64, 500u64)
+    assert exact.found
+    assert exact.retained_output
+    assert exact.joined_released == 1u64
+    assert s.bytes_retained() == 500u64
+
+    // Local close releases awaiting/executing/join/output state immediately.
+    let _ = s.close(30u64, CLOSE_NORMAL, "bye")
+    assert s.bytes_retained() == 0u64
+    assert s.executing_count() == 0u64
+    assert s.awaiting_count() == 0u64
+    assert s.join_count() == 0u64
+    assert s.retained_output_bytes() == 0u64
+
+    // Protocol error releases all retained state too.
+    let cfg_err = Config.default()
+    cfg_err.max_executing = 1u64
+    let s_err = Session.new(cfg_err)
+    assert s_err.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s_err.begin_call(0u64, 2u64, "r", 50u64) == .Admit { leader: false }
+    assert s_err.begin_call(0u64, 1u64, "r", 25u64) == .Join
+    let _ = s_err.finish(1u64, 1u64, 40u64)
+    assert s_err.bytes_retained() > 0u64
+    let bad = raw_header(0x83u8, 0x80u8, client_mask()) // reserved opcode
+    let out_err = s_err.feed(2u64, bad.view_of())
+    assert out_err.events.len() == 1u64
+    assert s_err.bytes_retained() == 0u64
+    assert s_err.retained_output_bytes() == 0u64
+
+    // Idle close (pong timeout) releases all retained state too.
+    let cfg_idle = Config.default()
+    cfg_idle.max_executing = 1u64
+    cfg_idle.ping_interval_ns = 10u64
+    cfg_idle.pong_timeout_ns = 10u64
+    let s_idle = Session.new(cfg_idle)
+    assert s_idle.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s_idle.begin_call(0u64, 2u64, "r", 50u64) == .Admit { leader: false }
+    assert s_idle.begin_call(0u64, 1u64, "r", 25u64) == .Join
+    let _ = s_idle.finish(1u64, 1u64, 40u64)
+    let _ = s_idle.poll(10u64)
+    assert s_idle.bytes_retained() > 0u64
+    let idle = s_idle.poll(20u64)
+    assert idle.len() == 1u64
+    assert idle[0u64] is .CloseIdle { .. }
+    assert s_idle.bytes_retained() == 0u64
+    assert s_idle.awaiting_count() == 0u64
+
+    // Peer close also releases retained state.
+    let cfg_remote = Config.default()
+    cfg_remote.max_executing = 1u64
+    let s_remote = Session.new(cfg_remote)
+    assert s_remote.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s_remote.begin_call(0u64, 2u64, "r", 50u64) == .Admit { leader: false }
+    assert s_remote.begin_call(0u64, 1u64, "r", 25u64) == .Join
+    let _ = s_remote.finish(1u64, 1u64, 40u64)
+    let remote_close = masked_frame(.Close, true, [0x03u8, 0xE8u8])
+    let out_close = s_remote.feed(2u64, remote_close.view_of())
+    assert out_close.events.len() == 1u64
+    assert s_remote.bytes_retained() == 0u64
+}
+
+test "cancel_awaiting preserves join waiters on executing ids and expiry releases join bytes" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    cfg.max_awaiting = 4u64
+    cfg.awaiting_timeout_ns = 1_000u64
+    let s = Session.new(cfg)
+
+    assert s.begin_call(0u64, 1u64, "r", 100u64) == .Admit { leader: true }
+    assert s.begin_call(0u64, 1u64, "r", 25u64) == .Join
+    assert s.join_count() == 1u64
+    assert s.bytes_retained() == 125u64
+
+    // Cancelling an executing id is a no-op and must not release its join waiters.
+    assert !s.cancel_awaiting(1u64)
+    assert s.join_count() == 1u64
+    assert s.bytes_retained() == 125u64
+
+    // The join waiter deadline releases its bytes even while the executing call stays alive.
+    let actions = s.poll(1_000u64)
+    assert actions.len() == 1u64
+    assert actions[0u64] is .ExpireAwaiting { .. }
+    assert s.join_count() == 0u64
+    assert s.executing_count() == 1u64
+    assert s.bytes_retained() == 100u64
+
+    let fin = s.finish(1_001u64, 1u64, 0u64)
+    assert fin.found
     assert s.bytes_retained() == 0u64
 }
 

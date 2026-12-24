@@ -220,6 +220,11 @@ pub fn handle_stream_request(
             http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
             return .Respond
         }
+        let session_opt: Option<str> = query_param(req.query(), "session")
+        let .Ok(_) = parse_ws_session(session_opt) else {
+            http.write_response(mut tx, http.Response.text(400u16, "InvalidSession"), date, true, mode)
+            return .Respond
+        }
         match validate_ws_upgrade_headers(req) {
             .Err(reason) => {
                 http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)

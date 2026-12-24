@@ -21,7 +21,7 @@ fn make_tab(id: str) -> CdpTabDescriptor {
 }
 
 fn make_machine(now_ns: u64) -> CefMachine {
-    CefMachine.new("instance-a", CefTiming.default(), true, now_ns)
+    CefMachine.new("instance-a", CefTiming.default(), true, .Auto, now_ns)
 }
 
 fn drive_to_bootstrapping(mut m: CefMachine, now_ns: u64) -> InjectionAttempt {
@@ -202,7 +202,7 @@ test "backoff is bounded and eventually retries" {
         failure_window_ns: 3_600u64 * NS_S,
         failures_before_safe_mode: 100u64,
     }
-    let m = CefMachine.new("instance-a", timing, true, now)
+    let m = CefMachine.new("instance-a", timing, true, .Auto, now)
     m.report_failure("inject failed", now)
     let .Retry { wait_ns: d1, failure_count: c1 } = m.next_decision(now) else {
         assert false
@@ -232,7 +232,7 @@ test "backoff is bounded and eventually retries" {
 // 7. state.rs:1014
 test "disabled supervisor stays idle" {
     let now = 1_000u64 * NS_S
-    let m = CefMachine.new("instance-a", CefTiming.default(), false, now)
+    let m = CefMachine.new("instance-a", CefTiming.default(), false, .Auto, now)
     let tabs = Vec.new<CdpTabDescriptor>()
     tabs.push(make_tab("ctx-1"))
     m.on_tabs(tabs.view_of(), now)
@@ -499,7 +499,7 @@ test "the probe interval reattempts an incompatible client" {
         failure_window_ns: DEFAULT_FAILURE_WINDOW_NS,
         failures_before_safe_mode: DEFAULT_FAILURES_BEFORE_SAFE_MODE,
     }
-    let m = CefMachine.new("instance-a", timing, true, now)
+    let m = CefMachine.new("instance-a", timing, true, .Auto, now)
     let att = drive_to_bootstrapping(mut m, now)
     assert m.report_bootstrap(make_report(att, .Incompatible, .Some("no bridge")), now) is .Ok(())
 
@@ -963,6 +963,28 @@ test "loopback websocket url and gamepadui tab filters" {
     assert !is_gamepadui_tab(other_title)
     let spoofed = CdpTabDescriptor { id: "4", title: "SharedJSContext", url: "https://evil.example/?next=https://steamloopback.host/index.html", websocket_debugger_url: .None }
     assert !is_gamepadui_tab(spoofed)
+}
+
+test "CefMachine.new accepts configured initial QAM mode and SteamMissing is Idle in SafeMode/Disabled" {
+    let now = 10u64 * NS_S
+    let off = CefMachine.new("instance-off", CefTiming.default(), true, .Off, now)
+    assert off.qam_mode_snapshot().desired == .Off
+    let on = CefMachine.new("instance-on", CefTiming.default(), true, .On, now)
+    assert on.qam_mode_snapshot().desired == .On
+    let auto = CefMachine.new("instance-auto", CefTiming.default(), true, .Auto, now)
+    assert auto.qam_mode_snapshot().desired == .Auto
+
+    let disabled = CefMachine.new("instance-disabled", CefTiming.default(), false, .Auto, now)
+    let d_disabled = disabled.apply(.SteamMissing, now)
+    assert d_disabled.len() == 1u64
+    assert d_disabled[0u64] == .Idle
+
+    let safe = make_machine(now)
+    safe.enter_safe_mode("test safe mode")
+    assert safe.phase() == .SafeMode
+    let d_safe = safe.apply(.SteamMissing, now)
+    assert d_safe.len() == 1u64
+    assert d_safe[0u64] == .Idle
 }
 
 test "diagnostic text is bounded to 200 characters" {

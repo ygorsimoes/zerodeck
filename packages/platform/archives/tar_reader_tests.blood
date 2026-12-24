@@ -341,6 +341,50 @@ test "tar gzip streams files and rejects a truncated gzip trailer" {
     }
 }
 
+test "tar bounds trailing gzip drain by decompressed byte budget" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-gzip-bomb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        append_entry(mut out, "small.txt", 48u8, 0o644u32, std.bytes.of_str("ok"))
+        // Valid archive is 512 header + 512 padded data + 1024 end blocks = 2048 bytes.
+        let tar_bytes: Vec<u8> = finish_bytes(move out)
+        // Huge trailing payload after the TAR terminator compresses to a tiny gzip bomb that the
+        // reader would otherwise drain without a cap.
+        for _i in 0u64..(128u64 * 1024u64) {
+            tar_bytes.push(0u8)
+        }
+        let gz: Vec<u8> = std.compress.gzip.compress(tar_bytes.view_of())
+        let limits = TarLimits { max_total_bytes: 4096u64, ..TarLimits.default() }
+        // Without trailing bytes the same bounded archive succeeds.
+        let out_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        append_entry(mut out_ok, "small.txt", 48u8, 0o644u32, std.bytes.of_str("ok"))
+        let clean_gz = std.compress.gzip.compress(finish_bytes(move out_ok).view_of())
+        let clean_path = write_archive(td, "clean.tar.gz", clean_gz)?
+        let rc = TarReader.open_with(clean_path, limits)?
+        defer TarReader.close(move rc)
+        let .Some(clean_file) = rc.next_entry()? else { assert false; return }
+        assert clean_file.path == "small.txt"
+        assert read_data(mut rc, 64u64)? == std.bytes.of_str("ok")
+        assert rc.next_entry()?.is_none()
+
+        let path = write_archive(td, "bomb.tar.gz", gz)?
+        let r = TarReader.open_with(path, limits)?
+        defer TarReader.close(move r)
+        let .Some(file) = r.next_entry()? else { assert false; return }
+        assert file.path == "small.txt"
+        assert read_data(mut r, 64u64)? == std.bytes.of_str("ok")
+        let bounded: bool = try {
+            let _ = r.next_entry()?
+            false
+        } catch {
+            TarError.TotalTooLarge { .. } => true,
+            _ => false,
+        }
+        assert bounded
+    }
+}
+
 test "tar counts PAX and GNU metadata blocks separately from headers and content" {
     provide { std.sys.SystemFs } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-meta")?

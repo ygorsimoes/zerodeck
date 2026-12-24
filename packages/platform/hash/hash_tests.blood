@@ -1,0 +1,24 @@
+/// Known-answer tests for the pure hash package (no `std.crypto`).
+namespace hash
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "sha256 known vectors empty abc and long input" {
+    let empty = bytes_of("").view_of()
+    assert std.enc.hex_str(sha256(empty)) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = bytes_of("abc").view_of()
+    assert std.enc.hex_str(sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let long = bytes_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()
+    assert std.enc.hex_str(sha256(long)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha1 known vectors empty abc and block boundary" {
+    let empty = bytes_of("").view_of()
+    assert std.enc.hex_str(sha1(empty)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    let abc = bytes_of("abc").view_of()
+    assert std.enc.hex_str(sha1(abc)) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    let two_blocks = bytes_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()
+    assert std.enc.hex_str(sha1(two_blocks)) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}

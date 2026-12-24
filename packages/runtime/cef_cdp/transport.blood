@@ -77,7 +77,7 @@ pub fn ws_accept_key(client_key: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(client_key.len() + WS_GUID.len())
     buf.push_str(client_key)
     buf.push_str(WS_GUID)
-    let digest: [u8; 20] = std.crypto.sha1(buf.view_of())
+    let digest: [u8; 20] = sha1(buf.view_of())
     let out = [0u8; 28]
     let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
     std.bytes.to_str(out) ?? ""
@@ -89,7 +89,7 @@ pub fn derive_mask_key(seq: u64, now_ns: u64) -> [u8; 4] {
     let seed = std.bytes.Bytes.with_capacity(16u64)
     seed.push_u64_be(seq)
     seed.push_u64_be(now_ns)
-    let digest: [u8; 20] = std.crypto.sha1(seed.view_of())
+    let digest: [u8; 20] = sha1(seed.view_of())
     [digest[0u64], digest[1u64], digest[2u64], digest[3u64]]
 }
 
@@ -98,7 +98,7 @@ pub fn derive_ws_key(seq: u64, now_ns: u64) -> str {
     let seed = std.bytes.Bytes.with_capacity(16u64)
     seed.push_u64_be(seq)
     seed.push_u64_be(now_ns)
-    let digest: [u8; 20] = std.crypto.sha1(seed.view_of())
+    let digest: [u8; 20] = sha1(seed.view_of())
     let nonce = [0u8; 16]
     let i: u64 = 0u64
     while i < 16u64 {

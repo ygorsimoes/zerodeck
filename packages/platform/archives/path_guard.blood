@@ -1,11 +1,10 @@
-/// Local entry-path predicate shared by ZIP and TAR readers until `packages/platform/storage`
-/// lands on this branch.
+/// Archive entry-path policy shared by ZIP and TAR readers.
 ///
-/// TODO(storage): replace this with `SafePath` from `packages/platform/storage` once that package
-/// is merged; it is not present on the archives branch. Until then this mirrors its lexical rules
-/// plus the archive-specific limits: reject absolute paths, drive prefixes, `..`, backslashes,
-/// NUL, empty names, components over `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/`
-/// are normalized away, matching Rust `Path::components()` used by `zip::ZipFile::enclosed_name`
+/// Path normalization and lexical safety are delegated to `storage_pure` (the single path-policy
+/// authority, matching `SafePath`). This module adds only archive-specific limits: reject
+/// absolute paths, drive prefixes, `..`, backslashes, NUL, empty names, components over
+/// `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/` are normalized away, matching Rust
+/// `Path::components()` used by `zip::ZipFile::enclosed_name`
 /// (`crates/zerodeck-core/src/archive.rs:204`) and `normalized()` in release staging
 /// (`crates/zerodeck-release/src/archive.rs:235-250`).
 namespace archives
@@ -34,6 +33,33 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+/// Maps a rejected name to a typed archive fault for callers/tests; the decision to reject it
+/// and the normalized output both come from `storage_pure.enclosed`.
+priv fn classify_rejected_name(name: str) -> PathFault {
+    let n: u64 = name.len
+    if n == 0u64 {
+        return .Empty
+    }
+    if std.bytes.find_byte(name, 0u64, n, 0u8) < n {
+        return .Nul
+    }
+    if std.bytes.find_byte(name, 0u64, n, 92u8) < n {
+        return .Backslash
+    }
+    if name.byte(0u64) == 47u8 {
+        return .Absolute
+    }
+    if n >= 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
+        return .DrivePrefix
+    }
+    for seg in std.text.split(name, "/") {
+        if seg == ".." {
+            return .ParentTraversal
+        }
+    }
+    .Empty
+}
+
 /// Validates `name` and returns its canonical `/`-joined relative path. A trailing `/` on a
 /// directory entry is dropped; an empty result is rejected.
 pub fn normalize_entry_path(name: str) -> Result<str, PathFault> {
@@ -44,57 +70,17 @@ pub fn normalize_entry_path(name: str) -> Result<str, PathFault> {
     if n > PATH_MAX {
         return .Err(.PathTooLong)
     }
-    if std.bytes.find_byte(name, 0u64, n, 0u8) < n {
-        return .Err(.Nul)
+    // Single authority for lexical validation and `.`/`//` normalization.
+    let .Some(normalized) = storage_pure.enclosed(name) else {
+        return .Err(classify_rejected_name(name))
     }
-    if std.bytes.find_byte(name, 0u64, n, 92u8) < n {
-        return .Err(.Backslash)
+    if normalized.len > PATH_MAX {
+        return .Err(.PathTooLong)
     }
-    if name.byte(0u64) == 47u8 {
-        return .Err(.Absolute)
-    }
-    if n >= 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
-        return .Err(.DrivePrefix)
-    }
-
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    let total: u64 = 0u64
-    let have: bool = false
-    while i <= n {
-        if i == n || name.byte(i) == 47u8 {
-            let seg: str = name[start..i]
-            let seg_len: u64 = seg.len
-            if seg_len > 0u64 && !(seg_len == 1u64 && seg.byte(0u64) == 46u8) {
-                if seg_len == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
-                    return .Err(.ParentTraversal)
-                }
-                if seg_len > NAME_MAX {
-                    return .Err(.ComponentTooLong)
-                }
-                if have {
-                    out.push_byte(47u8)
-                    total += 1u64
-                }
-                out.push_str(seg)
-                total += seg_len
-                if total > PATH_MAX {
-                    return .Err(.PathTooLong)
-                }
-                have = true
-            }
-            start = i + 1u64
+    for seg in std.text.split(normalized, "/") {
+        if seg.len > NAME_MAX {
+            return .Err(.ComponentTooLong)
         }
-        i += 1u64
     }
-    if !have {
-        return .Err(.Empty)
-    }
-    let result: str = try {
-        std.bytes.Bytes.into_str(move out)?
-    } catch {
-        std.Malformed { .. } => return .Err(.Empty),
-    }
-    .Ok(result)
+    .Ok(normalized)
 }

@@ -39,6 +39,15 @@ pub const DEFAULT_MAX_WAITING: u64 = 1024u64
 /// (`crates/zerodeck-server/src/state.rs:111`).
 pub const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
 
+/// Default global byte ceiling for retained completed replies in one replay cache.
+/// Bounds the worst case flagged by §5.4 (256 × 16 MiB) to a single 64 MiB budget.
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Largest single completed reply retained by the cache. Aligned with the 16 MiB WS message
+/// ceiling (`crates/zerodeck-server/src/state.rs:95`); larger replies are delivered to waiters
+/// but never retained for replay.
+pub const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
 const U64_MAX: u64 = 18446744073709551615u64
 
 priv fn sat_sub(a: u64, b: u64) -> u64 {
@@ -55,6 +64,24 @@ pub enum ReplyFrame {
     Reply { id: u64, result_json: str },
     Error { id: u64, name: str, message: str },
     Discard { id: u64 },
+}
+
+/// Bytes retained by a `ReplyFrame` payload (sum of owned string lengths; fixed-width ids and
+/// enum tags are not counted as heap retention).
+pub fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
+    match frame {
+        .Reply { result_json, .. } => result_json.len(),
+        .Error { name, message, .. } => name.len() + message.len(),
+        .Discard { .. } => 0u64,
+    }
+}
+
+/// Bytes retained by one cache entry's reply payload (0 for `InFlight`).
+priv fn entry_retained_bytes(entry: CacheEntry) -> u64 {
+    match entry.state {
+        .Completed { reply, .. } => reply.retained_bytes(),
+        .InFlight { .. } => 0u64,
+    }
 }
 
 /// State of one entry in `ReplayCache`.
@@ -102,6 +129,9 @@ pub struct ReplayCache {
     pub max_executing: u64,
     pub max_waiting: u64,
     pub max_global_executing: u64,
+    pub max_cache_bytes: u64,
+    pub max_reply_bytes: u64,
+    pub cache_bytes: u64,
     pub next_seq: u64,
     pub conn_executing: u64,
     pub conn_waiting: u64,
@@ -109,13 +139,15 @@ pub struct ReplayCache {
     pub entries: Vec<CacheEntry>,
 }
 
-/// Creates a `ReplayCache` with explicit capacity, TTL, and concurrency limits.
-pub fn ReplayCache.with_limits(
+/// Creates a `ReplayCache` with explicit capacity, TTL, concurrency limits, and byte budgets.
+pub fn ReplayCache.with_budgets(
     capacity: u64,
     ttl_ns: u64,
     max_executing: u64,
     max_waiting: u64,
     max_global_executing: u64,
+    max_cache_bytes: u64,
+    max_reply_bytes: u64,
 ) -> ReplayCache {
     ReplayCache {
         capacity,
@@ -123,12 +155,34 @@ pub fn ReplayCache.with_limits(
         max_executing,
         max_waiting,
         max_global_executing,
+        max_cache_bytes,
+        max_reply_bytes,
+        cache_bytes: 0u64,
         next_seq: 0u64,
         conn_executing: 0u64,
         conn_waiting: 0u64,
         global_executing: 0u64,
         entries: Vec.new<CacheEntry>(),
     }
+}
+
+/// Creates a `ReplayCache` with explicit capacity, TTL, and concurrency limits (default bytes).
+pub fn ReplayCache.with_limits(
+    capacity: u64,
+    ttl_ns: u64,
+    max_executing: u64,
+    max_waiting: u64,
+    max_global_executing: u64,
+) -> ReplayCache {
+    ReplayCache.with_budgets(
+        capacity,
+        ttl_ns,
+        max_executing,
+        max_waiting,
+        max_global_executing,
+        DEFAULT_CACHE_MAX_BYTES,
+        DEFAULT_MAX_REPLY_BYTES,
+    )
 }
 
 /// Creates a `ReplayCache` with production defaults (`state.rs:107-111`).
@@ -140,6 +194,11 @@ pub fn ReplayCache.default() -> ReplayCache {
         DEFAULT_MAX_WAITING,
         DEFAULT_MAX_GLOBAL_EXECUTING,
     )
+}
+
+/// Total bytes currently retained by retained `Completed` replies.
+pub fn ReplayCache.retained_bytes(cache: ReplayCache) -> u64 {
+    cache.cache_bytes
 }
 
 /// Maximum per-connection pending calls (`max_executing + max_waiting`, `ws/socket.rs:197-205`).
@@ -193,16 +252,19 @@ priv fn remove_at(entries: Vec<CacheEntry>, idx: u64) -> Vec<CacheEntry> {
 /// `InFlight` entries never expire.
 pub fn ReplayCache.prune_expired(mut cache: ReplayCache, now_ns: u64) {
     let kept = Vec.new<CacheEntry>()
+    let bytes = 0u64
     for entry in cache.entries {
         let keep = match entry.state {
             .InFlight { .. } => true,
             .Completed { stored_at_ns, .. } => sat_sub(now_ns, stored_at_ns) < cache.ttl_ns,
         }
         if keep {
+            bytes = sat_add(bytes, entry_retained_bytes(entry))
             kept.push(entry.clone())
         }
     }
     cache.entries = kept
+    cache.cache_bytes = bytes
 }
 
 /// Finds the index of `key` in `cache.entries`, if present.
@@ -226,33 +288,39 @@ pub fn ReplayCache.get(cache: ReplayCache, key: DedupKey) -> Option<CacheEntrySt
     }
 }
 
-/// Evicts the oldest `Completed` entries (smallest `seq`) until `completed_count <= capacity`.
-/// `InFlight` entries are never evicted (`crates/zerodeck-server/src/ws_sync.rs:326-347`).
+/// Evicts the oldest `Completed` entries (smallest `seq`) until both the entry capacity and the
+/// global byte ceiling are satisfied. `InFlight` entries are never evicted
+/// (`crates/zerodeck-server/src/ws_sync.rs:326-347`).
 pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
     loop {
         let completed = 0u64
         let found_oldest = false
         let oldest_seq = U64_MAX
         let oldest_idx = 0u64
+        let oldest_bytes = 0u64
         let n = cache.entries.len()
         let i = 0u64
         while i < n {
             match cache.entries[i].state {
-                .Completed { seq, .. } => {
+                .Completed { reply, seq, .. } => {
                     completed = completed + 1u64
                     if !found_oldest || seq < oldest_seq {
                         found_oldest = true
                         oldest_seq = seq
                         oldest_idx = i
+                        oldest_bytes = reply.retained_bytes()
                     }
                 }
                 .InFlight { .. } => {}
             }
             i = i + 1u64
         }
-        if completed <= cache.capacity || !found_oldest {
+        if (completed <= cache.capacity && cache.cache_bytes <= cache.max_cache_bytes)
+            || !found_oldest
+        {
             break
         }
+        cache.cache_bytes = sat_sub(cache.cache_bytes, oldest_bytes)
         cache.entries = remove_at(cache.entries, oldest_idx)
     }
 }
@@ -385,10 +453,14 @@ pub fn ReplayCache.abort_in_flight(mut cache: ReplayCache, key: DedupKey) -> boo
 }
 
 /// Completes a call at `now_ns`: prunes expired entries, starts the TTL clock at `now_ns`
-/// (completion time), enforces `capacity` by evicting the oldest `Completed` entry, and releases
-/// the leader's permit and waiter slots (`crates/zerodeck-server/src/ws_sync.rs:280-308`).
+/// (completion time), enforces the capacity and byte ceilings by evicting oldest `Completed`
+/// entries, and releases the leader's permit and waiter slots
+/// (`crates/zerodeck-server/src/ws_sync.rs:280-308`).
 ///
-/// When `capacity == 0`, removes the `InFlight` marker without storing a `Completed` reply.
+/// When `capacity == 0`, when the reply exceeds `max_reply_bytes`, or when it cannot fit within
+/// `max_cache_bytes`, removes the `InFlight` marker without storing a `Completed` reply (the
+/// caller still delivers the frame to waiters). A single oversized reply never evicts healthy
+/// cached entries.
 pub fn ReplayCache.complete(
     mut cache: ReplayCache,
     now_ns: u64,
@@ -396,6 +468,7 @@ pub fn ReplayCache.complete(
     reply: ReplyFrame,
 ) -> CompleteOutcome {
     cache.prune_expired(now_ns)
+    let reply_bytes = reply.retained_bytes()
 
     let maybe_idx = cache.find_index(key.clone())
     match maybe_idx {
@@ -412,7 +485,9 @@ pub fn ReplayCache.complete(
                     cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
                 }
                 cache.conn_waiting = sat_sub(cache.conn_waiting, joined_waiters)
-                if cache.capacity == 0u64 {
+                let fits = reply_bytes <= cache.max_reply_bytes
+                    && reply_bytes <= cache.max_cache_bytes
+                if cache.capacity == 0u64 || !fits {
                     cache.entries = remove_at(cache.entries, idx)
                     return CompleteOutcome {
                         retained: false,
@@ -428,6 +503,7 @@ pub fn ReplayCache.complete(
                     stored_at_ns: now_ns,
                     seq,
                 }
+                cache.cache_bytes = sat_add(cache.cache_bytes, reply_bytes)
                 cache.enforce_capacity()
                 CompleteOutcome {
                     retained: true,
@@ -436,8 +512,10 @@ pub fn ReplayCache.complete(
                     released_permit: has_permit,
                 }
             }
-            .Completed { .. } => {
-                if cache.capacity == 0u64 {
+            .Completed { reply: old_reply, .. } => {
+                let fits = reply_bytes <= cache.max_reply_bytes
+                    && reply_bytes <= cache.max_cache_bytes
+                if cache.capacity == 0u64 || !fits {
                     return CompleteOutcome {
                         retained: false,
                         had_in_flight: false,
@@ -445,6 +523,7 @@ pub fn ReplayCache.complete(
                         released_permit: false,
                     }
                 }
+                let old_bytes = old_reply.retained_bytes()
                 let seq = cache.next_seq
                 cache.next_seq = sat_add(cache.next_seq, 1u64)
                 cache.entries[idx].state = .Completed {
@@ -452,6 +531,10 @@ pub fn ReplayCache.complete(
                     stored_at_ns: now_ns,
                     seq,
                 }
+                cache.cache_bytes = sat_add(
+                    sat_sub(cache.cache_bytes, old_bytes),
+                    reply_bytes,
+                )
                 cache.enforce_capacity()
                 CompleteOutcome {
                     retained: true,
@@ -462,7 +545,9 @@ pub fn ReplayCache.complete(
             }
         },
         .None => {
-            if cache.capacity == 0u64 {
+            let fits = reply_bytes <= cache.max_reply_bytes
+                && reply_bytes <= cache.max_cache_bytes
+            if cache.capacity == 0u64 || !fits {
                 return CompleteOutcome {
                     retained: false,
                     had_in_flight: false,
@@ -480,6 +565,7 @@ pub fn ReplayCache.complete(
                     seq,
                 },
             })
+            cache.cache_bytes = sat_add(cache.cache_bytes, reply_bytes)
             cache.enforce_capacity()
             CompleteOutcome {
                 retained: true,
@@ -498,6 +584,7 @@ pub fn ReplayCache.complete(
 pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -> u64 {
     let kept = Vec.new<CacheEntry>()
     let evicted = 0u64
+    let bytes = 0u64
     for entry in cache.entries {
         let should_evict = match entry.state {
             .Completed { .. } => entry.key.scope == scope && entry.key.id == id,
@@ -506,10 +593,12 @@ pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -
         if should_evict {
             evicted = evicted + 1u64
         } else {
+            bytes = sat_add(bytes, entry_retained_bytes(entry))
             kept.push(entry.clone())
         }
     }
     cache.entries = kept
+    cache.cache_bytes = bytes
     evicted
 }
 

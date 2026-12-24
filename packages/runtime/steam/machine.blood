@@ -511,8 +511,14 @@ pub struct CefMachine {
 }
 
 /// Creates a new `CefMachine` in `WaitingForSteam` (or `Disabled` when `enabled == false`)
-/// (`crates/zerodeck-cef/src/state.rs:242-267`).
-pub fn CefMachine.new(instance: str, timing: CefTiming, enabled: bool, now_ns: u64) -> CefMachine {
+/// (`crates/zerodeck-cef/src/state.rs:242-267`) with the configured initial QAM mode.
+pub fn CefMachine.new(
+    instance: str,
+    timing: CefTiming,
+    enabled: bool,
+    initial_qam_mode: QamMode,
+    now_ns: u64,
+) -> CefMachine {
     CefMachine {
         instance: instance.clone(),
         timing,
@@ -523,7 +529,7 @@ pub fn CefMachine.new(instance: str, timing: CefTiming, enabled: bool, now_ns: u
         attempt_seq: 0u64,
         qam_ready: false,
         qam: QamStatus.default(),
-        qam_mode: QamModeState.new(.Auto),
+        qam_mode: QamModeState.new(initial_qam_mode),
         client: CefClientStatus.default(),
         has_next_probe: false,
         next_probe_at_ns: 0u64,
@@ -1146,7 +1152,11 @@ pub fn CefMachine.apply(mut m: CefMachine, event: Event, now_ns: u64) -> Vec<Dec
                     out.push(.InvalidateAttempt { attempt: p })
                 }
             }
-            out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+            if m.phase == .SafeMode || m.phase == .Disabled {
+                out.push(.Idle)
+            } else {
+                out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+            }
         }
         .DiscoveryError { detail } => {
             m.on_discovery_error(detail, now_ns)

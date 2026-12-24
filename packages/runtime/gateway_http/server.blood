@@ -88,10 +88,11 @@ pub fn handle_daemon_stream_request(
             http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
             return .Respond
         }
-        let session_opt: Option<str> = query_param(req.query(), "session")
-        if session_opt is .Some(raw_session) {
-            if !is_valid_ws_session_id(raw_session) {
-                http.write_response(mut tx, http.Response.text(400u16, "invalid session id"), date, true, mode)
+        let raw_session: Option<str> = query_param(req.query(), "session")
+        let session_opt: Option<str> = match parse_ws_session(raw_session) {
+            .Ok(value) => value,
+            .Err(_) => {
+                http.write_response(mut tx, http.Response.text(400u16, "InvalidSession"), date, true, mode)
                 return .Respond
             }
         }

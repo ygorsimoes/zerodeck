@@ -1,0 +1,134 @@
+/// Mapping host filesystem, activation, and refusal errors to installer diagnostics.
+namespace installer
+
+fn map_activation_failure(detail: str) -> MappedError {
+    MappedError {
+        stage: "daemon_readiness".clone(),
+        code: "DAEMON_READINESS_FAILED".clone(),
+        title: "The daemon did not become ready with the expected build.".clone(),
+        detail: detail.clone(),
+        next_step: "Inspect `zerodeck logs` or `zerodeck doctor`, then retry or run `zerodeck repair`.".clone(),
+    }
+}
+
+pub fn map_fs_error(err: host_fs.HostFsError) -> MappedError {
+    match err {
+        .NotRoot => MappedError {
+            stage: "authorization".clone(),
+            code: "AUTHORIZATION_FAILED".clone(),
+            title: "Elevated installation did not complete.".clone(),
+            detail: host_fs.HostFsError.message(.NotRoot),
+            next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.".clone(),
+        },
+        .ActiveJournal { path } => MappedError {
+            stage: "install".clone(),
+            code: "INSTALL_FAILED".clone(),
+            title: "Installation failed.".clone(),
+            detail: "an uncommitted recovery journal is active at ${path}",
+            next_step: "Run `zerodeck-recover` before retrying.".clone(),
+        },
+        .OwnershipViolation { .. } | .SymlinkRefused { .. } | .NotRegular { .. }
+        | .DestinationConflict { .. } | .ForbiddenPath { .. } | .InvalidPath { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "Filesystem operation was refused.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Check ownership, permissions and paths for that target, then retry.".clone(),
+        },
+        .OriginMissing { .. } | .InvalidSource { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "A host input archive could not be read.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Verify the package paths and retry.".clone(),
+        },
+        .Io { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "Filesystem operation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Check ownership, permissions and free space for that path, then retry.".clone(),
+        },
+        .Systemctl { .. } | .InvalidOutput { .. } => MappedError {
+            stage: "daemon_readiness".clone(),
+            code: "DAEMON_READINESS_FAILED".clone(),
+            title: "A systemd operation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Inspect systemd logs and retry.".clone(),
+        },
+        .JournalInvalid { .. } | .InvalidPlan { .. } | .BootIdUnavailable => MappedError {
+            stage: "install".clone(),
+            code: "INSTALL_FAILED".clone(),
+            title: "Installation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Review the detail above and retry.".clone(),
+        },
+    }
+}
+
+pub fn map_refusal(refusal: host.InstallRefusal) -> MappedError {
+    let code_text = host.InstallRefusal.code(refusal.clone())
+    let detail = match refusal {
+        .DigestMismatch { label } => "SHA-256 digest mismatch for ${label} archive",
+        .IdentityPairMismatch => "the manual and managed archives identify different releases",
+        .ExpectedVersionMismatch { expected, found } =>
+            "the signed descriptor expects version ${expected} but the archive contains ${found}",
+        .ExpectedBuildMismatch { expected, found } =>
+            "the signed descriptor expects build ${expected} but the archive contains ${found}",
+        .ExistingInstallRequiresConvert =>
+            "an existing installation was found; pass --convert-existing-zerodeck",
+        .MissingWrapperDirectory => "the manual archive has no single wrapper directory",
+        .MissingTrustedRoot => "the manual archive has no trusted-root.json",
+        .MissingRequiredBinary => "the manual archive is missing a required binary",
+        .MissingSystemdUnits => "the manual archive has no systemd units",
+        .MissingIdentity { label } => "the ${label} archive has no release.json identity",
+        .InvalidVersion { version } => "archive release.json has an invalid version: ${version}",
+        .EmptyBuildId { label } => "the ${label} archive has no build identity",
+        .InvalidGenerationId => "the generation digest is not a valid SHA-256 id",
+        .UnsafeArchiveEntry { label } => "the ${label} archive contains an unsafe entry",
+        .DuplicateArchiveEntry { label } => "the ${label} archive contains a duplicate entry",
+        .ArchiveLimitExceeded { label } => "the ${label} archive exceeds extraction limits",
+        .ArchiveSymlink { label } => "the ${label} archive path is a symbolic link",
+        _ => code_text.clone(),
+    }
+    let (stage, code, title, next_step) = match refusal {
+        .DigestMismatch { .. } | .ExistingDestinationIntegrityFailed
+        | .ExistingDestinationIdentityMismatch | .CorruptPreviousGeneration => (
+            "integrity".clone(),
+            "INTEGRITY_MISMATCH".clone(),
+            "Downloaded or installed content failed integrity verification.".clone(),
+            "Do not use the modified files; rerun install or run `zerodeck repair --check`.".clone(),
+        ),
+        .InsufficientTempSpace { .. } | .InsufficientRootSpace { .. } => (
+            "space".clone(),
+            "INSUFFICIENT_SPACE".clone(),
+            "Not enough free disk space to install safely.".clone(),
+            "Free space on the target and temporary filesystems, then retry.".clone(),
+        ),
+        .ReadinessFailed => (
+            "daemon_readiness".clone(),
+            "DAEMON_READINESS_FAILED".clone(),
+            "The daemon did not become ready with the expected build.".clone(),
+            "Inspect `zerodeck logs` or `zerodeck doctor`, then retry.".clone(),
+        ),
+        .ExpectedVersionMismatch { .. } | .ExpectedBuildMismatch { .. } | .IdentityPairMismatch => (
+            "install".clone(),
+            "INSTALL_FAILED".clone(),
+            "Installation failed.".clone(),
+            "Verify the manual and managed archives belong to the same signed release and retry.".clone(),
+        ),
+        _ => (
+            "install".clone(),
+            "INSTALL_FAILED".clone(),
+            "Installation failed.".clone(),
+            "Review the detail above, run `zerodeck doctor`, and retry or run `zerodeck repair`.".clone(),
+        ),
+    }
+    MappedError {
+        stage,
+        code,
+        title,
+        detail,
+        next_step,
+    }
+}

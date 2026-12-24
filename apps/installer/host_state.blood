@@ -1,0 +1,198 @@
+/// Read-only inspection of installed host state, recovery journal flags, and disk facts.
+namespace installer
+
+fn read_current_generation(root: str) -> Option<str> needs { std.sys.Fs } {
+    let path = host.path_join(root.clone(), "current")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 256u64, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim().clone()
+    if host.is_valid_sha256(trimmed.clone()) {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}
+
+fn json_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+struct StateFacts {
+    confirmed_generation: Option<str>,
+    rollback_target: Option<str>,
+    has_pending_activation: bool,
+}
+
+fn read_state_facts(root: str) -> StateFacts needs { std.sys.Fs } {
+    let path = host.path_join(root.clone(), "state/update.json")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return StateFacts { confirmed_generation: .None, rollback_target: .None, has_pending_activation: false },
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return StateFacts { confirmed_generation: .None, rollback_target: .None, has_pending_activation: false },
+    }
+    let confirmed: Option<str> = match value.get_view("confirmed") {
+        .Some(c) => match c.get_view("generation") {
+            .Some(g) => match g.as_str() {
+                .Some(s) => {
+                    let t = s.trim().clone()
+                    if host.is_valid_sha256(t.clone()) { .Some(t) } else { .None }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let rollback: Option<str> = match value.get_view("rollback_target") {
+        .Some(r) => match r.as_str() {
+            .Some(s) => {
+                let t = s.trim().clone()
+                if host.is_valid_sha256(t.clone()) { .Some(t) } else { .None }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let pending = match value.get_view("pending") {
+        .Some(p) => !p.is_null(),
+        .None => false,
+    }
+    StateFacts {
+        confirmed_generation: confirmed,
+        rollback_target: rollback,
+        has_pending_activation: pending,
+    }
+}
+
+fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
+    let parsed = host_fs.read_journal(root.clone())
+    match move parsed {
+        .Ok(.Some(j)) => {
+            let marker_res = host_fs.read_marker(root.clone())
+            let marker = match move marker_res {
+                .Ok(m) => m,
+                .Err(_) => return (false, true),
+            }
+            match journal.decide(journal.State { journal: j, marker }) {
+                // A committed leftover is cleaned by the next `begin_journal`, exactly like
+                // Rust `RecoveryJournal::begin`; only an uncommitted/ambiguous journal blocks.
+                .CleanupOnly => (false, false),
+                .RestoreBackups => (false, true),
+                .Nothing => (false, true),
+            }
+        }
+        .Ok(.None) => (false, false),
+        .Err(_) => (false, true),
+    }
+}
+
+fn disk_state(
+    cli: HostCli,
+    managed_identity: host.ReleaseIdentity,
+    wrapper: str,
+    managed_root: str,
+    destination: str,
+    journal_paths: Vec<str>,
+) -> host.DiskState needs { std.sys.Fs } {
+    let root_exists = is_dir(cli.root.clone())
+    let current_generation = read_current_generation(cli.root.clone())
+    let state = read_state_facts(cli.root.clone())
+    let (has_committed, has_active) = journal_flags(cli.root.clone())
+    let destination_exists = match host_fs.lstat_optional(destination.clone()) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    let destination_is_dir = is_dir(destination.clone())
+    let destination_is_symlink = match host_fs.lstat_optional(destination.clone()) {
+        .Ok(.Some(st)) => st.kind is .Symlink,
+        _ => false,
+    }
+    let destination_identity: Option<host.ReleaseIdentity> = if destination_is_dir {
+        match read_release_identity(destination.clone()) {
+            .Ok(id) => .Some(id),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let destination_integrity_ok = match destination_identity.clone() {
+        .Some(dest_id) => dest_id == managed_identity
+            && destination_is_dir
+            && is_file(host.path_join(destination.clone(), "bin/zerodeckd"))
+            && is_dir(host.path_join(destination.clone(), "python"))
+            && is_dir(host.path_join(destination.clone(), "frontend")),
+        .None => false,
+    }
+    let managed_bytes = match host_fs.tree_bytes(managed_root.clone()) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let manual_bytes = match host_fs.tree_bytes(wrapper.clone()) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let existing_bytes = if destination_exists {
+        match host_fs.tree_bytes(destination.clone()) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let journal_bytes = 0u64
+    for p in journal_paths {
+        match host_fs.tree_bytes(p) {
+            .Ok(n) => journal_bytes = journal_bytes + n,
+            .Err(_) => {}
+        }
+    }
+    let previous_valid = match current_generation.clone() {
+        .Some(id) => {
+            let dir = host.path_join(host.path_join(cli.root.clone(), "generations"), id)
+            is_dir(dir.clone()) && read_release_identity(dir) is .Ok(_)
+        }
+        .None => true,
+    }
+    host.DiskState {
+        root_exists,
+        root_free_bytes: FREE_SPACE_FACT_BYTES,
+        has_current: current_generation is .Some(_),
+        has_controller_bin: is_file(host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")),
+        destination_exists,
+        destination_is_dir,
+        destination_is_symlink,
+        destination_identity,
+        destination_integrity_ok,
+        managed_bytes,
+        existing_bytes,
+        manual_bytes,
+        journal_existing_bytes: journal_bytes,
+        has_pending_activation: state.has_pending_activation,
+        has_pending_apply_request: is_file(host.path_join(cli.root.clone(), "state/apply.json")),
+        has_committed_journal: has_committed,
+        has_active_mutating_journal: has_active,
+        current_generation,
+        confirmed_generation: state.confirmed_generation,
+        rollback_target: state.rollback_target,
+        previous_generation_valid: previous_valid,
+    }
+}

@@ -1,0 +1,286 @@
+/// Install plan construction and idempotency checks for the host transaction.
+namespace installer
+
+fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsError> needs { std.sys.Process } {
+    let active = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let enabled = match host_fs.is_enabled(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let recovery = match host_fs.is_enabled(systemctl.clone(), "zerodeck-recovery.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let timer = match host_fs.is_enabled(systemctl.clone(), "zerodeck-check.timer".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(host.ServiceState {
+        zerodeck_active: active,
+        zerodeck_enabled: enabled,
+        recovery_enabled: recovery,
+        check_timer_enabled: timer,
+    })
+}
+
+fn inactive_service() -> host.ServiceState {
+    host.ServiceState {
+        zerodeck_active: false,
+        zerodeck_enabled: false,
+        recovery_enabled: false,
+        check_timer_enabled: false,
+    }
+}
+
+struct TreeEntry {
+    source: str,
+    destination: str,
+    is_dir: bool,
+    mode: u32,
+}
+
+fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
+    out.push(TreeEntry { source: source.clone(), destination: destination.clone(), is_dir: true, mode: 0o755u32 })
+    let entries = try {
+        std.sys.Fs.list(source.clone())?
+    } catch {
+        e => return .Err(host_fs.io_error(source.clone(), e)),
+    }
+    for entry in entries {
+        let src = host.path_join(source.clone(), entry.name.clone())
+        let dst = host.path_join(destination.clone(), entry.name.clone())
+        let observed = host_fs.lstat_optional(src.clone())
+        let st = match move observed {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => return .Err(.OriginMissing { path: src.clone() }),
+            .Err(err) => return .Err(err.clone()),
+        }
+        if st.kind is .Symlink {
+            return .Err(.SymlinkRefused { path: src.clone() })
+        }
+        if st.kind is .Dir {
+            let res = scan_tree(src.clone(), dst.clone(), mut out)
+            match move res {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        } else if st.kind is .File {
+            let mode = st.mode.to_u32() & 0o777u32
+            let effective = if mode == 0u32 { 0o644u32 } else { mode }
+            out.push(TreeEntry { source: src.clone(), destination: dst.clone(), is_dir: false, mode: effective })
+        } else {
+            return .Err(.NotRegular { path: src.clone() })
+        }
+    }
+    .Ok(())
+}
+
+fn update_env_content() -> Result<Vec<u8>, host_fs.HostFsError> needs { std.sys.Env } {
+    let metadata = match std.sys.Env.var("ZERODECK_UPDATE_METADATA_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_METADATA_URL.clone(),
+    }
+    let targets = match std.sys.Env.var("ZERODECK_UPDATE_TARGETS_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_TARGETS_URL.clone(),
+    }
+    let text = ""
+    std.text.push(mut text, "ZERODECK_UPDATE_METADATA_URL=${metadata}\n")
+    std.text.push(mut text, "ZERODECK_UPDATE_TARGETS_URL=${targets}\n")
+    std.text.push(mut text, "ZERODECK_UPDATE_TRUSTED_ROOT=${DEFAULT_CONFIG_DIR}/trusted-root.json\n")
+    .Ok(std.bytes.of_str(text))
+}
+
+fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
+    let text = ""
+    std.text.push(mut text, "${root}/**\n")
+    for unit in units_list() {
+        std.text.push(mut text, "${systemd_dir}/${unit}\n")
+    }
+    std.text.push(mut text, "${systemd_dir}/multi-user.target.wants/zerodeck.service\n")
+    std.text.push(mut text, "${systemd_dir}/multi-user.target.wants/zerodeck-recovery.service\n")
+    std.text.push(mut text, "${systemd_dir}/timers.target.wants/zerodeck-check.timer\n")
+    std.text.push(mut text, "${config_dir}/**\n")
+    let polkit = host.path_join(host.path_join(host.path_parent(config_dir.clone()), "polkit-1/actions"), "com.zerodeck.admin.policy")
+    std.text.push(mut text, "${polkit}\n")
+    std.bytes.of_str(text)
+}
+
+fn state_content(generation: str, version: str, build_id: str) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(2u64)
+    w.key("confirmed")
+    w.begin_object()
+    w.key("generation")
+    w.str(generation)
+    w.key("selection")
+    w.str("unknown")
+    w.key("data_schema")
+    w.u64(1u64)
+    w.end_object()
+    w.key("rollback_target")
+    w.null()
+    w.key("quarantined")
+    w.begin_array()
+    w.end_array()
+    w.key("pending")
+    w.null()
+    w.key("last_result")
+    w.str("installed ${version} (${build_id})")
+    w.key("last_error")
+    w.null()
+    w.end_object()
+    std.bytes.of_str(w.finish())
+}
+
+fn build_plan(
+    cli: HostCli,
+    wrapper: str,
+    managed_root: str,
+    generation_id: str,
+    version: str,
+    build_id: str,
+    destination: str,
+    destination_existed: bool,
+    journal_paths: Vec<str>,
+    transaction_id: std.Uuid,
+    now_secs: u64,
+) -> Result<host_fs.InstallPlan, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let plan = host_fs.InstallPlan.new(cli.root.clone(), transaction_id, true)
+    plan.add_dir(cli.root.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "generations"), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "bin"), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "state"), 0o755u32)
+    plan.add_dir(cli.controller_root.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.controller_root.clone(), "bin"), 0o755u32)
+    plan.add_dir(cli.systemd_dir.clone(), 0o755u32)
+    plan.add_dir(cli.config_dir.clone(), 0o755u32)
+    plan.add_dir(cli.keep_list_dir.clone(), 0o755u32)
+    plan.add_dir(cli.data_dir.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.data_dir.clone(), "plugins"), 0o755u32)
+
+    // Controller binaries and units from the manual wrapper.
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeckctl"), host.path_join(cli.controller_root.clone(), "bin/zerodeckctl"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck-install"), host.path_join(cli.controller_root.clone(), "bin/zerodeck-install"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"), host.path_join(cli.controller_root.clone(), "bin/zerodeck-recover"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck"), host.path_join(cli.controller_root.clone(), "bin/zerodeck"), 0o755u32, false)
+    for unit in units_list() {
+        let src = host.path_join(host.path_join(wrapper.clone(), "systemd"), unit.clone())
+        let dst = host.path_join(cli.systemd_dir.clone(), unit.clone())
+        plan.add_file(src, dst, 0o644u32, false)
+    }
+    let authorizer = host.path_join(wrapper.clone(), "polkit/zerodeck-authorize")
+    if is_file(authorizer.clone()) {
+        plan.add_file(authorizer, host.path_join(cli.controller_root.clone(), "bin/zerodeck-authorize"), 0o755u32, false)
+    }
+    let polkit_src = host.path_join(wrapper.clone(), "polkit/com.zerodeck.admin.policy")
+    if is_file(polkit_src.clone()) {
+        let actions = host.path_join(host.path_parent(cli.config_dir.clone()), "polkit-1/actions")
+        plan.add_dir(actions.clone(), 0o755u32)
+        plan.add_file(polkit_src, host.path_join(actions, "com.zerodeck.admin.policy"), 0o644u32, false)
+    }
+    plan.add_file(host.path_join(wrapper.clone(), "trusted-root.json"), host.path_join(cli.config_dir.clone(), "trusted-root.json"), 0o644u32, false)
+    let preview_root = host.path_join(wrapper.clone(), "preview-root.json")
+    if is_file(preview_root.clone()) {
+        plan.add_file(preview_root, host.path_join(cli.config_dir.clone(), "preview-root.json"), 0o600u32, true)
+    }
+
+    // Managed generation tree.
+    let entries = Vec.new<TreeEntry>()
+    match scan_tree(managed_root.clone(), destination.clone(), mut entries) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    for item in entries {
+        if item.is_dir {
+            plan.add_dir(item.destination.clone(), item.mode)
+        } else {
+            plan.add_file(item.source.clone(), item.destination.clone(), item.mode, false)
+        }
+    }
+
+    // Config and state files (secrets use 0600).
+    let update_env = match update_env_content() {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    plan.add_content(host.path_join(cli.config_dir.clone(), "update.env"), update_env, 0o644u32, false)
+    plan.add_content(
+        host.path_join(cli.keep_list_dir.clone(), "zerodeck.conf"),
+        keep_list_content(cli.root.clone(), cli.systemd_dir.clone(), cli.config_dir.clone()),
+        0o644u32,
+        false,
+    )
+    plan.add_content(host.path_join(cli.root.clone(), "current"), std.bytes.of_str("${generation_id}\n"), 0o644u32, false)
+    plan.add_content(
+        host.path_join(cli.root.clone(), "state/update.json"),
+        state_content(generation_id.clone(), version.clone(), build_id.clone()),
+        0o600u32,
+        true,
+    )
+    let boot_res = host_fs.read_boot_id()
+    match move boot_res {
+        .Ok(.Some(boot_id)) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("schema")
+            w.u64(1u64)
+            w.key("boot_id")
+            w.str(boot_id)
+            w.end_object()
+            plan.add_content(
+                host.path_join(cli.root.clone(), "state/boot-recovery.json"),
+                std.bytes.of_str(w.finish()),
+                0o600u32,
+                true,
+            )
+        }
+        _ => {}
+    }
+
+    // Public command alias when controller_root differs from root.
+    let link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl")
+    let controller = host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")
+    if link != controller {
+        plan.add_link(link, controller)
+    }
+
+    for p in journal_paths {
+        plan.journal_path(p)
+    }
+    if !destination_existed {
+        plan.journal_path(destination)
+    }
+    .Ok(plan)
+}
+
+fn idempotent_same(
+    cli: HostCli,
+    managed_identity: host.ReleaseIdentity,
+    generation_id: str,
+    destination_existed: bool,
+    destination_integrity_ok: bool,
+    current_generation: Option<str>,
+    confirmed_generation: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if !destination_existed || !destination_integrity_ok {
+        return false
+    }
+    if !is_file(host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")) {
+        return false
+    }
+    let current_ok = match current_generation {
+        .Some(c) => c == generation_id,
+        .None => false,
+    }
+    let confirmed_ok = match confirmed_generation {
+        .Some(c) => c == generation_id,
+        .None => false,
+    }
+    current_ok && confirmed_ok && managed_identity.build_id.len() > 0u64
+}

@@ -1,0 +1,329 @@
+/// Verified archive extraction and manual/managed layout inspection for the host installer.
+namespace installer
+
+fn safe_relative(path: str) -> Option<str> {
+    let trimmed = host.trim_trailing_slashes(path)
+    if trimmed.len() == 0u64 || std.text.starts_with(trimmed.clone(), "/") {
+        return .None
+    }
+    for part in std.text.split(trimmed.clone(), "/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return .None
+        }
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b == 0u8 || b == 92u8 {
+                return .None
+            }
+        }
+    }
+    .Some(trimmed)
+}
+
+fn path_depth(path: str) -> u64 {
+    let trimmed = host.trim_trailing_slashes(path)
+    let depth = 1u64
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            depth = depth + 1u64
+        }
+    }
+    depth
+}
+
+/// Extracts a TAR (optionally gzip-compressed) archive into `destination` with safe relative
+/// paths and returns the scan facts used by the pure host machine.
+pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, host_fs.HostFsError> needs { std.sys.Fs } {
+    let st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err(.OriginMissing { path: archive.clone() }),
+        .Err(err) => return .Err(err.clone()),
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: archive.clone() })
+    }
+    if !(st.kind is .File) {
+        return .Err(.NotRegular { path: archive.clone() })
+    }
+    if st.len > MAX_ARCHIVE_SCAN_BYTES {
+        return .Err(.InvalidSource { path: archive.clone(), detail: "archive exceeds size limit" })
+    }
+    let reader_res: Result<archives.TarReader, host_fs.HostFsError> = try {
+        let r = archives.TarReader.open(archive.clone())?
+        .Ok(r)
+    } catch {
+        _ => .Err(.InvalidSource { path: archive.clone(), detail: "not a valid TAR/gzip archive" }),
+    }
+    let reader = match move reader_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.clone()),
+    }
+    defer archives.TarReader.close(move reader)
+
+    match host_fs.create_dir_mode(destination.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+
+    let scan = ArchiveScan {
+        entry_count: 0u64,
+        max_depth: 0u64,
+        max_entry_bytes: 0u64,
+        extracted_bytes: 0u64,
+    }
+    loop {
+        let next_res: Result<Option<archives.TarEntry>, host_fs.HostFsError> = try {
+            let n = reader.next_entry()?
+            .Ok(n)
+        } catch {
+            _ => .Err(.InvalidSource { path: archive.clone(), detail: "unsafe or malformed archive entry" }),
+        }
+        let next = match move next_res {
+            .Ok(n) => n,
+            .Err(err) => return .Err(err.clone()),
+        }
+        let .Some(entry) = next else {
+            break
+        }
+        let .Some(rel) = safe_relative(entry.path.clone()) else {
+            return .Err(.InvalidSource { path: entry.path.clone(), detail: "unsafe archive path" })
+        }
+        let dest_path = host.path_join(destination.clone(), rel.clone())
+        let depth = path_depth(rel.clone())
+        scan.entry_count = scan.entry_count + 1u64
+        if depth > scan.max_depth {
+            scan.max_depth = depth
+        }
+        if entry.size > scan.max_entry_bytes {
+            scan.max_entry_bytes = entry.size
+        }
+        let mode = if (entry.mode & 0o777u32) == 0u32 { 0o644u32 } else { entry.mode & 0o777u32 }
+        match entry.kind {
+            .Directory => {
+                match host_fs.create_dir_mode(dest_path.clone(), if (entry.mode & 0o777u32) == 0u32 { 0o755u32 } else { mode }) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+            .File => {
+                let parent = host.path_parent(dest_path.clone())
+                if parent != "." && parent != host.path_parent(parent.clone()) {
+                    match host_fs.create_dir_mode(parent.clone(), 0o755u32) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                }
+                let content = Vec.new<u8>()
+                loop {
+                    let chunk_res: Result<Option<u64>, host_fs.HostFsError> = try {
+                        let n = reader.next_data(mut content, 65536u64)?
+                        .Ok(n)
+                    } catch {
+                        _ => .Err(.InvalidSource { path: archive.clone(), detail: "truncated archive entry" }),
+                    }
+                    let chunk = match move chunk_res {
+                        .Ok(c) => c,
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                    match chunk {
+                        .Some(_) => {}
+                        .None => break,
+                    }
+                }
+                scan.extracted_bytes = scan.extracted_bytes + content.len()
+                let wrote = host_fs.write_file_durable(
+                    dest_path.clone(),
+                    content.view_of(),
+                    mode,
+                    false,
+                )
+                match move wrote {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+        }
+    }
+    .Ok(scan)
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(path)
+    match move observed {
+        .Ok(.Some(st)) => st.kind is .Dir,
+        _ => false,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(path)
+    match move observed {
+        .Ok(.Some(st)) => st.kind is .File,
+        _ => false,
+    }
+}
+
+fn read_release_identity(directory: str) -> Result<host.ReleaseIdentity, host_fs.HostFsError> needs { std.sys.Fs } {
+    let path = host.path_join(directory.clone(), "release.json")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, true)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidSource { path: path.clone(), detail: "malformed release.json" }),
+    }
+    let version = match value.get_view("version") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no version string" }),
+        },
+        .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no version" }),
+    }
+    let build_id = match value.get_view("build_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no build_id string" }),
+        },
+        .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no build_id" }),
+    }
+    if host.parse_semver(version.clone()) is .None {
+        return .Err(.InvalidSource { path: path.clone(), detail: "release.json has an invalid version" })
+    }
+    if build_id.trim().len() == 0u64 || host.has_control_char(build_id.clone()) {
+        return .Err(.InvalidSource { path: path.clone(), detail: "release.json has an empty build_id" })
+    }
+    .Ok(host.ReleaseIdentity { version, build_id })
+}
+
+fn units_list() -> Vec<str> {
+    let out = Vec.with_capacity<str>(6u64)
+    out.push("zerodeck.service")
+    out.push("zerodeck-apply.service")
+    out.push("zerodeck-admin.service")
+    out.push("zerodeck-recovery.service")
+    out.push("zerodeck-check.service")
+    out.push("zerodeck-check.timer")
+    out
+}
+
+fn sha256_file(path: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), MAX_ARCHIVE_SCAN_BYTES, true)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(sha256_hex(bytes.view_of()))
+}
+
+struct ArchiveLayout {
+    root: str,
+    wrapper: str,
+    single_wrapper: bool,
+    identity: host.ReleaseIdentity,
+    scan: ArchiveScan,
+    archive_path: str,
+    archive_bytes: u64,
+    sha256_actual: str,
+    flags: ArchiveFlags,
+}
+
+struct ArchiveFlags {
+    has_trusted_root: bool,
+    has_required_bins: bool,
+    has_units: bool,
+}
+
+fn inspect_manual(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+    let extracted = host.path_join(work.clone(), "manual")
+    let scan = match extract_archive(archive.clone(), extracted.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let entries = try {
+        std.sys.Fs.list(extracted.clone())?
+    } catch {
+        e => return .Err(host_fs.io_error(extracted.clone(), e)),
+    }
+    let single_wrapper = entries.len() == 1u64 && is_dir(host.path_join(extracted.clone(), entries[0u64].name.clone()))
+    let wrapper = if single_wrapper {
+        host.path_join(extracted.clone(), entries[0u64].name.clone())
+    } else {
+        extracted.clone()
+    }
+    let identity = match read_release_identity(wrapper.clone()) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let has_trusted_root = is_file(host.path_join(wrapper.clone(), "trusted-root.json"))
+    let has_required_bins = is_file(host.path_join(wrapper.clone(), "bin/zerodeckctl"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck-install"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck"))
+    let has_units = is_dir(host.path_join(wrapper.clone(), "systemd"))
+    let archive_st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(.OriginMissing { path: archive.clone() }),
+    }
+    .Ok(ArchiveLayout {
+        root: extracted,
+        wrapper,
+        single_wrapper,
+        identity,
+        scan,
+        archive_path: archive.clone(),
+        archive_bytes: archive_st.len,
+        sha256_actual: "",
+        flags: ArchiveFlags { has_trusted_root, has_required_bins, has_units },
+    })
+}
+
+fn inspect_managed(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+    let extracted = host.path_join(work.clone(), "managed")
+    let scan = match extract_archive(archive.clone(), extracted.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let identity = match read_release_identity(extracted.clone()) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let archive_st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(.OriginMissing { path: archive.clone() }),
+    }
+    .Ok(ArchiveLayout {
+        root: extracted.clone(),
+        wrapper: extracted,
+        single_wrapper: false,
+        identity,
+        scan,
+        archive_path: archive.clone(),
+        archive_bytes: archive_st.len,
+        sha256_actual: "",
+        flags: ArchiveFlags { has_trusted_root: false, has_required_bins: false, has_units: false },
+    })
+}
+
+fn archive_fact(layout: ArchiveLayout, expected_sha: str, actual: str, is_manual: bool) -> host.ArchiveFact {
+    host.ArchiveFact {
+        path: layout.archive_path.clone(),
+        is_symlink: false,
+        archive_bytes: layout.archive_bytes,
+        extracted_bytes: layout.scan.extracted_bytes,
+        sha256_actual: actual.clone(),
+        sha256_expected: expected_sha.clone(),
+        identity: .Some(layout.identity.clone()),
+        has_trusted_root: layout.flags.has_trusted_root,
+        has_required_bins: layout.flags.has_required_bins,
+        has_units: layout.flags.has_units,
+        has_unsafe_entry: false,
+        has_duplicate_entry: false,
+        single_wrapper_dir: layout.single_wrapper,
+        entry_count: layout.scan.entry_count,
+        max_depth: layout.scan.max_depth,
+        max_entry_bytes: layout.scan.max_entry_bytes,
+    }
+}

@@ -1,0 +1,261 @@
+/// Space requirements and pre-mutation validation for a full host install.
+namespace host
+
+/// Required temporary filesystem space (`host.rs:119-125`).
+pub fn required_temp_bytes(
+    manual_archive_bytes: u64,
+    managed_archive_bytes: u64,
+    manual_extracted_bytes: u64,
+    managed_extracted_bytes: u64,
+) -> u64 {
+    let archives = sat_add(manual_archive_bytes, managed_archive_bytes)
+    let extracted = sat_add(manual_extracted_bytes, managed_extracted_bytes)
+    sat_add(sat_add(archives, extracted), SPACE_SAFETY_MARGIN_BYTES)
+}
+
+/// Required update-root filesystem space for staging and optional repair backup
+/// (`host.rs:1244-1260`).
+pub fn required_root_bytes(
+    managed_bytes: u64,
+    existing_bytes: u64,
+    destination_existed: bool,
+    replace: bool,
+) -> u64 {
+    if !destination_existed {
+        managed_bytes
+    } else if !replace {
+        0u64
+    } else {
+        // Repair retains the installed tree, its journal backup, and the staged replacement at once.
+        sat_add(sat_mul(existing_bytes, 2u64), managed_bytes)
+    }
+}
+
+/// Ensures the private work directory is root-owned, non-symlink, and mode `0700` (`host.rs:1357`).
+pub fn validate_work_dir(fact: WorkDirFact) -> Result<(), InstallRefusal> {
+    if fact.is_symlink {
+        return .Err(.WorkDirSymlink)
+    }
+    if fact.owner_uid != 0u32 {
+        return .Err(.WorkDirWrongOwner { uid: fact.owner_uid })
+    }
+    if (fact.mode & 511u32) != PRIVATE_WORK_DIR_MODE {
+        return .Err(.WorkDirNotPrivate)
+    }
+    .Ok(())
+}
+
+/// Validates an archive's origin safety, SHA-256, structural limits, and required contents
+/// (`host.rs:108-167,1084-1210`).
+pub fn validate_archive(label: str, fact: ArchiveFact, is_manual: bool) -> Result<ReleaseIdentity, InstallRefusal> {
+    if fact.is_symlink {
+        return .Err(.ArchiveSymlink { label: label.clone() })
+    }
+    if !sha256_matches_ci(fact.sha256_actual, fact.sha256_expected) {
+        return .Err(.DigestMismatch { label: label.clone() })
+    }
+    if fact.has_unsafe_entry {
+        return .Err(.UnsafeArchiveEntry { label: label.clone() })
+    }
+    if fact.has_duplicate_entry {
+        return .Err(.DuplicateArchiveEntry { label: label.clone() })
+    }
+    if fact.entry_count > MAX_TAR_ENTRIES
+        || fact.max_depth > MAX_TAR_DEPTH
+        || fact.max_entry_bytes > MAX_TAR_ENTRY_BYTES
+        || fact.extracted_bytes > MAX_TAR_TOTAL_BYTES
+    {
+        return .Err(.ArchiveLimitExceeded { label: label.clone() })
+    }
+    if is_manual {
+        if !fact.single_wrapper_dir {
+            return .Err(.MissingWrapperDirectory)
+        }
+        if !fact.has_trusted_root {
+            return .Err(.MissingTrustedRoot)
+        }
+        if !fact.has_required_bins {
+            return .Err(.MissingRequiredBinary)
+        }
+        if !fact.has_units {
+            return .Err(.MissingSystemdUnits)
+        }
+    }
+    let identity = match fact.identity {
+        .Some(id) => id.clone(),
+        .None => return .Err(.MissingIdentity { label: label.clone() }),
+    }
+    if parse_semver(identity.version).is_none() {
+        return .Err(.InvalidVersion { version: identity.version.clone() })
+    }
+    if identity.build_id.trim().is_empty() || has_control_char(identity.build_id) {
+        return .Err(.EmptyBuildId { label: label.clone() })
+    }
+    .Ok(identity)
+}
+
+/// Verifies manual and managed identities match each other and the signed descriptor expectations
+/// (`host.rs:967-995`).
+pub fn verify_identities(
+    manual: ReleaseIdentity,
+    managed: ReleaseIdentity,
+    expected_version: Option<str>,
+    expected_build_id: Option<str>,
+) -> Result<ReleaseIdentity, InstallRefusal> {
+    if manual != managed {
+        return .Err(.IdentityPairMismatch)
+    }
+    if expected_version is .Some(exp_ver) {
+        if exp_ver != managed.version {
+            return .Err(.ExpectedVersionMismatch {
+                expected: exp_ver.clone(),
+                found: managed.version.clone(),
+            })
+        }
+    }
+    if expected_build_id is .Some(exp_build) {
+        if exp_build != managed.build_id {
+            return .Err(.ExpectedBuildMismatch {
+                expected: exp_build.clone(),
+                found: managed.build_id.clone(),
+            })
+        }
+    }
+    .Ok(managed.clone())
+}
+
+/// Verifies authenticated readiness of the new unit before confirming (`ADR 0017`, `service.rs`).
+pub fn verify_readiness_fact(
+    expected: ReleaseIdentity,
+    fact: ReadinessFact,
+) -> Result<(), InstallRefusal> {
+    if !fact.ready
+        || !fact.python_host_ready
+        || !fact.invocation_changed
+        || !fact.frontend_ok
+        || !fact.ping_ok
+        || fact.version != expected.version
+        || fact.build_id != expected.build_id
+    {
+        return .Err(.ReadinessFailed)
+    }
+    .Ok(())
+}
+
+/// Validates every pre-mutation condition of a full host installation (`host.rs:104-265`).
+pub fn validate_host_install(req: HostInstallRequest) -> Result<ValidatedInstall, InstallRefusal> {
+    validate_work_dir(req.work_dir)?
+
+    let req_temp = required_temp_bytes(
+        req.manual.archive_bytes,
+        req.managed.archive_bytes,
+        req.manual.extracted_bytes,
+        req.managed.extracted_bytes,
+    )
+    if req.work_dir.free_bytes < req_temp {
+        return .Err(.InsufficientTempSpace {
+            required: req_temp,
+            available: req.work_dir.free_bytes,
+        })
+    }
+
+    let manual_id = validate_archive("manual", req.manual, true)?
+    let managed_id = validate_archive("managed", req.managed, false)?
+    let identity = verify_identities(
+        manual_id,
+        managed_id,
+        req.expected_version,
+        req.expected_build_id,
+    )?
+
+    if !is_valid_sha256(req.generation_id) {
+        return .Err(.InvalidGenerationId)
+    }
+    // Check-only stops after verifying archives and identities without mutating anything (`host.rs:175-181`).
+    let existing = req.disk.has_current || req.disk.has_controller_bin
+    if existing && !req.convert && !req.check_only {
+        return .Err(.ExistingInstallRequiresConvert)
+    }
+    if req.check_only {
+        return .Ok(ValidatedInstall {
+            identity,
+            generation_id: req.generation_id.clone(),
+            check_only: true,
+            required_temp_bytes: req_temp,
+            required_root_bytes: 0u64,
+            stages: install_stage_order(),
+        })
+    }
+
+    if req.expected_generation is .Some(expected_gen) {
+        match req.disk.current_generation {
+            .Some(curr) => {
+                if curr != expected_gen {
+                    return .Err(.StaleGeneration)
+                }
+            }
+            .None => return .Err(.StaleGeneration),
+        }
+    }
+
+    if req.disk.has_pending_apply_request {
+        return .Err(.PendingApplyRequest)
+    }
+    if req.disk.has_pending_activation {
+        return .Err(.PendingActivation)
+    }
+    if req.disk.has_committed_journal {
+        return .Err(.CommittedJournalPresent)
+    }
+    if req.disk.has_active_mutating_journal {
+        return .Err(.ActiveJournalPresent)
+    }
+    if req.disk.has_current && req.convert && !req.disk.previous_generation_valid {
+        return .Err(.CorruptPreviousGeneration)
+    }
+
+    if req.disk.destination_exists && !req.replace {
+        match req.disk.destination_identity {
+            .Some(dest_id) => {
+                if dest_id != identity {
+                    return .Err(.ExistingDestinationIdentityMismatch)
+                }
+            }
+            .None => return .Err(.ExistingDestinationIdentityMismatch),
+        }
+        if !req.disk.destination_integrity_ok {
+            return .Err(.ExistingDestinationIntegrityFailed)
+        }
+    }
+    if req.replace && req.disk.destination_exists {
+        if !req.disk.destination_is_dir || req.disk.destination_is_symlink {
+            return .Err(.UnsafeDestinationDirectory)
+        }
+    }
+
+    let gen_root = required_root_bytes(
+        req.disk.managed_bytes,
+        req.disk.existing_bytes,
+        req.disk.destination_exists,
+        req.replace,
+    )
+    let req_root = sat_add(
+        sat_add(sat_add(gen_root, req.disk.manual_bytes), req.disk.journal_existing_bytes),
+        SPACE_SAFETY_MARGIN_BYTES,
+    )
+    if req.disk.root_free_bytes < req_root {
+        return .Err(.InsufficientRootSpace {
+            required: req_root,
+            available: req.disk.root_free_bytes,
+        })
+    }
+
+    .Ok(ValidatedInstall {
+        identity,
+        generation_id: req.generation_id.clone(),
+        check_only: false,
+        required_temp_bytes: req_temp,
+        required_root_bytes: req_root,
+        stages: install_stage_order(),
+    })
+}

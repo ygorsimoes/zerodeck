@@ -665,8 +665,12 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         // Verify both clients received HTTP 101 with valid RFC 6455 Sec-WebSocket-Accept.
         let c1_rx = std.bytes.Bytes.new()
         let c2_rx = std.bytes.Bytes.new()
-        let _ = recv_available(c1, mut c1_rx, 1024u64)
-        let _ = recv_available(c2, mut c2_rx, 1024u64)
+        let rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while (find_header_end(c1_rx.view_of()) is .None || find_header_end(c2_rx.view_of()) is .None)
+            && std.sys.Clock.now() < rx_deadline {
+            let _ = recv_available(c1, mut c1_rx, 1024u64)
+            let _ = recv_available(c2, mut c2_rx, 1024u64)
+        }
         let .Some(h1_end) = find_header_end(c1_rx.view_of()) else { assert false; return }
         let .Some(h2_end) = find_header_end(c2_rx.view_of()) else { assert false; return }
         let h1 = std.bytes.to_str(c1_rx.view_range(0u64, h1_end)) ?? ""
@@ -705,7 +709,10 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         }
         assert ws_loop.active_count() == 1u64
         assert ws_loop.total_closed() == 1u64
-        let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        let c2_rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c2_close_rx.len() < 7u64 && std.sys.Clock.now() < c2_rx_deadline {
+            let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        }
         assert c2_close_rx.len() == 7u64
         assert c2_close_rx.view_of()[0u64] == 0x88u8
         assert std.bytes.eq(c2_close_rx.view_of()[4u64..7u64], "mid")

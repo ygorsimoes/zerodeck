@@ -51,6 +51,14 @@ priv fn TestClient.recv_available(mut c: TestClient, max_bytes: u64) -> u64 need
     }
 }
 
+priv fn TestClient.recv_eof(mut c: TestClient, max_bytes: u64) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, max_bytes)) {
+        .Ok(0u64) => true,
+        .Ok(_) => false,
+        .Err(err) => !(err.kind is .WouldBlock),
+    }
+}
+
 priv fn TestClient.send_ws_text(mut c: TestClient, text: str) -> bool needs { std.sys.Net } {
     let .Ok(frame) = ws_session.encode_masked_frame(.Text, true, WS_MASK, text) else {
         return false
@@ -498,7 +506,9 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
                     break
                 }
             }
-            assert !bytes_to_str(tr.rx.view_of()).contains("class Plugin")
+            let trav_text = bytes_to_str(tr.rx.view_of())
+            assert trav_text.contains("HTTP/1.1")
+            assert !trav_text.contains("class Plugin")
         }
     }
 }
@@ -686,7 +696,10 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
             assert head1.starts_with("HTTP/1.1 101 ")
             assert c1.send_ws_text("{\"type\":0,\"id\":1,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"hold\"]}")
             // Deliver CALL 1 to the worker without polling replies; it keeps the permit.
-            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 12u64, false)
+            let c1_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while coord.pending.len() < 1u64 && std.sys.Clock.now() < c1_deadline {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, false)
+            }
             assert coord.pending.len() == 1u64
             assert coord.cache.in_flight_count() == 1u64
             assert coord.cache.conn_executing == 1u64
@@ -695,7 +708,10 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
             let call_text = "{\"type\":0,\"id\":41,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"mutate-41\"]}"
             assert c1.send_ws_text(call_text)
             // ID 41 is admitted InFlight but queued waiting for a permit (has_permit=false).
-            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 12u64, false)
+            let c41_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while coord.pending.len() < 2u64 && std.sys.Clock.now() < c41_deadline {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, false)
+            }
             assert coord.pending.len() == 2u64
             assert coord.cache.in_flight_count() == 2u64
             assert coord.cache.conn_executing == 1u64
@@ -710,7 +726,11 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 
             // Drop connection 1 before ID 41 acquires the permit; the record stays InFlight.
             c1.close()
-            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 8u64, false)
+            let drop_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while ws_loop.active_count() > 0u64 && std.sys.Clock.now() < drop_deadline {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, false)
+            }
+            assert ws_loop.active_count() == 0u64
             assert coord.pending.len() == 2u64
             assert coord.cache.in_flight_count() == 2u64
 
@@ -721,7 +741,19 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
             assert head2.starts_with("HTTP/1.1 101 ")
             let sync_text = "{\"type\":4,\"messages\":[{\"id\":41,\"route\":\"loader/call_plugin_method\",\"args\":[\"ci-echo\",\"echo\",\"mutate-41\"]}]}"
             assert c2.send_ws_text(sync_text)
-            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 10u64, false)
+            let join_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while std.sys.Clock.now() < join_deadline {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, false)
+                let joined_waiting = false
+                for i in 0u64..coord.pending.len() {
+                    if coord.pending[i].ipc_id.len() == 0u64 && coord.pending[i].subscribers.len() >= 1u64 {
+                        joined_waiting = true
+                    }
+                }
+                if joined_waiting {
+                    break
+                }
+            }
             // Join reattaches connection 2 to the queued InFlight record; no duplicate execution.
             assert coord.pending.len() == 2u64
             assert coord.cache.in_flight_count() == 2u64
@@ -750,7 +782,10 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 
             // ACK (type 3) evicts only the completed ID 41 entry.
             assert c2.send_ws_text("{\"type\":3,\"id\":41}")
-            pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 8u64, true)
+            let ack_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while coord.cache.completed_count() > 1u64 && std.sys.Clock.now() < ack_deadline {
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+            }
             assert coord.cache.completed_count() == 1u64
 
             // Second FULL_SYNC after ACK cannot replay a non-safe mutation -> IndeterminateCallOutcome.
@@ -795,11 +830,13 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
         let (ready_tx, ready_rx) = std.sys.Unix.pair()?
         let ready_tx_raw = std.os.into_raw(move ready_tx)
         let ready_rx_raw = std.os.into_raw(move ready_rx)
+        // `spawn.c` moves inherited descriptors 0..2 to fd 3 before execve.
+        let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
         let req = processes.SpawnRequest.new("/usr/bin/python3")
         req.arg("-c")
-        req.arg("import os, signal, sys, time\ndata = os.read(int(sys.argv[2]), 16)\nif not data.startswith(b'READY'):\n    sys.exit(1)\nsig_ns = time.monotonic_ns()\nopen(sys.argv[1], 'w').write(str(sig_ns))\nos.kill(os.getppid(), signal.SIGTERM)\n")
+        req.arg("import os, signal, sys, time\ndata = os.read(int(sys.argv[2]), 16)\nif not data.startswith(b'READY'):\n    sys.exit(1)\nsig_ns = time.monotonic_ns()\nwith open(sys.argv[1], 'w') as f:\n    f.write(str(sig_ns))\nos.kill(os.getppid(), signal.SIGTERM)\n")
         req.arg(sig_path.clone())
-        req.arg("${ready_rx_raw}")
+        req.arg("${pass_ready_rx}")
         req.env("PATH", "/usr/bin:/bin")
         req.inherit_fd(ready_rx_raw)
         let child = req.spawn()?
@@ -809,7 +846,8 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
 
         let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
         let after_ns = std.sys.Clock.now()
-        let _ = processes.wait_kill(child.pid, 0i32)?
+        let wait_sig = if exit_code == 0i32 { 0i32 } else { 15i32 }
+        let _ = processes.wait_kill(child.pid, wait_sig)?
         assert exit_code == 0i32
 
         let sig_text = std.sys.Fs.read_text(sig_path)?
@@ -843,16 +881,12 @@ priv fn http_once_test(
     }
     let data = std.bytes.of_str(req)
     let _ = client.send_nb(data.view_of())
-    let extra = 0u64
     let deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
     while std.sys.Clock.now() < deadline {
         pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
-        let _ = client.recv_available(65536u64)
-        if find_header_end(client.rx.view_of()) is .Some(_) {
-            extra = extra + 1u64
-            if extra >= 4u64 {
-                break
-            }
+        let eof = client.recv_eof(65536u64)
+        if eof {
+            break
         }
     }
     let text = bytes_to_str(client.rx.view_of())

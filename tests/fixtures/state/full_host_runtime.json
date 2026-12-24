@@ -1,0 +1,97 @@
+{
+  "schema": 2,
+  "confirmed": null,
+  "rollback_target": null,
+  "rollback_selection": {
+    "follow": "testing"
+  },
+  "rollback_data_schema": 2,
+  "quarantined": [],
+  "pending": {
+    "id": "00000000-0000-4000-8000-000000000002",
+    "operation": {
+      "host_and_runtime": {
+        "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_host": {
+          "version": "0.1.7",
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "units_digest": "old-units",
+          "min_controller": "0.1.0"
+        },
+        "candidate_host": {
+          "version": "0.2.0",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "units_digest": "new-units",
+          "min_controller": "0.1.7"
+        }
+      }
+    },
+    "phase": "confirmed",
+    "was_running": false,
+    "start_attempted": true,
+    "rollback_target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "selection": {
+      "pinned": {
+        "version": "0.2.0",
+        "build_id": "build-new"
+      }
+    },
+    "data_schema": 1,
+    "preview": {
+      "schema": 1,
+      "pr": 7,
+      "tested_sha": "2222222222222222222222222222222222222222",
+      "scope": "full",
+      "version": "0.3.0",
+      "build_id": "build-pr-7",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "assets": {
+        "managed": {
+          "name": "managed.tar.gz",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 100
+        },
+        "manual": {
+          "name": "manual.tar.gz",
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size": 200
+        },
+        "installer": {
+          "name": "zerodeck-install",
+          "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "size": 300
+        },
+        "recover": {
+          "name": "zerodeck-recover",
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 400
+        },
+        "units": "units-full-digest"
+      },
+      "anchor": {
+        "generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "selection": {
+          "follow": "beta"
+        },
+        "data_schema": 1
+      },
+      "anchor_host": {
+        "version": "0.1.7",
+        "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "units_digest": "anchor-units",
+        "min_controller": "0.1.0"
+      },
+      "anchor_host_backup": "/home/.zerodeck/state/recovery/anchor",
+      "previous_preview": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "entered_at": 1700000100,
+      "expires": 1700086400
+    },
+    "preview_exit": true
+  },
+  "host": null,
+  "preview": null,
+  "last_committed_transaction": null,
+  "last_result": null,
+  "last_error": "interrupted trial"
+}

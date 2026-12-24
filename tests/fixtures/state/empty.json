@@ -1,0 +1,14 @@
+{
+  "schema": 2,
+  "confirmed": null,
+  "rollback_target": null,
+  "rollback_selection": null,
+  "rollback_data_schema": 1,
+  "quarantined": [],
+  "pending": null,
+  "host": null,
+  "preview": null,
+  "last_committed_transaction": null,
+  "last_result": null,
+  "last_error": null
+}

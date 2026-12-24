@@ -13,7 +13,7 @@ Runs Decky plugins on a smaller, faster, security-first core.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ygorsimoes/zerodeck?style=flat-square&label=release)](https://github.com/ygorsimoes/zerodeck/releases/latest)
-[![Blood](https://img.shields.io/badge/blood-0.0.22-111111?style=flat-square)](workspace.blood)
+[![Blood](docs/assets/badge-blood.svg)](workspace.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
 
 [Install](#install-on-steam-deck) · [Commands](#essential-commands) · [Gaming Mode](#gaming-mode) · [Compatibility](#compatibility) · [Performance](#performance) · [Development](#development) · [Docs](docs/README.md)

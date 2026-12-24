@@ -1,0 +1,566 @@
+/// Pure administrative plan model and validation.
+///
+/// Mirrors the closed `AdminPlan` wire shape (`crates/zerodeck-protocol/src/admin.rs:163-200`),
+/// the generic plan checks (`zerodeck-protocol/src/admin.rs:360-402`) and the current-state
+/// revalidation that `prepare_apply` performs before reserving and again while claiming
+/// (`crates/zerodeck-updater/src/admin/apply.rs:28-60`), including target provenance
+/// (`apply.rs:62-135`), confirmed-generation identity (`admin/check.rs:56-70`) and single-use
+/// authorization/consumption (`admin/plan.rs:136-210`).
+///
+/// Time is injected in nanoseconds; no clock is read.
+namespace admin
+
+/// Wire schema understood by this build (`zerodeck-protocol/src/admin.rs:12`).
+pub const PLAN_SCHEMA: u32 = 1u32
+
+/// How privileged actions may be authorized (`zerodeck-protocol/src/admin.rs:17-34`).
+@derive(Copy, Eq)
+pub enum Authorization {
+    Polkit,
+    CliOnly,
+    Unavailable,
+}
+
+/// Exact destination selected by the operator (`zerodeck-protocol/src/admin.rs:36-57`).
+@derive(Eq)
+pub enum ReleaseTarget {
+    Stable,
+    Beta,
+    ExactVersion { version: str },
+    Preview { pr: u64, full: bool },
+}
+
+/// One closed administrative intent (`zerodeck-protocol/src/admin.rs:59-85`).
+@derive(Eq)
+pub enum Action {
+    CheckUpdates { channel: Option<str> },
+    Upgrade { channel: Option<str> },
+    Switch { target: ReleaseTarget },
+    Rollback,
+    Uninstall,
+}
+
+/// Installed confirmed generation identity (`zerodeck-protocol/src/admin.rs:114-128`).
+///
+/// This is the confirmed runtime generation, never the host transaction
+/// (`admin/check.rs:56-70`).
+@derive(Eq)
+pub struct InstalledRef {
+    pub version: str,
+    pub build_id: str,
+    pub channel: Option<str>,
+    pub digest: str,
+}
+
+/// Preview identity bound into a target (`zerodeck-protocol/src/admin.rs:130-157`).
+@derive(Copy, Eq)
+pub enum PreviewScope {
+    Managed,
+    Full,
+}
+
+@derive(Eq)
+pub struct PreviewRef {
+    pub pr: u64,
+    pub commit: str,
+    pub scope: PreviewScope,
+}
+
+/// Exact destination with its digests (`zerodeck-protocol/src/admin.rs:130-142`).
+@derive(Eq)
+pub struct Target {
+    pub version: str,
+    pub channel: Option<str>,
+    pub digest: Option<str>,
+    pub host_digest: Option<str>,
+    pub preview: Option<PreviewRef>,
+}
+
+/// Single-use administrative plan, matching the fields of `AdminPlan` with explicit nano times.
+@derive(Eq)
+pub struct Plan {
+    pub schema: u32,
+    pub id: str,
+    pub operation_id: str,
+    pub action: Action,
+    /// Confirmed runtime generation observed when the plan was created (`AdminPlan.from`).
+    pub confirmed: Option<InstalledRef>,
+    /// Exact signed destination.
+    pub target: Option<Target>,
+    /// Rollback/preview source generation observed when the plan was created.
+    pub source_generation: Option<str>,
+    /// Full-preview anchor generation, when one exists.
+    pub source_anchor: Option<str>,
+    pub authorization: Authorization,
+    pub created_at_ns: u64,
+    pub expires_at_ns: u64,
+    pub authorized_at_ns: Option<u64>,
+    pub consumed: bool,
+}
+
+/// Current root-owned state used for target revalidation.
+@derive(Eq)
+pub struct CurrentState {
+    /// `state.update.json.confirmed.generation`.
+    pub confirmed_generation: Option<str>,
+    /// Verified installed generation version.
+    pub installed_version: Option<str>,
+    /// Verified installed generation build id.
+    pub installed_build_id: Option<str>,
+    /// Verified installed generation digest (the confirmed generation id).
+    pub installed_digest: Option<str>,
+    /// Last signed update check version.
+    pub available_version: Option<str>,
+    /// Last signed update check digest.
+    pub available_digest: Option<str>,
+    /// Effective rollback source: preview digest when a preview is active, else rollback target.
+    pub rollback_source: Option<str>,
+    /// Active full-preview anchor generation.
+    pub preview_anchor: Option<str>,
+}
+
+/// Typed reason a plan cannot be authorized, consumed or applied.
+@derive(Copy, Eq)
+pub enum PlanRejection {
+    Schema { schema: u32 },
+    ClockRollback,
+    InvalidLifetime,
+    Expired,
+    Consumed,
+    InvalidAction,
+    InvalidChannel,
+    InvalidSemver,
+    MissingTarget,
+    UnexpectedTarget,
+    MissingSource,
+    UnexpectedSource,
+    MissingPreview,
+    InvalidPreview,
+    ChannelMismatch,
+    AuthorizationUnavailable,
+    AuthorizationRequired,
+    AlreadyAuthorized,
+    MissingConfirmedGeneration,
+    ConfirmedGenerationChanged,
+    SourceGenerationChanged,
+    AnchorChanged,
+    MissingSignedTarget,
+    SignedTargetChanged,
+}
+
+/// Stable machine-readable reason code.
+pub fn PlanRejection.code(reason: PlanRejection) -> str {
+    match reason {
+        .Schema { .. } => "schema",
+        .ClockRollback => "clock_rollback",
+        .InvalidLifetime => "invalid_lifetime",
+        .Expired => "expired",
+        .Consumed => "consumed",
+        .InvalidAction => "invalid_action",
+        .InvalidChannel => "invalid_channel",
+        .InvalidSemver => "invalid_semver",
+        .MissingTarget => "missing_target",
+        .UnexpectedTarget => "unexpected_target",
+        .MissingSource => "missing_source",
+        .UnexpectedSource => "unexpected_source",
+        .MissingPreview => "missing_preview",
+        .InvalidPreview => "invalid_preview",
+        .ChannelMismatch => "channel_mismatch",
+        .AuthorizationUnavailable => "authorization_unavailable",
+        .AuthorizationRequired => "authorization_required",
+        .AlreadyAuthorized => "already_authorized",
+        .MissingConfirmedGeneration => "missing_confirmed_generation",
+        .ConfirmedGenerationChanged => "confirmed_generation_changed",
+        .SourceGenerationChanged => "source_generation_changed",
+        .AnchorChanged => "anchor_changed",
+        .MissingSignedTarget => "missing_signed_target",
+        .SignedTargetChanged => "signed_target_changed",
+    }
+}
+
+priv fn valid_channel(channel: Option<str>) -> bool {
+    match channel {
+        .None => true,
+        .Some(value) => value == "stable" || value == "beta" || value == "testing",
+    }
+}
+
+priv fn normalize_version(raw: str) -> str {
+    if raw.starts_with("v") {
+        raw[1u64..].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+/// Structural SemVer check covering the numeric release triple used by the plan.
+///
+/// Full prerelease/build parsing lives in `pkg/semver`; closed plans reject malformed exact
+/// targets before they can be persisted (`zerodeck-protocol/src/admin.rs:341-346`).
+priv fn valid_semver(raw: str) -> bool {
+    let normalized = normalize_version(raw)
+    if normalized.is_empty() {
+        return false
+    }
+    let core = normalized.clone()
+    for segment in normalized.split("-") {
+        core = segment.clone()
+        break
+    }
+    let count: u64 = 0u64
+    for part in core.split(".") {
+        if part.is_empty() {
+            return false
+        }
+        // Reject whitespace and path-like characters early.
+        if part.contains(" ") || part.contains("/") {
+            return false
+        }
+        count = count + 1u64
+    }
+    count == 3u64
+}
+
+priv fn valid_scope_full(preview: PreviewRef, full_required: bool) -> bool {
+    if full_required {
+        preview.scope == .Full
+    } else {
+        true
+    }
+}
+
+priv fn validate_target_shape(target: Target) -> Result<(), PlanRejection> {
+    if target.version.is_empty() {
+        return .Err(.InvalidAction)
+    }
+    match target.digest {
+        .Some(value) => {
+            if value.is_empty() {
+                return .Err(.InvalidAction)
+            }
+        }
+        .None => return .Err(.InvalidAction),
+    }
+    match target.host_digest {
+        .Some(value) => {
+            if value.is_empty() {
+                return .Err(.InvalidAction)
+            }
+        }
+        .None => {}
+    }
+    match target.preview {
+        .Some(preview) => {
+            if preview.pr == 0u64 || preview.commit.is_empty() {
+                return .Err(.InvalidPreview)
+            }
+        }
+        .None => {}
+    }
+    if !valid_channel(target.channel) {
+        return .Err(.InvalidChannel)
+    }
+    .Ok(())
+}
+
+priv fn validate_action_shape(plan: Plan) -> Result<(), PlanRejection> {
+    match plan.action {
+        .CheckUpdates { .. } => .Err(.InvalidAction),
+        .Upgrade { channel } => {
+            if !valid_channel(channel) {
+                return .Err(.InvalidChannel)
+            }
+            let .Some(target) = plan.target.clone() else {
+                return .Err(.MissingTarget)
+            }
+            if plan.source_generation.is_some() || plan.source_anchor.is_some() {
+                return .Err(.UnexpectedSource)
+            }
+            if target.preview.is_some() {
+                return .Err(.InvalidPreview)
+            }
+            if channel is .Some(candidate_channel) {
+                match target.channel {
+                    .Some(target_channel) => {
+                        if target_channel != candidate_channel {
+                            return .Err(.ChannelMismatch)
+                        }
+                    }
+                    .None => return .Err(.ChannelMismatch),
+                }
+            }
+            validate_target_shape(target)
+        }
+        .Switch { target: switch_target } => {
+            if plan.source_generation.is_some() || plan.source_anchor.is_some() {
+                return .Err(.UnexpectedSource)
+            }
+            let .Some(target) = plan.target.clone() else {
+                return .Err(.MissingTarget)
+            }
+            validate_target_shape(target.clone())?
+            match switch_target {
+                .Stable => {
+                    if target.preview.is_some() {
+                        return .Err(.InvalidPreview)
+                    }
+                    match target.channel {
+                        .Some(value) => {
+                            if value != "stable" {
+                                return .Err(.ChannelMismatch)
+                            }
+                        }
+                        .None => return .Err(.ChannelMismatch),
+                    }
+                    .Ok(())
+                }
+                .Beta => {
+                    if target.preview.is_some() {
+                        return .Err(.InvalidPreview)
+                    }
+                    match target.channel {
+                        .Some(value) => {
+                            if value != "beta" {
+                                return .Err(.ChannelMismatch)
+                            }
+                        }
+                        .None => return .Err(.ChannelMismatch),
+                    }
+                    .Ok(())
+                }
+                .ExactVersion { version } => {
+                    if !valid_semver(version) {
+                        return .Err(.InvalidSemver)
+                    }
+                    if target.preview.is_some() {
+                        return .Err(.InvalidPreview)
+                    }
+                    if normalize_version(version) != normalize_version(target.version) {
+                        return .Err(.SignedTargetChanged)
+                    }
+                    .Ok(())
+                }
+                .Preview { pr, full } => {
+                    if pr == 0u64 {
+                        return .Err(.InvalidPreview)
+                    }
+                    let .Some(preview) = target.preview.clone() else {
+                        return .Err(.MissingPreview)
+                    }
+                    if preview.pr != pr || !valid_scope_full(preview, full) {
+                        return .Err(.InvalidPreview)
+                    }
+                    .Ok(())
+                }
+            }
+        }
+        .Rollback => {
+            if plan.target.is_some() {
+                return .Err(.UnexpectedTarget)
+            }
+            let .Some(source) = plan.source_generation.clone() else {
+                return .Err(.MissingSource)
+            }
+            if source.is_empty() {
+                return .Err(.MissingSource)
+            }
+            match plan.source_anchor {
+                .Some(anchor) => {
+                    if anchor.is_empty() {
+                        return .Err(.InvalidPreview)
+                    }
+                }
+                .None => {}
+            }
+            .Ok(())
+        }
+        .Uninstall => {
+            if plan.target.is_some()
+                || plan.source_generation.is_some()
+                || plan.source_anchor.is_some()
+            {
+                return .Err(.UnexpectedTarget)
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn option_equals(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(actual) => actual == expected,
+        .None => false,
+    }
+}
+
+/// Validates a plan against injected time and current root-owned state.
+///
+/// This is the pure equivalent of `validate_admin_plan` plus `validate_plan_target`: schema,
+/// lifetime/expiry, closed action/target shape, confirmed-generation identity, source/anchor
+/// binding, exact signed target and authorization availability. It deliberately rejects any
+/// backwards clock (`now_ns < created_at_ns`) as fail-closed; Rust only checks
+/// `created_at > now + 300` (`zerodeck-protocol/src/admin.rs:364`).
+pub fn valid_plan(
+    plan: Plan,
+    now_ns: u64,
+    current: CurrentState,
+) -> Result<bool, PlanRejection> {
+    if plan.schema != PLAN_SCHEMA {
+        return .Err(.Schema { schema: plan.schema })
+    }
+    if now_ns < plan.created_at_ns {
+        return .Err(.ClockRollback)
+    }
+    if plan.expires_at_ns <= plan.created_at_ns {
+        return .Err(.InvalidLifetime)
+    }
+    if plan.expires_at_ns - plan.created_at_ns > PLAN_WINDOW_NS {
+        return .Err(.InvalidLifetime)
+    }
+    if now_ns >= plan.expires_at_ns {
+        return .Err(.Expired)
+    }
+    if plan.consumed {
+        return .Err(.Consumed)
+    }
+    validate_action_shape(plan.clone())?
+    if plan.authorization == .Unavailable {
+        return .Err(.AuthorizationUnavailable)
+    }
+
+    // `apply.rs:69-83`: the confirmed generation must still be the one observed at plan time.
+    match plan.confirmed {
+        .Some(observed) => {
+            let .Some(confirmed) = current.confirmed_generation.clone() else {
+                return .Err(.MissingConfirmedGeneration)
+            }
+            if confirmed != observed.digest {
+                return .Err(.ConfirmedGenerationChanged)
+            }
+            if !option_equals(current.installed_version, observed.version)
+                || !option_equals(current.installed_build_id, observed.build_id)
+            {
+                return .Err(.ConfirmedGenerationChanged)
+            }
+            match current.installed_digest.clone() {
+                .Some(installed_digest) => {
+                    if installed_digest != observed.digest {
+                        return .Err(.ConfirmedGenerationChanged)
+                    }
+                }
+                .None => return .Err(.ConfirmedGenerationChanged),
+            }
+        }
+        .None => {}
+    }
+
+    // `apply.rs:84-101`: rollback source/preview anchor are fixed at plan time.
+    match plan.source_generation {
+        .Some(source) => {
+            if !option_equals(current.rollback_source, source) {
+                return .Err(.SourceGenerationChanged)
+            }
+        }
+        .None => {}
+    }
+    match plan.source_anchor {
+        .Some(anchor) => {
+            if !option_equals(current.preview_anchor, anchor) {
+                return .Err(.AnchorChanged)
+            }
+        }
+        .None => {}
+    }
+
+    // `apply.rs:111-133`: non-preview targets must still match the signed update check, except an
+    // exact version, whose provenance is the exact-release descriptor.
+    match plan.target {
+        .Some(target) => {
+            let preview_target = match target.preview {
+                .Some(_) => true,
+                .None => false,
+            }
+            let exact = match plan.action {
+                .Switch { target: .ExactVersion { .. } } => true,
+                _ => false,
+            }
+            if !preview_target && !exact {
+                let .Some(available_version) = current.available_version.clone() else {
+                    return .Err(.MissingSignedTarget)
+                };
+                let .Some(available_digest) = current.available_digest.clone() else {
+                    return .Err(.MissingSignedTarget)
+                };
+                if available_version != target.version {
+                    return .Err(.SignedTargetChanged)
+                }
+                match target.digest {
+                    .Some(digest) => {
+                        if digest != available_digest {
+                            return .Err(.SignedTargetChanged)
+                        }
+                    }
+                    .None => return .Err(.SignedTargetChanged),
+                }
+            }
+        }
+        .None => {}
+    }
+
+    .Ok(true)
+}
+
+/// Validation performed when claiming a plan for apply.
+///
+/// The daemon-triggered root service passes `require_authorization = true`, requiring the
+/// external authorizer to have recorded `authorized_at` (`admin/apply.rs:24-27,51-53`;
+/// `admin/plan.rs:199-205`).
+pub fn valid_plan_for_apply(
+    plan: Plan,
+    now_ns: u64,
+    current: CurrentState,
+    require_authorization: bool,
+) -> Result<bool, PlanRejection> {
+    let valid = valid_plan(plan.clone(), now_ns, current)?
+    if require_authorization && plan.authorized_at_ns.is_none() {
+        return .Err(.AuthorizationRequired)
+    }
+    .Ok(valid)
+}
+
+/// Records one external authorization (`admin/plan.rs:136-158`).
+///
+/// A second authorization of an already authorized plan fails closed with `AlreadyAuthorized`.
+/// This is stricter than the Rust store, which rewrites `authorized_at` on every call
+/// (`admin/plan.rs:147-155`) and lets the daemon return the existing plan (`zerodeckd/src/admin.rs:575-577`).
+pub fn authorize(
+    plan: Plan,
+    now_ns: u64,
+    current: CurrentState,
+) -> Result<Plan, PlanRejection> {
+    valid_plan(plan.clone(), now_ns, current)?
+    if plan.authorized_at_ns.is_some() {
+        return .Err(.AlreadyAuthorized)
+    }
+    .Ok(Plan {
+        authorized_at_ns: .Some(now_ns),
+        ..plan.clone()
+    })
+}
+
+/// Atomically validates and consumes one plan (`admin/plan.rs:182-210`).
+///
+/// Consuming twice fails deterministically with `Consumed`: callers persist the returned plan,
+/// and a replay against that persisted value can never execute the plan again.
+pub fn consume(
+    plan: Plan,
+    now_ns: u64,
+    current: CurrentState,
+    require_authorization: bool,
+) -> Result<Plan, PlanRejection> {
+    valid_plan_for_apply(plan.clone(), now_ns, current, require_authorization)?
+    .Ok(Plan {
+        consumed: true,
+        ..plan.clone()
+    })
+}

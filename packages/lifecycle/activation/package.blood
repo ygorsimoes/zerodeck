@@ -1,0 +1,13 @@
+/// Pure activation checkpoint machine (10 durable checkpoints) and recovery tests.
+///
+/// No real clock, filesystem or process: `recover` is a total function over an injected
+/// journal/disk-facts snapshot.
+///
+/// TODO(verify): `pkg/verify` is not cached in the pinned offline dev image, so the planned
+/// `verify` models for the admin window/consumption remain deferred.
+Package {
+    name: "activation"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

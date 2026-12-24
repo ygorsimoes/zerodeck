@@ -1,0 +1,89 @@
+/// Pure tests for ownership checks and adopt / refuse / quarantine decisions.
+///
+/// Covers `crates/zerodeck-platform/src/ownership.rs:212-270` plus `decide_ownership` and
+/// `decide_expected` (uid/gid/mode 0600 vs 0644/symlink).
+namespace storage
+
+fn meta_of(uid: u32, mode: u32) -> storage_pure.EntryMeta {
+    storage_pure.EntryMeta { uid, mode, is_symlink: false }
+}
+
+test "root-owned 0755 dir and 0644/0700 file pass and adopt" {
+    for mode in [0o040_755u32, 0o100_644u32, 0o100_700u32] {
+        let m = meta_of(0u32, mode)
+        assert check_entry(m) is .None
+        assert decide_ownership(m) == .Adopt
+    }
+}
+
+test "non-root owner and group/world writable modes are refused" {
+    let non_root = meta_of(1000u32, 0o040_755u32)
+    assert check_entry(non_root) == .Some(.NotRootOwned { uid: 1000u32 })
+    assert decide_ownership(non_root) == .Refuse { kind: .NotRootOwned { uid: 1000u32 } }
+
+    for mode in [0o775u32, 0o757u32, 0o100_664u32, 0o040_777u32] {
+        let m = meta_of(0u32, mode)
+        let want = mode & 0o7777u32
+        assert check_entry(m) == .Some(.WritableByOthers { mode: want })
+        assert decide_ownership(m) == .Refuse { kind: .WritableByOthers { mode: want } }
+    }
+}
+
+test "symlink is quarantined and violation messages match ownership.rs" {
+    let link = storage_pure.EntryMeta { uid: 0u32, mode: 0o120_777u32, is_symlink: true }
+    assert check_entry(link) == .Some(.Symlink)
+    assert decide_ownership(link) == .Quarantine { kind: .Symlink }
+
+    assert ownership_violation_message(
+        "/home/deck/homebrew/plugins/demo/main.py",
+        .NotRootOwned { uid: 1000u32 },
+    ) == "`/home/deck/homebrew/plugins/demo/main.py` is not safe to run as root: owned by uid 1000, not root"
+    assert storage_pure.violation_message(.WritableByOthers { mode: 0o775u32 })
+        == "writable by group/others (mode 0o775)"
+    assert storage_pure.violation_message(.Symlink) == "symlink"
+    assert storage_pure.violation_message(.Unreadable { detail: "Permission denied" })
+        == "unreadable: Permission denied"
+}
+
+test "decide_expected compares uid, gid, and mode (0600 vs 0644)" {
+    let secret_policy = ExpectedOwnership.secret(1000u32, 1000u32)
+
+    let ok = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(ok, secret_policy) == .Adopt
+
+    let wider = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o100_644u32, is_symlink: false }
+    assert decide_expected(wider, secret_policy)
+        == .Refuse { reason: .ModeTooOpen { got: 0o644u32, allowed: 0o600u32 } }
+
+    let wrong_uid = FullEntryMeta { uid: 0u32, gid: 1000u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(wrong_uid, secret_policy)
+        == .Refuse { reason: .WrongUid { got: 0u32, want: 1000u32 } }
+
+    let wrong_gid = FullEntryMeta { uid: 1000u32, gid: 998u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(wrong_gid, secret_policy)
+        == .Refuse { reason: .WrongGid { got: 998u32, want: 1000u32 } }
+
+    let link = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o120_600u32, is_symlink: true }
+    assert decide_expected(link, secret_policy) == .Quarantine { reason: .Symlink }
+
+    let gwrite = FullEntryMeta { uid: 0u32, gid: 0u32, mode: 0o100_620u32, is_symlink: false }
+    assert decide_expected(gwrite, ExpectedOwnership.root_only())
+        == .Refuse { reason: .WritableByOthers { mode: 0o620u32 } }
+}
+
+test "entry_meta_from_stat adapts std.sys.Stat with caller-supplied uid and gid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let secret = dir.join("key.bin")?
+        assert write_secret_durable(secret, b"k") is .Ok(())
+        let st = std.sys.Fs.lstat(secret)?
+        let m = entry_meta_from_stat(0u32, st)
+        assert !m.is_symlink
+        assert (m.mode & 0o777u32) == 0o600u32
+        assert decide_ownership(m) == .Adopt
+
+        let full = full_meta_from_stat(1000u32, 1000u32, st)
+        assert decide_expected(full, ExpectedOwnership.secret(1000u32, 1000u32)) == .Adopt
+    }
+}

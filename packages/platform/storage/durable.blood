@@ -1,0 +1,378 @@
+/// Durable atomic file writes, exclusive creation, and directory syncing over `std.sys.Fs`.
+///
+/// ## Guarantees of each `std.sys.Fs` primitive used (Blood 0.0.22)
+///
+/// - `std.sys.Fs.write_durable(path, bytes, sync_mode)`:
+///   Creates an exclusive sibling temp file (`OpenHow.CreateNew` / `O_EXCL`) named via
+///   `Fs.temp_seed`, writes all bytes with `Fs.write_all`, flushes the file with `Fs.sync(fd,
+///   sync_mode)` (`SyncMode.Ordered` = `fdatasync`/`F_BARRIERFSYNC`; `SyncMode.Stable` =
+///   `fsync`/`F_FULLFSYNC`), **closes the descriptor before rename**, atomically renames the temp
+///   over `path` (replacing a symlink without following it), and flushes the parent directory via
+///   `Fs.sync_dir_os`. Any failure before rename removes the temp; a failed parent sync leaves the
+///   published target in place. On POSIX `SystemFs`, the new file gets mode `0644` masked by
+///   `umask` (it does not accept an explicit `mode: u32`).
+///
+/// - `std.sys.Fs.write_atomic(path, bytes)` / `write_atomic_os`:
+///   Same exclusive temp (`O_EXCL`) + write + close-before-rename + unlink-on-error, **without**
+///   `fsync` or parent-directory sync. Use only when power-loss durability is not required.
+///
+/// - `std.sys.Fs.open_mode_os(path, how, mode)`:
+///   Opens a lossless `OsPath` with explicit POSIX permission bits `mode` (masked by `umask` on
+///   `SystemFs`; ignored on virtual layers such as `MemFs`). Combined with `OpenHow.CreateNew`
+///   (`O_WRONLY | O_CREAT | O_EXCL`), the temp or target file never exists with wider permissions
+///   than `mode` — not even briefly — and refuses to open a planted symlink.
+///
+/// - `std.sys.Fs.sync(fd, mode)`:
+///   Flushes file data (`Ordered`) or data + metadata (`Stable`) on the open descriptor.
+///
+/// - `std.sys.Fs.close(move fd)`:
+///   Explicitly closes the linear descriptor before `rename_os` (required on Windows and keeps
+///   every failure path leak-free).
+///
+/// - `std.sys.Fs.rename_os(from, to)`:
+///   Atomically replaces `to` with `from` without following a trailing symlink.
+///
+/// - `std.sys.Fs.sync_dir_os(dir)`:
+///   Flushes parent-directory metadata (`fsync` on the directory fd; `""` means `"."`) so the
+///   new directory entry survives a power loss.
+///
+/// - `std.sys.Fs.create_dir_mode_os(path, mode)`:
+///   Creates a directory with POSIX mode bits `mode` (masked by `umask`; ignored on `MemFs`).
+///
+/// ## Umask caveat vs Rust `crates/zerodeck-platform/src/fs.rs:58-63`
+///
+/// Rust's `atomic_write_mode` calls `fchmod` on the open descriptor so a requested `0644` survives
+/// `umask 077`. In Blood 0.0.22, `std.os.fchmod` requires `std.os.Libc` (not `std.sys.Fs`). To
+/// keep `storage` free of `Libc`/FFI, `write_durable_mode` passes `file_mode` directly to
+/// `open_mode_os` (which guarantees `0600` for secrets is never widened even under `umask 022` or
+/// `umask 077`).
+///
+/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
+/// this is a clean-room Blood restatement of the public contracts.
+namespace storage
+
+const MAX_TEMP_ATTEMPTS: u64 = 16u64
+
+fn parent_dir(path: str) -> str {
+    try {
+        let p = std.path.parent_in(.Posix, path)?
+        if p.len() == 0u64 { "." } else { p }
+    } catch {
+        _ => ".",
+    }
+}
+
+fn leaf_name(path: str) -> str {
+    try {
+        let n = std.path.file_name_in(.Posix, path)?
+        if n.len() == 0u64 { "zerodeck" } else { n }
+    } catch {
+        _ => "zerodeck",
+    }
+}
+
+fn ensure_parent_dir(parent: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    if parent == "." {
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(parent, e)),
+    }
+}
+
+/// Flushes directory metadata at `dir` so newly created or renamed directory entries survive a
+/// power loss (`crates/zerodeck-platform/src/fs.rs:84-91`).
+pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let target = if dir.len() == 0u64 { "." } else { dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(target, e)),
+    }
+}
+
+/// Durably replaces `path` with `bytes` using `std.sys.Fs.write_durable`
+/// (`crates/zerodeck-platform/src/fs.rs:10-16`).
+///
+/// Ensures the parent directory exists, then delegates to `Fs.write_durable` which performs:
+/// exclusive sibling temp (`O_EXCL`) -> `write_all` -> `sync(sync_mode)` -> close before rename
+/// -> atomic `rename` -> `sync_dir_os(parent)`.
+pub fn write_durable(
+    path: str,
+    bytes: [u8],
+    sync_mode: std.os.SyncMode,
+) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    match ensure_parent_dir(parent) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+    try {
+        std.sys.Fs.write_durable(path, bytes, sync_mode)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path, e)),
+    }
+}
+
+/// Durably replaces `path` with `bytes`, creating the sibling temp file with explicit POSIX
+/// `file_mode` via `std.sys.Fs.open_mode_os(tmp, .CreateNew, file_mode)` before any byte is
+/// written (`crates/zerodeck-platform/src/fs.rs:18-81`).
+///
+/// Steps:
+/// 1. `make_dir_all(parent)` so the sibling temp can be created.
+/// 2. `open_mode_os(tmp, .CreateNew, file_mode)` (`O_EXCL`, never follows a symlink, sets
+///    `file_mode` masked by `umask` before any byte is written).
+/// 3. `write_all(fd, bytes)`.
+/// 4. `sync(fd, sync_mode)` (`Ordered` or `Stable`).
+/// 5. `close(move fd)` **before** renaming (so Windows can rename and descriptors never leak).
+/// 6. `rename_os(tmp, path)` (atomic replace, never follows a trailing symlink).
+/// 7. On any failure before step 6 finishes, unlink `tmp`.
+/// 8. `sync_dir_os(parent)` (if this fails, the published file at `path` is left intact).
+fn open_unique_temp(
+    parent: str,
+    leaf: str,
+    file_mode: u32,
+) -> Result<(str, std.os.Fd), PlatformError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..MAX_TEMP_ATTEMPTS {
+        let candidate = std.path.join_in(
+            .Posix,
+            parent,
+            ".${leaf}.tmp.${pid}.${seed + attempt}",
+        )
+        let candidate_os = std.path.OsPath.from_str(candidate)
+        let opened: Result<Option<std.os.Fd>, PlatformError> = try {
+            let fd = std.sys.Fs.open_mode_os(candidate_os, .CreateNew, file_mode)?
+            .Ok(.Some(move fd))
+        } catch {
+            e => {
+                if e.kind is .Exists {
+                    .Ok(.None)
+                } else {
+                    .Err(io_error(candidate, e))
+                }
+            }
+        }
+        match move opened {
+            .Ok(.Some(fd)) => return .Ok((candidate, move fd)),
+            .Ok(.None) => continue,
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Err(.Io { path: std.path.join_in(.Posix, parent, leaf), detail: "could not allocate exclusive temp file" })
+}
+
+fn write_sync_close_fd(
+    move fd: std.os.Fd,
+    path: str,
+    bytes: [u8],
+    sync_mode: std.os.SyncMode,
+) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let io_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, sync_mode)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let close_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if io_err is .Some(e) {
+        return .Err(io_error(path, e))
+    }
+    if close_err is .Some(e) {
+        return .Err(io_error(path, e))
+    }
+    .Ok(())
+}
+
+pub fn write_durable_mode(
+    path: str,
+    bytes: [u8],
+    file_mode: u32,
+    sync_mode: std.os.SyncMode,
+) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    let leaf = leaf_name(path)
+    match ensure_parent_dir(parent) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let target_os = std.path.OsPath.from_str(path)
+    let (tmp_path, fd) = match move open_unique_temp(parent, leaf, file_mode) {
+        .Ok((p, f)) => (p, move f),
+        .Err(err) => return .Err(err),
+    }
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+
+    let write_res = write_sync_close_fd(move fd, tmp_path, bytes, sync_mode)
+    if write_res is .Err(err) {
+        let _ = try std.sys.Fs.remove_os(tmp_os)
+        return .Err(err)
+    }
+
+    let rename_res: Result<(), PlatformError> = try {
+        std.sys.Fs.rename_os(tmp_os, target_os)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path.clone(), e)),
+    }
+    if rename_res is .Err(err) {
+        let _ = try std.sys.Fs.remove_os(tmp_os)
+        return .Err(err)
+    }
+
+    sync_dir(parent)
+}
+
+/// Convenience helper for secrets: mode `0o600` (`rw-------`) and `SyncMode.Stable`.
+pub fn write_secret_durable(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    write_durable_mode(path, bytes, 0o600u32, .Stable)
+}
+
+/// Creates a brand-new file at `path` exclusively (`OpenHow.CreateNew` / `O_EXCL`) with explicit
+/// `file_mode`, flushes its contents with `sync_mode`, closes the descriptor, and syncs the parent
+/// directory.
+///
+/// Fails with `PlatformError.Io` (`already exists`) if anything — including a dangling symlink —
+/// already exists at `path`. Unlike `write_durable_mode`, this never overwrites an existing file.
+pub fn write_new_exclusive(
+    path: str,
+    bytes: [u8],
+    file_mode: u32,
+    sync_mode: std.os.SyncMode,
+) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    match ensure_parent_dir(parent) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let path_os = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(path_os, .CreateNew, file_mode)?
+    } catch {
+        e => return .Err(io_error(path, e)),
+    }
+
+    let write_res = write_sync_close_fd(move fd, path, bytes, sync_mode)
+    if write_res is .Err(err) {
+        let _ = try std.sys.Fs.remove_os(path_os)
+        return .Err(err)
+    }
+
+    sync_dir(parent)
+}
+
+/// Non-durable atomic replacement via `std.sys.Fs.write_atomic` (no `fsync`, no parent dir sync).
+/// Prefer `write_durable` or `write_durable_mode` for any state, config, or secret file.
+pub fn write_atomic_no_sync(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    match ensure_parent_dir(parent) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e),
+    }
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path, e)),
+    }
+}
+
+/// Creates `path` (and any missing intermediate directories) with explicit POSIX `mode`, refusing
+/// to follow a symlink at the target (`crates/zerodeck-platform/src/privilege.rs:254-325`, without
+/// `chown` because `std.sys.Fs` does not expose `fchown`).
+pub fn create_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std.sys.Fs } {
+    // Reject symlink target without modifying its target (`lib.rs:416-439`).
+    let existing: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.lstat(path)?
+        .Some(st)
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                .None
+            } else {
+                return .Err(io_error(path, e))
+            }
+        }
+    }
+    if existing is .Some(st) {
+        if st.kind is .Symlink {
+            return .Err(.Io { path: path.clone(), detail: "directory target is a symlink" })
+        }
+        if !(st.kind is .Dir) {
+            return .Err(.Io { path: path.clone(), detail: "target exists and is not a directory" })
+        }
+        return .Ok(())
+    }
+
+    // Collect missing ancestor directories from leaf upward, then create top-down with `mode`.
+    let missing = Vec.new<str>()
+    let cur = path.clone()
+    loop {
+        let exists = try {
+            let st = std.sys.Fs.lstat(cur)?
+            if st.kind is .Symlink {
+                return .Err(.Io { path: cur, detail: "directory component is a symlink" })
+            }
+            if !(st.kind is .Dir) {
+                return .Err(.Io { path: cur, detail: "directory component is not a directory" })
+            }
+            true
+        } catch {
+            e => {
+                if e.kind is .NotFound {
+                    false
+                } else {
+                    return .Err(io_error(cur, e))
+                }
+            }
+        }
+        if exists {
+            break
+        }
+        missing.push(cur.clone())
+        let ps = try {
+            std.path.parent_in(.Posix, cur)?
+        } catch {
+            _ => "",
+        }
+        if ps.len() == 0u64 || ps == cur {
+            break
+        }
+        cur = ps
+    }
+
+    let n = missing.len()
+    for offset in 0u64..n {
+        let idx = n - 1u64 - offset
+        let dir = missing[idx]
+        let created: Result<(), PlatformError> = try {
+            std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mode)?
+            .Ok(())
+        } catch {
+            e => {
+                if e.kind is .Exists {
+                    .Ok(())
+                } else {
+                    .Err(io_error(dir, e))
+                }
+            }
+        }
+        if created is .Err(err) {
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}

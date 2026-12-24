@@ -1,0 +1,187 @@
+/// Pure ownership and permission decisions over caller-supplied `stat` / `lstat` snapshots.
+///
+/// No filesystem I/O and no `needs`: `std.sys.Stat` does not expose Unix `uid`/`gid`, so callers
+/// always supply ownership metadata explicitly.
+///
+/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
+/// this is a clean-room Blood restatement of the public contracts.
+namespace storage
+
+// ---------------------------------------------------------------------------
+// Root-only execution checks (`crates/zerodeck-platform/src/ownership.rs:10-68`)
+// ---------------------------------------------------------------------------
+
+/// Builds a `storage_pure.EntryMeta` from a `std.sys.Stat` plus caller-supplied `uid`
+/// (`crates/zerodeck-platform/src/ownership.rs:91-101`).
+pub fn entry_meta_from_stat(uid: u32, st: std.sys.Stat) -> storage_pure.EntryMeta {
+    storage_pure.EntryMeta {
+        uid,
+        mode: st.mode.to_u32(),
+        is_symlink: st.kind is .Symlink,
+    }
+}
+
+/// Checks whether `meta` is safe to execute as root (`ownership.rs:56-68`).
+pub fn check_entry(meta: storage_pure.EntryMeta) -> Option<storage_pure.ViolationKind> {
+    storage_pure.check_entry(meta)
+}
+
+/// Three-way adopt / refuse / quarantine decision over a root-only `EntryMeta`.
+///
+/// - `.Adopt`: root-owned, non-symlink, neither group- nor world-writable.
+/// - `.Refuse`: wrong owner (`uid != 0`) or group/world writable (`mode & 0o022 != 0`).
+/// - `.Quarantine`: symlink or uninspectable entry.
+pub fn decide_ownership(meta: storage_pure.EntryMeta) -> storage_pure.OwnershipDecision {
+    storage_pure.decide_ownership(meta)
+}
+
+/// Original message formatting from `ownership.rs:32-47`.
+pub fn ownership_violation_message(path: str, kind: storage_pure.ViolationKind) -> str {
+    storage_pure.ownership_violation_message(path, kind)
+}
+
+// ---------------------------------------------------------------------------
+// General expected-uid/gid/mode adopt / refuse / quarantine policy
+// ---------------------------------------------------------------------------
+
+/// Full ownership snapshot supplied by the caller (`uid`, `gid`, raw `st_mode`, `is_symlink`).
+@derive(Copy, Eq)
+pub struct FullEntryMeta {
+    pub uid: u32
+    pub gid: u32
+    pub mode: u32
+    pub is_symlink: bool
+}
+
+/// Builds a `FullEntryMeta` from a `std.sys.Stat` plus caller-supplied `uid`/`gid`.
+pub fn full_meta_from_stat(uid: u32, gid: u32, st: std.sys.Stat) -> FullEntryMeta {
+    FullEntryMeta {
+        uid,
+        gid,
+        mode: st.mode.to_u32(),
+        is_symlink: st.kind is .Symlink,
+    }
+}
+
+/// Expected ownership and maximum permission policy for adopting an existing file or directory.
+@derive(Copy, Eq)
+pub struct ExpectedOwnership {
+    pub uid: u32
+    pub gid: u32
+    pub check_gid: bool
+    /// Bitmask of permitted permission bits (lower 12 bits, e.g. `0o600` for secrets, `0o755` for dirs).
+    pub max_mode: u32
+    /// When `true`, rejects any mode with `0o022` (group or world write) set.
+    pub forbid_group_world_write: bool
+}
+
+/// Policy matching `ownership.rs:56-68`: root-owned, any gid, no group/world write bits.
+pub fn ExpectedOwnership.root_only() -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid: 0u32,
+        gid: 0u32,
+        check_gid: false,
+        max_mode: 0o7755u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Strict secret-file policy (e.g. `0o600` owned by `(uid, gid)`).
+pub fn ExpectedOwnership.secret(uid: u32, gid: u32) -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid,
+        gid,
+        check_gid: true,
+        max_mode: 0o600u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Explicit `(uid, gid)` and maximum permission bits.
+pub fn ExpectedOwnership.exact(uid: u32, gid: u32, max_mode: u32) -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid,
+        gid,
+        check_gid: true,
+        max_mode: max_mode & 0o7777u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Why an entry failed an `ExpectedOwnership` check.
+@derive(Eq)
+pub enum OwnershipMismatch {
+    Symlink
+    WrongUid { got: u32, want: u32 }
+    WrongGid { got: u32, want: u32 }
+    WritableByOthers { mode: u32 }
+    ModeTooOpen { got: u32, allowed: u32 }
+    Unreadable { detail: str }
+}
+
+/// Three-way decision for adopting an existing filesystem entry:
+/// - `.Adopt`: safe to use as-is.
+/// - `.Refuse`: ownership or permissions differ from expected; do not trust the entry.
+/// - `.Quarantine`: symlink redirection or unreadable entry; isolate instead of adopting.
+@derive(Eq)
+pub enum AdoptDecision {
+    Adopt
+    Refuse { reason: OwnershipMismatch }
+    Quarantine { reason: OwnershipMismatch }
+}
+
+/// Compares `meta` against `expected` without touching the filesystem.
+/// Priority: symlink -> uid -> gid (when enabled) -> group/world write bits -> `max_mode` mask.
+pub fn decide_expected(meta: FullEntryMeta, expected: ExpectedOwnership) -> AdoptDecision {
+    if meta.is_symlink {
+        return .Quarantine { reason: .Symlink }
+    }
+    if meta.uid != expected.uid {
+        return .Refuse { reason: .WrongUid { got: meta.uid, want: expected.uid } }
+    }
+    if expected.check_gid && meta.gid != expected.gid {
+        return .Refuse { reason: .WrongGid { got: meta.gid, want: expected.gid } }
+    }
+    let perm = meta.mode & 0o7777u32
+    if expected.forbid_group_world_write && perm & 0o022u32 != 0u32 {
+        return .Refuse { reason: .WritableByOthers { mode: perm } }
+    }
+    let allowed = expected.max_mode & 0o7777u32
+    if (perm & (allowed ^ 0o7777u32)) != 0u32 {
+        return .Refuse { reason: .ModeTooOpen { got: perm, allowed } }
+    }
+    .Adopt
+}
+
+/// Human-readable message describing an `OwnershipMismatch`.
+pub fn mismatch_message(reason: OwnershipMismatch) -> str {
+    match reason {
+        .Symlink => "symlink",
+        .WrongUid { got, want } => "owned by uid ${got}, expected ${want}",
+        .WrongGid { got, want } => "owned by gid ${got}, expected ${want}",
+        .WritableByOthers { mode } => "writable by group/others (mode ${fmt_octal_mode(mode)})",
+        .ModeTooOpen { got, allowed } =>
+            "mode ${fmt_octal_mode(got)} is wider than allowed ${fmt_octal_mode(allowed)}",
+        .Unreadable { detail } => "unreadable: ${detail}",
+    }
+}
+
+fn fmt_octal_mode(mode: u32) -> str {
+    let digits = std.text.with_capacity(8u64)
+    std.text.push(mut digits, "0o")
+    let n = mode
+    let started = false
+    let weights = [4096u32, 512u32, 64u32, 8u32, 1u32]
+    for w in weights {
+        let d = n / w
+        n = n % w
+        if d > 0u32 || started {
+            std.text.push(mut digits, "${d}")
+            started = true
+        }
+    }
+    if !started {
+        std.text.push(mut digits, "0")
+    }
+    digits
+}

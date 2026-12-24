@@ -448,8 +448,8 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "hash",
     },
     "apps/recover": {"recover_reader"},
-    "apps/release": {"archives", "contracts", "hash"},
-    "apps/signer": {"contracts"},
+    "apps/release": {"archives", "contracts", "hash", "gateway_fetch", "host", "network_policy", "trust_crypto"},
+    "apps/signer": {"contracts", "trust_crypto"},
     # ferramenta de geracao
     "tools/dto-gen": set(),
     # dominio neutro / lifecycle puro
@@ -515,8 +515,8 @@ CAP_CEILING: dict[str, set[str]] = {
     "apps/controller": {"Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random"},
     "apps/installer": {"Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net"},
     "apps/recover": {"Fs", "Stdio", "Env", "Process", "Clock"},
-    "apps/release": {"Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random"},
-    "apps/signer": {"Stdio", "Fs", "Env"},
+    "apps/release": {"Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler"},
+    "apps/signer": {"Stdio", "Fs", "Env", "Process", "Random"},
     "tools/dto-gen": {"Fs"},
     "packages/lifecycle/boot_fs": {"Fs"},
     "packages/lifecycle/journal_fs": {"Fs"},

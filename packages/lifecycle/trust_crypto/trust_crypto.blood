@@ -46,3 +46,112 @@ pub fn verify(descriptor_bytes: [u8], signature: [u8], pubkey: [u8]) -> CheckRes
         std.crypto.SignatureCheck.Invalid => .Invalid,
     }
 }
+
+/// Derives the 32-byte Ed25519 public key from a 32-byte secret seed.
+///
+/// Returns `.None` for any other seed length (never traps on untrusted input).
+pub fn public_key(seed: [u8]) -> Option<[u8; 32]> {
+    if seed.len != 32u64 {
+        return .None
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = seed[i]
+    }
+    .Some(std.crypto.ed25519_public(key))
+}
+
+/// Signs `message` with a 32-byte Ed25519 secret seed (RFC 8032 deterministic signing).
+///
+/// Returns `.None` for any other seed length. The private seed never leaves this isolated
+/// module; callers receive only the detached 64-byte signature.
+pub fn sign(seed: [u8], message: [u8]) -> Option<[u8; 64]> {
+    if seed.len != 32u64 {
+        return .None
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = seed[i]
+    }
+    .Some(std.crypto.ed25519_sign_bytes(key, message))
+}
+
+/// Decodes a private key document into its 32-byte Ed25519 seed.
+///
+/// Accepted encodings (matching `crates/zerodeck-release/src/signature.rs` plus the raw
+/// seed written by `std.crypto.ed25519_create_key_file`):
+/// - raw 32-byte seed file;
+/// - 64-character hexadecimal seed with optional surrounding ASCII whitespace;
+/// - PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----` ... `-----END PRIVATE KEY-----`) carrying an
+///   Ed25519 seed (the CI `CHANNEL_SIGNING_KEY`/`PREVIEW_SIGNING_KEY` format).
+///
+/// Returns `.None` for malformed or unsupported key material; never traps.
+pub fn parse_private_key(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len == 32u64 {
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            seed[i] = bytes[i]
+        }
+        return .Some(seed)
+    }
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed: str = text.trim().clone()
+    if trimmed.len == 64u64 {
+        let decoded: Vec<u8> = try {
+            std.enc.hex_decode_vec(trimmed)?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        if decoded.len() != 32u64 {
+            return .None
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            seed[i] = decoded[i]
+        }
+        return .Some(seed)
+    }
+    if !trimmed.contains("-----BEGIN PRIVATE KEY-----")
+        || !trimmed.contains("-----END PRIVATE KEY-----")
+    {
+        return .None
+    }
+    let encoded: str = ""
+    for line in trimmed.split("\n") {
+        let clean: str = line.trim().clone()
+        if clean.len == 0u64 || clean.starts_with("-----") {
+            continue
+        }
+        encoded.push(clean)
+    }
+    if encoded.len == 0u64 {
+        return .None
+    }
+    let encoded_bytes: [u8] = encoded
+    let der: Vec<u8> = try {
+        std.enc.base64_decode_vec(encoded_bytes, .Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if der.len() != 48u64 {
+        return .None
+    }
+    let prefix: [u8; 16] = [
+        48u8, 46u8, 2u8, 1u8, 0u8, 48u8, 5u8, 6u8,
+        3u8, 43u8, 101u8, 112u8, 4u8, 34u8, 4u8, 32u8,
+    ]
+    for i in 0u64..16u64 {
+        if der[i] != prefix[i] {
+            return .None
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = der[16u64 + i]
+    }
+    .Some(seed)
+}

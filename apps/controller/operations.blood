@@ -1579,17 +1579,18 @@ fn ops_restore_from_archive(
         .Ok(m) => m,
         .Err(err) => return .Err(op_fail("invalid backup manifest (${backup.BackupError.code(err)})")),
     }
-    let staged_roots = Vec.new<str>()
-    if staged_settings {
-        staged_roots.push("settings".clone())
-    }
-    if staged_data {
-        staged_roots.push("data".clone())
+    let staged_roots: Vec<str> = []
+    for root in ["settings", "data"] {
+        let staged_path: str = host.path_join(staging.clone(), root.clone())
+        let exists: bool = try { std.sys.Fs.exists(staged_path)? } catch { _ => false }
+        if exists {
+            staged_roots.push(root.clone())
+        }
     }
     let plan = match backup.plan_restore(
         manifest.clone(),
         file_entries,
-        staged_roots.clone(),
+        staged_roots,
         expected_sha.clone(),
         actual_sha.clone(),
         archive_bytes,

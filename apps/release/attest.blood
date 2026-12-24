@@ -1,0 +1,304 @@
+/// Signed release descriptor (`InstallDescriptor` schema 1) build, attestation and consumer
+/// verification.
+///
+/// The descriptor binds exact release bytes (`manual`, `managed`, `installer`, `launcher`,
+/// `helper` names, digests and sizes) plus tag/version/build id/source commit, sequence and
+/// expiry. Its detached Ed25519 signature covers the exact wire bytes and is verified before any
+/// field is interpreted, matching the path used by the installer and controller.
+namespace release
+
+/// One named asset bound by the signed release descriptor.
+@derive(std.Json, Eq, Show)
+pub struct NamedAsset {
+    pub name: str,
+    pub digest: str,
+    pub size: u64,
+}
+
+/// Signed release-specific descriptor (`crates/zerodeck-release/src/channel.rs` InstallDescriptor).
+@derive(std.Json, Eq, Show)
+pub struct ReleaseDescriptor {
+    pub schema: u32,
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+    pub source_sha: str,
+    pub expires: u64,
+    pub sequence: u64,
+    pub manual: NamedAsset,
+    pub managed: NamedAsset,
+    pub installer: NamedAsset,
+    pub launcher: NamedAsset,
+    pub helper: NamedAsset,
+}
+
+pub struct AttestOutcome {
+    pub descriptor: str,
+    pub signature: str,
+}
+
+pub struct AttestOptions {
+    pub dist: str,
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+    pub source_sha: str,
+    pub expires: u64,
+    pub sequence: u64,
+    pub key: str,
+    pub output: Option<str>,
+}
+
+pub fn ReleaseDescriptor.to_json(d: ReleaseDescriptor) -> str {
+    let out: str = std.json.encode(d)
+    out.push("\n")
+    out
+}
+
+pub fn parse_release_descriptor(text: str) -> Result<ReleaseDescriptor, str> {
+    let d: ReleaseDescriptor = try {
+        std.json.decode<ReleaseDescriptor>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("release descriptor is not valid JSON"),
+    }
+    .Ok(d)
+}
+
+/// Checks a 40-character lowercase hexadecimal commit SHA that is not all zeroes.
+pub fn is_valid_source_sha(sha: str) -> bool {
+    if sha.len != 40u64 {
+        return false
+    }
+    let nonzero: bool = false
+    for i in 0u64..40u64 {
+        let b: u8 = sha.byte(i)
+        let lower_digit: bool = b >= 48u8 && b <= 57u8
+        let lower_hex: bool = b >= 97u8 && b <= 102u8
+        if !lower_digit && !lower_hex {
+            return false
+        }
+        if b != 48u8 {
+            nonzero = true
+        }
+    }
+    nonzero
+}
+
+priv fn descriptor_asset(dist: str, name: str) -> Result<NamedAsset, str> needs { std.sys.Fs } {
+    let path: str = path_join(dist.clone(), name.clone())
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        err => return .Err("missing release asset ${path}: ${err.kind}"),
+    }
+    if !(st.kind is .File) {
+        return .Err("release asset ${path} is not a regular file")
+    }
+    if st.len == 0u64 {
+        return .Err("release asset ${path} is empty")
+    }
+    let digest: str = sha256_file(path)?
+    .Ok(NamedAsset { name: name.clone(), digest, size: st.len })
+}
+
+/// Builds the unsigned descriptor from exact bytes in `dist`.
+pub fn build_release_descriptor(
+    dist: str,
+    tag: str,
+    version: str,
+    build_id: str,
+    source_sha: str,
+    expires: u64,
+    sequence: u64,
+) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs } {
+    let parsed = ReleaseTag.parse(tag.clone())?
+    if parsed.version.raw != version {
+        return .Err("version ${version} does not match tag ${tag}")
+    }
+    if !is_valid_semver(version) {
+        return .Err("version ${version} is not valid SemVer")
+    }
+    if build_id.trim().len == 0u64 {
+        return .Err("build_id must not be empty")
+    }
+    if !is_valid_source_sha(source_sha.clone()) {
+        return .Err("--source-sha must be a 40-character lowercase commit")
+    }
+    if sequence == 0u64 {
+        return .Err("--sequence must be a positive integer")
+    }
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+    let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
+    let helper_name: str = installer_asset_name("x86_64".clone())
+    .Ok(ReleaseDescriptor {
+        schema: 1u32,
+        tag: tag.clone(),
+        version: version.clone(),
+        build_id: build_id.clone(),
+        source_sha: source_sha.clone(),
+        expires,
+        sequence,
+        manual: descriptor_asset(dist.clone(), manual_name)?,
+        managed: descriptor_asset(dist.clone(), managed_name)?,
+        installer: descriptor_asset(dist.clone(), INSTALL.clone())?,
+        launcher: descriptor_asset(dist.clone(), LAUNCHER.clone())?,
+        helper: descriptor_asset(dist, helper_name)?,
+    })
+}
+
+/// Builds, signs (detached Ed25519 over exact bytes) and writes a release descriptor.
+///
+/// Writes `descriptor` (default `<dist>/install-release.json`) and `<descriptor>.sig`, each
+/// durably and atomically. Returns both paths.
+pub fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs { std.sys.Fs } {
+    let descriptor: ReleaseDescriptor = build_release_descriptor(
+        opts.dist.clone(),
+        opts.tag.clone(),
+        opts.version.clone(),
+        opts.build_id.clone(),
+        opts.source_sha.clone(),
+        opts.expires,
+        opts.sequence,
+    )?
+    let document_text: str = descriptor.clone().to_json()
+    let document_bytes: [u8] = document_text
+    let seed: [u8; 32] = read_private_key_secure(opts.key.clone())?
+    let signature_hex: str = sign_bytes_hex(seed, document_bytes)?
+    std.mem.volatile_zero(mut seed)
+    let output_path: str = match opts.output {
+        .Some(p) => p.clone(),
+        .None => path_join(opts.dist.clone(), "install-release.json".clone()),
+    }
+    let parent: str = parent_dir(output_path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(output_path.clone(), document_bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write descriptor ${output_path}: ${err.kind}"),
+    }
+    let signature_path: str = "${output_path}.sig"
+    let sig_line: str = "${signature_hex}\n"
+    let sig_bytes: [u8] = sig_line
+    try {
+        std.sys.Fs.write_durable(signature_path.clone(), sig_bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write descriptor signature ${signature_path}: ${err.kind}"),
+    }
+    .Ok(AttestOutcome { descriptor: output_path, signature: signature_path })
+}
+
+priv fn host_from_descriptor(d: ReleaseDescriptor) -> host.ExactInstallDescriptor {
+    host.ExactInstallDescriptor {
+        schema: d.schema,
+        tag: d.tag.clone(),
+        version: d.version.clone(),
+        build_id: d.build_id.clone(),
+        source_sha: d.source_sha.clone(),
+        expires: d.expires,
+        sequence: d.sequence,
+        manual: host.InstallAsset { name: d.manual.name.clone(), digest: d.manual.digest.clone(), size: d.manual.size },
+        managed: host.InstallAsset { name: d.managed.name.clone(), digest: d.managed.digest.clone(), size: d.managed.size },
+        installer: host.InstallAsset { name: d.installer.name.clone(), digest: d.installer.digest.clone(), size: d.installer.size },
+        launcher: host.InstallAsset { name: d.launcher.name.clone(), digest: d.launcher.digest.clone(), size: d.launcher.size },
+        helper: host.InstallAsset { name: d.helper.name.clone(), digest: d.helper.digest.clone(), size: d.helper.size },
+    }
+}
+
+/// Validates an already signature-checked descriptor with the same structural rules as the
+/// controller/installer (`host.validate_exact_descriptor`).
+pub fn validate_descriptor(
+    descriptor: ReleaseDescriptor,
+    document_len: u64,
+    expected_tag: Option<str>,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+) -> Result<str, str> {
+    if !is_valid_source_sha(descriptor.source_sha.clone()) {
+        return .Err("descriptor source_sha is not a 40-character commit")
+    }
+    let version_text: str = descriptor.version.clone()
+    let exact: host.ExactInstallDescriptor = host_from_descriptor(descriptor)
+    match host.validate_exact_descriptor(exact, document_len, true, expected_tag, now_secs, sequence_floor) {
+        .Ok(_) => .Ok(version_text),
+        .Err(err) => .Err("release descriptor rejected: ${host.ManifestError.code(err)}"),
+    }
+}
+
+/// Consumer verification: reads exact bytes, verifies the detached signature against pinned keys
+/// BEFORE parsing, then validates identity, expiry, sequence floor and every asset record.
+pub fn verify_release_descriptor(
+    descriptor_path: str,
+    signature_path: str,
+    trusted_root: str,
+    expected_tag: Option<str>,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs } {
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(descriptor_path.clone(), host.MAX_INSTALL_MANIFEST_BYTES)?
+    } catch {
+        err => return .Err("cannot read descriptor ${descriptor_path}: ${err.kind}"),
+    }
+    let sig_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(signature_path.clone(), MAX_SIGNATURE_BYTES)?
+    } catch {
+        err => return .Err("cannot read descriptor signature ${signature_path}: ${err.kind}"),
+    }
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("descriptor signature is not UTF-8"),
+    }
+    let keys: Vec<[u8; 32]> = load_trusted_root(trusted_root)?
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys)?
+    let text: str = try {
+        std.bytes.to_str(doc_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("release descriptor is not UTF-8"),
+    }
+    let descriptor: ReleaseDescriptor = parse_release_descriptor(text)?
+    let _ = validate_descriptor(descriptor.clone(), doc_bytes.len(), expected_tag, now_secs, sequence_floor)?
+    .Ok(descriptor)
+}
+
+/// Like `verify_release_descriptor` but with an explicit key list (used by tests and offline
+/// callers that already loaded a trusted root).
+pub fn verify_release_descriptor_with_keys(
+    descriptor_path: str,
+    signature_path: str,
+    keys: Vec<[u8; 32]>,
+    expected_tag: Option<str>,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs } {
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(descriptor_path.clone(), host.MAX_INSTALL_MANIFEST_BYTES)?
+    } catch {
+        err => return .Err("cannot read descriptor ${descriptor_path}: ${err.kind}"),
+    }
+    let sig_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(signature_path.clone(), MAX_SIGNATURE_BYTES)?
+    } catch {
+        err => return .Err("cannot read descriptor signature ${signature_path}: ${err.kind}"),
+    }
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("descriptor signature is not UTF-8"),
+    }
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys)?
+    let text: str = try {
+        std.bytes.to_str(doc_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("release descriptor is not UTF-8"),
+    }
+    let descriptor: ReleaseDescriptor = parse_release_descriptor(text)?
+    let _ = validate_descriptor(descriptor.clone(), doc_bytes.len(), expected_tag, now_secs, sequence_floor)?
+    .Ok(descriptor)
+}

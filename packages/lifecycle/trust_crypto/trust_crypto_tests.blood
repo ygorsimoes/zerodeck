@@ -221,3 +221,65 @@ test "signed channel document verifies raw bytes and rejects tampering or wrong 
     let tampered = str_bytes("$doc\n")
     assert verify(tampered.view_of(), sig.view_of(), pk.view_of()) == .Invalid
 }
+
+// RFC 8032 §7.1 TEST 1 secret seed (used to prove signing/parse without std.crypto in tests).
+const RFC_SEED1: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+test "rfc8032 seed derives the official public key and signature" {
+    let seed = from_hex(RFC_SEED1)
+    assert public_key(seed.view_of()) is .Some(_)
+    match public_key(seed.view_of()) {
+        .Some(pk) => {
+            let expected = from_hex(RFC_PK1)
+            for i in 0u64..32u64 {
+                assert pk[i] == expected[i]
+            }
+        }
+        .None => assert false,
+    }
+    let msg = Vec.new<u8>()
+    match sign(seed.view_of(), msg.view_of()) {
+        .Some(sig) => {
+            let expected = from_hex(RFC_SIG1)
+            for i in 0u64..64u64 {
+                assert sig[i] == expected[i]
+            }
+            assert verify(msg.view_of(), sig, from_hex(RFC_PK1).view_of()) == .Valid
+        }
+        .None => assert false,
+    }
+}
+
+test "sign rejects wrong seed length and verify rejects wrong key" {
+    let msg = from_hex("72")
+    assert sign(from_hex("00").view_of(), msg.view_of()) is .None
+    let seed = from_hex(RFC_SEED1)
+    let cat: [u8; 64] = match sign(seed.view_of(), msg.view_of()) {
+        .Some(s) => s,
+        .None => [0u8; 64],
+    }
+    assert verify(msg.view_of(), cat, from_hex(RFC_PK2).view_of()) == .Invalid
+}
+
+test "parse_private_key accepts raw, hex and PKCS#8 PEM" {
+    let seed = from_hex(RFC_SEED1)
+    let raw = parse_private_key(seed.view_of())
+    assert raw is .Some(_)
+    let hex_bytes: [u8] = RFC_SEED1
+    assert parse_private_key(hex_bytes) is .Some(_)
+    // PKCS#8 Ed25519 DER for RFC seed 1, base64 encoded in PEM.
+    let der: [u8] = [
+        48u8, 46u8, 2u8, 1u8, 0u8, 48u8, 5u8, 6u8,
+        3u8, 43u8, 101u8, 112u8, 4u8, 34u8, 4u8, 32u8,
+        157u8, 97u8, 177u8, 157u8, 239u8, 253u8, 90u8, 96u8,
+        186u8, 132u8, 74u8, 244u8, 146u8, 236u8, 44u8, 196u8,
+        68u8, 73u8, 197u8, 105u8, 123u8, 50u8, 105u8, 25u8,
+        112u8, 59u8, 172u8, 3u8, 28u8, 174u8, 127u8, 96u8,
+    ]
+    let b64 = std.enc.base64_str(der, .Standard)
+    let pem: str = "-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n"
+    let pem_bytes: [u8] = pem
+    assert parse_private_key(pem_bytes) is .Some(_)
+    let garbage: [u8] = "not a key"
+    assert parse_private_key(garbage) is .None
+}

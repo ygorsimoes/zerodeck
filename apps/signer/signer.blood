@@ -1,0 +1,310 @@
+/// Secure key loading, deterministic detached signing and trusted-root verification.
+///
+/// All Ed25519 arithmetic delegates to the isolated `trust_crypto` package; this module only
+/// performs bounded file I/O and the 0600 key-file policy.
+namespace signer
+
+pub const MAX_KEY_FILE_BYTES: u64 = 4096u64
+pub const MAX_DOCUMENT_BYTES: u64 = 16_777_216u64
+pub const MAX_SIGNATURE_FILE_BYTES: u64 = 1024u64
+pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
+
+@derive(Eq)
+pub enum SignerError {
+    Io { path: str, kind: std.sys.IoKind },
+    InsecureKeyMode { path: str, mode: u32 },
+    NotRegularFile { path: str },
+    InvalidKey { path: str },
+    InvalidSignatureHex,
+    InvalidSignatureLength { len: u64 },
+    NoTrustedKey,
+    InvalidTrustedRoot { path: str },
+    RandomFailed,
+}
+
+pub fn SignerError.format(err: SignerError) -> str {
+    match err {
+        .Io { path, kind } => "filesystem error at '${path}': ${kind}",
+        .InsecureKeyMode { path, mode } => "private key '${path}' has insecure mode ${mode}; require 0600 or stricter",
+        .NotRegularFile { path } => "key path '${path}' is not a regular file",
+        .InvalidKey { path } => "private key '${path}' is not a raw 32-byte seed, 64-char hex seed or PKCS#8 Ed25519 PEM",
+        .InvalidSignatureHex => "signature is not valid hexadecimal",
+        .InvalidSignatureLength { len } => "signature must be 64 bytes, got ${len}",
+        .NoTrustedKey => "no trusted key verifies the document",
+        .InvalidTrustedRoot { path } => "trusted root '${path}' is not a valid {keys:[hex]} document",
+        .RandomFailed => "OS entropy is unavailable for key generation",
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i = i + 1u64
+    }
+    if slash == path.len {
+        "."
+    } else if slash == 0u64 {
+        "/"
+    } else {
+        path[0u64..slash]
+    }
+}
+
+pub fn default_signature_path(document: str) -> str {
+    "${document}.sig"
+}
+
+/// Reads and validates a private key file, refusing symlinks, oversized files and group/other bits.
+pub fn read_private_key(path: str) -> Result<[u8; 32], SignerError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err(.Io { path: path.clone(), kind: err.kind })
+        },
+    }
+    if !(st.kind is .File) {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err(.NotRegularFile { path: path.clone() })
+    }
+    let mode: u32 = st.mode.to_u32() & 0o7777u32
+    if (mode & 0o077u32) != 0u32 || (mode & 0o400u32) == 0u32 {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err(.InsecureKeyMode { path: path.clone(), mode })
+    }
+    if st.len > MAX_KEY_FILE_BYTES {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err(.InvalidKey { path: path.clone() })
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE_BYTES)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err(.Io { path: path.clone(), kind: err.kind })
+        },
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        err => return .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+    match trust_crypto.parse_private_key(bytes.view_of()) {
+        .Some(seed) => .Ok(seed),
+        .None => .Err(.InvalidKey { path: path.clone() }),
+    }
+}
+
+/// Signs the exact bytes of `document` and writes a lowercase hex detached signature plus newline.
+///
+/// Returns the signature path (`output` when provided, else `<document>.sig`).
+pub fn sign_document(
+    document: str,
+    key_path: str,
+    output: Option<str>,
+) -> Result<str, SignerError> needs { std.sys.Fs } {
+    let seed: [u8; 32] = read_private_key(key_path)?
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(document, MAX_DOCUMENT_BYTES)?
+    } catch {
+        err => return .Err(.Io { path: document.clone(), kind: err.kind }),
+    }
+    let signature: [u8; 64] = match trust_crypto.sign(seed, doc_bytes.view_of()) {
+        .Some(sig) => sig,
+        .None => return .Err(.InvalidKey { path: key_path.clone() }),
+    }
+    // Best-effort zeroing of the seed copy.
+    std.mem.volatile_zero(mut seed)
+    let digest_line: str = "${std.enc.hex_str(signature)}\n"
+    let sig_path: str = match output {
+        .Some(path) => path.clone(),
+        .None => default_signature_path(document),
+    }
+    let parent: str = parent_dir(sig_path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err(.Io { path: parent.clone(), kind: err.kind }),
+        }
+    }
+    let sig_bytes: [u8] = digest_line
+    try {
+        std.sys.Fs.write_durable(sig_path.clone(), sig_bytes, .Stable)?
+    } catch {
+        err => return .Err(.Io { path: sig_path.clone(), kind: err.kind }),
+    }
+    .Ok(sig_path)
+}
+
+/// Verifies a detached hex signature over the exact document bytes against trusted keys.
+pub fn verify_document(
+    document: str,
+    signature: str,
+    trusted_keys: Vec<[u8; 32]>,
+) -> Result<bool, SignerError> needs { std.sys.Fs } {
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(document, MAX_DOCUMENT_BYTES)?
+    } catch {
+        err => return .Err(.Io { path: document.clone(), kind: err.kind }),
+    }
+    let sig_file: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(signature, MAX_SIGNATURE_FILE_BYTES)?
+    } catch {
+        err => return .Err(.Io { path: signature.clone(), kind: err.kind }),
+    }
+    let sig_text: str = try {
+        std.bytes.to_str(sig_file.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidSignatureHex),
+    }
+    let sig_bytes_vec: Vec<u8> = try {
+        std.enc.hex_decode_vec(sig_text.trim().clone())?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidSignatureHex),
+    }
+    if sig_bytes_vec.len() != 64u64 {
+        return .Err(.InvalidSignatureLength { len: sig_bytes_vec.len() })
+    }
+    for key in trusted_keys {
+        if trust_crypto.verify(doc_bytes.view_of(), sig_bytes_vec.view_of(), key) == .Valid {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+/// Loads a `{keys: [hex...]}` trusted-root document.
+pub fn load_trusted_keys(path: str) -> Result<Vec<[u8; 32]>, SignerError> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRUSTED_ROOT_BYTES)?
+    } catch {
+        err => return .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidTrustedRoot { path: path.clone() }),
+    }
+    let keys_val: std.json.Value = match (try { doc.get("keys")? } catch { std.NotFound { .. } => return .Err(.InvalidTrustedRoot { path: path.clone() }) }) {
+        value => value,
+    }
+    let count: u64 = keys_val.len()
+    if count == 0u64 {
+        return .Err(.InvalidTrustedRoot { path: path.clone() })
+    }
+    let keys: Vec<[u8; 32]> = []
+    let idx: u64 = 0u64
+    while idx < count {
+        let item: std.json.Value = match keys_val.at_view(idx) {
+            .Some(v) => v.to_owned(),
+            .None => return .Err(.InvalidTrustedRoot { path: path.clone() }),
+        }
+        let hex: str = match item.as_str() {
+            .Some(s) => s,
+            .None => return .Err(.InvalidTrustedRoot { path: path.clone() }),
+        }
+        let raw: Vec<u8> = try {
+            std.enc.hex_decode_vec(hex)?
+        } catch {
+            std.Malformed { .. } => return .Err(.InvalidTrustedRoot { path: path.clone() }),
+        }
+        if raw.len() != 32u64 {
+            return .Err(.InvalidTrustedRoot { path: path.clone() })
+        }
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            key[i] = raw[i]
+        }
+        keys.push(key)
+        idx = idx + 1u64
+    }
+    if keys.len() == 0u64 {
+        return .Err(.InvalidTrustedRoot { path: path.clone() })
+    }
+    .Ok(keys)
+}
+
+/// Derives the hex public key for a private key file.
+pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys.Fs } {
+    let seed: [u8; 32] = read_private_key(key_path)?
+    let pk: [u8; 32] = match trust_crypto.public_key(seed) {
+        .Some(p) => p,
+        .None => return .Err(.InvalidKey { path: key_path.clone() }),
+    }
+    std.mem.volatile_zero(mut seed)
+    .Ok(std.enc.hex_str(pk))
+}
+
+/// Generates a fresh 32-byte Ed25519 seed from OS entropy at a new mode-0600 file and returns its
+/// hex public key. Fails if the output path already exists.
+pub fn generate_key_file(path: str) -> Result<str, SignerError>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return .Err(.RandomFailed),
+    }
+    if raw.len() != 32u64 {
+        std.mem.volatile_zero_slice(mut raw)
+        return .Err(.RandomFailed)
+    }
+    let parent: str = parent_dir(path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err(.Io { path: parent.clone(), kind: err.kind }),
+        }
+    }
+    let path_os: std.path.OsPath = std.path.OsPath.from_str(path.clone())
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(path_os, .CreateNew, 0o600u32)?
+    } catch {
+        err => return .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+    let write_err: Option<std.sys.IoKind> = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        std.sys.Fs.write_all(fd, raw.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch {
+        err => .Some(err.kind),
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        err => return .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+    if write_err is .Some(kind) {
+        let _ = try { std.sys.Fs.remove(path.clone())?; () } catch { _ => () }
+        return .Err(.Io { path: path.clone(), kind })
+    }
+    let parent_os: std.path.OsPath = std.path.OsPath.from_str(if parent == "." { "" } else { parent.clone() })
+    let _ = try { std.sys.Fs.sync_dir_os(parent_os)?; () } catch { _ => () }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = raw[i]
+    }
+    std.mem.volatile_zero_slice(mut raw)
+    let pk: [u8; 32] = match trust_crypto.public_key(seed) {
+        .Some(p) => p,
+        .None => {
+            std.mem.volatile_zero(mut seed)
+            return .Err(.InvalidKey { path: path.clone() })
+        },
+    }
+    std.mem.volatile_zero(mut seed)
+    .Ok(std.enc.hex_str(pk))
+}

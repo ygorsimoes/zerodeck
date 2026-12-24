@@ -46,3 +46,30 @@ test "doctor units, plugin leftovers, and report rendering" {
     assert json.contains("\"healthy\":true")
     assert json.contains("\"code\":\"plugin_leftovers\"")
 }
+
+test "doctor release layout, checksum set and signature checks" {
+    let tag: str = "v1.2.3"
+    let names: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+    assert check_release_layout(names.view_of(), tag.clone()).status is .Ok
+    let missing: Vec<str> = []
+    missing.push(manual_asset_name(tag.clone(), "x86_64".clone()))
+    let bad = check_release_layout(missing.view_of(), tag.clone())
+    assert bad.status is .Fail
+    assert bad.code == .Some("missing_assets".clone())
+    assert bad.detail.contains("install.sh")
+
+    let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64".clone())
+    assert check_release_checksum_set(checksum_names.view_of(), tag.clone()).status is .Ok
+    let extra: Vec<str> = checksum_names.clone()
+    extra.push("unexpected.bin".clone())
+    let bad_set = check_release_checksum_set(extra.view_of(), tag.clone())
+    assert bad_set.status is .Fail
+    assert bad_set.code == .Some("checksum_set_mismatch".clone())
+
+    assert check_signature_valid("release signature", true, "ok").status is .Ok
+    let bad_sig = check_signature_valid("release signature", false, "no trusted key verifies the document")
+    assert bad_sig.status is .Fail
+    assert bad_sig.code == .Some("invalid_signature".clone())
+    assert check_candidate_manifest(true, "ok").status is .Ok
+    assert check_candidate_manifest(false, "bad").status is .Fail
+}

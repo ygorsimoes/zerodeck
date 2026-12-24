@@ -1,0 +1,10 @@
+/// Pure `UpdateState` schema v2 model, codec, v1 migration, golden fixtures and confirmation.
+///
+/// No filesystem, clock, network or RNG capability is used here (`caps: []`); callers provide
+/// the raw state bytes and the externally read `current` generation for v1 migration.
+Package {
+    name: "state"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+}

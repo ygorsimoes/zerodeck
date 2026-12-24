@@ -1,6 +1,410 @@
-/// `zerodeck-install` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeck-install` entry point: parse, validate, delegate to `host`/`host_fs`, report.
 namespace installer
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeck-install (blood bootstrap)")
+fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    b.push_str(text.clone())
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+fn write_stderr(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn print_mapped_error(mapped: MappedError) needs { std.sys.Stdio } {
+    let code_display = if mapped.code.len() == 0u64 { "INSTALL_FAILED".clone() } else { mapped.code.clone() }
+    write_stderr("zerodeck-install: ${mapped.title} (${mapped.stage}, ${code_display})")
+    if mapped.detail.len() > 0u64 && mapped.detail != mapped.title {
+        write_stderr("  detail: ${mapped.detail}")
+    }
+    write_stderr("  next: ${mapped.next_step}")
+}
+
+struct Done {
+    pub report: Report,
+    pub report_to_stderr: bool,
+    pub record_file: bool,
+    pub operation: str,
+    pub stdout_text: Option<str>,
+    pub quiet: bool,
+    pub exit_code: u8,
+}
+
+struct Failed {
+    pub mapped: MappedError,
+    pub report: Report,
+    pub report_to_stderr: bool,
+    pub record_file: bool,
+    pub operation: str,
+}
+
+fn reject(detail: str) -> MappedError {
+    let lower = lower_case_copy(detail.clone())
+    if std.text.contains(lower.clone(), "cancelled") {
+        return MappedError {
+            stage: "confirmation".clone(),
+            code: "CANCELLED".clone(),
+            title: "Installation cancelled.".clone(),
+            detail: detail.clone(),
+            next_step: "No managed changes were made; rerun the command when ready.".clone(),
+        }
+    }
+    if std.text.contains(lower.clone(), "not enough free space") || std.text.contains(lower.clone(), "insufficient temporary space") {
+        return MappedError {
+            stage: "space".clone(),
+            code: "INSUFFICIENT_SPACE".clone(),
+            title: "Not enough free disk space to install safely.".clone(),
+            detail: detail.clone(),
+            next_step: "Free space on the target and temporary filesystems, then retry. Managed files were not changed.".clone(),
+        }
+    }
+    if std.text.contains(lower.clone(), "signature") || std.text.contains(lower.clone(), "metadata")
+        || std.text.contains(lower.clone(), "trust") || std.text.contains(lower.clone(), "plan expired")
+        || std.text.contains(lower.clone(), "sequence") || std.text.contains(lower.clone(), "clock")
+        || std.text.contains(lower.clone(), "invalid repository") || std.text.contains(lower.clone(), "https") {
+        return MappedError {
+            stage: "plan".clone(),
+            code: "PLAN_REJECTED".clone(),
+            title: "The signed installation plan was rejected or changed.".clone(),
+            detail: detail.clone(),
+            next_step: "Review the reported reason, verify network/clock/trust state, and rerun the installer.".clone(),
+        }
+    }
+    MappedError {
+        stage: "install".clone(),
+        code: "INSTALL_FAILED".clone(),
+        title: "Installation failed.".clone(),
+        detail: detail.clone(),
+        next_step: "Review the detail above, run `zerodeck doctor`, and retry or run `zerodeck repair`.".clone(),
+    }
+}
+
+fn lower_case_copy(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+// `std.text.lower` does not exist in Blood 0.0.22; keep the helper above explicit.
+fn reject_normalized(detail: str) -> MappedError {
+    reject(detail)
+}
+
+fn valid_url(url: str, allow_http: bool) -> bool {
+    if url.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..url.len() {
+        let c = url.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            return false
+        }
+    }
+    let is_https = std.text.starts_with(url.clone(), "https://")
+    let is_http = std.text.starts_with(url.clone(), "http://")
+    if !is_http && !is_https {
+        return false
+    }
+    if is_http && !allow_http {
+        return false
+    }
+    // Reject credentials, query and fragment like the Rust URL policy.
+    let after_scheme = if is_https { host.str_slice(url.clone(), 8u64, url.len()) } else { host.str_slice(url.clone(), 7u64, url.len()) }
+    if after_scheme.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..after_scheme.len() {
+        let c = after_scheme.byte(i)
+        if c == 64u8 || c == 63u8 || c == 35u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn canonical_channel(raw: str) -> Option<str> {
+    match raw {
+        "stable" | "beta" | "testing" => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+pub fn should_elevate(euid: u32, no_sudo: bool, check: bool, root_exists: bool) -> bool {
+    if no_sudo || euid == 0u32 {
+        return false
+    }
+    !check || root_exists
+}
+
+fn command_failure(
+    mapped: MappedError,
+    report: Report,
+    report_to_stderr: bool,
+    record_file: bool,
+    operation: str,
+) -> Failed {
+    Failed {
+        mapped: mapped.clone(),
+        report: report.clone(),
+        report_to_stderr,
+        record_file,
+        operation: operation.clone(),
+    }
+}
+
+fn install_fail(cli: InstallCli, operation: str, mapped: MappedError) -> Failed {
+    let r = Report.empty(.Failure)
+    r = r.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+    r.version = cli.version.clone()
+    command_failure(mapped, r, cli.report_to_stderr, !cli.check && current_euid() != 0u32, operation)
+}
+
+fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    let operation = if cli.pr is .Some(_) {
+        "preview"
+    } else if cli.force_reinstall {
+        "repair"
+    } else if cli.version is .Some(_) {
+        "pin".clone()
+    } else {
+        "install".clone()
+    };
+    if cli.version is .Some(_) && cli.pr is .Some(_) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("choose --version or --pr, not both".clone())))
+    }
+    if cli.full && cli.pr is .None {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--full requires --pr".clone())))
+    }
+    if canonical_channel(cli.channel.clone()) is .None {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid channel: ${cli.channel}".clone())))
+    }
+    if cli.pr is .Some(0u64) || (cli.pr is .Some(_) && cli.force_reinstall) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid preview request".clone())))
+    }
+    if !valid_url(cli.metadata_url.clone(), cli.allow_http) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid repository URL or HTTPS is required unless --allow-http is passed for a local test".clone())))
+    }
+    if !valid_url(cli.targets_url.clone(), cli.allow_http) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid repository URL or HTTPS required for assets".clone())))
+    }
+
+    let euid = current_euid();
+    let root_exists = try {
+        std.sys.Fs.exists(cli.root.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if should_elevate(euid, cli.no_sudo, cli.check, root_exists) {
+        return .Err(install_fail(cli.clone(), operation.clone(), MappedError {
+            stage: "authorization".clone(),
+            code: "AUTHORIZATION_FAILED".clone(),
+            title: "Elevated installation did not complete.".clone(),
+            detail: "sudo elevation is unavailable in this offline block; rerun as root or pass --no-sudo".clone(),
+            next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.".clone(),
+        }))
+    }
+
+    if !cli.yes {
+        if !std.sys.Stdio.is_tty(0i32) {
+            return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("rerun with --yes in a noninteractive environment".clone())))
+        }
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("cancelled".clone())))
+    }
+
+    // No network in this block: fail closed with a structured download-stage error.
+    .Err(install_fail(cli.clone(), operation.clone(), MappedError {
+        stage: "download".clone(),
+        code: "DOWNLOAD_NETWORK".clone(),
+        title: "Could not download a signed file.".clone(),
+        detail: "network installation is disabled in this block; use `zerodeck-install host` with local verified archives".clone(),
+        next_step: "Provide local archives to `zerodeck-install host` or use a build with network support.".clone(),
+    }))
+}
+
+fn current_euid() -> u32 {
+    match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 0u32,
+    }
+}
+
+fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    match run_host(cli.clone()) {
+        .Ok(outcome) => {
+            let report = Report.empty(if outcome.changed { .Success } else { .Noop })
+            report = report.with_stage("complete", .None)
+            report.version = .Some(outcome.version.clone())
+            report.build_id = .Some(outcome.build_id.clone())
+            report.generation = .Some(outcome.generation.clone())
+            report.warnings = outcome.warnings.clone()
+            let line = if cli.json {
+                json_host_outcome(outcome.clone())
+            } else {
+                "installed host transaction for ${outcome.generation} (changed=${outcome.changed})"
+            }
+            .Ok(Done {
+                report,
+                report_to_stderr: cli.report_to_stderr,
+                record_file: !cli.check && current_euid() != 0u32 && !cli.report_to_stderr,
+                operation: "install".clone(),
+                stdout_text: .Some(line),
+                quiet: false,
+                exit_code: EXIT_OK,
+            })
+        }
+        .Err(mapped) => {
+            let report = Report.empty(.Failure)
+            report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+            report.version = cli.expected_version.clone()
+            report.build_id = cli.expected_build_id.clone()
+            if host.is_valid_sha256(cli.generation_sha256.clone()) {
+                report.generation = .Some(cli.generation_sha256.clone())
+            }
+            .Err(command_failure(
+                mapped,
+                report,
+                cli.report_to_stderr,
+                !cli.check && current_euid() != 0u32,
+                "install".clone(),
+            ))
+        }
+    }
+}
+
+fn json_host_outcome(outcome: HostOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("generation")
+    w.str(outcome.generation)
+    w.key("version")
+    w.str(outcome.version)
+    w.key("build_id")
+    w.str(outcome.build_id)
+    w.key("changed")
+    w.bool(outcome.changed)
+    w.key("warnings")
+    w.begin_array()
+    for warning in outcome.warnings {
+        w.str(warning)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish().clone()
+}
+
+fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) -> Result<Done, Failed> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let mapped = MappedError {
+        stage: "plan".clone(),
+        code: "PLAN_REJECTED".clone(),
+        title: "The signed installation plan was rejected or changed.".clone(),
+        detail: "${subcommand} requires signature/network verification, which is unavailable in this block".clone(),
+        next_step: "Use `zerodeck-install host` with local verified archives in this block.".clone(),
+    };
+    let report = Report.empty(.Failure)
+    report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+    .Err(command_failure(
+        mapped,
+        report,
+        report_to_stderr,
+        !json && current_euid() != 0u32,
+        subcommand,
+    ))
+}
+
+pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    match parsed {
+        .Host(cli) => run_host_done(cli),
+        .Install(cli) => run_install(cli),
+        .Verify(cli) => run_offline_unsupported("verify".clone(), cli.json, cli.report_to_stderr),
+        .Plan(cli) => run_offline_unsupported("plan".clone(), cli.json, cli.report_to_stderr),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    match parse(args) {
+        .Err(err) => {
+            match err.kind {
+                .Help => {
+                    write_stdout(err.message.clone())
+                    std.sys.Process.exit(EXIT_OK)
+                }
+                _ => {
+                    write_stderr("error: ${err.message}")
+                    write_stderr("${err.usage}")
+                    std.sys.Process.exit(EXIT_USAGE)
+                }
+            }
+        }
+        .Ok(parsed) => {
+            let start_ns = std.time.wall_ns()
+            match execute(parsed) {
+                .Ok(done) => {
+                    let elapsed_ms = elapsed_ms_since(start_ns)
+                    if done.report_to_stderr {
+                        emit_child_report(done.report.clone())
+                    } else if done.record_file {
+                        match record_report(done.operation.clone(), done.report.clone(), elapsed_ms) {
+                            .Ok(path) => {
+                                if !done.quiet {
+                                    write_stderr("Installation report: ${path}")
+                                }
+                            }
+                            .Err(err) => write_stderr("Could not save installation report: ${host_fs.HostFsError.message(err)}"),
+                        }
+                    }
+                    match done.stdout_text {
+                        .Some(text) => write_stdout(text),
+                        .None => {}
+                    }
+                    std.sys.Process.exit(done.exit_code)
+                }
+                .Err(failed) => {
+                    let elapsed_ms = elapsed_ms_since(start_ns)
+                    if failed.report_to_stderr {
+                        emit_child_report(failed.report.clone())
+                    } else if failed.record_file {
+                        match record_report(failed.operation.clone(), failed.report.clone(), elapsed_ms) {
+                            .Ok(path) => {
+                                let _ = path
+                            }
+                            .Err(err) => write_stderr("Could not save installation report: ${host_fs.HostFsError.message(err)}"),
+                        }
+                    }
+                    print_mapped_error(failed.mapped)
+                    std.sys.Process.exit(EXIT_ERROR)
+                }
+            }
+        }
+    }
+}
+
+fn elapsed_ms_since(start_ns: i64) -> u64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if now <= start_ns || start_ns < 0i64 {
+        return 0u64
+    }
+    ((now - start_ns) / 1_000_000i64).to_u64()
 }

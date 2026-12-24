@@ -1,0 +1,1253 @@
+/// Offline host installer flow: local archive pair → pure `host` validation → `host_fs` apply.
+namespace installer
+
+@derive(Eq)
+pub struct MappedError {
+    pub stage: str,
+    pub code: str,
+    pub title: str,
+    pub detail: str,
+    pub next_step: str,
+}
+
+@derive(Eq)
+pub struct HostOutcome {
+    pub generation: str,
+    pub version: str,
+    pub build_id: str,
+    pub changed: bool,
+    pub warnings: Vec<str>,
+}
+
+@derive(Eq)
+pub struct ArchiveScan {
+    pub entry_count: u64,
+    pub max_depth: u64,
+    pub max_entry_bytes: u64,
+    pub extracted_bytes: u64,
+}
+
+const FREE_SPACE_FACT_BYTES: u64 = 1024u64 * 1024u64 * 1024u64 * 1024u64
+const MAX_ARCHIVE_SCAN_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
+    let res = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    .Some(res)
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..digest.len {
+        let b = digest[i]
+        let hi = (b >> 4u8) & 15u8
+        let lo = b & 15u8
+        out.push_byte(std.enc.hex_digit_lower(hi.to_u64()))
+        out.push_byte(std.enc.hex_digit_lower(lo.to_u64()))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn safe_relative(path: str) -> Option<str> {
+    let trimmed = host.trim_trailing_slashes(path)
+    if trimmed.len() == 0u64 || std.text.starts_with(trimmed.clone(), "/") {
+        return .None
+    }
+    for part in std.text.split(trimmed.clone(), "/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return .None
+        }
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b == 0u8 || b == 92u8 {
+                return .None
+            }
+        }
+    }
+    .Some(trimmed)
+}
+
+fn path_depth(path: str) -> u64 {
+    let trimmed = host.trim_trailing_slashes(path)
+    let depth = 1u64
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            depth = depth + 1u64
+        }
+    }
+    depth
+}
+
+/// Extracts a TAR (optionally gzip-compressed) archive into `destination` with safe relative
+/// paths and returns the scan facts used by the pure host machine.
+pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, host_fs.HostFsError> needs { std.sys.Fs } {
+    let st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err(.OriginMissing { path: archive.clone() }),
+        .Err(err) => return .Err(err.clone()),
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: archive.clone() })
+    }
+    if !(st.kind is .File) {
+        return .Err(.NotRegular { path: archive.clone() })
+    }
+    if st.len > MAX_ARCHIVE_SCAN_BYTES {
+        return .Err(.InvalidSource { path: archive.clone(), detail: "archive exceeds size limit" })
+    }
+    let reader_res: Result<archives.TarReader, host_fs.HostFsError> = try {
+        let r = archives.TarReader.open(archive.clone())?
+        .Ok(r)
+    } catch {
+        _ => .Err(.InvalidSource { path: archive.clone(), detail: "not a valid TAR/gzip archive" }),
+    }
+    let reader = match move reader_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.clone()),
+    }
+    defer archives.TarReader.close(move reader)
+
+    match host_fs.create_dir_mode(destination.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+
+    let scan = ArchiveScan {
+        entry_count: 0u64,
+        max_depth: 0u64,
+        max_entry_bytes: 0u64,
+        extracted_bytes: 0u64,
+    }
+    loop {
+        let next_res: Result<Option<archives.TarEntry>, host_fs.HostFsError> = try {
+            let n = reader.next_entry()?
+            .Ok(n)
+        } catch {
+            _ => .Err(.InvalidSource { path: archive.clone(), detail: "unsafe or malformed archive entry" }),
+        }
+        let next = match move next_res {
+            .Ok(n) => n,
+            .Err(err) => return .Err(err.clone()),
+        }
+        let .Some(entry) = next else {
+            break
+        }
+        let .Some(rel) = safe_relative(entry.path.clone()) else {
+            return .Err(.InvalidSource { path: entry.path.clone(), detail: "unsafe archive path" })
+        }
+        let dest_path = host.path_join(destination.clone(), rel.clone())
+        let depth = path_depth(rel.clone())
+        scan.entry_count = scan.entry_count + 1u64
+        if depth > scan.max_depth {
+            scan.max_depth = depth
+        }
+        if entry.size > scan.max_entry_bytes {
+            scan.max_entry_bytes = entry.size
+        }
+        let mode = if (entry.mode & 0o777u32) == 0u32 { 0o644u32 } else { entry.mode & 0o777u32 }
+        match entry.kind {
+            .Directory => {
+                match host_fs.create_dir_mode(dest_path.clone(), if (entry.mode & 0o777u32) == 0u32 { 0o755u32 } else { mode }) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+            .File => {
+                let parent = host.path_parent(dest_path.clone())
+                if parent != "." && parent != host.path_parent(parent.clone()) {
+                    match host_fs.create_dir_mode(parent.clone(), 0o755u32) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                }
+                let content = std.bytes.Bytes.new()
+                loop {
+                    let part = Vec.new<u8>()
+                    let chunk_res: Result<Option<u64>, host_fs.HostFsError> = try {
+                        let n = reader.next_data(mut part, 65536u64)?
+                        .Ok(n)
+                    } catch {
+                        _ => .Err(.InvalidSource { path: archive.clone(), detail: "truncated archive entry" }),
+                    }
+                    let chunk = match move chunk_res {
+                        .Ok(c) => c,
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                    match chunk {
+                        .Some(_) => content.push_bytes(part.view_of()),
+                        .None => break,
+                    }
+                }
+                scan.extracted_bytes = scan.extracted_bytes + content.len()
+                let wrote = host_fs.write_file_durable(
+                    dest_path.clone(),
+                    content.view_of(),
+                    mode,
+                    false,
+                )
+                match move wrote {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+        }
+    }
+    .Ok(scan)
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(path)
+    match move observed {
+        .Ok(.Some(st)) => st.kind is .Dir,
+        _ => false,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(path)
+    match move observed {
+        .Ok(.Some(st)) => st.kind is .File,
+        _ => false,
+    }
+}
+
+fn read_release_identity(directory: str) -> Result<host.ReleaseIdentity, host_fs.HostFsError> needs { std.sys.Fs } {
+    let path = host.path_join(directory.clone(), "release.json")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, true)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidSource { path: path.clone(), detail: "malformed release.json" }),
+    }
+    let version = match value.get_view("version") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no version string" }),
+        },
+        .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no version" }),
+    }
+    let build_id = match value.get_view("build_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no build_id string" }),
+        },
+        .None => return .Err(.InvalidSource { path: path.clone(), detail: "release.json has no build_id" }),
+    }
+    if host.parse_semver(version.clone()) is .None {
+        return .Err(.InvalidSource { path: path.clone(), detail: "release.json has an invalid version" })
+    }
+    if build_id.trim().len() == 0u64 || host.has_control_char(build_id.clone()) {
+        return .Err(.InvalidSource { path: path.clone(), detail: "release.json has an empty build_id" })
+    }
+    .Ok(host.ReleaseIdentity { version, build_id })
+}
+
+fn units_list() -> Vec<str> {
+    let out = Vec.with_capacity<str>(6u64)
+    out.push("zerodeck.service")
+    out.push("zerodeck-apply.service")
+    out.push("zerodeck-admin.service")
+    out.push("zerodeck-recovery.service")
+    out.push("zerodeck-check.service")
+    out.push("zerodeck-check.timer")
+    out
+}
+
+fn sha256_file(path: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), MAX_ARCHIVE_SCAN_BYTES, true)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(sha256_hex(bytes.view_of()))
+}
+
+struct ArchiveLayout {
+    root: str,
+    wrapper: str,
+    single_wrapper: bool,
+    identity: host.ReleaseIdentity,
+    scan: ArchiveScan,
+    archive_path: str,
+    archive_bytes: u64,
+    sha256_actual: str,
+    flags: ArchiveFlags,
+}
+
+struct ArchiveFlags {
+    has_trusted_root: bool,
+    has_required_bins: bool,
+    has_units: bool,
+}
+
+fn inspect_manual(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+    let extracted = host.path_join(work.clone(), "manual")
+    let scan = match extract_archive(archive.clone(), extracted.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let entries = try {
+        std.sys.Fs.list(extracted.clone())?
+    } catch {
+        e => return .Err(host_fs.io_error(extracted.clone(), e)),
+    }
+    let single_wrapper = entries.len() == 1u64 && is_dir(host.path_join(extracted.clone(), entries[0u64].name.clone()))
+    let wrapper = if single_wrapper {
+        host.path_join(extracted.clone(), entries[0u64].name.clone())
+    } else {
+        extracted.clone()
+    }
+    let identity = match read_release_identity(wrapper.clone()) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let has_trusted_root = is_file(host.path_join(wrapper.clone(), "trusted-root.json"))
+    let has_required_bins = is_file(host.path_join(wrapper.clone(), "bin/zerodeckctl"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck-install"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"))
+        && is_file(host.path_join(wrapper.clone(), "bin/zerodeck"))
+    let has_units = is_dir(host.path_join(wrapper.clone(), "systemd"))
+    let archive_st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(.OriginMissing { path: archive.clone() }),
+    }
+    .Ok(ArchiveLayout {
+        root: extracted,
+        wrapper,
+        single_wrapper,
+        identity,
+        scan,
+        archive_path: archive.clone(),
+        archive_bytes: archive_st.len,
+        sha256_actual: "",
+        flags: ArchiveFlags { has_trusted_root, has_required_bins, has_units },
+    })
+}
+
+fn inspect_managed(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+    let extracted = host.path_join(work.clone(), "managed")
+    let scan = match extract_archive(archive.clone(), extracted.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let identity = match read_release_identity(extracted.clone()) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let archive_st = match host_fs.lstat_optional(archive.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(.OriginMissing { path: archive.clone() }),
+    }
+    .Ok(ArchiveLayout {
+        root: extracted.clone(),
+        wrapper: extracted,
+        single_wrapper: false,
+        identity,
+        scan,
+        archive_path: archive.clone(),
+        archive_bytes: archive_st.len,
+        sha256_actual: "",
+        flags: ArchiveFlags { has_trusted_root: false, has_required_bins: false, has_units: false },
+    })
+}
+
+fn archive_fact(layout: ArchiveLayout, expected_sha: str, actual: str, is_manual: bool) -> host.ArchiveFact {
+    host.ArchiveFact {
+        path: layout.archive_path.clone(),
+        is_symlink: false,
+        archive_bytes: layout.archive_bytes,
+        extracted_bytes: layout.scan.extracted_bytes,
+        sha256_actual: actual.clone(),
+        sha256_expected: expected_sha.clone(),
+        identity: .Some(layout.identity.clone()),
+        has_trusted_root: layout.flags.has_trusted_root,
+        has_required_bins: layout.flags.has_required_bins,
+        has_units: layout.flags.has_units,
+        has_unsafe_entry: false,
+        has_duplicate_entry: false,
+        single_wrapper_dir: layout.single_wrapper,
+        entry_count: layout.scan.entry_count,
+        max_depth: layout.scan.max_depth,
+        max_entry_bytes: layout.scan.max_entry_bytes,
+    }
+}
+
+fn read_current_generation(root: str) -> Option<str> needs { std.sys.Fs } {
+    let path = host.path_join(root.clone(), "current")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 256u64, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim().clone()
+    if host.is_valid_sha256(trimmed.clone()) {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}
+
+fn json_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+struct StateFacts {
+    confirmed_generation: Option<str>,
+    rollback_target: Option<str>,
+    has_pending_activation: bool,
+}
+
+fn read_state_facts(root: str) -> StateFacts needs { std.sys.Fs } {
+    let path = host.path_join(root.clone(), "state/update.json")
+    let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return StateFacts { confirmed_generation: .None, rollback_target: .None, has_pending_activation: false },
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return StateFacts { confirmed_generation: .None, rollback_target: .None, has_pending_activation: false },
+    }
+    let confirmed: Option<str> = match value.get_view("confirmed") {
+        .Some(c) => match c.get_view("generation") {
+            .Some(g) => match g.as_str() {
+                .Some(s) => {
+                    let t = s.trim().clone()
+                    if host.is_valid_sha256(t.clone()) { .Some(t) } else { .None }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let rollback: Option<str> = match value.get_view("rollback_target") {
+        .Some(r) => match r.as_str() {
+            .Some(s) => {
+                let t = s.trim().clone()
+                if host.is_valid_sha256(t.clone()) { .Some(t) } else { .None }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let pending = match value.get_view("pending") {
+        .Some(p) => !p.is_null(),
+        .None => false,
+    }
+    StateFacts {
+        confirmed_generation: confirmed,
+        rollback_target: rollback,
+        has_pending_activation: pending,
+    }
+}
+
+fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
+    let parsed = host_fs.read_journal(root.clone())
+    match move parsed {
+        .Ok(.Some(j)) => {
+            let marker_res = host_fs.read_marker(root.clone())
+            let marker = match move marker_res {
+                .Ok(m) => m,
+                .Err(_) => return (false, true),
+            }
+            match journal.decide(journal.State { journal: j, marker }) {
+                // A committed leftover is cleaned by the next `begin_journal`, exactly like
+                // Rust `RecoveryJournal::begin`; only an uncommitted/ambiguous journal blocks.
+                .CleanupOnly => (false, false),
+                .RestoreBackups => (false, true),
+                .Nothing => (false, true),
+            }
+        }
+        .Ok(.None) => (false, false),
+        .Err(_) => (false, true),
+    }
+}
+
+fn disk_state(
+    cli: HostCli,
+    managed_identity: host.ReleaseIdentity,
+    wrapper: str,
+    managed_root: str,
+    destination: str,
+    journal_paths: Vec<str>,
+) -> host.DiskState needs { std.sys.Fs } {
+    let root_exists = is_dir(cli.root.clone())
+    let current_generation = read_current_generation(cli.root.clone())
+    let state = read_state_facts(cli.root.clone())
+    let (has_committed, has_active) = journal_flags(cli.root.clone())
+    let destination_exists = match host_fs.lstat_optional(destination.clone()) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    let destination_is_dir = is_dir(destination.clone())
+    let destination_is_symlink = match host_fs.lstat_optional(destination.clone()) {
+        .Ok(.Some(st)) => st.kind is .Symlink,
+        _ => false,
+    }
+    let destination_identity: Option<host.ReleaseIdentity> = if destination_is_dir {
+        match read_release_identity(destination.clone()) {
+            .Ok(id) => .Some(id),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let destination_integrity_ok = match destination_identity.clone() {
+        .Some(dest_id) => dest_id == managed_identity
+            && destination_is_dir
+            && is_file(host.path_join(destination.clone(), "bin/zerodeckd"))
+            && is_dir(host.path_join(destination.clone(), "python"))
+            && is_dir(host.path_join(destination.clone(), "frontend")),
+        .None => false,
+    }
+    let managed_bytes = match host_fs.tree_bytes(managed_root.clone()) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let manual_bytes = match host_fs.tree_bytes(wrapper.clone()) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let existing_bytes = if destination_exists {
+        match host_fs.tree_bytes(destination.clone()) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let journal_bytes = 0u64
+    for p in journal_paths {
+        match host_fs.tree_bytes(p) {
+            .Ok(n) => journal_bytes = journal_bytes + n,
+            .Err(_) => {}
+        }
+    }
+    let previous_valid = match current_generation.clone() {
+        .Some(id) => {
+            let dir = host.path_join(host.path_join(cli.root.clone(), "generations"), id)
+            is_dir(dir.clone()) && read_release_identity(dir) is .Ok(_)
+        }
+        .None => true,
+    }
+    host.DiskState {
+        root_exists,
+        root_free_bytes: FREE_SPACE_FACT_BYTES,
+        has_current: current_generation is .Some(_),
+        has_controller_bin: is_file(host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")),
+        destination_exists,
+        destination_is_dir,
+        destination_is_symlink,
+        destination_identity,
+        destination_integrity_ok,
+        managed_bytes,
+        existing_bytes,
+        manual_bytes,
+        journal_existing_bytes: journal_bytes,
+        has_pending_activation: state.has_pending_activation,
+        has_pending_apply_request: is_file(host.path_join(cli.root.clone(), "state/apply.json")),
+        has_committed_journal: has_committed,
+        has_active_mutating_journal: has_active,
+        current_generation,
+        confirmed_generation: state.confirmed_generation,
+        rollback_target: state.rollback_target,
+        previous_generation_valid: previous_valid,
+    }
+}
+
+fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsError> needs { std.sys.Process } {
+    let active = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let enabled = match host_fs.is_enabled(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let recovery = match host_fs.is_enabled(systemctl.clone(), "zerodeck-recovery.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let timer = match host_fs.is_enabled(systemctl.clone(), "zerodeck-check.timer".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(host.ServiceState {
+        zerodeck_active: active,
+        zerodeck_enabled: enabled,
+        recovery_enabled: recovery,
+        check_timer_enabled: timer,
+    })
+}
+
+fn inactive_service() -> host.ServiceState {
+    host.ServiceState {
+        zerodeck_active: false,
+        zerodeck_enabled: false,
+        recovery_enabled: false,
+        check_timer_enabled: false,
+    }
+}
+
+struct TreeEntry {
+    source: str,
+    destination: str,
+    is_dir: bool,
+    mode: u32,
+}
+
+fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
+    out.push(TreeEntry { source: source.clone(), destination: destination.clone(), is_dir: true, mode: 0o755u32 })
+    let entries = try {
+        std.sys.Fs.list(source.clone())?
+    } catch {
+        e => return .Err(host_fs.io_error(source.clone(), e)),
+    }
+    for entry in entries {
+        let src = host.path_join(source.clone(), entry.name.clone())
+        let dst = host.path_join(destination.clone(), entry.name.clone())
+        let observed = host_fs.lstat_optional(src.clone())
+        let st = match move observed {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => return .Err(.OriginMissing { path: src.clone() }),
+            .Err(err) => return .Err(err.clone()),
+        }
+        if st.kind is .Symlink {
+            return .Err(.SymlinkRefused { path: src.clone() })
+        }
+        if st.kind is .Dir {
+            let res = scan_tree(src.clone(), dst.clone(), mut out)
+            match move res {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        } else if st.kind is .File {
+            let mode = st.mode.to_u32() & 0o777u32
+            let effective = if mode == 0u32 { 0o644u32 } else { mode }
+            out.push(TreeEntry { source: src.clone(), destination: dst.clone(), is_dir: false, mode: effective })
+        } else {
+            return .Err(.NotRegular { path: src.clone() })
+        }
+    }
+    .Ok(())
+}
+
+fn update_env_content() -> Result<Vec<u8>, host_fs.HostFsError> needs { std.sys.Env } {
+    let metadata = match std.sys.Env.var("ZERODECK_UPDATE_METADATA_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_METADATA_URL.clone(),
+    }
+    let targets = match std.sys.Env.var("ZERODECK_UPDATE_TARGETS_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_TARGETS_URL.clone(),
+    }
+    let text = ""
+    std.text.push(mut text, "ZERODECK_UPDATE_METADATA_URL=${metadata}\n")
+    std.text.push(mut text, "ZERODECK_UPDATE_TARGETS_URL=${targets}\n")
+    std.text.push(mut text, "ZERODECK_UPDATE_TRUSTED_ROOT=${DEFAULT_CONFIG_DIR}/trusted-root.json\n")
+    .Ok(std.bytes.of_str(text))
+}
+
+fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
+    let text = ""
+    std.text.push(mut text, "${root}/**\n")
+    for unit in units_list() {
+        std.text.push(mut text, "${systemd_dir}/${unit}\n")
+    }
+    std.text.push(mut text, "${systemd_dir}/multi-user.target.wants/zerodeck.service\n")
+    std.text.push(mut text, "${systemd_dir}/multi-user.target.wants/zerodeck-recovery.service\n")
+    std.text.push(mut text, "${systemd_dir}/timers.target.wants/zerodeck-check.timer\n")
+    std.text.push(mut text, "${config_dir}/**\n")
+    let polkit = host.path_join(host.path_join(host.path_parent(config_dir.clone()), "polkit-1/actions"), "com.zerodeck.admin.policy")
+    std.text.push(mut text, "${polkit}\n")
+    std.bytes.of_str(text)
+}
+
+fn state_content(generation: str, version: str, build_id: str) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(2u64)
+    w.key("confirmed")
+    w.begin_object()
+    w.key("generation")
+    w.str(generation)
+    w.key("selection")
+    w.str("unknown")
+    w.key("data_schema")
+    w.u64(1u64)
+    w.end_object()
+    w.key("rollback_target")
+    w.null()
+    w.key("quarantined")
+    w.begin_array()
+    w.end_array()
+    w.key("pending")
+    w.null()
+    w.key("last_result")
+    w.str("installed ${version} (${build_id})")
+    w.key("last_error")
+    w.null()
+    w.end_object()
+    std.bytes.of_str(w.finish())
+}
+
+fn build_plan(
+    cli: HostCli,
+    wrapper: str,
+    managed_root: str,
+    generation_id: str,
+    version: str,
+    build_id: str,
+    destination: str,
+    destination_existed: bool,
+    journal_paths: Vec<str>,
+    transaction_id: std.Uuid,
+    now_secs: u64,
+) -> Result<host_fs.InstallPlan, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let plan = host_fs.InstallPlan.new(cli.root.clone(), transaction_id, true)
+    plan.add_dir(cli.root.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "generations"), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "bin"), 0o755u32)
+    plan.add_dir(host.path_join(cli.root.clone(), "state"), 0o755u32)
+    plan.add_dir(cli.controller_root.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.controller_root.clone(), "bin"), 0o755u32)
+    plan.add_dir(cli.systemd_dir.clone(), 0o755u32)
+    plan.add_dir(cli.config_dir.clone(), 0o755u32)
+    plan.add_dir(cli.keep_list_dir.clone(), 0o755u32)
+    plan.add_dir(cli.data_dir.clone(), 0o755u32)
+    plan.add_dir(host.path_join(cli.data_dir.clone(), "plugins"), 0o755u32)
+
+    // Controller binaries and units from the manual wrapper.
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeckctl"), host.path_join(cli.controller_root.clone(), "bin/zerodeckctl"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck-install"), host.path_join(cli.controller_root.clone(), "bin/zerodeck-install"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"), host.path_join(cli.controller_root.clone(), "bin/zerodeck-recover"), 0o755u32, false)
+    plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck"), host.path_join(cli.controller_root.clone(), "bin/zerodeck"), 0o755u32, false)
+    for unit in units_list() {
+        let src = host.path_join(host.path_join(wrapper.clone(), "systemd"), unit.clone())
+        let dst = host.path_join(cli.systemd_dir.clone(), unit.clone())
+        plan.add_file(src, dst, 0o644u32, false)
+    }
+    let authorizer = host.path_join(wrapper.clone(), "polkit/zerodeck-authorize")
+    if is_file(authorizer.clone()) {
+        plan.add_file(authorizer, host.path_join(cli.controller_root.clone(), "bin/zerodeck-authorize"), 0o755u32, false)
+    }
+    let polkit_src = host.path_join(wrapper.clone(), "polkit/com.zerodeck.admin.policy")
+    if is_file(polkit_src.clone()) {
+        let actions = host.path_join(host.path_parent(cli.config_dir.clone()), "polkit-1/actions")
+        plan.add_dir(actions.clone(), 0o755u32)
+        plan.add_file(polkit_src, host.path_join(actions, "com.zerodeck.admin.policy"), 0o644u32, false)
+    }
+    plan.add_file(host.path_join(wrapper.clone(), "trusted-root.json"), host.path_join(cli.config_dir.clone(), "trusted-root.json"), 0o644u32, false)
+    let preview_root = host.path_join(wrapper.clone(), "preview-root.json")
+    if is_file(preview_root.clone()) {
+        plan.add_file(preview_root, host.path_join(cli.config_dir.clone(), "preview-root.json"), 0o600u32, true)
+    }
+
+    // Managed generation tree.
+    let entries = Vec.new<TreeEntry>()
+    match scan_tree(managed_root.clone(), destination.clone(), mut entries) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    for item in entries {
+        if item.is_dir {
+            plan.add_dir(item.destination.clone(), item.mode)
+        } else {
+            plan.add_file(item.source.clone(), item.destination.clone(), item.mode, false)
+        }
+    }
+
+    // Config and state files (secrets use 0600).
+    let update_env = match update_env_content() {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    plan.add_content(host.path_join(cli.config_dir.clone(), "update.env"), update_env, 0o644u32, false)
+    plan.add_content(
+        host.path_join(cli.keep_list_dir.clone(), "zerodeck.conf"),
+        keep_list_content(cli.root.clone(), cli.systemd_dir.clone(), cli.config_dir.clone()),
+        0o644u32,
+        false,
+    )
+    plan.add_content(host.path_join(cli.root.clone(), "current"), std.bytes.of_str("${generation_id}\n"), 0o644u32, false)
+    plan.add_content(
+        host.path_join(cli.root.clone(), "state/update.json"),
+        state_content(generation_id.clone(), version.clone(), build_id.clone()),
+        0o600u32,
+        true,
+    )
+    let boot_res = host_fs.read_boot_id()
+    match move boot_res {
+        .Ok(.Some(boot_id)) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("schema")
+            w.u64(1u64)
+            w.key("boot_id")
+            w.str(boot_id)
+            w.end_object()
+            plan.add_content(
+                host.path_join(cli.root.clone(), "state/boot-recovery.json"),
+                std.bytes.of_str(w.finish()),
+                0o600u32,
+                true,
+            )
+        }
+        _ => {}
+    }
+
+    // Public command alias when controller_root differs from root.
+    let link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl")
+    let controller = host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")
+    if link != controller {
+        plan.add_link(link, controller)
+    }
+
+    for p in journal_paths {
+        plan.journal_path(p)
+    }
+    if !destination_existed {
+        plan.journal_path(destination)
+    }
+    .Ok(plan)
+}
+
+fn idempotent_same(
+    cli: HostCli,
+    managed_identity: host.ReleaseIdentity,
+    generation_id: str,
+    destination_existed: bool,
+    destination_integrity_ok: bool,
+    current_generation: Option<str>,
+    confirmed_generation: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if !destination_existed || !destination_integrity_ok {
+        return false
+    }
+    if !is_file(host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")) {
+        return false
+    }
+    let current_ok = match current_generation {
+        .Some(c) => c == generation_id,
+        .None => false,
+    }
+    let confirmed_ok = match confirmed_generation {
+        .Some(c) => c == generation_id,
+        .None => false,
+    }
+    current_ok && confirmed_ok && managed_identity.build_id.len() > 0u64
+}
+
+pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    // Privilege fails closed before any filesystem mutation.
+    let privileged = host_fs.require_root(true)
+    match move privileged {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+
+    // 1. Preflight source archives and extract them into a private work directory.
+    let temp_base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            if std.text.starts_with(v.clone(), "/") { v } else { "/tmp".clone() }
+        }
+        .None => "/tmp".clone(),
+    }
+    let work_uuid = new_uuid()
+    let work_id = match work_uuid {
+        .Some(u) => u.text(),
+        .None => return .Err(map_fs_error(.Io { path: temp_base.clone(), detail: "cannot generate work id" })),
+    }
+    let work = host.path_join(temp_base.clone(), "zerodeck-install-${work_id}")
+    match host_fs.create_dir_mode(work.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    defer {
+        let _ = try {
+            std.sys.Fs.remove_tree(work.clone())?
+            0u64
+        } catch {
+            _ => 0u64,
+        }
+    }
+
+    let manual_actual = match sha256_file(cli.package.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let managed_actual = match sha256_file(cli.generation.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+
+    let manual_layout = match inspect_manual(work.clone(), cli.package.clone()) {
+        .Ok(l) => l,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let managed_layout = match inspect_managed(work.clone(), cli.generation.clone()) {
+        .Ok(l) => l,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let manual_identity = manual_layout.identity.clone();
+    let managed_identity = managed_layout.identity.clone();
+
+    // Managed archive must contain the generation layout markers.
+    for required in ["bin/zerodeckd", "release.json"] {
+        if !is_file(host.path_join(managed_layout.root.clone(), required.clone())) {
+            return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required.clone()) }))
+        }
+    }
+    for required_dir in ["python", "frontend"] {
+        if !is_dir(host.path_join(managed_layout.root.clone(), required_dir.clone())) {
+            return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required_dir.clone()) }))
+        }
+    }
+
+    let generation_id = cli.generation_sha256.clone()
+    if !host.is_valid_sha256(generation_id.clone()) {
+        return .Err(map_refusal(.InvalidGenerationId))
+    }
+    let destination = host.path_join(host.path_join(cli.root.clone(), "generations"), generation_id.clone())
+    let destination_existed = is_dir(destination.clone())
+    let journal_paths = host.journal_paths_for(
+        cli.root.clone(),
+        cli.controller_root.clone(),
+        cli.systemd_dir.clone(),
+        cli.config_dir.clone(),
+        cli.keep_list_dir.clone(),
+        destination.clone(),
+        destination_existed,
+    )
+    let work_st = match host_fs.lstat_optional(work.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(map_fs_error(.Io { path: work.clone(), detail: "work dir disappeared" })),
+    }
+    let work_dir = host.WorkDirFact {
+        path: work.clone(),
+        mode: work_st.mode.to_u32() & 0o777u32,
+        is_symlink: work_st.kind is .Symlink,
+        owner_uid: match std.os.current_euid() { .Some(uid) => uid, .None => 0u32 },
+        free_bytes: FREE_SPACE_FACT_BYTES,
+    }
+    let disk = disk_state(
+        cli.clone(),
+        managed_identity.clone(),
+        manual_layout.wrapper.clone(),
+        managed_layout.root.clone(),
+        destination.clone(),
+        journal_paths.clone(),
+    )
+    let manual_fact = archive_fact(manual_layout.clone(), cli.sha256.clone(), manual_actual, true)
+    let managed_fact = archive_fact(managed_layout.clone(), cli.generation_sha256.clone(), managed_actual, false)
+    let now_ns = host_fs.now_ns()
+
+    let service_before = if cli.check {
+        inactive_service()
+    } else {
+        match capture_service(cli.systemctl.clone()) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+    }
+
+    // Pair/digest/expectation checks run before the idempotent shortcut so a changed manual
+    // archive or a drifted expected identity can never be hidden by an existing install.
+    match host.verify_identities(
+        manual_identity.clone(),
+        managed_identity.clone(),
+        cli.expected_version.clone(),
+        cli.expected_build_id.clone(),
+    ) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+    if !host.sha256_matches_ci(manual_actual.clone(), cli.sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "manual".clone() }))
+    }
+    if !host.sha256_matches_ci(managed_actual.clone(), cli.generation_sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "managed".clone() }))
+    }
+    // Validate the archive facts (wrapper/trusted-root/bins/units/limits) before any shortcut.
+    match host.validate_archive("manual".clone(), manual_fact.clone(), true) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+    match host.validate_archive("managed".clone(), managed_fact.clone(), false) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+
+    // Idempotent repeat: exact same generation already current and confirmed.
+    if !cli.check && idempotent_same(
+        cli.clone(),
+        managed_identity.clone(),
+        generation_id.clone(),
+        disk.destination_exists,
+        disk.destination_integrity_ok,
+        disk.current_generation.clone(),
+        disk.confirmed_generation.clone(),
+    ) {
+        return .Ok(HostOutcome {
+            generation: generation_id,
+            version: managed_identity.version,
+            build_id: managed_identity.build_id,
+            changed: false,
+            warnings: Vec.new<str>(),
+        })
+    }
+
+    let req = host.HostInstallRequest {
+        manual: manual_fact.clone(),
+        managed: managed_fact.clone(),
+        work_dir,
+        expected_version: cli.expected_version.clone(),
+        expected_build_id: cli.expected_build_id.clone(),
+        expected_generation: .None,
+        generation_id: generation_id.clone(),
+        convert: cli.convert_existing_zerodeck,
+        check_only: cli.check,
+        replace: false,
+        start_service: cli.start,
+        disk: disk.clone(),
+        service_before: service_before.clone(),
+        now_ns,
+    }
+    let validated = host.validate_host_install(req)
+    match move validated {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+
+    if cli.check {
+        return .Ok(HostOutcome {
+            generation: generation_id,
+            version: managed_identity.version,
+            build_id: managed_identity.build_id,
+            changed: false,
+            warnings: Vec.new<str>(),
+        })
+    }
+
+    let txn_opt = new_uuid()
+    let transaction_id = match txn_opt {
+        .Some(u) => u,
+        .None => return .Err(map_fs_error(.Io { path: cli.root.clone(), detail: "cannot generate transaction id" })),
+    }
+    let plan = match build_plan(
+        cli.clone(),
+        manual_layout.wrapper.clone(),
+        managed_layout.root.clone(),
+        generation_id.clone(),
+        managed_identity.version.clone(),
+        managed_identity.build_id.clone(),
+        destination.clone(),
+        disk.destination_exists,
+        journal_paths,
+        transaction_id,
+        host_fs.now_secs(),
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let applied = host_fs.apply_install_plan(plan, host_fs.now_secs())
+    match move applied {
+        .Ok(_) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+
+    // 2. Reload systemd, enable units, and optionally start/verify the service.
+    match host_fs.daemon_reload(cli.systemctl.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let enable_units = Vec.with_capacity<str>(2u64)
+    enable_units.push("zerodeck-recovery.service")
+    enable_units.push("zerodeck.service")
+    match host_fs.enable(cli.systemctl.clone(), enable_units) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    if cli.start {
+        match host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+        let state_res = host_fs.query_state(cli.systemctl.clone(), "zerodeck.service".clone())
+        let state = match move state_res {
+            .Ok(s) => s,
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+        if !state.active || state.main_pid == 0u32 {
+            return .Err(map_activation_failure("daemon unit did not become active with a main PID"))
+        }
+    }
+
+    .Ok(HostOutcome {
+        generation: generation_id,
+        version: managed_identity.version,
+        build_id: managed_identity.build_id,
+        changed: true,
+        warnings: Vec.new<str>(),
+    })
+}
+
+fn map_activation_failure(detail: str) -> MappedError {
+    MappedError {
+        stage: "daemon_readiness".clone(),
+        code: "DAEMON_READINESS_FAILED".clone(),
+        title: "The daemon did not become ready with the expected build.".clone(),
+        detail: detail.clone(),
+        next_step: "Inspect `zerodeck logs` or `zerodeck doctor`, then retry or run `zerodeck repair`.".clone(),
+    }
+}
+
+pub fn map_fs_error(err: host_fs.HostFsError) -> MappedError {
+    match err {
+        .NotRoot => MappedError {
+            stage: "authorization".clone(),
+            code: "AUTHORIZATION_FAILED".clone(),
+            title: "Elevated installation did not complete.".clone(),
+            detail: host_fs.HostFsError.message(.NotRoot),
+            next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.".clone(),
+        },
+        .ActiveJournal { path } => MappedError {
+            stage: "install".clone(),
+            code: "INSTALL_FAILED".clone(),
+            title: "Installation failed.".clone(),
+            detail: "an uncommitted recovery journal is active at ${path}",
+            next_step: "Run `zerodeck-recover` before retrying.".clone(),
+        },
+        .OwnershipViolation { .. } | .SymlinkRefused { .. } | .NotRegular { .. }
+        | .DestinationConflict { .. } | .ForbiddenPath { .. } | .InvalidPath { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "Filesystem operation was refused.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Check ownership, permissions and paths for that target, then retry.".clone(),
+        },
+        .OriginMissing { .. } | .InvalidSource { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "A host input archive could not be read.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Verify the package paths and retry.".clone(),
+        },
+        .Io { .. } => MappedError {
+            stage: "filesystem".clone(),
+            code: "FILESYSTEM_IO".clone(),
+            title: "Filesystem operation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Check ownership, permissions and free space for that path, then retry.".clone(),
+        },
+        .Systemctl { .. } | .InvalidOutput { .. } => MappedError {
+            stage: "daemon_readiness".clone(),
+            code: "DAEMON_READINESS_FAILED".clone(),
+            title: "A systemd operation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Inspect systemd logs and retry.".clone(),
+        },
+        .JournalInvalid { .. } | .InvalidPlan { .. } | .BootIdUnavailable => MappedError {
+            stage: "install".clone(),
+            code: "INSTALL_FAILED".clone(),
+            title: "Installation failed.".clone(),
+            detail: host_fs.HostFsError.message(err),
+            next_step: "Review the detail above and retry.".clone(),
+        },
+    }
+}
+
+pub fn map_refusal(refusal: host.InstallRefusal) -> MappedError {
+    let code_text = host.InstallRefusal.code(refusal.clone())
+    let detail = match refusal {
+        .DigestMismatch { label } => "SHA-256 digest mismatch for ${label} archive",
+        .IdentityPairMismatch => "the manual and managed archives identify different releases",
+        .ExpectedVersionMismatch { expected, found } =>
+            "the signed descriptor expects version ${expected} but the archive contains ${found}",
+        .ExpectedBuildMismatch { expected, found } =>
+            "the signed descriptor expects build ${expected} but the archive contains ${found}",
+        .ExistingInstallRequiresConvert =>
+            "an existing installation was found; pass --convert-existing-zerodeck",
+        .MissingWrapperDirectory => "the manual archive has no single wrapper directory",
+        .MissingTrustedRoot => "the manual archive has no trusted-root.json",
+        .MissingRequiredBinary => "the manual archive is missing a required binary",
+        .MissingSystemdUnits => "the manual archive has no systemd units",
+        .MissingIdentity { label } => "the ${label} archive has no release.json identity",
+        .InvalidVersion { version } => "archive release.json has an invalid version: ${version}",
+        .EmptyBuildId { label } => "the ${label} archive has no build identity",
+        .InvalidGenerationId => "the generation digest is not a valid SHA-256 id",
+        .UnsafeArchiveEntry { label } => "the ${label} archive contains an unsafe entry",
+        .DuplicateArchiveEntry { label } => "the ${label} archive contains a duplicate entry",
+        .ArchiveLimitExceeded { label } => "the ${label} archive exceeds extraction limits",
+        .ArchiveSymlink { label } => "the ${label} archive path is a symbolic link",
+        _ => code_text.clone(),
+    }
+    let (stage, code, title, next_step) = match refusal {
+        .DigestMismatch { .. } | .ExistingDestinationIntegrityFailed
+        | .ExistingDestinationIdentityMismatch | .CorruptPreviousGeneration => (
+            "integrity".clone(),
+            "INTEGRITY_MISMATCH".clone(),
+            "Downloaded or installed content failed integrity verification.".clone(),
+            "Do not use the modified files; rerun install or run `zerodeck repair --check`.".clone(),
+        ),
+        .InsufficientTempSpace { .. } | .InsufficientRootSpace { .. } => (
+            "space".clone(),
+            "INSUFFICIENT_SPACE".clone(),
+            "Not enough free disk space to install safely.".clone(),
+            "Free space on the target and temporary filesystems, then retry.".clone(),
+        ),
+        .ReadinessFailed => (
+            "daemon_readiness".clone(),
+            "DAEMON_READINESS_FAILED".clone(),
+            "The daemon did not become ready with the expected build.".clone(),
+            "Inspect `zerodeck logs` or `zerodeck doctor`, then retry.".clone(),
+        ),
+        .ExpectedVersionMismatch { .. } | .ExpectedBuildMismatch { .. } | .IdentityPairMismatch => (
+            "install".clone(),
+            "INSTALL_FAILED".clone(),
+            "Installation failed.".clone(),
+            "Verify the manual and managed archives belong to the same signed release and retry.".clone(),
+        ),
+        _ => (
+            "install".clone(),
+            "INSTALL_FAILED".clone(),
+            "Installation failed.".clone(),
+            "Review the detail above, run `zerodeck doctor`, and retry or run `zerodeck repair`.".clone(),
+        ),
+    }
+    MappedError {
+        stage,
+        code,
+        title,
+        detail,
+        next_step,
+    }
+}

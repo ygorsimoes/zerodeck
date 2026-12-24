@@ -1,0 +1,312 @@
+/// Structured installation reports and the `ZERODECK_INSTALL_REPORT` sentinel.
+///
+/// Mirrors `crates/zerodeck-updater/src/install_log.rs` and
+/// `crates/zerodeck-updater/src/bin/zerodeck-install.rs:218-271,773-822`: bounded report fields,
+/// sanitized desktop report files under `$XDG_STATE_HOME/zerodeck/logs` (or
+/// `$HOME/.local/state/zerodeck/logs`), mode `0600`, newest ten retained.
+namespace installer
+
+pub const REPORT_SENTINEL: str = "ZERODECK_INSTALL_REPORT "
+pub const MAX_REPORT_LINE_BYTES: u64 = 16u64 * 1024u64
+pub const MAX_REPORT_ENTRIES: u64 = 10u64
+pub const INSTALLER_VERSION: str = "0.1.7"
+
+@derive(Copy, Eq)
+pub enum InstallResult {
+    Success,
+    Noop,
+    Cancelled,
+    Failure,
+}
+
+pub fn InstallResult.as_str(r: InstallResult) -> str {
+    match r {
+        .Success => "success",
+        .Noop => "noop",
+        .Cancelled => "cancelled",
+        .Failure => "failure",
+    }
+}
+
+@derive(Eq)
+pub struct Report {
+    pub result: InstallResult,
+    pub stage: Option<str>,
+    pub error_code: Option<str>,
+    pub version: Option<str>,
+    pub build_id: Option<str>,
+    pub generation: Option<str>,
+    pub recovery_result: Option<str>,
+    pub previous_service_ready: Option<bool>,
+    pub warnings: Vec<str>,
+}
+
+pub fn Report.empty(result: InstallResult) -> Report {
+    Report {
+        result,
+        stage: .None,
+        error_code: .None,
+        version: .None,
+        build_id: .None,
+        generation: .None,
+        recovery_result: .None,
+        previous_service_ready: .None,
+        warnings: Vec.new<str>(),
+    }
+}
+
+pub fn Report.with_stage(r: Report, stage: str, code: Option<str>) -> Report {
+    Report {
+        result: r.result,
+        stage: .Some(stage.clone()),
+        error_code: code.clone(),
+        version: r.version.clone(),
+        build_id: r.build_id.clone(),
+        generation: r.generation.clone(),
+        recovery_result: r.recovery_result.clone(),
+        previous_service_ready: r.previous_service_ready,
+        warnings: r.warnings.clone(),
+    }
+}
+
+fn cap400(raw: str) -> str {
+    if raw.len() <= 400u64 {
+        raw.clone()
+    } else {
+        host.str_slice(raw, 0u64, 400u64)
+    }
+}
+
+fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
+    w.key(key)
+    match value {
+        .Some(v) => w.str(cap400(v)),
+        .None => w.null(),
+    }
+}
+
+fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
+    w.key(key)
+    match value {
+        .Some(v) => w.bool(v),
+        .None => w.null(),
+    }
+}
+
+/// Compact `ChildReport` JSON (fields present, optional values null, capped at 400 bytes each).
+pub fn report_json(r: Report) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("result")
+    w.str(r.result.as_str())
+    write_opt(mut w, "stage", r.stage)
+    write_opt(mut w, "error_code", r.error_code)
+    write_opt(mut w, "version", r.version)
+    write_opt(mut w, "build_id", r.build_id)
+    write_opt(mut w, "generation", r.generation)
+    write_opt(mut w, "recovery_result", r.recovery_result)
+    write_opt_bool(mut w, "previous_service_ready", r.previous_service_ready)
+    w.key("warnings")
+    w.begin_array()
+    let emitted = 0u64
+    for warning in r.warnings {
+        if emitted < 10u64 {
+            w.str(cap400(warning))
+        }
+        emitted = emitted + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish().clone()
+}
+
+/// Emits the internal sentinel line on stderr (bounded to 16 KiB like Rust).
+pub fn emit_child_report(r: Report) needs { std.sys.Stdio } {
+    let json = report_json(r)
+    if json.len() <= MAX_REPORT_LINE_BYTES {
+        std.sys.Stdio.eprintln("${REPORT_SENTINEL}${json}")
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000i64).to_u64()
+}
+
+fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => {
+            if v.len() > 0u64 && std.text.starts_with(v, "/") {
+                v
+            } else {
+                return .Err(.InvalidPath { path: v, detail: "HOME is not absolute" })
+            }
+        }
+        .None => return .Err(.InvalidPath { path: "HOME".clone(), detail: "no desktop home" }),
+    }
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(x) => {
+            if x.len() > 0u64 && std.text.starts_with(x, "/") {
+                x
+            } else {
+                host.path_join(home, ".local/state")
+            }
+        }
+        .None => host.path_join(home, ".local/state"),
+    }
+    .Ok(host.path_join(base, "zerodeck/logs"))
+}
+
+fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("operation_id")
+    w.str(id)
+    w.key("installer")
+    w.str(INSTALLER_VERSION)
+    w.key("operation")
+    w.str(cap400(operation))
+    w.key("result")
+    w.str(r.result.as_str())
+    w.key("completed_at_ms")
+    w.u64(time_ms)
+    w.key("duration_ms")
+    w.u64(elapsed_ms)
+    match r.stage {
+        .Some(s) => {
+            w.key("stage")
+            w.str(cap400(s))
+        }
+        .None => {}
+    }
+    match r.error_code {
+        .Some(s) => {
+            w.key("error_code")
+            w.str(cap400(s))
+        }
+        .None => {}
+    }
+    if r.version is .Some(_) || r.build_id is .Some(_) || r.generation is .Some(_) {
+        w.key("target")
+        w.begin_object()
+        match r.version {
+            .Some(s) => {
+                w.key("version")
+                w.str(cap400(s))
+            }
+            .None => {}
+        }
+        match r.build_id {
+            .Some(s) => {
+                w.key("build_id")
+                w.str(cap400(s))
+            }
+            .None => {}
+        }
+        match r.generation {
+            .Some(s) => {
+                w.key("generation")
+                w.str(cap400(s))
+            }
+            .None => {}
+        }
+        w.end_object()
+    }
+    if r.recovery_result is .Some(_) {
+        w.key("recovery")
+        w.begin_object()
+        match r.recovery_result {
+            .Some(s) => {
+                w.key("result")
+                w.str(cap400(s))
+            }
+            .None => {}
+        }
+        match r.previous_service_ready {
+            .Some(v) => {
+                w.key("previous_service_ready")
+                w.bool(v)
+            }
+            .None => {}
+        }
+        w.end_object()
+    }
+    w.key("warnings")
+    w.begin_array()
+    for warning in r.warnings {
+        w.str(cap400(warning))
+    }
+    w.end_array()
+    w.end_object()
+    w.finish().clone()
+}
+
+/// Writes one sanitized report file as the invoking desktop user and prunes beyond ten.
+pub fn record_report(
+    operation: str,
+    r: Report,
+    elapsed_ms: u64,
+) -> Result<str, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = match reports_dir() {
+        .Ok(d) => d,
+        .Err(err) => return .Err(err),
+    }
+    match host_fs.create_dir_mode(dir.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let time_ms = now_ms()
+    let uuid_res = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => return .Err(.Io { path: dir.clone(), detail: "cannot generate report id" }),
+    }
+    let id = uuid_res.text()
+    let name = "install-${time_ms}-${id}.log"
+    let path = host.path_join(dir.clone(), name)
+    let json = report_file_json(operation.clone(), r, elapsed_ms, time_ms, id)
+    let bytes = std.bytes.of_str(json)
+    match host_fs.write_secret(path.clone(), bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    // Retain at most ten newest reports (Fs.list sorts by name, whose timestamp prefix is
+    // monotonic for the same width).
+    let listed = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        e => return .Err(host_fs.io_error(dir.clone(), e)),
+    }
+    let logs = Vec.new<str>()
+    for entry in listed {
+        if std.text.starts_with(entry.name.clone(), "install-") && std.text.ends_with(entry.name.clone(), ".log") {
+            logs.push(entry.name.clone())
+        }
+    }
+    if logs.len() > MAX_REPORT_ENTRIES {
+        let excess = logs.len() - MAX_REPORT_ENTRIES
+        for index in 0u64..excess {
+            let stale = host.path_join(dir.clone(), logs[index])
+            let _ = try {
+                std.sys.Fs.remove_tree(stale)?
+                0u64
+            } catch {
+                _ => 0u64,
+            }
+        }
+    }
+    .Ok(path)
+}

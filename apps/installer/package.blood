@@ -1,6 +1,14 @@
+/// `zerodeck-install` — verified host transaction installer in Blood.
 Package {
     name: "installer"
     version: "0.1.7"
     entry: "installer.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    test_caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    deps: [
+        Dep { name: "archives", caps: [.Fs] }
+        Dep { name: "host", caps: [] }
+        Dep { name: "host_fs", caps: [.Fs, .Process, .Clock] }
+        Dep { name: "journal", caps: [] }
+    ]
 }

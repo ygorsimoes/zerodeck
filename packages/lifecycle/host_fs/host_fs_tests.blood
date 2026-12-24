@@ -1,0 +1,218 @@
+/// Integration tests for host filesystem/process adapters using TempDir and fake systemctl.
+namespace host_fs
+
+fn bytes_of_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn write_text(path: str, text: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let b = bytes_of_str(text)
+    write_file_durable(path, b.view_of(), mode, false)
+}
+
+fn test_uuid(seed: str) -> std.Uuid {
+    let text = "00000000-0000-4000-8000-0000000000${seed}"
+    try {
+        std.Uuid.parse(text)?
+    } catch {
+        std.Malformed { .. } => std.Uuid.nil(),
+    }
+}
+
+test "apply plan writes modes, secret 0600, journal before mutation, marker, and keeps foreign files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let src_dir = td.join("src")?
+        host_fs.create_dir_mode(src_dir.clone(), 0o755u32)?
+        let public_src = td.join("src/public.txt")?
+        write_text(public_src.clone(), "public-data", 0o644u32)?
+        let secret_src = td.join("src/secret.txt")?
+        write_text(secret_src.clone(), "sensitive", 0o600u32)?
+        let foreign = td.join("foreign.txt")?
+        write_text(foreign.clone(), "do not touch", 0o644u32)?
+
+        let id = test_uuid("11")
+        let plan = host_fs.InstallPlan.new(root.clone(), id, true)
+        plan.add_dir(host.path_join(root.clone(), "etc"), 0o750u32)
+        plan.add_file(public_src.clone(), host.path_join(root.clone(), "etc/public.txt"), 0o644u32, false)
+        plan.add_file(secret_src.clone(), host.path_join(root.clone(), "etc/secret.txt"), 0o644u32, true)
+        plan.add_content(host.path_join(root.clone(), "etc/state.json"), bytes_of_str("{\"ok\":true}\n"), 0o600u32, true)
+        plan.add_link(host.path_join(root.clone(), "etc/link.txt"), host.path_join(root.clone(), "etc/public.txt"))
+        plan.journal_path(host.path_join(root.clone(), "etc/state.json"))
+
+        let outcome = match apply_install_plan(plan.clone(), 1700000000u64) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg("apply failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        assert outcome.changed
+        assert outcome.written_dirs >= 1u64
+        assert outcome.written_files == 3u64
+        assert outcome.written_links == 1u64
+
+        let dir_st = std.sys.Fs.lstat(host.path_join(root.clone(), "etc"))?
+        assert (dir_st.mode.to_u32() & 0o777u32) == 0o750u32
+        assert std.sys.Fs.read_text(host.path_join(root.clone(), "etc/public.txt"))? == "public-data"
+        let pub_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/public.txt"))?.mode.to_u32() & 0o777u32
+        assert pub_mode == 0o644u32
+        let sec_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/secret.txt"))?.mode.to_u32() & 0o777u32
+        assert sec_mode == 0o600u32
+        let state_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/state.json"))?.mode.to_u32() & 0o777u32
+        assert state_mode == 0o600u32
+        assert std.sys.Fs.read_link(host.path_join(root.clone(), "etc/link.txt"))? == host.path_join(root.clone(), "etc/public.txt")
+        // The foreign file was never planned and stays byte-identical.
+        assert std.sys.Fs.read_text(foreign.clone())? == "do not touch"
+
+        // Journal and commit marker exist, both mode 0600, and the marker names this tx.
+        let j_path = journal_path(root.clone())
+        let m_path = marker_path(root.clone())
+        assert std.sys.Fs.exists(j_path.clone())?
+        assert std.sys.Fs.exists(m_path.clone())?
+        assert (std.sys.Fs.lstat(j_path.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert (std.sys.Fs.lstat(m_path.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert std.sys.Fs.read_text(m_path.clone())?.trim() == id.text()
+        let parsed = match read_journal(root.clone()) {
+            .Ok(.Some(j)) => j,
+            _ => {
+                std.test.fail_msg("journal was not readable")
+                return
+            }
+        }
+        assert parsed.id == id
+        assert parsed.phase == .Published
+
+        // Second apply is idempotent (committed journal is cleaned before beginning again).
+        let second = apply_install_plan(plan, 1700000001u64)
+        assert second.is_ok()
+        assert std.sys.Fs.read_text(host.path_join(root.clone(), "etc/public.txt"))? == "public-data"
+        assert std.sys.Fs.read_text(foreign)? == "do not touch"
+    }
+}
+
+test "begin_journal snapshots targets before mutation and restore_journal restores them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = host.path_join(root.clone(), "state/update.json")
+        write_text(target.clone(), "old-state", 0o600u32)?
+        let id = test_uuid("22")
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(target.clone())
+        let j = match begin_journal(root.clone(), id, paths, 1700000000u64) {
+            .Ok(j) => j,
+            .Err(err) => {
+                std.test.fail_msg("begin_journal failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        // The journal is on disk before the caller changes the target.
+        assert std.sys.Fs.exists(journal_path(root.clone()))?
+        assert std.sys.Fs.read_text(target.clone())? == "old-state"
+        write_text(target.clone(), "new-state", 0o600u32)?
+        assert restore_journal(root.clone(), j).is_ok()
+        assert std.sys.Fs.read_text(target.clone())? == "old-state"
+        assert !std.sys.Fs.exists(journal_path(root.clone()))?
+    }
+}
+
+test "active uncommitted journal fails closed and committed journal is cleaned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = host.path_join(root.clone(), "target")
+        write_text(target.clone(), "v0", 0o600u32)?
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(target.clone())
+        let id1 = test_uuid("31")
+        let j = begin_journal(root.clone(), id1, paths.clone(), 1700000000u64)?
+        // No marker: a second begin must refuse without touching anything.
+        let refused = begin_journal(root.clone(), test_uuid("32"), paths.clone(), 1700000001u64)
+        assert refused is .Err(.ActiveJournal { .. })
+        assert std.sys.Fs.read_text(target.clone())? == "v0"
+
+        // With the matching marker, the committed journal is cleaned and a new one accepted.
+        let _ = commit_journal(root.clone(), j)?
+        assert std.sys.Fs.read_text(marker_path(root.clone()))?.trim() == id1.text()
+        let j2 = begin_journal(root.clone(), test_uuid("33"), paths, 1700000002u64)
+        assert j2.is_ok()
+    }
+}
+
+test "ownership advisory uses stat plus pure storage_pure decision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let file = td.join("owned.txt")?
+        write_text(file.clone(), "x", 0o600u32)?
+        assert check_ownership(file.clone(), 0u32) is .Ok(())
+        let link = td.join("link")?
+        std.sys.Fs.symlink(file, link.clone())?
+        match check_ownership(link, 0u32) {
+            .Err(.OwnershipViolation { kind, .. }) => assert kind == .Symlink,
+            _ => assert false,
+        }
+        assert read_boot_id().is_ok()
+    }
+}
+
+test "fake systemctl output interpretation: active, main pid, invocation id, and errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let log = td.join("systemctl.log")?
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '${log}'\ncase \"$1\" in\n  is-active)\n    if [ \"$3\" = \"--\" ]; then echo active; exit 0; fi\n    exit 0;;\n  is-enabled) exit 0;;\n  show)\n    case \"$2\" in\n      --property=MainPID) echo 4321;;\n      --property=InvocationID) echo 0123456789abcdef0123456789abcdef;;\n      *) exit 1;;\n    esac\n    exit 0;;\n  *) exit 0;;\nesac\n"
+        let fake = td.join("systemctl")?
+        write_text(fake.clone(), script, 0o755u32)?
+        assert is_active(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
+        assert is_enabled(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
+        assert main_pid(fake.clone(), "zerodeck.service".clone()) == .Ok(4321u32)
+        assert invocation_id(fake.clone(), "zerodeck.service".clone()) == .Ok("0123456789abcdef0123456789abcdef".clone())
+        let st = match query_state(fake.clone(), "zerodeck.service".clone()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                std.test.fail_msg("query_state failed")
+                return
+            }
+        }
+        assert st.active
+        assert st.main_pid == 4321u32
+        assert st.invocation_id == "0123456789abcdef0123456789abcdef"
+        assert daemon_reload(fake.clone()).is_ok()
+        let log_text = std.sys.Fs.read_text(log)?
+        assert std.text.contains(log_text, "is-active")
+        assert std.text.contains(log_text, "show")
+        assert std.text.contains(log_text, "--property=MainPID")
+    }
+}
+
+test "interpret_is_active pure statuses and parse_main_pid boundaries" {
+    assert interpret_is_active(.Code { code: 0u8 }, "", "", "u") == .Ok(true)
+    assert interpret_is_active(.Code { code: 3u8 }, "", "", "u") == .Ok(false)
+    assert interpret_is_active(.Code { code: 4u8 }, "", "", "u") == .Ok(false)
+    assert interpret_is_active(.Code { code: 1u8 }, "active", "", "u") == .Ok(true)
+    assert interpret_is_active(.Code { code: 1u8 }, "bogus", "boom", "u") is .Err(.Systemctl { .. })
+    assert parse_active_text("active") == .Some(true)
+    assert parse_active_text("inactive") == .Some(false)
+    assert parse_active_text("unknown") == .None
+    assert parse_main_pid("123\n") == .Ok(123u32)
+    assert parse_main_pid("MainPID=7\n") == .Ok(7u32)
+    assert parse_main_pid("not-a-pid") is .Err(.InvalidOutput { .. })
+    assert parse_main_pid("99999999999") is .Err(.InvalidOutput { .. })
+    assert parse_invocation_id("InvocationID=abc\n") == "abc"
+}
+
+test "privilege gate fails closed for non-root callers" {
+    // Exercised for real when the suite runs as a non-root user; under root the gate is a no-op.
+    assert require_root(false) is .Ok(())
+    if is_root() {
+        assert require_root(true) is .Ok(())
+    } else {
+        assert require_root(true) is .Err(.NotRoot)
+    }
+}

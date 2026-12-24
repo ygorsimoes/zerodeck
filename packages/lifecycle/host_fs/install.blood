@@ -1,0 +1,436 @@
+/// Install-plan application over `std.sys.Fs` with fail-closed privilege and journal ordering.
+///
+/// An `InstallPlan` is the adapter-side description of one host transaction: directories to
+/// create with explicit modes, files copied durably, inline contents (units/state/config),
+/// symlinks, and the journal/commit marker written around them. Privilege is checked before
+/// any mutation; every source is preflighted before the journal is written; the journal is
+/// written before the first directory/file/link mutation.
+namespace host_fs
+
+@derive(Eq)
+pub struct PlannedDir {
+    pub path: str,
+    pub mode: u32,
+}
+
+@derive(Eq)
+pub struct PlannedFile {
+    pub source: str,
+    pub destination: str,
+    pub mode: u32,
+    pub secret: bool,
+}
+
+@derive(Eq)
+pub struct PlannedContent {
+    pub destination: str,
+    pub bytes: Vec<u8>,
+    pub mode: u32,
+    pub secret: bool,
+}
+
+@derive(Eq)
+pub struct PlannedLink {
+    pub link: str,
+    pub target: str,
+}
+
+@derive(Eq)
+pub struct InstallPlan {
+    pub requires_root: bool,
+    pub root: str,
+    pub transaction_id: std.Uuid,
+    pub dirs: Vec<PlannedDir>,
+    pub files: Vec<PlannedFile>,
+    pub contents: Vec<PlannedContent>,
+    pub links: Vec<PlannedLink>,
+    pub journal_paths: Vec<str>,
+}
+
+@derive(Eq)
+pub struct ApplyOutcome {
+    pub changed: bool,
+    pub written_files: u64,
+    pub written_dirs: u64,
+    pub written_links: u64,
+    pub journal_path: str,
+    pub marker_path: str,
+}
+
+pub fn InstallPlan.new(root: str, transaction_id: std.Uuid, requires_root: bool) -> InstallPlan {
+    InstallPlan {
+        requires_root,
+        root: root.clone(),
+        transaction_id,
+        dirs: Vec.new<PlannedDir>(),
+        files: Vec.new<PlannedFile>(),
+        contents: Vec.new<PlannedContent>(),
+        links: Vec.new<PlannedLink>(),
+        journal_paths: Vec.new<str>(),
+    }
+}
+
+pub fn InstallPlan.add_dir(mut plan: InstallPlan, path: str, mode: u32) {
+    plan.dirs.push(PlannedDir { path: path.clone(), mode })
+}
+
+pub fn InstallPlan.add_file(mut plan: InstallPlan, source: str, destination: str, mode: u32, secret: bool) {
+    plan.files.push(PlannedFile { source: source.clone(), destination: destination.clone(), mode, secret })
+}
+
+pub fn InstallPlan.add_content(mut plan: InstallPlan, destination: str, bytes: Vec<u8>, mode: u32, secret: bool) {
+    plan.contents.push(PlannedContent { destination: destination.clone(), bytes: bytes.clone(), mode, secret })
+}
+
+pub fn InstallPlan.add_link(mut plan: InstallPlan, link: str, target: str) {
+    plan.links.push(PlannedLink { link: link.clone(), target: target.clone() })
+}
+
+pub fn InstallPlan.journal_path(mut plan: InstallPlan, path: str) {
+    plan.journal_paths.push(path.clone())
+}
+
+fn check_path(path: str, label: str) -> Result<(), HostFsError> {
+    if !host.is_absolute_normalized(path.clone()) {
+        return .Err(.InvalidPath {
+            path: path.clone(),
+            detail: "${label} must be absolute and normalized",
+        })
+    }
+    if host.is_forbidden_host_path(path.clone()) {
+        return .Err(.ForbiddenPath { path: path.clone() })
+    }
+    .Ok(())
+}
+
+/// Preflights every path, source and existing destination without mutating anything.
+pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    match require_root(plan.requires_root) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    match check_path(plan.root.clone(), "root") {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let expected_uid = if plan.requires_root {
+        0u32
+    } else {
+        match current_euid() {
+            .Some(uid) => uid,
+            .None => 0u32,
+        }
+    }
+
+    for dir in plan.dirs {
+        match check_path(dir.path.clone(), "directory") {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        let observed = lstat_optional(dir.path.clone())
+        match move observed {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: dir.path.clone() })
+                }
+                if !(st.kind is .Dir) {
+                    return .Err(.DestinationConflict {
+                        path: dir.path.clone(),
+                        detail: "planned directory collides with a non-directory",
+                    })
+                }
+                let owned = check_ownership(dir.path.clone(), expected_uid)
+                match move owned {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+
+    for file in plan.files {
+        match check_path(file.destination.clone(), "file destination") {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        let source_stat = lstat_optional(file.source.clone())
+        match move source_stat {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.None) => return .Err(.OriginMissing { path: file.source.clone() }),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: file.source.clone() })
+                }
+                if !(st.kind is .File) {
+                    return .Err(.NotRegular { path: file.source.clone() })
+                }
+            }
+        }
+        let dest_stat = lstat_optional(file.destination.clone())
+        match move dest_stat {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: file.destination.clone() })
+                }
+                if !(st.kind is .File) {
+                    return .Err(.DestinationConflict {
+                        path: file.destination.clone(),
+                        detail: "planned file collides with a non-file",
+                    })
+                }
+                let owned = check_ownership(file.destination.clone(), expected_uid)
+                match move owned {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+
+    for content in plan.contents {
+        match check_path(content.destination.clone(), "content destination") {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        let dest_stat = lstat_optional(content.destination.clone())
+        match move dest_stat {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: content.destination.clone() })
+                }
+                if !(st.kind is .File) {
+                    return .Err(.DestinationConflict {
+                        path: content.destination.clone(),
+                        detail: "planned content collides with a non-file",
+                    })
+                }
+                let owned = check_ownership(content.destination.clone(), expected_uid)
+                match move owned {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+
+    for link in plan.links {
+        match check_path(link.link.clone(), "link destination") {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        if link.target.len() == 0u64 {
+            return .Err(.InvalidPlan { detail: "planned link target is empty" })
+        }
+        let dest_stat = lstat_optional(link.link.clone())
+        match move dest_stat {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    let existing = try {
+                        std.sys.Fs.read_link(link.link.clone())?
+                    } catch {
+                        e => return .Err(io_error(link.link.clone(), e)),
+                    }
+                    if existing != link.target {
+                        return .Err(.DestinationConflict {
+                            path: link.link.clone(),
+                            detail: "existing symlink points elsewhere",
+                        })
+                    }
+                } else {
+                    return .Err(.DestinationConflict {
+                        path: link.link.clone(),
+                        detail: "planned symlink collides with an existing entry",
+                    })
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Computes the exact journal path list; explicit entries win, otherwise every planned
+/// destination (except `root` itself) is protected.
+pub fn plan_journal_paths(plan: InstallPlan) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !plan.journal_paths.is_empty() {
+        for p in plan.journal_paths {
+            out.push(p.clone())
+        }
+        return out
+    }
+    for d in plan.dirs {
+        if d.path != plan.root {
+            out.push(d.path.clone())
+        }
+    }
+    for f in plan.files {
+        out.push(f.destination.clone())
+    }
+    for c in plan.contents {
+        out.push(c.destination.clone())
+    }
+    for l in plan.links {
+        out.push(l.link.clone())
+    }
+    out
+}
+
+fn apply_links(links: Vec<PlannedLink>) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let count = 0u64
+    for link in links {
+        let parent = host.path_parent(link.link.clone())
+        if parent != "." && parent != host.path_parent(parent.clone()) {
+            let made = create_dir_mode(parent.clone(), 0o755u32)
+            match move made {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+        let observed = lstat_optional(link.link.clone())
+        match move observed {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    let existing = try {
+                        std.sys.Fs.read_link(link.link.clone())?
+                    } catch {
+                        e => return .Err(io_error(link.link.clone(), e)),
+                    }
+                    if existing == link.target {
+                        continue
+                    }
+                    return .Err(.DestinationConflict {
+                        path: link.link.clone(),
+                        detail: "existing symlink points elsewhere",
+                    })
+                }
+                return .Err(.DestinationConflict {
+                    path: link.link.clone(),
+                    detail: "link destination is not a symlink",
+                })
+            }
+            .Ok(.None) => {}
+        }
+        let made_link: Result<(), HostFsError> = try {
+            std.sys.Fs.symlink(link.target.clone(), link.link.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(io_error(link.link.clone(), e)),
+        }
+        match move made_link {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err.clone()),
+        }
+        let synced: Result<(), HostFsError> = try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent.clone()))?
+            .Ok(())
+        } catch {
+            e => .Err(io_error(parent.clone(), e)),
+        }
+        match move synced {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err.clone()),
+        }
+        count = count + 1u64
+    }
+    .Ok(count)
+}
+
+fn apply_plan_entries(plan: InstallPlan) -> Result<(u64, u64, u64), HostFsError> needs { std.sys.Fs } {
+    let dirs_written = 0u64
+    for dir in plan.dirs {
+        let made = create_dir_mode(dir.path.clone(), dir.mode)
+        match move made {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err.clone()),
+        }
+        dirs_written = dirs_written + 1u64
+    }
+
+    let files_written = 0u64
+    for file in plan.files {
+        let copied = copy_file_durable(
+            file.source.clone(),
+            file.destination.clone(),
+            file.mode,
+            file.secret,
+            512u64 * 1024u64 * 1024u64,
+        )
+        match move copied {
+            .Ok(_) => files_written = files_written + 1u64,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+
+    for content in plan.contents {
+        let wrote = write_file_durable(
+            content.destination.clone(),
+            content.bytes.view_of(),
+            content.mode,
+            content.secret,
+        )
+        match move wrote {
+            .Ok(()) => files_written = files_written + 1u64,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+
+    let links_written_res = apply_links(plan.links)
+    let links_written = match move links_written_res {
+        .Ok(n) => n,
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok((dirs_written, files_written, links_written))
+}
+
+/// Applies the plan: privilege fail-closed, preflight, journal BEFORE first mutation, mutate,
+/// recover on failure, then commit the journal phase and `last-committed` marker.
+pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs } {
+    match validate_install_plan(plan.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let paths = plan_journal_paths(plan.clone())
+    let journal_res = begin_journal(plan.root.clone(), plan.transaction_id, paths, now_secs)
+    let active_journal = match move journal_res {
+        .Ok(j) => j,
+        .Err(err) => return .Err(err.clone()),
+    }
+
+    let applied = apply_plan_entries(plan.clone())
+    let (dirs_written, files_written, links_written) = match move applied {
+        .Ok(counts) => counts,
+        .Err(err) => {
+            let restored = restore_journal(plan.root.clone(), active_journal.clone())
+            match move restored {
+                .Ok(()) => return .Err(err.clone()),
+                .Err(restore_err) => return .Err(.Io {
+                    path: plan.root.clone(),
+                    detail: "install failed (${HostFsError.message(err)}); recovery required: ${HostFsError.message(restore_err)}",
+                }),
+            }
+        }
+    }
+
+    let committed = commit_journal(plan.root.clone(), active_journal)
+    match move committed {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    .Ok(ApplyOutcome {
+        changed: true,
+        written_files: files_written,
+        written_dirs: dirs_written,
+        written_links: links_written,
+        journal_path: journal_path(plan.root.clone()),
+        marker_path: marker_path(plan.root.clone()),
+    })
+}

@@ -1,0 +1,331 @@
+/// Contrato Blood neutro: testes de paridade contra as tabelas literais Rust/TS.
+/// Sem `caps` e sem `test_caps`: os tres casos de fixtures em `tests/compat/protocol/`
+/// (copiados de `frontend/tests/fixtures/protocol/`) sao embutidos como literais compactos.
+namespace contracts.tests
+
+// --- Rotas HTTP -----------------------------------------------------------------
+
+test "18 HTTP routes match hand-written literal list" {
+    let expected: [contracts.routes.HttpRoute; 18] = [
+        contracts.routes.HttpRoute { pattern: "/healthz", method: "GET", auth: "public", handlerKind: "health" }
+        contracts.routes.HttpRoute { pattern: "/readyz", method: "GET", auth: "token", handlerKind: "health" }
+        contracts.routes.HttpRoute { pattern: "/cef/status", method: "GET", auth: "token", handlerKind: "cef" }
+        contracts.routes.HttpRoute { pattern: "/cef/bootstrap", method: "POST", auth: "token", handlerKind: "cef" }
+        contracts.routes.HttpRoute { pattern: "/cef/reset", method: "POST", auth: "token", handlerKind: "cef" }
+        contracts.routes.HttpRoute { pattern: "/auth/token", method: "GET", auth: "public", handlerKind: "auth" }
+        contracts.routes.HttpRoute { pattern: "/ws", method: "GET", auth: "token-header-or-query", handlerKind: "ws" }
+        contracts.routes.HttpRoute { pattern: "/fetch", method: "ANY", auth: "token-header-or-query", handlerKind: "proxy" }
+        contracts.routes.HttpRoute { pattern: "/methods/{method_name}", method: "POST", auth: "token", handlerKind: "legacy-method" }
+        contracts.routes.HttpRoute { pattern: "/frontend/{*path}", method: "GET", auth: "public-get", handlerKind: "static" }
+        contracts.routes.HttpRoute { pattern: "/static/{*path}", method: "GET", auth: "public-get", handlerKind: "static" }
+        contracts.routes.HttpRoute { pattern: "/locales/{*path}", method: "GET", auth: "public-get", handlerKind: "static" }
+        contracts.routes.HttpRoute { pattern: "/plugins/load_main/{name}", method: "GET", auth: "public-get", handlerKind: "static" }
+        contracts.routes.HttpRoute { pattern: "/plugins/{name}/frontend_bundle", method: "GET", auth: "public-get", handlerKind: "plugin-asset" }
+        contracts.routes.HttpRoute { pattern: "/plugins/{name}/dist/{*path}", method: "GET", auth: "public-get", handlerKind: "plugin-asset" }
+        contracts.routes.HttpRoute { pattern: "/plugins/{name}/assets/{*path}", method: "GET", auth: "public-get", handlerKind: "plugin-asset" }
+        contracts.routes.HttpRoute { pattern: "/plugins/{name}/{*path}", method: "GET", auth: "public-get", handlerKind: "plugin-asset" }
+        contracts.routes.HttpRoute { pattern: "/plugins/{name}/data/{*path}", method: "GET", auth: "public-get", handlerKind: "plugin-data" }
+    ]
+    std.test.assert_eq("http count", contracts.routes.HTTP_ROUTES.len(), 18)
+    for i in 0..18 {
+        let actual = contracts.routes.HTTP_ROUTES[i]
+        let want = expected[i]
+        std.test.assert_eq("pattern", actual.pattern, want.pattern)
+        std.test.assert_eq("method", actual.method, want.method)
+        std.test.assert_eq("auth", actual.auth, want.auth)
+        std.test.assert_eq("handlerKind", actual.handlerKind, want.handlerKind)
+    }
+    let .Some(ws) = contracts.routes.http_route("/ws", "GET") else { assert false }
+    std.test.assert_eq("ws auth", ws.auth, "token-header-or-query")
+    let .None = contracts.routes.http_route("/ws", "POST") else { assert false }
+    std.test.assert_eq("cors", contracts.routes.CORS_ORIGIN, "https://steamloopback.host")
+    std.test.assert_eq("capabilities", contracts.routes.CAPABILITIES, "full-sync-at-most-once,qam-status-v2")
+    std.test.assert_eq("capabilities header", contracts.routes.CAPABILITIES_HEADER, "x-zerodeck-capabilities")
+    std.test.assert_eq("auth header", contracts.routes.AUTH_TOKEN_HEADER, "X-Decky-Auth")
+    std.test.assert_eq("auth query", contracts.routes.AUTH_TOKEN_QUERY, "?auth=")
+}
+
+// --- Rotas WS --------------------------------------------------------------------
+
+test "25 WS routes match hand-written literal list" {
+    let expected: [contracts.routes.WsRoute; 25] = [
+        contracts.routes.WsRoute { name: "utilities/ping", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "inline" }
+        contracts.routes.WsRoute { name: "utilities/filepicker", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "args" }
+        contracts.routes.WsRoute { name: "loader/get_plugins", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "sync" }
+        contracts.routes.WsRoute { name: "loader/call_plugin_method", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-rpc" }
+        contracts.routes.WsRoute { name: "loader/call_legacy_plugin_method", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-rpc" }
+        contracts.routes.WsRoute { name: "loader/reload_plugin", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/install_plugin", replaySafe: false, defaultTimeoutNs: 1800000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "utilities/install_plugin", replaySafe: false, defaultTimeoutNs: 1800000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/uninstall_plugin", replaySafe: false, defaultTimeoutNs: 1800000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/enable_plugin", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/disable_plugin", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/set_plugin_order", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "loader/get_settings", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "sync" }
+        contracts.routes.WsRoute { name: "loader/set_setting", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "plugin-admin" }
+        contracts.routes.WsRoute { name: "zerodeck/health", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "health" }
+        contracts.routes.WsRoute { name: "zerodeck/update_status", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "update-status" }
+        contracts.routes.WsRoute { name: "zerodeck/system/status", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/check", replaySafe: false, defaultTimeoutNs: 180000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/plan", replaySafe: false, defaultTimeoutNs: 120000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/authorize", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/apply", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/operation", replaySafe: true, defaultTimeoutNs: 60000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/system/cancel", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "admin" }
+        contracts.routes.WsRoute { name: "zerodeck/cef/confirm", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "cef" }
+        contracts.routes.WsRoute { name: "zerodeck/cef/heartbeat", replaySafe: false, defaultTimeoutNs: 60000000000, handlerKind: "cef" }
+    ]
+    std.test.assert_eq("ws count", contracts.routes.WS_ROUTES.len(), 25)
+    for i in 0..25 {
+        let actual = contracts.routes.WS_ROUTES[i]
+        let want = expected[i]
+        std.test.assert_eq("name", actual.name, want.name)
+        std.test.assert_eq("replaySafe", actual.replaySafe, want.replaySafe)
+        std.test.assert_eq("defaultTimeoutNs", actual.defaultTimeoutNs, want.defaultTimeoutNs)
+        std.test.assert_eq("handlerKind", actual.handlerKind, want.handlerKind)
+    }
+    let expectedReplay: [str; 8] = [
+        "utilities/ping"
+        "utilities/filepicker"
+        "loader/get_plugins"
+        "loader/get_settings"
+        "zerodeck/health"
+        "zerodeck/update_status"
+        "zerodeck/system/status"
+        "zerodeck/system/operation"
+    ]
+    std.test.assert_eq("replay allowlist count", contracts.routes.REPLAY_SAFE_ROUTES.len(), 8)
+    for i in 0..8 {
+        std.test.assert_eq("replay safe", contracts.routes.REPLAY_SAFE_ROUTES[i], expectedReplay[i])
+        std.test.assert_eq("is_replay_safe", contracts.routes.is_replay_safe(expectedReplay[i]), true)
+    }
+    std.test.assert_eq("replay unsafe", contracts.routes.is_replay_safe("loader/install_plugin"), false)
+    std.test.assert_eq("replay unknown", contracts.routes.is_replay_safe("nope/unknown"), false)
+    std.test.assert_eq("timeout install", contracts.routes.call_timeout_ns("loader/install_plugin"), 1800000000000)
+    std.test.assert_eq("timeout check", contracts.routes.call_timeout_ns("zerodeck/system/check"), 180000000000)
+    std.test.assert_eq("timeout plan", contracts.routes.call_timeout_ns("zerodeck/system/plan"), 120000000000)
+    std.test.assert_eq("timeout unknown", contracts.routes.call_timeout_ns("nope/unknown"), 60000000000)
+    let .None = contracts.routes.ws_route("nope/unknown") else { assert false }
+    std.test.assert_eq("unknown route error", contracts.routes.UNKNOWN_ROUTE_ERROR, "RouteNotFoundError")
+    std.test.assert_eq("unknown route message prefix", contracts.routes.UNKNOWN_ROUTE_MESSAGE_PREFIX, "Route ")
+}
+
+// --- Discriminadores: WsCode e IpcCode sao enums distintos ---------------------
+
+fn ws_code_number(c: contracts.wire.WsCode) -> i16 {
+    contracts.wire.WsCode.wire(c)
+}
+
+fn ipc_code_number(c: contracts.wire.IpcCode) -> u8 {
+    contracts.wire.IpcCode.wire(c)
+}
+
+test "WsCode and IpcCode are distinct enums with exact wire numbers" {
+    std.test.assert_eq("Error", ws_code_number(contracts.wire.WsCode.Error), -1)
+    std.test.assert_eq("Call", ws_code_number(contracts.wire.WsCode.Call), 0)
+    std.test.assert_eq("Reply", ws_code_number(contracts.wire.WsCode.Reply), 1)
+    std.test.assert_eq("Discard", ws_code_number(contracts.wire.WsCode.Discard), 2)
+    std.test.assert_eq("ReceivedResponse", ws_code_number(contracts.wire.WsCode.ReceivedResponse), 3)
+    std.test.assert_eq("FullSync", ws_code_number(contracts.wire.WsCode.FullSync), 4)
+    std.test.assert_eq("Event", ws_code_number(contracts.wire.WsCode.Event), 5)
+    std.test.assert_eq("WS_CODE_ERROR", contracts.wire.WS_CODE_ERROR, -1)
+    std.test.assert_eq("WS_CODE_EVENT", contracts.wire.WS_CODE_EVENT, 5)
+    std.test.assert_eq("IPC Call", ipc_code_number(contracts.wire.IpcCode.Call), 0)
+    std.test.assert_eq("IPC Response", ipc_code_number(contracts.wire.IpcCode.Response), 1)
+    std.test.assert_eq("IPC Event", ipc_code_number(contracts.wire.IpcCode.Event), 2)
+    std.test.assert_eq("IPC Startup", ipc_code_number(contracts.wire.IpcCode.Startup), 3)
+    std.test.assert_eq("IPC_CODE_STARTUP", contracts.wire.IPC_CODE_STARTUP, 3)
+    let .Some(dec) = contracts.wire.WsCode.from_wire(-1) else { assert false }
+    std.test.assert_eq("from_wire(-1)", dec, contracts.wire.WsCode.Error)
+    let .Some(dec5) = contracts.wire.WsCode.from_wire(5) else { assert false }
+    std.test.assert_eq("from_wire(5)", dec5, contracts.wire.WsCode.Event)
+    let .None = contracts.wire.WsCode.from_wire(6) else { assert false }
+    let .None = contracts.wire.WsCode.from_wire(-2) else { assert false }
+    let .Some(ipc3) = contracts.wire.IpcCode.from_wire(3) else { assert false }
+    std.test.assert_eq("ipc from_wire(3)", ipc3, contracts.wire.IpcCode.Startup)
+    let .None = contracts.wire.IpcCode.from_wire(4) else { assert false }
+}
+
+// --- Limites --------------------------------------------------------------------
+
+test "all resource limits match hand-written literals" {
+    std.test.assert_eq("WS_MAX_MESSAGE_BYTES", contracts.limits.WS_MAX_MESSAGE_BYTES, 16777216)
+    std.test.assert_eq("WS_MAX_IN_FLIGHT_CALLS", contracts.limits.WS_MAX_IN_FLIGHT_CALLS, 64)
+    std.test.assert_eq("WS_MAX_QUEUED_CALLS", contracts.limits.WS_MAX_QUEUED_CALLS, 1024)
+    std.test.assert_eq("WS_MAX_IN_FLIGHT_CALLS_GLOBAL", contracts.limits.WS_MAX_IN_FLIGHT_CALLS_GLOBAL, 256)
+    std.test.assert_eq("WS_PING_INTERVAL_NS", contracts.limits.WS_PING_INTERVAL_NS, 30000000000)
+    std.test.assert_eq("WS_SYNC_CACHE_CAPACITY", contracts.limits.WS_SYNC_CACHE_CAPACITY, 256)
+    std.test.assert_eq("WS_SYNC_CACHE_TTL_NS", contracts.limits.WS_SYNC_CACHE_TTL_NS, 300000000000)
+    std.test.assert_eq("WORKER_MAX_CONCURRENT_CALLS", contracts.limits.WORKER_MAX_CONCURRENT_CALLS, 16)
+    std.test.assert_eq("WORKER_MAX_QUEUED_CALL_BYTES", contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES, 8388608)
+    std.test.assert_eq("WORKER_MAX_IPC_LINE_BYTES", contracts.limits.WORKER_MAX_IPC_LINE_BYTES, 4194304)
+    std.test.assert_eq("WORKER_MAX_IN_FLIGHT", contracts.limits.WORKER_MAX_IN_FLIGHT, 32)
+    std.test.assert_eq("RPC_TIMEOUT_NS", contracts.limits.RPC_TIMEOUT_NS, 60000000000)
+    std.test.assert_eq("CLIENT_DEADLINE_GRACE_NS", contracts.limits.CLIENT_DEADLINE_GRACE_NS, 5000000000)
+    std.test.assert_eq("CLIENT_DEFAULT_CALL_TIMEOUT_NS", contracts.limits.CLIENT_DEFAULT_CALL_TIMEOUT_NS, 65000000000)
+    std.test.assert_eq("INSTALL_TIMEOUT_NS", contracts.limits.INSTALL_TIMEOUT_NS, 1800000000000)
+    std.test.assert_eq("CLIENT_ADMIN_CALL_TIMEOUT_NS", contracts.limits.CLIENT_ADMIN_CALL_TIMEOUT_NS, 1805000000000)
+    std.test.assert_eq("SYSTEM_CHECK_TIMEOUT_NS", contracts.limits.SYSTEM_CHECK_TIMEOUT_NS, 180000000000)
+    std.test.assert_eq("SYSTEM_PLAN_TIMEOUT_NS", contracts.limits.SYSTEM_PLAN_TIMEOUT_NS, 120000000000)
+    std.test.assert_eq("DAEMON_SHUTDOWN_BUDGET_NS", contracts.limits.DAEMON_SHUTDOWN_BUDGET_NS, 12000000000)
+    std.test.assert_eq("SYSTEMD_TIMEOUT_STOP_NS", contracts.limits.SYSTEMD_TIMEOUT_STOP_NS, 15000000000)
+    std.test.assert_eq("ADMIN_PLAN_LIFETIME_NS", contracts.limits.ADMIN_PLAN_LIFETIME_NS, 300000000000)
+    std.test.assert_eq("ADMIN_OPERATION_LEASE_NS", contracts.limits.ADMIN_OPERATION_LEASE_NS, 900000000000)
+    std.test.assert_eq("PLUGIN_MAX_ZIP_BYTES", contracts.limits.PLUGIN_MAX_ZIP_BYTES, 134217728)
+    std.test.assert_eq("PLUGIN_MAX_REMOTE_BINARY_BYTES", contracts.limits.PLUGIN_MAX_REMOTE_BINARY_BYTES, 268435456)
+    std.test.assert_eq("PLUGIN_MAX_ARCHIVE_ENTRIES", contracts.limits.PLUGIN_MAX_ARCHIVE_ENTRIES, 10000)
+    std.test.assert_eq("PLUGIN_MAX_EXTRACTED_BYTES", contracts.limits.PLUGIN_MAX_EXTRACTED_BYTES, 536870912)
+    std.test.assert_eq("BACKUP_MAX_BYTES", contracts.limits.BACKUP_MAX_BYTES, 268435456)
+    std.test.assert_eq("CATALOG_MAX_BYTES", contracts.limits.CATALOG_MAX_BYTES, 16384)
+    std.test.assert_eq("STAGING_MAX_DOWNLOAD_BYTES", contracts.limits.STAGING_MAX_DOWNLOAD_BYTES, 536870912)
+    std.test.assert_eq("STAGING_IDLE_TIMEOUT_NS", contracts.limits.STAGING_IDLE_TIMEOUT_NS, 30000000000)
+}
+
+// --- WsMessage: absent vs null `args`, round-trip -------------------------------
+
+fn rejects_ws(text: str) -> bool {
+    try {
+        let _ = std.json.decode<contracts.wire.WsMessage>(text)?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+}
+
+test "WsMessage call round-trip with absent and null args" {
+    let absentCall = "{\"type\":0,\"id\":9,\"route\":\"utilities/ping\"}"
+    let decoded = std.json.decode<contracts.wire.WsMessage>(absentCall)?
+    match decoded {
+        .Call { id, route, args } => {
+            std.test.assert_eq("id", id, 9)
+            std.test.assert_eq("route", route, "utilities/ping")
+            std.test.assert_eq("absent args default", args.len(), 0)
+        }
+        _ => assert false
+    }
+    let encoded = std.json.encode(decoded)
+    std.test.assert_eq("re-encoded absent args", encoded, "{\"type\":0,\"id\":9,\"route\":\"utilities/ping\",\"args\":[]}")
+    let roundtrip = std.json.decode<contracts.wire.WsMessage>(encoded)?
+    std.test.assert_eq("round-trip", std.json.encode(roundtrip), encoded)
+    let nullArgs = "{\"type\":0,\"id\":9,\"route\":\"utilities/ping\",\"args\":null}"
+    std.test.assert_eq("null args rejected", rejects_ws(nullArgs), true)
+}
+
+test "WsMessage reply and event round-trip with absent and null args" {
+    let nullResult = "{\"type\":1,\"id\":11,\"result\":null}"
+    let reply = std.json.decode<contracts.wire.WsMessage>(nullResult)?
+    match reply {
+        .Reply { id, result } => {
+            std.test.assert_eq("id", id, 11)
+            std.test.assert_eq("null result", result, std.json.Value.Null)
+        }
+        _ => assert false
+    }
+    std.test.assert_eq("reply round-trip", std.json.encode(reply), nullResult)
+    std.test.assert_eq("missing result rejected", rejects_ws("{\"type\":1,\"id\":11}"), true)
+
+    let absentEvent = "{\"type\":5,\"event\":\"loader/plugins_changed\"}"
+    let event = std.json.decode<contracts.wire.WsMessage>(absentEvent)?
+    match event {
+        .Event { event: name, args } => {
+            std.test.assert_eq("event name", name, "loader/plugins_changed")
+            std.test.assert_eq("absent event args", args.len(), 0)
+        }
+        _ => assert false
+    }
+    let encoded = std.json.encode(event)
+    std.test.assert_eq("re-encoded event args", encoded, "{\"type\":5,\"event\":\"loader/plugins_changed\",\"args\":[]}")
+    std.test.assert_eq("event round-trip", std.json.encode(std.json.decode<contracts.wire.WsMessage>(encoded)?), encoded)
+    std.test.assert_eq("null event args rejected", rejects_ws("{\"type\":5,\"event\":\"x\",\"args\":null}"), true)
+}
+
+test "WsMessage full sync and error frames round-trip" {
+    let full = "{\"type\":4,\"messages\":[{\"id\":1,\"route\":\"utilities/ping\",\"args\":[]},{\"id\":2,\"route\":\"loader/get_plugins\"}]}"
+    let canonical = "{\"type\":4,\"messages\":[{\"id\":1,\"route\":\"utilities/ping\",\"args\":[]},{\"id\":2,\"route\":\"loader/get_plugins\",\"args\":[]}]}"
+    let decoded = std.json.decode<contracts.wire.WsMessage>(full)?
+    std.test.assert_eq("full sync canonical encode", std.json.encode(decoded), canonical)
+    std.test.assert_eq("full sync round-trip", std.json.encode(std.json.decode<contracts.wire.WsMessage>(canonical)?), canonical)
+    let err = "{\"type\":-1,\"id\":3,\"error\":{\"name\":\"RouteNotFoundError\",\"error\":\"Route nope/unknown does not exist.\",\"traceback\":null}}"
+    let errMsg = std.json.decode<contracts.wire.WsMessage>(err)?
+    std.test.assert_eq("error round-trip", std.json.encode(errMsg), err)
+    std.test.assert_eq("unknown type rejected", rejects_ws("{\"type\":6,\"id\":1}"), true)
+}
+
+// --- Byte-exact WsMessage serialization against real fixtures ------------------
+// Compact forms of `tests/compat/protocol/plugin_summary_static.json`,
+// `tests/compat/protocol/plugin_health_entries.json`, and
+// `tests/compat/protocol/update_status_reply.json` (copied verbatim from
+// `frontend/tests/fixtures/protocol/`; `test_caps: []` keeps fixtures embedded).
+
+test "WsMessage Reply is byte-exact for plugin_summary_static fixture" {
+    let fixture = "{\"name\":\"StaticDemo\",\"version\":null,\"load_type\":0,\"disabled\":false,\"loadable\":true,\"passive\":false,\"state\":\"Stopped\",\"failure_reason\":null,\"revision\":null}"
+    let value = std.json.Value.parse(fixture)?
+    let msg = contracts.wire.WsMessage.Reply { id: 7, result: value }
+    let want = "{\"type\":1,\"id\":7,\"result\":{\"name\":\"StaticDemo\",\"version\":null,\"load_type\":0,\"disabled\":false,\"loadable\":true,\"passive\":false,\"state\":\"Stopped\",\"failure_reason\":null,\"revision\":null}}"
+    std.test.assert_eq("byte-exact reply", std.json.encode(msg), want)
+    let back = std.json.decode<contracts.wire.WsMessage>(want)?
+    match back {
+        .Reply { id, result } => {
+            std.test.assert_eq("id", id, 7)
+            std.test.assert_eq("result equals fixture", result, std.json.Value.parse(fixture)?)
+        }
+        _ => assert false
+    }
+}
+
+test "WsMessage Event is byte-exact for plugin_health_entries fixture" {
+    let fixture = "[{\"name\":\"RunningPlugin\",\"state\":\"Running\",\"pid\":4321,\"rss_bytes\":1048576,\"cpu_seconds\":1.5},{\"name\":\"StoppedPlugin\",\"state\":\"Stopped\",\"pid\":null,\"rss_bytes\":null,\"cpu_seconds\":null}]"
+    let args = std.json.decode<Vec<std.json.Value>>(fixture)?
+    let msg = contracts.wire.WsMessage.Event { event: "zerodeck/health", args }
+    let want = "{\"type\":5,\"event\":\"zerodeck/health\",\"args\":[{\"name\":\"RunningPlugin\",\"state\":\"Running\",\"pid\":4321,\"rss_bytes\":1048576,\"cpu_seconds\":1.5},{\"name\":\"StoppedPlugin\",\"state\":\"Stopped\",\"pid\":null,\"rss_bytes\":null,\"cpu_seconds\":null}]}"
+    std.test.assert_eq("byte-exact event", std.json.encode(msg), want)
+    let back = std.json.decode<contracts.wire.WsMessage>(want)?
+    match back {
+        .Event { event: name, args } => {
+            std.test.assert_eq("event", name, "zerodeck/health")
+            std.test.assert_eq("args equal fixture array", args, std.json.decode<Vec<std.json.Value>>(fixture)?)
+        }
+        _ => assert false
+    }
+}
+
+test "WsMessage Reply is byte-exact for update_status_reply fixture" {
+    let fixture = "{\"installed\":{\"version\":\"1.2.3\",\"build_id\":\"build-1\",\"safe_mode\":true,\"python_host_ready\":true},\"update\":{\"schema\":1,\"checked_at\":1700000000,\"channel\":\"stable\",\"outcome\":\"available\",\"available\":{\"version\":\"0.2.0\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"channel\":\"stable\"},\"valid_until\":1700086400,\"failure\":null}}"
+    let value = std.json.Value.parse(fixture)?
+    let msg = contracts.wire.WsMessage.Reply { id: 42, result: value }
+    let want = "{\"type\":1,\"id\":42,\"result\":{\"installed\":{\"version\":\"1.2.3\",\"build_id\":\"build-1\",\"safe_mode\":true,\"python_host_ready\":true},\"update\":{\"schema\":1,\"checked_at\":1700000000,\"channel\":\"stable\",\"outcome\":\"available\",\"available\":{\"version\":\"0.2.0\",\"digest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"channel\":\"stable\"},\"valid_until\":1700086400,\"failure\":null}}}"
+    std.test.assert_eq("byte-exact reply", std.json.encode(msg), want)
+    std.test.assert_eq("round-trip", std.json.encode(std.json.decode<contracts.wire.WsMessage>(want)?), want)
+}
+
+// --- DTO wire field names, error codes, version placeholders --------------------
+
+test "plugin and error DTOs match wire names" {
+    let entry = contracts.plugin.PluginEntry {
+        name: "StaticDemo"
+        version: .None
+        load_type: 0
+        disabled: false
+        loadable: true
+        passive: false
+        state: contracts.plugin.PluginState.Stopped
+        failure_reason: .None
+        revision: .None
+    }
+    std.test.assert_eq("PluginEntry", std.json.encode(entry), "{\"name\":\"StaticDemo\",\"version\":null,\"load_type\":0,\"disabled\":false,\"loadable\":true,\"passive\":false,\"state\":\"Stopped\",\"failure_reason\":null,\"revision\":null}")
+    let manifest = contracts.plugin.PackageManifest {
+        version: .Some("1.2.3")
+        package_type: .Some("module")
+        remote_binary: Vec<contracts.plugin.RemoteBinarySpec>.new()
+    }
+    std.test.assert_eq("PackageManifest", std.json.encode(manifest), "{\"version\":\"1.2.3\",\"type\":\"module\",\"remote_binary\":[]}")
+    let err = contracts.error.ProtocolError.MissingField("id")
+    std.test.assert_eq("ProtocolError", contracts.error.ProtocolError.message(err), "missing required field `id`")
+    std.test.assert_eq("unknown route code", contracts.error.is_wire_error_code("RouteNotFoundError"), true)
+    std.test.assert_eq("BackendError code", contracts.error.is_wire_error_code("BackendError"), true)
+    std.test.assert_eq("unknown code", contracts.error.is_wire_error_code("NoSuchError"), false)
+    std.test.assert_eq("error code count", contracts.error.WIRE_ERROR_CODES.len(), 29)
+    std.test.assert_eq("declared version placeholder", contracts.version.DECLARED_VERSION, "")
+    std.test.assert_eq("declared python version placeholder", contracts.version.DECLARED_PYTHON_VERSION, "")
+    std.test.assert_eq("declared build id placeholder", contracts.version.DECLARED_BUILD_ID, "")
+}

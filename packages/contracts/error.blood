@@ -1,0 +1,69 @@
+/// Neutral protocol error enum and wire error code strings.
+/// Authority: `crates/zerodeck-protocol/src/error.rs:5-25` (`ProtocolError`),
+/// `crates/zerodeck-server/src/ws/{errors,dispatch,admin,socket}.rs` (`ws_error` names).
+/// Data only: no parsing, no `fails` plumbing, no `caps`.
+namespace contracts.error
+
+/// Wire, IPC and manifest parsing/validation errors (`ProtocolError`).
+/// Display strings match `thiserror` in `crates/zerodeck-protocol/src/error.rs:5-25`.
+@derive(Eq, Show)
+pub enum ProtocolError {
+    InvalidJson(str)
+    MissingMessageType
+    UnknownMessageType(i64)
+    UnexpectedMessageDirection(i64)
+    MissingField(str)
+}
+
+pub fn ProtocolError.message(e: ProtocolError) -> str {
+    match e {
+        .InvalidJson(detail) => "invalid JSON payload: ${detail}"
+        .MissingMessageType => "missing or non-integer message type discriminator"
+        .UnknownMessageType(code) => "unknown message type code: ${code}"
+        .UnexpectedMessageDirection(code) => "unexpected message direction for type code: ${code}"
+        .MissingField(field) => "missing required field `${field}`"
+    }
+}
+
+/// Exact `name` strings emitted in `WsErrorDetail` by `ws_error` (sorted lexicographically).
+/// Unknown route names are always `RouteNotFoundError` (fail-closed).
+pub const WIRE_ERROR_CODES: [str; 29] = [
+    "AdminAuthorizationRequired"
+    "AdminProtocolError"
+    "AdminRejected"
+    "AdminUnavailableError"
+    "ArchiveError"
+    "BackendError"
+    "CallTimeoutError"
+    "CefError"
+    "CefUnavailableError"
+    "ConfirmationRequiredError"
+    "DuplicatePluginNameError"
+    "HttpPolicyError"
+    "MissingSha256Error"
+    "OperationConflictError"
+    "PassivePluginError"
+    "PathEscapeError"
+    "PermissionError"
+    "PluginAdministrationRequiredError"
+    "PluginBlockedError"
+    "PluginDisabledError"
+    "PluginFailedError"
+    "PluginNotFoundError"
+    "RouteNotFoundError"
+    "SafeModeError"
+    "Sha256MismatchError"
+    "StaleCefConfirmation"
+    "TooManyPendingCalls"
+    "ValueError"
+    "WorkerStopped"
+]
+
+pub fn is_wire_error_code(code: str) -> bool {
+    for known in WIRE_ERROR_CODES {
+        if known == code {
+            return true
+        }
+    }
+    false
+}

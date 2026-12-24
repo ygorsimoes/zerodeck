@@ -1,0 +1,569 @@
+/// Pure user-level integration ownership and cleanup rules (ADR 0012).
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-updater/src/user_integration.rs`
+/// - `docs/architecture/adr/0012-user-integration-provenance.md`
+///
+/// Zero I/O (`caps: []`). Only artifacts with proven installer provenance (`created == true`,
+/// inside the canonical target home, non-symlink, matching recorded symlink target or SHA-256)
+/// are selected for removal. Invalid, unreadable, or newer-schema records NEVER fall back to
+/// legacy cleanup and preserve every file and the record itself untouched.
+namespace host
+
+// `crates/zerodeck-updater/src/user_integration.rs:19-33`.
+pub const INTEGRATION_SCHEMA: u32 = 2u32
+pub const INTEGRATION_RELATIVE: str = ".local/state/zerodeck/install-integration.json"
+pub const PATH_BLOCK_BEGIN: str = "# >>> zerodeck PATH >>>"
+pub const PATH_BLOCK_END: str = "# <<< zerodeck PATH <<<"
+pub const MAX_RECORD_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_SHELL_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+pub fn allowed_shell_file_names() -> Vec<str> {
+    let names = Vec.with_capacity<str>(6u64)
+    names.push(".profile")
+    names.push(".bash_profile")
+    names.push(".bash_login")
+    names.push(".bashrc")
+    names.push(".zshrc")
+    names.push(".zprofile")
+    names
+}
+
+pub fn is_allowed_shell_file(name: str) -> bool {
+    str_vec_contains(allowed_shell_file_names(), name)
+}
+
+pub fn is_allowed_desktop_entry_name(name: str) -> bool {
+    name.starts_with("zerodeck-") && name.ends_with(".desktop")
+}
+
+/// Recorded symlink entry (`user_integration.rs:62-67`).
+@derive(Eq)
+pub struct RecordedLink {
+    pub path: str,
+    pub target: str,
+    pub created: bool,
+}
+
+/// Recorded shell block or desktop entry (`user_integration.rs:70-74`).
+@derive(Eq)
+pub struct RecordedFile {
+    pub path: str,
+    pub sha256: str,
+    pub created: bool,
+}
+
+/// Validated integration record (`user_integration.rs:53-59`).
+@derive(Eq)
+pub struct IntegrationRecord {
+    pub schema: u32,
+    pub user: str,
+    pub home: str,
+    pub links: Vec<RecordedLink>,
+    pub shell_files: Vec<RecordedFile>,
+    pub desktop_entries: Vec<RecordedFile>,
+}
+
+/// State of reading the integration record (`user_integration.rs:37-49`).
+@derive(Eq)
+pub enum IntegrationRecordState {
+    Missing,
+    Valid { record: IntegrationRecord },
+    Invalid { reason: str },
+    UnsupportedSchema { schema: u32 },
+    Unreadable { reason: str },
+}
+
+/// Observed symlink facts passed in by the adapter (`user_integration.rs:394-409`).
+@derive(Eq)
+pub struct LinkFact {
+    pub path: str,
+    pub exists: bool,
+    pub is_symlink: bool,
+    pub parent_within_home: bool,
+    pub actual_target: str,
+}
+
+/// Observed regular-file facts for shell files and desktop entries
+/// (`user_integration.rs:411-458`).
+@derive(Eq)
+pub struct IntegrationFileFact {
+    pub path: str,
+    pub exists: bool,
+    pub is_regular: bool,
+    pub is_symlink: bool,
+    pub parent_within_home: bool,
+    pub size: u64,
+    pub has_complete_block: bool,
+    pub block_sha256: str,
+    pub full_sha256: str,
+    pub ends_with_newline: bool,
+    pub has_begin_marker: bool,
+    pub has_end_marker: bool,
+}
+
+/// Side-effect-free cleanup plan (`user_integration.rs:78-88`).
+@derive(Eq)
+pub struct UserIntegrationPlan {
+    pub user_home: str,
+    pub remove_links: Vec<RecordedLink>,
+    pub remove_shell_files: Vec<RecordedFile>,
+    pub remove_desktop_entries: Vec<RecordedFile>,
+    pub preserved: Vec<str>,
+    pub rewrite_record: bool,
+}
+
+/// Post-cleanup disposition of `install-integration.json` (`user_integration.rs:581-634`).
+@derive(Copy, Eq)
+pub enum RecordUpdate {
+    PreserveUntouched,
+    Rewrite,
+    Delete,
+}
+
+/// Parses and validates an integration record document (`user_integration.rs:102-222`).
+///
+/// Schema 1 legacy `link` field is read with `created = false` (conservative).
+pub fn parse_integration_record(
+    bytes: [u8],
+    user_home: str,
+    is_regular: bool,
+    is_symlink: bool,
+) -> IntegrationRecordState {
+    if !is_regular || is_symlink {
+        return .Invalid { reason: "the integration record is not a regular file" }
+    }
+    if bytes.len() > MAX_RECORD_BYTES {
+        return .Invalid { reason: "the integration record is too large" }
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Invalid { reason: "malformed JSON" },
+    }
+    if !value.is_object() {
+        return .Invalid { reason: "record must be a JSON object" }
+    }
+    let .Some(schema_v) = value.get_view("schema") else {
+        return .Invalid { reason: "the record has no integer schema" }
+    }
+    let .Some(schema_u64) = schema_v.as_u64() else {
+        return .Invalid { reason: "the record has no integer schema" }
+    }
+    let schema = if schema_u64 > 4294967295u64 { 4294967295u32 } else { schema_u64.to_u32() }
+    if schema > INTEGRATION_SCHEMA {
+        return .UnsupportedSchema { schema }
+    }
+    if schema == 0u32 {
+        return .Invalid { reason: "unsupported schema 0" }
+    }
+
+    let .Some(user_v) = value.get_view("user") else {
+        return .Invalid { reason: "the record has no user" }
+    }
+    let .Some(user) = user_v.as_str() else {
+        return .Invalid { reason: "the record has no user" }
+    }
+    if user.is_empty() {
+        return .Invalid { reason: "the record has no user" }
+    }
+
+    let .Some(home_v) = value.get_view("home") else {
+        return .Invalid { reason: "the record has no home" }
+    }
+    let .Some(home) = home_v.as_str() else {
+        return .Invalid { reason: "the record has no home" }
+    }
+    if trim_trailing_slashes(home) != trim_trailing_slashes(user_home) {
+        return .Invalid { reason: "the record belongs to another home" }
+    }
+
+    let links = Vec.new<RecordedLink>()
+    // Schema 1 did not distinguish created vs pre-existing link (`user_integration.rs:154-161`).
+    if value.get_view("link") is .Some(link_v) {
+        if link_v.as_str() is .Some(link_path) {
+            links.push(RecordedLink { path: link_path.clone(), target: "", created: false })
+        }
+    }
+    if value.get_view("links") is .Some(links_v) {
+        if !links_v.is_array() {
+            return .Invalid { reason: "`links` is not an array" }
+        }
+        for i in 0u64..links_v.len() {
+            let .Some(item) = links_v.at_view(i) else {
+                return .Invalid { reason: "malformed link entry" }
+            }
+            if !item.is_object() {
+                return .Invalid { reason: "malformed link entry" }
+            }
+            let .Some(p_v) = item.get_view("path") else {
+                return .Invalid { reason: "a link entry has no path" }
+            }
+            let .Some(p) = p_v.as_str() else {
+                return .Invalid { reason: "a link entry has no path" }
+            }
+            let .Some(t_v) = item.get_view("target") else {
+                return .Invalid { reason: "a link entry has no target" }
+            }
+            let .Some(t) = t_v.as_str() else {
+                return .Invalid { reason: "a link entry has no target" }
+            }
+            let created = match item.get_view("created") {
+                .Some(c_v) => match c_v.as_bool() {
+                    .Some(b) => b,
+                    .None => false,
+                },
+                .None => false,
+            }
+            links.push(RecordedLink { path: p.clone(), target: t.clone(), created })
+        }
+    }
+
+    let shell_files = match parse_recorded_files_field(value, "shell_files") {
+        .Ok(files) => files,
+        .Err(reason) => return .Invalid { reason },
+    }
+    let desktop_entries = match parse_recorded_files_field(value, "desktop_entries") {
+        .Ok(files) => files,
+        .Err(reason) => return .Invalid { reason },
+    }
+
+    .Valid {
+        record: IntegrationRecord {
+            schema,
+            user: user.clone(),
+            home: trim_trailing_slashes(user_home),
+            links,
+            shell_files,
+            desktop_entries,
+        },
+    }
+}
+
+priv fn parse_recorded_files_field(doc: std.json.Value, field: str) -> Result<Vec<RecordedFile>, str> {
+    let .Some(arr_v) = doc.get_view(field) else {
+        return .Ok(Vec.new<RecordedFile>())
+    }
+    if !arr_v.is_array() {
+        return .Err("field is not an array")
+    }
+    let out = Vec.with_capacity<RecordedFile>(arr_v.len())
+    for i in 0u64..arr_v.len() {
+        let .Some(item) = arr_v.at_view(i) else {
+            return .Err("malformed file entry")
+        }
+        if !item.is_object() {
+            return .Err("malformed file entry")
+        }
+        let .Some(p_v) = item.get_view("path") else {
+            return .Err("a file entry has no path")
+        }
+        let .Some(p) = p_v.as_str() else {
+            return .Err("a file entry has no path")
+        }
+        let .Some(s_v) = item.get_view("sha256") else {
+            return .Err("a file entry has no valid digest")
+        }
+        let .Some(s) = s_v.as_str() else {
+            return .Err("a file entry has no valid digest")
+        }
+        let .Some(norm_sha) = to_lower_sha256(s) else {
+            return .Err("a file entry has no valid digest")
+        }
+        let created = match item.get_view("created") {
+            .Some(c_v) => match c_v.as_bool() {
+                .Some(b) => b,
+                .None => false,
+            },
+            .None => false,
+        }
+        out.push(RecordedFile { path: p.clone(), sha256: norm_sha, created })
+    }
+    .Ok(out)
+}
+
+priv fn find_link_fact(facts: Vec<LinkFact>, path: str) -> Option<LinkFact> {
+    for fact in facts {
+        if fact.path == path {
+            return .Some(fact.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_file_fact(facts: Vec<IntegrationFileFact>, path: str) -> Option<IntegrationFileFact> {
+    for fact in facts {
+        if fact.path == path {
+            return .Some(fact.clone())
+        }
+    }
+    .None
+}
+
+/// True when `path` is inside canonical `user_home` without `..` traversal
+/// (`user_integration.rs:460-466`).
+pub fn is_inside_home(path: str, user_home: str) -> bool {
+    is_absolute_normalized(path) && path_is_within(path, user_home)
+}
+
+/// Validates a recorded `zerodeck` symlink against observed disk facts
+/// (`user_integration.rs:394-409`).
+pub fn is_safe_recorded_link(link: RecordedLink, user_home: str, fact: LinkFact) -> bool {
+    if !link.created {
+        return false
+    }
+    if !is_inside_home(link.path, user_home) {
+        return false
+    }
+    if path_basename(link.path) != "zerodeck" {
+        return false
+    }
+    if !is_absolute_normalized(link.target) || !link.target.ends_with("bin/zerodeckctl") {
+        return false
+    }
+    if !fact.exists || !fact.is_symlink || !fact.parent_within_home {
+        return false
+    }
+    fact.actual_target == link.target
+}
+
+/// Validates a recorded shell file block against observed disk facts
+/// (`user_integration.rs:411-425`).
+pub fn validate_recorded_shell_file(
+    path: str,
+    expected_sha256: str,
+    user_home: str,
+    fact: IntegrationFileFact,
+) -> Result<(), str> {
+    if !is_allowed_shell_file(path_basename(path)) {
+        return .Err("unsupported shell file")
+    }
+    if !is_inside_home(path, user_home) {
+        return .Err("the path leaves the home")
+    }
+    if !fact.exists || !fact.is_regular || fact.is_symlink || !fact.parent_within_home {
+        return .Err("not a regular file inside home")
+    }
+    if fact.size > MAX_SHELL_FILE_BYTES {
+        return .Err("file is too large")
+    }
+    if !fact.has_complete_block {
+        return .Err("no complete installer block")
+    }
+    if !sha256_matches_ci(fact.block_sha256, expected_sha256) {
+        return .Err("block changed since it was recorded")
+    }
+    .Ok(())
+}
+
+/// Validates a recorded Desktop entry against observed disk facts
+/// (`user_integration.rs:427-443`).
+pub fn validate_recorded_desktop_entry(
+    path: str,
+    expected_sha256: str,
+    user_home: str,
+    fact: IntegrationFileFact,
+) -> Result<(), str> {
+    if !is_allowed_desktop_entry_name(path_basename(path)) {
+        return .Err("unsupported Desktop entry")
+    }
+    if !is_inside_home(path, user_home) {
+        return .Err("the path leaves the home")
+    }
+    if !fact.exists || !fact.is_regular || fact.is_symlink || !fact.parent_within_home {
+        return .Err("not a regular file inside home")
+    }
+    if fact.size > MAX_SHELL_FILE_BYTES {
+        return .Err("file is too large")
+    }
+    if !sha256_matches_ci(fact.full_sha256, expected_sha256) {
+        return .Err("content changed since it was recorded")
+    }
+    .Ok(())
+}
+
+/// Plans user-level cleanup from parsed record state and disk facts
+/// (`user_integration.rs:226-318`).
+pub fn plan_user_integration(
+    user_home: str,
+    record_state: IntegrationRecordState,
+    link_facts: Vec<LinkFact>,
+    file_facts: Vec<IntegrationFileFact>,
+    legacy_profile_expected_sha256: Option<str>,
+) -> UserIntegrationPlan {
+    let home = trim_trailing_slashes(user_home)
+    let remove_links = Vec.new<RecordedLink>()
+    let remove_shell_files = Vec.new<RecordedFile>()
+    let remove_desktop_entries = Vec.new<RecordedFile>()
+    let preserved = Vec.new<str>()
+
+    match record_state {
+        .Missing => {
+            // Only an exact legacy `.profile` block for `~/.local/bin` may be removed without a record.
+            let profile_path = path_join(home, ".profile")
+            match legacy_profile_expected_sha256 {
+                .Some(expected) => match find_file_fact(file_facts, profile_path.clone()) {
+                    .Some(fact) => match validate_recorded_shell_file(profile_path.clone(), expected.clone(), home, fact) {
+                        .Ok(_) => remove_shell_files.push(RecordedFile {
+                            path: profile_path,
+                            sha256: expected.clone(),
+                            created: true,
+                        }),
+                        .Err(reason) => preserved.push("legacy .profile preserved: $reason"),
+                    },
+                    .None => preserved.push("no integration record: legacy artifacts preserved"),
+                },
+                .None => preserved.push("no integration record: legacy artifacts preserved"),
+            }
+            return UserIntegrationPlan {
+                user_home: home,
+                remove_links,
+                remove_shell_files,
+                remove_desktop_entries,
+                preserved,
+                rewrite_record: true,
+            }
+        }
+        .Invalid { reason } => {
+            preserved.push("integration record preserved: $reason")
+            return UserIntegrationPlan {
+                user_home: home,
+                remove_links,
+                remove_shell_files,
+                remove_desktop_entries,
+                preserved,
+                rewrite_record: false,
+            }
+        }
+        .UnsupportedSchema { schema: _ } => {
+            preserved.push("integration record schema is newer than this build; all artifacts preserved")
+            return UserIntegrationPlan {
+                user_home: home,
+                remove_links,
+                remove_shell_files,
+                remove_desktop_entries,
+                preserved,
+                rewrite_record: false,
+            }
+        }
+        .Unreadable { reason } => {
+            preserved.push("integration record unreadable: $reason")
+            return UserIntegrationPlan {
+                user_home: home,
+                remove_links,
+                remove_shell_files,
+                remove_desktop_entries,
+                preserved,
+                rewrite_record: false,
+            }
+        }
+        .Valid { record } => {
+            for link in record.links {
+                if !link.created {
+                    preserved.push("preserved pre-existing link ${link.path}")
+                    continue
+                }
+                match find_link_fact(link_facts, link.path) {
+                    .Some(fact) => {
+                        if is_safe_recorded_link(link.clone(), home, fact) {
+                            remove_links.push(link.clone())
+                        } else {
+                            preserved.push("preserved changed link ${link.path}")
+                        }
+                    }
+                    .None => preserved.push("preserved missing or unchecked link ${link.path}"),
+                }
+            }
+            for file in record.shell_files {
+                if !file.created {
+                    preserved.push("preserved pre-existing file ${file.path}")
+                    continue
+                }
+                match find_file_fact(file_facts, file.path) {
+                    .Some(fact) => match validate_recorded_shell_file(file.path, file.sha256, home, fact) {
+                        .Ok(_) => remove_shell_files.push(file.clone()),
+                        .Err(reason) => preserved.push("preserved ${file.path}: $reason"),
+                    },
+                    .None => preserved.push("preserved missing or unchecked file ${file.path}"),
+                }
+            }
+            for entry in record.desktop_entries {
+                if !entry.created {
+                    preserved.push("preserved pre-existing file ${entry.path}")
+                    continue
+                }
+                match find_file_fact(file_facts, entry.path) {
+                    .Some(fact) => match validate_recorded_desktop_entry(entry.path, entry.sha256, home, fact) {
+                        .Ok(_) => remove_desktop_entries.push(entry.clone()),
+                        .Err(reason) => preserved.push("preserved ${entry.path}: $reason"),
+                    },
+                    .None => preserved.push("preserved missing or unchecked file ${entry.path}"),
+                }
+            }
+            UserIntegrationPlan {
+                user_home: home,
+                remove_links,
+                remove_shell_files,
+                remove_desktop_entries,
+                preserved,
+                rewrite_record: true,
+            }
+        }
+    }
+}
+
+/// Checks whether a shell PATH block may be appended idempotently (`user_integration.rs:322-350`,
+/// ADR 0012). Fish and unknown shells are refused.
+pub fn can_integrate_shell(
+    shell: str,
+    user_home: str,
+    fact: IntegrationFileFact,
+    record_state: IntegrationRecordState,
+) -> bool {
+    if shell != "bash" && shell != "zsh" {
+        return false
+    }
+    match record_state {
+        .Missing | .Valid { .. } => {}
+        .Invalid { .. } | .UnsupportedSchema { .. } | .Unreadable { .. } => return false,
+    }
+    if !is_inside_home(fact.path, user_home) {
+        return false
+    }
+    if !fact.exists || !fact.is_regular || fact.is_symlink || !fact.parent_within_home {
+        return false
+    }
+    if fact.size > MAX_SHELL_FILE_BYTES {
+        return false
+    }
+    if fact.has_begin_marker || fact.has_end_marker {
+        return false
+    }
+    if fact.size > 0u64 && !fact.ends_with_newline {
+        return false
+    }
+    true
+}
+
+/// Decides whether `install-integration.json` is kept untouched, rewritten, or deleted
+/// (`user_integration.rs:560-634`).
+pub fn decide_record_after_cleanup(
+    rewrite_record: bool,
+    remaining_links: u64,
+    remaining_shell_files: u64,
+    remaining_desktop_entries: u64,
+    preserved_count: u64,
+) -> RecordUpdate {
+    if !rewrite_record {
+        return .PreserveUntouched
+    }
+    if remaining_links == 0u64
+        && remaining_shell_files == 0u64
+        && remaining_desktop_entries == 0u64
+        && preserved_count == 0u64
+    {
+        .Delete
+    } else {
+        .Rewrite
+    }
+}

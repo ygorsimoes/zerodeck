@@ -320,6 +320,4 @@ pub enum FailureAction {
         journal_action: journal.Action,
         cleanup_warning: bool,
     },
-    /// Ambiguous or non-canonical commit marker: fail closed and touch nothing.
-    FailClosedAmbiguous,
 }

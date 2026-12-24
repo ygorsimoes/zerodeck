@@ -12,11 +12,10 @@
 ///   (`descriptor_sequences` for exact-release descriptors)
 /// - `docs/architecture/adr/0018-channel-selection-and-pinning.md`
 ///
-/// Deliberate tightening vs Rust:
-/// - In Rust `catalog.rs:465` and `zerodeck-protocol/src/preview.rs:193`, sequence check uses `<`
-///   (allowing re-reads of the exact same sequence). Here `accept(existing, candidate, now_ns)`
-///   enforces STRICT forward progress (`candidate.sequence > floor`) so equal sequence is rejected
-///   as a replay, matching the block 10b invariant contract.
+/// Sequence admission matches Rust `catalog.rs:465`, `install_manifest.rs:88,244`,
+/// `zerodeck-install.rs:997` and `zerodeck-protocol/src/preview.rs:187`: only a sequence below the
+/// stored floor is rejected, while re-reading the same signed sequence is accepted.
+/// `preview_revocations` preserves the exact order and duplicates of serde on read/write.
 ///
 /// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
 namespace trust

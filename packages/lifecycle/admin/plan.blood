@@ -265,7 +265,17 @@ priv fn validate_target_shape(target: Target) -> Result<(), PlanRejection> {
 
 priv fn validate_action_shape(plan: Plan) -> Result<(), PlanRejection> {
     match plan.action {
-        .CheckUpdates { .. } => .Err(.InvalidAction),
+        .CheckUpdates { channel } => {
+            // Protocol `validate_admin_action` accepts CheckUpdates with the same closed channel
+            // set as Upgrade; `validate_admin_plan` only rejects a source/anchor on it.
+            if !valid_channel(channel) {
+                return .Err(.InvalidChannel)
+            }
+            if plan.source_generation.is_some() || plan.source_anchor.is_some() {
+                return .Err(.UnexpectedSource)
+            }
+            .Ok(())
+        }
         .Upgrade { channel } => {
             if !valid_channel(channel) {
                 return .Err(.InvalidChannel)

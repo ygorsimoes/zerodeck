@@ -41,15 +41,16 @@ pub struct BackupRef {
     pub directory: bool,
 }
 
-/// Lifecycle phase of a journal (`journal.rs:29-34`, `installer.rs:532-542`).
+/// Lifecycle phase of a v1 recovery journal (`journal.rs:27-34`).
+///
+/// The wire values are exactly `mutating` and `committing`, matching Rust `JournalPhase`. The
+/// plugin install journal has its own schema and phases in `packages/runtime/plugins/install.blood`.
 @derive(Copy, Eq)
 pub enum Phase {
     /// Mutations may have started; an uncommitted journal must restore backups.
-    Prepared,
-    /// Publication was recorded; without a commit marker recovery still restores.
-    Published,
-    /// The transaction is confirmed; only cleanup remains.
-    Confirmed,
+    Mutating,
+    /// The transaction id has been committed to the new state; recovery keeps it.
+    Committing,
 }
 
 /// Parsed journal document. `entries` is the target projection of `backups`.
@@ -142,26 +143,31 @@ priv fn valid_path(path: str) -> bool {
 }
 
 // `journal.rs:6` / ADR 0017: monotonic trust is never restored and therefore never journaled.
+/// Only the update root's `state/trust.json` is forbidden; a nested `settings/state/trust.json`
+/// or `data/state/trust.json` is ordinary plugin data.
 priv fn forbidden_trust_path(path: str) -> bool {
-    let after_state = false
-    for part in path.split("/") {
-        if after_state && part == "trust.json" {
-            return true
-        }
-        after_state = part == "state"
+    let suffix = "/state/trust.json"
+    if path == "state/trust.json" {
+        return true
     }
-    false
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
+    }
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for part in prefix.split("/") {
+        if part == "settings" || part == "data" {
+            return false
+        }
+    }
+    true
 }
 
 priv fn parse_phase(text: str) -> Option<Phase> {
-    // v1 Rust journal stores `mutating` / `committing` (`journal.rs:29-34`); the unified kernel
-    // also accepts the plugin-journal names `prepared` / `published` / `confirmed`.
-    if text == "prepared" || text == "mutating" {
-        .Some(.Prepared)
-    } else if text == "published" || text == "committing" {
-        .Some(.Published)
-    } else if text == "confirmed" {
-        .Some(.Confirmed)
+    // v1 Rust journal stores only `mutating` / `committing` (`journal.rs:29-34`).
+    if text == "mutating" {
+        .Some(.Mutating)
+    } else if text == "committing" {
+        .Some(.Committing)
     } else {
         .None
     }
@@ -226,7 +232,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
             .Some(n) => n,
             .None => return .Err(.InvalidField { field: "created_at" }),
         },
-        .None => 0u64,
+        .None => return .Err(.MissingField { field: "created_at" }),
     }
 
     let backups_view = match value.get_view("backups") {
@@ -287,7 +293,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
                 .Some(n) => n,
                 .None => return .Err(.InvalidField { field: "mode" }),
             },
-            .None => 384u64,
+            .None => return .Err(.MissingField { field: "mode" }),
         }
         if mode_u64 > 4294967295u64 {
             return .Err(.InvalidField { field: "mode" })
@@ -334,11 +340,11 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
     })
 }
 
-/// Deterministic compact JSON encoding of a journal with a trailing newline.
+/// Deterministic pretty JSON encoding matching `serde_json::to_vec_pretty` plus a trailing newline.
 ///
-/// Mirrors the durable writer in `crates/zerodeck-updater/src/journal.rs:110-118` (schema v1
-/// `transaction_id`/phase/created_at/backups wire shape) with a fixed field order and no clock,
-/// so encoding the same value twice always yields identical bytes.
+/// Mirrors `RecoveryJournal::write` in `crates/zerodeck-updater/src/journal.rs:110-118` byte for
+/// byte (field order, two-space indentation and lowercase `mutating`/`committing` wire names), so a
+/// journal produced here is accepted by the Rust controller and by `zerodeck-recover`.
 pub fn to_bytes(j: Journal) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -348,9 +354,8 @@ pub fn to_bytes(j: Journal) -> Vec<u8> {
     w.str(j.id.text())
     w.key("phase")
     match j.phase {
-        .Prepared => w.str("prepared"),
-        .Published => w.str("published"),
-        .Confirmed => w.str("confirmed"),
+        .Mutating => w.str("mutating"),
+        .Committing => w.str("committing"),
     }
     w.key("created_at")
     w.u64(j.created_at)
@@ -372,8 +377,18 @@ pub fn to_bytes(j: Journal) -> Vec<u8> {
     }
     w.end_array()
     w.end_object()
-    let out = std.bytes.Bytes.with_capacity(w.len() + 1u64)
-    out.push_str(w.finish())
+    let compact = w.finish()
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact)?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(value) => value,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
     out.push_byte(10u8)
     out.into_vec()
 }
@@ -404,15 +419,11 @@ priv fn classify_marker(marker: Option<str>, id: std.Uuid) -> MarkerState {
 ///
 /// - No marker or a different valid transaction id: restore backups (`journal.rs:281-345`).
 /// - Matching canonical marker: cleanup only; the committed state is kept (`journal.rs:281-286`).
-/// - `Confirmed`: cleanup allowed even without the marker (`installer.rs:1051-1060`).
 /// - Ambiguous/non-canonical marker: do nothing (fail closed).
 pub fn decide(state: State) -> Action {
     let marker_state = classify_marker(state.marker, state.journal.id)
     if marker_state == .Ambiguous {
         return .Nothing
-    }
-    if state.journal.phase == .Confirmed {
-        return .CleanupOnly
     }
     if marker_state == .Matching {
         return .CleanupOnly

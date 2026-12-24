@@ -17,7 +17,7 @@ test "missing and stale markers refuse exec-current; matching boot marker passes
 
         assert record_with_boot_id_path(root, bid_path).is_ok()
         let st: std.sys.Stat = std.sys.Fs.stat(marker_path(root))?
-        assert (st.mode & 511u16) == 384u16
+        assert (st.mode & 511u16) == 420u16
         assert verify_with_boot_id_path(root, bid_path).is_ok()
         assert require_exec_current(root, bid_path).is_ok()
     }
@@ -76,5 +76,23 @@ test "real kernel boot_id works when present on Linux" {
         assert verify(root) is .Err(.BootRecoveryRequired)
         assert record(root).is_ok()
         assert verify(root).is_ok()
+    }
+}
+
+test "missing schema defaults to 0 and returns MarkerSchemaUnsupported(0)" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-noschema")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let mpath: str = marker_path(root)
+        let parent: str = std.path.parent(mpath)?
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(mpath, std.bytes.of_str("{\"boot_id\":\"boot-1\"}\n"))?
+        match read_marker(root) {
+            .Err(.UnsupportedSchema { schema }) => assert schema == 0u64,
+            _ => assert false,
+        }
+        // Pure host parser and adapter agree on missing schema.
+        assert host.parse_boot_marker("{\"boot_id\":\"boot-1\"}") == .Err(.MarkerSchemaUnsupported { schema: 0u32 })
     }
 }

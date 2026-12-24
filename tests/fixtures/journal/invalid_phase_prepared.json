@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "transaction_id": "00000000-0000-4000-8000-000000000022",
+  "phase": "prepared",
+  "created_at": 1700000022,
+  "backups": []
+}

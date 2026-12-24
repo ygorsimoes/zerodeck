@@ -104,6 +104,9 @@ pub struct AdoptionFacts {
     pub plugins_dir_exists: bool,
     pub plugins_dir_is_symlink: bool,
     pub plugins_dir_is_dir: bool,
+    pub plugins_dir_uid: u32,
+    pub plugins_dir_mode: u32,
+    pub plugins_dir_ancestors_secure: bool,
     pub directory: str,
     pub expected_name: str,
     pub archive_path: str,
@@ -154,8 +157,15 @@ pub fn validate_plugin_root(facts: AdoptionFacts) -> Result<(), AdoptionRefusal>
         // 0o022 = 18: reject group- or world-writable roots.
         return .Err(.RootWritableByGroupOrWorld { mode: facts.plugin_root_mode })
     }
-    if facts.plugins_dir_exists && (facts.plugins_dir_is_symlink || !facts.plugins_dir_is_dir) {
-        return .Err(.PluginsDirUnsafe)
+    if facts.plugins_dir_exists {
+        if facts.plugins_dir_is_symlink
+            || !facts.plugins_dir_is_dir
+            || facts.plugins_dir_uid != 0u32
+            || (facts.plugins_dir_mode & 18u32) != 0u32
+            || !facts.plugins_dir_ancestors_secure
+        {
+            return .Err(.PluginsDirUnsafe)
+        }
     }
     .Ok(())
 }

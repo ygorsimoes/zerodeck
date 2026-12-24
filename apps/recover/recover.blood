@@ -32,6 +32,7 @@ pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = recover_reader.MAX_JOURNAL_BYTES
 pub const MAX_MARKER_BYTES: u64 = 1024u64
 pub const MAX_BOOT_ID_BYTES: u64 = 256u64
 pub const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
+pub const BOOT_MARKER_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
 
 priv const READ_CHUNK_BYTES: u64 = 65536u64
 priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
@@ -282,14 +283,141 @@ priv fn sync_dir(dir: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
     .Ok(())
 }
 
-priv fn copy_file_durable(from: str, to: str, mode: u32)
-    -> Result<(), RecoverError> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(from)?
+/// Creates `path` and missing parents with the restored directory mode, mirroring Rust
+/// `copy_tree` followed by `fs::set_permissions(&entry.path, entry.mode)`.
+priv fn create_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return .Err(.InvalidPath { detail: "journal target has no parent directory" }),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
     } catch {
         err => return .Err(map_io(err)),
     }
-    write_file_atomic_mode(to, bytes.view_of(), mode)
+    let safe_mode: u32 = mode & 511u32
+    let created: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(path), safe_mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match created {
+        .Ok(()) => {}
+        .Err(err) => {
+            if err.kind != .Exists {
+                return .Err(map_io(err))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Streams a regular file to `to` through a temp file with `mode`, `sync(.Stable)` on the file
+/// descriptor, close-before-rename and parent directory sync (like Rust `fs::copy` streaming).
+priv fn copy_file_durable(from: str, to: str, mode: u32)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent(to)?
+    } catch {
+        std.NotFound { .. } => return .Err(.InvalidPath { detail: "journal target has no parent directory" }),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    let src_fd: std.os.Fd = try {
+        std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move src_fd)?; () } catch { _ => () }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(src_fd)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if st.kind != .File {
+        return .Err(.NotRegularFile { path: from.clone() })
+    }
+
+    let (tmp_path, dst_fd) = open_unique_temp(to, mode)?
+    let tmp_os: std.path.OsPath = std.path.OsPath.from_str(tmp_path)
+    let failed: Option<std.sys.IoError> = .None
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_some_max(src_fd, mut chunk, READ_CHUNK_BYTES)?)
+        } catch {
+            err => .Err(err),
+        }
+        let n: u64 = match read_res {
+            .Ok(bytes_read) => bytes_read,
+            .Err(err) => {
+                failed = .Some(err)
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let wrote: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match wrote {
+            .Ok(()) => {}
+            .Err(err) => {
+                failed = .Some(err)
+                break
+            }
+        }
+    }
+    if failed is .None {
+        let sync_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.sync(dst_fd, .Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match sync_res {
+            .Ok(()) => {}
+            .Err(err) => failed = .Some(err),
+        }
+    }
+    let stream_res = failed
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move dst_fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if stream_res is .Some(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    if close_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(to)
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_os, target_os)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rename_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    sync_dir(parent)
 }
 
 priv fn copy_tree_durable(from: str, to: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
@@ -341,17 +469,15 @@ priv fn remove_journal_and_retained(root: str, tx_id: str)
         }
     }
     let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
-    let rm_b: Result<(), std.sys.IoError> = try {
+    // Rust recover removes the journal first and ignores cleanup failures of the retained
+    // backup directory (`let _ = fs::remove_dir_all(retained)`), preserving success semantics.
+    let ignored_cleanup: Result<(), std.sys.IoError> = try {
         std.sys.Fs.remove_tree(retained)?
         .Ok(())
     } catch {
-        err => .Err(err),
+        _ => .Ok(())
     }
-    if rm_b is .Err(err) {
-        if err.kind != .NotFound {
-            return .Err(map_io(err))
-        }
-    }
+    let _ = ignored_cleanup
     sync_dir(state_dir)
 }
 
@@ -369,7 +495,7 @@ priv fn record_boot_marker(root: str, boot_id_path: str)
     out.push_str(w.finish())
     out.push_byte(10u8)
     let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
-    write_file_atomic_mode(std.path.join(root, BOOT_MARKER_FILE), bytes.view_of(), PRIVATE_FILE_MODE)
+    write_file_atomic_mode(std.path.join(root, BOOT_MARKER_FILE), bytes.view_of(), BOOT_MARKER_MODE)
 }
 
 priv fn remove_target_if_exists(path: str, is_dir_hint: bool)
@@ -550,6 +676,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
         }
         if entry.directory {
             remove_target_if_exists(entry.path, true)?
+            create_dir_mode(entry.path, entry.mode)?
             copy_tree_durable(entry.backup, entry.path)?
         } else {
             copy_file_durable(entry.backup, entry.path, entry.mode)?

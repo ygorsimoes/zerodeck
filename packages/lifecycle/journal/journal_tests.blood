@@ -1,7 +1,9 @@
 /// Tests for the pure recovery-journal kernel against the frozen v1 corpus.
 ///
-/// The same fixture files are read by `recover_reader_tests.blood`; both parsers must agree on
-/// every case.
+/// The same fixture files are read by `recover_reader_tests.blood`; the controller kernel accepts
+/// exactly the Rust `RecoveryJournal` shape (`mutating` / `committing`, required `created_at`,
+/// `mode` and `backups`), while the independent recover reader is intentionally more permissive
+/// where the `zerodeck-recover` oracle is.
 namespace journal
 
 struct FixtureCase {
@@ -24,20 +26,30 @@ fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
 
 fn corpus_cases() -> Vec<FixtureCase> {
     let cases = Vec.new<FixtureCase>()
-    cases.push(FixtureCase { name: "valid_prepared.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_published.json", expected: "ok" })
-    cases.push(FixtureCase { name: "valid_confirmed.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_mutating.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_committing.json", expected: "ok" })
     cases.push(FixtureCase { name: "valid_defaults.json", expected: "ok" })
     cases.push(FixtureCase { name: "valid_large_ok.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_nested_state_trust.json", expected: "ok" })
+    cases.push(FixtureCase { name: "valid_nested_data_trust.json", expected: "ok" })
+    cases.push(FixtureCase { name: "recover_missing_phase.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "recover_missing_created_at.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "recover_missing_backups.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "recover_missing_mode.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_missing_id.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_missing_schema.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_missing_backups.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_created_at.json", expected: "missing_field" })
+    cases.push(FixtureCase { name: "invalid_missing_mode.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_missing_path.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_missing_backup.json", expected: "missing_field" })
     cases.push(FixtureCase { name: "invalid_uuid.json", expected: "invalid_uuid" })
     cases.push(FixtureCase { name: "invalid_noncanonical_uuid.json", expected: "noncanonical_uuid" })
     cases.push(FixtureCase { name: "invalid_schema_future.json", expected: "unsupported_schema" })
     cases.push(FixtureCase { name: "invalid_phase.json", expected: "invalid_phase" })
+    cases.push(FixtureCase { name: "invalid_phase_confirmed.json", expected: "invalid_phase" })
+    cases.push(FixtureCase { name: "invalid_phase_prepared.json", expected: "invalid_phase" })
+    cases.push(FixtureCase { name: "invalid_phase_published.json", expected: "invalid_phase" })
     cases.push(FixtureCase { name: "invalid_duplicate_entry.json", expected: "duplicate_entry" })
     cases.push(FixtureCase { name: "invalid_truncated.json", expected: "malformed_json" })
     cases.push(FixtureCase { name: "invalid_empty.json", expected: "malformed_json" })
@@ -67,13 +79,13 @@ test "corpus of at least 12 journals parses or rejects with the expected typed e
     }
 }
 
-test "valid journals decode every backup field and phase alias" {
+test "valid journals decode every backup field and exact Rust phase names" {
     provide { std.sys.Host } {
-        let prepared = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES)
-        let .Ok(p1) = prepared else { assert false; return }
+        let mutating = parse(fixture("valid_mutating.json").view_of(), MAX_JOURNAL_BYTES)
+        let .Ok(p1) = mutating else { assert false; return }
         assert p1.id.text() == "00000000-0000-4000-8000-000000000001"
         assert p1.schema == 1u32
-        assert p1.phase == .Prepared
+        assert p1.phase == .Mutating
         assert p1.created_at == 1700000001u64
         assert p1.entries.len() == 1u64
         assert p1.backups.len() == 1u64
@@ -83,24 +95,22 @@ test "valid journals decode every backup field and phase alias" {
         assert !p1.entries[0u64].directory
         assert p1.backups[0u64].backup == "/home/.zerodeck/state/recovery/00000000-0000-4000-8000-000000000001/0.backup"
 
-        let published = parse(fixture("valid_published.json").view_of(), MAX_JOURNAL_BYTES)
-        let .Ok(p2) = published else { assert false; return }
-        assert p2.phase == .Published
+        let committing = parse(fixture("valid_committing.json").view_of(), MAX_JOURNAL_BYTES)
+        let .Ok(p2) = committing else { assert false; return }
+        assert p2.phase == .Committing
         assert p2.entries.len() == 2u64
         assert !p2.entries[1u64].existed
         assert p2.entries[1u64].directory
         assert p2.entries[1u64].mode == 493u32
 
-        let confirmed = parse(fixture("valid_confirmed.json").view_of(), MAX_JOURNAL_BYTES)
-        let .Ok(p3) = confirmed else { assert false; return }
-        assert p3.phase == .Confirmed
-        assert p3.entries.is_empty()
-        assert p3.backups.is_empty()
-
         let defaults = parse(fixture("valid_defaults.json").view_of(), MAX_JOURNAL_BYTES)
         let .Ok(p4) = defaults else { assert false; return }
         assert p4.entries[0u64].existed
         assert !p4.entries[0u64].directory
+
+        // Non-root nested `state/trust.json` trees are ordinary plugin data and accepted.
+        assert parse(fixture("valid_nested_state_trust.json").view_of(), MAX_JOURNAL_BYTES).is_ok()
+        assert parse(fixture("valid_nested_data_trust.json").view_of(), MAX_JOURNAL_BYTES).is_ok()
     }
 }
 
@@ -119,59 +129,64 @@ test "size limit is explicit: same journal is rejected above 1 KiB and accepted 
     }
 }
 
-test "to_bytes is deterministic and round-trips through parse" {
+test "to_bytes is deterministic, matches Rust writer bytes, and round-trips through parse" {
     provide { std.sys.Host } {
-        let bytes = fixture("valid_published.json")
-        let .Ok(original) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
-            assert false
-            return
+        for name in ["valid_mutating.json", "valid_committing.json"] {
+            let bytes = fixture(name)
+            let .Ok(original) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
+                assert false
+                return
+            }
+            let encoded_a = to_bytes(original.clone())
+            let encoded_b = to_bytes(original.clone())
+            assert encoded_a == encoded_b
+            // Byte-for-byte equality with the Rust `RecoveryJournal::write` pretty JSON corpus.
+            assert encoded_a == bytes
+            assert bytes.len() > 0u64
+            assert bytes.byte(bytes.len() - 1u64) == 10u8
+            let .Ok(decoded) = parse(encoded_a.view_of(), MAX_JOURNAL_BYTES) else {
+                assert false
+                return
+            }
+            assert decoded == original
+            assert to_bytes(decoded) == encoded_a
         }
-        let encoded_a = to_bytes(original)
-        let encoded_b = to_bytes(original)
-        assert encoded_a == encoded_b
-        let .Ok(decoded) = parse(encoded_a.view_of(), MAX_JOURNAL_BYTES) else {
-            assert false
-            return
-        }
-        assert decoded == original
-        // Running the encoder again over the decoded value yields identical bytes.
-        assert to_bytes(decoded) == encoded_a
     }
 }
 
 test "decide restores without a marker, cleans with a matching marker, and refuses ambiguity" {
     provide { std.sys.Host } {
-        let .Ok(prepared) = parse(fixture("valid_prepared.json").view_of(), MAX_JOURNAL_BYTES) else {
+        let .Ok(mutating) = parse(fixture("valid_mutating.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }
-        let id_text = prepared.id.text()
+        let id_text = mutating.id.text()
 
         // No marker: restore every backup.
-        assert decide(State { journal: prepared.clone(), marker: .None }) == .RestoreBackups
+        assert decide(State { journal: mutating.clone(), marker: .None }) == .RestoreBackups
 
         // Matching canonical marker: only cleanup remains.
         let marker = id_text.clone()
         marker.push("\n")
-        assert decide(State { journal: prepared.clone(), marker: .Some(marker) }) == .CleanupOnly
+        assert decide(State { journal: mutating.clone(), marker: .Some(marker) }) == .CleanupOnly
 
         // A different canonical UUID does not confirm this transaction: restore.
         let different = "00000000-0000-4000-8000-000000000099"
-        assert decide(State { journal: prepared.clone(), marker: .Some(different) }) == .RestoreBackups
+        assert decide(State { journal: mutating.clone(), marker: .Some(different) }) == .RestoreBackups
 
         // Ambiguous or non-canonical markers fail closed: do nothing.
-        assert decide(State { journal: prepared.clone(), marker: .Some("not-a-uuid") }) == .Nothing
+        assert decide(State { journal: mutating.clone(), marker: .Some("not-a-uuid") }) == .Nothing
         assert decide(State {
-            journal: prepared.clone(),
+            journal: mutating.clone(),
             marker: .Some("00000000-0000-4000-8000-00000000000A"),
         }) == .Nothing
 
-        // Confirmed journals permit cleanup even when the marker is absent.
-        let .Ok(confirmed) = parse(fixture("valid_confirmed.json").view_of(), MAX_JOURNAL_BYTES) else {
+        // A committing journal without a matching marker still restores (phase alone never commits).
+        let .Ok(committing) = parse(fixture("valid_committing.json").view_of(), MAX_JOURNAL_BYTES) else {
             assert false
             return
         }
-        assert decide(State { journal: confirmed, marker: .None }) == .CleanupOnly
+        assert decide(State { journal: committing, marker: .None }) == .RestoreBackups
     }
 }
 
@@ -186,14 +201,10 @@ test "reconcile twice is idempotent for every valid fixture" {
                 continue
             }
             let state = State { journal: j, marker: .None }
-            let first = reconcile(state)
+            let first = reconcile(state.clone())
             let second = reconcile(state)
             assert first == second
-            if state.journal.phase == .Confirmed {
-                assert first == .CleanupOnly
-            } else {
-                assert first == .RestoreBackups
-            }
+            assert first == .RestoreBackups
         }
     }
 }

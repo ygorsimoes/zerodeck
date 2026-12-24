@@ -1,0 +1,59 @@
+/// Injected DNS resolution service for `gateway_fetch`.
+///
+/// Keeps outbound address resolution explicit and testable without hitting system DNS or the
+/// internet. Every returned address list is validated and pinned per hop by `network_policy`
+/// before opening a socket.
+namespace gateway_fetch
+
+/// DNS resolution failure returned by `HostResolver.resolve`.
+@derive(Eq)
+pub struct ResolveError {
+    pub host: str,
+    pub detail: str,
+}
+
+/// Shareable resolver interface injected into `gateway_fetch`.
+///
+/// Implementations return canonical `network_policy.IpAddr` values (IPv4 and/or IPv6).
+pub shareable service HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError };
+}
+
+/// One deterministic hostname -> address list mapping for `StaticResolver`.
+pub struct DnsEntry {
+    pub host: str,
+    pub addrs: Vec<network_policy.IpAddr>,
+}
+
+/// Resolver accepting only canonical IPv4/IPv6 literals (never performs DNS).
+pub layer LiteralResolver: HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        match network_policy.parse_ip(host) {
+            .Some(ip) => [ip],
+            .None => fail ResolveError {
+                host: host.clone(),
+                detail: "no DNS resolver configured for hostname",
+            },
+        }
+    }
+}
+
+/// Deterministic in-memory resolver for tests: IP literals parse directly; hostnames match
+/// `entries` (ASCII case-insensitive, trailing dots stripped).
+pub layer StaticResolver(entries: Vec<DnsEntry>): HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        let norm = network_policy.normalize_host(host)
+        if network_policy.parse_ip(norm) is .Some(ip) {
+            return [ip]
+        }
+        for entry in entries {
+            if network_policy.normalize_host(entry.host) == norm {
+                return entry.addrs.clone()
+            }
+        }
+        fail ResolveError {
+            host: host.clone(),
+            detail: "host not found in static resolver",
+        }
+    }
+}

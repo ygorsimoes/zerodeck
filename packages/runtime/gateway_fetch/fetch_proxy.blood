@@ -1,0 +1,582 @@
+/// Streaming `/fetch?fetch_url=<url>` HTTP/1.1 proxy server adapter.
+///
+/// `pkg/http` 0.0.22 streaming limitation (documented for review):
+/// - `http.App` returns a single buffered `http.Response`.
+/// - `http.Handler` writes into one request `tx` buffer flushed after `handle` returns.
+/// - `http.StreamApp` / `http.StreamHandler` expose `StartSse` (`push_sse_raw`, SSE-only with no
+///   public close-after-flush — `push_pull_raw_core` and `finish_stream_core` are `priv fn` in
+///   `pkg/http/server/reactor_stream.blood`), and `UpgradeDetach` only accepts `101 Switching
+///   Protocols`. `PipeLane.Live` performs its own DNS/dial without a per-hop pin hook and holds
+///   `tls.TrustStore` internally.
+///
+/// Therefore, `gateway_fetch` reuses `pkg/http`'s pure HTTP/1.1 parser and wire serializer
+/// (`http.next_request_with_limits`, `http.format_request_head`, `http.parse_reply_head`,
+/// `http.ChunkedDecoder`, `http.begin_response`, `http.push_header`, `http.begin_chunks`,
+/// `http.write_chunk`, `http.finish_chunks`) directly over `std.os.Fd`:
+/// - refuses `Content-Length > 16 MiB` (and oversized chunked request bodies) with `413` BEFORE
+///   buffering the rest of the body
+/// - streams upstream response chunks directly to the client with `Transfer-Encoding: chunked`
+///   and a bounded buffer (`stream_chunk_bytes`, default 16 KiB) — never buffering 16 MiB+
+/// - validates and pins every hop via `network_policy` and injected `HostResolver`
+/// - strictly limited to `Net`, `Poll`, and `Clock` (no `Fs`, `Process`, or unaudited TLS).
+namespace gateway_fetch
+
+priv const CLIENT_POLL_TOKEN: u64 = 2u64
+priv const DEFAULT_CLIENT_IO_TIMEOUT_MS: u64 = 30_000u64
+
+/// Summary returned by `handle_fetch_fd` / `serve_fetch_once`.
+@derive(Copy, Eq)
+pub struct FetchOutcome {
+    pub status: u16,
+    pub bytes_streamed: u64,
+    pub completed: bool,
+}
+
+/// Early `http.Handler.check_head` guard returning `Some(413)` when `Content-Length` exceeds
+/// `max_body_bytes` (default `16 MiB`), before buffering the request body.
+pub fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u16> {
+    if head.content_length > max_body_bytes {
+        .Some(413u16)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decodes a query component (`%XX` -> byte; leaves other bytes intact).
+pub fn percent_decode(raw: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 37u8 {
+            if i + 2u64 >= raw.len() {
+                return .None
+            }
+            let .Some(hi) = hex_val(raw[i + 1u64]) else { return .None }
+            let .Some(lo) = hex_val(raw[i + 2u64]) else { return .None }
+            out.push_byte((hi << 4u8) | lo)
+            i = i + 3u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    match (try std.bytes.to_str(out.view_of())) {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Extracts and percent-decodes the `fetch_url` parameter from a raw query string (no leading `?`).
+pub fn extract_fetch_url(query: [u8]) -> Option<str> {
+    let n = query.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || query[i] == 38u8 {
+            let pair = query[start..i]
+            if pair.len() >= 10u64 && std.bytes.eq(pair[0u64..10u64], "fetch_url=") {
+                return percent_decode(pair[10u64..pair.len()])
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_request_headers(rx: [u8], head: http.RequestHead) -> Vec<network_policy.HeaderPair> {
+    let hstart = head.headers.off.to_u64()
+    let hend = hstart + head.headers.len.to_u64()
+    if hend > rx.len() || hstart >= hend {
+        return Vec.new<network_policy.HeaderPair>()
+    }
+    let raw = std.text.from_utf8_lossy(rx[hstart..hend])
+    parse_header_lines(raw)
+}
+
+priv fn cors_origin_if_allowed(headers: Vec<network_policy.HeaderPair>) -> Option<str> {
+    match network_policy.find_header(headers, "origin") {
+        .Some(origin) => {
+            if gateway_http.eq_ascii_ci(origin, gateway_http.STEAM_ORIGIN) {
+                .Some(gateway_http.STEAM_ORIGIN)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn authorize_fetch_request(
+    cfg: FetchConfig,
+    path: [u8],
+    query: [u8],
+    headers: Vec<network_policy.HeaderPair>,
+    is_options: bool,
+) -> bool {
+    if gateway_http.has_unsafe_path_tokens(path) {
+        return false
+    }
+    if network_policy.find_header(headers, "host") is .Some(host) {
+        if !gateway_http.is_loopback_host(host) {
+            return false
+        }
+    }
+    if is_options || !cfg.enforce_auth {
+        return true
+    }
+    if network_policy.find_header(headers, gateway_http.AUTH_HEADER) is .Some(provided) {
+        if gateway_http.tokens_match(provided, cfg.auth_token) {
+            return true
+        }
+    }
+    if gateway_http.is_query_auth_path(path) {
+        if gateway_http.query_auth_token(query) is .Some(provided) {
+            if gateway_http.tokens_match(provided, cfg.auth_token) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn write_client_all(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    data: [u8],
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = if timeout_ms == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ms * 1_000_000u64 }
+    let off: u64 = 0u64
+    let raw_fd = fd.borrow().raw_fd()
+    let tok = std.sys.Token { raw: CLIENT_POLL_TOKEN }
+    while off < data.len() {
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(err) => {
+                if !is_retryable_io(err) {
+                    return false
+                }
+                let rem: Option<u64> = if dl == 0u64 {
+                    .None
+                } else {
+                    let now = std.sys.Clock.now()
+                    if now >= dl { return false }
+                    .Some(dl - now)
+                }
+                if (try std.sys.Poll.modify(mut poller, raw_fd, tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+                    return false
+                }
+                match (try std.sys.Poll.wait(mut poller, mut events, rem)) {
+                    .Ok(0u64) => return false,
+                    .Ok(_) => {}
+                    .Err(perr) => {
+                        if !is_retryable_io(perr) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn read_client_some(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = if timeout_ms == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ms * 1_000_000u64 }
+    let raw_fd = fd.borrow().raw_fd()
+    let tok = std.sys.Token { raw: CLIENT_POLL_TOKEN }
+    let scratch = std.bytes.Bytes.with_capacity(max_bytes)
+    loop {
+        scratch.clear()
+        let res = try std.sys.Net.recv_upto(fd, mut scratch, max_bytes)
+        match res {
+            .Ok(n) => {
+                if n > 0u64 {
+                    out.push_bytes(scratch.view_of())
+                }
+                return .Some(n)
+            }
+            .Err(err) => {
+                if !is_retryable_io(err) {
+                    return .None
+                }
+                let rem: Option<u64> = if dl == 0u64 {
+                    .None
+                } else {
+                    let now = std.sys.Clock.now()
+                    if now >= dl { return .None }
+                    .Some(dl - now)
+                }
+                if (try std.sys.Poll.modify(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))) is .Err(_) {
+                    return .None
+                }
+                match (try std.sys.Poll.wait(mut poller, mut events, rem)) {
+                    .Ok(0u64) => return .None,
+                    .Ok(_) => {}
+                    .Err(perr) => {
+                        if !is_retryable_io(perr) {
+                            return .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_error_fd(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    status: u16,
+    msg: str,
+    date: [u8],
+    cors_origin: Option<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let rw = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, rw, "Content-Type", "text/plain; charset=utf-8")
+    let _ = http.push_header(mut tx, rw, "Connection", "close")
+    if cors_origin is .Some(origin) {
+        let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Origin", origin)
+        let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Credentials", "true")
+        let _ = http.push_header(mut tx, rw, "Vary", "Origin")
+    }
+    let body = http.begin_body_sized(mut tx, move rw, msg.len())
+    tx.push_str(msg)
+    http.end_response(mut tx, move body)
+    let _ = write_client_all(fd, mut poller, mut events, tx.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS)
+}
+
+priv fn find_head_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let lim = buf.len() - 3u64
+    for i in 0u64..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+/// Reads the request body up to `max_bytes`, returning `Err(413)` as soon as decoded bytes exceed
+/// the cap or `Err(400)` on malformed chunked input.
+priv fn read_request_body_bounded(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    body_start: u64,
+    head: http.RequestHead,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if head.chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let wire = std.bytes.Bytes.new()
+        if body_start < rx.len() {
+            wire.push_bytes(rx.view_range(body_start, rx.len()))
+        }
+        let decoded = std.bytes.Bytes.new()
+        loop {
+            if wire.len() > 0u64 {
+                let consumed = try {
+                    decoder.feed_bounded(wire.view_of(), mut decoded, max_bytes)?
+                } catch {
+                    http.BodyTooLarge { .. } => return .Err(413u16),
+                    http.BadReply { .. } => return .Err(400u16),
+                }
+                if consumed > 0u64 {
+                    wire.consume(consumed)
+                }
+                if decoder.is_done() {
+                    return .Ok(decoded.into_vec())
+                }
+            }
+            let .Some(n) = read_client_some(fd, mut poller, mut events, mut wire, 16_384u64, DEFAULT_CLIENT_IO_TIMEOUT_MS) else {
+                return .Err(400u16)
+            }
+            if n == 0u64 {
+                return .Err(400u16)
+            }
+        }
+    }
+    if head.content_length == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    if head.content_length > max_bytes {
+        return .Err(413u16)
+    }
+    let out = std.bytes.Bytes.with_capacity(head.content_length)
+    if body_start < rx.len() {
+        let avail = rx.len() - body_start
+        let take = if avail < head.content_length { avail } else { head.content_length }
+        out.push_bytes(rx.view_range(body_start, body_start + take))
+    }
+    while out.len() < head.content_length {
+        let rem = head.content_length - out.len()
+        let want = if rem < 16_384u64 { rem } else { 16_384u64 }
+        let .Some(n) = read_client_some(fd, mut poller, mut events, mut out, want, DEFAULT_CLIENT_IO_TIMEOUT_MS) else {
+            return .Err(400u16)
+        }
+        if n == 0u64 {
+            return .Err(400u16)
+        }
+    }
+    .Ok(out.into_vec())
+}
+
+/// Handles one incoming HTTP/1.1 `/fetch` proxy connection end-to-end with zero whole-body
+/// response buffering. Closes `client_fd` before returning.
+pub fn handle_fetch_fd(
+    move client_fd: std.os.Fd,
+    cfg: FetchConfig,
+    date: [u8],
+) -> FetchOutcome needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        std.sys.Net.close_quiet(move client_fd)
+        return FetchOutcome { status: 500u16, bytes_streamed: 0u64, completed: false }
+    }
+    let raw_fd = client_fd.borrow().raw_fd()
+    let reg_res = try std.sys.Poll.register(
+        mut poller,
+        raw_fd,
+        std.sys.Token { raw: CLIENT_POLL_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(_) {
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move client_fd)
+        return FetchOutcome { status: 500u16, bytes_streamed: 0u64, completed: false }
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let rx = std.bytes.Bytes.new()
+
+    // 1. Read request head ONLY (<= http.MAX_HEAD) before reading any body.
+    let head_end: u64 = 0u64
+    let got_head = false
+    while rx.len() < http.MAX_HEAD {
+        if find_head_end(rx.view_of()) is .Some(end) {
+            head_end = end
+            got_head = true
+            break
+        }
+        let want = http.MAX_HEAD - rx.len()
+        let read_cap = if want < 4096u64 { want } else { 4096u64 }
+        match read_client_some(client_fd, mut poller, mut events, mut rx, read_cap, DEFAULT_CLIENT_IO_TIMEOUT_MS) {
+            .Some(0u64) | .None => break,
+            .Some(_) => {}
+        }
+    }
+    if !got_head {
+        write_error_fd(client_fd, mut poller, mut events, 400u16, "malformed request head", date, .None)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 400u16, bytes_streamed: 0u64, completed: false }
+    }
+
+    // 2. Parse head strictly with `http.parse_head` (validates framing & smuggling without
+    // reading any body byte off the socket).
+    let limits = http.ConnLimits {
+        max_head: http.MAX_HEAD,
+        max_headers: http.MAX_HEADERS,
+        max_body: cfg.max_request_body_bytes,
+    }
+    let head: http.RequestHead = match (try http.parse_head(rx.view_of(), head_end, limits)) {
+        .Ok(h) => h,
+        .Err(http.Rejected { status, .. }) => {
+            let msg = if status == 413u16 { "request body too large" } else { "bad request" }
+            write_error_fd(client_fd, mut poller, mut events, status, msg, date, .None)
+            close_pair(move client_fd, move poller)
+            return FetchOutcome { status, bytes_streamed: 0u64, completed: false }
+        }
+    }
+
+    // 3. Extract target, query, headers, CORS, and auth.
+    let target_off = head.target.off.to_u64()
+    let target_len = head.target.len.to_u64()
+    let path_len = head.path_len.to_u64()
+    let path = rx.view_range(target_off, target_off + path_len)
+    let query = if path_len + 1u64 < target_len {
+        rx.view_range(target_off + path_len + 1u64, target_off + target_len)
+    } else {
+        b""
+    }
+    let req_headers = parse_request_headers(rx.view_of(), head)
+    let cors_origin = cors_origin_if_allowed(req_headers)
+
+    if !authorize_fetch_request(cfg, path, query, req_headers, head.method is .Options) {
+        write_error_fd(client_fd, mut poller, mut events, 403u16, "Forbidden", date, cors_origin)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 403u16, bytes_streamed: 0u64, completed: false }
+    }
+    if head.method is .Options {
+        let tx = std.bytes.Bytes.new()
+        let rw = http.begin_response(mut tx, 204u16, date)
+        let _ = http.push_header(mut tx, rw, "Connection", "close")
+        if cors_origin is .Some(origin) {
+            let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Origin", origin)
+            let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Credentials", "true")
+            let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
+            let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Headers", "content-type, authorization, x-decky-auth")
+            let _ = http.push_header(mut tx, rw, "Vary", "Origin")
+        }
+        http.finish_headers(mut tx, move rw)
+        let _ = write_client_all(client_fd, mut poller, mut events, tx.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 204u16, bytes_streamed: 0u64, completed: true }
+    }
+    if !std.bytes.eq(path, "/fetch") {
+        write_error_fd(client_fd, mut poller, mut events, 404u16, "Not Found", date, cors_origin)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 404u16, bytes_streamed: 0u64, completed: false }
+    }
+
+    let .Some(fetch_url) = extract_fetch_url(query) else {
+        write_error_fd(client_fd, mut poller, mut events, 400u16, "missing fetch_url query parameter", date, cors_origin)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 400u16, bytes_streamed: 0u64, completed: false }
+    }
+    let .Some(policy_method) = to_policy_method(head.method) else {
+        write_error_fd(client_fd, mut poller, mut events, 400u16, "unsupported HTTP method", date, cors_origin)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 400u16, bytes_streamed: 0u64, completed: false }
+    }
+
+    // 4. Early 413 check before reading request body.
+    if check_fetch_head(head, cfg.max_request_body_bytes) is .Some(413u16) {
+        write_error_fd(client_fd, mut poller, mut events, 413u16, "request body too large", date, cors_origin)
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status: 413u16, bytes_streamed: 0u64, completed: false }
+    }
+
+    let body = match read_request_body_bounded(client_fd, mut poller, mut events, mut rx, head_end, head, cfg.max_request_body_bytes) {
+        .Ok(b) => b,
+        .Err(status) => {
+            let msg = if status == 413u16 { "request body too large" } else { "invalid request body" }
+            write_error_fd(client_fd, mut poller, mut events, status, msg, date, cors_origin)
+            close_pair(move client_fd, move poller)
+            return FetchOutcome { status, bytes_streamed: 0u64, completed: false }
+        }
+    }
+
+    // 5. Open pinned multi-hop upstream stream.
+    let upstream = match (try open_upstream_pinned(cfg, policy_method, fetch_url, req_headers, body)) {
+        .Ok(u) => move u,
+        .Err(err) => {
+            let st = fetch_error_status(err)
+            let msg = fetch_error_message(err)
+            write_error_fd(client_fd, mut poller, mut events, st, msg, date, cors_origin)
+            close_pair(move client_fd, move poller)
+            return FetchOutcome { status: st, bytes_streamed: 0u64, completed: false }
+        }
+    }
+
+    // 6. Write response head with filtered headers + chunked transfer encoding.
+    let status = upstream.status
+    let head_buf = std.bytes.Bytes.new()
+    let rw = http.begin_response(mut head_buf, status, date)
+    for h in upstream.headers {
+        // Strip framing headers since we emit chunked framing below.
+        if network_policy.is_body_header(h.name) && h.name != "content-type" {
+            continue
+        }
+        let _ = http.push_header(mut head_buf, rw, h.name, h.value)
+    }
+    if cors_origin is .Some(origin) {
+        let _ = http.push_header(mut head_buf, rw, "Access-Control-Allow-Origin", origin)
+        let _ = http.push_header(mut head_buf, rw, "Access-Control-Allow-Credentials", "true")
+        let _ = http.push_header(mut head_buf, rw, "Vary", "Origin")
+    }
+    let _ = http.push_header(mut head_buf, rw, "Connection", "close")
+    let has_body = upstream.has_body() && !(head.method is .Head)
+    let chunk_writer = http.begin_chunks(mut head_buf, move rw)
+
+    if !write_client_all(client_fd, mut poller, mut events, head_buf.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS) {
+        http.ChunkWriter.abort(move chunk_writer)
+        upstream.close()
+        close_pair(move client_fd, move poller)
+        return FetchOutcome { status, bytes_streamed: 0u64, completed: false }
+    }
+
+    // 7. Stream upstream chunks straight to client (bounded buffer, zero full-body buffering).
+    let total_streamed: u64 = 0u64
+    let ok = true
+    if has_body {
+        loop {
+            match (try upstream.read_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    let frame = std.bytes.Bytes.with_capacity(chunk.len() + 24u64)
+                    http.write_chunk(mut frame, chunk_writer, chunk.view_of())
+                    if !write_client_all(client_fd, mut poller, mut events, frame.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS) {
+                        ok = false
+                        break
+                    }
+                    total_streamed = total_streamed + chunk.len()
+                }
+                .Ok(.None) => break,
+                .Err(_) => {
+                    // Upstream failed or timed out mid-body: omit `0\r\n\r\n` so client sees truncation.
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+
+    if ok {
+        let tail = std.bytes.Bytes.new()
+        let _ = http.finish_chunks(mut tail, move chunk_writer, "")
+        if tail.len() > 0u64 {
+            if !write_client_all(client_fd, mut poller, mut events, tail.view_of(), DEFAULT_CLIENT_IO_TIMEOUT_MS) {
+                ok = false
+            }
+        }
+    } else {
+        // Consume linear ChunkWriter without writing terminator.
+        http.ChunkWriter.abort(move chunk_writer)
+    }
+
+    upstream.close()
+    close_pair(move client_fd, move poller)
+    FetchOutcome { status, bytes_streamed: total_streamed, completed: ok }
+}
+
+/// Accepts one connection from `listener` and drives `handle_fetch_fd`.
+pub fn serve_fetch_once(
+    listener: std.os.Fd,
+    cfg: FetchConfig,
+    date: [u8],
+) -> FetchOutcome needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let client_fd = std.sys.Net.accept(listener)?
+    handle_fetch_fd(move client_fd, cfg, date)
+}

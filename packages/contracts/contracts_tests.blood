@@ -1,9 +1,9 @@
-/// Contrato Blood neutro: testes de paridade contra as tabelas literais Rust/TS.
-/// Sem `caps` e sem `test_caps`: os tres casos de fixtures em `tests/compat/protocol/`
-/// (copiados de `frontend/tests/fixtures/protocol/`) sao embutidos como literais compactos.
+/// Neutral Blood contract: parity tests against the literal Rust/TS tables.
+/// No `caps` and no `test_caps`: the three fixture cases in `tests/compat/protocol/`
+/// (copied from `frontend/tests/fixtures/protocol/`) are embedded as compact literals.
 namespace contracts.tests
 
-// --- Rotas HTTP -----------------------------------------------------------------
+// --- HTTP routes -----------------------------------------------------------------
 
 test "18 HTTP routes match hand-written literal list" {
     let expected: [contracts.routes.HttpRoute; 18] = [
@@ -45,7 +45,7 @@ test "18 HTTP routes match hand-written literal list" {
     std.test.assert_eq("auth query", contracts.routes.AUTH_TOKEN_QUERY, "?auth=")
 }
 
-// --- Rotas WS --------------------------------------------------------------------
+// --- WS routes -------------------------------------------------------------------
 
 test "25 WS routes match hand-written literal list" {
     let expected: [contracts.routes.WsRoute; 25] = [
@@ -110,7 +110,7 @@ test "25 WS routes match hand-written literal list" {
     std.test.assert_eq("unknown route message prefix", contracts.routes.UNKNOWN_ROUTE_MESSAGE_PREFIX, "Route ")
 }
 
-// --- Discriminadores: WsCode e IpcCode sao enums distintos ---------------------
+// --- Discriminators: WsCode and IpcCode are distinct enums ---------------------
 
 fn ws_code_number(c: contracts.wire.WsCode) -> i16 {
     contracts.wire.WsCode.wire(c)
@@ -146,7 +146,7 @@ test "WsCode and IpcCode are distinct enums with exact wire numbers" {
     let .None = contracts.wire.IpcCode.from_wire(4) else { assert false }
 }
 
-// --- Limites --------------------------------------------------------------------
+// --- Limits ----------------------------------------------------------------------
 
 test "all resource limits match hand-written literals" {
     std.test.assert_eq("WS_MAX_MESSAGE_BYTES", contracts.limits.WS_MAX_MESSAGE_BYTES, 16777216)

@@ -56,13 +56,18 @@ docker run --rm --user 0:0 -v "$PWD":/workspace \
   'export PATH=/opt/blood/bin:$PATH; blood check && blood test --engine native && ./tools/check-graph.sh'
 ```
 
-Real output (2026-12-24):
+Real output at that snapshot (2026-12-24):
 
 ```text
 ok: check
 ok listed=0 picked=275 executed=275 passed=275 failed=0 skipped=0 refused=0
 check-graph: ok (26 pacotes)
 ```
+
+> Later merges grew the workspace to 394 listed tests across 42 test files and 37 Blood
+> manifests (7 apps, 29 packages, 1 tool); `check-graph.sh` now fails on three `std.crypto`
+> references outside the `trust_crypto` adapter. See `docs/migration/ci-status.md` and
+> `docs/migration/layout.md`.
 
 `apps/daemon` alone runs 9 tests (5 unit + 4 real end-to-end tests in
 `apps/daemon/vertical_slice_tests.blood`):

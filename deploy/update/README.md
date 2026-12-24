@@ -1,7 +1,7 @@
 # Release tooling
 
-This directory contains templates and pinned inputs for the Rust release train in
-`crates/zerodeck-release`. The user guide is
+This directory contains templates and pinned inputs for the Blood release train in
+`apps/release`. The user guide is
 [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md); the maintainer runbook is
 [`RELEASE.md`](RELEASE.md); the complete documentation map is
 [`docs/README.md`](../../docs/README.md).
@@ -16,21 +16,21 @@ This directory contains templates and pinned inputs for the Rust release train i
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
-| `tests/` | Fixture and archive tests for the Rust release tooling. |
+| `tests/` | Fixture and archive tests for the Blood release tooling. |
 
 ## Quick commands
 
 ```bash
 just dist v0.1.7                 # build both archives, installer assets and SHA256SUMS
 just test-release-package dist/<archive>
-just check-release                     # Rust release tests, version markers and documentation links
+just check-release                     # Blood release tests, version markers and documentation links
 just test-lifecycle                    # packaged fixture with the real daemon and controller
 just test-recovery                     # recovery journal and independent binary
 just test-qualification                # exact archives; linux/x86_64 only
 ```
 
 `just dist`, channel signing, publishing, candidate verification, version bumps and qualification
-predicates all run through `cargo run -p zerodeck-release -- …`. There are no Python or Bash release
+predicates all run through `just release -- …` (`apps/release`). There are no Python or Bash release
 scripts left to maintain.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor

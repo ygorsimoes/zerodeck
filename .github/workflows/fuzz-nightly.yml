@@ -1,8 +1,8 @@
 name: Fuzz (nightly)
 
-# Runs every cargo-fuzz target for 5 minutes each, once a night, growing a corpus that is cached
-# between runs. Crashes fail the job and upload their reproducers. The 30 s smoke fuzz in ci.yml
-# keeps running on every PR.
+# Runs every seeded Blood fuzz target for 5 minutes each, once a night, growing a corpus that is
+# cached between runs. Crashes fail the job and upload their reproducers. The 30 s smoke fuzz in
+# ci.yml keeps running on every PR.
 
 on:
   schedule:
@@ -45,7 +45,7 @@ jobs:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
-      - name: Fuzz each target for 5 minutes
+      - name: Fuzz each target for 5 minutes (Blood VM fuzz)
         run: just fuzz-all 300
       - name: Upload crash reproducers
         if: failure()

@@ -1,5 +1,7 @@
 # 0001 — Confirm a plugin update before discarding the previous tree
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The installer renamed a validated staging tree into place and deleted the replaced directory

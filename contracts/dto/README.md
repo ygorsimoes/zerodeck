@@ -1,12 +1,11 @@
 # Neutral DTO Descriptions (`contracts/dto/`)
 
 This directory holds the language-neutral wire descriptions for the 43 public
-DTO types exported by `zerodeck-protocol` (plus the barrel `index.ts` produced
-by `tools/dto-gen/`, totaling the 44 golden files in
-`frontend/src/protocol/generated/`).
+DTO types plus the barrel `index.ts` produced by `tools/dto-gen/`, totaling the
+44 golden files in `frontend/src/protocol/generated/`.
 
 The committed TypeScript bindings in `frontend/src/protocol/generated/*.ts` are
-the golden reference: `tools/dto-gen` reads `contracts/dto/*.json` and must
+the golden reference: the Blood `tools/dto-gen` package reads `contracts/dto/*.json` and must
 reproduce all 44 files byte-for-byte.
 
 ## Format (`schema: 1`)
@@ -19,15 +18,15 @@ One JSON file per exported type: `<TypeName>.json`.
 | --- | --- | --- |
 | `schema` | `number` | Format version (currently `1`). |
 | `name` | `string` | Exported TypeScript type name. |
-| `source` | `string` | Originating Rust source file under `crates/zerodeck-protocol/src/`. |
+| `source` | `string` | Originating contract source path recorded when the DTO was frozen (the generator ignores it). |
 | `kind` | `string` | One of `"struct"`, `"string_enum"`, `"tagged_enum"`, `"untagged_enum"`, `"number_enum"`. |
 | `doc` | `string[]` | Doc comment lines (empty string denotes a blank paragraph separator). |
-| `rename_all` | `string \| null` | Serde casing rule: `"snake_case"`, `"kebab-case"`, `"PascalCase"`, `"camelCase"`, or `null`. |
+| `rename_all` | `string \| null` | Wire casing rule: `"snake_case"`, `"kebab-case"`, `"PascalCase"`, `"camelCase"`, or `null`. |
 | `tag` | `string \| null` | Internal tag property name for `"tagged_enum"` (e.g. `"kind"`). |
-| `untagged` | `boolean` | `true` for `#[serde(untagged)]` enums. |
-| `deny_unknown_fields` | `boolean` | Mirrors `#[serde(deny_unknown_fields)]` (reserved and parsed; `false` for all 43 current TS DTOs — the only use in `crates/zerodeck-protocol` is in `release.rs`, which is not TS-exported). |
-| `optional_fields_nullable` | `boolean` | Mirrors `#[cfg_attr(feature = "ts", ts(optional_fields = nullable))]` (emits `field?: T \| null`). |
-| `flatten` | `string[]` | DTO names whose fields are flattened inline into a `"struct"` (mirrors `#[serde(flatten)]`). |
+| `untagged` | `boolean` | `true` for untagged union enums (frozen schema flag). |
+| `deny_unknown_fields` | `boolean` | Frozen schema flag (parsed; `false` for all 43 current TS DTOs). |
+| `optional_fields_nullable` | `boolean` | Emits optional fields as `field?: T \| null`. |
+| `flatten` | `string[]` | DTO names whose fields are flattened inline into a `"struct"`. |
 | `fields` | `Field[]` | Present on `"struct"` types (own fields; flattened DTO fields are appended by the generator). |
 | `variants` | `Variant[]` | Present on enum types (`string_enum`, `tagged_enum`, `untagged_enum`, `number_enum`). |
 
@@ -35,13 +34,13 @@ One JSON file per exported type: `<TypeName>.json`.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `rust_name` | `string` | Original Rust field identifier. |
+| `rust_name` | `string` | Frozen original field identifier (schema key name preserved from the initial contract). |
 | `name` | `string` | Wire JSON key name (after applying `rename_all` / `rename`). |
 | `type` | `string` | Neutral type (`"string"`, `"Uuid"`, `"bool"`, `"u8"`, `"u16"`, `"u32"`, `"u64"`, `"i8"`, `"i16"`, `"i32"`, `"i64"`, `"usize"`, `"isize"`, `"f32"`, `"f64"`, `"Array<T>"`, or a DTO name). |
 | `optional` | `boolean` | `true` when wrapped in `Option<T>`. |
 | `nullable` | `boolean` | `true` when `optional` and `optional_fields_nullable` emit `?: T \| null`. |
-| `default` | `boolean` | Mirrors `#[serde(default)]`. |
-| `skip_serializing_if_none` | `boolean` | Mirrors `#[serde(skip_serializing_if = "Option::is_none")]`. |
+| `default` | `boolean` | Marks a field with a default value. |
+| `skip_serializing_if_none` | `boolean` | Omits `Option::None` fields when serializing. |
 | `doc` | `string[]` | Field doc comment lines. |
 
 ### Variant entries (`variants[]`)
@@ -58,13 +57,13 @@ One JSON file per exported type: `<TypeName>.json`.
 - `"u8"`..`"u64"`, `"i8"`..`"i64"`, `"usize"`, `"isize"`, `"f32"`, `"f64"` -> `number`
 - `"Array<T>"` -> `Array<ts(T)>`
 - DTO name `<X>` -> `<X>` (adds `import type { <X> } from "./<X>.ts";`, sorted by UTF-8 byte order)
-- `flatten`: own fields are emitted first, followed by flattened DTO fields in declaration order (matching `ts-rs` output for `CefStatusReply.ts`); imports include dependencies from flattened fields.
+- `flatten`: own fields are emitted first, followed by flattened DTO fields in declaration order; imports include dependencies from flattened fields.
 - Output order is strictly deterministic: DTO files are sorted by filename before processing, imports and barrel exports are sorted by UTF-8 byte order.
 
 ## Headers
 
-The generator emits the exact two-line headers expected by `crates/zerodeck-protocol/tests/ts_bindings.rs`
-so all 44 generated files match `frontend/src/protocol/generated/` byte-for-byte:
+The generator emits the exact two-line headers expected by the golden files in
+`frontend/src/protocol/generated/` so all 44 files match byte-for-byte:
 
 - Type files:
   ```ts

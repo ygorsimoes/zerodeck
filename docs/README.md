@@ -70,5 +70,5 @@ link to it instead of repeating procedures.**
 - The README is the landing page; the Steam Deck guide owns user procedures; the release runbook owns
   maintainer operations. Link to a canonical page instead of duplicating it.
 - Accepted ADRs are not rewritten. Add a new ADR when a design changes and update the reference page.
-- `just docs-links` (the `crates/zerodeck-release/tests/docs_links.rs` test) checks relative paths,
-  local anchors and required pages, including the documentation packaged inside a release archive.
+- `just docs-links` checks relative paths, local anchors and required pages, including the
+  documentation packaged inside a release archive.

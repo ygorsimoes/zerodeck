@@ -17,7 +17,7 @@ body:
       label: "🎯 Target Area"
       description: "Where does this enhancement fit best?"
       options:
-        - "🦀 Rust Daemon & Core Architecture"
+        - "🩸 Blood Daemon & Core Architecture"
         - "🔌 Plugin Host / Sandbox / Security"
         - "🎮 Frontend / CEF Integration"
         - "📡 WebSocket & IPC Protocol"

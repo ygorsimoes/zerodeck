@@ -1,5 +1,7 @@
 # 0013 — Qualify the draft, then publish and verify promotion
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Release v0.1.4 showed the release page before Stable qualification finished. A versioned Desktop

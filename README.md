@@ -3,17 +3,17 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="ZeroDeck — Native. Fast. Built in Rust. The next-generation plugin loader for Steam Deck." src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="ZeroDeck — Native. Fast. Built in Blood. The next-generation plugin loader for Steam Deck." src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 <br />
 
-**A native, Rust-powered plugin loader for Steam Deck.**<br />
+**A native, Blood-powered plugin loader for Steam Deck.**<br />
 Runs Decky plugins on a smaller, faster, security-first core.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ygorsimoes/zerodeck?style=flat-square&label=release)](https://github.com/ygorsimoes/zerodeck/releases/latest)
-[![Rust](https://img.shields.io/badge/rust-1.100-FF5A1F?style=flat-square&logo=rust&logoColor=white)](rust-toolchain.toml)
+[![Blood](https://img.shields.io/badge/blood-0.0.22-111111?style=flat-square)](workspace.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
 
 [Install](#install-on-steam-deck) · [Commands](#essential-commands) · [Gaming Mode](#gaming-mode) · [Compatibility](#compatibility) · [Performance](#performance) · [Development](#development) · [Docs](docs/README.md)
@@ -29,14 +29,14 @@ Runs Decky plugins on a smaller, faster, security-first core.
 
 ## Why ZeroDeck
 
-- **Native core.** One Rust daemon built on `tokio` and `axum`; no bundled interpreter in the core.
+- **Native core.** One Blood daemon built on `std` and `pkg/http`; no bundled interpreter in the core.
 - **Decky compatibility.** Loads existing plugin manifests, ESM and legacy frontend bundles, and
   Python backends with the `decky` module.
 - **Hardened by default.** Path jails, atomic writes, verified downloads, signed updates, privilege
   drop and supervised plugin workers are part of the design.
 - **Fast and small.** Millisecond startup, single-digit MiB idle memory and a compact release binary.
 - **MIT, clean-room.** Built from public protocols and plugin contracts; no Decky Loader code is
-  copied, and `cargo-deny` blocks copyleft dependencies in CI.
+  copied, and copyleft dependencies are blocked in CI.
 
 ## Install on Steam Deck
 
@@ -131,22 +131,32 @@ evidence and known gaps.
 | Launch to first `/healthz` reply | **62 ms p95** |
 | Idle memory (RSS) | **9.4 MiB** |
 
-Baseline measured with `ZERODECK_NATIVE=1 just perf` on macOS arm64: release build, empty plugin
-directory, p95 over 20 runs. This is a daemon baseline, not a Steam Deck measurement. Method and
-budgets are in [`docs/architecture/performance-budget.md`](docs/architecture/performance-budget.md).
+The release baseline was measured on the pre-migration runtime with `just perf` on macOS arm64:
+release build, empty plugin directory, p95 over 20 runs. This is a daemon baseline, not a Steam Deck
+measurement. Method and budgets are in
+[`docs/architecture/performance-budget.md`](docs/architecture/performance-budget.md); Blood native
+results are recorded in [`docs/migration/perf-review.md`](docs/migration/perf-review.md).
 
 ## Development
 
-Docker and [`just`](https://just.systems) are the only requirements. The pinned dev container uses
-the same toolchain as CI.
+Docker and [`just`](https://just.systems) are the only requirements. The pinned Blood dev image
+(`zerodeck-blood-dev:0.0.22`) is built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile) and
+matches the `Blood 0.0.22` toolchain pinned in [`workspace.blood`](workspace.blood).
 
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-just setup      # once: build the dev image and install frontend dependencies
-just check      # formatting, lints, rustdoc, tests, licenses and frontend
-just dev        # run zerodeckd on 127.0.0.1:1337 with ./.dev-homebrew
+docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+  sh -lc 'blood check'
+docker run --rm --user 0:0 -v "$PWD":/workspace -v "$HOME/.cache/blood:/root/.cache/blood" \
+  -w /workspace zerodeck-blood-dev:0.0.22 sh -lc 'blood test --engine native'
 ```
+
+Build the daemon with `blood build daemon.main -o /tmp/zd-daemon`. `just setup`, `just check` and
+`just dev` wrap the same pinned image and toolchain; mount `$HOME/.cache/blood` or run
+`blood pkg fetch` once when packages are not cached. See [`tools/blood/README.md`](tools/blood/README.md)
+for the image, cache and privileged-test details.
 
 Useful next steps:
 

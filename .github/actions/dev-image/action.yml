@@ -1,15 +1,16 @@
 name: Dev image
 description: >-
-  Builds a ZeroDeck toolchain image (Dockerfile `dev` or `fuzz` stage) into the local Docker daemon
-  with the GitHub Actions layer cache, installs `just`, and restores the cargo caches the compose
-  `dev` service mounts, so a job can run `just <recipe>` exactly as a developer would.
+  Builds a ZeroDeck toolchain image (`tools/blood/Dockerfile` or the legacy dev/fuzz stage) into
+  the local Docker daemon with the GitHub Actions layer cache, installs `just`, and restores the
+  build caches the compose `dev` service mounts, so a job can run `just <recipe>` exactly as a
+  developer would.
 
 inputs:
   target:
     description: Dockerfile stage to build (`dev` or `fuzz`).
     default: dev
   cargo-cache:
-    description: Cache key suffix for cargo home + target dirs; empty disables the cargo cache.
+    description: Cache key suffix for the managed build caches; empty disables caching.
     default: ""
 
 runs:
@@ -26,7 +27,7 @@ runs:
       run: |
         # Created here (owned by the runner user) before compose bind-mounts them; Docker would
         # otherwise create them as root and the unprivileged dev user could not write. The action
-        # owns the paths so callers do not need to know how compose organizes the Cargo caches.
+        # owns the paths so callers do not need to know how compose organizes the managed caches.
         set -euo pipefail
         cargo_home="${GITHUB_WORKSPACE}/.ci-cache/cargo-home"
         cargo_target="${GITHUB_WORKSPACE}/.ci-cache/target"
@@ -70,7 +71,7 @@ runs:
         echo "${scopes}" >> "${GITHUB_OUTPUT}"
         echo "EOF" >> "${GITHUB_OUTPUT}"
 
-    - name: Restore cargo caches
+    - name: Restore build caches
       if: inputs.cargo-cache != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

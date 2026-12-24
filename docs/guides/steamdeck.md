@@ -46,7 +46,7 @@ Open **Konsole** in Desktop Mode as your normal desktop user and run:
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
 ```
 
-The script verifies and runs the pinned Rust installer from the release. The installer requests
+The script verifies and runs the pinned Blood installer from the release. The installer requests
 elevation once; the elevated helper verifies the signed plan, downloads and checks the archives,
 shows the plan, asks for confirmation and performs the host transaction with the recovery journal.
 Extra flags go after `bash -s --`:

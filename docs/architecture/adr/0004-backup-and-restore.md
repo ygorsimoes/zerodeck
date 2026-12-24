@@ -1,5 +1,7 @@
 # 0004 — Back up settings and data, never plugin code
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Upgrades and recovery had no supported way to preserve `loader.json`, plugin settings and plugin

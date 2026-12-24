@@ -15,7 +15,6 @@
   "customizations": {
     "vscode": {
       "extensions": [
-        "rust-lang.rust-analyzer",
         "tamasfe.even-better-toml",
         "biomejs.biome",
         "charliermarsh.ruff",
@@ -25,9 +24,7 @@
         "editorconfig.editorconfig"
       ],
       "settings": {
-        "rust-analyzer.check.command": "clippy",
         "python.analysis.extraPaths": ["hosts/python"],
-        "[rust]": { "editor.formatOnSave": true },
         "[typescript]": { "editor.defaultFormatter": "biomejs.biome" },
         "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" }
       }

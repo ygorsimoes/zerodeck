@@ -1,5 +1,7 @@
 # 0007 — Compiled native plugin backends use a private socket
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Decky plugin backends are normally Python modules loaded by the worker host. A compiled backend can

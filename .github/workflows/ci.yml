@@ -1,8 +1,9 @@
 name: CI
 
-# Every job runs the same `just` recipe a developer runs locally, inside the same pinned toolchain
-# image (Dockerfile `dev` stage, built by .github/actions/dev-image). Branch protection requires the
-# `rust`, `deny`, `python`, `frontend` and `docker` checks, so keep those job ids stable.
+# Every job runs the same `just` recipe a developer runs locally, inside the same pinned Blood
+# toolchain image (`tools/blood/Dockerfile`, built by .github/actions/dev-image). Branch protection
+# keeps the existing `rust`, `deny`, `python`, `frontend` and `docker` check ids stable, with the
+# `rust` job running the Blood verification.
 
 on:
   push:
@@ -44,7 +45,7 @@ jobs:
       - uses: ./.github/actions/dev-image
         with:
           cargo-cache: rust
-      - name: rustfmt, clippy, rustdoc, tests
+      - name: Blood check, lint and native tests
         run: just check-rust
 
   deny:
@@ -66,7 +67,7 @@ jobs:
             test -d "${directory}"
             test -w "${directory}"
           done
-      - name: cargo deny check
+      - name: Package graph, license and source policy
         run: just deny
 
   python-tests:
@@ -271,8 +272,9 @@ jobs:
       - name: Root-only tests
         run: just test-privileged
 
-  # Rust line coverage (not a required check). Download the `coverage` artifact to browse the
-  # HTML report or feed lcov.info to an editor; nothing is sent to a third-party service.
+  # Line coverage (not a required check; Blood 0.0.22 has no line-coverage tool, so this job
+  # remains legacy-only until removed). Download the `coverage` artifact to browse the HTML
+  # report or feed lcov.info to an editor; nothing is sent to a third-party service.
   coverage:
     name: coverage
     runs-on: ubuntu-latest
@@ -286,7 +288,7 @@ jobs:
       - uses: ./.github/actions/dev-image
         with:
           cargo-cache: coverage
-      - name: cargo llvm-cov (HTML + lcov)
+      - name: Line coverage report (HTML + lcov)
         run: just coverage
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -297,7 +299,7 @@ jobs:
           retention-days: 14
 
   # Smoke-fuzzes every target for 30s (not a required check). Run longer locally with
-  # `just fuzz <target> <seconds>`.
+  # `blood test --fuzz <seconds> <package>`.
   fuzz:
     name: fuzz
     runs-on: ubuntu-latest

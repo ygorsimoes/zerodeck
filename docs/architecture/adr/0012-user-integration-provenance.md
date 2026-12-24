@@ -1,5 +1,7 @@
 # 0012 — Recorded user-level integration and same-build repair
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The installer publishes a link to the root-owned controller and, with `--add-path`, a marked PATH

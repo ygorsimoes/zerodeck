@@ -7,7 +7,8 @@ and what it costs, so a later change can either follow it or supersede it explic
 `Superseded by ADR-NNNN`.
 
 **Format:** `NNNN-title.md` with Context, Decision, Consequences and Status (`Accepted`,
-`Superseded`).
+`Superseded`). Accepted ADRs keep their original text; where the contract still applies, an
+implementation note at the top points to [ADR 0023](0023-blood-migration-in-one-pull-request.md).
 
 ## Index
 
@@ -32,6 +33,7 @@ and what it costs, so a later change can either follow it or supersede it explic
 | [0020](0020-native-installer-entry.md) | Minimal Bash entry and a Rust installer | Installer |
 | [0021](0021-native-qam-adapter.md) | The native QAM adapter is a reversible contract over Steam's UI | Steam UI |
 | [0022](0022-qam-admin-authorization.md) | QAM administration requires authorization outside the Steam page | Security and QAM |
+| [0023](0023-blood-migration-in-one-pull-request.md) | The ZeroDeck runtime migrates to Blood in a single pull request | Migration |
 
 ## Related references
 

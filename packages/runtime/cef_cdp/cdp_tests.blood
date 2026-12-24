@@ -533,8 +533,8 @@ fn drive_ws_eval(
     ws_url: str,
     cmd_id: u64,
     expr: str,
-) -> (Result<(), steam.CefError>, u64, u64) needs { std.sys.Net, std.sys.Clock } {
-    let client = match WsCdpClient.open(cfg, ws_url, cmd_id, steam_bundle.CDP_ALLOWED_METHOD, expr, cmd_id, std.sys.Clock.now()) {
+) -> (Result<(), steam.CefError>, u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let client = match WsCdpClient.open(cfg, ws_url, cmd_id, steam_bundle.CDP_ALLOWED_METHOD, expr, std.sys.Clock.now()) {
         .Ok(c) => c,
         .Err(err) => return (.Err(err), 0u64, 0u64),
     }
@@ -572,7 +572,7 @@ fn drive_ws_eval(
 // =====================================================================
 
 test "fake CDP serves /json/version and /json/list over loopback" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let srv = FakeCdpServer.listen("[]", .CleanOk)?
         defer srv.close()
         srv.set_tabs(tab_json("ctx-1", srv.port))
@@ -607,7 +607,7 @@ test "fake CDP serves /json/version and /json/list over loopback" {
 }
 
 test "injection issued over masked WS, confirmed strictly, and context change invalidates attempt" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let srv = FakeCdpServer.listen("[]", .CleanOk)?
         defer srv.close()
         srv.set_tabs(tab_json("ctx-1", srv.port))
@@ -709,7 +709,7 @@ test "injection issued over masked WS, confirmed strictly, and context change in
 }
 
 test "incompatible client re-probes after 60 s without consuming failure budget" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let srv = FakeCdpServer.listen("[]", .CleanOk)?
         defer srv.close()
         srv.set_tabs(tab_json("ctx-1", srv.port))
@@ -768,7 +768,7 @@ test "incompatible client re-probes after 60 s without consuming failure budget"
 }
 
 test "CDP exceptionDetails and JSON-RPC error preserve typed diagnostics" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let now: u64 = 30_000u64 * NS_S
 
         // Case A: exceptionDetails.
@@ -829,7 +829,7 @@ test "CDP exceptionDetails and JSON-RPC error preserve typed diagnostics" {
 }
 
 test "WS client handles ping/pong, unsolicited events, fragments, and close" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         // Ping -> client replies with masked Pong, then receives clean eval reply.
         let srv_p = FakeCdpServer.listen("[]", .PingThenOk)?
         defer srv_p.close()
@@ -884,7 +884,7 @@ test "WS client handles ping/pong, unsolicited events, fragments, and close" {
 }
 
 test "WS client enforces RFC 6455 security checks, allowlist, and handshake timeout" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         // Masked server frame is rejected per RFC 6455 §5.1.
         let srv_m = FakeCdpServer.listen("[]", .MaskedServerFrame)?
         defer srv_m.close()
@@ -917,7 +917,6 @@ test "WS client enforces RFC 6455 security checks, allowlist, and handshake time
             1u64,
             "Page.navigate",
             "x",
-            1u64,
             0u64,
         )
         match bad_method {
@@ -934,7 +933,6 @@ test "WS client enforces RFC 6455 security checks, allowlist, and handshake time
             1u64,
             steam_bundle.CDP_ALLOWED_METHOD,
             "x",
-            1u64,
             0u64,
         )
         match bad_port {
@@ -951,7 +949,6 @@ test "WS client enforces RFC 6455 security checks, allowlist, and handshake time
             1u64,
             steam_bundle.CDP_ALLOWED_METHOD,
             "x",
-            1u64,
             0u64,
         )
         match bad_tls {

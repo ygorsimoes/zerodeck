@@ -74,7 +74,8 @@ static int32_t parse_nul_list(uint64_t ptr, uint64_t len, zc_strvec *out) {
     out->items = NULL;
     out->count = 0;
     if (len == 0) {
-        out->items = (char **)calloc(1, sizeof(char *));
+        /* Room for a caller-supplied argv[0] default plus the NULL sentinel. */
+        out->items = (char **)calloc(2, sizeof(char *));
         return out->items == NULL ? ENOMEM : 0;
     }
     if (ptr == 0) return EINVAL;
@@ -87,7 +88,7 @@ static int32_t parse_nul_list(uint64_t ptr, uint64_t len, zc_strvec *out) {
             ++count;
         }
     }
-    char **items = (char **)calloc(count + 1, sizeof(char *));
+    char **items = (char **)calloc(count + 2, sizeof(char *));
     if (items == NULL) return ENOMEM;
     size_t at = 0;
     uint64_t start = 0;
@@ -224,6 +225,7 @@ int32_t zc_spawn(
     }
     if (argv.count == 0) {
         argv.items[0] = (char *)(uintptr_t)req.path;
+        argv.items[1] = NULL;
     }
 
     pid_t pid = fork();

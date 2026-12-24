@@ -40,20 +40,7 @@ fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
 }
 
 pub fn sha256_hex(bytes: [u8]) -> str {
-    let digest = std.crypto.sha256(bytes)
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0u64..digest.len {
-        let b = digest[i]
-        let hi = (b >> 4u8) & 15u8
-        let lo = b & 15u8
-        out.push_byte(std.enc.hex_digit_lower(hi.to_u64()))
-        out.push_byte(std.enc.hex_digit_lower(lo.to_u64()))
-    }
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    archives.sha256_hex(bytes)
 }
 
 fn safe_relative(path: str) -> Option<str> {

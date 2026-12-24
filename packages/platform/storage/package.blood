@@ -6,4 +6,11 @@ Package {
     deps: [
         Dep { name: "storage_pure", source: .Path { path: "pure" } }
     ]
+    ffi: Ffi {
+        symbols: ["zc_storage_open_root", "zc_storage_open_component", "zc_storage_umask"]
+        linux: Link {
+            c_sources: ["safe_open.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
 }

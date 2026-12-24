@@ -255,6 +255,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Unix,
     processes.SpawnHost,
     notify.NotifyHost,
+    storage.SafeFs,
 } {
     let python_host_ready = probe_python_host(cfg.python_bin, cfg.python_host_dir)
     let discovered = discover_plugins(cfg.plugins_dir)
@@ -448,7 +449,7 @@ pub fn main() needs {
         std.sys.Process.exit(code.to_u8())
         return
     }
-    let exit_code = provide { processes.SpawnHost, notify.NotifyHost } {
+    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost } {
         run_daemon(cfg)
     }
     if exit_code != 0i32 {

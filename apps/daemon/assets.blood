@@ -52,7 +52,7 @@ priv fn is_safe_plugin_name(name: str) -> bool {
 
 /// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
 /// symlinks, and non-regular files.
-pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs } {
+pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
     if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
         return .None
     }
@@ -80,7 +80,7 @@ pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<g
 }
 
 /// `gateway_http.PluginAssetLoader` layer jailed to `plugins_dir`.
-pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs } {
+pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
     fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_asset(plugins_dir, name, rel_path)
     }

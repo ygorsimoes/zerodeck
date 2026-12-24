@@ -37,7 +37,7 @@ fn is_open_io(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.s
 }
 
 test "safe_path rejects parent traversal, absolute paths, NUL, and Windows prefixes" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail")?
         let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
 
@@ -57,7 +57,7 @@ test "safe_path rejects parent traversal, absolute paths, NUL, and Windows prefi
 }
 
 test "safe_path accepts normal relative paths and rejects symlink pointing outside root" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail/sub")?
         std.sys.Fs.make_dir_all("/outside")?
         std.sys.Fs.write("/jail/sub/ok.txt", bytes_of("ok"))?
@@ -82,7 +82,7 @@ test "safe_path accepts normal relative paths and rejects symlink pointing outsi
 }
 
 test "safe_path open serves exact regular file inside jail (MemFs and TempDir)" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail/assets")?
         std.sys.Fs.write("/jail/assets/icon.svg", bytes_of("<svg/>"))?
 
@@ -99,7 +99,7 @@ test "safe_path open serves exact regular file inside jail (MemFs and TempDir)" 
         assert str_of(raw)? == "<svg/>"
     }
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -129,7 +129,7 @@ test "safe_path open serves exact regular file inside jail (MemFs and TempDir)" 
 }
 
 test "safe_path open rejects symlinks, symlinked parents, parent traversal, and broken symlink as Io" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail/real")?
         std.sys.Fs.make_dir_all("/outside")?
         std.sys.Fs.write("/outside/secret", bytes_of("secret"))?
@@ -149,7 +149,7 @@ test "safe_path open rejects symlinks, symlinked parents, parent traversal, and 
         assert is_open_io(move jail.open("dangling"))
     }
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
         let root_dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move root_dir)
         let outside_dir = std.test.TempDir.new()?
@@ -170,13 +170,13 @@ test "safe_path open rejects symlinks, symlinked parents, parent traversal, and 
 }
 
 test "safe_path open rejects directories" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail/assets")?
         let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
         assert is_open_io(move jail.open("assets"))
     }
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         let assets = dir.join("assets")?
@@ -193,7 +193,7 @@ test "safe_path open rejects directories" {
 }
 
 test "safe_path_set allows multiple roots, blocks outside, and lists every root on error" {
-    provide { std.sys.MemFs } {
+    provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/home/deck")?
         std.sys.Fs.make_dir_all("/run/media")?
         std.sys.Fs.make_dir_all("/outside")?
@@ -254,4 +254,49 @@ test "enclosed mirrors zip Zip-Slip checks and is_under respects component bound
     assert storage_pure.is_under("/a/b/c", "/a/b")
     assert !storage_pure.is_under("/a/bc", "/a/b")
     assert !storage_pure.is_under("relative", "/")
+}
+
+test "safe_path open rejects a parent or root exchanged for a symlink after jail creation" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move base_dir)
+        let outside_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside_dir)
+        let jail_path = base_dir.join("jail")?
+        let assets = std.path.join_in(.Posix, jail_path, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let inside = base_dir.join("jail/assets/icon.svg")?
+        let secret = outside_dir.join("secret.svg")?
+        std.sys.Fs.write(inside, bytes_of("<svg/>"))?
+        std.sys.Fs.write(secret, bytes_of("secret"))?
+
+        let .Ok(jail) = SafePath.new(jail_path) else {
+            assert false
+            return
+        }
+        let .Ok(valid) = jail.open("assets/icon.svg") else {
+            assert false
+            return
+        }
+        valid.close()
+
+        // Adversarial swap: replace the validated parent directory with a symlink to outside.
+        let moved = base_dir.join("jail/assets-real")?
+        std.sys.Fs.rename(assets, moved)?
+        std.sys.Fs.symlink(outside_dir.path(), assets)?
+        assert is_open_escape(move jail.open("assets/secret.svg"))
+
+        // Root replacement: exchange the jail root itself for a symlink to another tree.
+        let root_jail_path = base_dir.join("root-jail")?
+        std.sys.Fs.make_dir_all(root_jail_path)?
+        std.sys.Fs.write(base_dir.join("root-jail/icon.svg")?, bytes_of("ok"))?
+        let .Ok(root_jail) = SafePath.new(root_jail_path) else {
+            assert false
+            return
+        }
+        let moved_root = base_dir.join("root-jail-real")?
+        std.sys.Fs.rename(root_jail_path, moved_root)?
+        std.sys.Fs.symlink(outside_dir.path(), root_jail_path)?
+        assert is_open_escape(move root_jail.open("icon.svg"))
+    }
 }

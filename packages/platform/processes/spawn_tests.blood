@@ -62,7 +62,6 @@ priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.F
     let outcome: i32 = try {
         let req: SpawnRequest = SpawnRequest.new("/bin/sleep");
         req.arg("30");
-        req.pdeathsig(15i32);
         let child: Spawned = req.spawn()?;
         close_raw(child.out_fd);
         close_raw(child.err_fd);
@@ -78,6 +77,52 @@ priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.F
         std.sys.Process.exit(outcome.to_u8())
     };
     std.sys.Process.exit(3u8)
+}
+
+test "SpawnRequest defaults to its own process group and PDEATHSIG SIGTERM" {
+    let req: SpawnRequest = SpawnRequest.new("/bin/true");
+    assert req.new_pgroup;
+    assert req.pdeathsig == 15i32;
+    let opt_out: SpawnRequest = SpawnRequest.new("/bin/true");
+    opt_out.no_new_pgroup();
+    opt_out.pdeathsig(0i32);
+    assert !opt_out.new_pgroup;
+    assert opt_out.pdeathsig == 0i32;
+}
+
+test "spawn FFI accepts an empty argv blob and terminates the default argv[0] with NULL" {
+    provide { SpawnHost, std.os.Libc } {
+        let path_b = std.bytes.Bytes.with_capacity(16u64);
+        path_b.push_str("/bin/true");
+        path_b.push_byte(0u8);
+        let argv_b = std.bytes.Bytes.new();
+        let envp_b = std.bytes.Bytes.new();
+        let cwd_b = std.bytes.Bytes.new();
+        let groups: Vec<u32> = Vec.new<u32>();
+        let result: SpawnResult = SpawnResult { pid: -1i64, out_fd: -1i32, err_fd: -1i32, status: 0i32 };
+        let rc: i32 = SpawnSys.spawn(
+            path_b.view_of(),
+            argv_b.view_of(),
+            envp_b.view_of(),
+            cwd_b.view_of(),
+            groups.view_of(),
+            0u32,
+            0u32,
+            1i32,
+            15i32,
+            -1i32,
+            0i32,
+            std.os.current_pid().to_i64(),
+            mut result,
+        );
+        assert result.status == 0i32;
+        assert rc == 0i32;
+        assert result.pid > 0i64;
+        close_raw(result.out_fd);
+        close_raw(result.err_fd);
+        let status: i32 = wait_kill(result.pid.to_i32(), 0i32)?;
+        assert status == 0i32;
+    }
 }
 
 test "spawn captures stdout and stderr and wait_kill returns exit status 3" {
@@ -187,7 +232,6 @@ test "spawn new_pgroup puts the child in its own process group" {
         req.arg("-c");
         req.arg("/usr/bin/ps -o pgid= -p $$$$");
         req.env("PATH", "/usr/bin:/bin");
-        req.new_pgroup();
         let child: Spawned = req.spawn()?;
         let out: str = read_fd_all(child.out_fd)?;
         let _ = read_fd_all(child.err_fd)?;

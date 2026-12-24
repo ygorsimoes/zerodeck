@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "name": "UpdateStatusNever",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "struct",
+  "doc": [
+    "Panel-only reply for an installation that never recorded a check."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "outcome",
+      "name": "outcome",
+      "type": "UpdateNeverOutcome",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "`never`."
+      ]
+    }
+  ]
+}

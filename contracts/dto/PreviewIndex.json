@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "PreviewIndex",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "struct",
+  "doc": [
+    "Signed preview index."
+  ],
+  "rename_all": "camelCase",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Schema."
+      ]
+    },
+    {
+      "rust_name": "sequence",
+      "name": "sequence",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Never-decreasing sequence."
+      ]
+    },
+    {
+      "rust_name": "expires",
+      "name": "expires",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix expiry."
+      ]
+    },
+    {
+      "rust_name": "revocations",
+      "name": "revocations",
+      "type": "Array<string>",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Revoked `pr/digest` entries."
+      ]
+    },
+    {
+      "rust_name": "entries",
+      "name": "entries",
+      "type": "Array<PreviewIndexEntry>",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Published entries."
+      ]
+    }
+  ]
+}

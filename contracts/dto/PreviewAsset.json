@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "PreviewAsset",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "struct",
+  "doc": [
+    "One exact archive in a full-scope descriptor."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "name",
+      "name": "name",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "File name."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Lowercase SHA-256."
+      ]
+    },
+    {
+      "rust_name": "size",
+      "name": "size",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Exact size."
+      ]
+    }
+  ]
+}

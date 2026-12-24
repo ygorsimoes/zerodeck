@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "name": "SystemStatus",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Complete read-only status for the QAM."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Wire schema."
+      ]
+    },
+    {
+      "rust_name": "installed",
+      "name": "installed",
+      "type": "InstalledIdentity",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Installed generation, when known."
+      ]
+    },
+    {
+      "rust_name": "selected_channel",
+      "name": "selected_channel",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Selected channel, when known."
+      ]
+    },
+    {
+      "rust_name": "available",
+      "name": "available",
+      "type": "PlannedTarget",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Eligible target from the last check."
+      ]
+    },
+    {
+      "rust_name": "rollback_available",
+      "name": "rollback_available",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether a retained rollback generation is available."
+      ]
+    },
+    {
+      "rust_name": "pinned",
+      "name": "pinned",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether an exact version is pinned."
+      ]
+    },
+    {
+      "rust_name": "preview",
+      "name": "preview",
+      "type": "PreviewIdentity",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Active preview, when one is installed."
+      ]
+    },
+    {
+      "rust_name": "operation",
+      "name": "operation",
+      "type": "AdminOperation",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Last or current operation."
+      ]
+    },
+    {
+      "rust_name": "pending_plan",
+      "name": "pending_plan",
+      "type": "AdminPlan",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unconsumed plan that can be resumed after a frontend reinjection."
+      ]
+    },
+    {
+      "rust_name": "qam",
+      "name": "qam",
+      "type": "QamStatus",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Effective QAM lifecycle."
+      ]
+    },
+    {
+      "rust_name": "admin_authorization",
+      "name": "admin_authorization",
+      "type": "AdminAuthorization",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Effective administrative authorization."
+      ]
+    },
+    {
+      "rust_name": "capabilities",
+      "name": "capabilities",
+      "type": "Array<string>",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Capabilities advertised by this daemon."
+      ]
+    }
+  ]
+}

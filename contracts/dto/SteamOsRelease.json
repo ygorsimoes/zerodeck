@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "SteamOsRelease",
+  "source": "crates/zerodeck-protocol/src/environment.rs",
+  "kind": "struct",
+  "doc": [
+    "`SteamOS` release data read from `os-release`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "id",
+      "name": "id",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "`ID` from `os-release` (`steamos` on a stock Deck)."
+      ]
+    },
+    {
+      "rust_name": "version_id",
+      "name": "version_id",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "`VERSION_ID`, for example `3.9.5`."
+      ]
+    },
+    {
+      "rust_name": "build_id",
+      "name": "build_id",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "`BUILD_ID`, for example `20261023.100`."
+      ]
+    },
+    {
+      "rust_name": "variant_id",
+      "name": "variant_id",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "`VARIANT_ID`; `steamdeck` on a Deck image."
+      ]
+    },
+    {
+      "rust_name": "release_type",
+      "name": "release_type",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "`RELEASE_TYPE` when the image declares one."
+      ]
+    }
+  ]
+}

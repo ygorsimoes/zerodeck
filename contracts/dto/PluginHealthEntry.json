@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "PluginHealthEntry",
+  "source": "crates/zerodeck-protocol/src/plugin.rs",
+  "kind": "struct",
+  "doc": [
+    "One plugin entry returned by `zerodeck/health`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "name",
+      "name": "name",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Manifest name."
+      ]
+    },
+    {
+      "rust_name": "state",
+      "name": "state",
+      "type": "PluginState",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Current worker state."
+      ]
+    },
+    {
+      "rust_name": "pid",
+      "name": "pid",
+      "type": "u32",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Supervised worker process id, when one is running."
+      ]
+    },
+    {
+      "rust_name": "rss_bytes",
+      "name": "rss_bytes",
+      "type": "u64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Resident set size in bytes, when observable."
+      ]
+    },
+    {
+      "rust_name": "cpu_seconds",
+      "name": "cpu_seconds",
+      "type": "f64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Cumulative CPU time in seconds, when observable."
+      ]
+    }
+  ]
+}

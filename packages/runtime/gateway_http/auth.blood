@@ -1,0 +1,325 @@
+/// HTTP request authentication, host-guard, path-safety, and log-redaction helpers.
+///
+/// Mirrors `crates/zerodeck-server/src/auth.rs` and `redacted_uri` in `routes/mod.rs`.
+/// Constant-time token comparison is written in pure Blood (byte-by-byte XOR fold without early
+/// exit on content mismatch) with no `std.crypto` dependency.
+namespace gateway_http
+
+pub const STEAM_ORIGIN: str = "https://steamloopback.host"
+pub const AUTH_HEADER: str = "X-Decky-Auth"
+pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
+pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
+
+/// Decision returned by `authorize_request`.
+@derive(Copy, Eq)
+pub enum AuthVerdict {
+    Allow,
+    DenyForbidden,
+}
+
+/// Returns `true` when `a` and `b` match ASCII case-insensitively.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = to_ascii_lower(a.byte(i))
+        let cb = to_ascii_lower(b.byte(i))
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Compares two tokens in pure Blood without early exit on byte mismatches.
+///
+/// Matches `crates/zerodeck-server/src/auth.rs::tokens_match`: only the length check returns
+/// early; byte contents are folded with bitwise OR/XOR across the full length.
+pub fn tokens_match(provided: str, expected: str) -> bool {
+    let plen = provided.len()
+    let elen = expected.len()
+    if plen != elen {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..plen {
+        diff = diff | (provided.byte(i) ^ expected.byte(i))
+    }
+    diff == 0u8
+}
+
+/// True when `raw` represents `..`, including `%2e`/`%2E` percent-encoded forms.
+priv fn is_parent_segment(raw: [u8]) -> bool {
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 37u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 50u8 && to_ascii_lower(raw[i + 2u64]) == 101u8 {
+            norm.push_byte(46u8)
+            i = i + 3u64
+        } else {
+            norm.push_byte(raw[i])
+            i = i + 1u64
+        }
+    }
+    norm.len() == 2u64 && norm.view_of()[0u64] == 46u8 && norm.view_of()[1u64] == 46u8
+}
+
+/// True when `path` contains traversal (`..` / `%2e%2e`), backslashes (`\` / `%5c`), or `%00`.
+pub fn has_unsafe_path_tokens(path: [u8]) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = path[i]
+        // Backslash '\' (92).
+        if b == 92u8 {
+            return true
+        }
+        // Percent-encoded '%5c'/'%5C' (backslash) or '%00' (NUL).
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = to_ascii_lower(path[i + 1u64])
+            let h2 = to_ascii_lower(path[i + 2u64])
+            if (h1 == 53u8 && h2 == 99u8) || (h1 == 48u8 && h2 == 48u8) {
+                return true
+            }
+        }
+        if b == 47u8 {
+            if is_parent_segment(path[seg_start..i]) {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    is_parent_segment(path[seg_start..n])
+}
+
+/// Strict parser for canonical IPv4 loopback (`127.0.0.0/8`): no leading zeros, 4 octets.
+priv fn is_ipv4_loopback(host: str) -> bool {
+    let n = host.len()
+    if n < 7u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    let octet_idx: u64 = 0u64
+    let first_octet: u32 = 0u32
+    while octet_idx < 4u64 {
+        let start = pos
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        while pos < n && host.byte(pos) != 46u8 {
+            let c = host.byte(pos)
+            if c < 48u8 || c > 57u8 {
+                return false
+            }
+            if digits == 1u64 && host.byte(start) == 48u8 {
+                return false
+            }
+            val = val * 10u32 + (c - 48u8).to_u32()
+            if val > 255u32 {
+                return false
+            }
+            digits = digits + 1u64
+            pos = pos + 1u64
+        }
+        if digits == 0u64 {
+            return false
+        }
+        if octet_idx == 0u64 {
+            first_octet = val
+        }
+        if octet_idx < 3u64 {
+            if pos >= n || host.byte(pos) != 46u8 {
+                return false
+            }
+            pos = pos + 1u64
+        } else if pos != n {
+            return false
+        }
+        octet_idx = octet_idx + 1u64
+    }
+    first_octet == 127u32
+}
+
+/// Validates an optional `:port` tail after a bracketed IPv6 literal.
+priv fn valid_optional_port(tail: str) -> bool {
+    if tail.len() == 0u64 {
+        return true
+    }
+    if tail.byte(0u64) != 58u8 || tail.len() == 1u64 {
+        return false
+    }
+    for i in 1u64..tail.len() {
+        let c = tail.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when an HTTP `Host` header value names a loopback address (`localhost`, `127.0.0.0/8`,
+/// or `[::1]`), with or without a port.
+///
+/// Matches `crates/zerodeck-server/src/auth.rs::is_loopback_host` to prevent DNS rebinding.
+pub fn is_loopback_host(value: str) -> bool {
+    let n = value.len()
+    if n == 0u64 {
+        return false
+    }
+    if value.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal: `[::1]` or `[::1]:1337`.
+        let close_pos: u64 = n
+        for i in 1u64..n {
+            if value.byte(i) == 93u8 {
+                close_pos = i
+                break
+            }
+        }
+        if close_pos >= n {
+            return false
+        }
+        let inner = value[1u64..close_pos]
+        let tail = value[(close_pos + 1u64)..n]
+        return valid_optional_port(tail) && inner == "::1"
+    }
+    // Strip trailing `:port` if present (splitting on the last ':').
+    let colon: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if value.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+    }
+    let hostname = if colon < n {
+        if !valid_optional_port(value[colon..n]) {
+            return false
+        }
+        value[0u64..colon]
+    } else {
+        value
+    }
+    eq_ascii_ci(hostname, "localhost") || is_ipv4_loopback(hostname)
+}
+
+/// True when `path` is exempt from `X-Decky-Auth` (`/`healthz and `/auth/token`).
+///
+/// Mirrors `ALLOWED_EXACT_PATHS` in `crates/zerodeck-server/src/auth.rs`. Preflight `OPTIONS`
+/// is exempted before calling this function.
+pub fn is_csrf_exempt(method: http.Method, path: [u8]) -> bool {
+    if has_unsafe_path_tokens(path) {
+        return false
+    }
+    let _ = method
+    std.bytes.eq(path, "/healthz") || std.bytes.eq(path, "/auth/token")
+}
+
+/// Extracts the raw `auth` value from a query string (without the leading `?`).
+pub fn query_auth_token(query: [u8]) -> Option<str> {
+    let n = query.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || query[i] == 38u8 {
+            let pair = query[start..i]
+            if pair.len() >= 5u64 && std.bytes.eq(pair[0u64..5u64], "auth=") {
+                let raw_val = pair[5u64..pair.len()]
+                let val_opt: Option<str> = try {
+                    .Some(std.bytes.to_str(raw_val)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                return val_opt
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Renders `target` (path + optional `?query`) with any `auth` query parameter replaced by
+/// `auth=[redacted]`, matching `crates/zerodeck-server/src/routes/mod.rs::redacted_uri`.
+pub fn redacted_target(target: str) -> str {
+    let n = target.len()
+    let qpos: u64 = n
+    for i in 0u64..n {
+        if target.byte(i) == 63u8 {
+            qpos = i
+            break
+        }
+    }
+    if qpos >= n {
+        return target.clone()
+    }
+    let out = std.text.with_capacity(n + 16u64)
+    out.push(target[0u64..(qpos + 1u64)])
+    let start = qpos + 1u64
+    let i = start
+    while i <= n {
+        if i == n || target.byte(i) == 38u8 {
+            let pair = target[start..i]
+            if pair == "auth" || (pair.len() >= 5u64 && std.bytes.eq(pair[0u64..5u64], "auth=")) {
+                out.push("auth=[redacted]")
+            } else {
+                out.push(pair)
+            }
+            if i < n {
+                out.push("&")
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Formats an HTTP request log line guaranteed never to contain any auth token.
+pub fn format_request_log(method: http.Method, target: str, status: u16) -> str {
+    let out = std.text.with_capacity(target.len() + 32u64)
+    out.push(http.method_name(method))
+    out.push(" ")
+    out.push(redacted_target(target))
+    out.push(" -> ")
+    out.push_u64(status.to_u64())
+    out
+}
+
+/// Authorizes an incoming HTTP request against `expected_token`.
+///
+/// Checks path safety, loopback `Host` header (when present), `OPTIONS` preflight, exact exempt
+/// paths, `X-Decky-Auth` header, and (when `allow_query_auth` is `true`) the `?auth=` parameter.
+pub fn authorize_request(req: http.Request, expected_token: str, allow_query_auth: bool) -> AuthVerdict {
+    let path = req.path()
+    if has_unsafe_path_tokens(path) {
+        return .DenyForbidden
+    }
+    if req.header("Host") is .Some(host) {
+        if !is_loopback_host(host) {
+            return .DenyForbidden
+        }
+    }
+    if req.method() is .Options || is_csrf_exempt(req.method(), path) {
+        return .Allow
+    }
+    if req.header(AUTH_HEADER) is .Some(provided) {
+        if tokens_match(provided, expected_token) {
+            return .Allow
+        }
+    }
+    if allow_query_auth {
+        if query_auth_token(req.query()) is .Some(provided) {
+            if tokens_match(provided, expected_token) {
+                return .Allow
+            }
+        }
+    }
+    .DenyForbidden
+}

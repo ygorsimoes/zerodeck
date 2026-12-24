@@ -1,8 +1,8 @@
 name: Fuzz (nightly)
 
-# Runs every seeded Blood fuzz target for 5 minutes each, once a night, growing a corpus that is
-# cached between runs. Crashes fail the job and upload their reproducers. The 30 s smoke fuzz in
-# ci.yml keeps running on every PR.
+# Runs every seeded Blood fuzz target (`packages/platform/archives`, `packages/runtime/ws_session`)
+# for 5 minutes each via `blood test --fuzz`, once a night. Crashes fail the job and upload the log
+# (including `--replay` tokens). The legacy Rust `fuzz/` crate and `fuzz/corpus` cache are unused.
 
 on:
   schedule:
@@ -32,22 +32,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          target: fuzz
-          blood-cache: fuzz
-      - name: Restore fuzz corpus
+          tool: just@1.59.0
+      - name: Restore Blood package cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Fuzz each target for 5 minutes (Blood VM fuzz)
-        run: just fuzz-all 300
-      - name: Upload crash reproducers
+        run: |
+          set -euo pipefail
+          mkdir -p .blood/fuzz-logs
+          just fuzz-all 300 2>&1 | tee .blood/fuzz-logs/fuzz-nightly.log
+      - name: Upload crash logs and replay tokens
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts
-          path: fuzz/artifacts/**
+          path: .blood/fuzz-logs/**
           if-no-files-found: ignore

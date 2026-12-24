@@ -58,7 +58,19 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Check out the channels branch (created on first use)
         run: |
           if git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" channels >/dev/null; then
@@ -66,6 +78,7 @@ jobs:
           else
             git init --quiet --initial-branch=channels channels
           fi
+      # TODO(13b): `just update-channels` requires GitHub API and Ed25519 signing in apps/release and apps/signer.
       - name: Sign what changed
         env:
           SIGNING_KEY: ${{ secrets.CHANNEL_SIGNING_KEY }}
@@ -75,6 +88,7 @@ jobs:
           (umask 077 && printf '%s\n' "${SIGNING_KEY}" >"${key}")
           trap 'rm -f "${key}"' EXIT
           just update-channels "${GITHUB_REPOSITORY}" channels "${key}"
+      # TODO(13b): `just release verify-channel` is not yet wired in apps/release.
       - name: Verify the intended Stable promotion before publishing
         if: inputs.expected_stable_tag != ''
         env:
@@ -84,6 +98,7 @@ jobs:
           just release verify-channel --repo "${GITHUB_REPOSITORY}" \
             --channel stable --directory channels --expected-tag "${EXPECTED}"
 
+      # TODO(13b): `just release verify-channel` is not yet wired in apps/release.
       - name: Verify the signed channels before publishing
         run: |
           set -euo pipefail
@@ -106,6 +121,7 @@ jobs:
             commit --quiet -m "chore(channels): update signed channels"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:channels
 
+      # TODO(13b): `just release verify-channel --remote` is not yet wired in apps/release.
       - name: Verify the published signed channels
         env:
           EXPECTED: ${{ inputs.expected_stable_tag }}

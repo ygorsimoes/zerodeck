@@ -222,16 +222,23 @@ browser-e2e base="http://127.0.0.1:1337":
 check-release-versions:
     {{ dev }} just _check-release-versions
 
-# After a manual version change: rewrite the declared version markers (legacy release tool, 14b)
+# After a manual version change: rewrite the declared version markers via Blood `apps/release`.
 [group('checks')]
 sync-release-locks:
-    {{ dev }} just _sync-release-locks
+    just _sync-release-locks
 
-# Run the release tool in the pinned dev image.
+# Run the Blood release tool (`apps/release`, `.blood/bin/zerodeck-release`) in the pinned Blood dev image.
+# Offline 13a commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`.
+# TODO(13b): network/GitHub/Ed25519 subcommands (`cut`, `candidate`, `assets`, `manifest`, `body`,
+# `publish`, `provenance`, `verify`, `verify-channel`, `package`, `qualify`, `update-channels`,
+# `preview-prepare`, `preview-publish`, `promote-image-aliases`, `docs-links`) are not yet wired.
 [group('runtime')]
 [positional-arguments]
 release *args:
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _blood-build-release
+    exec {{ blood }} ./.blood/bin/zerodeck-release "$@"
 
 # Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
@@ -243,23 +250,34 @@ preview pr *flags:
     gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
     gh run list --workflow preview.yml --limit 1
 
-# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image). The private key
-# is mounted read-only at a fixed container path; it never enters the workspace.
+# Prepare/sign a preview descriptor or publish it (runs in the pinned Blood dev image). The private
+# key is mounted read-only at a fixed container path; it never enters the workspace.
+# TODO(13b): invoke `./.blood/bin/zerodeck-release preview-prepare` once preview signing lands in
+# apps/release and apps/signer.
 [group('runtime')]
 [positional-arguments]
 preview-prepare key *args:
     #!/usr/bin/env bash
     set -euo pipefail
     shift
+    just _blood-build-release
+    just _blood-build-signer
     if [[ "{{ native }}" == "true" ]]; then
-        exec cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "{{ key }}"
+        echo "error: TODO(13b): zerodeck-release preview-prepare is not yet ported to apps/release / apps/signer" >&2
+        exit 1
     fi
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/preview-signing-key"
-    exec docker compose run --rm -T \
-        -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "${container_key}"
+    # TODO(13b): replace with:
+    # exec docker run --rm --user 0:0 -e HOME=/root \
+    #     -v "$PWD:/workspace" \
+    #     -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+    #     -v "${key_path}:${container_key}:ro" \
+    #     -w /workspace "{{ blood_image }}" \
+    #     ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${container_key}"
+    echo "error: TODO(13b): zerodeck-release preview-prepare is not yet ported to apps/release / apps/signer (key mount validated: ${container_key})" >&2
+    exit 1
 
 [group('runtime')]
 [positional-arguments]
@@ -267,35 +285,41 @@ preview-publish key *args:
     #!/usr/bin/env bash
     set -euo pipefail
     shift
+    just _blood-build-release
+    just _blood-build-signer
     if [[ "{{ native }}" == "true" ]]; then
-        exec cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "{{ key }}"
+        echo "error: TODO(13b): zerodeck-release preview-publish is not yet ported to apps/release / apps/signer" >&2
+        exit 1
     fi
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/preview-signing-key"
-    exec docker compose run --rm -T \
-        -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "${container_key}"
+    # TODO(13b): replace with:
+    # exec docker run --rm --user 0:0 -e HOME=/root \
+    #     -v "$PWD:/workspace" \
+    #     -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+    #     -v "${key_path}:${container_key}:ro" \
+    #     -w /workspace "{{ blood_image }}" \
+    #     ./.blood/bin/zerodeck-release preview-publish "$@" --key "${container_key}"
+    echo "error: TODO(13b): zerodeck-release preview-publish is not yet ported to apps/release / apps/signer (key mount validated: ${container_key})" >&2
+    exit 1
 
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]
 [positional-arguments]
 qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
-    {{ dev }} just _qualify-release "$@"
+    just _qualify-release "$@"
 
 [private]
 [positional-arguments]
-_qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
-    cargo run --locked -p zerodeck-release -- qualify \
-        --dist "{{ dist }}" --tag "{{ tag }}" --profile "{{ profile }}" \
-        --source-sha "{{ source_sha }}" --source-ref "{{ source_ref }}" \
-        --release-id "{{ release_id }}" --run-id "{{ run_id }}" \
-        --run-attempt "{{ run_attempt }}" --harness-sha "{{ harness_sha }}" \
-        --expected-manual-sha256 "{{ manual_sha256 }}" \
-        --expected-managed-sha256 "{{ managed_sha256 }}" \
-        --scenarios-file "{{ scenarios_file }}" \
-        --output "{{ dist }}/release-qualification.json"
+_qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file: _blood-build-release
+    # TODO(13b): wire `./.blood/bin/zerodeck-release qualify --dist ... --tag ... --profile ...
+    # --source-sha ... --source-ref ... --release-id ... --run-id ... --run-attempt ...
+    # --harness-sha ... --expected-manual-sha256 ... --expected-managed-sha256 ...
+    # --scenarios-file ... --output "{{ dist }}/release-qualification.json"` once qualify lands.
+    @echo "error: TODO(13b): zerodeck-release qualify is not yet ported to apps/release (dist={{ dist }} tag={{ tag }} profile={{ profile }})" >&2
+    @exit 1
 
 # Lint the infrastructure: version pins in sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('checks')]
@@ -317,12 +341,12 @@ test-privileged:
 # Fuzz one package's seeded roots, e.g. `just fuzz packages/runtime/ws_session 120`
 [group('checks')]
 fuzz target="packages/runtime/ws_session" seconds="60":
-    {{ if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) fuzz" } }} just _fuzz {{ target }} {{ seconds }}
+    just _fuzz {{ target }} {{ seconds }}
 
 # Fuzz every seeded package for the given number of seconds each
 [group('checks')]
 fuzz-all seconds="30":
-    {{ if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) fuzz" } }} just _fuzz-all {{ seconds }}
+    just _fuzz-all {{ seconds }}
 
 # ─── Runtime image (what ships) ──────────────────────────────────────────────────────────────────
 
@@ -408,23 +432,32 @@ test-release-package archive:
     just _test-release-package "{{ archive }}"
 
 # Re-sign the stable/beta/testing channel documents when a release changed or one is close to
-# expiry. Runs in the pinned dev image; the private key is mounted read-only at a fixed path.
+# expiry. Runs in the pinned Blood dev image; the private key is mounted read-only at a fixed path.
+# TODO(13b): invoke `./.blood/bin/zerodeck-release` + `./.blood/bin/zerodeck-signer` once
+# update-channels and Ed25519 signing land in apps/release / apps/signer.
 [group('runtime')]
 update-channels repository channels_dir key:
     #!/usr/bin/env bash
     set -euo pipefail
+    just _blood-build-release
+    just _blood-build-signer
     if [[ "{{ native }}" == "true" ]]; then
-        cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" update-channels \
-            --directory "{{ channels_dir }}" --key "{{ key }}"
-        exit 0
+        echo "error: TODO(13b): zerodeck-release update-channels is not yet ported to apps/release / apps/signer" >&2
+        exit 1
     fi
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/channel-signing-key"
-    exec docker compose run --rm -T \
-        -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" \
-        update-channels --directory "{{ channels_dir }}" --key "${container_key}"
+    # TODO(13b): replace with:
+    # exec docker run --rm --user 0:0 -e HOME=/root \
+    #     -v "$PWD:/workspace" \
+    #     -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+    #     -v "${key_path}:${container_key}:ro" \
+    #     -w /workspace "{{ blood_image }}" \
+    #     ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
+    #     update-channels --directory "{{ channels_dir }}" --key "${container_key}"
+    echo "error: TODO(13b): zerodeck-release update-channels is not yet ported to apps/release / apps/signer (key mount validated: ${container_key})" >&2
+    exit 1
 
 # Tag the image after the release workflow publishes it. Host-native on purpose: the command calls
 # `docker buildx imagetools`, and the unprivileged dev container has no Docker socket.
@@ -435,9 +468,11 @@ promote-image-aliases repository tag digest image_version:
 
 [private]
 [positional-arguments]
-_promote-image-aliases repository tag digest image_version:
-    cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" promote-image-aliases \
-        --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
+_promote-image-aliases repository tag digest image_version: _blood-build-release
+    # TODO(13b): wire `./.blood/bin/zerodeck-release` promote-image-aliases once GitHub/registry
+    # orchestration lands in apps/release.
+    @echo "error: TODO(13b): zerodeck-release promote-image-aliases is not yet ported to apps/release (repo={{ repository }} tag={{ tag }} digest={{ digest }} image_version={{ image_version }})" >&2
+    @exit 1
 
 # Unpack a managed archive and require the packaged daemon to accept its embedded identity and
 # importable Python worker host
@@ -458,9 +493,11 @@ verify-managed-image image archive:
         --managed-generation /generation --check-config
 
 [private]
-_dist mode tag image:
-    cargo run --locked -p zerodeck-release -- package --mode "{{ mode }}" --tag "{{ tag }}" \
-        --image "{{ image }}" --outdir dist
+_dist mode tag image: _blood-build-release
+    # TODO(13b): wire `./.blood/bin/zerodeck-release` image extraction/packaging once Docker
+    # extraction lands in apps/release (archive.blood notes TODO(13b/13c)).
+    @echo "error: TODO(13b): zerodeck-release package (Docker extraction -> dist/) is not yet ported to apps/release (mode={{ mode }} tag={{ tag }} image={{ image }})" >&2
+    @exit 1
 
 [private]
 _perf:
@@ -632,6 +669,18 @@ _blood-test:
     {{ blood }} blood test --engine vm
 
 [private]
+_blood-build-release:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
+
+[private]
+_blood-build-signer:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build signer.main -o .blood/bin/zerodeck-signer
+
+[private]
 _blood-build:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
@@ -698,49 +747,15 @@ _test-qualification:
         echo "error: set ZERODECK_LIFECYCLE_MANUAL_SHA256 and ZERODECK_LIFECYCLE_MANAGED_SHA256 from signed evidence" >&2
         exit 1
     }
-    ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
-    mkdir -p dist
-    rm -rf dist/lifecycle-scenarios
-    mkdir -p dist/lifecycle-scenarios
-    ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
-        ZERODECK_LIFECYCLE_RESULT_DIR="$PWD/dist/lifecycle-scenarios" \
-        cargo test -p zerodeck-updater --test lifecycle --locked -- \
-        --ignored packaged_ --nocapture
-    profile="${ZERODECK_LIFECYCLE_PROFILE:-full}"
-    python3 - "${profile}" <<'PY'
-    import json
-    import pathlib
-    import sys
-
-    profile = sys.argv[1]
-    required = {
-        "pr": {"install", "confirm", "recovery", "negative-identity"},
-        "full": {
-            "install",
-            "confirm",
-            "baseline",
-            "upgrade",
-            "rollback",
-            "recovery",
-            "negative-identity",
-        },
-    }[profile]
-    directory = pathlib.Path("dist/lifecycle-scenarios")
-    reported = set()
-    for path in directory.glob("*.json"):
-        document = json.loads(path.read_text())
-        if document.get("status") == "passed":
-            reported.add(document["scenario"])
-    missing = required - reported
-    if missing:
-        raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
-    result = {
-        "suite": "lifecycle-v2",
-        "profile": profile,
-        "scenarios": sorted(reported),
-    }
-    pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
-    PY
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build daemon.main -o .blood/bin/zerodeckd
+    {{ blood }} blood build recover.main -o .blood/bin/zerodeck-recover
+    # TODO(13b): port the legacy Rust packaged lifecycle qualification harness (`zerodeck-updater`
+    # lifecycle integration suite) to Blood and write dist/lifecycle-result.json with
+    # profile=${ZERODECK_LIFECYCLE_PROFILE:-full}.
+    echo "error: TODO(13b): packaged lifecycle qualification harness is not yet ported to Blood" >&2
+    exit 1
 
 [private]
 _test-recovery:
@@ -766,12 +781,15 @@ _release-scripts:
     {{ blood }} blood test --engine native apps/release
 
 [private]
-_docs-links:
-    cargo test --locked -p zerodeck-release --test docs_links
+_docs-links: _blood-build-release
+    # TODO(13b): port the legacy Rust docs-links check (`zerodeck-release` docs_links suite)
+    # to apps/release.
+    @echo "error: TODO(13b): docs-links check is not yet ported to apps/release" >&2
+    @exit 1
 
 [private]
-_sync-release-locks:
-    cargo run --locked -p zerodeck-release -- versions sync
+_sync-release-locks: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release versions sync
 
 [private]
 _check-release-versions:
@@ -902,16 +920,16 @@ _qam-probe *args:
 
 [private]
 _fuzz target seconds:
-    blood pkg fetch
-    blood test --fuzz {{ seconds }}s {{ target }}
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --fuzz {{ seconds }}s {{ target }}
 
 [private]
 _fuzz-all seconds:
     #!/usr/bin/env bash
     set -euo pipefail
-    blood pkg fetch
+    {{ blood }} blood pkg fetch
     for package in packages/platform/archives packages/runtime/ws_session; do
         echo "::group::fuzz ${package}"
-        blood test --fuzz {{ seconds }}s "${package}"
+        {{ blood }} blood test --fuzz {{ seconds }}s "${package}"
         echo "::endgroup::"
     done

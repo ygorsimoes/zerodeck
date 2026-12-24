@@ -103,7 +103,19 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Require the protected qualification harness
         run: |
           set -euo pipefail
@@ -221,6 +233,7 @@ jobs:
             echo "QUALIFICATION_MANAGED_SHA256=${managed_expected}"
             echo "QUALIFICATION_HARNESS_SHA=$(git rev-parse HEAD)"
           } >>"${GITHUB_ENV}"
+      # TODO(13b): `provenance verify-build` requires GitHub attestation support in apps/release.
       - name: Verify the candidate manifest provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -232,6 +245,7 @@ jobs:
             --file dist/candidate.json --tag "${TAG}" \
             --source-sha "${QUALIFICATION_SOURCE_SHA}" \
             --source-ref "${QUALIFICATION_REF}"
+      # TODO(13b): `just test-qualification` awaits the Blood port of the packaged lifecycle harness.
       - name: Exercise the exact archives in the Docker lifecycle suite
         env:
           TAG: ${{ inputs.tag }}
@@ -245,6 +259,7 @@ jobs:
           export ZERODECK_LIFECYCLE_PROFILE="${PROFILE}"
           export ZERODECK_LIFECYCLE_TAG="${TAG}"
           just test-qualification
+      # TODO(13b): `just qualify-release` requires the `qualify` subcommand in apps/release.
       - name: Write the release-qualification/v2 predicate
         env:
           TAG: ${{ inputs.tag }}

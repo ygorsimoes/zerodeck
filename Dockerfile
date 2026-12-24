@@ -5,8 +5,8 @@
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
 #   frontend-builder, browser-harness-builder, blood-builder
-#                     release build of the frontend bundle and the Blood binaries
-#   runtime           the hardened image that ships (`docker compose up`, ghcr.io)
+#                     release build of the frontend bundle and all 7 Blood app binaries
+#   runtime           the hardened image that ships (5 runtime binaries; `docker compose up`, ghcr.io)
 #
 # Blood binaries are built on Ubuntu 24.04 (glibc 2.39) with Clang 18 and keep a GLIBC 2.34
 # symbol floor, so they run on the newer glibc shipped by SteamOS and on this runtime image.
@@ -199,7 +199,9 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release zerodeck_cli.main -o /app/out/zerodeck \
     && blood build --release controller.main -o /app/out/zerodeckctl \
     && blood build --release installer.main -o /app/out/zerodeck-install \
-    && blood build --release recover.main -o /app/out/zerodeck-recover
+    && blood build --release recover.main -o /app/out/zerodeck-recover \
+    && blood build --release release.main -o /app/out/zerodeck-release \
+    && blood build --release signer.main -o /app/out/zerodeck-signer
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 # x-zerodeck-start-version

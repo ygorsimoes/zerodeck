@@ -61,7 +61,19 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Validate the approved same-repository pull request
         env:
           PR: ${{ inputs.pr }}
@@ -125,7 +137,7 @@ jobs:
             exit 1
           }
           jobs="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")"
-          for job in rust deny python frontend docker lifecycle; do
+          for job in blood python frontend docker lifecycle; do
             jq -e --arg name "${job}" \
               '.jobs[] | select(.name == $name and .conclusion == "success")' \
               <<<"${jobs}" >/dev/null || {
@@ -266,6 +278,7 @@ jobs:
             echo "the preview signing key does not match PREVIEW_PUBLIC_KEY" >&2
             exit 1
           }
+      # TODO(13b): `just preview-prepare` requires preview signing in apps/release and apps/signer.
       - name: Build and sign the schema 2 descriptor
         if: env.PREVIEW_REUSE != '1'
         env:
@@ -328,6 +341,7 @@ jobs:
             fi
           fi
           rm -f dist/previews.err
+      # TODO(13b): `just preview-publish` requires GitHub API and Ed25519 signing in apps/release and apps/signer.
       - name: Publish the immutable preview and update the index last
         env:
           PR: ${{ inputs.pr }}

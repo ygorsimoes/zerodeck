@@ -12,8 +12,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 python="${PYTHON:-python3}"
 
 release_tool() {
-    cargo run --quiet --locked --manifest-path "${repo_root}/Cargo.toml" \
-        -p zerodeck-release -- "$@"
+    local bin="${ZERODECK_RELEASE_BIN:-${repo_root}/.blood/bin/zerodeck-release}"
+    if [[ ! -x "${bin}" ]]; then
+        just --justfile "${repo_root}/justfile" _blood-build-release >&2
+    fi
+    "${bin}" "$@"
 }
 
 usage() {

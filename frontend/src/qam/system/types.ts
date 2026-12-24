@@ -1,9 +1,9 @@
 /**
- * Wire types for the QAM administration routes, re-exported from the generated Rust protocol
+ * Wire types for the QAM administration routes, re-exported from the generated protocol
  * bindings.
  *
  * These are intentionally closed unions. The page never sends a command, URL or executable path;
- * the daemon validates the same shape again in Rust. Runtime validation lives in
+ * the daemon validates the same shape again in Blood. Runtime validation lives in
  * `frontend/src/protocol/validation.ts`.
  */
 

@@ -4,7 +4,7 @@
 # numbers. CEF/Steam timing is covered by the supervisor soak test and `just perf-workload`.
 set -euo pipefail
 
-binary="${1:-target/release/zerodeckd}"
+binary="${1:-.blood/bin/zerodeckd}"
 runs="${ZERODECK_PERF_RUNS:-20}"
 port="${ZERODECK_PERF_PORT:-1339}"
 strict="${ZERODECK_PERF_STRICT:-0}"
@@ -57,7 +57,6 @@ start_daemon() {
         UNPRIVILEGED_PATH="${home}/homebrew" \
         PRIVILEGED_PATH="${home}/homebrew" \
         ZERODECK_DISABLE_CEF=1 \
-        RUST_LOG=error \
         "${binary}" --host 127.0.0.1 --port "${port}" >"${log}" 2>&1 &
     pid=$!
 }
@@ -113,7 +112,7 @@ printf '%s\n' \
     "  idle CPU (one core)     : ${cpu_after}% (budget ${cpu_budget_percent}%)" \
     "  RSS after 5 s idle      : ${rss_before} -> ${rss_after} KiB" \
     "  release binary          : ${size_mib} MiB" \
-    "  CEF reinjection soak    : cargo test -p zerodeck-cef one_hundred_context_changes"
+    "  CEF reinjection soak    : blood test --engine native packages/runtime/steam"
 
 failed=0
 python3 - "${startup_p95}" "${startup_budget_ms}" <<'PY' || failed=1

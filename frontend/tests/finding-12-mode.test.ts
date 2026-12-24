@@ -8,10 +8,13 @@ import { QamGuard } from '../src/qam/native/guard.ts';
 import type { QamStatus } from '../src/qam/status.ts';
 import type { ComponentCandidate } from '../src/steam/patch.ts';
 
-const bootstrapSource = readFileSync(
-  new URL('../../crates/zerodeck-cef/src/bootstrap-page.js', import.meta.url),
+const bundleSource = readFileSync(
+  new URL('../../packages/runtime/steam_bundle/bundle.blood', import.meta.url),
   'utf8',
 );
+const bootstrapMatch = bundleSource.match(/pub const BOOTSTRAP_PAGE_JS: str = r#"([\s\S]*?)"#/);
+assert.ok(bootstrapMatch, 'could not locate BOOTSTRAP_PAGE_JS in steam_bundle/bundle.blood');
+const bootstrapSource = bootstrapMatch[1];
 
 interface FakeElement {
   id: string;

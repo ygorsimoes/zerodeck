@@ -60,17 +60,13 @@ async function observeScheduledCallTimeout(route: string): Promise<number> {
 
 function serverTimeoutMs(name: 'rpc_timeout' | 'install_timeout'): number {
   const source = readFileSync(
-    new URL('../../crates/zerodeck-server/src/state.rs', import.meta.url),
+    new URL('../../packages/contracts/limits.blood', import.meta.url),
     'utf8',
   );
-  if (name === 'rpc_timeout') {
-    const match = source.match(/rpc_timeout: Duration::from_secs\((\d+)\)/);
-    assert.ok(match, 'could not locate ServerConfig::default().rpc_timeout');
-    return Number(match[1]) * 1000;
-  }
-  const match = source.match(/install_timeout: Duration::from_mins\((\d+)\)/);
-  assert.ok(match, 'could not locate ServerConfig::default().install_timeout');
-  return Number(match[1]) * 60_000;
+  const constant = name === 'rpc_timeout' ? 'RPC_TIMEOUT_NS' : 'INSTALL_TIMEOUT_NS';
+  const match = source.match(new RegExp(`pub const ${constant}: u64 = (\\d+)`));
+  assert.ok(match, `could not locate ${constant} in packages/contracts/limits.blood`);
+  return Number(match[1]) / 1_000_000;
 }
 
 test('frontend call deadlines do not undercut the daemon rpc and install budgets', async () => {

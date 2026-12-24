@@ -52,7 +52,7 @@ if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", version):
     print(f"gen-version: VERSION invalida: '{version}'", file=sys.stderr)
     raise SystemExit(1)
 
-# Mirrors crates/zerodeck-release/src/versions.rs:220-242 and apps/release/version.blood.
+# Mirrors apps/release/version.blood (PEP 440 pre-release translation).
 if "-" in version:
     base, rest = version.split("-", 1)
     if "." in rest:

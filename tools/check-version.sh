@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Conferencia da versao declarada: VERSION e a fonte unica.
 #
-# Confere o workspace Rust/Python/frontend (enquanto existirem) e o workspace Blood:
+# Confere o workspace Blood, Python e frontend:
 # todos os package.blood, `packages/contracts/version.blood` e a constante gerada do
 # `apps/recover` devem derivar de VERSION via `tools/gen-version.sh --check`.
 #
@@ -40,12 +40,6 @@ if ! grep -q 'contracts.version.DECLARED_VERSION' apps/cli/main.blood 2>/dev/nul
 fi
 if ! grep -q 'DECLARED_VERSION' apps/recover/cli.blood 2>/dev/null; then
   say "apps/recover/cli.blood nao usa a constante gerada DECLARED_VERSION"
-fi
-
-# Rust workspace (fica ate o commit de remocao do Rust)
-if [ -f Cargo.toml ]; then
-  cargo_v="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-  [ "$cargo_v" = "$v" ] || say "Cargo.toml diz $cargo_v, VERSION diz $v"
 fi
 
 # Python host

@@ -1,6 +1,128 @@
-/// `zerodeck-release` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeck-release` — deterministic release tooling (block 13a).
+///
+/// Wires the offline deterministic subcommands: `versions check|sync|bump`,
+/// `archive validate|identity|mutate|pack`. Network/GitHub/Ed25519 commands remain in 13b/13c.
 namespace release
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeck-release (blood bootstrap)")
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn usage_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("zerodeck-release: ${msg}")
+    std.sys.Process.exit(2u8)
+}
+
+priv fn fail_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(msg)
+    std.sys.Process.exit(1u8)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        usage_and_exit("usage: zerodeck-release <versions|archive> ...")
+    }
+    let cmd: str = args[1]
+    if cmd == "versions" {
+        if args.len() < 3u64 {
+            usage_and_exit("usage: zerodeck-release versions <check|sync|bump> [root] [version]")
+        }
+        let sub: str = args[2]
+        let root: str = if args.len() >= 4u64 { args[3] } else { "." }
+        if sub == "check" {
+            match check_versions(root) {
+                .Ok(v) => write_stdout(v),
+                .Err(err) => fail_and_exit("versions check failed: ${err}"),
+            }
+        } else if sub == "sync" {
+            match sync_versions(root) {
+                .Ok(v) => write_stdout(v),
+                .Err(err) => fail_and_exit("versions sync failed: ${err}"),
+            }
+        } else if sub == "bump" {
+            if args.len() < 5u64 {
+                usage_and_exit("usage: zerodeck-release versions bump <root> <version>")
+            }
+            match bump_version(root, args[4]) {
+                .Ok(()) => write_stdout(args[4]),
+                .Err(err) => fail_and_exit("versions bump failed: ${err}"),
+            }
+        } else {
+            usage_and_exit("unknown versions subcommand: ${sub}")
+        }
+    } else if cmd == "archive" {
+        if args.len() < 5u64 {
+            usage_and_exit("usage: zerodeck-release archive <validate|identity|mutate|pack> ...")
+        }
+        let sub: str = args[2]
+        if sub == "validate" {
+            let path: str = args[3]
+            let mode = match ArchiveMode.parse(args[4]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            let current: bool = args.len() >= 6u64 && args[5] == "--current"
+            match validate_archive(path, mode, current) {
+                .Ok(id) => {
+                    let leaf: str = base_name(path)
+                    write_stdout("release archive valid: ${leaf} version=${id.0} build_id=${id.1}")
+                }
+                .Err(err) => fail_and_exit("release archive invalid: ${err}"),
+            }
+        } else if sub == "identity" {
+            let path: str = args[3]
+            let mode = match ArchiveMode.parse(args[4]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            match archive_identity(path, mode) {
+                .Ok(id) => {
+                    write_stdout(id.0)
+                    write_stdout(id.1)
+                }
+                .Err(err) => fail_and_exit("release archive invalid: ${err}"),
+            }
+        } else if sub == "mutate" {
+            if args.len() < 7u64 {
+                usage_and_exit("usage: zerodeck-release archive mutate <src> <dst> <kind> <mode>")
+            }
+            let mode = match ArchiveMode.parse(args[6]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            match mutate_archive(args[3], args[4], args[5], mode) {
+                .Ok(()) => write_stdout("mutated: ${args[4]}"),
+                .Err(err) => fail_and_exit("archive mutate failed: ${err}"),
+            }
+        } else if sub == "pack" {
+            let dir: str = args[3]
+            let dest: str = args[4]
+            let prefix: str = if args.len() >= 6u64 { args[5] } else { "" }
+            match write_deterministic_archive_from_dir(dir, prefix, dest, DEFAULT_GZIP_LEVEL) {
+                .Ok(()) => write_stdout("packed: ${dest}"),
+                .Err(err) => fail_and_exit("archive pack failed: ${err}"),
+            }
+        } else {
+            usage_and_exit("unknown archive subcommand: ${sub}")
+        }
+    } else {
+        usage_and_exit("unknown command: ${cmd} (available in 13a: versions, archive)")
+    }
 }

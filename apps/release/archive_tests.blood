@@ -1,0 +1,475 @@
+/// Tests for `archive.blood`: deterministic tar+gzip writing, layout matching `package.rs`,
+/// `SHA256SUMS.txt`, `candidate.json`, and all ported `crates/zerodeck-release/tests/archive.rs`
+/// validation and mutation cases.
+namespace release
+
+const FIXTURE_RELEASE_JSON: str = "{\"schema\":1,\"build_id\":\"fixture-build\",\"version\":\"0.1.0\"}\n"
+const FIXTURE_WRAPPER: str = "zerodeck-v0.1.0-linux-x86_64"
+const FIXTURE_MANUAL_NAME: str = "zerodeck-v0.1.0-linux-x86_64.tar.gz"
+const FIXTURE_MANAGED_NAME: str = "zerodeck-v0.1.0-linux-x86_64.managed.tar.gz"
+
+priv fn to_vec(s: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_dir(mut entries: Vec<TarWriteEntry>, name: str) {
+    entries.push(TarWriteEntry { name: name.clone(), is_dir: true, mode: 0o755u32, data: Vec.new<u8>() })
+}
+
+priv fn push_file(mut entries: Vec<TarWriteEntry>, name: str, mode: u32, text: str) {
+    entries.push(TarWriteEntry { name: name.clone(), is_dir: false, mode, data: to_vec(text) })
+}
+
+priv fn is_excluded(excluded: [str], rel: str) -> bool {
+    for ex in excluded {
+        if ex == rel {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fixture_manual_entries(excluded: [str]) -> Vec<TarWriteEntry> {
+    let e: Vec<TarWriteEntry> = []
+    push_dir(mut e, FIXTURE_WRAPPER)
+    push_dir(mut e, "${FIXTURE_WRAPPER}/bin")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/python")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/python/zerodeck_py_host")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/frontend")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/systemd")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/docs")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/docs/guides")
+    for bin_name in MANUAL_BINARIES {
+        let rel = "bin/${bin_name}"
+        if !is_excluded(excluded, rel) {
+            push_file(mut e, "${FIXTURE_WRAPPER}/${rel}", 0o755u32, "#!/usr/bin/env bash\nexit 0\n")
+        }
+    }
+    let files: [[str; 2]; 10] = [
+        ["install.sh", "#!/bin/sh\n"],
+        ["trusted-root.json", "{}\n"],
+        ["LICENSE", "MIT\n"],
+        ["README.md", "# fixture\n"],
+        ["docs/RELEASE.md", "# release\n"],
+        ["docs/README.md", "# docs\n"],
+        ["docs/guides/steamdeck.md", "# steam deck\n"],
+        ["docs/PERFORMANCE.md", "# performance\n"],
+        ["ZeroDeck-Install.desktop", "[Desktop Entry]\n"],
+        ["release.json", FIXTURE_RELEASE_JSON],
+    ]
+    for pair in files {
+        if !is_excluded(excluded, pair[0]) {
+            let mode: u32 = if pair[0] == "install.sh" { 0o755u32 } else { 0o644u32 }
+            push_file(mut e, "${FIXTURE_WRAPPER}/${pair[0]}", mode, pair[1])
+        }
+    }
+    if !is_excluded(excluded, "python/zerodeck_py_host/__init__.py") {
+        push_file(mut e, "${FIXTURE_WRAPPER}/python/zerodeck_py_host/__init__.py", 0o644u32, "# fixture\n")
+    }
+    if !is_excluded(excluded, "frontend/index.js") {
+        push_file(mut e, "${FIXTURE_WRAPPER}/frontend/index.js", 0o644u32, "export default {};\n")
+    }
+    for unit in REQUIRED_UNITS {
+        let rel = "systemd/${unit}"
+        if !is_excluded(excluded, rel) {
+            push_file(mut e, "${FIXTURE_WRAPPER}/${rel}", 0o644u32, "[Unit]\nDescription=fixture\n")
+        }
+    }
+    e
+}
+
+priv fn fixture_managed_entries() -> Vec<TarWriteEntry> {
+    let e: Vec<TarWriteEntry> = []
+    push_dir(mut e, "bin")
+    push_dir(mut e, "python")
+    push_dir(mut e, "python/zerodeck_py_host")
+    push_dir(mut e, "frontend")
+    push_file(mut e, "bin/zerodeckd", 0o755u32, "#!/usr/bin/env bash\nexit 0\n")
+    push_file(mut e, "python/zerodeck_py_host/__init__.py", 0o644u32, "# fixture\n")
+    push_file(mut e, "frontend/index.js", 0o644u32, "export default {};\n")
+    push_file(mut e, "release.json", 0o644u32, FIXTURE_RELEASE_JSON)
+    e
+}
+
+priv fn write_bytes_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    let dir = parent_dir(path)
+    if dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => std.test.fail_msg("mkdir ${dir}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn write_sums_for(dir: str, names: [str]) needs { std.sys.Fs, std.test.Asserts } {
+    let digests: Vec<str> = []
+    for name in names {
+        match sha256_file(path_join(dir, name)) {
+            .Ok(d) => digests.push(d),
+            .Err(e) => std.test.fail_msg("sha256 ${name}: ${e}"),
+        }
+    }
+    let text = format_checksums(names, digests.view_of())
+    let bytes: [u8] = text
+    write_bytes_file(path_join(dir, SUMS), bytes)
+}
+
+priv fn write_pair(dir: str) -> (str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let manual_path = path_join(dir, FIXTURE_MANUAL_NAME)
+    let managed_path = path_join(dir, FIXTURE_MANAGED_NAME)
+    let manual_gz = match build_deterministic_tar_gz(fixture_manual_entries([]), 1u8) {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.test.fail_msg("manual gz: ${e}")
+            Vec.new<u8>()
+        }
+    }
+    let managed_gz = match build_deterministic_tar_gz(fixture_managed_entries(), 1u8) {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.test.fail_msg("managed gz: ${e}")
+            Vec.new<u8>()
+        }
+    }
+    write_bytes_file(manual_path, manual_gz.view_of())
+    write_bytes_file(managed_path, managed_gz.view_of())
+    write_sums_for(dir, [FIXTURE_MANUAL_NAME, FIXTURE_MANAGED_NAME])
+    (manual_path, managed_path)
+}
+
+test "deterministic tar strips junk, sorts entries, and normalizes modes" {
+    let e1: Vec<TarWriteEntry> = []
+    push_file(mut e1, "z/file.txt", 0o666u32, "hello")
+    push_file(mut e1, "a/run.sh", 0o777u32, "#!/bin/sh\n")
+    push_file(mut e1, "__MACOSX/._file.txt", 0o644u32, "junk")
+    push_file(mut e1, "a/.DS_Store", 0o644u32, "junk")
+    push_dir(mut e1, "a")
+
+    let e2: Vec<TarWriteEntry> = []
+    push_dir(mut e2, "a")
+    push_file(mut e2, "a/run.sh", 0o755u32, "#!/bin/sh\n")
+    push_file(mut e2, "z/file.txt", 0o644u32, "hello")
+
+    let gz1 = match build_deterministic_tar_gz(e1, 6u8) {
+        .Ok(b) => b,
+        .Err(err) => { std.test.fail_msg(err); Vec.new<u8>() }
+    }
+    let gz2 = match build_deterministic_tar_gz(e2, 6u8) {
+        .Ok(b) => b,
+        .Err(err) => { std.test.fail_msg(err); Vec.new<u8>() }
+    }
+    assert sha256_hex(gz1.view_of()) == sha256_hex(gz2.view_of())
+    // Canonical gzip header has MTIME = 0 (bytes 4..8) and OS = 3 (byte 9).
+    assert gz1[4] == 0u8 && gz1[5] == 0u8 && gz1[6] == 0u8 && gz1[7] == 0u8
+    assert gz1[9] == 3u8
+    // Normalized modes: 0666 -> 0644, 0777 -> 0755.
+    assert canonical_mode(false, 0o666u32) == 0o644u32
+    assert canonical_mode(false, 0o777u32) == 0o755u32
+    assert canonical_mode(true, 0o777u32) == 0o755u32
+}
+
+test "validates manual and managed pair and reads identity" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-valid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "dist")?
+        let pair = write_pair(dir)
+        assert validate_archive_with(pair.0, .Manual, false, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+        assert validate_archive_with(pair.0, .Manual, true, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+        assert validate_archive_with(pair.1, .Managed, false, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+        assert archive_identity(pair.0, .Manual) is .Ok(("0.1.0", "fixture-build"))
+        assert archive_identity(pair.1, .Managed) is .Ok(("0.1.0", "fixture-build"))
+    }
+}
+
+test "rejects invalid archive mutations" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-mut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "dist")?
+        let pair = write_pair(dir)
+
+        let cases: [[str; 4]; 10] = [
+            ["link", "managed", "links are not allowed", FIXTURE_MANAGED_NAME],
+            ["device", "managed", "unsupported archive entry type", FIXTURE_MANAGED_NAME],
+            ["duplicate", "managed", "duplicate archive entry", FIXTURE_MANAGED_NAME],
+            ["parent", "managed", "parent-traversing archive path", FIXTURE_MANAGED_NAME],
+            ["parent-long", "managed", "parent-traversing archive path", FIXTURE_MANAGED_NAME],
+            ["mixed-wrapper", "managed", "managed archive must contain exactly", FIXTURE_MANAGED_NAME],
+            ["mixed-wrapper", "manual", "manual archive must contain exactly one wrapper directory", FIXTURE_MANUAL_NAME],
+            ["missing-release", "manual", "missing required release manifest", FIXTURE_MANUAL_NAME],
+            ["missing-controller", "manual", "missing required file", FIXTURE_MANUAL_NAME],
+            ["missing-component", "manual", "missing required directory", FIXTURE_MANUAL_NAME],
+        ]
+        for c in cases {
+            let mode: ArchiveMode = if c[1] == "managed" { .Managed } else { .Manual }
+            let src: str = if mode is .Managed { pair.1 } else { pair.0 }
+            let dst: str = std.r#test.TempDir.join(td, "neg/${c[0]}-${c[1]}/${c[3]}")?
+            match mutate_archive(src, dst, c[0], mode) {
+                .Ok(()) => {}
+                .Err(e) => std.test.fail_msg("mutate ${c[0]}: ${e}"),
+            }
+            match validate_archive_with(dst, mode, false, .None, .None, true) {
+                .Err(msg) => assert msg.contains(c[2]),
+                .Ok(_) => std.test.fail_msg("expected rejection for ${c[0]} (${c[1]})"),
+            }
+        }
+
+        // Build-id mismatch against explicit expected build id.
+        let mismatch = std.r#test.TempDir.join(td, "neg/build-id/${FIXTURE_MANAGED_NAME}")?
+        match mutate_archive(pair.1, mismatch, "build-id-mismatch", .Managed) {
+            .Ok(()) => {}
+            .Err(e) => std.test.fail_msg("mutate build-id: ${e}"),
+        }
+        match validate_archive_with(mismatch, .Managed, false, .None, .Some("fixture-build"), true) {
+            .Err(msg) => assert msg.contains("does not match expected"),
+            .Ok(_) => std.test.fail_msg("expected build_id mismatch"),
+        }
+    }
+}
+
+test "legacy docs manual archive still validates and managed refuses it" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "dist")?
+        let pair = write_pair(dir)
+        let out_dir = std.r#test.TempDir.join(td, "legacy")?
+        let dst = path_join(out_dir, FIXTURE_MANUAL_NAME)
+        match mutate_archive(pair.0, dst, "legacy-docs", .Manual) {
+            .Ok(()) => {}
+            .Err(e) => std.test.fail_msg(e),
+        }
+        write_sums_for(out_dir, [FIXTURE_MANUAL_NAME])
+        assert validate_archive_with(dst, .Manual, false, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+        assert validate_archive_with(dst, .Manual, true, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+
+        let bad_managed = std.r#test.TempDir.join(td, "legacy-managed/${FIXTURE_MANAGED_NAME}")?
+        match mutate_archive(pair.0, bad_managed, "legacy-docs", .Managed) {
+            .Err(msg) => assert msg.contains("legacy docs only make sense for a manual archive"),
+            .Ok(()) => std.test.fail_msg("expected manual-only error"),
+        }
+    }
+}
+
+test "rejects missing, malformed, tampered, and escaping checksums" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-sums")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let manual_gz = match build_deterministic_tar_gz(fixture_manual_entries([]), 1u8) {
+            .Ok(b) => b,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() }
+        }
+
+        // Missing SHA256SUMS.txt
+        let missing_dir = std.r#test.TempDir.join(td, "missing")?
+        let missing_path = path_join(missing_dir, FIXTURE_MANUAL_NAME)
+        write_bytes_file(missing_path, manual_gz.view_of())
+        match validate_archive_with(missing_path, .Manual, false, .None, .None, false) {
+            .Err(msg) => assert msg.contains("missing checksum manifest"),
+            .Ok(_) => std.test.fail_msg("expected missing checksum manifest"),
+        }
+
+        // Malformed line
+        let mal_dir = std.r#test.TempDir.join(td, "malformed")?
+        let mal_path = path_join(mal_dir, FIXTURE_MANUAL_NAME)
+        write_bytes_file(mal_path, manual_gz.view_of())
+        let bad_bytes: [u8] = "not a checksum line\n"
+        write_bytes_file(path_join(mal_dir, SUMS), bad_bytes)
+        match validate_archive_with(mal_path, .Manual, false, .None, .None, false) {
+            .Err(msg) => assert msg.contains("malformed checksum line"),
+            .Ok(_) => std.test.fail_msg("expected malformed checksum line"),
+        }
+
+        // Tampered digest
+        let tam_dir = std.r#test.TempDir.join(td, "tampered")?
+        let tam_path = path_join(tam_dir, FIXTURE_MANUAL_NAME)
+        write_bytes_file(tam_path, manual_gz.view_of())
+        let zero64: str = "0000000000000000000000000000000000000000000000000000000000000000"
+        let tam_bytes: [u8] = "${zero64}  ${FIXTURE_MANUAL_NAME}\n"
+        write_bytes_file(path_join(tam_dir, SUMS), tam_bytes)
+        match validate_archive_with(tam_path, .Manual, false, .None, .None, false) {
+            .Err(msg) => assert msg.contains("checksum mismatch"),
+            .Ok(_) => std.test.fail_msg("expected checksum mismatch"),
+        }
+
+        // Parent traversal and absolute path entries
+        let valid_digest = sha256_hex(manual_gz.view_of())
+        match parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  ../outside\n", FIXTURE_MANUAL_NAME) {
+            .Err(msg) => assert msg.contains("checksum entry must stay inside the release directory"),
+            .Ok(_) => std.test.fail_msg("expected parent traversal rejection"),
+        }
+        match parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  /etc/passwd\n", FIXTURE_MANUAL_NAME) {
+            .Err(msg) => assert msg.contains("checksum entry must stay inside the release directory"),
+            .Ok(_) => std.test.fail_msg("expected absolute path rejection"),
+        }
+    }
+}
+
+test "current manual requires docs/README.md" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-docs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "without-readme")?
+        let path = path_join(dir, FIXTURE_MANUAL_NAME)
+        let gz = match build_deterministic_tar_gz(fixture_manual_entries(["docs/README.md"]), 1u8) {
+            .Ok(b) => b,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() }
+        }
+        write_bytes_file(path, gz.view_of())
+        write_sums_for(dir, [FIXTURE_MANUAL_NAME])
+        assert validate_archive_with(path, .Manual, false, .None, .None, false) is .Ok(("0.1.0", "fixture-build"))
+        match validate_archive_with(path, .Manual, true, .None, .None, false) {
+            .Err(msg) => assert msg.contains("missing required file: zerodeck-v0.1.0-linux-x86_64/docs/README.md"),
+            .Ok(_) => std.test.fail_msg("expected docs/README.md requirement"),
+        }
+    }
+}
+
+test "package_from_stages enforces arch rules, emits candidate.json, and validates units_digest" {
+    // Arch rules
+    assert normalize_arch_for_mode(.All, "amd64") is .Ok("x86_64")
+    assert normalize_arch_for_mode(.Manual, "arm64") is .Ok("aarch64")
+    assert normalize_arch_for_mode(.Managed, "arm64") is .Err(_)
+    assert normalize_arch_for_mode(.All, "mips") is .Err(_)
+    assert verify_tag_matches_version("v0.1.7", "0.1.7") is .Ok(())
+    assert verify_tag_matches_version("v0.1.8", "0.1.7") is .Err(_)
+    assert verify_build_id_for_tag("v0.1.7", "dev") is .Err(_)
+    assert verify_build_id_for_tag("v0.1.7", "ci-42-abc") is .Ok(())
+
+    // Deterministic units_digest is order-independent.
+    let u_a = units_digest_from_entries(
+        ["wrap/systemd/b.service", "wrap/systemd/a.timer"],
+        [to_vec("B"), to_vec("A")],
+    )
+    let u_b = units_digest_from_entries(
+        ["other/systemd/a.timer", "other/systemd/b.service"],
+        [to_vec("A"), to_vec("B")],
+    )
+    assert u_a == u_b
+    assert is_nonzero_sha256(u_a)
+
+    // candidate.json schema matches release.rs:1603-1616.
+    let assets: [AssetRecord; 1] = [AssetRecord { name: FIXTURE_MANAGED_NAME, sha256: u_a, size: 1234u64 }]
+    let cand = format_candidate_json(
+        "v0.1.0", "0.1.0", "stable", 99u64,
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+        "fixture-build",
+        "sha256:${u_a}",
+        "full",
+        u_a,
+        assets,
+    )
+    assert cand.contains("\"schema\":1")
+    assert cand.contains("\"releaseId\":99")
+    assert cand.contains("\"qualificationProfile\":\"full\"")
+    assert cand.contains("\"unitsSha256\":\"${u_a}\"")
+    assert cand.contains("\"${FIXTURE_MANAGED_NAME}\":{\"sha256\":\"${u_a}\",\"size\":1234}")
+}
+
+test "package_from_stages creates valid deterministic manual and managed layout" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-arch-pkg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manual_stage = std.r#test.TempDir.join(td, "manual-stage")?
+        let managed_stage = std.r#test.TempDir.join(td, "managed-stage")?
+        let outdir = std.r#test.TempDir.join(td, "out")?
+
+        // Populate manual stage with package.rs layout.
+        let exec_bytes: [u8] = "#!/bin/sh\nexit 0\n"
+        let doc_bytes: [u8] = "fixture\n"
+        for bin_name in MANUAL_BINARIES {
+            let p = path_join(manual_stage, "bin/${bin_name}")
+            write_bytes_file(p, exec_bytes)
+            let fd = std.sys.Fs.open(p, .Read)?
+            std.sys.set_file_mode(fd, 0o755u32)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        for s in ["install.sh", "uninstall.sh"] {
+            let p = path_join(manual_stage, s)
+            write_bytes_file(p, exec_bytes)
+            let fd = std.sys.Fs.open(p, .Read)?
+            std.sys.set_file_mode(fd, 0o755u32)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        for rel in [
+            "trusted-root.json",
+            "LICENSE",
+            "README.md",
+            "docs/RELEASE.md",
+            "docs/README.md",
+            "docs/guides/steamdeck.md",
+            "docs/PERFORMANCE.md",
+            "ZeroDeck-Install.desktop",
+            "python/zerodeck_py_host/__init__.py",
+            "frontend/index.js",
+        ] {
+            write_bytes_file(path_join(manual_stage, rel), doc_bytes)
+        }
+        for unit in REQUIRED_UNITS {
+            write_bytes_file(path_join(manual_stage, "systemd/${unit}"), doc_bytes)
+        }
+        // OS junk in stage must be ignored.
+        write_bytes_file(path_join(manual_stage, ".DS_Store"), doc_bytes)
+
+        // Populate managed stage with package.rs layout.
+        let mgd_bin = path_join(managed_stage, "bin/zerodeckd")
+        write_bytes_file(mgd_bin, exec_bytes)
+        let mfd = std.sys.Fs.open(mgd_bin, .Read)?
+        std.sys.set_file_mode(mfd, 0o755u32)?
+        std.sys.Fs.close_quiet(move mfd)
+        write_bytes_file(path_join(managed_stage, "python/zerodeck_py_host/__init__.py"), doc_bytes)
+        write_bytes_file(path_join(managed_stage, "frontend/index.js"), doc_bytes)
+
+        let produced = match package_from_stages(LocalPackageOptions {
+            mode: .All,
+            tag: "v0.1.0",
+            version: "0.1.0",
+            build_id: "ci-123-abc",
+            arch: "amd64",
+            manual_stage_dir: manual_stage,
+            managed_stage_dir: managed_stage,
+            outdir,
+        }) {
+            .Ok(list) => list,
+            .Err(e) => {
+                std.test.fail_msg("package_from_stages: ${e}")
+                Vec.new<str>()
+            }
+        }
+        assert produced.len() == 8u64
+        let manual_out = path_join(outdir, FIXTURE_MANUAL_NAME)
+        let managed_out = path_join(outdir, FIXTURE_MANAGED_NAME)
+        assert validate_archive_with(manual_out, .Manual, true, .None, .Some("ci-123-abc"), false) is .Ok(("0.1.0", "ci-123-abc"))
+        assert validate_archive_with(managed_out, .Managed, false, .None, .Some("ci-123-abc"), false) is .Ok(("0.1.0", "ci-123-abc"))
+        let udig = match units_digest_from_archive(manual_out) {
+            .Ok(d) => d,
+            .Err(e) => { std.test.fail_msg(e); "" }
+        }
+        assert is_nonzero_sha256(udig)
+        // Re-packaging produces identical digest.
+        let outdir2 = std.r#test.TempDir.join(td, "out2")?
+        let _ = package_from_stages(LocalPackageOptions {
+            mode: .All,
+            tag: "v0.1.0",
+            version: "0.1.0",
+            build_id: "ci-123-abc",
+            arch: "amd64",
+            manual_stage_dir: manual_stage,
+            managed_stage_dir: managed_stage,
+            outdir: outdir2,
+        })
+        assert sha256_file(manual_out) == sha256_file(path_join(outdir2, FIXTURE_MANUAL_NAME))
+        assert sha256_file(managed_out) == sha256_file(path_join(outdir2, FIXTURE_MANAGED_NAME))
+    }
+}

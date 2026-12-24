@@ -1,0 +1,1495 @@
+/// Deterministic release archive writer, validator, mutator, and local packager.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/archive.rs`, the layout and packaging
+/// rules of `crates/zerodeck-release/src/package.rs:220-240,368-393`, `SHA256SUMS.txt`,
+/// `candidate.json` (`release.rs:1603-1616`), and `units_digest` (`zerodeck-protocol/src/preview.rs`).
+///
+/// Reading and untrusted archive validation reuse `archives.TarReader` from
+/// `packages/platform/archives`. Because `packages/platform/archives` is read-only and `pkg/tar` is
+/// not in `package.lock`, this module implements a minimal deterministic GNU/USTAR tar writer
+/// compressed with `std.compress.gzip.compress_level` (canonical header: `MTIME=0`, `OS=3`).
+///
+/// TODO(13b/13c): Docker image extraction (`docker create`/`docker cp`), `node --check` frontend
+/// verification, GitHub upload/attestation, and Ed25519 signing live in the later release blocks.
+namespace release
+
+pub const TAR_BLOCK_SIZE: u64 = 512u64
+pub const MANAGED_SUFFIX: str = ".managed.tar.gz"
+pub const ARCHIVE_SUFFIX: str = ".tar.gz"
+pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
+
+/// Systemd units that every manual archive must ship (`archive.rs:34-41`).
+pub const REQUIRED_UNITS: [str; 6] = [
+    "zerodeck.service",
+    "zerodeck-apply.service",
+    "zerodeck-admin.service",
+    "zerodeck-recovery.service",
+    "zerodeck-check.service",
+    "zerodeck-check.timer",
+]
+
+/// Top-level entries that every managed archive must contain (`archive.rs:44`).
+pub const MANAGED_TOP_LEVEL: [str; 4] = ["bin", "frontend", "python", "release.json"]
+
+/// Binaries shipped in every manual archive (`package.rs:220-235`).
+pub const MANUAL_BINARIES: [str; 5] = [
+    "zerodeckd",
+    "zerodeckctl",
+    "zerodeck-install",
+    "zerodeck-recover",
+    "zerodeck",
+]
+
+/// Whether an archive is the manual bundle or a managed generation.
+@derive(Copy, Eq, Show)
+pub enum ArchiveMode {
+    Managed,
+    Manual,
+}
+
+pub fn ArchiveMode.as_str(m: ArchiveMode) -> str {
+    match m {
+        .Managed => "managed",
+        .Manual => "manual",
+    }
+}
+
+pub fn ArchiveMode.parse(s: str) -> Result<ArchiveMode, str> {
+    if s == "managed" {
+        .Ok(.Managed)
+    } else if s == "manual" {
+        .Ok(.Manual)
+    } else {
+        .Err("unknown archive mode: '${s}' (expected managed or manual)")
+    }
+}
+
+/// Packaging mode (`package.rs:14-35`).
+@derive(Copy, Eq, Show)
+pub enum PackageMode {
+    Manual,
+    Managed,
+    All,
+}
+
+pub fn PackageMode.parse(s: str) -> Option<PackageMode> {
+    if s == "manual" {
+        .Some(.Manual)
+    } else if s == "managed" {
+        .Some(.Managed)
+    } else if s == "all" {
+        .Some(.All)
+    } else {
+        .None
+    }
+}
+
+/// One entry passed to the deterministic tar writer.
+pub struct TarWriteEntry {
+    pub name: str,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// An entry read back from a validated archive.
+pub struct ArchiveMember {
+    pub name: str,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// Asset record for `candidate.json` (`github.rs:374-379`).
+@derive(Eq, Show)
+pub struct AssetRecord {
+    pub name: str,
+    pub sha256: str,
+    pub size: u64,
+}
+
+/// SHA-256 of an in-memory byte slice, encoded as 64 lowercase hex characters.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest)
+}
+
+/// Returns `true` for OS junk paths (`__MACOSX` anywhere or `.DS_Store` leaf).
+pub fn is_ignored_entry_name(name: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len {
+        if i == name.len || name.byte(i) == 47u8 {
+            let seg: str = name[start..i]
+            if seg == "__MACOSX" || seg == ".DS_Store" {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes POSIX permissions to `0755` (directories and executables) or `0644` (regular files).
+/// Never allows `0777` or group/other-writable bits.
+pub fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
+    if is_dir {
+        0o755u32
+    } else if (raw_mode & 0o111u32) != 0u32 {
+        0o755u32
+    } else {
+        0o644u32
+    }
+}
+
+/// Validates and normalizes an archive entry path (`archive.rs:235-250`).
+pub fn normalized_entry_name(name: str) -> Result<str, str> {
+    if name.starts_with("/") {
+        return .Err("absolute archive path: '${name}'")
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len {
+        if i == name.len || name.byte(i) == 47u8 {
+            let part: str = name[start..i]
+            if part.len > 0u64 && part != "." {
+                if part == ".." {
+                    return .Err("parent-traversing archive path: '${name}'")
+                }
+                parts.push(part.clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() == 0u64 {
+        return .Err("empty archive path: '${name}'")
+    }
+    .Ok(std.text.join(parts, "/"))
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+        i += 1u64
+    }
+    a.len < b.len
+}
+
+priv fn sort_strings(mut xs: Vec<str>) -> Vec<str> {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && str_less(xs[j], xs[j - 1u64]) {
+            let tmp: str = xs[j].clone()
+            let prev: str = xs[j - 1u64].clone()
+            xs[j] = prev
+            xs[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    xs.clone()
+}
+
+priv fn put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len && at + i < dst.len {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+priv fn put_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i: u64 = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i += 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits: u64 = width - 1u64
+    let v: u64 = value
+    let d: u64 = 0u64
+    while d < digits {
+        dst[at + (digits - 1u64 - d)] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d += 1u64
+    }
+}
+
+priv fn finalize_tar_checksum(mut hb: [u8]) {
+    let i: u64 = 148u64
+    while i < 156u64 {
+        hb[i] = 32u8
+        i += 1u64
+    }
+    let sum: u64 = 0u64
+    let j: u64 = 0u64
+    while j < TAR_BLOCK_SIZE {
+        sum += hb[j].to_u64()
+        j += 1u64
+    }
+    let k: u64 = 6u64
+    let v: u64 = sum
+    while k > 0u64 {
+        k -= 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+priv fn push_padding(mut out: std.bytes.Bytes, size: u64) {
+    let rem: u64 = size % TAR_BLOCK_SIZE
+    if rem > 0u64 {
+        let pad: u64 = TAR_BLOCK_SIZE - rem
+        let i: u64 = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+/// Appends one raw GNU tar header (optionally preceded by a GNU `L` long-name block when
+/// `name.len > 100`). Fixed `mtime=0`, `uid=0`, `gid=0`, empty `uname`/`gname`.
+priv fn append_raw_tar_entry(
+    mut out: std.bytes.Bytes,
+    name: str,
+    flag: u8,
+    mode: u32,
+    size: u64,
+    linkname: str,
+    devmajor: u64,
+    devminor: u64,
+    data: [u8],
+) {
+    let name_bytes: [u8] = name
+    if name_bytes.len > 100u64 {
+        let lsize: u64 = name_bytes.len + 1u64
+        let lhdr: std.bytes.Bytes = std.bytes.Bytes.zeroed(TAR_BLOCK_SIZE)
+        let lb: [u8] = lhdr.slice_mut(0u64, TAR_BLOCK_SIZE)
+        let marker: [u8] = "././@LongLink"
+        put_bytes_at(mut lb, 0u64, marker)
+        put_octal(mut lb, 100u64, 8u64, 0o644u64)
+        put_octal(mut lb, 108u64, 8u64, 0u64)
+        put_octal(mut lb, 116u64, 8u64, 0u64)
+        put_octal(mut lb, 124u64, 12u64, lsize)
+        put_octal(mut lb, 136u64, 12u64, 0u64)
+        lb[156u64] = 76u8
+        let gnu_magic: [u8] = "ustar  \0"
+        put_bytes_at(mut lb, 257u64, gnu_magic)
+        finalize_tar_checksum(mut lb)
+        out.push_bytes(lhdr.view_of())
+        out.push_bytes(name_bytes)
+        out.push_byte(0u8)
+        push_padding(mut out, lsize)
+    }
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.zeroed(TAR_BLOCK_SIZE)
+    let hb: [u8] = hdr.slice_mut(0u64, TAR_BLOCK_SIZE)
+    let copy_len: u64 = if name_bytes.len > 100u64 { 100u64 } else { name_bytes.len }
+    put_bytes_at(mut hb, 0u64, name_bytes[0u64..copy_len])
+    put_octal(mut hb, 100u64, 8u64, (mode & 0o777u32).to_u64())
+    put_octal(mut hb, 108u64, 8u64, 0u64)
+    put_octal(mut hb, 116u64, 8u64, 0u64)
+    put_octal(mut hb, 124u64, 12u64, size)
+    put_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = flag
+    if linkname.len > 0u64 {
+        let lnb: [u8] = linkname
+        let ln_copy: u64 = if lnb.len > 100u64 { 100u64 } else { lnb.len }
+        put_bytes_at(mut hb, 157u64, lnb[0u64..ln_copy])
+    }
+    let magic: [u8] = "ustar  \0"
+    put_bytes_at(mut hb, 257u64, magic)
+    if devmajor > 0u64 || devminor > 0u64 {
+        put_octal(mut hb, 329u64, 8u64, devmajor)
+        put_octal(mut hb, 337u64, 8u64, devminor)
+    }
+    finalize_tar_checksum(mut hb)
+    out.push_bytes(hdr.view_of())
+    if data.len > 0u64 {
+        out.push_bytes(data)
+        push_padding(mut out, data.len)
+    }
+}
+
+priv fn push_tar_eof(mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Builds a deterministic GNU TAR byte stream:
+/// - filters out `__MACOSX` and `.DS_Store`
+/// - sorts entries lexicographically by normalized path
+/// - normalizes permissions to `0755` / `0644`
+/// - sets `mtime = 0`, `uid = 0`, `gid = 0`, empty `uname`/`gname`
+pub fn build_deterministic_tar(entries: Vec<TarWriteEntry>) -> Result<Vec<u8>, str> {
+    let names: Vec<str> = []
+    let kept_idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if is_ignored_entry_name(e.name) {
+            i += 1u64
+            continue
+        }
+        let norm: str = normalized_entry_name(e.name)?
+        if is_ignored_entry_name(norm) {
+            i += 1u64
+            continue
+        }
+        names.push(norm)
+        kept_idx.push(i)
+        i += 1u64
+    }
+
+    // Insertion sort order indices by normalized entry name.
+    let order: Vec<u64> = []
+    let k: u64 = 0u64
+    while k < names.len() {
+        order.push(k)
+        k += 1u64
+    }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let b: u64 = a
+        while b > 0u64 && str_less(names[order[b]], names[order[b - 1u64]]) {
+            let tmp: u64 = order[b]
+            order[b] = order[b - 1u64]
+            order[b - 1u64] = tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+
+    // Reject duplicate normalized names after sorting.
+    let d: u64 = 1u64
+    while d < order.len() {
+        if names[order[d]] == names[order[d - 1u64]] {
+            return .Err("duplicate archive entry: '${names[order[d]]}'")
+        }
+        d += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for pos in order {
+        let e = entries[kept_idx[pos]]
+        let norm: str = names[pos]
+        let mode: u32 = canonical_mode(e.is_dir, e.mode)
+        if e.is_dir {
+            append_raw_tar_entry(mut out, "${norm}/", 53u8, mode, 0u64, "", 0u64, 0u64, b"")
+        } else {
+            append_raw_tar_entry(mut out, norm, 48u8, mode, e.data.len(), "", 0u64, 0u64, e.data.view_of())
+        }
+    }
+    push_tar_eof(mut out)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Builds a deterministic `.tar.gz` byte stream (canonical gzip header with `MTIME=0`, `OS=3`).
+pub fn build_deterministic_tar_gz(entries: Vec<TarWriteEntry>, level: u8) -> Result<Vec<u8>, str> {
+    let tar_bytes: Vec<u8> = build_deterministic_tar(entries)?
+    .Ok(std.compress.gzip.compress_level(tar_bytes.view_of(), level))
+}
+
+/// Computes the deterministic systemd units digest (`crates/zerodeck-protocol/src/preview.rs:238-262`).
+/// Each entry is reduced to its basename, sorted lexicographically, and hashed as
+/// `name + 0x00 + bytes + 0x00`.
+pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
+    let base_names: Vec<str> = []
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < names.len {
+        let full: str = names[i]
+        let slash: u64 = full.len
+        let p: u64 = 0u64
+        while p < full.len {
+            if full.byte(p) == 47u8 {
+                slash = p
+            }
+            p += 1u64
+        }
+        let leaf: str = if slash < full.len { full[slash + 1u64..full.len].clone() } else { full.clone() }
+        base_names.push(leaf)
+        order.push(i)
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let b: u64 = a
+        while b > 0u64 && str_less(base_names[order[b]], base_names[order[b - 1u64]]) {
+            let tmp: u64 = order[b]
+            order[b] = order[b - 1u64]
+            order[b - 1u64] = tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in order {
+        buf.push_str(base_names[idx])
+        buf.push_byte(0u8)
+        buf.push_bytes(contents[idx].view_of())
+        buf.push_byte(0u8)
+    }
+    sha256_hex(buf.view_of())
+}
+
+/// Validates a target architecture string and enforces `x86_64` for managed generations
+/// (`package.rs:82-98`).
+pub fn normalize_arch_for_mode(mode: PackageMode, arch: str) -> Result<str, str> {
+    let normalized: str = if arch == "amd64" || arch == "x86_64" {
+        "x86_64"
+    } else if arch == "arm64" || arch == "aarch64" {
+        "aarch64"
+    } else {
+        return .Err("unsupported image architecture: ${arch}")
+    }
+    if (mode is .Managed) && normalized != "x86_64" {
+        return .Err("managed generations are only supported for linux-x86_64, found ${normalized}")
+    }
+    .Ok(normalized)
+}
+
+/// Verifies `tag` agrees with `version` (`package.rs:64-70`).
+pub fn verify_tag_matches_version(tag: str, version: str) -> Result<(), str> {
+    if tag.starts_with("v") {
+        let rest: str = tag[1u64..tag.len]
+        if rest != version {
+            return .Err("tag ${tag} does not match workspace version ${version}")
+        }
+    }
+    .Ok(())
+}
+
+/// Verifies `build_id` for packaging (`package.rs:71-81`).
+pub fn verify_build_id_for_tag(tag: str, build_id: str) -> Result<(), str> {
+    if build_id.trim().len == 0u64 {
+        return .Err("ZERODECK_BUILD_ID must not be empty")
+    }
+    if tag.starts_with("v") && build_id == "dev" {
+        return .Err("a real release build must set ZERODECK_BUILD_ID explicitly")
+    }
+    .Ok(())
+}
+
+/// Checks a manual archive wrapper name (`^zerodeck-.+-linux-[A-Za-z0-9_]+$`).
+pub fn is_valid_wrapper_name(name: str) -> bool {
+    if !name.starts_with("zerodeck-") {
+        return false
+    }
+    let marker: str = "-linux-"
+    let found_pos: Option<u64> = .None
+    if name.len > 9u64 + marker.len {
+        let i: u64 = 9u64
+        while i + marker.len <= name.len {
+            let match_ok: bool = true
+            let j: u64 = 0u64
+            while j < marker.len {
+                if name.byte(i + j) != marker.byte(j) {
+                    match_ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if match_ok {
+                found_pos = .Some(i)
+            }
+            i += 1u64
+        }
+    }
+    let .Some(pos) = found_pos else { return false }
+    if pos <= 9u64 {
+        return false
+    }
+    let arch: str = name[pos + marker.len..name.len]
+    if arch.len == 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < arch.len {
+        let b: u8 = arch.byte(k)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Extracts `v<SemVer>` from a canonical archive file name, matching `expected_version_from_name`.
+pub fn expected_version_from_archive_name(file_name: str) -> Option<str> {
+    let stem: str = if file_name.ends_with(MANAGED_SUFFIX) {
+        file_name[0u64..file_name.len - MANAGED_SUFFIX.len]
+    } else if file_name.ends_with(ARCHIVE_SUFFIX) {
+        file_name[0u64..file_name.len - ARCHIVE_SUFFIX.len]
+    } else {
+        return .None
+    }
+    if !is_valid_wrapper_name(stem) {
+        return .None
+    }
+    let marker: str = "-linux-"
+    let last_pos: u64 = 0u64
+    let i: u64 = 9u64
+    while i + marker.len <= stem.len {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < marker.len {
+            if stem.byte(i + j) != marker.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            last_pos = i
+        }
+        i += 1u64
+    }
+    let tag: str = stem[9u64..last_pos]
+    if !tag.starts_with("v") {
+        return .None
+    }
+    let ver: str = tag[1u64..tag.len].clone()
+    if is_valid_semver(ver) {
+        .Some(ver)
+    } else {
+        .None
+    }
+}
+
+/// Formats `release.json` matching `package.rs:413-423`.
+pub fn format_release_json(build_id: str, version: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("build_id")
+    w.str(build_id)
+    w.key("version")
+    w.str(version)
+    w.key("data_schema")
+    w.u64(1u64)
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Validates a `release.json` document and returns `(version, build_id)`.
+pub fn validate_release_json_text(name: str, text: str) -> Result<(str, str), str> {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${name} is not valid JSON"),
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        return .Err("${name} must be a JSON object")
+    }
+    let schema_ok: bool = match doc.get_view("schema") {
+        .Some(std.json.Value.Number { value }) => value.text == "1" || value.text == "1.0",
+        _ => false,
+    }
+    if !schema_ok {
+        return .Err("${name} must declare schema 1")
+    }
+    let version: str = match doc.get_view("version") {
+        .Some(std.json.Value.Str(s)) => s.clone(),
+        _ => return .Err("${name} has an invalid SemVer version"),
+    }
+    if !is_valid_semver(version) {
+        return .Err("${name} has an invalid SemVer version: '${version}'")
+    }
+    let build_id: str = match doc.get_view("build_id") {
+        .Some(std.json.Value.Str(s)) => s.clone(),
+        _ => return .Err("${name} has an empty build_id"),
+    }
+    if build_id.trim().len == 0u64 {
+        return .Err("${name} has an empty build_id")
+    }
+    .Ok((version, build_id))
+}
+
+/// Formats `SHA256SUMS.txt` lines (`"<digest>  <name>\n"`).
+pub fn format_checksums(names: [str], digests: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < names.len && i < digests.len {
+        out.push("${digests[i]}  ${names[i]}\n")
+        i += 1u64
+    }
+    out
+}
+
+/// Formats `candidate.json` matching `crates/zerodeck-release/src/release.rs:1603-1616`.
+pub fn format_candidate_json(
+    tag: str,
+    version: str,
+    channel: str,
+    release_id: u64,
+    source_sha: str,
+    release_sha: str,
+    build_id: str,
+    image_digest: str,
+    profile: str,
+    units_sha256: str,
+    assets: [AssetRecord],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("tag")
+    w.str(tag)
+    w.key("version")
+    w.str(version)
+    w.key("channel")
+    w.str(channel)
+    w.key("releaseId")
+    w.u64(release_id)
+    w.key("sourceSha")
+    w.str(source_sha)
+    w.key("releaseSha")
+    w.str(release_sha)
+    w.key("buildId")
+    w.str(build_id)
+    w.key("imageDigest")
+    w.str(image_digest)
+    w.key("qualificationProfile")
+    w.str(profile)
+    w.key("unitsSha256")
+    w.str(units_sha256)
+    w.key("assets")
+    w.begin_object()
+    for rec in assets {
+        w.key(rec.name)
+        w.begin_object()
+        w.key("sha256")
+        w.str(rec.sha256)
+        w.key("size")
+        w.u64(rec.size)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Parsed checksum entry `(name, digest)`.
+pub struct ChecksumEntry {
+    pub name: str,
+    pub digest: str,
+}
+
+/// Pure parser/validator for `SHA256SUMS.txt` (`archive.rs:514-565`).
+pub fn parse_checksums_text(text: str, required_name: str) -> Result<Vec<ChecksumEntry>, str> {
+    let entries: Vec<ChecksumEntry> = []
+    let seen_names: Vec<str> = []
+    let covers_required: bool = false
+    for raw_line in split_lines(text) {
+        let line: str = raw_line.trim()
+        if line.len == 0u64 {
+            continue
+        }
+        let ws: u64 = 0u64
+        while ws < line.len && line.byte(ws) != 32u8 && line.byte(ws) != 9u8 {
+            ws += 1u64
+        }
+        let digest: str = line[0u64..ws]
+        let rest: str = line[ws..line.len].trim()
+        if rest.len == 0u64 || !is_lower_hex_sha256(digest) {
+            return .Err("malformed checksum line: '${line}'")
+        }
+        let name: str = if rest.starts_with("*") { rest[1u64..rest.len].clone() } else { rest.clone() }
+        if name.len == 0u64 || name.starts_with("/") {
+            return .Err("checksum entry must stay inside the release directory: '${name}'")
+        }
+        // Reject parent traversal (`..`) segments.
+        let seg_start: u64 = 0u64
+        let p: u64 = 0u64
+        while p <= name.len {
+            if p == name.len || name.byte(p) == 47u8 {
+                if name[seg_start..p] == ".." {
+                    return .Err("checksum entry must stay inside the release directory: '${name}'")
+                }
+                seg_start = p + 1u64
+            }
+            p += 1u64
+        }
+        for existing in seen_names {
+            if existing == name {
+                return .Err("duplicate checksum entry: ${name}")
+            }
+        }
+        seen_names.push(name)
+        if name == required_name {
+            covers_required = true
+        }
+        entries.push(ChecksumEntry { name, digest })
+    }
+    if !covers_required {
+        return .Err("checksum manifest does not cover ${required_name}")
+    }
+    .Ok(entries)
+}
+
+// --- Filesystem helpers & archive reader (via packages/platform/archives) ---
+
+priv fn base_name(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash < path.len { path[slash + 1u64..path.len].clone() } else { path.clone() }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash == path.len {
+        "."
+    } else if slash == 0u64 {
+        "/"
+    } else {
+        path[0u64..slash]
+    }
+}
+
+priv fn path_join(dir: str, leaf: str) -> str {
+    if dir.len == 0u64 || dir == "." {
+        leaf.clone()
+    } else if dir.ends_with("/") {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+/// SHA-256 of a regular file on disk, formatted as lowercase hex.
+pub fn sha256_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => return .Err("cannot read ${path}: ${e.kind}"),
+    }
+    .Ok(sha256_hex(bytes.view_of()))
+}
+
+priv fn map_tar_error(err: archives.TarError) -> str {
+    match err {
+        .LinkRejected { name } => "links are not allowed in release archives: '${name}'",
+        .UnsupportedType { name, .. } => "unsupported archive entry type for '${name}'",
+        .SparseRejected { name } => "unsupported archive entry type for '${name}'",
+        .DuplicateEntry { path } => "duplicate archive entry: '${path}'",
+        .UnsafePath { name } => {
+            if name.starts_with("/") {
+                "absolute archive path: '${name}'"
+            } else if name.contains("..") {
+                "parent-traversing archive path: '${name}'"
+            } else {
+                "empty archive path: '${name}'"
+            }
+        }
+        .InsecureMode { path, mode } => "entry '${path}' is group/other writable (${mode})",
+        .Truncated => "truncated archive",
+        .MalformedHeader { offset } => "malformed tar header at ${offset}",
+        .ChecksumMismatch { offset } => "tar checksum mismatch at ${offset}",
+        .PaxMalformed { offset } => "malformed PAX header at ${offset}",
+        .InvalidName => "invalid archive entry name",
+        .MetadataTooLarge { .. } => "archive metadata too large",
+        .TooManyEntries { .. } => "too many archive entries",
+        .EntryTooLarge { path, .. } => "archive entry too large: ${path}",
+        .TotalTooLarge { .. } => "archive uncompressed size too large",
+        .InvalidGzip => "invalid gzip stream",
+        .GzipChecksum => "gzip checksum mismatch",
+    }
+}
+
+/// Reads and policy-validates a release `.tar.gz` archive using `archives.TarReader`.
+pub fn open_and_read_archive(path: str) -> Result<Vec<ArchiveMember>, str> needs { std.sys.Fs } {
+    let reader = try {
+        archives.TarReader.open(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot open gzip tar archive ${path}: ${kind}"),
+        err => return .Err(map_tar_error(err)),
+    }
+    defer archives.TarReader.close(move reader)
+    let members: Vec<ArchiveMember> = []
+    loop {
+        let next_opt = try {
+            reader.next_entry()?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read gzip tar archive ${path}: ${kind}"),
+            err => return .Err(map_tar_error(err)),
+        }
+        let .Some(entry) = next_opt else { break }
+        let data: Vec<u8> = []
+        if entry.kind is .File {
+            loop {
+                let chunk: Vec<u8> = []
+                let got = try {
+                    reader.next_data(mut chunk, 0u64)?
+                } catch {
+                    std.sys.IoError { kind, .. } => return .Err("cannot read gzip tar archive ${path}: ${kind}"),
+                    err => return .Err(map_tar_error(err)),
+                }
+                let .Some(n) = got else { break }
+                if n > 0u64 {
+                    data.push_bytes(chunk.view_of())
+                }
+            }
+        }
+        members.push(ArchiveMember {
+            name: entry.path,
+            is_dir: entry.kind is .Directory,
+            mode: entry.mode,
+            data,
+        })
+    }
+    .Ok(members)
+}
+
+priv fn find_member(members: [ArchiveMember], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < members.len {
+        if members[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn top_level_names(members: [ArchiveMember]) -> Vec<str> {
+    let names: Vec<str> = []
+    for m in members {
+        let slash: u64 = std.bytes.find_byte(m.name, 0u64, m.name.len, 47u8)
+        let top: str = if slash < m.name.len { m.name[0u64..slash].clone() } else { m.name.clone() }
+        let seen: bool = false
+        for s in names {
+            if s == top {
+                seen = true
+            }
+        }
+        if !seen {
+            names.push(top)
+        }
+    }
+    sort_strings(mut names)
+}
+
+priv fn require_file(members: [ArchiveMember], name: str, expected_mode: Option<u32>) -> Result<(), str> {
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required file: ${name}")
+    }
+    if members[idx].is_dir {
+        return .Err("required path is not a regular file: ${name}")
+    }
+    if expected_mode is .Some(expected) {
+        let actual: u32 = members[idx].mode & 0o777u32
+        if actual != expected {
+            return .Err("${name} has mode ${actual}, expected ${expected}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn require_dir(members: [ArchiveMember], name: str) -> Result<(), str> {
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required directory: ${name}")
+    }
+    if !members[idx].is_dir {
+        return .Err("required path is not a directory: ${name}")
+    }
+    .Ok(())
+}
+
+priv fn require_nonempty_tree(members: [ArchiveMember], prefix: str) -> Result<(), str> {
+    require_dir(members, prefix)?
+    let needle: str = "${prefix}/"
+    for m in members {
+        if !m.is_dir && m.name.starts_with(needle) {
+            return .Ok(())
+        }
+    }
+    .Err("required directory has no files: ${prefix}")
+}
+
+priv fn read_release_json_from(members: [ArchiveMember], prefix: str) -> Result<(str, str), str> {
+    let name: str = if prefix.len == 0u64 { "release.json" } else { "${prefix}release.json" }
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required release manifest: ${name}")
+    }
+    if members[idx].is_dir {
+        return .Err("missing required release manifest: ${name}")
+    }
+    let text: str = try {
+        std.bytes.to_str(members[idx].data.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name} is not valid JSON"),
+    }
+    validate_release_json_text(name, text)
+}
+
+priv fn check_identity(
+    archive_path: str,
+    version: str,
+    build_id: str,
+    expected_version_opt: Option<str>,
+    expected_build_id_opt: Option<str>,
+) -> Result<(str, str), str> {
+    let expected: str = match expected_version_opt {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if expected.len == 0u64 {
+        let leaf: str = base_name(archive_path)
+        if expected_version_from_archive_name(leaf) is .Some(v) {
+            expected = v
+        }
+    }
+    if expected.len > 0u64 && version != expected {
+        return .Err("release.json version ${version} does not match expected ${expected}")
+    }
+    let expected_bid: str = match expected_build_id_opt {
+        .Some(b) => b.trim(),
+        .None => "",
+    }
+    if expected_bid.len > 0u64 && build_id != expected_bid {
+        return .Err("release.json build_id '${build_id}' does not match expected '${expected_bid}'")
+    }
+    .Ok((version, build_id))
+}
+
+priv fn sibling_archive_path(archive_path: str) -> Option<str> {
+    let leaf: str = base_name(archive_path)
+    let dir: str = parent_dir(archive_path)
+    if leaf.ends_with(MANAGED_SUFFIX) {
+        let stem: str = leaf[0u64..leaf.len - MANAGED_SUFFIX.len]
+        .Some(path_join(dir, "${stem}${ARCHIVE_SUFFIX}"))
+    } else if leaf.ends_with(ARCHIVE_SUFFIX) {
+        let stem: str = leaf[0u64..leaf.len - ARCHIVE_SUFFIX.len]
+        .Some(path_join(dir, "${stem}${MANAGED_SUFFIX}"))
+    } else {
+        .None
+    }
+}
+
+priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dir: str = parent_dir(archive_path)
+    let sums_path: str = path_join(dir, SUMS)
+    let exists: bool = try { std.sys.Fs.exists(sums_path)? } catch { _ => false }
+    if !exists {
+        return .Err("missing checksum manifest next to archive: ${sums_path}")
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read checksum manifest ${sums_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("checksum manifest is not valid UTF-8"),
+    }
+    let leaf: str = base_name(archive_path)
+    let entries: Vec<ChecksumEntry> = parse_checksums_text(text, leaf)?
+    for e in entries {
+        let target: str = path_join(dir, e.name)
+        let ok_file: bool = try { std.sys.Fs.exists(target)? } catch { _ => false }
+        if !ok_file {
+            return .Err("checksum manifest references a missing file: ${e.name}")
+        }
+        let actual: str = sha256_file(target)?
+        if actual != e.digest {
+            return .Err("checksum mismatch for ${e.name}")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a managed or manual release archive with explicit expectation parameters (pure of Env).
+pub fn validate_archive_with(
+    archive_path: str,
+    mode: ArchiveMode,
+    current: bool,
+    expected_version: Option<str>,
+    expected_build_id: Option<str>,
+    skip_checksums: bool,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(archive_path)?
+    let identity: (str, str) = match mode {
+        .Managed => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            let ok_top: bool = top.len() == 4u64
+                && top[0] == "bin"
+                && top[1] == "frontend"
+                && top[2] == "python"
+                && top[3] == "release.json"
+            if !ok_top {
+                let got: str = std.text.join(top, ", ")
+                return .Err("managed archive must contain exactly [bin, frontend, python, release.json] at the archive root, found [${got}]")
+            }
+            require_dir(members.view_of(), "bin")?
+            require_file(members.view_of(), "bin/zerodeckd", .Some(0o755u32))?
+            require_nonempty_tree(members.view_of(), "python")?
+            require_nonempty_tree(members.view_of(), "frontend")?
+            let rel = read_release_json_from(members.view_of(), "")?
+            let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
+            if sibling_archive_path(archive_path) is .Some(sib) {
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                if has_sib {
+                    let sib_id = archive_identity(sib, .Manual)?
+                    if sib_id.0 != id.0 || sib_id.1 != id.1 {
+                        return .Err("manual and managed archives were not built from the same inputs: managed=${id.0}/${id.1} manual=${sib_id.0}/${sib_id.1}")
+                    }
+                }
+            }
+            id
+        }
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() != 1u64 {
+                let got: str = std.text.join(top, ", ")
+                return .Err("manual archive must contain exactly one wrapper directory, found [${got}]")
+            }
+            let wrapper: str = top[0]
+            if !is_valid_wrapper_name(wrapper) {
+                return .Err("unexpected manual archive wrapper directory: '${wrapper}'")
+            }
+            let .Some(w_idx) = find_member(members.view_of(), wrapper) else {
+                return .Err("manual archive wrapper is not a directory: '${wrapper}'")
+            }
+            if !members[w_idx].is_dir {
+                return .Err("manual archive wrapper is not a directory: '${wrapper}'")
+            }
+            require_dir(members.view_of(), "${wrapper}/bin")?
+            for bin_name in MANUAL_BINARIES {
+                require_file(members.view_of(), "${wrapper}/bin/${bin_name}", .Some(0o755u32))?
+            }
+            require_file(members.view_of(), "${wrapper}/install.sh", .Some(0o755u32))?
+            require_file(members.view_of(), "${wrapper}/trusted-root.json", .None)?
+            require_file(members.view_of(), "${wrapper}/LICENSE", .None)?
+            require_file(members.view_of(), "${wrapper}/README.md", .None)?
+            require_file(members.view_of(), "${wrapper}/docs/RELEASE.md", .None)?
+            if current {
+                require_file(members.view_of(), "${wrapper}/docs/README.md", .None)?
+                require_file(members.view_of(), "${wrapper}/docs/guides/steamdeck.md", .None)?
+                require_file(members.view_of(), "${wrapper}/docs/PERFORMANCE.md", .None)?
+                require_file(members.view_of(), "${wrapper}/install.sh", .Some(0o755u32))?
+                require_file(members.view_of(), "${wrapper}/ZeroDeck-Install.desktop", .None)?
+            }
+            require_nonempty_tree(members.view_of(), "${wrapper}/python")?
+            require_nonempty_tree(members.view_of(), "${wrapper}/frontend")?
+            require_dir(members.view_of(), "${wrapper}/systemd")?
+            for unit in REQUIRED_UNITS {
+                require_file(members.view_of(), "${wrapper}/systemd/${unit}", .None)?
+            }
+            let rel = read_release_json_from(members.view_of(), "${wrapper}/")?
+            let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
+            if sibling_archive_path(archive_path) is .Some(sib) {
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                if has_sib {
+                    let sib_id = archive_identity(sib, .Managed)?
+                    if sib_id.0 != id.0 || sib_id.1 != id.1 {
+                        return .Err("manual and managed archives were not built from the same inputs: manual=${id.0}/${id.1} managed=${sib_id.0}/${sib_id.1}")
+                    }
+                }
+            }
+            id
+        }
+    }
+    if !skip_checksums {
+        validate_checksums_file(archive_path)?
+    }
+    .Ok(identity)
+}
+
+/// Validates a release archive reading expectations from `ZERODECK_*` environment variables.
+pub fn validate_archive(archive_path: str, mode: ArchiveMode, current: bool)
+    -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let expected_ver = std.sys.Env.var("ZERODECK_EXPECTED_VERSION")
+    let expected_bid = std.sys.Env.var("ZERODECK_EXPECTED_BUILD_ID")
+    let skip: bool = match std.sys.Env.var("ZERODECK_SKIP_CHECKSUMS") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    validate_archive_with(archive_path, mode, current, expected_ver, expected_bid, skip)
+}
+
+/// Reads `(version, build_id)` from one archive without verifying checksums.
+pub fn archive_identity(archive_path: str, mode: ArchiveMode)
+    -> Result<(str, str), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(archive_path)?
+    let prefix: str = match mode {
+        .Managed => "",
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() == 0u64 {
+                return .Err("manual archive is empty")
+            }
+            "${top[0]}/"
+        }
+    }
+    read_release_json_from(members.view_of(), prefix)
+}
+
+/// Computes `unitsSha256` from the systemd unit entries inside a manual archive.
+pub fn units_digest_from_archive(manual_archive_path: str)
+    -> Result<str, str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(manual_archive_path)?
+    let names: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
+    for m in members {
+        if m.is_dir {
+            continue
+        }
+        if !m.name.contains("/systemd/") {
+            continue
+        }
+        if !(m.name.ends_with(".service") || m.name.ends_with(".timer")) {
+            continue
+        }
+        names.push(m.name.clone())
+        contents.push(m.data.clone())
+    }
+    if names.len() == 0u64 {
+        return .Err("missing systemd units in the manual archive")
+    }
+    .Ok(units_digest_from_entries(names.view_of(), contents.view_of()))
+}
+
+priv fn collect_dir_entries(
+    base: str,
+    rel: str,
+    prefix: str,
+    mut out: Vec<TarWriteEntry>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dir_path: str = if rel.len == 0u64 { base } else { path_join(base, rel) }
+    let items = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        e => return .Err("cannot list ${dir_path}: ${e.kind}"),
+    }
+    // Sort names deterministically.
+    let names: Vec<str> = []
+    for it in items {
+        if !is_ignored_entry_name(it.name) {
+            names.push(it.name.clone())
+        }
+    }
+    let sorted: Vec<str> = sort_strings(mut names)
+    for name in sorted {
+        let child_rel: str = if rel.len == 0u64 { name.clone() } else { "${rel}/${name}" }
+        let archive_name: str = if prefix.len == 0u64 { child_rel.clone() } else { "${prefix}/${child_rel}" }
+        let full_path: str = path_join(base, child_rel)
+        let st = try {
+            std.sys.Fs.lstat(full_path)?
+        } catch {
+            e => return .Err("cannot stat ${full_path}: ${e.kind}"),
+        }
+        if st.kind is .Dir {
+            out.push(TarWriteEntry {
+                name: archive_name,
+                is_dir: true,
+                mode: 0o755u32,
+                data: Vec.new<u8>(),
+            })
+            collect_dir_entries(base, child_rel, prefix, mut out)?
+        } else if st.kind is .File {
+            let data = try {
+                std.sys.Fs.read(full_path)?
+            } catch {
+                e => return .Err("cannot read ${full_path}: ${e.kind}"),
+            }
+            let mode: u32 = canonical_mode(false, st.mode.to_u32())
+            out.push(TarWriteEntry { name: archive_name, is_dir: false, mode, data })
+        }
+    }
+    .Ok(())
+}
+
+/// Packages a directory tree deterministically into a `.tar.gz` file on disk.
+pub fn write_deterministic_archive_from_dir(
+    directory: str,
+    prefix: str,
+    destination: str,
+    level: u8,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries: Vec<TarWriteEntry> = []
+    collect_dir_entries(directory, "", prefix, mut entries)?
+    let gz: Vec<u8> = build_deterministic_tar_gz(entries, level)?
+    let dest_parent: str = parent_dir(destination)
+    if dest_parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(dest_parent)?
+        } catch {
+            e => return .Err("cannot create ${dest_parent}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(destination, gz.view_of(), .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write ${destination}: ${e.kind}"),
+    }
+}
+
+priv fn emit_copied_members(
+    mut out: std.bytes.Bytes,
+    members: [ArchiveMember],
+    drop_exact: str,
+    drop_tree: str,
+    replace_name: str,
+    replace_bytes: [u8],
+) {
+    let drop_tree_slash: str = if drop_tree.len > 0u64 { "${drop_tree}/" } else { "" }
+    for m in members {
+        if drop_exact.len > 0u64 && m.name == drop_exact {
+            continue
+        }
+        if drop_tree.len > 0u64 && (m.name == drop_tree || m.name.starts_with(drop_tree_slash)) {
+            continue
+        }
+        if m.is_dir {
+            append_raw_tar_entry(mut out, "${m.name}/", 53u8, m.mode & 0o777u32, 0u64, "", 0u64, 0u64, b"")
+        } else if replace_name.len > 0u64 && m.name == replace_name {
+            append_raw_tar_entry(mut out, m.name, 48u8, m.mode & 0o777u32, replace_bytes.len, "", 0u64, 0u64, replace_bytes)
+        } else {
+            append_raw_tar_entry(mut out, m.name, 48u8, m.mode & 0o777u32, m.data.len(), "", 0u64, 0u64, m.data.view_of())
+        }
+    }
+}
+
+/// Produces a deliberately broken copy of an archive for negative validation tests
+/// (`crates/zerodeck-release/src/archive.rs:902-1070`).
+pub fn mutate_archive(
+    source: str,
+    destination: str,
+    kind: str,
+    mode: ArchiveMode,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(source)?
+    let prefix: str = match mode {
+        .Managed => "",
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() == 0u64 {
+                return .Err("archive is empty")
+            }
+            "${top[0]}/"
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if kind == "missing-release" {
+        emit_copied_members(mut out, members.view_of(), "${prefix}release.json", "", "", b"")
+    } else if kind == "missing-controller" {
+        emit_copied_members(mut out, members.view_of(), "${prefix}bin/zerodeckctl", "", "", b"")
+    } else if kind == "missing-component" {
+        emit_copied_members(mut out, members.view_of(), "", "${prefix}frontend", "", b"")
+    } else if kind == "mixed-wrapper" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let extra: [u8] = "{\"schema\":1,\"build_id\":\"x\",\"version\":\"1.0.0\"}\n"
+        append_raw_tar_entry(mut out, "unexpected-wrapper/release.json", 48u8, 0o644u32, extra.len, "", 0u64, 0u64, extra)
+    } else if kind == "build-id-mismatch" {
+        let rel = read_release_json_from(members.view_of(), prefix)?
+        let tampered: str = format_release_json("tampered-build-id", rel.0)
+        let tampered_bytes: [u8] = tampered
+        emit_copied_members(mut out, members.view_of(), "", "", "${prefix}release.json", tampered_bytes)
+    } else if kind == "link" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}evil-link", 50u8, 0o644u32, 0u64, "/etc/passwd", 0u64, 0u64, b"")
+    } else if kind == "device" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}evil-device", 51u8, 0o644u32, 0u64, "", 1u64, 3u64, b"")
+    } else if kind == "duplicate" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let dup: [u8] = "{\"schema\":1,\"build_id\":\"duplicate\",\"version\":\"0.1.0\"}\n"
+        append_raw_tar_entry(mut out, "${prefix}release.json", 48u8, 0o644u32, dup.len, "", 0u64, 0u64, dup)
+    } else if kind == "parent" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}../escape", 48u8, 0o644u32, 0u64, "", 0u64, 0u64, b"")
+    } else if kind == "parent-long" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let segs: str = ""
+        let i: u64 = 0u64
+        while i < 20u64 {
+            segs.push("segment/")
+            i += 1u64
+        }
+        append_raw_tar_entry(mut out, "${prefix}${segs}../escape", 48u8, 0o644u32, 0u64, "", 0u64, 0u64, b"")
+    } else if kind == "legacy-docs" {
+        if !(mode is .Manual) {
+            return .Err("legacy docs only make sense for a manual archive")
+        }
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let compat: [u8] = "# legacy hardware checklist\n"
+        let qual: [u8] = "# legacy qualification policy\n"
+        append_raw_tar_entry(mut out, "${prefix}docs/COMPATIBILITY.md", 48u8, 0o644u32, compat.len, "", 0u64, 0u64, compat)
+        append_raw_tar_entry(mut out, "${prefix}docs/QUALIFICATION.md", 48u8, 0o644u32, qual.len, "", 0u64, 0u64, qual)
+    } else {
+        return .Err("unknown mutation: ${kind}")
+    }
+
+    push_tar_eof(mut out)
+    let tar_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let gz: Vec<u8> = std.compress.gzip.compress_level(tar_bytes.view_of(), 1u8)
+    let dest_parent: str = parent_dir(destination)
+    if dest_parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(dest_parent)?
+        } catch {
+            e => return .Err("cannot create ${dest_parent}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(destination, gz.view_of(), .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write ${destination}: ${e.kind}"),
+    }
+}
+
+/// Options for deterministic local packaging from pre-staged manual/managed directories.
+/// Docker extraction and frontend `node --check` remain in 13b/13c.
+pub struct LocalPackageOptions {
+    pub mode: PackageMode,
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+    pub arch: str,
+    pub manual_stage_dir: str,
+    pub managed_stage_dir: str,
+    pub outdir: str,
+}
+
+/// Produces the deterministic release archive pair, `install.sh.sha256`, and `SHA256SUMS.txt`
+/// matching `package.rs` layout and asset names.
+pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    verify_tag_matches_version(opts.tag, opts.version)?
+    verify_build_id_for_tag(opts.tag, opts.build_id)?
+    let arch_name: str = normalize_arch_for_mode(opts.mode, opts.arch)?
+    try {
+        std.sys.Fs.make_dir_all(opts.outdir)?
+    } catch {
+        e => return .Err("cannot create ${opts.outdir}: ${e.kind}"),
+    }
+    let produced: Vec<str> = []
+    let release_json_text: str = format_release_json(opts.build_id, opts.version)
+    let release_json_bytes: [u8] = release_json_text
+
+    if (opts.mode is .Manual) || (opts.mode is .All) {
+        let wrapper: str = "zerodeck-${opts.tag}-linux-${arch_name}"
+        let rj_path: str = path_join(opts.manual_stage_dir, "release.json")
+        try {
+            std.sys.Fs.write_durable(rj_path, release_json_bytes, .Stable)?
+        } catch {
+            e => return .Err("cannot write ${rj_path}: ${e.kind}"),
+        }
+        let archive_name: str = manual_asset_name(opts.tag, arch_name)
+        let archive_path: str = path_join(opts.outdir, archive_name)
+        write_deterministic_archive_from_dir(opts.manual_stage_dir, wrapper, archive_path, DEFAULT_GZIP_LEVEL)?
+        produced.push(archive_name)
+    }
+
+    if ((opts.mode is .Managed) || (opts.mode is .All)) && arch_name == "x86_64" {
+        let rj_path: str = path_join(opts.managed_stage_dir, "release.json")
+        try {
+            std.sys.Fs.write_durable(rj_path, release_json_bytes, .Stable)?
+        } catch {
+            e => return .Err("cannot write ${rj_path}: ${e.kind}"),
+        }
+        let archive_name: str = managed_asset_name(opts.tag, arch_name)
+        let archive_path: str = path_join(opts.outdir, archive_name)
+        write_deterministic_archive_from_dir(opts.managed_stage_dir, "", archive_path, DEFAULT_GZIP_LEVEL)?
+        produced.push(archive_name)
+    }
+
+    if (opts.mode is .Manual) || (opts.mode is .All) {
+        let copy_list: [[str; 2]; 5] = [
+            ["install.sh", INSTALL],
+            ["uninstall.sh", UNINSTALL],
+            ["ZeroDeck-Install.desktop", LAUNCHER],
+            ["bin/zerodeck-install", installer_asset_name(arch_name)],
+            ["bin/zerodeck-recover", recover_asset_name(arch_name)],
+        ]
+        for pair in copy_list {
+            let src: str = path_join(opts.manual_stage_dir, pair[0])
+            let dst: str = path_join(opts.outdir, pair[1])
+            let has_src: bool = try { std.sys.Fs.exists(src)? } catch { _ => false }
+            if has_src {
+                let bytes = try {
+                    std.sys.Fs.read(src)?
+                } catch {
+                    e => return .Err("cannot read ${src}: ${e.kind}"),
+                }
+                try {
+                    std.sys.Fs.write_durable(dst, bytes.view_of(), .Stable)?
+                } catch {
+                    e => return .Err("cannot write ${dst}: ${e.kind}"),
+                }
+                produced.push(pair[1].clone())
+                if pair[1] == INSTALL {
+                    let digest: str = sha256_hex(bytes.view_of())
+                    let sum_line: [u8] = "${digest}  ${INSTALL}\n"
+                    let sum_path: str = path_join(opts.outdir, INSTALL_CHECKSUM)
+                    try {
+                        std.sys.Fs.write_durable(sum_path, sum_line, .Stable)?
+                    } catch {
+                        e => return .Err("cannot write ${sum_path}: ${e.kind}"),
+                    }
+                    produced.push(INSTALL_CHECKSUM.clone())
+                }
+            }
+        }
+    }
+
+    if produced.len() == 0u64 {
+        return .Err("no release asset was produced")
+    }
+
+    let sorted_names: Vec<str> = sort_strings(mut produced)
+    let digests: Vec<str> = []
+    for name in sorted_names {
+        let d: str = sha256_file(path_join(opts.outdir, name))?
+        digests.push(d)
+    }
+    let sums_text: str = format_checksums(sorted_names.view_of(), digests.view_of())
+    let sums_bytes: [u8] = sums_text
+    let sums_path: str = path_join(opts.outdir, SUMS)
+    try {
+        std.sys.Fs.write_durable(sums_path, sums_bytes, .Stable)?
+    } catch {
+        e => return .Err("cannot write ${sums_path}: ${e.kind}"),
+    }
+    .Ok(sorted_names)
+}

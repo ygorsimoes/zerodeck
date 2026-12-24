@@ -1,0 +1,6 @@
+Package {
+    name: "recover"
+    version: "0.1.7"
+    entry: "recover.main"
+    caps: [.Stdio]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "signer"
+    version: "0.1.7"
+    entry: "signer.main"
+    caps: [.Stdio]
+}

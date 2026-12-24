@@ -1,0 +1,6 @@
+Package {
+    name: "installer"
+    version: "0.1.7"
+    entry: "installer.main"
+    caps: [.Stdio]
+}

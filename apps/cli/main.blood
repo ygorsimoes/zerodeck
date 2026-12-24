@@ -1,0 +1,6 @@
+/// `zerodeck` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+namespace cli
+
+pub fn main() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("zerodeck (blood bootstrap)")
+}

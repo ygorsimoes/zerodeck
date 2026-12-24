@@ -1,0 +1,6 @@
+Package {
+    name: "daemon"
+    version: "0.1.7"
+    entry: "daemon.main"
+    caps: [.Stdio]
+}

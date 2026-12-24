@@ -45,3 +45,6 @@ website/dist/
 website/test-results/
 website/playwright-report/
 website/public/docs/assets/
+
+# Blood build cache
+.blood/

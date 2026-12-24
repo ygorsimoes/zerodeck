@@ -1,0 +1,6 @@
+/// `zerodeck-recover` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+namespace recover
+
+pub fn main() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("zerodeck-recover (blood bootstrap)")
+}

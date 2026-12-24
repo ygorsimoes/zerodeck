@@ -1,0 +1,6 @@
+Package {
+    name: "release"
+    version: "0.1.7"
+    entry: "release.main"
+    caps: [.Stdio]
+}

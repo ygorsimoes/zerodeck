@@ -1,0 +1,6 @@
+Package {
+    name: "controller"
+    version: "0.1.7"
+    entry: "controller.main"
+    caps: [.Stdio]
+}

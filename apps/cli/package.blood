@@ -1,0 +1,6 @@
+Package {
+    name: "cli"
+    version: "0.1.7"
+    entry: "cli.main"
+    caps: [.Stdio]
+}

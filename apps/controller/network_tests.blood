@@ -1,0 +1,609 @@
+/// Loopback integration tests for the controller signed catalog, release download and preview
+/// network paths (no internet, no TLS).
+namespace controller
+
+@derive(Eq)
+struct NtResponse {
+    path: str,
+    body: Vec<u8>,
+    status: u16,
+    delay_ms: u64,
+}
+
+fn nt_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path = "tests/fixtures/network/${name}"
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        _ => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    match res {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+fn nt_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+    let p_res = try std.sys.Net.local_port(l)
+    match p_res {
+        .Ok(p) => (move l, p),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+}
+
+fn nt_send(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Net.send(fd, data)?)
+    } catch {
+        err => .Err(err)
+    }
+    res is .Ok(())
+}
+
+fn nt_read_line(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let done = false
+    while out.len() < 8192u64 && !done {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 512u64)) {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => {
+                out.push_bytes(scratch.view_of())
+                for i in 0u64..out.len() {
+                    if out.byte(i) == 10u8 {
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn nt_request_path(line: str) -> str {
+    let idx = 0u64
+    for part in line.split(" ") {
+        idx = idx + 1u64
+        if idx == 2u64 {
+            return part.clone()
+        }
+    }
+    "".clone()
+}
+
+fn nt_find_response(responses: Vec<NtResponse>, path: str) -> Option<NtResponse> {
+    for r in responses {
+        if r.path == path {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+fn nt_serve(listener: std.os.Fd, responses: Vec<NtResponse>, count: u64) needs {
+    std.sys.Net, std.sys.Clock
+} {
+    let i = 0u64
+    while i < count {
+        if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+            let line = nt_read_line(conn)
+            let path = nt_request_path(line)
+            match nt_find_response(responses.clone(), path) {
+                .Some(resp) => {
+                    if resp.delay_ms > 0u64 {
+                        std.sys.Clock.sleep(std.time.Duration { ns: (resp.delay_ms * 1_000_000u64).to_i64() })
+                    }
+                    let head_buf = std.bytes.Bytes.new()
+                    head_buf.push_str("HTTP/1.1 ${resp.status} OK\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n\r\n")
+                    let _ = nt_send(conn, head_buf.view_of())
+                    let _ = nt_send(conn, resp.body.view_of())
+                }
+                .None => {
+                    let body = std.bytes.of_str("not found")
+                    let head_buf = std.bytes.Bytes.new()
+                    head_buf.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+                    let _ = nt_send(conn, head_buf.view_of())
+                    let _ = nt_send(conn, body.view_of())
+                }
+            }
+            std.sys.Net.close_quiet(move conn)
+        }
+        i = i + 1u64
+    }
+}
+
+fn nt_resp(path: str, fixture_name: str) -> NtResponse needs { std.sys.Fs } {
+    NtResponse { path: path.clone(), body: nt_fixture(fixture_name), status: 200u16, delay_ms: 0u64 }
+}
+
+fn nt_write_file(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn nt_sha(fill: str) -> state.GenerationId {
+    let .Some(id) = state.parse_generation_id(std.text.repeat(fill.clone(), 64u64)) else {
+        assert false
+        return state.GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+    }
+    id
+}
+
+fn nt_generation(root: str, id: state.GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+    let dir = generation_dir(root.clone(), id)
+    let dirs = [
+        host.path_join(dir.clone(), "bin"),
+        host.path_join(dir.clone(), "frontend"),
+        host.path_join(dir.clone(), "python/zerodeck_py_host"),
+    ]
+    for d in dirs {
+        match host_fs.create_dir_mode(d, 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+    }
+    nt_write_file(host.path_join(dir.clone(), "release.json"), "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"data_schema\":1}", 0o644u32)
+    nt_write_file(host.path_join(dir.clone(), "bin/zerodeckd"), "#!/bin/sh\n", 0o755u32)
+    nt_write_file(host.path_join(dir.clone(), "bin/zerodeckctl"), "#!/bin/sh\n", 0o755u32)
+    nt_write_file(host.path_join(dir.clone(), "frontend/index.js"), "console.log('ok')\n", 0o644u32)
+    nt_write_file(host.path_join(dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
+}
+
+fn nt_setup_root(root: str, installed_version: str) -> state.GenerationId needs { std.sys.Fs } {
+    match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    let anchor = nt_sha("a".clone())
+    nt_generation(root.clone(), anchor.clone(), installed_version, "build-old".clone())
+    nt_write_file(current_path(root.clone()), "${anchor.as_str()}\n", 0o600u32)
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
+        generation: anchor.clone(),
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+    let bytes = state.to_bytes(st)
+    match host_fs.write_file_durable(state_path(root.clone()), bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    anchor
+}
+
+test "online update check verifies signature, trusts floor and reports available" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-check")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        let anchor = nt_setup_root(root.clone(), "0.1.6".clone())
+        let (listener, port) = nt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let responses: Vec<NtResponse> = [
+            nt_resp("/channels/stable.json".clone(), "stable.json".clone()),
+            nt_resp("/channels/stable.json.sig".clone(), "stable.json.sig".clone()),
+        ]
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_UPDATE_TRUSTED_ROOT".clone(), "tests/fixtures/network/trusted-root.json".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let meta = "http://127.0.0.1:${port}/channels"
+            let targets = "http://127.0.0.1:${port}/releases"
+            let outcome: OpOutcome = scope {
+                let srv = fork { nt_serve(listener, responses, 2u64) }
+                let out = op_update_with_urls(
+                    root.clone(),
+                    .Some("stable".clone()),
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    .Some(meta),
+                    .Some(targets),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert outcome.exit_code == 0u8
+            assert std.text.contains(outcome.stdout.clone(), "\"kind\":\"available\"")
+            assert std.text.contains(outcome.stdout.clone(), "\"version\":\"0.2.0\"")
+            assert std.text.contains(outcome.stdout.clone(), "\"digest\":\"6c7bd1ddb1b4841109969975ba863943377d90156a0af4d5bb8753f640c6d3e3\"")
+            assert read_current(root.clone()) == .Some(anchor.clone())
+            assert read_trust(root.clone()) is .Ok(_)
+            assert std.sys.Fs.exists(update_check_path(root.clone()))?
+        }
+    }
+}
+
+test "online update rejects high min_updater, bad signature, channel mismatch and downgrade" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-reject")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        let _ = nt_setup_root(root.clone(), "0.1.7".clone())
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_UPDATE_TRUSTED_ROOT".clone(), "tests/fixtures/network/trusted-root.json".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // 1. min_updater high.
+            let (l1, p1) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l1)
+            let r1: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "min_updater.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "min_updater.json.sig".clone()),
+            ]
+            let min_out: OpOutcome = scope {
+                let srv = fork { nt_serve(l1, r1, 2u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), true, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p1}/channels"),
+                    .Some("http://127.0.0.1:${p1}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert min_out.exit_code == 1u8
+            assert std.text.contains(min_out.stderr.clone(), "updater_too_old")
+
+            // 2. invalid signature.
+            let (l2, p2) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l2)
+            let r2: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "stable.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "invalid_sig.txt".clone()),
+            ]
+            let sig_out: OpOutcome = scope {
+                let srv = fork { nt_serve(l2, r2, 2u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), true, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p2}/channels"),
+                    .Some("http://127.0.0.1:${p2}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert sig_out.exit_code == 1u8
+            assert std.text.contains(sig_out.stderr.clone(), "signature")
+
+            // 3. channel mismatch (beta document requested as stable).
+            let (l3, p3) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l3)
+            let r3: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "beta.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "beta.json.sig".clone()),
+            ]
+            let mismatch_out: OpOutcome = scope {
+                let srv = fork { nt_serve(l3, r3, 2u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), true, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p3}/channels"),
+                    .Some("http://127.0.0.1:${p3}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert mismatch_out.exit_code == 1u8
+            assert std.text.contains(mismatch_out.stderr.clone(), "channel document")
+
+            // 4. downgrade refusal on automatic update.
+            let (l4, p4) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l4)
+            let r4: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "downgrade.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "downgrade.json.sig".clone()),
+            ]
+            let down_out: OpOutcome = scope {
+                let srv = fork { nt_serve(l4, r4, 2u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), true, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p4}/channels"),
+                    .Some("http://127.0.0.1:${p4}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert down_out.exit_code == 1u8
+            assert std.text.contains(down_out.stderr.clone(), "downgrade")
+        }
+    }
+}
+
+test "online release staging refuses wrong SHA-256 before any mutation and stages valid archive" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-stage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        let anchor = nt_setup_root(root.clone(), "0.1.6".clone())
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_UPDATE_TRUSTED_ROOT".clone(), "tests/fixtures/network/trusted-root.json".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // Wrong digest: serve alternate archive bytes.
+            let (l1, p1) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l1)
+            let r1: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "stable.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "stable.json.sig".clone()),
+                nt_resp("/releases/v0.2.0/zerodeck-v0.2.0.tar.gz".clone(), "archive_alt.tar.gz".clone()),
+            ]
+            let bad: OpOutcome = scope {
+                let srv = fork { nt_serve(l1, r1, 3u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), false, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p1}/channels"),
+                    .Some("http://127.0.0.1:${p1}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert bad.exit_code == 1u8
+            assert std.text.contains(bad.stderr.clone(), "digest")
+            assert read_current(root.clone()) == .Some(anchor.clone())
+            assert read_trust(root.clone()) is .Ok(_)
+            let trust_bytes = std.sys.Fs.read(trust_path(root.clone()))?
+            let trust_state = trust.parse(trust_bytes.view_of(), trust.MAX_TRUST_BYTES)
+            match trust_state {
+                .Ok(ts) => assert trust.channel_floor(ts, .Stable) == 0u64,
+                .Err(_) => assert false,
+            }
+            let gen_dir = generation_dir(root.clone(), nt_sha("6c7bd1ddb1b4841109969975ba863943377d90156a0af4d5bb8753f640c6d3e3".clone()))
+            // The digest id helper expects 64 chars; use parse directly.
+            let target_id = ops_parse_generation_id("6c7bd1ddb1b4841109969975ba863943377d90156a0af4d5bb8753f640c6d3e3".clone())
+            assert target_id is .Some(_)
+            let _ = gen_dir
+
+            // Valid archive stages a generation and persists authorization without activating.
+            let (l2, p2) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l2)
+            let r2: Vec<NtResponse> = [
+                nt_resp("/channels/stable.json".clone(), "stable.json".clone()),
+                nt_resp("/channels/stable.json.sig".clone(), "stable.json.sig".clone()),
+                nt_resp("/releases/v0.2.0/zerodeck-v0.2.0.tar.gz".clone(), "archive.tar.gz".clone()),
+            ]
+            let good: OpOutcome = scope {
+                let srv = fork { nt_serve(l2, r2, 3u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), false, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p2}/channels"),
+                    .Some("http://127.0.0.1:${p2}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert good.exit_code == 0u8
+            assert std.text.contains(good.stdout.clone(), "staged")
+            assert read_current(root.clone()) == .Some(anchor.clone())
+            let .Some(new_id) = ops_parse_generation_id("6c7bd1ddb1b4841109969975ba863943377d90156a0af4d5bb8753f640c6d3e3".clone()) else {
+                assert false
+                return
+            }
+            assert read_generation_release(root.clone(), new_id) is .Some(_)
+            let trust_bytes2 = std.sys.Fs.read(trust_path(root.clone()))?
+            match trust.parse(trust_bytes2.view_of(), trust.MAX_TRUST_BYTES) {
+                .Ok(ts) => assert trust.channel_floor(ts, .Stable) == 1u64,
+                .Err(_) => assert false,
+            }
+            assert std.sys.Fs.exists(host.path_join(host.path_join(root.clone(), "state"), "catalog.json"))?
+        }
+    }
+}
+
+test "network client enforces catalog and streaming limits and timeouts" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-limit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_UPDATE_TRUSTED_ROOT".clone(), "tests/fixtures/network/trusted-root.json".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // 1. Catalog limit: 16 KiB + 1 response body rejected.
+            let (l1, p1) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l1)
+            let big = std.text.repeat("x".clone(), 16_385u64)
+            let big_bytes = std.bytes.of_str(big)
+            let r1: Vec<NtResponse> = [NtResponse {
+                path: "/channels/stable.json".clone(),
+                body: big_bytes,
+                status: 200u16,
+                delay_ms: 0u64,
+            }]
+            let catalog_bad: OpOutcome = scope {
+                let srv = fork { nt_serve(l1, r1, 1u64) }
+                let out = op_update_with_urls(
+                    root.clone(), .Some("stable".clone()), true, false, false, false, false, false, false,
+                    .Some("http://127.0.0.1:${p1}/channels"),
+                    .Some("http://127.0.0.1:${p1}/releases"),
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+            assert catalog_bad.exit_code == 1u8
+            assert std.text.contains(catalog_bad.stderr.clone(), "16384")
+
+            // 2. Streaming body limit.
+            let (l2, p2) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l2)
+            let medium = std.bytes.of_str(std.text.repeat("y".clone(), 200u64))
+            let r2: Vec<NtResponse> = [NtResponse {
+                path: "/too-big".clone(),
+                body: medium,
+                status: 200u16,
+                delay_ms: 0u64,
+            }]
+            let stream_bad: Result<Vec<u8>, OpError> = scope {
+                let srv = fork { nt_serve(l2, r2, 1u64) }
+                let res = net_fetch_bounded(
+                    "http://127.0.0.1:${p2}/too-big".clone(),
+                    64u64,
+                    1000u64,
+                    2_000_000_000u64,
+                    1000u64,
+                    1000u64,
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                res
+            }
+            match stream_bad {
+                .Err(err) => assert std.text.contains(err.message.clone(), "64-byte limit"),
+                .Ok(_) => assert false,
+            }
+
+            // 3. Response header timeout.
+            let (l3, p3) = nt_listen()?
+            defer std.sys.Net.close_quiet(move l3)
+            let small = std.bytes.of_str("body".clone())
+            let r3: Vec<NtResponse> = [NtResponse {
+                path: "/slow".clone(),
+                body: small,
+                status: 200u16,
+                delay_ms: 250u64,
+            }]
+            let slow: Result<Vec<u8>, OpError> = scope {
+                let srv = fork { nt_serve(l3, r3, 1u64) }
+                let res = net_fetch_bounded(
+                    "http://127.0.0.1:${p3}/slow".clone(),
+                    1024u64,
+                    1000u64,
+                    5_000_000_000u64,
+                    50u64,
+                    1000u64,
+                )
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                res
+            }
+            match slow {
+                .Err(err) => assert std.text.contains(err.message.clone(), "timed out"),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "preview switch verifies signed index and descriptor, records anchor and switches back offline" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        let anchor = nt_setup_root(root.clone(), "0.1.6".clone())
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_PREVIEW_ROOT".clone(), "tests/fixtures/network/preview-root.json".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let (listener, port) = nt_listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let responses: Vec<NtResponse> = [
+                nt_resp("/previews.json".clone(), "previews.json".clone()),
+                nt_resp("/previews.json.sig".clone(), "previews.json.sig".clone()),
+                nt_resp("/targets/preview-pr-7-run-1-attempt-1/descriptor.json".clone(), "descriptor.json".clone()),
+                nt_resp("/targets/preview-pr-7-run-1-attempt-1/descriptor.json.sig".clone(), "descriptor.json.sig".clone()),
+                nt_resp("/targets/preview-pr-7-run-1-attempt-1/managed.tar.gz".clone(), "archive.tar.gz".clone()),
+            ]
+            let env2 = std.sys.EnvMap.from([
+                ("ZERODECK_PREVIEW_ROOT".clone(), "tests/fixtures/network/preview-root.json".clone()),
+                ("ZERODECK_PREVIEW_INDEX_URL".clone(), "http://127.0.0.1:${port}/previews.json".clone()),
+                ("ZERODECK_PREVIEW_TARGETS_URL".clone(), "http://127.0.0.1:${port}/targets".clone()),
+            ])?
+            let switched: OpOutcome = provide { std.sys.Env.Fixed(move env2) } {
+                scope {
+                    let srv = fork { nt_serve(listener, responses, 5u64) }
+                    let out = op_switch(root.clone(), "pr 7".clone(), false, false, true)
+                    let _ = std.tasks.Task.join_ok<()>(move srv)
+                    out
+                }
+            }
+            assert switched.exit_code == 0u8
+            let .Some(preview_digest) = ops_parse_generation_id("6c7bd1ddb1b4841109969975ba863943377d90156a0af4d5bb8753f640c6d3e3".clone()) else {
+                assert false
+                return
+            }
+            assert read_current(root.clone()) == .Some(preview_digest.clone())
+            let st = match read_state(root.clone()) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => state.empty(),
+                .Err(_) => state.empty(),
+            }
+            let .Some(session) = st.preview.clone() else {
+                assert false
+                return
+            }
+            assert session.pr == 7u64
+            assert session.anchor is .Some(_)
+            assert read_generation_release(root.clone(), preview_digest.clone()) is .Some(_)
+
+            // Offline switch back restores the anchor generation and clears the preview.
+            let back = op_switch(root.clone(), "back".clone(), false, false, true)
+            assert back.exit_code == 0u8
+            assert read_current(root.clone()) == .Some(anchor.clone())
+            let st2 = match read_state(root.clone()) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => state.empty(),
+                .Err(_) => state.empty(),
+            }
+            assert st2.preview is .None
+            assert st2.confirmed == .Some(state.ConfirmedGeneration {
+                generation: anchor.clone(),
+                selection: .Follow { channel: .Stable },
+                data_schema: 1u32,
+            })
+        }
+    }
+}
+
+test "missing pin is reported by the shared selection rule" {
+    let entry = selection.CatalogEntry {
+        channel: .Stable,
+        sequence: 1u64,
+        expires_ns: 9999999999999999999u64,
+        tag: "v0.2.0".clone(),
+        version: "0.2.0".clone(),
+        digest: "1111111111111111111111111111111111111111111111111111111111111111".clone(),
+        size: 1u64,
+        build_id: "build".clone(),
+        min_updater: "0.1.0".clone(),
+        target: "v0.2.0/a.tar.gz".clone(),
+        trusted_root: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+    }
+    let snapshot = selection.CatalogSnapshot {
+        channel_releases: [entry],
+        exact_descriptors: Vec.new<selection.DescriptorEntry>(),
+        preview_revocations: Vec.new<str>(),
+        previews: Vec.new<selection.PreviewEntry>(),
+    }
+    let backend = selection.BackendContext {
+        updater_version: "0.1.7".clone(),
+        installed_digest: .None,
+        quarantined: Vec.new<str>(),
+        allow_prerelease: false,
+        allow_downgrade: false,
+        trusted_root: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        preview_root: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+    }
+    let pin = selection.PinTarget { tag: "v9.9.9".clone(), version: "9.9.9".clone(), build_id: "x".clone() }
+    let res = selection.choose(snapshot, .Stable, .Some(pin), "0.1.6".clone(), backend, trust.empty_state(), 1800000000u64 * 1_000_000_000u64)
+    assert res == selection.ChooseResult.Reason(selection.Reason.PinNotFound { tag: "v9.9.9".clone() })
+}

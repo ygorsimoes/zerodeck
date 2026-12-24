@@ -1,11 +1,11 @@
 /// Tests for controller public status snapshots against Rust-compatible golden fixtures.
 namespace controller
 
-fn st_sha(fill: str) -> GenerationId {
+fn st_sha(fill: str) -> state.GenerationId {
     let text = std.text.repeat(fill.clone(), 64u64)
-    let .Some(id) = parse_generation_id(text) else {
+    let .Some(id) = state.parse_generation_id(text) else {
         assert false
-        return GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+        return state.GenerationId { value: std.text.repeat("0".clone(), 64u64) }
     }
     id
 }
@@ -48,7 +48,7 @@ fn st_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
     }
 }
 
-fn st_write_generation(root: str, id: GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+fn st_write_generation(root: str, id: state.GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
     let gen_dir = generation_dir(root.clone(), id)
     let bin_dir = host.path_join(gen_dir.clone(), "bin")
     let python_dir = host.path_join(gen_dir.clone(), "python/zerodeck_py_host")
@@ -66,14 +66,14 @@ fn st_write_generation(root: str, id: GenerationId, version: str, build_id: str)
     st_write(host.path_join(gen_dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
 }
 
-fn st_full_state() -> UpdateState {
+fn st_full_state() -> state.UpdateState {
     let a = st_sha("a".clone())
     let b = st_sha("b".clone())
     let c = st_sha("c".clone())
     let d = st_sha("d".clone())
     let e = st_sha("e".clone())
-    let st = empty()
-    st.confirmed = .Some(ConfirmedGeneration {
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
         generation: b.clone(),
         selection: .Follow { channel: .Stable },
         data_schema: 1u32,
@@ -83,7 +83,7 @@ fn st_full_state() -> UpdateState {
     st.rollback_data_schema = 1u32
     st.quarantined.push(c.clone())
     st.quarantined.push(d.clone())
-    let pending = runtime_pending(
+    let pending = state.runtime_pending(
         st_uuid("00000000-0000-4000-8000-000000000001".clone()),
         .Some(b.clone()),
         a.clone(),
@@ -92,7 +92,7 @@ fn st_full_state() -> UpdateState {
     pending.was_running = true
     pending.selection = .Follow { channel: .Stable }
     st.pending = .Some(pending)
-    st.preview = .Some(PreviewSession {
+    st.preview = .Some(state.PreviewSession {
         schema: 1u32,
         pr: 42u64,
         tested_sha: std.text.repeat("1".clone(), 40u64),
@@ -101,7 +101,7 @@ fn st_full_state() -> UpdateState {
         build_id: "build-preview".clone(),
         digest: e.clone(),
         assets: .None,
-        anchor: .Some(ConfirmedGeneration {
+        anchor: .Some(state.ConfirmedGeneration {
             generation: b.clone(),
             selection: .Follow { channel: .Stable },
             data_schema: 1u32,
@@ -116,12 +116,12 @@ fn st_full_state() -> UpdateState {
 }
 
 test "public status empty fixture matches Rust bytes and sidecar modes" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-empty")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
         std.sys.Clock.Test.advance(std.time.seconds(1i64))
-        let st = empty()
+        let st = state.empty()
         assert write_state(root.clone(), st.clone()) is .Ok(())
         let sidecar_path = public_status_path(root.clone())
         let sidecar = std.sys.Fs.read_text(sidecar_path.clone())?
@@ -137,7 +137,7 @@ test "public status empty fixture matches Rust bytes and sidecar modes" {
 }
 
 test "public status full fixture matches Rust bytes field by field" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -188,7 +188,7 @@ test "public status full fixture matches Rust bytes field by field" {
 }
 
 test "public status pinned fixture reports pinned selection and failed check" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-pinned")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -201,10 +201,10 @@ test "public status pinned fixture reports pinned selection and failed check" {
             "{\"schema\":1,\"checked_at\":1700000200,\"channel\":\"testing\",\"outcome\":\"failed\",\"available\":null,\"valid_until\":null,\"failure\":\"unreachable\"}",
             0o600u32,
         )
-        let st = empty()
-        st.confirmed = .Some(ConfirmedGeneration {
+        let st = state.empty()
+        st.confirmed = .Some(state.ConfirmedGeneration {
             generation: a.clone(),
-            selection: .Pinned { identity: ReleaseIdentity { version: "0.1.8".clone(), build_id: "build-pin".clone() } },
+            selection: .Pinned { identity: state.ReleaseIdentity { version: "0.1.8".clone(), build_id: "build-pin".clone() } },
             data_schema: 1u32,
         })
         st.rollback_target = .Some(b.clone())
@@ -238,7 +238,7 @@ test "public status pinned fixture reports pinned selection and failed check" {
 }
 
 test "status falls back to public snapshot and unavailable JSON with exit 0" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-cli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -249,8 +249,8 @@ test "status falls back to public snapshot and unavailable JSON with exit 0" {
         let b = st_sha("b".clone())
         st_write_generation(root.clone(), b.clone(), "0.1.7".clone(), "build-public".clone())
         st_write(current_path(root.clone()), "${b.as_str()}\n", 0o600u32)
-        let st = empty()
-        st.confirmed = .Some(ConfirmedGeneration {
+        let st = state.empty()
+        st.confirmed = .Some(state.ConfirmedGeneration {
             generation: b.clone(),
             selection: .Unknown,
             data_schema: 1u32,

@@ -10,7 +10,7 @@ fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
 }
 
 test "help and version print the public contract" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
         let help = run_cli(["--help".clone()])
         assert help.exit_code == 0u8
         assert std.text.contains(help.stdout.clone(), "Usage: zerodeckctl")
@@ -30,7 +30,7 @@ test "help and version print the public contract" {
 }
 
 test "CLI rejects unsupported and malformed invocations with usage or runtime codes" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-flags")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -110,7 +110,7 @@ test "CLI rejects unsupported and malformed invocations with usage or runtime co
 }
 
 test "status --json emits the controller document and human summary" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-status")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -120,18 +120,18 @@ test "status --json emits the controller document and human summary" {
         }
         let sha_text = std.text.repeat("a".clone(), 64u64)
         mt_write(current_path(root.clone()), "${sha_text}\n", 0o600u32)
-        let st = empty()
-        let .Some(id) = parse_generation_id(sha_text.clone()) else {
+        let st = state.empty()
+        let .Some(id) = state.parse_generation_id(sha_text.clone()) else {
             assert false
             return
         }
-        st.confirmed = .Some(ConfirmedGeneration {
+        st.confirmed = .Some(state.ConfirmedGeneration {
             generation: id.clone(),
             selection: .Follow { channel: .Stable },
             data_schema: 1u32,
         })
         st.last_result = .Some("upgraded to 0.1.7".clone())
-        let bytes = to_bytes(st)
+        let bytes = state.to_bytes(st)
         mt_write(state_path(root.clone()), "", 0o600u32)
         let raw = match (try std.bytes.to_str(bytes.view_of())) {
             .Ok(t) => t,
@@ -153,7 +153,7 @@ test "status --json emits the controller document and human summary" {
 }
 
 test "JSON flag after subcommand is accepted by every operation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-json")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()

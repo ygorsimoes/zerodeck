@@ -1,12 +1,12 @@
 # ZeroDeck containers. Prefer the `just` recipes over calling these directly (`just --list`).
 #
 #   zerodeckd  hardened runtime image, as shipped        just up / just down / just logs / just smoke
-#   dev        pinned toolchain, checkout bind-mounted   just check / just shell / just fmt ...
+#   dev        pinned Blood toolchain, checkout mounted  just check / just shell / just fmt ...
 #   daemon     zerodeckd built and run from source       just dev
-#   fuzz       dev + nightly + cargo-fuzz                just fuzz <target>
+#   fuzz       dev image for seeded Blood fuzz campaigns just fuzz <package> <seconds>
 #   privileged-test  dev as root (the only root container)  just test-privileged
 #
-# Optional host variables (also read from a `.env` file): ZERODECK_PORT (default 1337), RUST_LOG.
+# Optional host variables (also read from a `.env` file): ZERODECK_PORT (default 1337), ZERODECK_LOG.
 name: zerodeck
 
 x-dev: &dev
@@ -30,11 +30,10 @@ x-dev: &dev
   volumes:
     - .:/workspace
     # Build outputs and dependencies live in volumes, never in the host checkout: the host's own
-    # `target/` and `node_modules/` (e.g. macOS binaries) must not leak into the Linux container.
-    # CI points the first three at host directories it caches between runs.
-    - ${ZERODECK_CARGO_TARGET:-cargo-target}:/workspace/target
-    - ${ZERODECK_CARGO_HOME:-cargo-home}:/home/dev/.cargo
-    - ${ZERODECK_FUZZ_TARGET:-fuzz-target}:/workspace/fuzz/target
+    # `.blood/` and `node_modules/` (e.g. macOS binaries) must not leak into the Linux container.
+    # CI points these at host directories it caches between runs.
+    - ${ZERODECK_BLOOD_WORKSPACE_CACHE:-blood-build}:/workspace/.blood
+    - ${ZERODECK_BLOOD_CACHE:-blood-cache}:/home/dev/.cache/blood
     - node-modules:/workspace/node_modules
     - frontend-node-modules:/workspace/frontend/node_modules
     - website-node-modules:/workspace/website/node_modules
@@ -42,8 +41,6 @@ x-dev: &dev
   environment:
     # Passed through only when set on the host (CI sets them).
     - CI
-    - CARGO_INCREMENTAL
-    - RUST_BACKTRACE=${RUST_BACKTRACE:-1}
     # Packaged qualification tests: set both to container-visible archive paths.
     - ZERODECK_LIFECYCLE_MANUAL
     - ZERODECK_LIFECYCLE_MANAGED
@@ -87,7 +84,7 @@ services:
       PRIVILEGED_PATH: /homebrew
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: "1337"
-      RUST_LOG: ${RUST_LOG:-info}
+      ZERODECK_LOG: ${ZERODECK_LOG:-info}
     ports:
       - "127.0.0.1:${ZERODECK_PORT:-1337}:1337"
     restart: unless-stopped
@@ -97,13 +94,13 @@ services:
 
   daemon:
     <<: *dev
-    command: ["cargo", "run", "--bin", "zerodeckd"]
+    command: ["blood", "run", "daemon.main"]
     environment:
-      - RUST_BACKTRACE=${RUST_BACKTRACE:-1}
-      - RUST_LOG=${RUST_LOG:-info}
+      - ZERODECK_LOG=${ZERODECK_LOG:-info}
       - UNPRIVILEGED_PATH=/workspace/.dev-homebrew
       - PRIVILEGED_PATH=/workspace/.dev-homebrew
       - PYTHONPATH=/workspace/hosts/python
+      - ZERODECK_FRONTEND_DIR=/workspace/frontend/dist
       - SERVER_HOST=0.0.0.0
       - ZERODECK_ALLOW_NON_LOOPBACK=1
       - SERVER_PORT=1337
@@ -121,33 +118,30 @@ services:
     image: zerodeck-fuzz:local
     profiles: ["fuzz"]
 
-  # Root-only tests (`privileged_*`): the daemon runs as root and drops workers to the `dev` user.
-  # The only root container; it keeps just the capabilities the privilege drop needs.
+  # Root-only tests (`drop_privs`, privileged host transactions): the only root container; it
+  # keeps just the capabilities the privilege drop needs.
   privileged-test:
     <<: *dev
     profiles: ["privileged"]
     user: root
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID, CHOWN, KILL, DAC_OVERRIDE, FOWNER]
-    volumes:  # separate target/cargo-home: root-owned build files must not land in the dev volumes
+    volumes:  # separate build/cache volumes: root-owned build files must not land in the dev volumes
       - .:/workspace
-      - ${ZERODECK_PRIV_TARGET:-privileged-target}:/workspace/target
-      - ${ZERODECK_PRIV_CARGO_HOME:-privileged-cargo-home}:/home/dev/.cargo
+      - ${ZERODECK_PRIV_BLOOD_WORKSPACE_CACHE:-privileged-blood-build}:/workspace/.blood
+      - ${ZERODECK_PRIV_BLOOD_CACHE:-privileged-blood-cache}:/home/dev/.cache/blood
     environment:
       - CI
-      - CARGO_INCREMENTAL
       - ZERODECK_TEST_HOST_USER=dev
-      - RUST_BACKTRACE=1
       # No `__pycache__`: root-owned bytecode would land in the bind-mounted checkout.
       - PYTHONDONTWRITEBYTECODE=1
 
 volumes:
-  cargo-target:
-  cargo-home:
-  fuzz-target:
+  blood-build:
+  blood-cache:
   node-modules:
   frontend-node-modules:
   website-node-modules:
   pnpm-store:
-  privileged-target:
-  privileged-cargo-home:
+  privileged-blood-build:
+  privileged-blood-cache:

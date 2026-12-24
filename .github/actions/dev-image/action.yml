@@ -1,16 +1,16 @@
 name: Dev image
 description: >-
-  Builds a ZeroDeck toolchain image (`tools/blood/Dockerfile` or the legacy dev/fuzz stage) into
-  the local Docker daemon with the GitHub Actions layer cache, installs `just`, and restores the
-  build caches the compose `dev` service mounts, so a job can run `just <recipe>` exactly as a
-  developer would.
+  Builds the ZeroDeck toolchain image (`Dockerfile`, target `dev` or `fuzz`) into the local Docker
+  daemon with the GitHub Actions layer cache, installs `just`, and restores the Blood and pnpm
+  caches the compose `dev` service mounts, so a job can run `just <recipe>` exactly as a developer
+  would.
 
 inputs:
   target:
     description: Dockerfile stage to build (`dev` or `fuzz`).
     default: dev
-  cargo-cache:
-    description: Cache key suffix for the managed build caches; empty disables caching.
+  blood-cache:
+    description: Cache key suffix for the managed Blood/pnpm caches; empty disables the restore step.
     default: ""
 
 runs:
@@ -29,27 +29,24 @@ runs:
         # otherwise create them as root and the unprivileged dev user could not write. The action
         # owns the paths so callers do not need to know how compose organizes the managed caches.
         set -euo pipefail
-        cargo_home="${GITHUB_WORKSPACE}/.ci-cache/cargo-home"
-        cargo_target="${GITHUB_WORKSPACE}/.ci-cache/target"
-        fuzz_target="${GITHUB_WORKSPACE}/.ci-cache/fuzz-target"
+        blood_cache="${GITHUB_WORKSPACE}/.ci-cache/blood-cache"
+        blood_build="${GITHUB_WORKSPACE}/.ci-cache/blood-build"
         pnpm_store="${GITHUB_WORKSPACE}/.ci-cache/pnpm-store"
-        mkdir -p "${cargo_home}" "${cargo_target}" "${fuzz_target}" "${pnpm_store}"
-        for directory in "${cargo_home}" "${cargo_target}" "${fuzz_target}" "${pnpm_store}"; do
+        mkdir -p "${blood_cache}" "${blood_build}" "${pnpm_store}"
+        for directory in "${blood_cache}" "${blood_build}" "${pnpm_store}"; do
           [[ -d "${directory}" && -w "${directory}" ]] || {
             echo "dev-image: cache directory is not writable: ${directory}" >&2
             exit 1
           }
         done
         {
-          echo "ZERODECK_CARGO_HOME=${cargo_home}"
-          echo "ZERODECK_CARGO_TARGET=${cargo_target}"
-          echo "ZERODECK_FUZZ_TARGET=${fuzz_target}"
+          echo "ZERODECK_BLOOD_CACHE=${blood_cache}"
+          echo "ZERODECK_BLOOD_WORKSPACE_CACHE=${blood_build}"
           echo "ZERODECK_PNPM_STORE=${pnpm_store}"
         } >>"${GITHUB_ENV}"
         {
-          echo "cargo_home=${cargo_home}"
-          echo "cargo_target=${cargo_target}"
-          echo "fuzz_target=${fuzz_target}"
+          echo "blood_cache=${blood_cache}"
+          echo "blood_build=${blood_build}"
           echo "pnpm_store=${pnpm_store}"
           echo "uid=$(id -u)"
           echo "gid=$(id -g)"
@@ -72,16 +69,15 @@ runs:
         echo "EOF" >> "${GITHUB_OUTPUT}"
 
     - name: Restore build caches
-      if: inputs.cargo-cache != ''
+      if: inputs.blood-cache != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          ${{ steps.prep.outputs.cargo_home }}
-          ${{ steps.prep.outputs.cargo_target }}
-          ${{ steps.prep.outputs.fuzz_target }}
-        key: cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}
+          ${{ steps.prep.outputs.blood_cache }}
+          ${{ steps.prep.outputs.blood_build }}
+        key: blood-${{ inputs.blood-cache }}-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood', 'Dockerfile', 'tools/blood/Dockerfile') }}
         restore-keys: |
-          cargo-${{ inputs.cargo-cache }}-${{ runner.arch }}-
+          blood-${{ inputs.blood-cache }}-${{ runner.arch }}-
 
     - name: Restore pnpm store
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

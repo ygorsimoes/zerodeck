@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1
 
 # Stages:
-#   toolchain / dev   pinned build + lint + test environment used by `just` and CI (default workflow)
-#   fuzz              dev + nightly Rust + cargo-fuzz
-#   frontend-builder, chef, planner, rust-builder
-#                     release build of the frontend bundle and `zerodeckd`
+#   blood             pinned Blood 0.0.22 + Clang/lld 18 toolchain (Ubuntu 24.04)
+#   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
+#   fuzz              dev image for seeded Blood fuzz campaigns
+#   frontend-builder, browser-harness-builder, blood-builder
+#                     release build of the frontend bundle and the Blood binaries
 #   runtime           the hardened image that ships (`docker compose up`, ghcr.io)
 #
-# Rust builds happen on Debian bookworm on purpose: a binary linked against bookworm's older glibc
-# runs on the newer glibc that SteamOS ships, while the reverse is not true.
+# Blood binaries are built on Ubuntu 24.04 (glibc 2.39) with Clang 18 and keep a GLIBC 2.34
+# symbol floor, so they run on the newer glibc shipped by SteamOS and on this runtime image.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0
@@ -17,14 +18,63 @@ FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
-FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS toolchain
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS blood
+ARG BLOOD_VERSION=0.0.22
+ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        binutils \
+        ca-certificates \
+        clang \
+        curl \
+        git \
+        libc6-dev \
+        lld \
+    && rm -rf /var/lib/apt/lists/*
+
+# Download and install Blood 0.0.22 with fail-closed SHA-256 verification.
+RUN arch="$(dpkg --print-architecture)" \
+    && case "${arch}" in \
+        amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
+        *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch}" >&2; exit 1 ;; \
+    esac \
+    && tmp="$(mktemp -d)" \
+    && trap 'rm -rf "${tmp}"' EXIT \
+    && tarball="blood-${BLOOD_VERSION}-linux-${blood_arch}.tar.gz" \
+    && curl -fsSL -o "${tmp}/${tarball}" \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${tarball}" \
+    && echo "${blood_sha}  ${tmp}/${tarball}" | sha256sum -c - \
+    && mkdir -p "${tmp}/extract" /opt/blood/bin \
+    && tar -xzf "${tmp}/${tarball}" -C "${tmp}/extract" \
+    && blood_bin="$(find "${tmp}/extract" -maxdepth 3 -type f -name blood | head -n 1)" \
+    && test -n "${blood_bin}" \
+    && src_root="$(dirname "${blood_bin}")" \
+    && if [ "$(basename "${src_root}")" = "bin" ]; then src_root="$(dirname "${src_root}")"; fi \
+    && install -m 0755 "${blood_bin}" /opt/blood/bin/blood \
+    && test -d "${src_root}/std-store" \
+    && cp -a "${src_root}/std-store" /opt/blood/std-store \
+    && if [ -f "${src_root}/LICENSE" ]; then install -m 0644 "${src_root}/LICENSE" /opt/blood/LICENSE; fi \
+    && if [ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" /opt/blood/THIRD-PARTY-NOTICES.md; fi \
+    && chmod -R a+rX /opt/blood \
+    && BLOOD_STD_STORE=/opt/blood/std-store /opt/blood/bin/blood --version \
+    && clang --version | sed -n '1p' \
+    && ld.lld --version | sed -n '1p'
+
+RUN printf '%s\n' \
+        'export BLOOD_STD_STORE=/opt/blood/std-store' \
+        'case ":${PATH}:" in' \
+        '  *:/opt/blood/bin:*) ;;' \
+        '  *) export PATH="/opt/blood/bin:${PATH}" ;;' \
+        'esac' \
+        > /etc/profile.d/blood.sh \
+    && chmod 0644 /etc/profile.d/blood.sh
+
+ENV PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    BLOOD_STD_STORE=/opt/blood/std-store
+
+FROM blood AS toolchain
 ARG TARGETARCH
-ARG CARGO_DENY_VERSION=0.22.1
-ARG CARGO_DENY_SHA256_AMD64=13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
-ARG CARGO_DENY_SHA256_ARM64=0bac0838a1653ce693e4602b8634d15ca179edd2198e438af9c35ab1c551d509
-ARG CARGO_LLVM_COV_VERSION=0.9.2
-ARG CARGO_LLVM_COV_SHA256_AMD64=8d863ab2df1fb53d4f41052b3fa4627ac003d00c46a6388ce037d17472c504ef
-ARG CARGO_LLVM_COV_SHA256_ARM64=dab1bfd1f25f7fcd3d6fc6abf9d71b40217a7a103e1da88c1a23111960aa4a40
 ARG JUST_VERSION=1.59.0
 ARG JUST_SHA256_AMD64=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
 ARG JUST_SHA256_ARM64=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d
@@ -41,16 +91,10 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
-        ca-certificates \
-        cmake \
-        curl \
-        git \
-        pkg-config \
         python3 \
         python3-venv \
         xz-utils \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup component add rustfmt clippy llvm-tools-preview
+    && rm -rf /var/lib/apt/lists/*
 
 # Node.js + npm from the official image (same major as the frontend build), then pnpm and pyright.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -65,27 +109,17 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_DOWNLOADS=never \
     uv tool install "ruff==${RUFF_VERSION}"
 
-# Prebuilt cargo-deny, cargo-llvm-cov, just and git-cliff, verified against SHA-256 digests
-# pinned in this file (fail closed).
+# Prebuilt just, git-cliff and gh, verified against SHA-256 digests pinned in this file (fail closed).
 RUN case "${TARGETARCH:-amd64}" in \
-        amd64) triple="x86_64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_AMD64}"; just_sha="${JUST_SHA256_AMD64}"; cov_sha="${CARGO_LLVM_COV_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}"; gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
-        arm64) triple="aarch64-unknown-linux-musl"; deny_sha="${CARGO_DENY_SHA256_ARM64}"; just_sha="${JUST_SHA256_ARM64}"; cov_sha="${CARGO_LLVM_COV_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}"; gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
+        amd64) triple="x86_64-unknown-linux-musl"; just_sha="${JUST_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}"; gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
+        arm64) triple="aarch64-unknown-linux-musl"; just_sha="${JUST_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}"; gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
-    && deny="cargo-deny-${CARGO_DENY_VERSION}-${triple}" \
-    && curl -fsSL -o "${tmp}/deny.tar.gz" \
-        "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${deny}.tar.gz" \
-    && echo "${deny_sha}  ${tmp}/deny.tar.gz" | sha256sum -c - \
-    && tar -xzf "${tmp}/deny.tar.gz" -C /usr/local/bin --strip-components=1 "${deny}/cargo-deny" \
     && curl -fsSL -o "${tmp}/just.tar.gz" \
         "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${triple}.tar.gz" \
     && echo "${just_sha}  ${tmp}/just.tar.gz" | sha256sum -c - \
     && tar -xzf "${tmp}/just.tar.gz" -C /usr/local/bin just \
-    && curl -fsSL -o "${tmp}/llvm-cov.tar.gz" \
-        "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-${triple}.tar.gz" \
-    && echo "${cov_sha}  ${tmp}/llvm-cov.tar.gz" | sha256sum -c - \
-    && tar -xzf "${tmp}/llvm-cov.tar.gz" -C /usr/local/bin cargo-llvm-cov \
     && curl -fsSL -o "${tmp}/git-cliff.tar.gz" \
         "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-${triple/unknown-linux-musl/unknown-linux-gnu}.tar.gz" \
     && echo "${cliff_sha}  ${tmp}/git-cliff.tar.gz" | sha256sum -c - \
@@ -97,7 +131,7 @@ RUN case "${TARGETARCH:-amd64}" in \
     && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
         "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
     && rm -rf "${tmp}" \
-    && cargo deny --version && cargo llvm-cov --version && just --version && git-cliff --version \
+    && just --version && git-cliff --version \
     && gh --version && ruff --version && pyright --version && pnpm --version
 
 # Day-to-day development image: `just <recipe>` runs here (see compose.yaml `dev`). The user takes
@@ -109,29 +143,26 @@ ARG PLAYWRIGHT_VERSION=1.66.0
 RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
     && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright
-RUN groupadd --non-unique --gid "${DEV_GID}" dev \
-    && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev \
-    && mkdir -p /workspace/target /workspace/node_modules /workspace/frontend/node_modules \
-        /workspace/website/node_modules /workspace/fuzz/target /home/dev/.cargo /home/dev/.local/share/pnpm \
+RUN if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${DEV_UID}" ]; then \
+        usermod -l dev -d /home/dev -m ubuntu && groupmod -n dev ubuntu; \
+    else \
+        groupadd --non-unique --gid "${DEV_GID}" dev \
+        && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev; \
+    fi \
+    && mkdir -p /workspace/.blood /workspace/node_modules /workspace/frontend/node_modules \
+        /workspace/website/node_modules /home/dev/.cache/blood /home/dev/.local/share/pnpm \
     && chown -R dev:dev /workspace /home/dev
-ENV CARGO_HOME=/home/dev/.cargo \
-    PATH=/home/dev/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+ENV HOME=/home/dev \
+    PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    BLOOD_STD_STORE=/opt/blood/std-store \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    CARGO_TERM_COLOR=always \
     ZERODECK_IN_CONTAINER=1
 USER dev
 WORKDIR /workspace
 CMD ["bash"]
 
-# Fuzzing image: libFuzzer needs a nightly compiler, kept out of the everyday `dev` image.
+# Fuzzing image: seeded Blood VM fuzz campaigns run in the same dev image (`blood test --fuzz`).
 FROM dev AS fuzz
-ARG CARGO_FUZZ_VERSION=0.13.2
-USER root
-RUN CARGO_HOME=/usr/local/cargo rustup toolchain install nightly --profile minimal \
-    && CARGO_HOME=/tmp/cargo-install cargo install --locked --root /usr/local \
-        "cargo-fuzz@${CARGO_FUZZ_VERSION}" \
-    && rm -rf /tmp/cargo-install
-USER dev
 
 FROM node AS frontend-source
 ARG PNPM_VERSION
@@ -153,77 +184,46 @@ RUN pnpm --dir frontend build:e2e
 FROM scratch AS browser-harness
 COPY --from=browser-harness-builder /app/frontend/dist-e2e/harness.js /app/frontend/e2e/e2e.html /
 
-FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
-ARG TARGETARCH
-ARG CARGO_CHEF_VERSION=0.1.78
-ARG CARGO_CHEF_SHA256_AMD64=aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d
-ARG CARGO_CHEF_SHA256_ARM64=cd59b90fce5fa84c4189648fec33404ec5491791eebdb812df5e7fca8336408d
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+FROM blood AS blood-builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        cmake \
-        curl \
-        pkg-config \
-        xz-utils \
-    && rm -rf /var/lib/apt/lists/* \
-    && case "${TARGETARCH:-amd64}" in \
-        amd64) CHEF_TARGET="x86_64-unknown-linux-musl"; CHEF_SHA="${CARGO_CHEF_SHA256_AMD64}" ;; \
-        arm64) CHEF_TARGET="aarch64-unknown-linux-musl"; CHEF_SHA="${CARGO_CHEF_SHA256_ARM64}" ;; \
-        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-       esac \
-    && CHEF_ARCHIVE="cargo-chef-${CHEF_TARGET}.tar.xz" \
-    && CHEF_URL="https://github.com/LukeMathWalker/cargo-chef/releases/download/v${CARGO_CHEF_VERSION}" \
-    && curl -fsSL "${CHEF_URL}/${CHEF_ARCHIVE}" -o "/tmp/${CHEF_ARCHIVE}" \
-    && echo "${CHEF_SHA}  /tmp/${CHEF_ARCHIVE}" | sha256sum -c - \
-    && tar --strip-components=1 -xJf "/tmp/${CHEF_ARCHIVE}" \
-        -C /usr/local/cargo/bin "${CHEF_ARCHIVE%.tar.xz}/cargo-chef" \
-    && rm -f "/tmp/${CHEF_ARCHIVE}"
+COPY workspace.blood package.lock VERSION ./
+COPY apps/ apps/
+COPY packages/ packages/
+COPY tools/ tools/
+COPY contracts/ contracts/
+RUN --mount=type=cache,target=/root/.cache/blood \
+    blood pkg fetch
+RUN --mount=type=cache,target=/root/.cache/blood \
+    mkdir -p /app/out \
+    && blood build --release daemon.main -o /app/out/zerodeckd \
+    && blood build --release zerodeck_cli.main -o /app/out/zerodeck \
+    && blood build --release controller.main -o /app/out/zerodeckctl \
+    && blood build --release installer.main -o /app/out/zerodeck-install \
+    && blood build --release recover.main -o /app/out/zerodeck-recover
 
-FROM chef AS planner
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM chef AS rust-builder
-COPY --from=planner /app/recipe.json recipe.json
-# Dependencies are cooked before the build identity is declared, so a new ZERODECK_BUILD_ID on every
-# CI run does not invalidate the dependency layer (cargo rebuilds only the crates that embed it).
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo chef cook --locked --release --recipe-path recipe.json
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+# x-zerodeck-start-version
+ARG VERSION=0.1.7
+# x-zerodeck-end
 # The build identity is compiled into `zerodeckd` and recorded in the managed generation's
 # `release.json`; the daemon refuses a generation whose manifest does not match. Local builds may
 # omit it (the binary then embeds `dev`); release builds must pass an explicit value and set
 # ZERODECK_REQUIRE_BUILD_ID=1 so an unset/placeholder identity can never be published.
 ARG ZERODECK_BUILD_ID=dev
 ARG ZERODECK_REQUIRE_BUILD_ID=0
-# hadolint does not follow SHELL across stages; the check below uses bash syntax.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN test -n "${ZERODECK_BUILD_ID}" \
-    && if [[ "${ZERODECK_REQUIRE_BUILD_ID}" == "1" && "${ZERODECK_BUILD_ID}" == "dev" ]]; then \
-        echo "error: release builds must set ZERODECK_BUILD_ID to a unique value" >&2; \
-        exit 1; \
-    fi
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
-    cargo build --locked --release --bin zerodeckd --bin zerodeckctl --bin zerodeck-install --bin zerodeck-recover --bin zerodeck
-
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
-# x-zerodeck-start-version
-ARG VERSION=0.1.7
-# x-zerodeck-end
 LABEL org.opencontainers.image.title="ZeroDeck" \
       org.opencontainers.image.description="Performance-first, security-hardened Steam Deck plugin loader daemon" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/ygorsimoes/zerodeck"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN test -n "${ZERODECK_BUILD_ID}" \
+    && if [[ "${ZERODECK_REQUIRE_BUILD_ID}" == "1" && "${ZERODECK_BUILD_ID}" == "dev" ]]; then \
+        echo "error: release builds must set ZERODECK_BUILD_ID to a unique value" >&2; \
+        exit 1; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         python3 \
     && rm -rf /var/lib/apt/lists/* \
@@ -233,11 +233,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         /opt/zerodeck/python /opt/zerodeck/frontend \
     && chown -R zerodeck:zerodeck /homebrew /run/zerodeck /opt/zerodeck
 
-COPY --from=rust-builder /app/target/release/zerodeckd /usr/local/bin/zerodeckd
-COPY --from=rust-builder /app/target/release/zerodeckctl /usr/local/lib/zerodeck/bin/zerodeckctl
-COPY --from=rust-builder /app/target/release/zerodeck /usr/local/bin/zerodeck
-COPY --from=rust-builder /app/target/release/zerodeck-install /usr/local/lib/zerodeck/bin/zerodeck-install
-COPY --from=rust-builder /app/target/release/zerodeck-recover /usr/local/lib/zerodeck/bin/zerodeck-recover
+COPY --from=blood-builder /app/out/zerodeckd /usr/local/bin/zerodeckd
+COPY --from=blood-builder /app/out/zerodeckctl /usr/local/lib/zerodeck/bin/zerodeckctl
+COPY --from=blood-builder /app/out/zerodeck /usr/local/bin/zerodeck
+COPY --from=blood-builder /app/out/zerodeck-install /usr/local/lib/zerodeck/bin/zerodeck-install
+COPY --from=blood-builder /app/out/zerodeck-recover /usr/local/lib/zerodeck/bin/zerodeck-recover
 COPY hosts/python/zerodeck_py_host /opt/zerodeck/python/zerodeck_py_host
 COPY --from=frontend-builder /app/frontend/dist /opt/zerodeck/frontend
 
@@ -245,10 +245,12 @@ ENV HOME=/home/zerodeck \
     UNPRIVILEGED_PATH=/homebrew \
     PRIVILEGED_PATH=/homebrew \
     PYTHONPATH=/opt/zerodeck/python \
+    ZERODECK_FRONTEND_DIR=/opt/zerodeck/frontend \
+    ZERODECK_VERSION=${VERSION} \
+    ZERODECK_BUILD_ID=${ZERODECK_BUILD_ID} \
     SERVER_HOST=0.0.0.0 \
     ZERODECK_ALLOW_NON_LOOPBACK=1 \
-    SERVER_PORT=1337 \
-    RUST_LOG=info
+    SERVER_PORT=1337
 
 USER zerodeck
 WORKDIR /homebrew

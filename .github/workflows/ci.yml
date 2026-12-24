@@ -1,9 +1,10 @@
 name: CI
 
-# Every job runs the same `just` recipe a developer runs locally, inside the same pinned Blood
-# toolchain image (`tools/blood/Dockerfile`, built by .github/actions/dev-image). Branch protection
-# keeps the existing `rust`, `deny`, `python`, `frontend` and `docker` check ids stable, with the
-# `rust` job running the Blood verification.
+# Every job runs the same `just` recipe a developer runs locally. Blood verification runs inside
+# the pinned `tools/blood/Dockerfile` image (`zerodeck-blood-dev:0.0.22`); the remaining jobs use
+# the `dev` image built by .github/actions/dev-image. The old Rust-only jobs (rust, deny, coverage,
+# fuzz) are replaced by the single required `blood` job; release/qualification workflows migrate in
+# the follow-up release-tooling block.
 
 on:
   push:
@@ -30,45 +31,30 @@ defaults:
   run:
     shell: bash
 
-env:
-  CARGO_INCREMENTAL: "0"
-
 jobs:
-  rust:
-    name: rust
+  blood:
+    name: blood
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          cargo-cache: rust
-      - name: Blood check, lint and native tests
-        run: just check-rust
-
-  deny:
-    name: deny
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          persist-credentials: false
-      - uses: ./.github/actions/dev-image
-      - name: Verify the dev-image cache contract
-        run: |
-          set -euo pipefail
-          for directory in \
-            "${ZERODECK_CARGO_HOME}" \
-            "${ZERODECK_CARGO_TARGET}" \
-            "${ZERODECK_FUZZ_TARGET}"; do
-            test -d "${directory}"
-            test -w "${directory}"
-          done
-      - name: Package graph, license and source policy
-        run: just deny
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+      - name: Blood check, graph, version, tests, 7 app builds and 44 TS parity
+        run: just check-blood
 
   python-tests:
     name: python-tests (${{ matrix.python-version }})
@@ -111,7 +97,7 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: ruff, pyright (strict), unittest
         run: just check-python
-      - name: Release scripts (publish, channel signing, installer, qualification)
+      - name: Release tooling and script checks
         run: just check-release
 
   frontend:
@@ -258,8 +244,8 @@ jobs:
           export ZERODECK_LIFECYCLE_TAG="v${version}"
           just test-qualification
 
-  # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
-  # `privileged-test` container (not a required check).
+  # Root-only tests (`drop_privs`, privileged host transactions) in the compose `privileged-test`
+  # container (not a required check).
   privileged:
     name: privileged
     runs-on: ubuntu-latest
@@ -271,46 +257,3 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: Root-only tests
         run: just test-privileged
-
-  # Line coverage (not a required check; Blood 0.0.22 has no line-coverage tool, so this job
-  # remains legacy-only until removed). Download the `coverage` artifact to browse the HTML
-  # report or feed lcov.info to an editor; nothing is sent to a third-party service.
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/dev-image
-        with:
-          cargo-cache: coverage
-      - name: Line coverage report (HTML + lcov)
-        run: just coverage
-      - name: Upload coverage report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: coverage
-          if-no-files-found: error
-          retention-days: 14
-
-  # Smoke-fuzzes every target for 30s (not a required check). Run longer locally with
-  # `blood test --fuzz <seconds> <package>`.
-  fuzz:
-    name: fuzz
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/dev-image
-        with:
-          target: fuzz
-          cargo-cache: fuzz
-      - name: Fuzz each target for 30 seconds
-        run: just fuzz-all 30

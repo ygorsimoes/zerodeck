@@ -1,0 +1,239 @@
+/// Tests for `version.blood`, `tag.blood`, and `assets.blood`.
+///
+/// Ports `crates/zerodeck-release/src/{versions,tag,assets}.rs` unit tests and
+/// `crates/zerodeck-release/tests/beta_version.rs`, plus `VERSION` single-source-of-truth
+/// cross-checking, divergence refusal, invalid-marker aborts, and reserved-beta rules.
+namespace release
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = parent_dir(path)
+    if dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => std.test.fail_msg("mkdir ${dir}: ${e.kind}"),
+        }
+    }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.test.fail_msg("read ${path}: ${kind}")
+            ""
+        }
+        std.Malformed { .. } => {
+            std.test.fail_msg("utf8 ${path}")
+            ""
+        }
+    }
+}
+
+priv fn sample_cargo_toml(version: str) -> str {
+    "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"${version}\" # x-zerodeck-version\nedition = \"2024\"\n\n[workspace.dependencies]\n# x-zerodeck-start-version\nzerodeck-protocol = { version = \"${version}\", path = \"crates/zerodeck-protocol\" }\nzerodeck-platform = { version = \"${version}\", path = \"crates/zerodeck-platform\" }\n# x-zerodeck-end\n"
+}
+
+priv fn sample_pyproject(py_ver: str) -> str {
+    "[project]\nname = \"zerodeck-py-host\"\nversion = \"${py_ver}\"\n"
+}
+
+priv fn sample_package_json(version: str) -> str {
+    "{\n  \"name\": \"@zerodeck/frontend\",\n  \"version\": \"${version}\",\n  \"private\": true\n}\n"
+}
+
+priv fn sample_dockerfile(version: str) -> str {
+    "FROM rust:1.100.0\nARG VERSION=${version}\nLABEL version=\"${version}\"\n"
+}
+
+priv fn sample_lockfile(version: str) -> str {
+    "[[package]]\nname = \"serde\"\nversion = \"1.0.229\"\n\n[[package]]\nname = \"zerodeck-protocol\"\nversion = \"${version}\"\n\n[[package]]\nname = \"zerodeck-platform\"\nversion = \"${version}\"\n"
+}
+
+priv fn seed_fixture(root: str, version: str, with_version_file: bool) needs { std.sys.Fs, std.test.Asserts } {
+    if with_version_file {
+        write_file("${root}/VERSION", "${version}\n")
+    }
+    write_file("${root}/Cargo.toml", sample_cargo_toml(version))
+    write_file("${root}/Dockerfile", sample_dockerfile(version))
+    write_file("${root}/hosts/python/pyproject.toml", sample_pyproject(python_version(version)))
+    write_file("${root}/frontend/package.json", sample_package_json(version))
+    write_file("${root}/crates/zerodeck-protocol/Cargo.toml", "[package]\nname = \"zerodeck-protocol\"\nversion.workspace = true\n")
+    write_file("${root}/crates/zerodeck-platform/Cargo.toml", "[package]\nname = \"zerodeck-platform\"\nversion.workspace = true\n")
+    write_file("${root}/Cargo.lock", sample_lockfile(version))
+    write_file("${root}/fuzz/Cargo.lock", sample_lockfile(version))
+}
+
+test "pep440 labels are stable" {
+    assert python_version("0.1.8-beta.1") == "0.1.8b1"
+    assert python_version("0.1.8-alpha.3") == "0.1.8a3"
+    assert python_version("0.1.8-rc.2") == "0.1.8rc2"
+    assert python_version("0.1.8") == "0.1.8"
+}
+
+test "parses stable and prerelease tags" {
+    let stable = ReleaseTag.parse("v1.2.3")
+    match stable {
+        .Ok(t) => {
+            assert t.version.major == 1u64
+            assert t.version.minor == 2u64
+            assert t.version.patch == 3u64
+            assert !t.is_prerelease()
+        }
+        .Err(e) => std.test.fail_msg("expected ok, got ${e}"),
+    }
+    match ReleaseTag.parse("v1.2.3-beta.2") {
+        .Ok(t) => assert t.is_prerelease(),
+        .Err(e) => std.test.fail_msg("expected ok, got ${e}"),
+    }
+    assert ReleaseTag.parse("1.2.3") is .Err(_)
+    assert ReleaseTag.parse("v1.2") is .Err(_)
+    assert ReleaseTag.parse("v01.2.3") is .Err(_)
+}
+
+test "reserved beta numbers and explicit beta validation" {
+    let tags: [str; 3] = ["v1.2.0-beta.1", "v1.2.0-beta.3", "v1.1.0-beta.9"]
+    assert reserved_beta_for(tags, "1.2.0") == 3u64
+    assert reserved_beta_for(tags, "1.3.0") == 0u64
+    assert next_beta_version(tags, "1.2.0") == "1.2.0-beta.4"
+    assert next_beta_version(tags, "1.3.0") == "1.3.0-beta.1"
+    // Re-using an existing exact tag is allowed (idempotent rerun).
+    assert validate_explicit_beta("1.2.0-beta.3", "1.2.0", tags) is .Ok(3u64)
+    // Skipping backwards to an unallocated/reserved number is rejected.
+    match validate_explicit_beta("1.2.0-beta.2", "1.2.0", tags) {
+        .Err(msg) => assert msg.contains("already reserved"),
+        .Ok(_) => std.test.fail_msg("expected reserved beta error"),
+    }
+    // Wrong base is rejected.
+    assert validate_explicit_beta("1.3.0-beta.1", "1.2.0", tags) is .Err(_)
+}
+
+test "canonical asset names match assets.rs" {
+    assert manual_asset_name("v1.2.3", "x86_64") == "zerodeck-v1.2.3-linux-x86_64.tar.gz"
+    assert managed_asset_name("v1.2.3", "x86_64") == "zerodeck-v1.2.3-linux-x86_64.managed.tar.gz"
+    assert installer_asset_name("x86_64") == "zerodeck-install-linux-x86_64"
+    assert recover_asset_name("x86_64") == "zerodeck-recover-linux-x86_64"
+    let all = release_assets("v1.2.3", "x86_64")
+    assert all.len() == 10u64
+    let sums = checksum_assets("v1.2.3", "x86_64")
+    assert sums.len() == 8u64
+    for s in sums {
+        assert s != SUMS && s != CANDIDATE
+    }
+}
+
+test "rejects invalid versions" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-badver")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bad_list: [str; 5] = [
+            "1.2",
+            "1.2.3-alpha",
+            "1.2.3-beta.0",
+            "v1.2.3-beta.1",
+            "1.2.3.4",
+        ]
+        for bad in bad_list {
+            let root = std.r#test.TempDir.join(td, "case-${bad}")?
+            seed_fixture(root, "0.1.7", true)
+            match bump_version(root, bad) {
+                .Err(msg) => assert msg.contains("expected a SemVer"),
+                .Ok(()) => std.test.fail_msg("expected rejection for ${bad}"),
+            }
+        }
+    }
+}
+
+test "bumps stable and beta versions across every marker" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-bump")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let stable = std.r#test.TempDir.join(td, "stable")?
+        seed_fixture(stable, "0.1.7", true)
+        match bump_version(stable, "1.2.3") {
+            .Ok(()) => {}
+            .Err(e) => std.test.fail_msg("bump stable: ${e}"),
+        }
+        assert read_file("${stable}/VERSION").trim() == "1.2.3"
+        assert read_file("${stable}/Cargo.toml").contains("version = \"1.2.3\" # x-zerodeck-version")
+        assert read_file("${stable}/Cargo.toml").contains("zerodeck-protocol = { version = \"1.2.3\"")
+        assert read_file("${stable}/Dockerfile").contains("ARG VERSION=1.2.3")
+        assert read_file("${stable}/hosts/python/pyproject.toml").contains("version = \"1.2.3\"")
+        assert read_file("${stable}/frontend/package.json").contains("\"version\": \"1.2.3\"")
+        assert read_file("${stable}/Cargo.lock").contains("name = \"zerodeck-protocol\"\nversion = \"1.2.3\"")
+        assert read_file("${stable}/fuzz/Cargo.lock").contains("name = \"zerodeck-platform\"\nversion = \"1.2.3\"")
+        // External crate version untouched.
+        assert read_file("${stable}/Cargo.lock").contains("name = \"serde\"\nversion = \"1.0.229\"")
+        assert check_versions(stable) is .Ok("1.2.3")
+        assert sync_versions(stable) is .Ok("1.2.3")
+
+        let beta = std.r#test.TempDir.join(td, "beta")?
+        seed_fixture(beta, "0.1.7", true)
+        match bump_version(beta, "1.2.4-beta.1") {
+            .Ok(()) => {}
+            .Err(e) => std.test.fail_msg("bump beta: ${e}"),
+        }
+        assert read_file("${beta}/VERSION").trim() == "1.2.4-beta.1"
+        assert read_file("${beta}/hosts/python/pyproject.toml").contains("version = \"1.2.4b1\"")
+        assert read_file("${beta}/frontend/package.json").contains("\"version\": \"1.2.4-beta.1\"")
+        assert check_versions(beta) is .Ok("1.2.4-beta.1")
+        assert sync_versions(beta) is .Ok("1.2.4-beta.1")
+    }
+}
+
+test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-cross")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // VERSION disagrees with Cargo.toml -> fail closed.
+        let diverge = std.r#test.TempDir.join(td, "diverge")?
+        seed_fixture(diverge, "0.1.7", true)
+        write_file("${diverge}/VERSION", "0.2.0\n")
+        match check_versions(diverge) {
+            .Err(msg) => assert msg.contains("VERSION says 0.2.0, Cargo.toml says 0.1.7"),
+            .Ok(v) => std.test.fail_msg("expected divergence error, got ${v}"),
+        }
+
+        // Invalid VERSION file -> abort.
+        let bad_ver = std.r#test.TempDir.join(td, "bad-ver")?
+        seed_fixture(bad_ver, "0.1.7", true)
+        write_file("${bad_ver}/VERSION", "not-a-semver\n")
+        match check_versions(bad_ver) {
+            .Err(msg) => assert msg.contains("invalid SemVer"),
+            .Ok(v) => std.test.fail_msg("expected invalid VERSION error, got ${v}"),
+        }
+
+        // Historical tree with only Cargo.toml (no VERSION) still validates.
+        let legacy = std.r#test.TempDir.join(td, "legacy")?
+        seed_fixture(legacy, "0.1.7", false)
+        assert check_versions(legacy) is .Ok("0.1.7")
+
+        // Missing # x-zerodeck-version marker -> bump aborts without mutating VERSION.
+        let missing_marker = std.r#test.TempDir.join(td, "missing-marker")?
+        seed_fixture(missing_marker, "0.1.7", true)
+        write_file("${missing_marker}/Cargo.toml", "[workspace.package]\nversion = \"0.1.7\"\n")
+        match bump_version(missing_marker, "0.2.0") {
+            .Err(msg) => assert msg.contains("x-zerodeck-version"),
+            .Ok(()) => std.test.fail_msg("expected missing marker error"),
+        }
+        assert read_file("${missing_marker}/VERSION").trim() == "0.1.7"
+
+        // Diverging pyproject.toml -> check fails.
+        let bad_py = std.r#test.TempDir.join(td, "bad-py")?
+        seed_fixture(bad_py, "0.1.8-beta.1", true)
+        write_file("${bad_py}/hosts/python/pyproject.toml", sample_pyproject("0.1.8-beta.1"))
+        match check_versions(bad_py) {
+            .Err(msg) => assert msg.contains("0.1.8b1"),
+            .Ok(v) => std.test.fail_msg("expected PEP 440 mismatch, got ${v}"),
+        }
+    }
+}

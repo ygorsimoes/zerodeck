@@ -1,0 +1,251 @@
+/// Pure decision checks for release and installation diagnostics (`doctor.rs`).
+///
+/// Contains only pure evaluation and rendering logic (zero capabilities); filesystem, daemon, and
+/// systemd probes live in the caller. Mirrors `CheckStatus`, `Check`, `DoctorReport`, and the
+/// deterministic checks from `crates/zerodeck-updater/src/doctor.rs` (versions, digests,
+/// permissions, required systemd units, plugin leftovers, and archive identity agreement).
+namespace release
+
+/// Outcome of a single diagnostic check.
+@derive(Copy, Eq, Show)
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// Fixed-width display label matching `doctor.rs:51-57`.
+pub fn CheckStatus.label(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok  ",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+/// Stable machine-readable status used by `--json` (`doctor.rs:60-66`).
+pub fn CheckStatus.as_str(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+/// One named diagnostic check and its outcome.
+@derive(Eq, Show)
+pub struct Check {
+    pub name: str,
+    pub status: CheckStatus,
+    pub detail: str,
+    pub code: Option<str>,
+}
+
+pub fn Check.new(name: str, status: CheckStatus, detail: str) -> Check {
+    Check { name: name.clone(), status, detail: detail.clone(), code: .None }
+}
+
+pub fn Check.with_code(check: Check, code: str) -> Check {
+    Check { name: check.name.clone(), status: check.status, detail: check.detail.clone(), code: .Some(code.clone()) }
+}
+
+/// Aggregated result of a diagnostic run.
+@derive(Eq, Show)
+pub struct DoctorReport {
+    pub checks: Vec<Check>,
+}
+
+pub fn DoctorReport.failures(r: DoctorReport) -> u64 {
+    let count: u64 = 0u64
+    for c in r.checks {
+        if c.status is .Fail {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn DoctorReport.warnings(r: DoctorReport) -> u64 {
+    let count: u64 = 0u64
+    for c in r.checks {
+        if c.status is .Warn {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn DoctorReport.is_healthy(r: DoctorReport) -> bool {
+    r.failures() == 0u64
+}
+
+/// Renders one line per check plus a summary line (`doctor.rs:116-135`).
+pub fn DoctorReport.render(r: DoctorReport) -> str {
+    let out: str = ""
+    for c in r.checks {
+        out.push("${c.status.label()} ${c.name}: ${c.detail}\n")
+    }
+    let fails: u64 = r.failures()
+    let warns: u64 = r.warnings()
+    let oks: u64 = r.checks.len() - fails - warns
+    out.push("doctor: ${oks} ok, ${warns} warn, ${fails} fail\n")
+    out
+}
+
+/// Renders the report as compact JSON for tooling and support bundles.
+pub fn DoctorReport.render_json(r: DoctorReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("healthy")
+    w.bool(r.is_healthy())
+    w.key("checks")
+    w.begin_array()
+    for c in r.checks {
+        w.begin_object()
+        w.key("name")
+        w.str(c.name)
+        w.key("status")
+        w.str(c.status.as_str())
+        w.key("detail")
+        w.str(c.detail)
+        if c.code is .Some(code) {
+            w.key("code")
+            w.str(code)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Pure check: compares a declared SemVer against an observed marker/artifact version.
+pub fn check_version_match(label: str, declared: str, actual: str) -> Check {
+    if !is_valid_semver(declared) {
+        return Check.new(label, .Fail, "declared version is invalid SemVer: ${declared}")
+            .with_code("invalid_version")
+    }
+    if !is_valid_semver(actual) {
+        return Check.new(label, .Fail, "observed version is invalid SemVer: ${actual}")
+            .with_code("invalid_version")
+    }
+    if declared != actual {
+        return Check.new(label, .Fail, "expected ${declared}, got ${actual}")
+            .with_code("version_mismatch")
+    }
+    Check.new(label, .Ok, actual)
+}
+
+/// Pure check: verifies a SHA-256 digest is valid lowercase non-zero hex and matches `expected`.
+pub fn check_digest_match(name: str, expected: str, actual: str) -> Check {
+    if !is_nonzero_sha256(expected) {
+        return Check.new(name, .Fail, "expected digest is malformed or all zeroes: ${expected}")
+            .with_code("invalid_digest")
+    }
+    if !is_nonzero_sha256(actual) {
+        return Check.new(name, .Fail, "actual digest is malformed or all zeroes: ${actual}")
+            .with_code("invalid_digest")
+    }
+    if expected != actual {
+        return Check.new(name, .Fail, "digest mismatch: expected ${expected}, got ${actual}")
+            .with_code("digest_mismatch")
+    }
+    Check.new(name, .Ok, actual)
+}
+
+/// Pure check: verifies POSIX permission bits reject group/other write and match `expected_mode`.
+pub fn check_mode_policy(name: str, raw_mode: u32, expected_mode: Option<u32>) -> Check {
+    let perms: u32 = raw_mode & 0o777u32
+    if (perms & 0o022u32) != 0u32 {
+        return Check.new(name, .Fail, "group/other writable mode")
+            .with_code("insecure_mode")
+    }
+    if expected_mode is .Some(expected) {
+        if perms != (expected & 0o777u32) {
+            return Check.new(name, .Fail, "mode ${perms} does not match expected ${expected & 0o777u32}")
+                .with_code("mode_mismatch")
+        }
+    }
+    Check.new(name, .Ok, "mode ok")
+}
+
+/// Pure check: verifies manual and managed archives share the same `(version, build_id)`.
+pub fn check_archive_pair_identity(
+    manual_version: str,
+    manual_build_id: str,
+    managed_version: str,
+    managed_build_id: str,
+) -> Check {
+    if manual_version != managed_version || manual_build_id != managed_build_id {
+        return Check.new(
+            "archive pair identity",
+            .Fail,
+            "manual=${manual_version}/${manual_build_id} managed=${managed_version}/${managed_build_id}",
+        ).with_code("build_id_mismatch")
+    }
+    Check.new("archive pair identity", .Ok, "${manual_version}/${manual_build_id}")
+}
+
+/// Pure check: verifies all 6 required systemd units are present (`doctor.rs:600-619`).
+pub fn check_units_present(present_units: [str]) -> Check {
+    let required: [str; 6] = [
+        "zerodeck.service",
+        "zerodeck-apply.service",
+        "zerodeck-admin.service",
+        "zerodeck-recovery.service",
+        "zerodeck-check.service",
+        "zerodeck-check.timer",
+    ]
+    let missing: Vec<str> = []
+    for req in required {
+        let found: bool = false
+        for have in present_units {
+            if have == req {
+                found = true
+            }
+        }
+        if !found {
+            missing.push(req.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        Check.new("systemd units", .Ok, "${required.len} units")
+    } else {
+        let joined: str = std.text.join(missing, ", ")
+        Check.new("systemd units", .Warn, "missing: ${joined}")
+            .with_code("missing_units")
+    }
+}
+
+/// Pure check: counts interrupted plugin store leftovers from directory entry names
+/// (`doctor.rs:551-598`).
+pub fn check_plugin_leftover_names(entry_names: [str]) -> Check {
+    let replacements: u64 = 0u64
+    let staging: u64 = 0u64
+    let downloads: u64 = 0u64
+    for name in entry_names {
+        if !name.starts_with(".") {
+            continue
+        }
+        let hidden: str = name[1u64..name.len]
+        if hidden.contains(".previous-") {
+            replacements += 1u64
+        } else if hidden.ends_with(".extract-staging") {
+            staging += 1u64
+        } else if hidden.starts_with("download-") && hidden.ends_with(".zip") {
+            downloads += 1u64
+        }
+    }
+    let total: u64 = replacements + staging + downloads
+    if total == 0u64 {
+        Check.new("plugin store", .Ok, "clean")
+    } else {
+        Check.new(
+            "plugin store",
+            .Warn,
+            "interrupted replacements: ${replacements}; staging trees: ${staging}; abandoned downloads: ${downloads}",
+        ).with_code("plugin_leftovers")
+    }
+}

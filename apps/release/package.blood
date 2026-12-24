@@ -2,5 +2,9 @@ Package {
     name: "release"
     version: "0.1.7"
     entry: "release.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Fs, .Process, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "archives", caps: [.Fs] }
+    ]
 }

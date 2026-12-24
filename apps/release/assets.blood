@@ -1,0 +1,65 @@
+/// Canonical release asset names shared by packaging, publication and qualification.
+///
+/// Pure port of `crates/zerodeck-release/src/assets.rs` (no capabilities).
+namespace release
+
+/// Canonical desktop launcher name.
+pub const LAUNCHER: str = "ZeroDeck-Install.desktop"
+/// Canonical install script name.
+pub const INSTALL: str = "install.sh"
+/// Canonical uninstall script name.
+pub const UNINSTALL: str = "uninstall.sh"
+/// Canonical install-script digest file.
+pub const INSTALL_CHECKSUM: str = "install.sh.sha256"
+/// Canonical checksum manifest name.
+pub const SUMS: str = "SHA256SUMS.txt"
+/// Candidate manifest name.
+pub const CANDIDATE: str = "candidate.json"
+
+/// Managed generation archive file name for `tag` on `arch`.
+pub fn managed_asset_name(tag: str, arch: str) -> str {
+    "zerodeck-${tag}-linux-${arch}.managed.tar.gz"
+}
+
+/// Manual diagnostic archive file name for `tag` on `arch`.
+pub fn manual_asset_name(tag: str, arch: str) -> str {
+    "zerodeck-${tag}-linux-${arch}.tar.gz"
+}
+
+/// Installer helper binary file name on `arch`.
+pub fn installer_asset_name(arch: str) -> str {
+    "zerodeck-install-linux-${arch}"
+}
+
+/// Independent recovery binary file name on `arch`.
+pub fn recover_asset_name(arch: str) -> str {
+    "zerodeck-recover-linux-${arch}"
+}
+
+/// Every asset published with a release on `arch`.
+pub fn release_assets(tag: str, arch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(manual_asset_name(tag, arch))
+    out.push(managed_asset_name(tag, arch))
+    out.push(INSTALL.clone())
+    out.push(UNINSTALL.clone())
+    out.push(INSTALL_CHECKSUM.clone())
+    out.push(LAUNCHER.clone())
+    out.push(installer_asset_name(arch))
+    out.push(recover_asset_name(arch))
+    out.push(SUMS.clone())
+    out.push(CANDIDATE.clone())
+    out
+}
+
+/// Assets covered by `SHA256SUMS.txt` (everything except `SHA256SUMS.txt` and `candidate.json`).
+pub fn checksum_assets(tag: str, arch: str) -> Vec<str> {
+    let all = release_assets(tag, arch)
+    let out: Vec<str> = []
+    for name in all {
+        if name != SUMS && name != CANDIDATE {
+            out.push(name.clone())
+        }
+    }
+    out
+}

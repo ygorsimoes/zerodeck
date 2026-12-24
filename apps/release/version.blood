@@ -1,0 +1,784 @@
+/// Release version markers and local lockfile synchronization.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/versions.rs`, the `bump_version` marker
+/// rules of `crates/zerodeck-release/src/release.rs:1684-1820`, and the `VERSION` single-source-of-
+/// truth check from `tools/check-version.sh`. All manifests (`Cargo.toml`, `pyproject.toml`,
+/// `package.json`, `Dockerfile`, `Cargo.lock`, `fuzz/Cargo.lock`) are read and updated purely as
+/// text — zero Cargo invocations.
+namespace release
+
+/// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`
+/// (`versions.rs:220-245`): `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
+pub fn python_version(value: str) -> str {
+    let dash: u64 = std.bytes.find_byte(value, 0u64, value.len, 45u8)
+    if dash >= value.len {
+        return value.clone()
+    }
+    let base: str = value[0u64..dash]
+    let rest: str = value[dash + 1u64..value.len]
+    let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 46u8)
+    if dot >= rest.len {
+        return value.clone()
+    }
+    let label: str = rest[0u64..dot]
+    let number: str = rest[dot + 1u64..rest.len]
+    let pep_label: str = if label == "alpha" {
+        "a"
+    } else if label == "beta" {
+        "b"
+    } else {
+        label
+    }
+    "${base}${pep_label}${number}"
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len - 1u64) == 34u8 {
+        s[1u64..s.len - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_comment(line: str) -> str {
+    let hash: u64 = std.bytes.find_byte(line, 0u64, line.len, 35u8)
+    if hash < line.len {
+        line[0u64..hash].trim()
+    } else {
+        line.trim()
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        if i == text.len || text.byte(i) == 10u8 {
+            let end: u64 = i
+            if end > start && text.byte(end - 1u64) == 13u8 {
+                end -= 1u64
+            }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+priv fn find_substr(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0u64 {
+        return .Some(from)
+    }
+    if from >= haystack.len || needle.len > haystack.len - from {
+        return .None
+    }
+    let limit: u64 = haystack.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_quoted_value(raw: str, key: str) -> Option<str> {
+    let needle: str = "${key} = \""
+    let .Some(pos) = find_substr(raw, needle, 0u64) else {
+        return .None
+    }
+    let start: u64 = pos + needle.len
+    let end: u64 = std.bytes.find_byte(raw, start, raw.len, 34u8)
+    if end >= raw.len {
+        return .None
+    }
+    .Some(raw[start..end].clone())
+}
+
+priv fn split_once_char(s: str, ch: u8) -> Option<(str, str)> {
+    let pos: u64 = std.bytes.find_byte(s, 0u64, s.len, ch)
+    if pos >= s.len {
+        return .None
+    }
+    .Some((s[0u64..pos].clone(), s[pos + 1u64..s.len].clone()))
+}
+
+priv fn extract_toml_key(text: str, section: str, key: str) -> Option<str> {
+    let target: str = "[${section}]"
+    let in_section: bool = false
+    for line in split_lines(text) {
+        let clean: str = strip_comment(line)
+        if clean.len == 0u64 {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_section = clean == target
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if split_once_char(clean, 61u8) is .Some(pair) {
+            if pair.0.trim() == key {
+                return .Some(pair.1.trim())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses and validates a `VERSION` file's contents (single source of truth).
+pub fn parse_version_file(text: str) -> Result<str, str> {
+    let v: str = text.trim()
+    if v.len == 0u64 {
+        return .Err("VERSION file is empty")
+    }
+    if !is_valid_semver(v) {
+        return .Err("VERSION is invalid SemVer: '${v}'")
+    }
+    .Ok(v)
+}
+
+/// Reads `[workspace.package].version` from `Cargo.toml` text.
+pub fn parse_cargo_workspace_version(text: str) -> Result<str, str> {
+    let .Some(raw) = extract_toml_key(text, "workspace.package", "version") else {
+        return .Err("Cargo.toml has no [workspace.package].version")
+    }
+    let v: str = strip_quotes(raw)
+    if v.len == 0u64 {
+        return .Err("Cargo.toml has an empty [workspace.package].version")
+    }
+    if !is_valid_semver(v) {
+        return .Err("Cargo.toml [workspace.package].version is invalid SemVer: '${v}'")
+    }
+    .Ok(v)
+}
+
+/// Checks `[workspace.dependencies]` path entries in `Cargo.toml` text against `expected`.
+pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let in_deps: bool = false
+    for line in split_lines(text) {
+        let clean: str = strip_comment(line)
+        if clean.len == 0u64 {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_deps = clean == "[workspace.dependencies]"
+            continue
+        }
+        if !in_deps {
+            continue
+        }
+        if split_once_char(clean, 61u8) is .Some(pair) {
+            let name: str = pair.0.trim()
+            let raw: str = pair.1.trim()
+            if find_substr(raw, "path", 0u64) is .None {
+                continue
+            }
+            let declared = extract_quoted_value(raw, "version")
+            match declared {
+                .Some(v) => {
+                    if v != expected {
+                        problems.push("Cargo.toml workspace dependency ${name} is '${v}', expected '${expected}'")
+                    }
+                }
+                .None => {
+                    problems.push("Cargo.toml workspace dependency ${name} has no version, expected '${expected}'")
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Reads `[project].version` from `hosts/python/pyproject.toml` text.
+pub fn parse_pyproject_version(text: str) -> Result<str, str> {
+    let .Some(raw) = extract_toml_key(text, "project", "version") else {
+        return .Err("hosts/python/pyproject.toml has no [project].version")
+    }
+    let v: str = strip_quotes(raw)
+    if v.len == 0u64 {
+        return .Err("hosts/python/pyproject.toml has an empty version")
+    }
+    .Ok(v)
+}
+
+/// Reads top-level `"version"` from `frontend/package.json` text via `std.json.Value`.
+pub fn parse_package_json_version(text: str) -> Result<str, str> {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("frontend/package.json is not valid JSON"),
+    }
+    let val: std.json.Value = match doc.get_view("version") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("frontend/package.json has no version field"),
+    }
+    match val {
+        std.json.Value.Str(s) => {
+            if s.len == 0u64 {
+                .Err("frontend/package.json has an empty version")
+            } else {
+                .Ok(s.clone())
+            }
+        }
+        _ => .Err("frontend/package.json version must be a string"),
+    }
+}
+
+/// Reads `ARG VERSION=...` from `Dockerfile` text.
+pub fn parse_dockerfile_version(text: str) -> Option<str> {
+    for line in split_lines(text) {
+        if line.starts_with("ARG VERSION=") {
+            return .Some(line[12u64..line.len].trim())
+        }
+    }
+    .None
+}
+
+/// Extracts `(name, version, uses_workspace)` from a crate `Cargo.toml`'s `[package]` section.
+pub struct CrateManifestInfo {
+    pub name: Option<str>,
+    pub version: Option<str>,
+    pub version_workspace: bool,
+}
+
+pub fn parse_crate_manifest(text: str) -> CrateManifestInfo {
+    let name: Option<str> = extract_toml_key(text, "package", "name").map(|move s| strip_quotes(s))
+    let vw_raw: Option<str> = extract_toml_key(text, "package", "version.workspace")
+    let version_workspace: bool = match vw_raw {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+    let version: Option<str> = extract_toml_key(text, "package", "version").map(|move s| strip_quotes(s))
+    CrateManifestInfo { name, version, version_workspace }
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks local crate versions inside a `Cargo.lock` text.
+pub fn check_lockfile_text(label: str, text: str, local_names: [str], expected: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let current: Option<str> = .None
+    let found: bool = false
+    for line in split_lines(text) {
+        if line.starts_with("name = \"") {
+            let rest: str = line[8u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            let name: str = if end < rest.len { rest[0u64..end].clone() } else { rest.clone() }
+            if contains_str(local_names, name) {
+                current = .Some(name)
+                found = true
+            } else {
+                current = .None
+            }
+            continue
+        }
+        if line.starts_with("version = \"") {
+            let rest: str = line[11u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            if end < rest.len {
+                let declared: str = rest[0u64..end]
+                if current is .Some(crate_name) {
+                    if declared != expected {
+                        problems.push("${label}: local crate ${crate_name} is ${declared}, expected ${expected}")
+                    }
+                    current = .None
+                }
+            }
+        }
+    }
+    if !found {
+        problems.push("${label} has no local crate entries")
+    }
+    problems
+}
+
+/// Rewrites local crate versions inside a `Cargo.lock` text. Returns `(updated_text, changed)`.
+pub fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str, bool) {
+    let lines: Vec<str> = split_lines(text)
+    // Preserve trailing-newline behavior like `versions.rs`: drop final empty slot from split.
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let out: Vec<str> = []
+    let current: bool = false
+    let changed: bool = false
+    for line in lines {
+        if line.starts_with("name = \"") {
+            let rest: str = line[8u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            let name: str = if end < rest.len { rest[0u64..end].clone() } else { rest.clone() }
+            current = contains_str(local_names, name)
+            out.push(line.clone())
+            continue
+        }
+        if current && line.starts_with("version = \"") {
+            let rest: str = line[11u64..line.len]
+            let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
+            if end < rest.len {
+                let declared: str = rest[0u64..end]
+                if declared != expected {
+                    out.push("version = \"${expected}\"")
+                    changed = true
+                } else {
+                    out.push(line.clone())
+                }
+                current = false
+                continue
+            }
+        }
+        out.push(line.clone())
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    (rebuilt, changed)
+}
+
+/// Updates `version = "..." # x-zerodeck-version` and `# x-zerodeck-start-version` ..
+/// `# x-zerodeck-end` inside `Cargo.toml` text. Aborts if markers are missing or malformed.
+pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let bumped_marker: bool = false
+    let saw_start: bool = false
+    let saw_end: bool = false
+    let in_block: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        if line.ends_with(" # x-zerodeck-version") && line.starts_with("version = \"") {
+            if bumped_marker {
+                return .Err("Cargo.toml has duplicate # x-zerodeck-version markers")
+            }
+            out.push("version = \"${version}\" # x-zerodeck-version")
+            bumped_marker = true
+            continue
+        }
+        if line.trim() == "# x-zerodeck-start-version" {
+            if saw_start {
+                return .Err("Cargo.toml has duplicate # x-zerodeck-start-version markers")
+            }
+            saw_start = true
+            in_block = true
+            out.push(line.clone())
+            continue
+        }
+        if line.trim() == "# x-zerodeck-end" && in_block {
+            saw_end = true
+            in_block = false
+            out.push(line.clone())
+            continue
+        }
+        if in_block && line.starts_with("zerodeck-") {
+            let needle: str = " = { version = \""
+            if find_substr(line, needle, 0u64) is .Some(pos) {
+                let vstart: u64 = pos + needle.len
+                let vend: u64 = std.bytes.find_byte(line, vstart, line.len, 34u8)
+                if vend >= line.len {
+                    return .Err("Cargo.toml has malformed version marker line: ${line}")
+                }
+                let updated: str = "${line[0u64..vstart]}${version}${line[vend..line.len]}"
+                out.push(updated)
+                continue
+            }
+        }
+        out.push(line.clone())
+    }
+    if !bumped_marker {
+        return .Err("Cargo.toml has no # x-zerodeck-version marker")
+    }
+    if !saw_start {
+        return .Err("Cargo.toml has no x-zerodeck-start-version")
+    }
+    if !saw_end {
+        return .Err("Cargo.toml has no x-zerodeck-end")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `ARG VERSION=...` in `Dockerfile` text. Aborts if the marker is missing.
+pub fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let replaced: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        if !replaced && line.starts_with("ARG VERSION=") {
+            out.push("ARG VERSION=${version}")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !replaced {
+        return .Err("Dockerfile has no ARG VERSION= line")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `[project].version` in `hosts/python/pyproject.toml` text using PEP 440 translation.
+pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
+    let py_ver: str = python_version(version)
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let in_project: bool = false
+    let replaced: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        let clean: str = strip_comment(line)
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_project = clean == "[project]"
+            out.push(line.clone())
+            continue
+        }
+        if in_project && !replaced && clean.starts_with("version = \"") {
+            out.push("version = \"${py_ver}\"")
+            replaced = true
+            continue
+        }
+        out.push(line.clone())
+    }
+    if !replaced {
+        return .Err("hosts/python/pyproject.toml has no [project].version")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `"version": "..."` in `frontend/package.json` text, preserving formatting.
+pub fn bump_package_json_text(text: str, version: str) -> Result<str, str> {
+    // Validate JSON first so invalid input always aborts cleanly.
+    let _ = parse_package_json_version(text)?
+    let needle: str = "\"version\": \""
+    let .Some(pos) = find_substr(text, needle, 0u64) else {
+        // Fallback for compact JSON (`"version":"..."`).
+        let compact: str = "\"version\":\""
+        let .Some(cpos) = find_substr(text, compact, 0u64) else {
+            return .Err("frontend/package.json has no version string to update")
+        }
+        let vstart: u64 = cpos + compact.len
+        let vend: u64 = std.bytes.find_byte(text, vstart, text.len, 34u8)
+        if vend >= text.len {
+            return .Err("frontend/package.json has unterminated version string")
+        }
+        return .Ok("${text[0u64..vstart]}${version}${text[vend..text.len]}")
+    }
+    let vstart: u64 = pos + needle.len
+    let vend: u64 = std.bytes.find_byte(text, vstart, text.len, 34u8)
+    if vend >= text.len {
+        return .Err("frontend/package.json has unterminated version string")
+    }
+    .Ok("${text[0u64..vstart]}${version}${text[vend..text.len]}")
+}
+
+/// Joins `base` and `rel` with `/` unless `base` is `"."` or ends with `/`.
+priv fn join_path(base: str, rel: str) -> str {
+    if base.len == 0u64 || base == "." {
+        rel.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+priv fn read_text_opt(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => return .Err("cannot stat ${path}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(.None)
+    }
+    try {
+        .Ok(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("${path} is not valid UTF-8"),
+    }
+}
+
+priv fn write_text_durable(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn local_crate_names(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let crates_dir: str = join_path(root, "crates")
+    let exists: bool = try {
+        std.sys.Fs.exists(crates_dir)?
+    } catch {
+        e => return .Err("cannot stat ${crates_dir}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(Vec.new<str>())
+    }
+    let entries = try {
+        std.sys.Fs.list(crates_dir)?
+    } catch {
+        e => return .Err("cannot list ${crates_dir}: ${e.kind}"),
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
+        let text_opt = read_text_opt(manifest)?
+        if text_opt is .Some(text) {
+            let info = parse_crate_manifest(text)
+            if info.name is .Some(name) {
+                names.push(name)
+            }
+        }
+    }
+    .Ok(names)
+}
+
+/// Resolves the authoritative version for `root`.
+///
+/// Rule: when `VERSION` exists it is authoritative and must be valid SemVer; if `Cargo.toml` also
+/// exists they must agree. When only `Cargo.toml` exists (historical fixture), its
+/// `[workspace.package].version` is used.
+pub fn resolve_authoritative_version(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let version_opt = read_text_opt(join_path(root, "VERSION"))?
+    let cargo_opt = read_text_opt(join_path(root, "Cargo.toml"))?
+    match (version_opt, cargo_opt) {
+        (.Some(vtext), .Some(ctext)) => {
+            let v: str = parse_version_file(vtext)?
+            let cv: str = parse_cargo_workspace_version(ctext)?
+            if v != cv {
+                return .Err("VERSION says ${v}, Cargo.toml says ${cv}")
+            }
+            .Ok(v)
+        }
+        (.Some(vtext), .None) => parse_version_file(vtext),
+        (.None, .Some(ctext)) => parse_cargo_workspace_version(ctext),
+        (.None, .None) => .Err("neither VERSION nor Cargo.toml exists at ${root}"),
+    }
+}
+
+/// Cross-checks `VERSION`, `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`,
+/// `Dockerfile`, `crates/*/Cargo.toml`, `Cargo.lock`, and `fuzz/Cargo.lock` purely as text.
+pub fn check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let version: str = resolve_authoritative_version(root)?
+    let py_expected: str = python_version(version)
+    let problems: Vec<str> = []
+
+    if read_text_opt(join_path(root, "Cargo.toml"))? is .Some(cargo_text) {
+        for p in check_cargo_workspace_deps(cargo_text, version) {
+            problems.push(p.clone())
+        }
+    }
+
+    if read_text_opt(join_path(root, "hosts/python/pyproject.toml"))? is .Some(py_text) {
+        match parse_pyproject_version(py_text) {
+            .Ok(py_actual) => {
+                if py_actual != py_expected {
+                    problems.push("hosts/python/pyproject.toml version '${py_actual}' disagrees with expected PEP 440 '${py_expected}'")
+                }
+            }
+            .Err(err) => problems.push(err),
+        }
+    }
+
+    if read_text_opt(join_path(root, "frontend/package.json"))? is .Some(pkg_text) {
+        match parse_package_json_version(pkg_text) {
+            .Ok(pkg_actual) => {
+                if pkg_actual != version {
+                    problems.push("frontend/package.json version '${pkg_actual}' disagrees with '${version}'")
+                }
+            }
+            .Err(err) => problems.push(err),
+        }
+    }
+
+    if read_text_opt(join_path(root, "Dockerfile"))? is .Some(df_text) {
+        match parse_dockerfile_version(df_text) {
+            .Some(df_actual) => {
+                if df_actual != version {
+                    problems.push("Dockerfile ARG VERSION '${df_actual}' disagrees with '${version}'")
+                }
+            }
+            .None => problems.push("Dockerfile has no ARG VERSION= marker"),
+        }
+    }
+
+    let crates_dir: str = join_path(root, "crates")
+    let has_crates: bool = try { std.sys.Fs.exists(crates_dir)? } catch { _ => false }
+    let local_names: Vec<str> = []
+    if has_crates {
+        let entries = try {
+            std.sys.Fs.list(crates_dir)?
+        } catch {
+            e => return .Err("cannot list ${crates_dir}: ${e.kind}"),
+        }
+        for entry in entries {
+            if !(entry.kind is .Dir) {
+                continue
+            }
+            let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
+            if read_text_opt(manifest)? is .Some(text) {
+                let info = parse_crate_manifest(text)
+                if info.name is .Some(name) {
+                    local_names.push(name)
+                }
+                if !info.version_workspace {
+                    match info.version {
+                        .Some(cv) => {
+                            if cv != version {
+                                problems.push("crates/${entry.name}/Cargo.toml version '${cv}' disagrees with '${version}'")
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if local_names.len() > 0u64 {
+        let locks: [str; 2] = ["Cargo.lock", "fuzz/Cargo.lock"]
+        for rel in locks {
+            if read_text_opt(join_path(root, rel))? is .Some(lock_text) {
+                for p in check_lockfile_text(rel, lock_text, local_names.view_of(), version) {
+                    problems.push(p.clone())
+                }
+            }
+        }
+    }
+
+    if problems.len() == 0u64 {
+        .Ok(version)
+    } else {
+        .Err(std.text.join(problems, "; "))
+    }
+}
+
+/// Rewrites local crate versions in `Cargo.lock` and `fuzz/Cargo.lock` to match the authoritative
+/// version.
+pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let version: str = resolve_authoritative_version(root)?
+    let local_names: Vec<str> = local_crate_names(root)?
+    if local_names.len() == 0u64 {
+        return .Ok(version)
+    }
+    let locks: [str; 2] = ["Cargo.lock", "fuzz/Cargo.lock"]
+    for rel in locks {
+        let path: str = join_path(root, rel)
+        if read_text_opt(path)? is .Some(lock_text) {
+            let res = sync_lockfile_text(lock_text, local_names.view_of(), version)
+            if res.1 {
+                write_text_durable(path, res.0)?
+            }
+        }
+    }
+    .Ok(version)
+}
+
+/// Validates and bumps every version marker (`VERSION` when present, `Cargo.toml`, `Dockerfile`,
+/// `hosts/python/pyproject.toml`, `frontend/package.json`) and synchronizes both lockfiles.
+pub fn bump_version(root: str, version: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_valid_release_version(version) {
+        return .Err("expected a SemVer like 1.2.3 or 1.2.3-beta.1, got '${version}'")
+    }
+    // Validate and prepare every present marker before mutating anything on disk.
+    let v_path: str = join_path(root, "VERSION")
+    let has_version_file: bool = read_text_opt(v_path)? is .Some(_)
+
+    let cargo_path: str = join_path(root, "Cargo.toml")
+    let next_cargo: Option<str> = match read_text_opt(cargo_path)? {
+        .Some(text) => .Some(bump_cargo_toml_text(text, version)?),
+        .None => .None,
+    }
+
+    let df_path: str = join_path(root, "Dockerfile")
+    let next_df: Option<str> = match read_text_opt(df_path)? {
+        .Some(text) => .Some(bump_dockerfile_text(text, version)?),
+        .None => .None,
+    }
+
+    let py_path: str = join_path(root, "hosts/python/pyproject.toml")
+    let next_py: Option<str> = match read_text_opt(py_path)? {
+        .Some(text) => .Some(bump_pyproject_text(text, version)?),
+        .None => .None,
+    }
+
+    let pkg_path: str = join_path(root, "frontend/package.json")
+    let next_pkg: Option<str> = match read_text_opt(pkg_path)? {
+        .Some(text) => .Some(bump_package_json_text(text, version)?),
+        .None => .None,
+    }
+
+    if has_version_file {
+        write_text_durable(v_path, "${version}\n")?
+    }
+    if next_cargo is .Some(text) {
+        write_text_durable(cargo_path, text)?
+    }
+    if next_df is .Some(text) {
+        write_text_durable(df_path, text)?
+    }
+    if next_py is .Some(text) {
+        write_text_durable(py_path, text)?
+    }
+    if next_pkg is .Some(text) {
+        write_text_durable(pkg_path, text)?
+    }
+    let _ = sync_versions(root)?
+    .Ok(())
+}

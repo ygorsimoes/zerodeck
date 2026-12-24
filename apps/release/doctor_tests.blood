@@ -1,0 +1,48 @@
+/// Pure unit tests for `doctor.blood` decision checks and report formatting.
+namespace release
+
+test "doctor version, digest, and mode checks" {
+    assert check_version_match("Cargo.toml", "0.1.7", "0.1.7").status is .Ok
+    assert check_version_match("Cargo.toml", "0.1.7", "0.1.8").status is .Fail
+    assert check_version_match("VERSION", "bad", "0.1.7").status is .Fail
+
+    let good_sha: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let zero_sha: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert check_digest_match("manual", good_sha, good_sha).status is .Ok
+    assert check_digest_match("manual", zero_sha, zero_sha).status is .Fail
+    assert check_digest_match("manual", good_sha, "deadbeef").status is .Fail
+
+    assert check_mode_policy("bin/zerodeckd", 0o755u32, .Some(0o755u32)).status is .Ok
+    assert check_mode_policy("bin/zerodeckd", 0o644u32, .Some(0o755u32)).status is .Fail
+    assert check_mode_policy("bin/zerodeckd", 0o777u32, .None).status is .Fail
+
+    assert check_archive_pair_identity("0.1.7", "b1", "0.1.7", "b1").status is .Ok
+    assert check_archive_pair_identity("0.1.7", "b1", "0.1.7", "b2").status is .Fail
+}
+
+test "doctor units, plugin leftovers, and report rendering" {
+    assert check_units_present(REQUIRED_UNITS).status is .Ok
+    let missing_u = check_units_present(["zerodeck.service"])
+    assert missing_u.status is .Warn
+    assert missing_u.detail.contains("zerodeck-apply.service")
+
+    assert check_plugin_leftover_names(["foo", "bar"]).status is .Ok
+    let dirty = check_plugin_leftover_names([".foo.previous-1", ".bar.extract-staging", ".download-1.zip"])
+    assert dirty.status is .Warn
+    assert dirty.detail.contains("interrupted replacements: 1")
+    assert dirty.detail.contains("staging trees: 1")
+    assert dirty.detail.contains("abandoned downloads: 1")
+
+    let checks: Vec<Check> = []
+    checks.push(check_version_match("VERSION", "0.1.7", "0.1.7"))
+    checks.push(dirty)
+    let report = DoctorReport { checks }
+    assert report.is_healthy()
+    assert report.warnings() == 1u64
+    assert report.failures() == 0u64
+    let rendered = report.render()
+    assert rendered.contains("doctor: 1 ok, 1 warn, 0 fail")
+    let json = report.render_json()
+    assert json.contains("\"healthy\":true")
+    assert json.contains("\"code\":\"plugin_leftovers\"")
+}

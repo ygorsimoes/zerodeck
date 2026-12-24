@@ -1,0 +1,659 @@
+/// Pure plugin lifecycle state, ordering, snapshot revision, ESM cache invalidation,
+/// resync event construction, safe mode, and call-admission rules.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-core/src/manager.rs`
+/// - `crates/zerodeck-core/src/discovery.rs`
+/// - `crates/zerodeck-plugin-host/src/supervisor.rs`
+/// - `crates/zerodeck-plugin-host/src/error.rs`
+/// - `crates/zerodeck-server/src/ws/socket.rs:89-99`
+/// - `docs/architecture/adr/0001-confirmed-plugin-updates.md`
+/// - `docs/architecture/adr/0002-bounded-plugin-calls.md`
+/// - `docs/architecture/adr/0003-safe-mode.md`
+///
+/// Zero I/O (`caps: []`).
+namespace plugins
+
+// Managed `loader.json` keys (`crates/zerodeck-core/src/manager.rs:25-27`).
+pub const DISABLED_PLUGINS_KEY: str = "disabledPlugins"
+pub const LEGACY_DISABLED_PLUGINS_KEY: str = "disabled_plugins"
+pub const PLUGIN_ORDER_KEY: str = "pluginOrder"
+
+// Revision marker cap (`crates/zerodeck-core/src/discovery.rs:130`).
+pub const MAX_REVISION_CHARS: u64 = 128u64
+
+// Bounded call limits (`docs/architecture/adr/0002-bounded-plugin-calls.md`, `supervisor.rs:28-36,97-115`).
+pub const WS_MAX_IN_FLIGHT_CALLS: u64 = 64u64
+pub const WS_MAX_QUEUED_CALLS: u64 = 1024u64
+pub const GLOBAL_MAX_IN_FLIGHT_CALLS: u64 = 256u64
+pub const PLUGIN_MAX_CONCURRENT_CALLS: u64 = 16u64
+pub const PLUGIN_MAX_QUEUED_CALL_BYTES: u64 = 8388608u64 // 8 MiB
+pub const MAX_IPC_LINE_BYTES: u64 = 4194304u64           // 4 MiB
+pub const RPC_TIMEOUT_SECS: u64 = 60u64
+pub const INSTALL_TIMEOUT_SECS: u64 = 1800u64            // 30 min
+pub const PY_HOST_MAX_IN_FLIGHT_CALLS: u64 = 32u64
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+/// Lifecycle state of a supervised plugin worker (`supervisor.rs:43-50`).
+@derive(Copy, Eq)
+pub enum PluginState {
+    Stopped,
+    Starting,
+    Running,
+    BackingOff,
+    Failed,
+    Stopping,
+}
+
+/// Wire name for `PluginState`.
+pub fn PluginState.as_str(state: PluginState) -> str {
+    match state {
+        .Stopped => "stopped",
+        .Starting => "starting",
+        .Running => "running",
+        .BackingOff => "backing_off",
+        .Failed => "failed",
+        .Stopping => "stopping",
+    }
+}
+
+/// Frontend loading contract (`discovery.rs:116-119`).
+@derive(Copy, Eq)
+pub enum PluginLoadType {
+    LegacyEvalIife,
+    EsModuleV1,
+}
+
+/// Target subdirectory scope for plugin static/data files (`manager.rs:51-57`).
+@derive(Copy, Eq)
+pub enum PluginFileScope {
+    Dist,
+    Assets,
+    Data,
+    FrontendBundle,
+}
+
+/// Administrative mutation kinds (`manager.rs:76-81`).
+@derive(Copy, Eq)
+pub enum AdminOperationKind {
+    Install,
+    Uninstall,
+    Reload,
+}
+
+/// Typed lifecycle refusal/error (`manager.rs`, `error.rs`, ADR 0002, ADR 0003).
+@derive(Eq)
+pub enum LifecycleError {
+    SafeMode,
+    PluginNotFound { name: str },
+    PluginDisabled { name: str },
+    PassivePlugin { name: str },
+    PluginBlocked { name: str, reason: str },
+    PluginFailed { name: str },
+    InvalidMethodName { method: str },
+    CallTooLarge { method: str, max_bytes: u64 },
+    TooManyPendingCalls,
+    DuplicatePluginName { name: str, kept_directory: str },
+    OperationConflict { target: str, operation_id: str },
+    NativeRootPlugin { name: str },
+    RootPluginRequiresPrivileges { name: str },
+    UnsafeRootPlugin { name: str },
+    PluginAdministrationRequired { name: str },
+    ManagedSettingKey { key: str },
+    PathEscape { path: str },
+    EmptyStaticPath,
+}
+
+/// Minimal local discovered plugin record (`discovery.rs:17-29`).
+@derive(Eq)
+pub struct PluginEntry {
+    pub name: str,
+    pub directory: str,
+    pub version: Option<str>,
+    pub load_type: PluginLoadType,
+    pub passive: bool,
+    pub has_native_backend: bool,
+    pub requires_root: bool,
+    pub is_debug: bool,
+    pub revision: Option<str>,
+}
+
+/// Runtime status paired with a plugin entry when producing snapshots.
+@derive(Eq)
+pub struct PluginRuntimeStatus {
+    pub name: str,
+    pub state: PluginState,
+    pub failure_reason: Option<str>,
+}
+
+/// Public snapshot entry (`manager.rs:30-48`).
+@derive(Eq)
+pub struct PluginSummary {
+    pub name: str,
+    pub directory: str,
+    pub version: Option<str>,
+    pub load_type: PluginLoadType,
+    pub disabled: bool,
+    pub loadable: bool,
+    pub passive: bool,
+    pub state: PluginState,
+    pub failure_reason: Option<str>,
+    pub revision: Option<str>,
+}
+
+/// Ordered inventory snapshot with strictly increasing revision (`manager.rs:1174-1180`).
+@derive(Eq)
+pub struct InventorySnapshot {
+    pub revision: u64,
+    pub summaries: Vec<PluginSummary>,
+}
+
+/// Pure `zerodeck/resync` payload (`crates/zerodeck-server/src/ws/socket.rs:89-99`).
+@derive(Eq)
+pub struct ResyncEvent {
+    pub event: str,
+    pub source: str,
+    pub skipped: u64,
+    pub revision: u64,
+    pub plugin_count: u64,
+    pub plugins: Vec<PluginSummary>,
+}
+
+/// In-flight admin operation slot (`manager.rs:85-90,282-322`).
+@derive(Eq)
+pub struct ActiveOperation {
+    pub id: str,
+    pub kind: AdminOperationKind,
+    pub target: str,
+}
+
+/// Monotonic inventory revision counter (`manager.rs:152-156,1174-1180`).
+@derive(Copy, Eq)
+pub struct RevisionCounter {
+    value: u64,
+}
+
+pub fn RevisionCounter.new() -> RevisionCounter {
+    RevisionCounter { value: 0u64 }
+}
+
+pub fn RevisionCounter.current(c: RevisionCounter) -> u64 {
+    c.value
+}
+
+pub fn RevisionCounter.next(mut c: RevisionCounter) -> u64 {
+    if c.value < U64_MAX {
+        c.value = c.value + 1u64
+    }
+    c.value
+}
+
+/// Effective permission to execute frontend/backend code (`manager.rs:1098`, ADR 0003).
+/// Always false in safe mode while leaving the persisted `disabled` preference untouched.
+pub fn is_loadable(disabled: bool, safe_mode: bool) -> bool {
+    !disabled && !safe_mode
+}
+
+/// Trims and bounds a `.zerodeck-revision` marker (`discovery.rs:128-131`).
+pub fn normalize_revision(raw: Option<str>) -> Option<str> {
+    let .Some(value) = raw else {
+        return .None
+    }
+    let trimmed = value.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > MAX_REVISION_CHARS {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// True when the ESM bundle cache must be invalidated (ADR 0001, `manager.rs:47`, `tests/manager.rs:1080-1114`).
+/// A reinstall of the same package version with a different artifact revision triggers invalidation.
+pub fn esm_cache_invalidated(previous_revision: Option<str>, current_revision: Option<str>) -> bool {
+    let prev = normalize_revision(previous_revision)
+    let curr = normalize_revision(current_revision)
+    match (prev, curr) {
+        (.Some(a), .Some(b)) => a != b,
+        (.None, .Some(_)) => true,
+        (.Some(_), .None) => true,
+        (.None, .None) => false,
+    }
+}
+
+priv fn lc_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lc_str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn lc_sort_entries_by_dir(entries: Vec<PluginEntry>) -> Vec<PluginEntry> {
+    let out = Vec.with_capacity<PluginEntry>(entries.len())
+    for e in entries {
+        out.push(e.clone())
+    }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if lc_str_less(out[j].directory, out[i].directory) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Reads the effective disabled list preferring `disabledPlugins` over legacy `disabled_plugins`,
+/// preserving order and removing duplicates (`manager.rs:1453-1461,1551-1567`).
+pub fn resolve_disabled_list(primary: Option<Vec<str>>, legacy: Option<Vec<str>>) -> Vec<str> {
+    let source = match primary {
+        .Some(list) => list.clone(),
+        .None => match legacy {
+            .Some(list) => list.clone(),
+            .None => return Vec.new<str>(),
+        },
+    }
+    let out = Vec.with_capacity<str>(source.len())
+    for name in source {
+        if !lc_contains_str(out.clone(), name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Sorts discovered plugins by directory and drops later directories claiming an already-seen
+/// manifest name (`discovery.rs:64-82`). Returns `(kept, skipped_directories)`.
+pub fn dedup_discovered_plugins(entries: Vec<PluginEntry>) -> (Vec<PluginEntry>, Vec<str>) {
+    let sorted = lc_sort_entries_by_dir(entries)
+    let seen_names = Vec.new<str>()
+    let kept = Vec.with_capacity<PluginEntry>(sorted.len())
+    let skipped = Vec.new<str>()
+    for entry in sorted {
+        if lc_contains_str(seen_names.clone(), entry.name) {
+            skipped.push(entry.directory.clone())
+        } else {
+            seen_names.push(entry.name.clone())
+            kept.push(entry.clone())
+        }
+    }
+    (kept, skipped)
+}
+
+/// Refuses reloading a plugin whose edited manifest claims another directory's name (`manager.rs:487-494`).
+pub fn check_reload_rename(
+    existing_directory: str,
+    refreshed_name: str,
+    entries: Vec<PluginEntry>,
+) -> Result<(), LifecycleError> {
+    for entry in entries {
+        if entry.directory != existing_directory && entry.name == refreshed_name {
+            return .Err(.DuplicatePluginName {
+                name: refreshed_name.clone(),
+                kept_directory: entry.directory.clone(),
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Orders plugins by configured `pluginOrder`, appending unlisted entries in sorted directory order
+/// (`manager.rs:1463-1492`).
+pub fn order_plugins(entries: Vec<PluginEntry>, configured_order: Vec<str>) -> Vec<PluginEntry> {
+    let sorted = lc_sort_entries_by_dir(entries)
+    if configured_order.is_empty() {
+        return sorted
+    }
+    let result = Vec.with_capacity<PluginEntry>(sorted.len())
+    let used_dirs = Vec.with_capacity<str>(sorted.len())
+    for name in configured_order {
+        for entry in sorted.clone() {
+            if entry.name == name && !lc_contains_str(used_dirs.clone(), entry.directory) {
+                used_dirs.push(entry.directory.clone())
+                result.push(entry.clone())
+                break
+            }
+        }
+    }
+    for entry in sorted {
+        if !lc_contains_str(used_dirs.clone(), entry.directory) {
+            result.push(entry.clone())
+        }
+    }
+    result
+}
+
+priv fn lc_find_status(statuses: Vec<PluginRuntimeStatus>, name: str) -> (PluginState, Option<str>) {
+    for s in statuses {
+        if s.name == name {
+            return (s.state, s.failure_reason.clone())
+        }
+    }
+    (.Stopped, .None)
+}
+
+/// Builds an ordered `InventorySnapshot` with a strictly increasing revision (`manager.rs:1091-1116,1174-1180`).
+pub fn next_inventory_snapshot(
+    mut counter: RevisionCounter,
+    entries: Vec<PluginEntry>,
+    configured_order: Vec<str>,
+    disabled_list: Vec<str>,
+    safe_mode: bool,
+    statuses: Vec<PluginRuntimeStatus>,
+) -> InventorySnapshot {
+    let rev = counter.next()
+    let ordered = order_plugins(entries, configured_order)
+    let summaries = Vec.with_capacity<PluginSummary>(ordered.len())
+    for p in ordered {
+        let disabled = lc_contains_str(disabled_list.clone(), p.name)
+        let loadable = is_loadable(disabled, safe_mode)
+        let (raw_state, raw_reason) = lc_find_status(statuses.clone(), p.name)
+        let state: PluginState = match raw_reason {
+            .Some(_) => .Failed,
+            .None => raw_state,
+        }
+        summaries.push(PluginSummary {
+            name: p.name.clone(),
+            directory: p.directory.clone(),
+            version: p.version.clone(),
+            load_type: p.load_type,
+            disabled,
+            loadable,
+            passive: p.passive,
+            state,
+            failure_reason: raw_reason,
+            revision: p.revision.clone(),
+        })
+    }
+    InventorySnapshot { revision: rev, summaries }
+}
+
+/// Builds a `zerodeck/resync` event with origin, skipped count, revision, and plugin count
+/// (`crates/zerodeck-server/src/ws/socket.rs:89-99`).
+pub fn build_resync_event(
+    source: str,
+    skipped: u64,
+    snapshot: InventorySnapshot,
+) -> ResyncEvent {
+    let count = snapshot.summaries.len()
+    ResyncEvent {
+        event: "zerodeck/resync",
+        source: source.clone(),
+        skipped,
+        revision: snapshot.revision,
+        plugin_count: count,
+        plugins: snapshot.summaries.clone(),
+    }
+}
+
+/// Returns true only when `start_all` is allowed to spawn plugins (`manager.rs:394-397`, ADR 0003).
+pub fn can_start_all(safe_mode: bool) -> bool {
+    !safe_mode
+}
+
+/// Refuses install/enable/reload mutations while safe mode is active (`manager.rs:467-469,558-560,845-847`).
+pub fn check_safe_mode_mutation(safe_mode: bool) -> Result<(), LifecycleError> {
+    if safe_mode {
+        .Err(.SafeMode)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Checks bundle/asset/data access under safe mode and disabled state (`manager.rs:1022-1029`, ADR 0003).
+/// Plugin `Data` remains accessible; `Dist`, `Assets`, and `FrontendBundle` require loadable state.
+pub fn check_file_scope_access(
+    safe_mode: bool,
+    disabled: bool,
+    plugin_name: str,
+    scope: PluginFileScope,
+) -> Result<(), LifecycleError> {
+    if scope == .Data {
+        return .Ok(())
+    }
+    if safe_mode {
+        return .Err(.SafeMode)
+    }
+    if disabled {
+        return .Err(.PluginDisabled { name: plugin_name.clone() })
+    }
+    .Ok(())
+}
+
+/// Filters debug plugins eligible for hot-reload watching (`manager.rs:1136-1143`, ADR 0003).
+/// Returns an empty list in safe mode.
+pub fn debug_plugins_for_watch(
+    entries: Vec<PluginEntry>,
+    disabled_list: Vec<str>,
+    safe_mode: bool,
+) -> Vec<PluginEntry> {
+    if safe_mode {
+        return Vec.new<PluginEntry>()
+    }
+    let out = Vec.new<PluginEntry>()
+    for p in entries {
+        if p.is_debug && !lc_contains_str(disabled_list.clone(), p.name) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Validates that a static relative path has no NUL, backslash, root prefix, or `..` (`manager.rs:1516-1531`).
+pub fn validate_static_rel_path(rel_path: str) -> Result<(), LifecycleError> {
+    if rel_path.is_empty() {
+        return .Err(.EmptyStaticPath)
+    }
+    if rel_path.starts_with("/") {
+        return .Err(.PathEscape { path: rel_path.clone() })
+    }
+    for i in 0u64..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b == 0u8 || b == 92u8 {
+            return .Err(.PathEscape { path: rel_path.clone() })
+        }
+    }
+    for part in rel_path.split("/") {
+        if part == ".." {
+            return .Err(.PathEscape { path: rel_path.clone() })
+        }
+    }
+    .Ok(())
+}
+
+/// True when `dotted_key` targets lifecycle-managed `loader.json` keys (`manager.rs:930-942`).
+pub fn is_managed_setting_key(dotted_key: str) -> bool {
+    let root = dotted_key
+    for part in dotted_key.split(".") {
+        root = part
+        break
+    }
+    root == PLUGIN_ORDER_KEY
+        || root == DISABLED_PLUGINS_KEY
+        || root == LEGACY_DISABLED_PLUGINS_KEY
+}
+
+/// Inputs to pure spawn preflight (`manager.rs:1218-1234`, `supervisor.rs:902-915`).
+@derive(Eq)
+pub struct PreflightInput {
+    pub name: str,
+    pub safe_mode: bool,
+    pub disabled: bool,
+    pub passive: bool,
+    pub has_native_backend: bool,
+    pub requires_root: bool,
+    pub daemon_is_root: bool,
+    pub allow_unsafe_root_plugins: bool,
+    pub python_host_missing: Option<str>,
+}
+
+/// Outcome of pure spawn preflight before invoking OS spawn.
+@derive(Eq)
+pub enum PreflightDecision {
+    Allow { require_root_ownership_check: bool },
+    SkipPassive,
+    SkipDisabled,
+    Refuse { error: LifecycleError },
+}
+
+/// Evaluates whether a plugin may be spawned (`manager.rs:1218-1234`, `supervisor.rs:902-915`,
+/// `error.rs:61-68`, ADR 0003, ADR 0007).
+///
+/// Order:
+/// 1. Safe mode refuses before any check.
+/// 2. Disabled / passive plugins do not spawn.
+/// 3. Native backend + `root` flag is always refused (`NativeRootPlugin`).
+/// 4. `root` flag in an unprivileged daemon is refused before spawn (`RootPluginRequiresPrivileges`).
+/// 5. Missing Python host blocks Python workers only; native backends bypass it.
+/// 6. Root plugin in a root daemon requires a root-only ownership check unless explicitly overridden.
+pub fn check_preflight(input: PreflightInput) -> PreflightDecision {
+    if input.safe_mode {
+        return .Refuse { error: .SafeMode }
+    }
+    if input.disabled {
+        return .SkipDisabled
+    }
+    if input.passive {
+        return .SkipPassive
+    }
+    if input.has_native_backend && input.requires_root {
+        return .Refuse { error: .NativeRootPlugin { name: input.name.clone() } }
+    }
+    if input.requires_root && !input.daemon_is_root {
+        return .Refuse {
+            error: .RootPluginRequiresPrivileges { name: input.name.clone() },
+        }
+    }
+    if !input.has_native_backend {
+        match input.python_host_missing {
+            .Some(reason) => return .Refuse {
+                error: .PluginBlocked { name: input.name.clone(), reason: reason.clone() },
+            },
+            .None => {}
+        }
+    }
+    let need_ownership = input.requires_root && input.daemon_is_root && !input.allow_unsafe_root_plugins
+    .Allow { require_root_ownership_check: need_ownership }
+}
+
+/// Refuses UI install/upgrade/uninstall of root plugins when the daemon runs as root (`manager.rs:1585-1597`).
+pub fn check_privileged_admin(
+    daemon_is_root: bool,
+    existing_requires_root: bool,
+    incoming_requires_root: bool,
+    plugin_name: str,
+) -> Result<(), LifecycleError> {
+    if !daemon_is_root {
+        return .Ok(())
+    }
+    if existing_requires_root || incoming_requires_root {
+        return .Err(.PluginAdministrationRequired { name: plugin_name.clone() })
+    }
+    .Ok(())
+}
+
+/// Pure call-admission check (`manager.rs:416-435`, `error.rs:10-42`, ADR 0002).
+pub fn check_call_allowed(
+    plugin_name: str,
+    plugin_found: bool,
+    disabled: bool,
+    passive: bool,
+    state: PluginState,
+    failure_reason: Option<str>,
+    method: str,
+    ipc_line_bytes: u64,
+    conn_in_flight: u64,
+    conn_queued: u64,
+) -> Result<(), LifecycleError> {
+    if !plugin_found {
+        return .Err(.PluginNotFound { name: plugin_name.clone() })
+    }
+    if disabled {
+        return .Err(.PluginDisabled { name: plugin_name.clone() })
+    }
+    if passive {
+        return .Err(.PassivePlugin { name: plugin_name.clone() })
+    }
+    if method.starts_with("_") {
+        return .Err(.InvalidMethodName { method: method.clone() })
+    }
+    match failure_reason {
+        .Some(reason) => return .Err(.PluginBlocked {
+            name: plugin_name.clone(),
+            reason: reason.clone(),
+        }),
+        .None => {}
+    }
+    if state == .Failed {
+        return .Err(.PluginFailed { name: plugin_name.clone() })
+    }
+    if ipc_line_bytes > MAX_IPC_LINE_BYTES {
+        return .Err(.CallTooLarge {
+            method: method.clone(),
+            max_bytes: MAX_IPC_LINE_BYTES,
+        })
+    }
+    if conn_in_flight >= WS_MAX_IN_FLIGHT_CALLS && conn_queued >= WS_MAX_QUEUED_CALLS {
+        return .Err(.TooManyPendingCalls)
+    }
+    .Ok(())
+}
+
+/// Registers an active administrative operation unless `target` already has one (`manager.rs:282-304`).
+pub fn begin_operation(
+    active: Vec<ActiveOperation>,
+    kind: AdminOperationKind,
+    target: str,
+    operation_id: str,
+) -> Result<Vec<ActiveOperation>, LifecycleError> {
+    for op in active.clone() {
+        if op.target == target {
+            return .Err(.OperationConflict {
+                target: target.clone(),
+                operation_id: op.id.clone(),
+            })
+        }
+    }
+    let next = Vec.with_capacity<ActiveOperation>(active.len() + 1u64)
+    for op in active {
+        next.push(op.clone())
+    }
+    next.push(ActiveOperation { id: operation_id.clone(), kind, target: target.clone() })
+    .Ok(next)
+}
+
+/// Releases an active administrative operation only if both `target` and `operation_id` match (`manager.rs:112-127`).
+pub fn end_operation(
+    active: Vec<ActiveOperation>,
+    target: str,
+    operation_id: str,
+) -> Vec<ActiveOperation> {
+    let next = Vec.with_capacity<ActiveOperation>(active.len())
+    for op in active {
+        if !(op.target == target && op.id == operation_id) {
+            next.push(op.clone())
+        }
+    }
+    next
+}

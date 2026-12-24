@@ -1,0 +1,397 @@
+/// Pure settings dotted-path navigation, update preparation, and plugin-schema
+/// validation/normalization.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-core/src/settings.rs`
+/// - `crates/zerodeck-core/src/manager.rs:930-942` (managed lifecycle keys)
+///
+/// Zero I/O (`caps: []`).
+namespace inventory
+
+// Managed `loader.json` root keys (`crates/zerodeck-core/src/manager.rs:25-27,930-937`).
+pub const SETTINGS_PLUGIN_ORDER_KEY: str = "pluginOrder"
+pub const SETTINGS_DISABLED_PLUGINS_KEY: str = "disabledPlugins"
+pub const SETTINGS_LEGACY_DISABLED_KEY: str = "disabled_plugins"
+
+/// Key-value pair in a JSON-like settings object.
+@derive(Eq)
+pub struct SettingEntry {
+    pub key: str,
+    pub value: SettingValue,
+}
+
+/// Pure JSON-like value used for settings navigation and schema validation.
+/// Float values are carried as canonical text (`FloatRaw`) so `@derive(Eq)` stays exact.
+@derive(Eq)
+pub enum SettingValue {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    FloatRaw { raw: str },
+    Str { value: str },
+    Array { items: Vec<SettingValue> },
+    Object { entries: Vec<SettingEntry> },
+}
+
+/// Expected type declared by a plugin settings schema.
+@derive(Copy, Eq)
+pub enum SettingType {
+    Bool,
+    Int,
+    Float,
+    Str,
+    Array,
+    Object,
+}
+
+/// Field rule in a plugin settings schema.
+@derive(Eq)
+pub struct SettingFieldSpec {
+    pub key: str,
+    pub kind: SettingType,
+    pub required: bool,
+    pub default_value: Option<SettingValue>,
+    pub min_int: Option<i64>,
+    pub max_int: Option<i64>,
+    /// Maximum length in UTF-8 scalar values (for `Str`) or item count (for `Array`).
+    pub max_len: Option<u64>,
+}
+
+/// Schema used to validate and normalize a plugin's settings object.
+@derive(Eq)
+pub struct SettingSchema {
+    pub fields: Vec<SettingFieldSpec>,
+    pub allow_unknown: bool,
+}
+
+/// Typed errors for dotted-path settings operations and schema validation.
+@derive(Eq)
+pub enum SettingsError {
+    EmptyPath,
+    EmptySegment { path: str },
+    NonObjectIntermediate { prefix: str, path: str },
+    ManagedKey { key: str },
+    RootNotObject,
+    UnknownKey { key: str },
+    MissingRequired { key: str },
+    TypeMismatch { key: str, expected: SettingType },
+    BelowMin { key: str, min: i64, actual: i64 },
+    AboveMax { key: str, max: i64, actual: i64 },
+    LengthExceeded { key: str, max_len: u64, actual_len: u64 },
+}
+
+/// Splits and validates a dotted key path (`crates/zerodeck-core/src/settings.rs:195-208`).
+///
+/// Rejects empty strings and empty segments (`""`, `"a..b"`, `".a"`, `"a."`).
+pub fn parse_dotted_segments(dotted_key: str) -> Result<Vec<str>, SettingsError> {
+    if dotted_key.is_empty() {
+        return .Err(.EmptyPath)
+    }
+    let segments = Vec.new<str>()
+    for part in dotted_key.split(".") {
+        if part.is_empty() {
+            return .Err(.EmptySegment { path: dotted_key.clone() })
+        }
+        segments.push(part.clone())
+    }
+    if segments.is_empty() {
+        return .Err(.EmptyPath)
+    }
+    .Ok(segments)
+}
+
+/// True when `dotted_key` targets a loader lifecycle-managed key (`manager.rs:930-942`).
+pub fn is_managed_loader_key(dotted_key: str) -> bool {
+    let root = dotted_key
+    for part in dotted_key.split(".") {
+        root = part
+        break
+    }
+    root == SETTINGS_PLUGIN_ORDER_KEY
+        || root == SETTINGS_DISABLED_PLUGINS_KEY
+        || root == SETTINGS_LEGACY_DISABLED_KEY
+}
+
+priv fn set_find_index(entries: Vec<SettingEntry>, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Reads a top-level entry from an object's entry list.
+pub fn object_get(entries: Vec<SettingEntry>, key: str) -> Option<SettingValue> {
+    match set_find_index(entries.clone(), key) {
+        .Some(i) => .Some(entries[i].value.clone()),
+        .None => .None,
+    }
+}
+
+/// Inserts or replaces a top-level entry in an object's entry list.
+pub fn object_set(entries: Vec<SettingEntry>, key: str, value: SettingValue) -> Vec<SettingEntry> {
+    let out = Vec.with_capacity<SettingEntry>(entries.len() + 1u64)
+    let replaced = false
+    for entry in entries {
+        if entry.key == key {
+            out.push(SettingEntry { key: key.clone(), value: value.clone() })
+            replaced = true
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !replaced {
+        out.push(SettingEntry { key: key.clone(), value: value.clone() })
+    }
+    out
+}
+
+/// Removes a top-level entry, returning `(next_entries, removed_value)`.
+pub fn object_remove(
+    entries: Vec<SettingEntry>,
+    key: str,
+) -> (Vec<SettingEntry>, Option<SettingValue>) {
+    let out = Vec.with_capacity<SettingEntry>(entries.len())
+    let removed: Option<SettingValue> = .None
+    for entry in entries {
+        if entry.key == key {
+            removed = .Some(entry.value.clone())
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    (out, removed)
+}
+
+/// Reads a value by dotted key path (`crates/zerodeck-core/src/settings.rs:73-82`).
+///
+/// Returns `None` when missing, malformed, or traversing a non-object intermediate value.
+pub fn get_path(entries: Vec<SettingEntry>, dotted_key: str) -> Option<SettingValue> {
+    let .Ok(segments) = parse_dotted_segments(dotted_key) else {
+        return .None
+    }
+    let current = entries.clone()
+    let last = segments.len() - 1u64
+    let i = 0u64
+    while i < last {
+        match object_get(current, segments[i]) {
+            .Some(.Object { entries: child }) => current = child,
+            _ => return .None,
+        }
+        i = i + 1u64
+    }
+    object_get(current, segments[last])
+}
+
+priv fn set_insert_at(
+    entries: Vec<SettingEntry>,
+    segments: Vec<str>,
+    idx: u64,
+    value: SettingValue,
+    full_path: str,
+    prefix: str,
+) -> Result<Vec<SettingEntry>, SettingsError> {
+    let key = segments[idx]
+    if idx + 1u64 == segments.len() {
+        return .Ok(object_set(entries, key, value))
+    }
+    let next_prefix = if prefix.is_empty() {
+        key.clone()
+    } else {
+        "$prefix.$key"
+    }
+    let child_entries = match object_get(entries.clone(), key) {
+        .None => Vec.new<SettingEntry>(),
+        .Some(.Object { entries: child }) => child,
+        .Some(_) => return .Err(.NonObjectIntermediate {
+            prefix: next_prefix,
+            path: full_path.clone(),
+        }),
+    }
+    let updated_child = set_insert_at(child_entries, segments, idx + 1u64, value, full_path, next_prefix)?
+    .Ok(object_set(entries, key, .Object { entries: updated_child }))
+}
+
+/// Sets a value by dotted key path, creating missing intermediate objects (`settings.rs:88-93,163-193`).
+///
+/// Rejects empty segments and non-object intermediate values without mutating the input list.
+pub fn set_path(
+    entries: Vec<SettingEntry>,
+    dotted_key: str,
+    value: SettingValue,
+) -> Result<Vec<SettingEntry>, SettingsError> {
+    let segments = parse_dotted_segments(dotted_key)?
+    set_insert_at(entries, segments, 0u64, value, dotted_key, "")
+}
+
+/// Like `set_path`, but also rejects lifecycle-managed keys in `loader.json` (`manager.rs:930-942`).
+pub fn set_loader_setting_path(
+    entries: Vec<SettingEntry>,
+    dotted_key: str,
+    value: SettingValue,
+) -> Result<Vec<SettingEntry>, SettingsError> {
+    if is_managed_loader_key(dotted_key) {
+        return .Err(.ManagedKey { key: dotted_key.clone() })
+    }
+    set_path(entries, dotted_key, value)
+}
+
+/// Pure `prepare_update` semantics (`settings.rs:116-143`): returns `None` when the proposed
+/// map equals the current map, so adapters skip disk writes on no-ops.
+pub fn prepare_update_diff(
+    current: Vec<SettingEntry>,
+    next: Vec<SettingEntry>,
+) -> Option<Vec<SettingEntry>> {
+    if current == next {
+        .None
+    } else {
+        .Some(next.clone())
+    }
+}
+
+priv fn set_utf8_scalar_len(s: str) -> u64 {
+    let count = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b & 192u8) != 128u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn set_find_spec(fields: Vec<SettingFieldSpec>, key: str) -> Option<SettingFieldSpec> {
+    for spec in fields {
+        if spec.key == key {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+priv fn set_matches_type(value: SettingValue, kind: SettingType) -> bool {
+    match (value, kind) {
+        (.Bool { .. }, .Bool) => true,
+        (.Int { .. }, .Int) => true,
+        (.FloatRaw { .. }, .Float) => true,
+        (.Int { .. }, .Float) => true,
+        (.Str { .. }, .Str) => true,
+        (.Array { .. }, .Array) => true,
+        (.Object { .. }, .Object) => true,
+        _ => false,
+    }
+}
+
+priv fn set_validate_value(spec: SettingFieldSpec, value: SettingValue) -> Result<(), SettingsError> {
+    if !set_matches_type(value.clone(), spec.kind) {
+        return .Err(.TypeMismatch { key: spec.key.clone(), expected: spec.kind })
+    }
+    match value {
+        .Int { value: n } => {
+            match spec.min_int {
+                .Some(min_v) => {
+                    if n < min_v {
+                        return .Err(.BelowMin { key: spec.key.clone(), min: min_v, actual: n })
+                    }
+                }
+                .None => {}
+            }
+            match spec.max_int {
+                .Some(max_v) => {
+                    if n > max_v {
+                        return .Err(.AboveMax { key: spec.key.clone(), max: max_v, actual: n })
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Str { value: s } => {
+            match spec.max_len {
+                .Some(limit) => {
+                    let actual = set_utf8_scalar_len(s)
+                    if actual > limit {
+                        return .Err(.LengthExceeded {
+                            key: spec.key.clone(),
+                            max_len: limit,
+                            actual_len: actual,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Array { items } => {
+            match spec.max_len {
+                .Some(limit) => {
+                    let actual = items.len()
+                    if actual > limit {
+                        return .Err(.LengthExceeded {
+                            key: spec.key.clone(),
+                            max_len: limit,
+                            actual_len: actual,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Validates and normalizes a plugin settings object against `schema`:
+/// - rejects non-object root values (`settings.rs:28-31`)
+/// - rejects unknown keys when `!schema.allow_unknown`
+/// - fills missing fields from `default_value` when provided
+/// - rejects missing required fields without defaults
+/// - checks value types (no implicit bool->int coercion) and numeric/length limits
+pub fn validate_and_normalize(
+    schema: SettingSchema,
+    root: SettingValue,
+) -> Result<Vec<SettingEntry>, SettingsError> {
+    let .Object { entries } = root else {
+        return .Err(.RootNotObject)
+    }
+
+    let normalized = Vec.with_capacity<SettingEntry>(entries.len() + schema.fields.len())
+
+    // Check unknown keys and validate present keys first.
+    for entry in entries {
+        match set_find_spec(schema.fields.clone(), entry.key) {
+            .None => {
+                if !schema.allow_unknown {
+                    return .Err(.UnknownKey { key: entry.key.clone() })
+                }
+                normalized = object_set(normalized, entry.key.clone(), entry.value.clone())
+            }
+            .Some(spec) => {
+                set_validate_value(spec, entry.value.clone())?
+                normalized = object_set(normalized, entry.key.clone(), entry.value.clone())
+            }
+        }
+    }
+
+    // Fill defaults and reject missing required keys.
+    for spec in schema.fields {
+        if object_get(normalized.clone(), spec.key).is_some() {
+            continue
+        }
+        match spec.default_value {
+            .Some(def_val) => {
+                set_validate_value(spec.clone(), def_val.clone())?
+                normalized = object_set(normalized, spec.key.clone(), def_val)
+            }
+            .None => {
+                if spec.required {
+                    return .Err(.MissingRequired { key: spec.key.clone() })
+                }
+            }
+        }
+    }
+
+    .Ok(normalized)
+}

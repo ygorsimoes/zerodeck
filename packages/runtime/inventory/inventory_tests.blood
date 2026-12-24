@@ -1,0 +1,292 @@
+/// Pure tests for `packages/runtime/inventory/`.
+///
+/// Ports pure-decision cases from:
+/// - `crates/zerodeck-core/src/tests/settings.rs`
+/// - `crates/zerodeck-core/src/tests/filepicker.rs`
+/// - `crates/zerodeck-core/src/tests/watcher.rs`
+/// - `crates/zerodeck-core/src/watcher.rs` (inline idle-sweep tests)
+namespace inventory
+
+// --- settings.blood tests ---
+
+test "settings dotted paths read, write, remove, and reject invalid/non-object intermediates" {
+    let entries = Vec.new<SettingEntry>()
+    assert get_path(entries.clone(), "developer.allow_unverified_installs").is_none()
+
+    let .Ok(e1) = set_path(entries, "developer.allow_unverified_installs", .Bool { value: true }) else {
+        assert false; return
+    }
+    assert get_path(e1.clone(), "developer.allow_unverified_installs") == .Some(.Bool { value: true })
+
+    let .Ok(e2) = set_path(e1, "developer.sub", .Int { value: 1i64 }) else {
+        assert false; return
+    }
+    assert get_path(e2.clone(), "developer.allow_unverified_installs") == .Some(.Bool { value: true })
+    assert get_path(e2.clone(), "developer.sub") == .Some(.Int { value: 1i64 })
+
+    let .Ok(e3) = set_path(e2, "scalar", .Str { value: "x" }) else { assert false; return }
+    let .Ok(e4) = set_path(e3, "arr", .Array { items: Vec.new<SettingValue>() }) else {
+        assert false; return
+    }
+    assert set_path(e4.clone(), "scalar.child", .Int { value: 1i64 }).is_err()
+    assert set_path(e4.clone(), "arr.0", .Int { value: 1i64 }).is_err()
+    assert set_path(e4.clone(), "developer.sub.leaf", .Int { value: 1i64 }).is_err()
+
+    assert set_path(e4.clone(), "", .Int { value: 1i64 }) == .Err(.EmptyPath)
+    assert set_path(e4.clone(), "a..b", .Int { value: 1i64 }).is_err()
+    assert set_path(e4.clone(), ".a", .Int { value: 1i64 }).is_err()
+    assert set_path(e4.clone(), "a.", .Int { value: 1i64 }).is_err()
+
+    assert prepare_update_diff(e4.clone(), e4.clone()).is_none()
+    let (e5, removed) = object_remove(e4.clone(), "scalar")
+    assert removed == .Some(.Str { value: "x" })
+    assert prepare_update_diff(e4, e5.clone()).is_some()
+    let (_, missing) = object_remove(e5, "missing")
+    assert missing.is_none()
+
+    assert set_loader_setting_path(Vec.new<SettingEntry>(), "pluginOrder", .Array { items: Vec.new<SettingValue>() }).is_err()
+    assert set_loader_setting_path(Vec.new<SettingEntry>(), "disabledPlugins.0", .Str { value: "A" }).is_err()
+    assert set_loader_setting_path(Vec.new<SettingEntry>(), "disabled_plugins", .Array { items: Vec.new<SettingValue>() }).is_err()
+}
+
+test "settings schema validates types, defaults, unknown keys, and limits" {
+    let fields = Vec.new<SettingFieldSpec>()
+    fields.push(SettingFieldSpec {
+        key: "enabled",
+        kind: .Bool,
+        required: false,
+        default_value: .Some(.Bool { value: true }),
+        min_int: .None,
+        max_int: .None,
+        max_len: .None,
+    })
+    fields.push(SettingFieldSpec {
+        key: "interval",
+        kind: .Int,
+        required: true,
+        default_value: .None,
+        min_int: .Some(1i64),
+        max_int: .Some(60i64),
+        max_len: .None,
+    })
+    fields.push(SettingFieldSpec {
+        key: "label",
+        kind: .Str,
+        required: false,
+        default_value: .None,
+        min_int: .None,
+        max_int: .None,
+        max_len: .Some(5u64),
+    })
+
+    let strict_schema = SettingSchema { fields: fields.clone(), allow_unknown: false }
+
+    // Non-object root rejected.
+    assert validate_and_normalize(strict_schema.clone(), .Null) == .Err(.RootNotObject)
+
+    // Missing required key rejected.
+    assert validate_and_normalize(strict_schema.clone(), .Object { entries: Vec.new<SettingEntry>() })
+        == .Err(.MissingRequired { key: "interval" })
+
+    // Valid object fills default `enabled: true`.
+    let good_entries = Vec.new<SettingEntry>()
+    good_entries.push(SettingEntry { key: "interval", value: .Int { value: 10i64 } })
+    good_entries.push(SettingEntry { key: "label", value: .Str { value: "hello" } })
+    let .Ok(norm) = validate_and_normalize(strict_schema.clone(), .Object { entries: good_entries }) else {
+        assert false; return
+    }
+    assert object_get(norm, "enabled") == .Some(.Bool { value: true })
+
+    // Type mismatch (bool is not int).
+    let bad_type = Vec.new<SettingEntry>()
+    bad_type.push(SettingEntry { key: "interval", value: .Bool { value: true } })
+    assert validate_and_normalize(strict_schema.clone(), .Object { entries: bad_type })
+        == .Err(.TypeMismatch { key: "interval", expected: .Int })
+
+    // Bounds checks.
+    let low = Vec.new<SettingEntry>()
+    low.push(SettingEntry { key: "interval", value: .Int { value: 0i64 } })
+    assert validate_and_normalize(strict_schema.clone(), .Object { entries: low })
+        == .Err(.BelowMin { key: "interval", min: 1i64, actual: 0i64 })
+
+    let high = Vec.new<SettingEntry>()
+    high.push(SettingEntry { key: "interval", value: .Int { value: 61i64 } })
+    assert validate_and_normalize(strict_schema.clone(), .Object { entries: high })
+        == .Err(.AboveMax { key: "interval", max: 60i64, actual: 61i64 })
+
+    let too_long = Vec.new<SettingEntry>()
+    too_long.push(SettingEntry { key: "interval", value: .Int { value: 5i64 } })
+    too_long.push(SettingEntry { key: "label", value: .Str { value: "toolong" } })
+    assert validate_and_normalize(strict_schema.clone(), .Object { entries: too_long })
+        == .Err(.LengthExceeded { key: "label", max_len: 5u64, actual_len: 7u64 })
+
+    // Unknown key rejected in strict mode, kept in open mode.
+    let extra = Vec.new<SettingEntry>()
+    extra.push(SettingEntry { key: "interval", value: .Int { value: 5i64 } })
+    extra.push(SettingEntry { key: "extra", value: .Str { value: "ok" } })
+    assert validate_and_normalize(strict_schema, .Object { entries: extra.clone() })
+        == .Err(.UnknownKey { key: "extra" })
+
+    let open_schema = SettingSchema { fields, allow_unknown: true }
+    let .Ok(norm_open) = validate_and_normalize(open_schema, .Object { entries: extra }) else {
+        assert false; return
+    }
+    assert object_get(norm_open, "extra") == .Some(.Str { value: "ok" })
+}
+
+// --- filepicker.blood tests ---
+
+priv fn fp_entry(name: str, is_dir: bool, within_roots: bool, exists: bool) -> EntryFact {
+    EntryFact {
+        name: name.clone(),
+        within_roots,
+        exists,
+        is_dir,
+        is_regular_file: !is_dir,
+        size: if is_dir { 0u64 } else { 9u64 },
+        modified_ms: 1000u64,
+    }
+}
+
+test "filepicker defaults, max_entries clamp, filter length, extensions, hidden, and sort" {
+    let def = FilePickerQuery.default()
+    assert def.max_entries == DEFAULT_FILEPICKER_MAX_ENTRIES
+    assert def.include_files && def.include_folders && !def.show_hidden
+
+    // Clamp max_entries to MAX_FILEPICKER_MAX_ENTRIES (20000).
+    let clamped_q = FilePickerQuery {
+        path: .Some(""),
+        include_files: true,
+        include_folders: true,
+        filter: .None,
+        extensions: Vec.new<str>(),
+        show_hidden: false,
+        max_entries: 99999u64,
+    }
+    let .Ok(nq) = normalize_query(clamped_q) else { assert false; return }
+    assert nq.max_entries == MAX_FILEPICKER_MAX_ENTRIES
+    assert nq.path.is_none()
+
+    // Overlong filter (> 256 chars) fails cleanly.
+    let long_filter = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long_filter.len() == 257u64
+    assert compile_filter(.Some(long_filter)).is_err()
+
+    // Multi-part extension with leading dot matches `alpha.tar.gz`, rejects `myzip` and `.zip`.
+    let exts = Vec.new<str>()
+    exts.push(".TAR.GZ")
+    exts.push("ZIP")
+    let norm_ext = normalize_extensions(exts)
+    assert matches_extensions("alpha.tar.gz", norm_ext.clone())
+    assert matches_extensions("A.ZIP", norm_ext.clone())
+    assert !matches_extensions("myzip", norm_ext.clone())
+    assert !matches_extensions(".zip", norm_ext)
+
+    // Entry acceptance, sorting (dirs first, case-insensitive), and truncation.
+    let cands = Vec.new<EntryFact>()
+    cands.push(fp_entry(".hidden", false, true, true))
+    cands.push(fp_entry("escape", false, false, true))
+    cands.push(fp_entry("dangling", false, true, false))
+    cands.push(fp_entry("Beta.txt", false, true, true))
+    cands.push(fp_entry("alpha.zip", false, true, true))
+    cands.push(fp_entry("Zebra", true, true, true))
+    cands.push(fp_entry("alpha", true, true, true))
+
+    let (selected, truncated) = select_and_sort_entries(nq.clone(), cands.clone())
+    assert !truncated
+    assert selected.len() == 4u64
+    assert selected[0u64].name == "alpha"
+    assert selected[1u64].name == "Zebra"
+    assert selected[2u64].name == "alpha.zip"
+    assert selected[3u64].name == "Beta.txt"
+
+    let q_trunc = NormalizedQuery {
+        path: .None,
+        include_files: true,
+        include_folders: true,
+        filter: .None,
+        extensions: Vec.new<str>(),
+        show_hidden: false,
+        max_entries: 1u64,
+    }
+    let (only_one, was_trunc) = select_and_sort_entries(q_trunc, cands.clone())
+    assert was_trunc
+    assert only_one.len() == 1u64
+    assert only_one[0u64].name == "alpha"
+
+    // Glob filter `?eta*` matches `Beta.txt` only when folders excluded.
+    let .Ok(glob_f) = compile_filter(.Some("?eta*")) else { assert false; return }
+    let q_glob = NormalizedQuery {
+        path: .None,
+        include_files: true,
+        include_folders: false,
+        filter: glob_f,
+        extensions: Vec.new<str>(),
+        show_hidden: false,
+        max_entries: 100u64,
+    }
+    let (glob_hits, _) = select_and_sort_entries(q_glob, cands)
+    assert glob_hits.len() == 1u64
+    assert glob_hits[0u64].name == "Beta.txt"
+}
+
+// --- watch.blood tests ---
+
+test "watcher ignores dotfiles, pycache, and pyc, and classifies events correctly" {
+    assert is_ignored_name(".tmp-swap")
+    assert is_ignored_name("__pycache__")
+    assert is_ignored_name("mod.cpython-312.pyc")
+    assert is_ignored_name("MOD.PYC")
+    assert !is_ignored_name("main.py")
+    assert !is_ignored_name("index.js")
+
+    assert classify_event(.PluginRoot, .ModifyOrCreate, .Some("main.py"), false)
+        == .MarkDirty { scope: .Backend, resync_watches: false, invalidate_child: .None }
+    assert classify_event(.PluginRoot, .ModifyOrCreate, .Some(".swap"), false) == .Noop
+    assert classify_event(.PluginRoot, .DeleteOrMovedFrom, .Some("dist"), true)
+        == .MarkDirty { scope: .Frontend, resync_watches: true, invalidate_child: .Some("dist") }
+    assert classify_event(.Dist, .DeleteOrMoveSelf, .None, true)
+        == .InvalidateSubtree { dirty_scope: .Some(.Frontend), resync_watches: true }
+    assert classify_event(.PluginRoot, .QueueOverflow, .None, false) == .ResyncAllAndScan
+    assert classify_event(.PyModules, .Ignored, .None, false) == .RemoveWatch
+    assert classify_event(.PyModules, .ModifyOrCreate, .Some("sub"), true)
+        == .MarkDirty { scope: .Backend, resync_watches: true, invalidate_child: .None }
+}
+
+test "watcher debounce resets deadline, flushes backend before frontend, and gates idle sweeps" {
+    let p0 = Vec.new<PendingDirty>()
+    let p1 = mark_dirty(p0, "dbg", .Frontend, 100u64)
+    let p2 = mark_dirty(p1, "dbg", .Backend, 150u64)
+    // Burst update pushes Frontend deadline forward to 500 ms.
+    let p3 = mark_dirty(p2, "dbg", .Frontend, 200u64)
+    assert next_deadline(p3.clone()) == .Some(450u64)
+
+    let (due_early, rem_early) = take_due(p3.clone(), 449u64)
+    assert due_early.is_empty()
+    assert rem_early.len() == 2u64
+
+    // At 500 ms both are due: Backend must flush before Frontend.
+    let (due_all, rem_all) = take_due(p3, 500u64)
+    assert rem_all.is_empty()
+    assert due_all.len() == 2u64
+    assert due_all[0u64].scope == .Backend
+    assert due_all[1u64].scope == .Frontend
+
+    // Idle sweep stays paused with 0 tracked plugins; resumes at 2 s Linux interval.
+    assert !should_run_sweep(0u64, 0u64, 10000u64, LINUX_SWEEP_INTERVAL_MS)
+    assert !should_run_sweep(1u64, 1000u64, 2999u64, LINUX_SWEEP_INTERVAL_MS)
+    assert should_run_sweep(1u64, 1000u64, 3000u64, LINUX_SWEEP_INTERVAL_MS)
+
+    // Safe mode and non-debug/disabled plugins never trigger reloads.
+    assert should_trigger_reload(false, true, false)
+    assert !should_trigger_reload(true, true, false)
+    assert !should_trigger_reload(false, false, false)
+    assert !should_trigger_reload(false, true, true)
+
+    let s1 = Vec.new<FileStamp>()
+    s1.push(FileStamp { rel_path: "main.py", len: 10u64, modified_ms: .Some(1u64) })
+    let s2 = Vec.new<FileStamp>()
+    s2.push(FileStamp { rel_path: "main.py", len: 12u64, modified_ms: .Some(2u64) })
+    assert !snapshot_changed(s1.clone(), s1.clone())
+    assert snapshot_changed(s1, s2)
+}

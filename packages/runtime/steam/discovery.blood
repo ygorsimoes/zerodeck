@@ -1,0 +1,165 @@
+/// Discovery failure, tab snapshot, and injection result transitions.
+namespace steam
+
+/// Handles a non-timeout discovery failure (`crates/zerodeck-cef/src/state.rs:516-518`).
+pub fn CefMachine.on_discovery_error(mut m: CefMachine, error: str, now_ns: u64) {
+    m.on_discovery_failure(error, .DebuggerUnavailable, now_ns)
+}
+
+/// Handles a discovery timeout (`crates/zerodeck-cef/src/state.rs:520-522`).
+pub fn CefMachine.on_discovery_timeout(mut m: CefMachine, error: str, now_ns: u64) {
+    m.on_discovery_failure(error, .DebuggerTimeout, now_ns)
+}
+
+fn CefMachine.on_discovery_failure(
+    mut m: CefMachine,
+    error: str,
+    code: CefReasonCode,
+    now_ns: u64,
+) {
+    if m.phase == .Incompatible {
+        // Keep the runtime diagnosis; a transient debugger error must not replace it.
+        m.has_next_probe = true
+        m.next_probe_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        return
+    }
+    let label = match code {
+        .DebuggerTimeout => "Steam CEF debugger timed out",
+        _ => "Steam CEF debugger unavailable",
+    }
+    m.reason = .Some("${label}: ${error}")
+    m.reason_code = .Some(code)
+    match m.phase {
+        .WaitingForSteam | .Active | .Bootstrapping => {
+            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        }
+        .Attaching | .Incompatible | .Backoff | .SafeMode | .Disabled => {}
+    }
+}
+
+/// Processes a discovery snapshot (`crates/zerodeck-cef/src/state.rs:549-639`).
+/// Rejects non-GamepadUI tabs and non-loopback WebSocket URLs.
+pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u64) {
+    if m.phase == .SafeMode || m.phase == .Disabled {
+        return
+    }
+
+    let found_id: Option<str> = .None
+    let found_ws: Option<str> = .None
+    for tab in tabs {
+        if is_gamepadui_tab(tab) {
+            match tab.websocket_debugger_url {
+                .Some(ws) => {
+                    if is_loopback_ws_url(ws) {
+                        found_id = .Some(tab.id.clone())
+                        found_ws = .Some(ws.clone())
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let (.Some(tab_id), .Some(websocket_url)) = (found_id, found_ws) else {
+        if m.phase == .Active || m.phase == .Bootstrapping || m.phase == .Incompatible {
+            m.phase = .WaitingForSteam
+            m.reason = .Some("GamepadUI context is gone")
+            m.reason_code = .Some(.ContextGone)
+            m.attempt = .None
+            m.qam_ready = false
+            m.qam = QamStatus.default()
+            m.client = CefClientStatus.default()
+            m.has_next_probe = false
+            m.has_confirm_deadline = false
+        } else if m.phase == .WaitingForSteam {
+            // Expected prerequisite: never consumes the failure budget.
+            m.reason = .Some("Steam is reachable but no eligible GamepadUI context is available")
+            m.reason_code = .Some(.NoEligibleContext)
+        }
+        m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        return
+    }
+
+    if m.phase == .Incompatible {
+        let same_context = match m.attempt.clone() {
+            .Some(att) => att.context == tab_id && att.websocket_url == websocket_url,
+            .None => false,
+        }
+        let probe_due = !m.has_next_probe || now_ns >= m.next_probe_at_ns
+        if same_context && !probe_due {
+            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            return
+        }
+        // Page may have reloaded or Steam updated: forget previous diagnosis and re-probe.
+        m.client = CefClientStatus.default()
+        m.has_next_probe = false
+    }
+
+    if m.phase == .Active || m.phase == .Bootstrapping {
+        let same_context = match m.attempt.clone() {
+            .Some(att) => att.context == tab_id && att.websocket_url == websocket_url,
+            .None => false,
+        }
+        if same_context {
+            if m.phase == .Active {
+                m.reason = .None
+                m.reason_code = .None
+            } else {
+                match m.reason_code {
+                    .Some(.DebuggerUnavailable) | .Some(.DebuggerTimeout) => {
+                        m.reason = .Some("Waiting for ZeroDeck panel mount")
+                        m.reason_code = .Some(.WaitingForQamMount)
+                    }
+                    _ => {}
+                }
+            }
+            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            return
+        }
+    }
+
+    let next = m.fresh_attempt(tab_id, websocket_url)
+    m.attempt = .Some(next)
+    m.phase = .Attaching
+    m.reason = .None
+    m.reason_code = .None
+    m.qam_ready = false
+    m.qam = QamStatus.default()
+    m.has_confirm_deadline = false
+    m.injection_in_flight = false
+    m.next_discovery_at_ns = now_ns
+}
+
+/// Processes the completion of `Runtime.evaluate` (`crates/zerodeck-cef/src/state.rs:641-665`).
+/// `Ok(())` moves to `Bootstrapping` and arms the 10 s confirm deadline; it does NOT confirm!
+pub fn CefMachine.on_injection_result(
+    mut m: CefMachine,
+    result: Result<(), CefError>,
+    now_ns: u64,
+) {
+    m.injection_in_flight = false
+    match result {
+        .Ok(()) => {
+            m.qam_mode.record_injection_result(true)
+            m.phase = .Bootstrapping
+            m.reason = .None
+            m.reason_code = .None
+            m.has_confirm_deadline = true
+            m.confirm_deadline_ns = sat_add(now_ns, m.timing.confirm_timeout_ns)
+            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        }
+        .Err(err) => {
+            m.qam_mode.record_injection_result(false)
+            let msg = match err {
+                .CdpEvaluationFailed { detail } => detail,
+                .CdpResponse { detail } => detail,
+                .InvalidConfig { detail } => detail,
+                .CdpMethodNotAllowed { method } => "CDP method not allowed: ${method}",
+                .CdpTimeout => "CDP command timed out",
+                .StaleConfirmation => "stale CEF confirmation",
+            }
+            m.record_failure("bootstrap injection failed: ${msg}", .BootstrapFailed, now_ns)
+        }
+    }
+}

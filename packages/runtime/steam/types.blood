@@ -1,0 +1,263 @@
+/// Wire-facing CEF types, events, and decision vocabulary.
+namespace steam
+
+// --- Wire-facing types & state machine vocabulary ---
+
+/// Outcome the injected bootstrap reports for one injection attempt
+/// (`crates/zerodeck-cef/src/state.rs:17-24`).
+@derive(Copy, Eq)
+pub enum BootstrapOutcome {
+    /// React and the loader module started.
+    Ready,
+    /// The page exposes a module system this build cannot bootstrap.
+    Incompatible,
+    /// The page looked bootstrappable but the loader could not start.
+    Failed,
+}
+
+/// Bootstrap report bound to one daemon instance, CEF target and attempt
+/// (`crates/zerodeck-cef/src/state.rs:28-43`).
+@derive(Eq)
+pub struct BootstrapReport {
+    pub instance: str,
+    pub context: str,
+    pub attempt: str,
+    pub outcome: BootstrapOutcome,
+    pub strategy: Option<str>,
+    pub reason: Option<str>,
+}
+
+/// Runtime capability reported by the injected page bootstrap
+/// (`crates/zerodeck-protocol/src/cef.rs:27-46`).
+@derive(Eq)
+pub struct CefClientStatus {
+    pub runtime: str,
+    pub strategy: Option<str>,
+    pub reason: Option<str>,
+}
+
+pub fn CefClientStatus.default() -> CefClientStatus {
+    CefClientStatus {
+        runtime: "unknown",
+        strategy: .None,
+        reason: .None,
+    }
+}
+
+fn client_incompatible(report: BootstrapReport) -> CefClientStatus {
+    CefClientStatus {
+        runtime: "incompatible",
+        strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),
+        reason: bound_opt_str(report.reason, MAX_DIAGNOSTIC_CHARS),
+    }
+}
+
+fn client_ready(report: BootstrapReport) -> CefClientStatus {
+    CefClientStatus {
+        runtime: "ready",
+        strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),
+        reason: .None,
+    }
+}
+
+/// Bounded, machine-readable failure kept for diagnosis and persisted across a restart
+/// (`crates/zerodeck-protocol/src/cef.rs:12-21`).
+/// `at_s` is derived strictly from the injected monotonic `now_ns` (no wall clock in pure core).
+@derive(Eq)
+pub struct CefFailure {
+    pub code: str,
+    pub reason: Option<str>,
+    pub count: u64,
+    pub at_s: u64,
+}
+
+/// Confirmation sent by the injected frontend for one specific injection attempt
+/// (`crates/zerodeck-cef/src/state.rs:79-92`).
+@derive(Eq)
+pub struct CefConfirmation {
+    pub instance: str,
+    pub context: str,
+    pub attempt: str,
+    pub qam_ready: bool,
+    pub qam: Option<QamStatus>,
+}
+
+/// One injection attempt, bound to a daemon instance, CEF target and attempt id
+/// (`crates/zerodeck-cef/src/state.rs:96-101`).
+@derive(Eq)
+pub struct InjectionAttempt {
+    pub instance: str,
+    pub context: str,
+    pub attempt: str,
+    pub websocket_url: str,
+}
+
+/// Timing and failure policy for the supervisor (`crates/zerodeck-cef/src/state.rs:105-132`).
+@derive(Copy, Eq)
+pub struct CefTiming {
+    pub poll_interval_ns: u64,
+    pub confirm_timeout_ns: u64,
+    pub heartbeat_timeout_ns: u64,
+    pub retry_base_ns: u64,
+    pub retry_max_ns: u64,
+    pub incompatible_probe_ns: u64,
+    pub failure_window_ns: u64,
+    pub failures_before_safe_mode: u64,
+}
+
+/// Default timings from `crates/zerodeck-cef/src/state.rs:120-131` and analysis §5.4.
+pub fn CefTiming.default() -> CefTiming {
+    CefTiming {
+        poll_interval_ns: DEFAULT_POLL_INTERVAL_NS,
+        confirm_timeout_ns: DEFAULT_CONFIRM_TIMEOUT_NS,
+        heartbeat_timeout_ns: DEFAULT_HEARTBEAT_TIMEOUT_NS,
+        retry_base_ns: DEFAULT_RETRY_BASE_NS,
+        retry_max_ns: DEFAULT_RETRY_MAX_NS,
+        incompatible_probe_ns: DEFAULT_INCOMPATIBLE_PROBE_NS,
+        failure_window_ns: DEFAULT_FAILURE_WINDOW_NS,
+        failures_before_safe_mode: DEFAULT_FAILURES_BEFORE_SAFE_MODE,
+    }
+}
+
+/// Machine phase (`crates/zerodeck-cef/src/state.rs:135-162`).
+@derive(Copy, Eq)
+pub enum Phase {
+    WaitingForSteam,
+    Attaching,
+    Bootstrapping,
+    Active,
+    Incompatible,
+    Backoff,
+    SafeMode,
+    Disabled,
+}
+
+/// Exact wire string for `Phase` (`crates/zerodeck-cef/src/state.rs:149-161`).
+pub fn Phase.as_str(phase: Phase) -> str {
+    match phase {
+        .WaitingForSteam => "waiting_for_steam",
+        .Attaching => "attaching",
+        .Bootstrapping => "bootstrapping",
+        .Active => "active",
+        .Incompatible => "incompatible",
+        .Backoff => "backoff",
+        .SafeMode => "safe_mode",
+        .Disabled => "disabled",
+    }
+}
+
+/// Stable categories for `CefStatus.reason_code` (`crates/zerodeck-cef/src/state.rs:169-208`).
+@derive(Copy, Eq)
+pub enum CefReasonCode {
+    DebuggerUnavailable,
+    DebuggerTimeout,
+    NoEligibleContext,
+    ContextGone,
+    BootstrapFailed,
+    ConfirmationTimeout,
+    WaitingForQamMount,
+    HeartbeatLost,
+    RuntimeIncompatible,
+    SafeMode,
+}
+
+/// Exact wire string for `CefReasonCode` (`crates/zerodeck-cef/src/state.rs:192-207`).
+pub fn CefReasonCode.as_str(code: CefReasonCode) -> str {
+    match code {
+        .DebuggerUnavailable => "debugger_unavailable",
+        .DebuggerTimeout => "debugger_timeout",
+        .NoEligibleContext => "no_eligible_context",
+        .ContextGone => "context_gone",
+        .BootstrapFailed => "bootstrap_failed",
+        .ConfirmationTimeout => "confirmation_timeout",
+        .WaitingForQamMount => "waiting_for_qam_mount",
+        .HeartbeatLost => "heartbeat_lost",
+        .RuntimeIncompatible => "runtime_incompatible",
+        .SafeMode => "safe_mode",
+    }
+}
+
+/// Errors returned by confirmation/heartbeat/bootstrap checks and CDP boundaries
+/// (`crates/zerodeck-cef/src/error.rs:5-47`).
+@derive(Eq)
+pub enum CefError {
+    StaleConfirmation,
+    CdpTimeout,
+    CdpEvaluationFailed { detail: str },
+    CdpResponse { detail: str },
+    CdpMethodNotAllowed { method: str },
+    InvalidConfig { detail: str },
+}
+
+/// Public snapshot of the Steam integration (`crates/zerodeck-protocol/src/cef.rs:52-84`).
+@derive(Eq)
+pub struct CefStatus {
+    pub state: str,
+    pub reason: Option<str>,
+    pub reason_code: Option<str>,
+    pub attempt: Option<str>,
+    pub context: Option<str>,
+    pub qam_ready: bool,
+    pub qam: QamStatus,
+    pub consecutive_failures: u64,
+    pub retry_in_ms: Option<u64>,
+    pub client: CefClientStatus,
+    pub last_failure: Option<CefFailure>,
+}
+
+/// Events fed into the pure CEF state machine (`docs/migration/zerodeck-blood-analysis.md` §5.4).
+@derive(Eq)
+pub enum Event {
+    /// Steam or its eligible GamepadUI tab is absent.
+    SteamMissing,
+    /// Local CDP `/json` discovery failed without timing out.
+    DiscoveryError { detail: str },
+    /// Local CDP `/json` discovery timed out.
+    DiscoveryTimeout { detail: str },
+    /// Discovery returned a list of CEF targets (tab appears, rotates, or disappears).
+    TabsObserved { tabs: Vec<CdpTabDescriptor> },
+    /// CDP `Runtime.evaluate` completed. `ok = true` moves to `Bootstrapping` and does NOT confirm.
+    EvaluateFinished { ok: bool, detail: str },
+    /// Frontend confirmation bound to daemon instance, context and attempt.
+    Confirm { confirmation: CefConfirmation },
+    /// Frontend heartbeat bound to daemon instance, context and attempt.
+    Heartbeat { confirmation: CefConfirmation },
+    /// Page bootstrap runtime report (`ready`, `incompatible`, or `failed`).
+    BootstrapReported { report: BootstrapReport },
+    /// Explicit bootstrap/injection failure reported by the frontend or supervisor.
+    Failure { reason: str },
+    /// Live operator/controller change to the native QAM mode (`off` / `auto` / `on`).
+    ModeChanged { mode: QamMode },
+    /// Operator request to clear safe mode and resume discovery.
+    ResetSafeMode,
+    /// Monotonic time advanced to `now_ns`.
+    Tick,
+}
+
+/// Decisions emitted by the pure CEF state machine (`crates/zerodeck-cef/src/state.rs:212-217`,
+/// extended for `Event -> Decision` transitions from analysis §5.4).
+@derive(Eq)
+pub enum Decision {
+    /// Poll the loopback CDP `/json` endpoint.
+    Discover,
+    /// Sleep for `duration_ns` before evaluating timers again.
+    Wait { duration_ns: u64 },
+    /// Invalidate a previous attempt before opening a replacement or accepting new messages.
+    InvalidateAttempt { attempt: str },
+    /// Open a new injection attempt bound to `instance`, `context`, `attempt` and loopback WS URL.
+    OpenAttempt { attempt: InjectionAttempt },
+    /// Execute `Runtime.evaluate` for the open attempt.
+    Inject { attempt: InjectionAttempt },
+    /// Evaluation finished (or bundle connected without mount); still waiting for confirmation.
+    AwaitConfirmation { attempt: str, deadline_ns: u64 },
+    /// Confirmation accepted; machine is `Active`.
+    Confirmed { attempt: str, qam_ready: bool },
+    /// Failure recorded inside budget; wait `wait_ns` in `Backoff` before next discovery.
+    Retry { wait_ns: u64, failure_count: u64 },
+    /// Client runtime reported incompatible; re-probe in `wait_ns` (default 60 s) or context change.
+    ProbeLater { wait_ns: u64 },
+    /// Failure budget exhausted inside `failure_window_ns`; supervisor entered `SafeMode`.
+    Suspend { reason: str, failure_count: u64 },
+    /// Machine is `SafeMode` or `Disabled`.
+    Idle,
+}

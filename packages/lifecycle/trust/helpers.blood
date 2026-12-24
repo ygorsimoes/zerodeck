@@ -1,0 +1,127 @@
+/// Validation helpers and preview revocation key formatting.
+namespace trust
+
+// --- Pure validation and comparison helpers ---
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn str_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_positive_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    if val == 0u64 { .None } else { .Some(val) }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+/// Validates a preview revocation entry `<pr>/<64-char-lowercase-hex>`
+/// (`crates/zerodeck-protocol/src/preview.rs:201-212`).
+pub fn is_valid_revocation(value: str) -> bool {
+    let slash_idx = 0u64
+    let found = false
+    for i in 0u64..value.len() {
+        if value.byte(i) == 47u8 {
+            if found {
+                return false
+            }
+            slash_idx = i
+            found = true
+        }
+    }
+    if !found || slash_idx == 0u64 || slash_idx + 65u64 != value.len() {
+        return false
+    }
+    let pr_buf = std.bytes.Bytes.with_capacity(slash_idx)
+    for i in 0u64..slash_idx {
+        pr_buf.push_byte(value.byte(i))
+    }
+    let pr_str = try {
+        pr_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    if parse_positive_u64(pr_str).is_none() {
+        return false
+    }
+    for i in (slash_idx + 1u64)..value.len() {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonical revocation key `<pr>/<digest>`.
+pub fn revocation_key(pr: u64, digest: str) -> str {
+    "$pr/$digest"
+}

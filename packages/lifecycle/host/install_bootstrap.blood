@@ -1,0 +1,158 @@
+/// Two-phase bootstrap prepare and confirm decisions.
+namespace host
+
+// --- Two-phase bootstrap decisions (`crates/zerodeck-updater/src/bootstrap.rs`) ---
+
+@derive(Copy, Eq)
+pub enum PendingTxPhase {
+    Prepared,
+    Switched,
+}
+
+@derive(Eq)
+pub struct BootstrapPrepareInput {
+    pub generation_id: str,
+    pub generation_valid: bool,
+    pub convert: bool,
+    pub check_only: bool,
+    pub has_unconsumed_apply_request: bool,
+    pub has_pending_activation: bool,
+    pub has_committed_journal: bool,
+    pub current_generation: Option<str>,
+    pub current_generation_valid: bool,
+    pub confirmed_generation: Option<str>,
+    pub confirmed_generation_valid: bool,
+    pub existing_rollback_target: Option<str>,
+}
+
+@derive(Eq)
+pub struct BootstrapOutcome {
+    pub generation: str,
+    pub previous: Option<str>,
+    pub rollback_target: Option<str>,
+    pub changed: bool,
+    pub confirmed: bool,
+}
+
+/// Validates and computes a bootstrap prepare step (`bootstrap.rs:43-190`).
+pub fn decide_bootstrap_prepare(inp: BootstrapPrepareInput) -> Result<BootstrapOutcome, InstallRefusal> {
+    if inp.has_unconsumed_apply_request {
+        return .Err(.PendingApplyRequest)
+    }
+    if !is_valid_sha256(inp.generation_id) {
+        return .Err(.InvalidGenerationId)
+    }
+    if !inp.generation_valid {
+        return .Err(.ExistingDestinationIntegrityFailed)
+    }
+    if inp.has_pending_activation {
+        return .Err(.PendingActivation)
+    }
+
+    // Same generation already active: idempotent (`bootstrap.rs:79-116`).
+    let gen_id = inp.generation_id.clone()
+    if inp.current_generation == .Some(gen_id.clone()) {
+        let already_confirmed = inp.confirmed_generation == .Some(gen_id.clone())
+        if inp.check_only {
+            return .Ok(BootstrapOutcome {
+                generation: gen_id,
+                previous: inp.current_generation.clone(),
+                rollback_target: inp.existing_rollback_target.clone(),
+                changed: false,
+                confirmed: false,
+            })
+        }
+        return .Ok(BootstrapOutcome {
+            generation: gen_id,
+            previous: .None,
+            rollback_target: inp.existing_rollback_target.clone(),
+            changed: !already_confirmed,
+            confirmed: true,
+        })
+    }
+
+    if inp.current_generation is .Some(_) {
+        if !inp.convert {
+            return .Err(.ExistingInstallRequiresConvert)
+        }
+        if !inp.current_generation_valid {
+            return .Err(.CorruptPreviousGeneration)
+        }
+    }
+
+    let rollback_target = inp.existing_rollback_target.clone()
+    if inp.current_generation is .Some(prev) {
+        rollback_target = .Some(prev.clone())
+    } else if inp.confirmed_generation is .Some(conf) {
+        if conf != gen_id && inp.confirmed_generation_valid {
+            rollback_target = .Some(conf.clone())
+        }
+    }
+
+    if inp.check_only {
+        return .Ok(BootstrapOutcome {
+            generation: gen_id,
+            previous: inp.current_generation.clone(),
+            rollback_target,
+            changed: false,
+            confirmed: false,
+        })
+    }
+    if inp.has_committed_journal {
+        return .Err(.CommittedJournalPresent)
+    }
+
+    .Ok(BootstrapOutcome {
+        generation: gen_id,
+        previous: inp.current_generation.clone(),
+        rollback_target,
+        changed: true,
+        confirmed: false,
+    })
+}
+
+@derive(Eq)
+pub struct BootstrapConfirmInput {
+    pub current_generation: Option<str>,
+    pub confirmed_generation: Option<str>,
+    pub pending_candidate: Option<str>,
+    pub pending_previous: Option<str>,
+    pub pending_phase: Option<PendingTxPhase>,
+    pub rollback_target: Option<str>,
+}
+
+/// Validates and computes a bootstrap confirm step (`bootstrap.rs:202-279`).
+pub fn decide_bootstrap_confirm(inp: BootstrapConfirmInput) -> Result<BootstrapOutcome, InstallRefusal> {
+    let candidate = match inp.pending_candidate {
+        .Some(c) => c.clone(),
+        .None => match inp.current_generation {
+            .Some(curr_v) => {
+                let curr = curr_v.clone()
+                if inp.confirmed_generation == .Some(curr.clone()) {
+                    return .Ok(BootstrapOutcome {
+                        generation: curr,
+                        previous: .None,
+                        rollback_target: inp.rollback_target.clone(),
+                        changed: false,
+                        confirmed: true,
+                    })
+                }
+                return .Err(.PendingActivation)
+            }
+            .None => return .Err(.PendingActivation),
+        },
+    }
+    if inp.current_generation != .Some(candidate.clone()) {
+        return .Err(.StaleGeneration)
+    }
+    if inp.pending_phase != .Some(.Switched) {
+        return .Err(.PendingActivation)
+    }
+    .Ok(BootstrapOutcome {
+        generation: candidate,
+        previous: inp.pending_previous.clone(),
+        rollback_target: inp.rollback_target.clone(),
+        changed: true,
+        confirmed: true,
+    })
+}

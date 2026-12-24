@@ -1,0 +1,226 @@
+/// Detach hand-off queue bridging `http.StreamApp` upgrades into the multiplexed WebSocket loop.
+namespace gateway_http
+
+/// Why a multiplexed WebSocket connection ended.
+@derive(Copy, Eq)
+pub enum WsCloseReason {
+    /// Clean RFC 6455 close handshake completed (and close echo flushed).
+    CleanClose,
+    /// Peer closed the underlying TCP stream (EOF or hangup).
+    PeerClosed,
+    /// Keepalive ping went unanswered past `pong_timeout_ns`.
+    IdleTimeout,
+    /// Underlying socket error or poll registration failure.
+    IoError,
+    /// Explicitly closed during `WsLoop.close`.
+    Shutdown,
+}
+
+/// One session event tagged with the connection's poller token and reactor `ConnId`.
+pub struct WsConnEvent {
+    pub token: std.sys.Token,
+    pub conn_id: http.ConnId,
+    pub event: ws_session.Event,
+}
+
+/// Accounting record emitted once when a connection leaves `WsLoop`.
+@derive(Copy, Eq)
+pub struct WsCloseReport {
+    pub token: std.sys.Token,
+    pub conn_id: http.ConnId,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub reason: WsCloseReason,
+}
+
+/// Non-linear internal representation of a detached socket waiting to enter `WsLoop`.
+///
+/// Mirrors `pkg/http`'s own `DetachedSlot`: unpacked from `http.DetachedConn` on hand-off
+/// inside `on_upgrade_detach` and reconstructed via `http.Duplex.from_fd` when drained.
+priv struct QueuedDetach {
+    priv id: http.ConnId,
+    priv fd: i32,
+    priv buffered: std.bytes.Bytes,
+    priv session: Option<str>,
+}
+
+/// Pending validated `?session=` query parameter captured in `StreamApp.handle` before
+/// `on_upgrade_detach` runs for the same `ConnId`.
+priv struct PendingSession {
+    priv id: http.ConnId,
+    priv session: Option<str>,
+}
+
+priv struct DetachState {
+    priv items: Vec<QueuedDetach>,
+    priv sessions: Vec<PendingSession>,
+}
+
+/// Shareable queue bridging `http.StreamApp.on_upgrade_detach` to `WsLoop`.
+pub struct WsDetachQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<DetachState>>,
+}
+
+/// Creates a new empty `WsDetachQueue`.
+pub fn WsDetachQueue.new() -> WsDetachQueue {
+    WsDetachQueue {
+        inner: std.sync.Shared.new<std.sync.Mutex<DetachState>>(
+            std.sync.Mutex.new<DetachState>(DetachState {
+                items: Vec.new<QueuedDetach>(),
+                sessions: Vec.new<PendingSession>(),
+            }),
+        ),
+    }
+}
+
+/// Returns a shared reference to the same queue; release every reference with `.release()`.
+pub fn WsDetachQueue.share(q: WsDetachQueue) -> WsDetachQueue {
+    WsDetachQueue { inner: std.sync.Shared.share<std.sync.Mutex<DetachState>>(q.inner) }
+}
+
+priv fn take_pending_session(mut sessions: Vec<PendingSession>, id: http.ConnId) -> Option<str> {
+    let n = sessions.len()
+    let found: Option<str> = .None
+    let kept = Vec.new<PendingSession>()
+    let i: u64 = 0u64
+    while i < n {
+        if found is .None && sessions[i].id == id {
+            found = sessions[i].session.clone()
+        } else {
+            kept.push(PendingSession {
+                id: sessions[i].id,
+                session: sessions[i].session.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    sessions = kept
+    found
+}
+
+priv fn mutex_record_session(m: std.sync.Mutex<DetachState>, id: http.ConnId, session: Option<str>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        let _ = take_pending_session(mut st.sessions, id)
+        st.sessions.push(PendingSession { id, session: session.clone() })
+    })
+}
+
+priv fn mutex_push_detach(m: std.sync.Mutex<DetachState>, mut pending: Option<QueuedDetach>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        let taken = std.mem.replace<Option<QueuedDetach>>(mut pending, .None)
+        if move taken is .Some(item) {
+            let QueuedDetach { id, fd, buffered, session: _ } = move item
+            let session = take_pending_session(mut st.sessions, id)
+            st.items.push(QueuedDetach { id, fd, buffered, session })
+        }
+    })
+}
+
+priv fn mutex_detach_len(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 {
+        st.items.len()
+    })
+}
+
+priv fn mutex_take_all_detach(m: std.sync.Mutex<DetachState>) -> Vec<QueuedDetach> {
+    std.sync.Mutex.with<DetachState, Vec<QueuedDetach>>(m, |mut st: DetachState| -> Vec<QueuedDetach> {
+        std.mem.replace<Vec<QueuedDetach>>(mut st.items, Vec.new<QueuedDetach>())
+    })
+}
+
+/// Records the validated `?session=` parameter for an upgrading WebSocket connection.
+pub fn WsDetachQueue.record_session(q: WsDetachQueue, id: http.ConnId, session: Option<str>) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| {
+            mutex_record_session(m, id, session.clone())
+        },
+    )
+}
+
+/// Enqueues a detached connection without blocking the reactor thread.
+pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) {
+    let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
+    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| {
+            mutex_push_detach(m, mut pending)
+        },
+    )
+}
+
+/// Number of detached connections currently waiting to be adopted.
+pub fn WsDetachQueue.len(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_detach_len(m)
+        },
+    )
+}
+
+/// Drains all queued detached connections into `ws_loop`, registering them on its poller.
+///
+/// Returns how many connections were adopted. Failed registrations are closed cleanly.
+pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let batch: Vec<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Vec<QueuedDetach>>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> Vec<QueuedDetach> {
+            mutex_take_all_detach(m)
+        },
+    )
+    let adopted: u64 = 0u64
+    for item in move batch {
+        let QueuedDetach { id, fd, buffered, session } = move item
+        let duplex = http.Duplex.from_fd(id, std.os.from_raw(fd), move buffered)
+        if (try ws_loop.adopt_duplex_with_session(move duplex, now_ns, session)) is .Ok(_) {
+            adopted = adopted + 1u64
+        }
+    }
+    adopted
+}
+
+/// Releases this queue reference, closing any un-drained detached descriptors when the last
+/// reference is dropped.
+pub fn WsDetachQueue.release(move q: WsDetachQueue) needs { std.sys.Net } {
+    let WsDetachQueue { inner } = move q
+    std.sync.Shared.release_with<std.sync.Mutex<DetachState>>(
+        move inner,
+        |move m: std.sync.Mutex<DetachState>| {
+            let st = std.sync.Mutex.into_inner<DetachState>(move m)
+            for item in move st.items {
+                let QueuedDetach { id: _, fd, buffered: _, session: _ } = move item
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+            }
+        },
+    )
+}
+
+/// `http.StreamApp` layer that shares `handle_stream_request` with `GatewayStreamApp` and
+/// hands off detached `/ws` connections into `queue` without blocking the reactor thread.
+pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_stream_routes(mut b)?
+    }
+
+    fn check_head(_req: http.Request) -> http.HeadVerdict {
+        .Proceed
+    }
+
+    fn handle(
+        _id: http.ConnId,
+        mut req: http.Request,
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        handle_stream_request(cfg, mut req, date, close, mut tx)
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        queue.push(move detached)
+    }
+}

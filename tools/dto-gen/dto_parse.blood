@@ -1,0 +1,234 @@
+/// JSON parsing and validation of DTO specifications.
+namespace dto_gen
+
+// --- JSON parsing --------------------------------------------------------------
+
+priv fn req_str(obj: std.json.Value, field: str, path: str) -> Result<str, GenError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let .Some(s) = v.as_str() else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    .Ok(s.clone())
+}
+
+priv fn opt_str(obj: std.json.Value, field: str, path: str) -> Result<Option<str>, GenError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Ok(.None)
+    }
+    match v {
+        std.json.Value.Null => .Ok(.None),
+        _ => match v.as_str() {
+            .Some(s) => .Ok(.Some(s.clone())),
+            .None => .Err(.InvalidField { path: path.clone(), field: field.clone() }),
+        },
+    }
+}
+
+priv fn opt_str_or_empty(obj: std.json.Value, field: str, path: str) -> Result<str, GenError> {
+    match opt_str(obj, field, path)? {
+        .Some(s) => .Ok(s),
+        .None => .Ok(""),
+    }
+}
+
+priv fn req_bool(obj: std.json.Value, field: str, path: str) -> Result<bool, GenError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let .Some(b) = v.as_bool() else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    .Ok(b)
+}
+
+priv fn opt_bool(obj: std.json.Value, field: str, path: str) -> Result<bool, GenError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Ok(false)
+    }
+    let .Some(b) = v.as_bool() else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    .Ok(b)
+}
+
+priv fn req_u64(obj: std.json.Value, field: str, path: str) -> Result<u64, GenError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let .Some(n) = v.as_u64() else {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    .Ok(n)
+}
+
+priv fn parse_str_array(obj: std.json.Value, field: str, path: str) -> Result<Vec<str>, GenError> {
+    let .Some(arr) = obj.get_view(field) else {
+        return .Ok(Vec.new<str>())
+    }
+    if !arr.is_array() {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let count = arr.len()
+    let out = Vec.with_capacity<str>(count)
+    for i in 0u64..count {
+        let .Some(item) = arr.at_view(i) else {
+            return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+        }
+        let .Some(s) = item.as_str() else {
+            return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+        }
+        out.push(s.clone())
+    }
+    .Ok(out)
+}
+
+priv fn parse_field(item: std.json.Value, path: str) -> Result<FieldSpec, GenError> {
+    if !item.is_object() {
+        return .Err(.InvalidField { path: path.clone(), field: "fields" })
+    }
+    let rust_name = opt_str_or_empty(item, "rust_name", path)?
+    let name = req_str(item, "name", path)?
+    let ty = req_str(item, "type", path)?
+    let optional = opt_bool(item, "optional", path)?
+    let nullable = opt_bool(item, "nullable", path)?
+    let has_default = opt_bool(item, "default", path)?
+    let skip_none = opt_bool(item, "skip_serializing_if_none", path)?
+    let doc = parse_str_array(item, "doc", path)?
+    .Ok(FieldSpec {
+        rust_name: rust_name,
+        name: name,
+        ty: ty,
+        optional: optional,
+        nullable: nullable,
+        has_default: has_default,
+        skip_serializing_if_none: skip_none,
+        doc: doc,
+    })
+}
+
+priv fn parse_fields_array(obj: std.json.Value, field: str, path: str) -> Result<Vec<FieldSpec>, GenError> {
+    let .Some(arr) = obj.get_view(field) else {
+        return .Ok(Vec.new<FieldSpec>())
+    }
+    if !arr.is_array() {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let count = arr.len()
+    let out = Vec.with_capacity<FieldSpec>(count)
+    for i in 0u64..count {
+        let .Some(item) = arr.at_view(i) else {
+            return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+        }
+        out.push(parse_field(item, path)?)
+    }
+    .Ok(out)
+}
+
+priv fn parse_variant(item: std.json.Value, kind: str, path: str) -> Result<VariantSpec, GenError> {
+    if !item.is_object() {
+        return .Err(.InvalidField { path: path.clone(), field: "variants" })
+    }
+    let rust_name = opt_str_or_empty(item, "rust_name", path)?
+    let doc = parse_str_array(item, "doc", path)?
+    let is_default = opt_bool(item, "default", path)?
+    let name = if kind == "string_enum" || kind == "tagged_enum" {
+        req_str(item, "name", path)?
+    } else {
+        ""
+    }
+    let value = if kind == "number_enum" {
+        req_u64(item, "value", path)?
+    } else {
+        0u64
+    }
+    let ty = if kind == "untagged_enum" {
+        req_str(item, "type", path)?
+    } else {
+        ""
+    }
+    let fields = if kind == "tagged_enum" {
+        parse_fields_array(item, "fields", path)?
+    } else {
+        Vec.new<FieldSpec>()
+    }
+    .Ok(VariantSpec {
+        rust_name: rust_name,
+        name: name,
+        value: value,
+        ty: ty,
+        doc: doc,
+        fields: fields,
+        is_default: is_default,
+    })
+}
+
+priv fn parse_variants_array(obj: std.json.Value, kind: str, path: str) -> Result<Vec<VariantSpec>, GenError> {
+    let .Some(arr) = obj.get_view("variants") else {
+        return .Err(.InvalidField { path: path.clone(), field: "variants" })
+    }
+    if !arr.is_array() {
+        return .Err(.InvalidField { path: path.clone(), field: "variants" })
+    }
+    let count = arr.len()
+    let out = Vec.with_capacity<VariantSpec>(count)
+    for i in 0u64..count {
+        let .Some(item) = arr.at_view(i) else {
+            return .Err(.InvalidField { path: path.clone(), field: "variants" })
+        }
+        out.push(parse_variant(item, kind, path)?)
+    }
+    .Ok(out)
+}
+
+pub fn parse_dto(text: str, path: str) -> Result<DtoSpec, GenError> {
+    let root = try {
+        std.json.Value.parse_bytes(std.bytes.of_str(text).view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson { path: path.clone() }),
+    }
+    if !root.is_object() {
+        return .Err(.MalformedJson { path: path.clone() })
+    }
+    let schema = req_u64(root, "schema", path)?
+    if schema != DTO_SCHEMA {
+        return .Err(.UnsupportedSchema { path: path.clone(), schema: schema })
+    }
+    let name = req_str(root, "name", path)?
+    let source = opt_str_or_empty(root, "source", path)?
+    let kind = req_str(root, "kind", path)?
+    let doc = parse_str_array(root, "doc", path)?
+    let rename_all = opt_str(root, "rename_all", path)?
+    let tag = opt_str(root, "tag", path)?
+    let untagged = opt_bool(root, "untagged", path)?
+    let deny_unknown = opt_bool(root, "deny_unknown_fields", path)?
+    let opt_nullable = opt_bool(root, "optional_fields_nullable", path)?
+    let flatten = parse_str_array(root, "flatten", path)?
+
+    let fields = Vec.new<FieldSpec>()
+    let variants = Vec.new<VariantSpec>()
+    if kind == "struct" {
+        fields = parse_fields_array(root, "fields", path)?
+    } else if kind == "string_enum" || kind == "tagged_enum" || kind == "untagged_enum" || kind == "number_enum" {
+        variants = parse_variants_array(root, kind, path)?
+    } else {
+        return .Err(.UnsupportedKind { path: path.clone(), kind: kind })
+    }
+
+    .Ok(DtoSpec {
+        schema: schema,
+        name: name,
+        source: source,
+        kind: kind,
+        doc: doc,
+        rename_all: rename_all,
+        tag: tag,
+        untagged: untagged,
+        deny_unknown_fields: deny_unknown,
+        optional_fields_nullable: opt_nullable,
+        flatten: flatten,
+        fields: fields,
+        variants: variants,
+    })
+}

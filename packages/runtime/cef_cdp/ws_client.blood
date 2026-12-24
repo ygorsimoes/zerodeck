@@ -1,0 +1,451 @@
+/// Non-blocking loopback RFC 6455 WebSocket client for CDP `Runtime.evaluate`.
+namespace cef_cdp
+
+// --- Non-blocking RFC 6455 loopback WebSocket client for CDP ---
+
+/// Progress result of one non-blocking `WsCdpClient.step` turn.
+pub enum WsEvalStep {
+    Pending,
+    Done,
+    Failed { err: steam.CefError },
+}
+
+@derive(Copy, Eq)
+priv enum WsPhase {
+    Handshake,
+    Open,
+    Closing,
+}
+
+priv struct WsCdpState {
+    phase: WsPhase,
+    expected_accept: str,
+    command_id: u64,
+    command_json: str,
+    tx: Vec<u8>,
+    tx_off: u64,
+    rx: std.bytes.Bytes,
+    rx_off: u64,
+    decoder: ws_session.FrameDecoder,
+    assembling: bool,
+    frag_buf: std.bytes.Bytes,
+    max_message_bytes: u64,
+    deadline_ns: u64,
+    pongs_sent: u64,
+    events_skipped: u64,
+    close_received: bool,
+}
+
+/// Non-blocking single-command RFC 6455 WebSocket client for `Runtime.evaluate`.
+/// Reuses `ws_session.FrameDecoder` (`require_mask: false`) and `ws_session.encode_masked_frame`.
+pub struct WsCdpClient {
+    priv fd: Option<std.os.Fd>,
+    priv inner: Option<WsCdpState>,
+    pub pongs_sent: u64,
+    pub events_skipped: u64,
+}
+
+priv fn queue_masked_frame(
+    mut st: WsCdpState,
+    opcode: ws_session.Opcode,
+    payload: [u8],
+) -> Result<(), steam.CefError> needs { std.sys.Random } {
+    let mask: [u8; 4] = match random_mask_key() {
+        .Ok(m) => m,
+        .Err(err) => return .Err(err),
+    };
+    match ws_session.encode_masked_frame(opcode, true, mask, payload) {
+        .Ok(frame) => {
+            if st.tx_off >= st.tx.len() {
+                st.tx = move frame
+                st.tx_off = 0u64
+            } else {
+                let rem = st.tx.len() - st.tx_off
+                let merged = std.bytes.Bytes.with_capacity(rem + frame.len())
+                merged.push_bytes(st.tx.view_of()[st.tx_off..st.tx.len()])
+                merged.push_bytes(frame.view_of())
+                st.tx = merged.into_vec()
+                st.tx_off = 0u64
+            }
+            .Ok(())
+        }
+        .Err(_) => .Err(.CdpResponse { detail: "failed to encode masked WS frame" }),
+    }
+}
+
+priv fn compact_rx(mut st: WsCdpState) {
+    if st.rx_off == 0u64 {
+        return
+    }
+    let len = st.rx.len()
+    if st.rx_off >= len {
+        st.rx.clear()
+        st.rx_off = 0u64
+        return
+    }
+    let rem = len - st.rx_off
+    if st.rx_off >= rem {
+        let next = std.bytes.Bytes.with_capacity(rem)
+        next.push_bytes(st.rx.view_range(st.rx_off, len))
+        st.rx = move next
+        st.rx_off = 0u64
+    }
+}
+
+/// Opens a loopback WebSocket connection for exactly one allowlisted `Runtime.evaluate` call.
+pub fn WsCdpClient.open(
+    cfg: CdpConfig,
+    ws_url: str,
+    command_id: u64,
+    method: str,
+    expression: str,
+    now_ns: u64,
+) -> Result<WsCdpClient, steam.CefError> needs { std.sys.Net, std.sys.Random } {
+    cfg.validate()?
+    if !steam_bundle.allows_websocket_url(cfg.debugger_base_url, ws_url) {
+        return .Err(.InvalidConfig {
+            detail: "CDP websocket URL is outside the configured loopback debugger endpoint",
+        })
+    }
+    let command_json = steam_bundle.build_runtime_evaluate_command(command_id, method, expression)?
+    let ep = steam_bundle.parse_loopback_ws_endpoint(ws_url)?
+    let addr = socket_addr_for_loopback(ep)
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        err => return .Err(.CdpResponse { detail: "CDP WS connect failed: ${io_error_desc(err)}" }),
+    }
+    let nb_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_ok is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.CdpResponse { detail: "CDP WS set_nonblocking failed: ${io_error_desc(err)}" })
+    }
+
+    let ws_key: str = match generate_ws_key() {
+        .Ok(k) => k,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(err)
+        }
+    };
+    let expected_accept = ws_accept_key(ws_key)
+    let req = std.bytes.Bytes.with_capacity(ep.path.len() + ep.authority.len() + 192u64)
+    req.push_str("GET ")
+    req.push_str(ep.path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(ep.authority)
+    req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    req.push_str(ws_key)
+    req.push_str("\r\n\r\n")
+
+    .Ok(WsCdpClient {
+        fd: .Some(move fd),
+        inner: .Some(WsCdpState {
+            phase: .Handshake,
+            expected_accept,
+            command_id,
+            command_json,
+            tx: req.into_vec(),
+            tx_off: 0u64,
+            rx: std.bytes.Bytes.new(),
+            rx_off: 0u64,
+            decoder: ws_session.FrameDecoder.new(cfg.max_ws_message_bytes, false),
+            assembling: false,
+            frag_buf: std.bytes.Bytes.new(),
+            max_message_bytes: cfg.max_ws_message_bytes,
+            deadline_ns: now_ns + cfg.command_timeout_ns,
+            pongs_sent: 0u64,
+            events_skipped: 0u64,
+            close_received: false,
+        }),
+        pongs_sent: 0u64,
+        events_skipped: 0u64,
+    })
+}
+
+pub fn WsCdpClient.close(move c: WsCdpClient) needs { std.sys.Net } {
+    let WsCdpClient { fd, inner: _, pongs_sent: _, events_skipped: _ } = move c
+    match fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => {}
+    }
+}
+
+priv fn validate_ws_upgrade_response(head: HttpHead, expected_accept: str) -> Result<(), steam.CefError> {
+    if head.status != 101u16 {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade returned HTTP ${head.status}" })
+    }
+    let .Some(upgrade) = head.upgrade else {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade missing Upgrade header" })
+    }
+    if !header_has_token(upgrade, "websocket") {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade invalid Upgrade header" })
+    }
+    let .Some(connection) = head.connection else {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade missing Connection header" })
+    }
+    if !header_has_token(connection, "upgrade") {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade invalid Connection header" })
+    }
+    let .Some(accept) = head.ws_accept else {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade missing Sec-WebSocket-Accept" })
+    }
+    if accept != expected_accept {
+        return .Err(.CdpResponse { detail: "CDP WS upgrade Sec-WebSocket-Accept mismatch" })
+    }
+    .Ok(())
+}
+
+priv fn flush_tx(fd: std.os.Fd, mut st: WsCdpState) -> Result<bool, steam.CefError> needs { std.sys.Net } {
+    while st.tx_off < st.tx.len() {
+        match try_send(fd, st.tx.view_of()[st.tx_off..st.tx.len()]) {
+            .Wrote { n } => st.tx_off = st.tx_off + n,
+            .WouldBlock => return .Ok(false),
+            .Error { detail } => return .Err(.CdpResponse { detail: "CDP WS write failed: ${detail}" }),
+        }
+    }
+    .Ok(true)
+}
+
+/// Processes one complete decoded frame from the CDP server.
+/// Returns `Ok(.Some(result))` when the matching reply completes, `Ok(.None)` to keep reading.
+priv fn handle_server_frame(
+    mut st: WsCdpState,
+    frame: ws_session.Frame,
+    _now_ns: u64,
+) -> Result<Option<Result<(), steam.CefError>>, steam.CefError> needs { std.sys.Random } {
+    match frame.opcode {
+        .Ping => {
+            queue_masked_frame(mut st, .Pong, frame.payload.view_of())?
+            st.pongs_sent = st.pongs_sent + 1u64
+            .Ok(.None)
+        }
+        .Pong => .Ok(.None),
+        .Close => {
+            let .Ok((code, reason)) = ws_session.parse_close_payload(frame.payload.view_of()) else {
+                return .Err(.CdpResponse { detail: "CDP WS invalid Close payload" })
+            }
+            st.close_received = true
+            let echo = std.bytes.Bytes.with_capacity(2u64)
+            echo.push_u16_be(code)
+            let _ = queue_masked_frame(mut st, .Close, echo.view_of())
+            st.phase = .Closing
+            .Ok(.Some(.Err(.CdpResponse { detail: "CDP socket closed (${code}): ${reason}" })))
+        }
+        .Text => {
+            if st.assembling {
+                return .Err(.CdpResponse { detail: "CDP WS unexpected Text during fragmented message" })
+            }
+            if frame.fin {
+                match steam_bundle.parse_cdp_evaluate_reply(st.command_id, frame.payload.view_of())? {
+                    .Some(outcome) => .Ok(.Some(steam_bundle.eval_outcome_to_result(outcome))),
+                    .None => {
+                        st.events_skipped = st.events_skipped + 1u64
+                        .Ok(.None)
+                    }
+                }
+            } else {
+                if frame.payload.len() > st.max_message_bytes {
+                    return .Err(.CdpResponse { detail: "CDP WS message exceeds limit" })
+                }
+                st.frag_buf.clear()
+                st.frag_buf.push_bytes(frame.payload.view_of())
+                st.assembling = true
+                .Ok(.None)
+            }
+        }
+        .Continuation => {
+            if !st.assembling {
+                return .Err(.CdpResponse { detail: "CDP WS unexpected Continuation frame" })
+            }
+            if st.frag_buf.len() + frame.payload.len() > st.max_message_bytes {
+                return .Err(.CdpResponse { detail: "CDP WS fragmented message exceeds limit" })
+            }
+            st.frag_buf.push_bytes(frame.payload.view_of())
+            if frame.fin {
+                st.assembling = false
+                let assembled = std.mem.replace(mut st.frag_buf, std.bytes.Bytes.new()).into_vec()
+                match steam_bundle.parse_cdp_evaluate_reply(st.command_id, assembled.view_of())? {
+                    .Some(outcome) => .Ok(.Some(steam_bundle.eval_outcome_to_result(outcome))),
+                    .None => {
+                        st.events_skipped = st.events_skipped + 1u64
+                        .Ok(.None)
+                    }
+                }
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Binary => .Err(.CdpResponse { detail: "CDP WS unexpected binary frame" }),
+    }
+}
+
+/// Advances the WebSocket CDP client state machine without blocking.
+pub fn WsCdpClient.step(mut c: WsCdpClient, now_ns: u64) -> WsEvalStep needs { std.sys.Net, std.sys.Random } {
+    let .Some(fd) = std.mem.replace(mut c.fd, .None) else {
+        return .Failed { err: .CdpResponse { detail: "WS CDP client already closed" } }
+    }
+    let .Some(st) = std.mem.replace(mut c.inner, .None) else {
+        std.sys.Net.close_quiet(move fd)
+        return .Failed { err: .CdpResponse { detail: "WS CDP client already closed" } }
+    }
+    if now_ns >= st.deadline_ns {
+        c.pongs_sent = st.pongs_sent
+        c.events_skipped = st.events_skipped
+        std.sys.Net.close_quiet(move fd)
+        return .Failed { err: .CdpTimeout }
+    }
+
+    match flush_tx(fd, mut st) {
+        .Ok(_) => {}
+        .Err(err) => {
+            c.pongs_sent = st.pongs_sent
+            c.events_skipped = st.events_skipped
+            std.sys.Net.close_quiet(move fd)
+            return .Failed { err }
+        }
+    }
+
+    let eof = false
+    match try_recv(fd, mut st.rx, DEFAULT_IO_READ_CHUNK) {
+        .Data { .. } => {}
+        .WouldBlock => {}
+        .Eof => eof = true,
+        .Error { detail } => {
+            c.pongs_sent = st.pongs_sent
+            c.events_skipped = st.events_skipped
+            std.sys.Net.close_quiet(move fd)
+            return .Failed { err: .CdpResponse { detail: "CDP WS read failed: ${detail}" } }
+        }
+    }
+
+    if st.phase == .Handshake {
+        match find_header_end(st.rx.view_range(st.rx_off, st.rx.len())) {
+            .Some(rel_end) => {
+                if rel_end > DEFAULT_MAX_HEADER_BYTES {
+                    c.pongs_sent = st.pongs_sent
+                    c.events_skipped = st.events_skipped
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP WS upgrade headers too large" } }
+                }
+                let head_end = st.rx_off + rel_end
+                let head_res = parse_http_head(st.rx.view_range(st.rx_off, head_end))
+                st.rx_off = head_end
+                compact_rx(mut st)
+                match head_res {
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move fd)
+                        return .Failed { err }
+                    }
+                    .Ok(head) => {
+                        match validate_ws_upgrade_response(head, st.expected_accept) {
+                            .Err(err) => {
+                                std.sys.Net.close_quiet(move fd)
+                                return .Failed { err }
+                            }
+                            .Ok(()) => {
+                                st.phase = .Open
+                                let cmd = st.command_json.clone()
+                                match queue_masked_frame(mut st, .Text, cmd) {
+                                    .Ok(()) => {
+                                        let _ = flush_tx(fd, mut st)
+                                    }
+                                    .Err(err) => {
+                                        std.sys.Net.close_quiet(move fd)
+                                        return .Failed { err }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                if eof {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP WS closed during upgrade handshake" } }
+                }
+                put_fd(mut c.fd, move fd)
+                c.inner = .Some(move st)
+                return .Pending
+            }
+        }
+    }
+
+    if st.phase == .Open {
+        let spin: u64 = 0u64
+        while spin < 64u64 {
+            spin = spin + 1u64
+            let avail = st.rx.view_range(st.rx_off, st.rx.len())
+            let step = st.decoder.step(avail)
+            match step {
+                .NeedMore { consumed } => {
+                    st.rx_off = st.rx_off + consumed
+                    if consumed == 0u64 {
+                        break
+                    }
+                }
+                .HeaderReady { consumed, header } => {
+                    st.rx_off = st.rx_off + consumed
+                    // RFC 6455 §5.1: clients MUST reject masked frames sent by the server.
+                    if header.masked {
+                        c.pongs_sent = st.pongs_sent
+                        c.events_skipped = st.events_skipped
+                        std.sys.Net.close_quiet(move fd)
+                        return .Failed { err: .CdpResponse { detail: "CDP server sent masked WebSocket frame" } }
+                    }
+                    st.decoder.reserve_payload(header.payload_len)
+                }
+                .FrameReady { consumed, frame } => {
+                    st.rx_off = st.rx_off + consumed
+                    match handle_server_frame(mut st, frame, now_ns) {
+                        .Ok(.Some(result)) => {
+                            let _ = flush_tx(fd, mut st)
+                            c.pongs_sent = st.pongs_sent
+                            c.events_skipped = st.events_skipped
+                            std.sys.Net.close_quiet(move fd)
+                            return match result {
+                                .Ok(()) => .Done,
+                                .Err(err) => .Failed { err },
+                            }
+                        }
+                        .Ok(.None) => {
+                            let _ = flush_tx(fd, mut st)
+                        }
+                        .Err(err) => {
+                            c.pongs_sent = st.pongs_sent
+                            c.events_skipped = st.events_skipped
+                            std.sys.Net.close_quiet(move fd)
+                            return .Failed { err }
+                        }
+                    }
+                }
+                .Error { .. } => {
+                    c.pongs_sent = st.pongs_sent
+                    c.events_skipped = st.events_skipped
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP WS frame decode error" } }
+                }
+            }
+        }
+        compact_rx(mut st)
+    }
+
+    if eof {
+        c.pongs_sent = st.pongs_sent
+        c.events_skipped = st.events_skipped
+        std.sys.Net.close_quiet(move fd)
+        return .Failed { err: .CdpResponse { detail: "CDP socket closed" } }
+    }
+
+    c.pongs_sent = st.pongs_sent
+    c.events_skipped = st.events_skipped
+    put_fd(mut c.fd, move fd)
+    c.inner = .Some(move st)
+    .Pending
+}

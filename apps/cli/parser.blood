@@ -1,0 +1,369 @@
+/// Shared CLI flag helpers, argument parsing entry points, and subcommand dispatch.
+namespace zerodeck_cli
+
+/// Splits `--flag=value` into `(name, Some(value))` or `--flag` into `(name, None)`.
+fn split_long_flag(arg: str) -> (str, Option<str>) {
+    try {
+        let eq = arg.find("=")?
+        (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+    } catch {
+        NotFound => (arg.clone(), .None),
+    }
+}
+
+fn reject_bool_value(flag: str, value: Option<str>) -> Result<(), CliError> {
+    match value {
+        .Some(v) => .Err(CliError.new(
+            .UnexpectedValue,
+            "unexpected value '${v}' for '${flag}' found; no more were expected",
+            .Usage,
+        )),
+        .None => .Ok(()),
+    }
+}
+
+fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), CliError> {
+    match inline {
+        .Some(v) => .Ok((v.clone(), i)),
+        .None => {
+            if i >= args.len() {
+                return .Err(CliError.new(
+                    .MissingValue,
+                    "a value is required for '${flag}' but none was supplied",
+                    .Usage,
+                ))
+            }
+            let val = args[i].clone()
+            .Ok((val, i + 1u64))
+        }
+    }
+}
+
+fn parse_u16_strict(raw: str, flag: str) -> Result<u16, CliError> {
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err(CliError.new(
+                .InvalidValue,
+                "invalid value '${raw}' for '${flag}': invalid digit found in string",
+                .Usage,
+            ))
+        }
+    }
+    if parsed > 65535u64 {
+        return .Err(CliError.new(
+            .InvalidValue,
+            "invalid value '${raw}' for '${flag}': number too large to fit in target type",
+            .Usage,
+        ))
+    }
+    .Ok(parsed.to_u16())
+}
+
+fn validate_command(cmd: Command) -> Result<(), CliError> {
+    let flags = cmd.flags()
+    match cmd {
+        .Help { .. } | .Version { .. } => return .Ok(()),
+        _ => {}
+    }
+    if flags.json && !supports_json(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--json is not supported by this command",
+            .Error,
+        ))
+    }
+    if flags.check && !supports_check(cmd) {
+        match cmd {
+            .Backup { .. } => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--check is not supported by `backup`; export always writes a new archive",
+                .Error,
+            )),
+            _ => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--check is not supported by this command; use `--help`",
+                .Error,
+            )),
+        }
+    }
+    if flags.offline && !supports_offline(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--offline is not supported by this command",
+            .Error,
+        ))
+    }
+    if flags.yes {
+        match cmd {
+            .Backup { .. } => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--yes is not supported by `backup`; export always writes a new archive",
+                .Error,
+            )),
+            _ => {}
+        }
+    }
+    match cmd {
+        .Upgrade { .. } => {
+            if flags.json && !flags.check {
+                return .Err(CliError.new(
+                    .UpgradeJsonRequiresCheck,
+                    "--json with `upgrade` requires --check",
+                    .Error,
+                ))
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Parses `args` (excluding `argv[0]`) using the shipped default environment paths.
+pub fn parse(args: [str]) -> Result<Command, CliError> {
+    parse_with_env(args, EnvDefaults.default())
+}
+
+/// Parses `args` (excluding `argv[0]`) using caller-supplied environment defaults.
+pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError> {
+    let flags = GlobalFlags.from_defaults(env)
+    let sub_name: Option<str> = .None
+    let sub_tokens = Vec.new<str>()
+    let saw_double_dash = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i].clone()
+        i = i + 1u64
+
+        if saw_double_dash {
+            match sub_name {
+                .Some(_) => sub_tokens.push(raw),
+                .None => {
+                    return .Err(CliError.new(
+                        .UnknownCommand,
+                        "unrecognized subcommand '${raw}'",
+                        .Usage,
+                    ))
+                }
+            }
+            continue
+        }
+
+        if raw == "--" {
+            saw_double_dash = true
+            match sub_name {
+                .Some(_) => sub_tokens.push("--"),
+                .None => {}
+            }
+            continue
+        }
+
+        if raw == "-h" || raw == "--help" {
+            let target: HelpTarget = match sub_name {
+                .None => .Root,
+                .Some(name) => match HelpTarget.parse(name) {
+                    .Some(t) => t,
+                    .None => .Root,
+                },
+            }
+            return .Ok(.Help { flags, target })
+        }
+
+        if (raw == "-V" || raw == "--version") && sub_name.is_none() {
+            return .Ok(.Version { flags })
+        }
+
+        if raw.starts_with("--") {
+            let (name, inline) = split_long_flag(raw)
+            match name {
+                "--json" => {
+                    reject_bool_value("--json", inline)?
+                    flags.json = true
+                    continue
+                }
+                "--quiet" => {
+                    reject_bool_value("--quiet", inline)?
+                    flags.quiet = true
+                    continue
+                }
+                "--no-color" => {
+                    reject_bool_value("--no-color", inline)?
+                    flags.no_color = true
+                    continue
+                }
+                "--check" => {
+                    reject_bool_value("--check", inline)?
+                    flags.check = true
+                    continue
+                }
+                "--yes" => {
+                    reject_bool_value("--yes", inline)?
+                    flags.yes = true
+                    continue
+                }
+                "--offline" => {
+                    reject_bool_value("--offline", inline)?
+                    flags.offline = true
+                    continue
+                }
+                "--root" => {
+                    let (v, next_i) = take_value(args, i, "--root", inline)?
+                    flags.root = v
+                    i = next_i
+                    continue
+                }
+                "--controller" => {
+                    let (v, next_i) = take_value(args, i, "--controller", inline)?
+                    flags.controller = v
+                    i = next_i
+                    continue
+                }
+                _ => {
+                    match sub_name {
+                        .Some(_) => {
+                            // Defer subcommand-specific flag parsing.
+                            sub_tokens.push(raw)
+                            continue
+                        }
+                        .None => {
+                            return .Err(CliError.new(
+                                .UnknownFlag,
+                                "unexpected argument '${name}' found",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        if raw.starts_with("-") && raw.len() > 1u64 {
+            match sub_name {
+                .Some(_) => {
+                    sub_tokens.push(raw)
+                    continue
+                }
+                .None => {
+                    return .Err(CliError.new(
+                        .UnknownFlag,
+                        "unexpected argument '${raw}' found",
+                        .Usage,
+                    ))
+                }
+            }
+        }
+
+        match sub_name {
+            .None => sub_name = .Some(raw),
+            .Some(_) => sub_tokens.push(raw),
+        }
+    }
+
+    let .Some(name) = sub_name else {
+        return .Err(CliError.new(
+            .MissingSubcommand,
+            "a subcommand is required but one was not provided",
+            .Usage,
+        ))
+    }
+
+    let cmd = parse_subcommand(name, sub_tokens.view_of(), move flags, env)?
+    validate_command(cmd)?
+    .Ok(cmd)
+}
+
+fn parse_no_args(name: str, tokens: [str]) -> Result<(), CliError> {
+    if !tokens.is_empty() {
+        let tok = tokens[0u64].clone()
+        let kind: CliErrorKind = if tok.starts_with("-") {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(
+            kind,
+            "unexpected argument '${tok}' found for '${name}'",
+            .Usage,
+        ))
+    }
+    .Ok(())
+}
+
+fn parse_subcommand(
+    name: str,
+    tokens: [str],
+    move flags: GlobalFlags,
+    env: EnvDefaults,
+) -> Result<Command, CliError> {
+    match name {
+        "help" => {
+            if tokens.len() > 1u64 {
+                let extra = tokens[1u64].clone()
+                return .Err(CliError.new(
+                    .UnexpectedArgument,
+                    "unexpected argument '${extra}' found",
+                    .Usage,
+                ))
+            }
+            if tokens.is_empty() {
+                return .Ok(.Help { flags, target: .Root })
+            }
+            let target_name = tokens[0u64].clone()
+            match HelpTarget.parse(target_name) {
+                .Some(target) => .Ok(.Help { flags, target }),
+                .None => .Err(CliError.new(
+                    .UnknownCommand,
+                    "unrecognized subcommand '${target_name}'",
+                    .Usage,
+                )),
+            }
+        }
+        "qam" => parse_qam(tokens, flags),
+        "status" => {
+            parse_no_args("status", tokens)?
+            .Ok(.Status { flags })
+        }
+        "restart" => {
+            parse_no_args("restart", tokens)?
+            .Ok(.Restart { flags })
+        }
+        "reset-cef" => {
+            parse_no_args("reset-cef", tokens)?
+            .Ok(.ResetCef { flags })
+        }
+        "update" => parse_update(tokens, flags),
+        "upgrade" => parse_upgrade(tokens, flags),
+        "switch" => parse_switch(tokens, flags),
+        "rollback" => {
+            parse_no_args("rollback", tokens)?
+            .Ok(.Rollback { flags })
+        }
+        "repair" => {
+            parse_no_args("repair", tokens)?
+            .Ok(.Repair { flags })
+        }
+        "doctor" => {
+            parse_no_args("doctor", tokens)?
+            .Ok(.Doctor { flags })
+        }
+        "dashboard" | "tui" => {
+            parse_no_args("dashboard", tokens)?
+            .Ok(.Dashboard { flags })
+        }
+        "logs" => parse_logs(tokens, flags),
+        "backup" => parse_backup(tokens, flags, env),
+        "restore" => parse_restore(tokens, flags, env),
+        "uninstall" => {
+            parse_no_args("uninstall", tokens)?
+            .Ok(.Uninstall { flags })
+        }
+        "completions" => parse_completions(tokens, flags),
+        _ => .Err(CliError.new(
+            .UnknownCommand,
+            "unrecognized subcommand '${name}'",
+            .Usage,
+        )),
+    }
+}

@@ -1,0 +1,164 @@
+/// Installed-file manifest verification and removal decisions.
+namespace host
+
+// --- Installed-file manifest (owner, hash, mode; foreign files are never removed) ---
+
+/// Provenance class for a path observed on disk.
+@derive(Copy, Eq)
+pub enum FileOrigin {
+    /// Installed and owned by ZeroDeck (listed in the host install manifest).
+    Managed,
+    /// Not recorded in ZeroDeck's manifest; belongs to the user or OS.
+    Foreign,
+    /// User plugin data or settings under the plugin home (`homebrew`).
+    UserData,
+}
+
+/// Expected metadata for one file installed by ZeroDeck.
+@derive(Eq)
+pub struct InstalledFileEntry {
+    pub path: str,
+    pub owner_uid: u32,
+    pub owner_gid: u32,
+    pub sha256: str,
+    pub mode: u32,
+    pub origin: FileOrigin,
+}
+
+/// Observed filesystem metadata passed in by the adapter (no I/O in `host`).
+@derive(Eq)
+pub struct FileFact {
+    pub path: str,
+    pub exists: bool,
+    pub owner_uid: u32,
+    pub owner_gid: u32,
+    pub sha256: str,
+    pub mode: u32,
+    pub is_symlink: bool,
+    pub is_dir: bool,
+}
+
+/// Result of verifying one installed file against its manifest entry.
+@derive(Copy, Eq)
+pub enum ManifestFileStatus {
+    Match,
+    Missing,
+    ForbiddenPath,
+    SymlinkUnexpected,
+    OwnerMismatch,
+    ModeMismatch,
+    HashMismatch,
+    NotManaged,
+}
+
+/// Decision for removing a path during uninstall or cleanup.
+@derive(Copy, Eq)
+pub enum FileRemovalDecision {
+    Remove,
+    AlreadyAbsent,
+    PreserveForeign,
+    PreserveUserData,
+    PreserveModified,
+    PreserveForbidden,
+    PreserveSymlink,
+}
+
+/// Verifies that an observed `FileFact` matches its manifest entry's owner, mode, and SHA-256.
+pub fn validate_installed_file(entry: InstalledFileEntry, fact: FileFact) -> ManifestFileStatus {
+    if is_forbidden_host_path(entry.path) || is_forbidden_host_path(fact.path) {
+        return .ForbiddenPath
+    }
+    if entry.origin != .Managed {
+        return .NotManaged
+    }
+    if !is_absolute_normalized(entry.path) || entry.path != fact.path {
+        return .NotManaged
+    }
+    if !fact.exists {
+        return .Missing
+    }
+    if fact.is_symlink || fact.is_dir {
+        return .SymlinkUnexpected
+    }
+    if fact.owner_uid != entry.owner_uid || fact.owner_gid != entry.owner_gid {
+        return .OwnerMismatch
+    }
+    if (fact.mode & 511u32) != (entry.mode & 511u32) {
+        return .ModeMismatch
+    }
+    if !is_valid_sha256(entry.sha256) || !sha256_matches_ci(fact.sha256, entry.sha256) {
+        return .HashMismatch
+    }
+    .Match
+}
+
+/// Decides whether `fact` may be removed given its optional manifest entry.
+///
+/// Invariant: foreign files, untracked files, user data, symlinks, forbidden trust files, and
+/// managed files modified since install are NEVER removed.
+pub fn decide_file_removal(entry_opt: Option<InstalledFileEntry>, fact: FileFact) -> FileRemovalDecision {
+    if is_forbidden_host_path(fact.path) {
+        return .PreserveForbidden
+    }
+    if !fact.exists {
+        return .AlreadyAbsent
+    }
+    if fact.is_symlink {
+        return .PreserveSymlink
+    }
+    let .Some(entry) = entry_opt else {
+        return .PreserveForeign
+    }
+    match entry.origin {
+        .Foreign => return .PreserveForeign,
+        .UserData => return .PreserveUserData,
+        .Managed => {}
+    }
+    match validate_installed_file(entry, fact) {
+        .Match => .Remove,
+        .Missing => .AlreadyAbsent,
+        .ForbiddenPath => .PreserveForbidden,
+        .SymlinkUnexpected => .PreserveSymlink,
+        .OwnerMismatch | .ModeMismatch | .HashMismatch => .PreserveModified,
+        .NotManaged => .PreserveForeign,
+    }
+}
+
+/// Filters a list of `(manifest entry, file fact)` candidates into removable vs preserved paths.
+@derive(Eq)
+pub struct ManifestRemovalPlan {
+    pub remove: Vec<str>,
+    pub preserved: Vec<str>,
+}
+
+pub fn plan_manifest_removal(
+    entries: Vec<InstalledFileEntry>,
+    facts: Vec<FileFact>,
+) -> ManifestRemovalPlan {
+    let remove = Vec.new<str>()
+    let preserved = Vec.new<str>()
+    // Index manifest entries once by path (first match wins, matching the old linear scan).
+    let by_path = std.Map.new<str, u64>()
+    for i in 0..entries.len() {
+        let path = entries[i].path
+        if !by_path.contains_str(path) {
+            by_path.insert(path.clone(), i)
+        }
+    }
+    for fact in facts {
+        let matched: Option<InstalledFileEntry> = match by_path.lookup_str(fact.path) {
+            .Some(idx) => .Some(entries[idx].clone()),
+            .None => .None,
+        }
+        match decide_file_removal(matched, fact) {
+            .Remove => remove.push(fact.path.clone()),
+            .AlreadyAbsent => {}
+            .PreserveForeign
+            | .PreserveUserData
+            | .PreserveModified
+            | .PreserveForbidden
+            | .PreserveSymlink => preserved.push(fact.path.clone()),
+        }
+    }
+    ManifestRemovalPlan { remove, preserved }
+}

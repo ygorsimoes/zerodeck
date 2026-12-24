@@ -1,0 +1,314 @@
+/// Elvish completion script emitted by `clap_complete` for `zerodeck`.
+namespace zerodeck_cli
+
+priv const ELVISH: str = r##"
+use builtin;
+use str;
+
+set edit:completion:arg-completer[zerodeck] = {|@words|
+    fn spaces {|n|
+        builtin:repeat $n ' ' | str:join ''
+    }
+    fn cand {|text desc|
+        edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc
+    }
+    var command = 'zerodeck'
+    for word $words[1..-1] {
+        if (str:has-prefix $word '-') {
+            break
+        }
+        set command = $command';'$word
+    }
+    var completions = [
+        &'zerodeck'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand -V 'Print version'
+            cand --version 'Print version'
+            cand qam 'Inspect or change the native QAM mode'
+            cand status 'Print the installed, staged and pending state'
+            cand restart 'Restart the installed daemon via systemd'
+            cand reset-cef 'Reset CEF safe mode using the local daemon'
+            cand update 'Check the signed catalog without staging an update (advisory/read-only)'
+            cand upgrade 'Activate the staged update'
+            cand switch 'Select stable, beta, back, an exact version or a preview'
+            cand rollback 'Restore the retained rollback generation'
+            cand repair 'Check the installation and report repair guidance'
+            cand doctor 'Print read-only diagnostics'
+            cand dashboard 'Open the interactive terminal dashboard'
+            cand logs 'Show bounded service logs'
+            cand backup 'Export plugin settings and data to a new verified archive (mode 0600)'
+            cand restore 'Restore plugin settings and data'
+            cand uninstall 'Remove the managed installation and keep user data'
+            cand completions 'Print a shell completion script'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'zerodeck;qam'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;status'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;restart'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;reset-cef'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;update'= {
+            cand --channel 'channel'
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --check-only 'Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;upgrade'= {
+            cand --channel 'channel'
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;switch'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --full 'Require a PR preview to have full scope'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;rollback'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;repair'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;doctor'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;dashboard'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;logs'= {
+            cand --lines 'lines'
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --install 'Show the last desktop installation report'
+            cand --follow 'follow'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;backup'= {
+            cand --output 'Output archive path; must not already exist (existing files, symlinks and directories are refused)'
+            cand --homebrew 'homebrew'
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;restore'= {
+            cand --archive 'archive'
+            cand --sha256 'sha256'
+            cand --homebrew 'homebrew'
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;uninstall'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;completions'= {
+            cand --root 'Root-owned update root'
+            cand --controller 'Controller executable'
+            cand --json 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+            cand --quiet 'Suppress human-oriented status lines; JSON output is preserved'
+            cand --no-color 'Disable color in delegated output'
+            cand --check 'Verify only (supported by `update`, `upgrade` and `repair`)'
+            cand --yes 'Assume yes for confirmations'
+            cand --offline 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'zerodeck;help'= {
+            cand qam 'Inspect or change the native QAM mode'
+            cand status 'Print the installed, staged and pending state'
+            cand restart 'Restart the installed daemon via systemd'
+            cand reset-cef 'Reset CEF safe mode using the local daemon'
+            cand update 'Check the signed catalog without staging an update (advisory/read-only)'
+            cand upgrade 'Activate the staged update'
+            cand switch 'Select stable, beta, back, an exact version or a preview'
+            cand rollback 'Restore the retained rollback generation'
+            cand repair 'Check the installation and report repair guidance'
+            cand doctor 'Print read-only diagnostics'
+            cand dashboard 'Open the interactive terminal dashboard'
+            cand logs 'Show bounded service logs'
+            cand backup 'Export plugin settings and data to a new verified archive (mode 0600)'
+            cand restore 'Restore plugin settings and data'
+            cand uninstall 'Remove the managed installation and keep user data'
+            cand completions 'Print a shell completion script'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'zerodeck;help;qam'= {
+        }
+        &'zerodeck;help;status'= {
+        }
+        &'zerodeck;help;restart'= {
+        }
+        &'zerodeck;help;reset-cef'= {
+        }
+        &'zerodeck;help;update'= {
+        }
+        &'zerodeck;help;upgrade'= {
+        }
+        &'zerodeck;help;switch'= {
+        }
+        &'zerodeck;help;rollback'= {
+        }
+        &'zerodeck;help;repair'= {
+        }
+        &'zerodeck;help;doctor'= {
+        }
+        &'zerodeck;help;dashboard'= {
+        }
+        &'zerodeck;help;logs'= {
+        }
+        &'zerodeck;help;backup'= {
+        }
+        &'zerodeck;help;restore'= {
+        }
+        &'zerodeck;help;uninstall'= {
+        }
+        &'zerodeck;help;completions'= {
+        }
+        &'zerodeck;help;help'= {
+        }
+    ]
+    $completions[$command]
+}
+"##

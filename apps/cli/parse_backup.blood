@@ -1,0 +1,115 @@
+/// CLI parsers for `zerodeck backup` and `zerodeck restore`.
+namespace zerodeck_cli
+
+fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
+    let output: Option<str> = .None
+    let homebrew = env.homebrew.clone()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--output" => {
+                    let (v, next_i) = take_value(tokens, i, "--output", inline)?
+                    i = next_i
+                    output = .Some(v)
+                }
+                "--homebrew" => {
+                    let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
+                    i = next_i
+                    homebrew = v
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    match output {
+        .Some(out) => .Ok(.Backup { flags: flags.clone(), output: out, homebrew }),
+        .None => .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --output <OUTPUT>",
+            .Usage,
+        )),
+    }
+}
+
+fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
+    let archive: Option<str> = .None
+    let sha256: Option<str> = .None
+    let homebrew = env.homebrew.clone()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--archive" => {
+                    let (v, next_i) = take_value(tokens, i, "--archive", inline)?
+                    i = next_i
+                    archive = .Some(v)
+                }
+                "--sha256" => {
+                    let (v, next_i) = take_value(tokens, i, "--sha256", inline)?
+                    i = next_i
+                    sha256 = .Some(v)
+                }
+                "--homebrew" => {
+                    let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
+                    i = next_i
+                    homebrew = v
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    let .Some(arch) = archive else {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --archive <ARCHIVE>",
+            .Usage,
+        ))
+    }
+    let .Some(sum) = sha256 else {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: --sha256 <SHA256>",
+            .Usage,
+        ))
+    }
+    .Ok(.Restore { flags: flags.clone(), archive: arch, sha256: sum, homebrew })
+}

@@ -1,0 +1,324 @@
+/// Time-based next decisions and event application for `CefMachine`.
+namespace steam
+
+/// Advances time-based transitions and returns the next single loop decision
+/// (`crates/zerodeck-cef/src/state.rs:667-760`).
+pub fn CefMachine.next_decision(mut m: CefMachine, now_ns: u64) -> Decision {
+    if m.phase == .Active {
+        let stale = !m.has_last_heartbeat
+            || sat_sub(now_ns, m.last_heartbeat_ns) > m.timing.heartbeat_timeout_ns
+        if stale {
+            m.phase = .WaitingForSteam
+            m.reason = .Some("frontend heartbeat lost")
+            m.reason_code = .Some(.HeartbeatLost)
+            m.attempt = .None
+            m.qam_ready = false
+            m.qam = QamStatus.default()
+            m.has_last_heartbeat = false
+            m.next_discovery_at_ns = now_ns
+        }
+    }
+    if m.phase == .Bootstrapping && m.has_confirm_deadline && now_ns >= m.confirm_deadline_ns {
+        m.record_failure(
+            "frontend did not confirm the injection",
+            .ConfirmationTimeout,
+            now_ns,
+        )
+    }
+
+    match m.phase {
+        .WaitingForSteam => {
+            if now_ns < m.next_discovery_at_ns {
+                .Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) }
+            } else {
+                .Discover
+            }
+        }
+        .Attaching => {
+            if m.injection_in_flight {
+                return .Wait { duration_ns: m.timing.poll_interval_ns }
+            }
+            let .Some(attempt) = m.attempt.clone() else {
+                m.phase = .WaitingForSteam
+                m.next_discovery_at_ns = now_ns
+                return .Discover
+            }
+            let _ = m.qam_mode.prepare_injection(attempt.attempt)
+            m.injection_in_flight = true
+            .Inject { attempt }
+        }
+        .Bootstrapping => {
+            let deadline = if m.has_confirm_deadline { m.confirm_deadline_ns } else { now_ns }
+            let confirm_wait = sat_sub(deadline, now_ns)
+            if now_ns >= m.next_discovery_at_ns {
+                m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+                .Discover
+            } else {
+                .Wait { duration_ns: min_u64(confirm_wait, sat_sub(m.next_discovery_at_ns, now_ns)) }
+            }
+        }
+        .Active => {
+            if now_ns >= m.next_discovery_at_ns {
+                .Discover
+            } else {
+                .Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) }
+            }
+        }
+        .Incompatible => {
+            let due = if m.has_next_probe { m.next_probe_at_ns } else { now_ns }
+            if now_ns >= due {
+                .Discover
+            } else {
+                .ProbeLater { wait_ns: sat_sub(due, now_ns) }
+            }
+        }
+        .Backoff => {
+            let retry = if m.has_next_retry { m.next_retry_at_ns } else { now_ns }
+            if now_ns >= retry {
+                m.phase = .WaitingForSteam
+                m.has_next_retry = false
+                m.next_discovery_at_ns = now_ns
+                .Discover
+            } else {
+                .Retry {
+                    wait_ns: sat_sub(retry, now_ns),
+                    failure_count: m.failures.len(),
+                }
+            }
+        }
+        .SafeMode | .Disabled => .Idle,
+    }
+}
+
+/// Applies one typed `Event` at monotonic `now_ns` and returns the ordered `Decision` sequence.
+/// Guarantees that whenever an attempt is replaced (context change or live mode change),
+/// `InvalidateAttempt { previous }` is emitted strictly before `OpenAttempt { next }`.
+pub fn CefMachine.apply(mut m: CefMachine, event: Event, now_ns: u64) -> Vec<Decision> {
+    let out = Vec.new<Decision>()
+    match event {
+        .SteamMissing => {
+            let prev = m.current_attempt_id()
+            let empty = Vec.new<CdpTabDescriptor>()
+            m.on_tabs(empty.view_of(), now_ns)
+            if prev is .Some(p) {
+                if m.current_attempt_id().is_none() {
+                    out.push(.InvalidateAttempt { attempt: p })
+                }
+            }
+            if m.phase == .SafeMode || m.phase == .Disabled {
+                out.push(.Idle)
+            } else {
+                out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+            }
+        }
+        .DiscoveryError { detail } => {
+            m.on_discovery_error(detail, now_ns)
+            if m.phase == .Incompatible {
+                out.push(.ProbeLater { wait_ns: sat_sub(m.next_probe_at_ns, now_ns) })
+            } else if m.phase != .SafeMode && m.phase != .Disabled {
+                out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+            } else {
+                out.push(.Idle)
+            }
+        }
+        .DiscoveryTimeout { detail } => {
+            m.on_discovery_timeout(detail, now_ns)
+            if m.phase == .Incompatible {
+                out.push(.ProbeLater { wait_ns: sat_sub(m.next_probe_at_ns, now_ns) })
+            } else if m.phase != .SafeMode && m.phase != .Disabled {
+                out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+            } else {
+                out.push(.Idle)
+            }
+        }
+        .TabsObserved { tabs } => {
+            let prev = m.current_attempt_id()
+            m.on_tabs(tabs.view_of(), now_ns)
+            let next = m.attempt.clone()
+            match (prev, next) {
+                (.Some(p), .Some(n)) => {
+                    if p != n.attempt {
+                        // Invalidate the previous attempt strictly BEFORE opening the new one.
+                        out.push(.InvalidateAttempt { attempt: p })
+                        out.push(.OpenAttempt { attempt: n })
+                    } else if m.phase == .Incompatible {
+                        out.push(.ProbeLater { wait_ns: sat_sub(m.next_probe_at_ns, now_ns) })
+                    } else {
+                        out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+                    }
+                }
+                (.Some(p), .None) => {
+                    out.push(.InvalidateAttempt { attempt: p })
+                    if m.phase == .SafeMode || m.phase == .Disabled {
+                        out.push(.Idle)
+                    } else {
+                        out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+                    }
+                }
+                (.None, .Some(n)) => {
+                    out.push(.OpenAttempt { attempt: n })
+                }
+                (.None, .None) => {
+                    if m.phase == .SafeMode || m.phase == .Disabled {
+                        out.push(.Idle)
+                    } else {
+                        out.push(.Wait { duration_ns: sat_sub(m.next_discovery_at_ns, now_ns) })
+                    }
+                }
+            }
+        }
+        .EvaluateFinished { ok, detail } => {
+            let prev = m.current_attempt_id()
+            if ok {
+                m.on_injection_result(.Ok(()), now_ns)
+                match m.current_attempt_id() {
+                    .Some(att) => out.push(.AwaitConfirmation {
+                        attempt: att,
+                        deadline_ns: m.confirm_deadline_ns,
+                    }),
+                    .None => {}
+                }
+            } else {
+                m.on_injection_result(.Err(.CdpEvaluationFailed { detail: detail.clone() }), now_ns)
+                if prev is .Some(p) {
+                    out.push(.InvalidateAttempt { attempt: p })
+                }
+                if m.phase == .SafeMode {
+                    let msg = match m.reason.clone() {
+                        .Some(r) => r,
+                        .None => "repeated bootstrap failures",
+                    }
+                    out.push(.Suspend { reason: msg, failure_count: m.failures.len() })
+                } else {
+                    out.push(.Retry {
+                        wait_ns: sat_sub(m.next_retry_at_ns, now_ns),
+                        failure_count: m.failures.len(),
+                    })
+                }
+            }
+        }
+        .Confirm { confirmation } => {
+            let att_id = confirmation.attempt.clone()
+            let res = m.confirm(confirmation, now_ns)
+            match res {
+                .Ok(()) => {
+                    if m.phase == .Active {
+                        out.push(.Confirmed { attempt: att_id, qam_ready: m.qam_ready })
+                    } else {
+                        out.push(.AwaitConfirmation {
+                            attempt: att_id,
+                            deadline_ns: m.confirm_deadline_ns,
+                        })
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Heartbeat { confirmation } => {
+            let _ = m.heartbeat(confirmation, now_ns)
+        }
+        .BootstrapReported { report } => {
+            let prev = m.current_attempt_id()
+            let was_phase = m.phase
+            let res = m.report_bootstrap(report, now_ns)
+            if res is .Ok(()) {
+                match m.phase {
+                    .Incompatible => {
+                        out.push(.ProbeLater { wait_ns: sat_sub(m.next_probe_at_ns, now_ns) })
+                    }
+                    .Backoff => {
+                        if prev is .Some(p) {
+                            out.push(.InvalidateAttempt { attempt: p })
+                        }
+                        out.push(.Retry {
+                            wait_ns: sat_sub(m.next_retry_at_ns, now_ns),
+                            failure_count: m.failures.len(),
+                        })
+                    }
+                    .SafeMode => {
+                        if prev is .Some(p) {
+                            out.push(.InvalidateAttempt { attempt: p })
+                        }
+                        let msg = match m.reason.clone() {
+                            .Some(r) => r,
+                            .None => "repeated bootstrap failures",
+                        }
+                        out.push(.Suspend { reason: msg, failure_count: m.failures.len() })
+                    }
+                    .Bootstrapping => {
+                        if was_phase == .Bootstrapping {
+                            match m.current_attempt_id() {
+                                .Some(att) => out.push(.AwaitConfirmation {
+                                    attempt: att,
+                                    deadline_ns: m.confirm_deadline_ns,
+                                }),
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Failure { reason } => {
+            let prev = m.current_attempt_id()
+            m.report_failure(reason, now_ns)
+            if prev is .Some(p) {
+                out.push(.InvalidateAttempt { attempt: p })
+            }
+            if m.phase == .SafeMode {
+                let msg = match m.reason.clone() {
+                    .Some(r) => r,
+                    .None => "repeated bootstrap failures",
+                }
+                out.push(.Suspend { reason: msg, failure_count: m.failures.len() })
+            } else {
+                out.push(.Retry {
+                    wait_ns: sat_sub(m.next_retry_at_ns, now_ns),
+                    failure_count: m.failures.len(),
+                })
+            }
+        }
+        .ModeChanged { mode } => {
+            let _ = m.qam_mode.set_mode(mode)
+            if m.phase == .Active && m.qam_mode.needs_reinject() {
+                let prev = m.current_attempt_id()
+                if m.force_reinject(now_ns) {
+                    if prev is .Some(p) {
+                        out.push(.InvalidateAttempt { attempt: p })
+                    }
+                    if m.attempt.clone() is .Some(n) {
+                        out.push(.OpenAttempt { attempt: n })
+                    }
+                }
+            }
+        }
+        .ResetSafeMode => {
+            if m.reset_safe_mode(now_ns) {
+                out.push(.Discover)
+            }
+        }
+        .Tick => {
+            let prev = m.current_attempt_id()
+            let was_phase = m.phase
+            let d = m.next_decision(now_ns)
+            if prev is .Some(p) {
+                if was_phase == .Active && m.phase == .WaitingForSteam {
+                    out.push(.InvalidateAttempt { attempt: p })
+                } else if was_phase == .Bootstrapping && (m.phase == .Backoff || m.phase == .SafeMode) {
+                    out.push(.InvalidateAttempt { attempt: p })
+                }
+            }
+            if was_phase == .Bootstrapping && m.phase == .SafeMode {
+                let msg = match m.reason.clone() {
+                    .Some(r) => r,
+                    .None => "repeated bootstrap failures",
+                }
+                out.push(.Suspend { reason: msg, failure_count: m.failures.len() })
+            } else {
+                out.push(d)
+            }
+        }
+    }
+    move out
+}

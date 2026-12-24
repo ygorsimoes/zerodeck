@@ -1,0 +1,115 @@
+/// IPv6 literal parsing and formatting helpers.
+namespace network_policy
+
+priv fn parse_ipv6_groups(part: str, mut out: Vec<u16>) -> bool {
+    if part.is_empty() {
+        return true
+    }
+    let n = part.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || part.byte(i) == 58u8 {
+            let tok = part[start..i]
+            if tok.is_empty() {
+                return false
+            }
+            // Check for embedded IPv4 tail (e.g. `127.0.0.1`), permitted only at the very end.
+            if tok.contains(".") {
+                if i != n {
+                    return false
+                }
+                let .Some(.V4 { a, b, c, d }) = parse_ipv4(tok) else {
+                    return false
+                }
+                let hi = (a.to_u16() << 8u16) | b.to_u16()
+                let lo = (c.to_u16() << 8u16) | d.to_u16()
+                out.push(hi)
+                out.push(lo)
+                return true
+            }
+            if tok.len() > 4u64 {
+                return false
+            }
+            let val: u16 = 0u16
+            for j in 0u64..tok.len() {
+                let .Some(d) = hex_digit(tok.byte(j)) else {
+                    return false
+                }
+                val = (val << 4u16) | d
+            }
+            out.push(val)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn parse_ipv6(raw: str) -> Option<IpAddr> {
+    let n = raw.len()
+    if n < 2u64 || raw.contains("[") || raw.contains("]") || raw.contains("%") {
+        return .None
+    }
+    let segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dcolon_opt: Option<u64> = find_opt(raw, "::")
+    match dcolon_opt {
+        .Some(dc) => {
+            // Reject more than one `::`.
+            let after_dc = dc + 2u64
+            if after_dc < n && raw[after_dc..n].contains("::") {
+                return .None
+            }
+            let left_str = raw[0u64..dc]
+            let right_str = raw[after_dc..n]
+            let left = Vec.new<u16>()
+            let right = Vec.new<u16>()
+            if !parse_ipv6_groups(left_str, mut left) || !parse_ipv6_groups(right_str, mut right) {
+                return .None
+            }
+            let total = left.len() + right.len()
+            if total >= 8u64 {
+                return .None
+            }
+            for i in 0u64..left.len() {
+                segs[i] = left[i]
+            }
+            let right_start = 8u64 - right.len()
+            for j in 0u64..right.len() {
+                segs[right_start + j] = right[j]
+            }
+        }
+        .None => {
+            let groups = Vec.new<u16>()
+            if !parse_ipv6_groups(raw, mut groups) || groups.len() != 8u64 {
+                return .None
+            }
+            for i in 0u64..8u64 {
+                segs[i] = groups[i]
+            }
+        }
+    }
+    .Some(.V6 {
+        s0: segs[0u64],
+        s1: segs[1u64],
+        s2: segs[2u64],
+        s3: segs[3u64],
+        s4: segs[4u64],
+        s5: segs[5u64],
+        s6: segs[6u64],
+        s7: segs[7u64],
+    })
+}
+
+priv fn push_hex_u16(mut out: str, v: u16) {
+    let hex = "0123456789abcdef"
+    let started = false
+    let shifts: [u16; 4] = [12u16, 8u16, 4u16, 0u16]
+    for sh in shifts {
+        let d = ((v >> sh) & 0xfu16).to_u64()
+        if d != 0u64 || started || sh == 0u16 {
+            out.push_byte(hex.byte(d))
+            started = true
+        }
+    }
+}

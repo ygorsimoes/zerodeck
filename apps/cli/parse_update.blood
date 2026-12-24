@@ -1,0 +1,99 @@
+/// CLI parsers for `zerodeck update` and `zerodeck upgrade`.
+namespace zerodeck_cli
+
+fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let channel: Option<Channel> = .None
+    let check_only = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--channel" => {
+                    let (v, next_i) = take_value(tokens, i, "--channel", inline)?
+                    i = next_i
+                    match Channel.parse(v) {
+                        .Some(ch) => channel = .Some(ch),
+                        .None => {
+                            return .Err(CliError.new(
+                                .InvalidValue,
+                                "invalid value '${v}' for '--channel <CHANNEL>' [possible values: stable, beta, testing]",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+                "--check-only" => {
+                    reject_bool_value("--check-only", inline)?
+                    check_only = true
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    .Ok(.Update { flags: flags.clone(), channel, check_only })
+}
+
+fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let channel: Option<Channel> = .None
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--channel" => {
+                    let (v, next_i) = take_value(tokens, i, "--channel", inline)?
+                    i = next_i
+                    match Channel.parse(v) {
+                        .Some(ch) => channel = .Some(ch),
+                        .None => {
+                            return .Err(CliError.new(
+                                .InvalidValue,
+                                "invalid value '${v}' for '--channel <CHANNEL>' [possible values: stable, beta, testing]",
+                                .Usage,
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    .Ok(.Upgrade { flags: flags.clone(), channel })
+}

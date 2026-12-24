@@ -1,0 +1,238 @@
+/// CDP command building, reply decoding, and `/json` tab/version codecs.
+namespace steam_bundle
+
+// --- CDP command & reply codecs (`crates/zerodeck-cef/src/driver.rs:76-127`) ---
+
+/// Rejects CDP methods outside the supervisor's strict allowlist
+/// (`crates/zerodeck-cef/src/driver.rs:76-85`).
+pub fn ensure_allowed_method(method: str) -> Result<(), steam.CefError> {
+    if method == CDP_ALLOWED_METHOD {
+        .Ok(())
+    } else {
+        .Err(.CdpMethodNotAllowed { method: method.clone() })
+    }
+}
+
+/// Builds a JSON-RPC `Runtime.evaluate` command after checking the strict method allowlist
+/// (`crates/zerodeck-cef/src/driver.rs:88-96`).
+pub fn build_runtime_evaluate_command(
+    id: u64,
+    method: str,
+    expression: str,
+) -> Result<str, steam.CefError> {
+    ensure_allowed_method(method)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    w.u64(id)
+    w.key("method")
+    w.str(CDP_ALLOWED_METHOD)
+    w.key("params")
+    w.begin_object()
+    w.key("expression")
+    w.str(expression)
+    w.key("returnByValue")
+    w.bool(true)
+    w.key("awaitPromise")
+    w.bool(true)
+    w.end_object()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Parsed outcome of a matching CDP `Runtime.evaluate` reply.
+@derive(Eq)
+pub enum CdpEvalOutcome {
+    /// Clean evaluation with no protocol error or JS exception.
+    Ok,
+    /// Top-level JSON-RPC `error` object (`code` and `message`).
+    ProtocolError { code: Option<i64>, detail: str },
+    /// JS exception inside `result.exceptionDetails`.
+    Exception { detail: str },
+}
+
+priv fn parse_json_value(raw: [u8]) -> Result<std.json.Value, steam.CefError> {
+    let v = try {
+        std.json.Value.parse_bytes(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.CdpResponse { detail: "malformed CDP JSON" }),
+    }
+    .Ok(v)
+}
+
+priv fn format_exception_details(exc: std.json.Value) -> str {
+    let text: str = match exc.get_view("text") {
+        .Some(v) => v.as_str() ?? "exception",
+        .None => "exception",
+    }
+    let desc: Option<str> = match exc.get_view("exception") {
+        .Some(inner) => match inner.get_view("description") {
+            .Some(d) => match d.as_str() {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let line_part: str = match exc.get_view("lineNumber") {
+        .Some(ln) => match ln.as_u64() {
+            .Some(n) => " line ${n}",
+            .None => "",
+        },
+        .None => "",
+    }
+    let col_part: str = match exc.get_view("columnNumber") {
+        .Some(cn) => match cn.as_u64() {
+            .Some(n) => " col ${n}",
+            .None => "",
+        },
+        .None => "",
+    }
+    let combined = match desc {
+        .Some(d) => "${text}${line_part}${col_part}: ${d}",
+        .None => "${text}${line_part}${col_part}",
+    }
+    steam.bound_str(combined, MAX_DIAGNOSTIC_CHARS)
+}
+
+/// Parses one text message from the CDP WebSocket.
+/// Returns `Ok(.None)` for unsolicited events or replies whose `id` does not match `expected_id`
+/// (`crates/zerodeck-cef/src/driver.rs:116-118`).
+pub fn parse_cdp_evaluate_reply(
+    expected_id: u64,
+    raw: [u8],
+) -> Result<Option<CdpEvalOutcome>, steam.CefError> {
+    let root = parse_json_value(raw)?
+    if !root.is_object() {
+        return .Err(.CdpResponse { detail: "CDP message must be a JSON object" })
+    }
+    let .Some(id_val) = root.get_view("id") else {
+        return .Ok(.None)
+    }
+    let .Some(id) = id_val.as_u64() else {
+        return .Ok(.None)
+    }
+    if id != expected_id {
+        return .Ok(.None)
+    }
+    if root.get_view("error") is .Some(err_obj) {
+        let code: Option<i64> = match err_obj.get_view("code") {
+            .Some(cv) => cv.as_i64(),
+            .None => .None,
+        }
+        let msg = match err_obj.get_view("message") {
+            .Some(mv) => mv.as_str() ?? "CDP error",
+            .None => "CDP error",
+        }
+        let detail = match code {
+            .Some(c) => steam.bound_str("code ${c}: ${msg}", MAX_DIAGNOSTIC_CHARS),
+            .None => steam.bound_str(msg, MAX_DIAGNOSTIC_CHARS),
+        }
+        return .Ok(.Some(.ProtocolError { code, detail }))
+    }
+    if root.get_view("result") is .Some(res_obj) {
+        if res_obj.get_view("exceptionDetails") is .Some(exc) {
+            return .Ok(.Some(.Exception { detail: format_exception_details(exc) }))
+        }
+    }
+    .Ok(.Some(.Ok))
+}
+
+/// Converts a `CdpEvalOutcome` into a typed `Result<(), steam.CefError>`.
+pub fn eval_outcome_to_result(outcome: CdpEvalOutcome) -> Result<(), steam.CefError> {
+    match outcome {
+        .Ok => .Ok(()),
+        .ProtocolError { detail, .. } => .Err(.CdpEvaluationFailed { detail: detail.clone() }),
+        .Exception { detail } => .Err(.CdpEvaluationFailed { detail: detail.clone() }),
+    }
+}
+
+/// Requires a JSON string field (serde `String` semantics: present and string, empty allowed).
+priv fn require_cdp_string(value: std.json.Value, field: str) -> Result<str, steam.CefError> {
+    let .Some(fv) = value.get_view(field) else {
+        return .Err(.CdpResponse { detail: "missing required CDP field `${field}`" })
+    }
+    match fv.as_str() {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err(.CdpResponse { detail: "CDP field `${field}` must be a string" }),
+    }
+}
+
+/// Optional JSON string field with serde `Option<String>` semantics: absent or `null` -> `None`,
+/// another non-string value is rejected.
+priv fn optional_cdp_string(value: std.json.Value, field: str) -> Result<Option<str>, steam.CefError> {
+    match value.get_view(field) {
+        .None => .Ok(.None),
+        .Some(fv) => {
+            if fv.is_null() {
+                return .Ok(.None)
+            }
+            match fv.as_str() {
+                .Some(s) => .Ok(.Some(s.clone())),
+                .None => .Err(.CdpResponse { detail: "CDP field `${field}` must be a string or null" }),
+            }
+        }
+    }
+}
+
+/// Parses a CEF `/json/list` or `/json` JSON array into `Vec<steam.CdpTabDescriptor>`
+/// (`crates/zerodeck-cef/src/tab.rs:91-97,114-126`).
+pub fn parse_cdp_tabs_json(raw: [u8]) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError> {
+    let root = parse_json_value(raw)?
+    if !root.is_array() {
+        return .Err(.CdpResponse { detail: "CDP tab list must be a JSON array" })
+    }
+    let count = root.len()
+    let out = Vec.with_capacity<steam.CdpTabDescriptor>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(item) = root.at_view(i) else {
+            return .Err(.CdpResponse { detail: "CDP tab entry missing" })
+        }
+        i = i + 1u64
+        if !item.is_object() {
+            return .Err(.CdpResponse { detail: "CDP tab entry must be a JSON object" })
+        }
+        let id = require_cdp_string(item, "id")?
+        let title = require_cdp_string(item, "title")?
+        let url = require_cdp_string(item, "url")?
+        let ws_url: Option<str> = optional_cdp_string(item, "webSocketDebuggerUrl")?
+        out.push(steam.CdpTabDescriptor {
+            id,
+            title,
+            url,
+            websocket_debugger_url: ws_url,
+        })
+    }
+    .Ok(out)
+}
+
+/// DevTools metadata returned by `GET /json/version`.
+@derive(Eq)
+pub struct CdpVersionInfo {
+    pub browser: str,
+    pub protocol_version: str,
+    pub user_agent: Option<str>,
+    pub websocket_debugger_url: Option<str>,
+}
+
+/// Parses a CEF `GET /json/version` JSON response. Required `Browser` and `Protocol-Version`
+/// must be JSON strings; optional `User-Agent` and `webSocketDebuggerUrl` follow serde
+/// `Option<String>` rules (absent/null -> `None`, wrong type -> `CdpResponse`).
+pub fn parse_cdp_version_json(raw: [u8]) -> Result<CdpVersionInfo, steam.CefError> {
+    let root = parse_json_value(raw)?
+    if !root.is_object() {
+        return .Err(.CdpResponse { detail: "CDP version reply must be a JSON object" })
+    }
+    let browser = require_cdp_string(root, "Browser")?
+    let protocol_version = require_cdp_string(root, "Protocol-Version")?
+    let user_agent: Option<str> = optional_cdp_string(root, "User-Agent")?
+    let ws_url: Option<str> = optional_cdp_string(root, "webSocketDebuggerUrl")?
+    .Ok(CdpVersionInfo {
+        browser,
+        protocol_version,
+        user_agent,
+        websocket_debugger_url: ws_url,
+    })
+}

@@ -1,0 +1,45 @@
+/// CLI parser for `zerodeck switch`.
+namespace zerodeck_cli
+
+fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let target = Vec.new<str>()
+    let full = false
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--full" => {
+                    reject_bool_value("--full", inline)?
+                    full = true
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        if target.len() >= 2u64 {
+            return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+        }
+        target.push(tok)
+    }
+    if target.is_empty() {
+        return .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: <TARGET>...",
+            .Usage,
+        ))
+    }
+    .Ok(.Switch { flags: flags.clone(), target: move target, full })
+}

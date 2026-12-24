@@ -1,0 +1,317 @@
+/// Deterministic directory packaging, archive mutation, and local release stage packaging.
+namespace release
+
+priv fn collect_dir_entries(
+    base: str,
+    rel: str,
+    prefix: str,
+    mut out: Vec<TarWriteEntry>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let dir_path: str = if rel.len == 0u64 { base } else { path_join(base, rel) }
+    let items = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        e => return .Err("cannot list ${dir_path}: ${e.kind}"),
+    }
+    // Sort names deterministically.
+    let names: Vec<str> = []
+    for it in items {
+        if !is_ignored_entry_name(it.name) {
+            names.push(it.name.clone())
+        }
+    }
+    let sorted: Vec<str> = sort_strings(mut names)
+    for name in sorted {
+        let child_rel: str = if rel.len == 0u64 { name.clone() } else { "${rel}/${name}" }
+        let archive_name: str = if prefix.len == 0u64 { child_rel.clone() } else { "${prefix}/${child_rel}" }
+        let full_path: str = path_join(base, child_rel)
+        let st = try {
+            std.sys.Fs.lstat(full_path)?
+        } catch {
+            e => return .Err("cannot stat ${full_path}: ${e.kind}"),
+        }
+        if st.kind is .Dir {
+            out.push(TarWriteEntry {
+                name: archive_name,
+                is_dir: true,
+                mode: 0o755u32,
+                data: Vec.new<u8>(),
+            })
+            collect_dir_entries(base, child_rel, prefix, mut out)?
+        } else if st.kind is .File {
+            let data = try {
+                std.sys.Fs.read(full_path)?
+            } catch {
+                e => return .Err("cannot read ${full_path}: ${e.kind}"),
+            }
+            let mode: u32 = canonical_mode(false, st.mode.to_u32())
+            out.push(TarWriteEntry { name: archive_name, is_dir: false, mode, data })
+        }
+    }
+    .Ok(())
+}
+
+/// Packages a directory tree deterministically into a `.tar.gz` file on disk.
+pub fn write_deterministic_archive_from_dir(
+    directory: str,
+    prefix: str,
+    destination: str,
+    level: u8,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries: Vec<TarWriteEntry> = []
+    if prefix.len > 0u64 {
+        entries.push(TarWriteEntry {
+            name: prefix.clone(),
+            is_dir: true,
+            mode: 0o755u32,
+            data: Vec.new<u8>(),
+        })
+    }
+    collect_dir_entries(directory, "", prefix, mut entries)?
+    let gz: Vec<u8> = build_deterministic_tar_gz(entries, level)?
+    let dest_parent: str = parent_dir(destination)
+    if dest_parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(dest_parent)?
+        } catch {
+            e => return .Err("cannot create ${dest_parent}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(destination, gz.view_of(), .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write ${destination}: ${e.kind}"),
+    }
+}
+
+priv fn emit_copied_members(
+    mut out: std.bytes.Bytes,
+    members: [ArchiveMember],
+    drop_exact: str,
+    drop_tree: str,
+    replace_name: str,
+    replace_bytes: [u8],
+) {
+    let drop_tree_slash: str = if drop_tree.len > 0u64 { "${drop_tree}/" } else { "" }
+    for m in members {
+        if drop_exact.len > 0u64 && m.name == drop_exact {
+            continue
+        }
+        if drop_tree.len > 0u64 && (m.name == drop_tree || m.name.starts_with(drop_tree_slash)) {
+            continue
+        }
+        if m.is_dir {
+            append_raw_tar_entry(mut out, "${m.name}/", 53u8, m.mode & 0o777u32, 0u64, "", 0u64, 0u64, b"")
+        } else if replace_name.len > 0u64 && m.name == replace_name {
+            append_raw_tar_entry(mut out, m.name, 48u8, m.mode & 0o777u32, replace_bytes.len, "", 0u64, 0u64, replace_bytes)
+        } else {
+            append_raw_tar_entry(mut out, m.name, 48u8, m.mode & 0o777u32, m.data.len(), "", 0u64, 0u64, m.data.view_of())
+        }
+    }
+}
+
+/// Produces a deliberately broken copy of an archive for negative validation tests
+/// (`crates/zerodeck-release/src/archive.rs:902-1070`).
+pub fn mutate_archive(
+    source: str,
+    destination: str,
+    kind: str,
+    mode: ArchiveMode,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(source)?
+    let prefix: str = match mode {
+        .Managed => "",
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() == 0u64 {
+                return .Err("archive is empty")
+            }
+            "${top[0]}/"
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if kind == "missing-release" {
+        emit_copied_members(mut out, members.view_of(), "${prefix}release.json", "", "", b"")
+    } else if kind == "missing-controller" {
+        emit_copied_members(mut out, members.view_of(), "${prefix}bin/zerodeckctl", "", "", b"")
+    } else if kind == "missing-component" {
+        emit_copied_members(mut out, members.view_of(), "", "${prefix}frontend", "", b"")
+    } else if kind == "mixed-wrapper" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let extra: [u8] = "{\"schema\":1,\"build_id\":\"x\",\"version\":\"1.0.0\"}\n"
+        append_raw_tar_entry(mut out, "unexpected-wrapper/release.json", 48u8, 0o644u32, extra.len, "", 0u64, 0u64, extra)
+    } else if kind == "build-id-mismatch" {
+        let rel = read_release_json_from(members.view_of(), prefix)?
+        let tampered: str = format_release_json("tampered-build-id", rel.0)
+        let tampered_bytes: [u8] = tampered
+        emit_copied_members(mut out, members.view_of(), "", "", "${prefix}release.json", tampered_bytes)
+    } else if kind == "link" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}evil-link", 50u8, 0o644u32, 0u64, "/etc/passwd", 0u64, 0u64, b"")
+    } else if kind == "device" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}evil-device", 51u8, 0o644u32, 0u64, "", 1u64, 3u64, b"")
+    } else if kind == "duplicate" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let dup: [u8] = "{\"schema\":1,\"build_id\":\"duplicate\",\"version\":\"0.1.0\"}\n"
+        append_raw_tar_entry(mut out, "${prefix}release.json", 48u8, 0o644u32, dup.len, "", 0u64, 0u64, dup)
+    } else if kind == "parent" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        append_raw_tar_entry(mut out, "${prefix}../escape", 48u8, 0o644u32, 0u64, "", 0u64, 0u64, b"")
+    } else if kind == "parent-long" {
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let segs: str = ""
+        let i: u64 = 0u64
+        while i < 20u64 {
+            segs.push("segment/")
+            i += 1u64
+        }
+        append_raw_tar_entry(mut out, "${prefix}${segs}../escape", 48u8, 0o644u32, 0u64, "", 0u64, 0u64, b"")
+    } else if kind == "legacy-docs" {
+        if !(mode is .Manual) {
+            return .Err("legacy docs only make sense for a manual archive")
+        }
+        emit_copied_members(mut out, members.view_of(), "", "", "", b"")
+        let compat: [u8] = "# legacy hardware checklist\n"
+        let qual: [u8] = "# legacy qualification policy\n"
+        append_raw_tar_entry(mut out, "${prefix}docs/COMPATIBILITY.md", 48u8, 0o644u32, compat.len, "", 0u64, 0u64, compat)
+        append_raw_tar_entry(mut out, "${prefix}docs/QUALIFICATION.md", 48u8, 0o644u32, qual.len, "", 0u64, 0u64, qual)
+    } else {
+        return .Err("unknown mutation: ${kind}")
+    }
+
+    push_tar_eof(mut out)
+    let tar_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let gz: Vec<u8> = std.compress.gzip.compress_level(tar_bytes.view_of(), 1u8)
+    let dest_parent: str = parent_dir(destination)
+    if dest_parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(dest_parent)?
+        } catch {
+            e => return .Err("cannot create ${dest_parent}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(destination, gz.view_of(), .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write ${destination}: ${e.kind}"),
+    }
+}
+
+/// Options for deterministic local packaging from pre-staged manual/managed directories.
+/// Docker extraction and frontend `node --check` remain in 13b/13c.
+pub struct LocalPackageOptions {
+    pub mode: PackageMode,
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+    pub arch: str,
+    pub manual_stage_dir: str,
+    pub managed_stage_dir: str,
+    pub outdir: str,
+}
+
+/// Produces the deterministic release archive pair, `install.sh.sha256`, and `SHA256SUMS.txt`
+/// matching `package.rs` layout and asset names.
+pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    verify_tag_matches_version(opts.tag, opts.version)?
+    verify_build_id_for_tag(opts.tag, opts.build_id)?
+    let arch_name: str = normalize_arch_for_mode(opts.mode, opts.arch)?
+    try {
+        std.sys.Fs.make_dir_all(opts.outdir)?
+    } catch {
+        e => return .Err("cannot create ${opts.outdir}: ${e.kind}"),
+    }
+    let produced: Vec<str> = []
+    let release_json_text: str = format_release_json(opts.build_id, opts.version)
+    let release_json_bytes: [u8] = release_json_text
+
+    if (opts.mode is .Manual) || (opts.mode is .All) {
+        let wrapper: str = "zerodeck-${opts.tag}-linux-${arch_name}"
+        let rj_path: str = path_join(opts.manual_stage_dir, "release.json")
+        try {
+            std.sys.Fs.write_durable(rj_path, release_json_bytes, .Stable)?
+        } catch {
+            e => return .Err("cannot write ${rj_path}: ${e.kind}"),
+        }
+        let archive_name: str = manual_asset_name(opts.tag, arch_name)
+        let archive_path: str = path_join(opts.outdir, archive_name)
+        write_deterministic_archive_from_dir(opts.manual_stage_dir, wrapper, archive_path, DEFAULT_GZIP_LEVEL)?
+        produced.push(archive_name)
+    }
+
+    if ((opts.mode is .Managed) || (opts.mode is .All)) && arch_name == "x86_64" {
+        let rj_path: str = path_join(opts.managed_stage_dir, "release.json")
+        try {
+            std.sys.Fs.write_durable(rj_path, release_json_bytes, .Stable)?
+        } catch {
+            e => return .Err("cannot write ${rj_path}: ${e.kind}"),
+        }
+        let archive_name: str = managed_asset_name(opts.tag, arch_name)
+        let archive_path: str = path_join(opts.outdir, archive_name)
+        write_deterministic_archive_from_dir(opts.managed_stage_dir, "", archive_path, DEFAULT_GZIP_LEVEL)?
+        produced.push(archive_name)
+    }
+
+    if (opts.mode is .Manual) || (opts.mode is .All) {
+        let copy_list: [[str; 2]; 5] = [
+            ["install.sh", INSTALL],
+            ["uninstall.sh", UNINSTALL],
+            ["ZeroDeck-Install.desktop", LAUNCHER],
+            ["bin/zerodeck-install", installer_asset_name(arch_name)],
+            ["bin/zerodeck-recover", recover_asset_name(arch_name)],
+        ]
+        for pair in copy_list {
+            let src: str = path_join(opts.manual_stage_dir, pair[0])
+            let dst: str = path_join(opts.outdir, pair[1])
+            let has_src: bool = try { std.sys.Fs.exists(src)? } catch { _ => false }
+            if has_src {
+                let bytes = try {
+                    std.sys.Fs.read(src)?
+                } catch {
+                    e => return .Err("cannot read ${src}: ${e.kind}"),
+                }
+                try {
+                    std.sys.Fs.write_durable(dst, bytes.view_of(), .Stable)?
+                } catch {
+                    e => return .Err("cannot write ${dst}: ${e.kind}"),
+                }
+                produced.push(pair[1].clone())
+                if pair[1] == INSTALL {
+                    let digest: str = sha256_hex(bytes.view_of())
+                    let sum_line: [u8] = "${digest}  ${INSTALL}\n"
+                    let sum_path: str = path_join(opts.outdir, INSTALL_CHECKSUM)
+                    try {
+                        std.sys.Fs.write_durable(sum_path, sum_line, .Stable)?
+                    } catch {
+                        e => return .Err("cannot write ${sum_path}: ${e.kind}"),
+                    }
+                    produced.push(INSTALL_CHECKSUM.clone())
+                }
+            }
+        }
+    }
+
+    if produced.len() == 0u64 {
+        return .Err("no release asset was produced")
+    }
+
+    let sorted_names: Vec<str> = sort_strings(mut produced)
+    let digests: Vec<str> = []
+    for name in sorted_names {
+        let d: str = sha256_file(path_join(opts.outdir, name))?
+        digests.push(d)
+    }
+    let sums_text: str = format_checksums(sorted_names.view_of(), digests.view_of())
+    let sums_bytes: [u8] = sums_text
+    let sums_path: str = path_join(opts.outdir, SUMS)
+    try {
+        std.sys.Fs.write_durable(sums_path, sums_bytes, .Stable)?
+    } catch {
+        e => return .Err("cannot write ${sums_path}: ${e.kind}"),
+    }
+    .Ok(sorted_names)
+}

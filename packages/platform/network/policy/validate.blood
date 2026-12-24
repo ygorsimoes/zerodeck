@@ -1,0 +1,254 @@
+/// Policy allowlist checks, URL/address validation, DNS pinning, and redirect hop decisions.
+namespace network_policy
+
+// ---------------------------------------------------------------------------
+// Policy checks & DNS pinning
+// ---------------------------------------------------------------------------
+
+priv fn allows_loopback_port(policy: OutboundPolicy, port: Option<u16>) -> bool {
+    if policy.allow_loopback_for_tests {
+        return true
+    }
+    match port {
+        .Some(p) => {
+            for allowed in policy.allowed_loopback_ports {
+                if allowed == p {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn host_matches_pattern(host: str, pattern: str) -> bool {
+    let h = normalize_host(host)
+    let pat = normalize_host(pattern)
+    if h.is_empty() || pat.is_empty() {
+        return false
+    }
+    if pat.starts_with("*.") {
+        let suffix = pat[1u64..pat.len()] // includes leading '.'
+        return h.len() > suffix.len() && h.ends_with(suffix)
+    }
+    h == pat
+}
+
+priv fn is_host_allowed(policy: OutboundPolicy, host: str) -> bool {
+    if policy.allowed_hosts.is_empty() {
+        return true
+    }
+    for pat in policy.allowed_hosts {
+        if host_matches_pattern(host, pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_port_allowed(policy: OutboundPolicy, port: u16) -> bool {
+    if port == 0u16 {
+        return false
+    }
+    if policy.allowed_ports.is_empty() {
+        return true
+    }
+    for allowed in policy.allowed_ports {
+        if allowed == port {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates an IP address against `policy` (without a port context).
+pub fn validate_ip(policy: OutboundPolicy, ip: IpAddr) -> Result<(), PolicyError> {
+    validate_ip_inner(policy, ip, .None)
+}
+
+/// Validates an IP address and target port against `policy` (honoring test loopback port list).
+pub fn validate_ip_for_port(policy: OutboundPolicy, ip: IpAddr, port: u16) -> Result<(), PolicyError> {
+    validate_ip_inner(policy, ip, .Some(port))
+}
+
+priv fn validate_ip_inner(policy: OutboundPolicy, ip: IpAddr, port: Option<u16>) -> Result<(), PolicyError> {
+    let kind = classify_ip(ip)
+    match kind {
+        .Public => .Ok(()),
+        .Private => {
+            if policy.allow_private {
+                .Ok(())
+            } else {
+                .Err(.BlockedAddress { addr: format_ip(ip), kind: .Private })
+            }
+        }
+        .Loopback => {
+            if allows_loopback_port(policy, port) {
+                .Ok(())
+            } else {
+                .Err(.BlockedAddress { addr: format_ip(ip), kind: .Loopback })
+            }
+        }
+        other => .Err(.BlockedAddress { addr: format_ip(ip), kind: other }),
+    }
+}
+
+/// Validates a parsed `Url` against `policy` (scheme, port, allowlists, literal IP, localhost).
+pub fn validate_parsed_url(policy: OutboundPolicy, url: Url) -> Result<(), PolicyError> {
+    if url.scheme == .Http && !policy.allow_http {
+        return .Err(.DisallowedScheme { scheme: "http" })
+    }
+    if !is_port_allowed(policy, url.port) {
+        return if url.port == 0u16 {
+            .Err(.InvalidPort)
+        } else {
+            .Err(.DisallowedPort { port: url.port })
+        }
+    }
+    if url.host.is_empty() {
+        return .Err(.MissingHost)
+    }
+    if !is_host_allowed(policy, url.host) {
+        return .Err(.HostNotAllowed { host: url.host.clone() })
+    }
+    match parse_ip(url.host) {
+        .Some(ip) => validate_ip_for_port(policy, ip, url.port)?,
+        .None => {
+            if is_localhost_domain(url.host) && !allows_loopback_port(policy, .Some(url.port)) {
+                return .Err(.BlockedLocalhost { host: url.host.clone(), port: url.port })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Parses and validates a raw URL string against `policy`.
+pub fn validate_url(policy: OutboundPolicy, raw: str) -> Result<Url, PolicyError> {
+    let url = parse_url(raw)?
+    validate_parsed_url(policy, url)?
+    .Ok(url)
+}
+
+/// Resolves and validates a `Location` redirect target relative to `current`.
+pub fn validate_redirect_target(
+    policy: OutboundPolicy,
+    current: Url,
+    location: str,
+) -> Result<Url, PolicyError> {
+    let next = resolve_redirect_url(current, location)?
+    if current.scheme == .Https && next.scheme == .Http {
+        return .Err(.HttpsDowngrade)
+    }
+    validate_parsed_url(policy, next)?
+    .Ok(next)
+}
+
+/// Validates `url` together with its DNS resolution `resolved` and returns a `PinnedTarget`
+/// restricting the outbound socket strictly to the approved addresses while preserving the
+/// original normalized domain name in `sni_name` (and `host`).
+///
+/// Fail-closed: if ANY address in `resolved.addrs` violates `policy`, the entire resolution is
+/// refused. If `resolved.name` does not match `url.host`, the resolution is refused.
+pub fn validate_and_pin(
+    policy: OutboundPolicy,
+    url: Url,
+    resolved: HostResolved,
+) -> Result<PinnedTarget, PolicyError> {
+    validate_parsed_url(policy, url)?
+    let expected_name = normalize_host(url.host)
+    let got_name = normalize_host(resolved.name)
+    if expected_name != got_name {
+        return .Err(.DnsNameMismatch { expected: expected_name, got: got_name })
+    }
+    if resolved.addrs.is_empty() {
+        return .Err(.EmptyDnsResult { host: expected_name })
+    }
+    let approved = Vec.new<IpAddr>()
+    for addr in resolved.addrs {
+        validate_ip_for_port(policy, addr, url.port)?
+        approved.push(addr)
+    }
+    let sni_name: Option<str> = if url.is_ip_literal || parse_ip(expected_name) is .Some(_) {
+        .None
+    } else {
+        .Some(expected_name.clone())
+    }
+    .Ok(PinnedTarget {
+        scheme: url.scheme,
+        host: expected_name,
+        port: url.port,
+        addrs: approved,
+        sni_name,
+    })
+}
+
+/// True only when `(candidate, port)` is strictly in `pin.addrs` at `pin.port`.
+pub fn is_addr_pinned(pin: PinnedTarget, candidate: IpAddr, port: u16) -> bool {
+    if port != pin.port {
+        return false
+    }
+    for approved in pin.addrs {
+        if approved == candidate {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Redirect hop evaluation
+// ---------------------------------------------------------------------------
+
+/// True for HTTP redirect status codes followed by outbound requests (`301/302/303/307/308`).
+pub fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+/// Evaluates one response hop against `policy`: redirect limit, target validation, HTTPS
+/// downgrade block, cross-origin credential stripping, and RFC 9110 method/body rewrite.
+pub fn evaluate_hop(policy: OutboundPolicy, hop: Hop) -> Result<HopDecision, PolicyError> {
+    if !is_redirect_status(hop.status) {
+        return .Ok(.Stop)
+    }
+    if hop.index >= policy.max_redirects {
+        return .Err(.TooManyRedirects { max: policy.max_redirects })
+    }
+    let next_url = validate_redirect_target(policy, hop.current, hop.location)?
+    let cross_origin = is_cross_origin(hop.current, next_url)
+    let out_headers = if cross_origin {
+        strip_sensitive_headers(hop.headers)
+    } else {
+        hop.headers.clone()
+    }
+    let next_method = hop.method
+    let drop_body = false
+
+    if hop.status == 303u16 {
+        if next_method != .Get && next_method != .Head {
+            next_method = .Get
+        }
+        out_headers = strip_body_headers(out_headers)
+        drop_body = true
+    } else if hop.status == 301u16 || hop.status == 302u16 {
+        if next_method == .Post {
+            next_method = .Get
+            out_headers = strip_body_headers(out_headers)
+            drop_body = true
+        } else if hop.has_body && !hop.body_reusable {
+            return .Err(.NonReplayableBody)
+        }
+    } else if hop.status == 307u16 || hop.status == 308u16 {
+        if hop.has_body && !hop.body_reusable {
+            return .Err(.NonReplayableBody)
+        }
+    }
+
+    .Ok(.Follow {
+        next_url,
+        method: next_method,
+        headers: out_headers,
+        drop_body,
+        cross_origin,
+    })
+}

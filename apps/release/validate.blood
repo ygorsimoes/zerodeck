@@ -1,0 +1,434 @@
+/// Filesystem helper layer and read-only release archive validation.
+namespace release
+
+// --- Filesystem helpers & archive reader (via packages/platform/archives) ---
+
+priv fn base_name(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash < path.len { path[slash + 1u64..path.len].clone() } else { path.clone() }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash == path.len {
+        "."
+    } else if slash == 0u64 {
+        "/"
+    } else {
+        path[0u64..slash]
+    }
+}
+
+priv fn path_join(dir: str, leaf: str) -> str {
+    if dir.len == 0u64 || dir == "." {
+        leaf.clone()
+    } else if dir.ends_with("/") {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+/// SHA-256 of a regular file on disk, formatted as lowercase hex.
+pub fn sha256_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => return .Err("cannot read ${path}: ${e.kind}"),
+    }
+    .Ok(sha256_hex(bytes.view_of()))
+}
+
+priv fn map_tar_error(err: archives.TarError) -> str {
+    match err {
+        .LinkRejected { name } => "links are not allowed in release archives: '${name}'",
+        .UnsupportedType { name, .. } => "unsupported archive entry type for '${name}'",
+        .SparseRejected { name } => "unsupported archive entry type for '${name}'",
+        .DuplicateEntry { path } => "duplicate archive entry: '${path}'",
+        .UnsafePath { name } => {
+            if name.starts_with("/") {
+                "absolute archive path: '${name}'"
+            } else if name.contains("..") {
+                "parent-traversing archive path: '${name}'"
+            } else {
+                "empty archive path: '${name}'"
+            }
+        }
+        .InsecureMode { path, mode } => "entry '${path}' is group/other writable (${mode})",
+        .Truncated => "truncated archive",
+        .MalformedHeader { offset } => "malformed tar header at ${offset}",
+        .ChecksumMismatch { offset } => "tar checksum mismatch at ${offset}",
+        .PaxMalformed { offset } => "malformed PAX header at ${offset}",
+        .InvalidName => "invalid archive entry name",
+        .MetadataTooLarge { .. } => "archive metadata too large",
+        .TooManyEntries { .. } => "too many archive entries",
+        .EntryTooLarge { path, .. } => "archive entry too large: ${path}",
+        .TotalTooLarge { .. } => "archive uncompressed size too large",
+        .InvalidGzip => "invalid gzip stream",
+        .GzipChecksum => "gzip checksum mismatch",
+    }
+}
+
+/// Reads and policy-validates a release `.tar.gz` archive using `archives.TarReader`.
+pub fn open_and_read_archive(path: str) -> Result<Vec<ArchiveMember>, str> needs { std.sys.Fs } {
+    let reader = try {
+        archives.TarReader.open(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot open gzip tar archive ${path}: ${kind}"),
+        err => return .Err(map_tar_error(err)),
+    }
+    defer archives.TarReader.close(move reader)
+    let members: Vec<ArchiveMember> = []
+    loop {
+        let next_opt = try {
+            reader.next_entry()?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read gzip tar archive ${path}: ${kind}"),
+            err => return .Err(map_tar_error(err)),
+        }
+        let .Some(entry) = next_opt else { break }
+        let data: Vec<u8> = []
+        if entry.kind is .File {
+            loop {
+                let chunk: Vec<u8> = []
+                let got = try {
+                    reader.next_data(mut chunk, 0u64)?
+                } catch {
+                    std.sys.IoError { kind, .. } => return .Err("cannot read gzip tar archive ${path}: ${kind}"),
+                    err => return .Err(map_tar_error(err)),
+                }
+                let .Some(n) = got else { break }
+                if n > 0u64 {
+                    data.push_bytes(chunk.view_of())
+                }
+            }
+        }
+        members.push(ArchiveMember {
+            name: entry.path,
+            is_dir: entry.kind is .Directory,
+            mode: entry.mode,
+            data,
+        })
+    }
+    .Ok(members)
+}
+
+priv fn find_member(members: [ArchiveMember], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < members.len {
+        if members[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn top_level_names(members: [ArchiveMember]) -> Vec<str> {
+    let names: Vec<str> = []
+    for m in members {
+        let slash: u64 = std.bytes.find_byte(m.name, 0u64, m.name.len, 47u8)
+        let top: str = if slash < m.name.len { m.name[0u64..slash].clone() } else { m.name.clone() }
+        let seen: bool = false
+        for s in names {
+            if s == top {
+                seen = true
+            }
+        }
+        if !seen {
+            names.push(top)
+        }
+    }
+    sort_strings(mut names)
+}
+
+priv fn require_file(members: [ArchiveMember], name: str, expected_mode: Option<u32>) -> Result<(), str> {
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required file: ${name}")
+    }
+    if members[idx].is_dir {
+        return .Err("required path is not a regular file: ${name}")
+    }
+    if expected_mode is .Some(expected) {
+        let actual: u32 = members[idx].mode & 0o777u32
+        if actual != expected {
+            return .Err("${name} has mode ${actual}, expected ${expected}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn require_dir(members: [ArchiveMember], name: str) -> Result<(), str> {
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required directory: ${name}")
+    }
+    if !members[idx].is_dir {
+        return .Err("required path is not a directory: ${name}")
+    }
+    .Ok(())
+}
+
+priv fn require_nonempty_tree(members: [ArchiveMember], prefix: str) -> Result<(), str> {
+    require_dir(members, prefix)?
+    let needle: str = "${prefix}/"
+    for m in members {
+        if !m.is_dir && m.name.starts_with(needle) {
+            return .Ok(())
+        }
+    }
+    .Err("required directory has no files: ${prefix}")
+}
+
+priv fn read_release_json_from(members: [ArchiveMember], prefix: str) -> Result<(str, str), str> {
+    let name: str = if prefix.len == 0u64 { "release.json" } else { "${prefix}release.json" }
+    let .Some(idx) = find_member(members, name) else {
+        return .Err("missing required release manifest: ${name}")
+    }
+    if members[idx].is_dir {
+        return .Err("missing required release manifest: ${name}")
+    }
+    let text: str = try {
+        std.bytes.to_str(members[idx].data.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name} is not valid JSON"),
+    }
+    validate_release_json_text(name, text)
+}
+
+priv fn check_identity(
+    archive_path: str,
+    version: str,
+    build_id: str,
+    expected_version_opt: Option<str>,
+    expected_build_id_opt: Option<str>,
+) -> Result<(str, str), str> {
+    let expected: str = match expected_version_opt {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if expected.len == 0u64 {
+        let leaf: str = base_name(archive_path)
+        if expected_version_from_archive_name(leaf) is .Some(v) {
+            expected = v
+        }
+    }
+    if expected.len > 0u64 && version != expected {
+        return .Err("release.json version ${version} does not match expected ${expected}")
+    }
+    let expected_bid: str = match expected_build_id_opt {
+        .Some(b) => b.trim(),
+        .None => "",
+    }
+    if expected_bid.len > 0u64 && build_id != expected_bid {
+        return .Err("release.json build_id '${build_id}' does not match expected '${expected_bid}'")
+    }
+    .Ok((version.clone(), build_id.clone()))
+}
+
+priv fn sibling_archive_path(archive_path: str) -> Option<str> {
+    let leaf: str = base_name(archive_path)
+    let dir: str = parent_dir(archive_path)
+    if leaf.ends_with(MANAGED_SUFFIX) {
+        let stem: str = leaf[0u64..leaf.len - MANAGED_SUFFIX.len]
+        .Some(path_join(dir, "${stem}${ARCHIVE_SUFFIX}"))
+    } else if leaf.ends_with(ARCHIVE_SUFFIX) {
+        let stem: str = leaf[0u64..leaf.len - ARCHIVE_SUFFIX.len]
+        .Some(path_join(dir, "${stem}${MANAGED_SUFFIX}"))
+    } else {
+        .None
+    }
+}
+
+priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dir: str = parent_dir(archive_path)
+    let sums_path: str = path_join(dir, SUMS)
+    let exists: bool = try { std.sys.Fs.exists(sums_path)? } catch { _ => false }
+    if !exists {
+        return .Err("missing checksum manifest next to archive: ${sums_path}")
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read checksum manifest ${sums_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("checksum manifest is not valid UTF-8"),
+    }
+    let leaf: str = base_name(archive_path)
+    let entries: Vec<ChecksumEntry> = parse_checksums_text(text, leaf)?
+    for e in entries {
+        let target: str = path_join(dir, e.name)
+        let ok_file: bool = try { std.sys.Fs.exists(target)? } catch { _ => false }
+        if !ok_file {
+            return .Err("checksum manifest references a missing file: ${e.name}")
+        }
+        let actual: str = sha256_file(target)?
+        if actual != e.digest {
+            return .Err("checksum mismatch for ${e.name}")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a managed or manual release archive with explicit expectation parameters (pure of Env).
+pub fn validate_archive_with(
+    archive_path: str,
+    mode: ArchiveMode,
+    current: bool,
+    expected_version: Option<str>,
+    expected_build_id: Option<str>,
+    skip_checksums: bool,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(archive_path)?
+    let identity: (str, str) = match mode {
+        .Managed => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            let ok_top: bool = top.len() == 4u64
+                && top[0] == "bin"
+                && top[1] == "frontend"
+                && top[2] == "python"
+                && top[3] == "release.json"
+            if !ok_top {
+                let got: str = std.text.join(top, ", ")
+                return .Err("managed archive must contain exactly [bin, frontend, python, release.json] at the archive root, found [${got}]")
+            }
+            require_dir(members.view_of(), "bin")?
+            require_file(members.view_of(), "bin/zerodeckd", .Some(0o755u32))?
+            require_nonempty_tree(members.view_of(), "python")?
+            require_nonempty_tree(members.view_of(), "frontend")?
+            let rel = read_release_json_from(members.view_of(), "")?
+            let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
+            if sibling_archive_path(archive_path) is .Some(sib) {
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                if has_sib {
+                    let sib_id = archive_identity(sib, .Manual)?
+                    if sib_id.0 != id.0 || sib_id.1 != id.1 {
+                        return .Err("manual and managed archives were not built from the same inputs: managed=${id.0}/${id.1} manual=${sib_id.0}/${sib_id.1}")
+                    }
+                }
+            }
+            id
+        }
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() != 1u64 {
+                let got: str = std.text.join(top, ", ")
+                return .Err("manual archive must contain exactly one wrapper directory, found [${got}]")
+            }
+            let wrapper: str = top[0]
+            if !is_valid_wrapper_name(wrapper) {
+                return .Err("unexpected manual archive wrapper directory: '${wrapper}'")
+            }
+            let .Some(w_idx) = find_member(members.view_of(), wrapper) else {
+                return .Err("manual archive wrapper is not a directory: '${wrapper}'")
+            }
+            if !members[w_idx].is_dir {
+                return .Err("manual archive wrapper is not a directory: '${wrapper}'")
+            }
+            require_dir(members.view_of(), "${wrapper}/bin")?
+            for bin_name in MANUAL_BINARIES {
+                require_file(members.view_of(), "${wrapper}/bin/${bin_name}", .Some(0o755u32))?
+            }
+            require_file(members.view_of(), "${wrapper}/install.sh", .Some(0o755u32))?
+            require_file(members.view_of(), "${wrapper}/trusted-root.json", .None)?
+            require_file(members.view_of(), "${wrapper}/LICENSE", .None)?
+            require_file(members.view_of(), "${wrapper}/README.md", .None)?
+            require_file(members.view_of(), "${wrapper}/docs/RELEASE.md", .None)?
+            if current {
+                require_file(members.view_of(), "${wrapper}/docs/README.md", .None)?
+                require_file(members.view_of(), "${wrapper}/docs/guides/steamdeck.md", .None)?
+                require_file(members.view_of(), "${wrapper}/docs/PERFORMANCE.md", .None)?
+                require_file(members.view_of(), "${wrapper}/install.sh", .Some(0o755u32))?
+                require_file(members.view_of(), "${wrapper}/ZeroDeck-Install.desktop", .None)?
+            }
+            require_nonempty_tree(members.view_of(), "${wrapper}/python")?
+            require_nonempty_tree(members.view_of(), "${wrapper}/frontend")?
+            require_dir(members.view_of(), "${wrapper}/systemd")?
+            for unit in REQUIRED_UNITS {
+                require_file(members.view_of(), "${wrapper}/systemd/${unit}", .None)?
+            }
+            let rel = read_release_json_from(members.view_of(), "${wrapper}/")?
+            let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
+            if sibling_archive_path(archive_path) is .Some(sib) {
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                if has_sib {
+                    let sib_id = archive_identity(sib, .Managed)?
+                    if sib_id.0 != id.0 || sib_id.1 != id.1 {
+                        return .Err("manual and managed archives were not built from the same inputs: manual=${id.0}/${id.1} managed=${sib_id.0}/${sib_id.1}")
+                    }
+                }
+            }
+            id
+        }
+    }
+    if !skip_checksums {
+        validate_checksums_file(archive_path)?
+    }
+    .Ok(identity)
+}
+
+/// Validates a release archive reading expectations from `ZERODECK_*` environment variables.
+pub fn validate_archive(archive_path: str, mode: ArchiveMode, current: bool)
+    -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let expected_ver = std.sys.Env.var("ZERODECK_EXPECTED_VERSION")
+    let expected_bid = std.sys.Env.var("ZERODECK_EXPECTED_BUILD_ID")
+    let skip: bool = match std.sys.Env.var("ZERODECK_SKIP_CHECKSUMS") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    validate_archive_with(archive_path, mode, current, expected_ver, expected_bid, skip)
+}
+
+/// Reads `(version, build_id)` from one archive without verifying checksums.
+pub fn archive_identity(archive_path: str, mode: ArchiveMode)
+    -> Result<(str, str), str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(archive_path)?
+    let prefix: str = match mode {
+        .Managed => "",
+        .Manual => {
+            let top: Vec<str> = top_level_names(members.view_of())
+            if top.len() == 0u64 {
+                return .Err("manual archive is empty")
+            }
+            "${top[0]}/"
+        }
+    }
+    read_release_json_from(members.view_of(), prefix)
+}
+
+/// Computes `unitsSha256` from the systemd unit entries inside a manual archive.
+pub fn units_digest_from_archive(manual_archive_path: str)
+    -> Result<str, str> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = open_and_read_archive(manual_archive_path)?
+    let names: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
+    for m in members {
+        if m.is_dir {
+            continue
+        }
+        if !m.name.contains("/systemd/") {
+            continue
+        }
+        if !(m.name.ends_with(".service") || m.name.ends_with(".timer")) {
+            continue
+        }
+        names.push(m.name.clone())
+        contents.push(m.data.clone())
+    }
+    if names.len() == 0u64 {
+        return .Err("missing systemd units in the manual archive")
+    }
+    .Ok(units_digest_from_entries(names.view_of(), contents.view_of()))
+}

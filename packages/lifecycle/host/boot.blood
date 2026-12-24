@@ -73,10 +73,12 @@ pub fn parse_boot_marker(raw: str) -> Result<BootMarker, BootRefusalReason> {
     if !value.is_object() {
         return .Err(.MarkerMalformed)
     }
+    // `SchemaFile` reads the root `schema` as u32 or defaults to 0 for missing/wrong/overflowing
+    // values, then reports `UnsupportedSchema(0)` (schema.rs:113-125, boot.rs:20-34).
     let schema = match value.get_view("schema") {
         .Some(v) => match v.as_u64() {
-            .Some(n) => if n > 4294967295u64 { 4294967295u32 } else { n.to_u32() },
-            .None => return .Err(.MarkerMalformed),
+            .Some(n) => if n > 4294967295u64 { 0u32 } else { n.to_u32() },
+            .None => 0u32,
         },
         .None => 0u32,
     }

@@ -29,9 +29,8 @@ pub struct BackupRef {
 
 @derive(Copy, Eq)
 pub enum Phase {
-    Prepared,
-    Published,
-    Confirmed,
+    Mutating,
+    Committing,
 }
 
 @derive(Eq)
@@ -112,23 +111,27 @@ priv fn absolute_normalized(path: str) -> bool {
 }
 
 priv fn trust_target(path: str) -> bool {
-    let state_seen = false
-    for segment in path.split("/") {
-        if state_seen && segment == "trust.json" {
-            return true
-        }
-        state_seen = segment == "state"
+    let suffix = "/state/trust.json"
+    if path == "state/trust.json" {
+        return true
     }
-    false
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
+    }
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for segment in prefix.split("/") {
+        if segment == "settings" || segment == "data" {
+            return false
+        }
+    }
+    true
 }
 
 priv fn decode_phase(text: str) -> Option<Phase> {
-    if text == "prepared" || text == "mutating" {
-        .Some(.Prepared)
-    } else if text == "published" || text == "committing" {
-        .Some(.Published)
-    } else if text == "confirmed" {
-        .Some(.Confirmed)
+    if text == "mutating" {
+        .Some(.Mutating)
+    } else if text == "committing" {
+        .Some(.Committing)
     } else {
         .None
     }
@@ -174,40 +177,53 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
         return .Err(.NonCanonicalUuid { value: id_raw })
     }
 
-    let phase_value = match root.get_view("phase") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "phase" }),
-    }
-    let phase_raw = match phase_value.as_str() {
-        .Some(s) => s,
-        .None => return .Err(.InvalidField { field: "phase" }),
-    }
-    let phase = match decode_phase(phase_raw) {
-        .Some(p) => p,
-        .None => return .Err(.InvalidPhase { phase: phase_raw }),
+    // Rust `zerodeck-recover` ignores `phase` and `created_at` entirely (unknown serde fields).
+    // Keep the known wire value when present for deterministic round-trip tests, but never
+    // reject a journal solely because those ignored fields are absent or use another spelling.
+    let phase: Phase = match root.get_view("phase") {
+        .Some(v) => match v.as_str() {
+            .Some(raw) => match decode_phase(raw) {
+                .Some(p) => p,
+                .None => .Mutating,
+            },
+            .None => .Mutating,
+        },
+        .None => .Mutating,
     }
 
     let created_at = match root.get_view("created_at") {
         .Some(v) => match v.as_u64() {
             .Some(n) => n,
-            .None => return .Err(.InvalidField { field: "created_at" }),
+            .None => 0u64,
         },
         .None => 0u64,
     }
 
-    let backups_value = match root.get_view("backups") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "backups" }),
+    // Rust `Journal` has `#[serde(default)] backups: Vec<Backup>`.
+    let total: u64 = match root.get_view("backups") {
+        .Some(v) => {
+            if !v.is_array() {
+                return .Err(.InvalidField { field: "backups" })
+            }
+            v.len()
+        }
+        .None => 0u64,
     }
-    if !backups_value.is_array() {
-        return .Err(.InvalidField { field: "backups" })
-    }
-
-    let total = backups_value.len()
+    let backups_value_opt = root.get_view("backups")
     let entries = Vec.with_capacity<Entry>(total)
     let backups = Vec.with_capacity<BackupRef>(total)
     let unique_paths = std.Set.new<str>()
 
+    let .Some(backups_value) = backups_value_opt else {
+        return .Ok(Journal {
+            id,
+            schema: JOURNAL_SCHEMA,
+            entries,
+            backups,
+            phase,
+            created_at,
+        })
+    }
     for index in 0u64..total {
         let item_opt = backups_value.at_view(index)
         let .Some(record) = item_opt else {
@@ -253,6 +269,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
                 .Some(n) => n,
                 .None => return .Err(.InvalidField { field: "mode" }),
             },
+            // Rust `default_mode()` is 0o600 (`zerodeck-recover/src/main.rs:59-61`).
             .None => 384u64,
         }
         if mode_number > 4294967295u64 {
@@ -300,7 +317,8 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
     })
 }
 
-/// Deterministic encoding for differential round-trip tests.
+/// Deterministic pretty encoding matching the Rust controller writer bytes (`mutating` /
+/// `committing` only) for differential round-trip tests.
 pub fn to_bytes(j: Journal) -> Vec<u8> {
     let writer = std.json.Writer.new()
     writer.begin_object()
@@ -310,9 +328,8 @@ pub fn to_bytes(j: Journal) -> Vec<u8> {
     writer.str(j.id.text())
     writer.key("phase")
     match j.phase {
-        .Prepared => writer.str("prepared"),
-        .Published => writer.str("published"),
-        .Confirmed => writer.str("confirmed"),
+        .Mutating => writer.str("mutating"),
+        .Committing => writer.str("committing"),
     }
     writer.key("created_at")
     writer.u64(j.created_at)
@@ -334,8 +351,18 @@ pub fn to_bytes(j: Journal) -> Vec<u8> {
     }
     writer.end_array()
     writer.end_object()
-    let out = std.bytes.Bytes.with_capacity(writer.len() + 1u64)
-    out.push_str(writer.finish())
+    let compact = writer.finish()
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact)?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(value) => value,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
     out.push_byte(10u8)
     out.into_vec()
 }
@@ -385,7 +412,6 @@ priv fn backup_targets(j: Journal) -> Vec<str> {
 /// - abort marker wins over confirmation (`crates/zerodeck-updater/src/backup.rs:799-810`);
 /// - missing or different `last-committed` never confirms (`crates/zerodeck-recover/src/main.rs:116-129`);
 /// - `last-committed` confirms only with an equal canonical UUID;
-/// - `Confirmed` permits cleanup;
 /// - ambiguous markers do nothing;
 /// - trust (`state/trust.json`) is never restored (`zerodeck-recover/src/main.rs:4-6`).
 pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
@@ -395,9 +421,6 @@ pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
     let marker = inspect_marker(j.marker, j.journal.id)
     if marker == .Ambiguous {
         return .Nothing
-    }
-    if j.journal.phase == .Confirmed {
-        return .CleanupOnly
     }
     if marker == .Confirmed {
         return .CleanupOnly

@@ -13,7 +13,7 @@ pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
 pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 pub const MAX_BOOT_MARKER_BYTES: u64 = 4096u64
 pub const MAX_BOOT_ID_BYTES: u64 = 256u64
-pub const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
+pub const MARKER_FILE_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
 
 priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
 
@@ -117,7 +117,7 @@ priv fn write_private_atomic(path: str, bytes: [u8])
         std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
     }
 
-    let (tmp_path, fd) = open_unique_temp(path, PRIVATE_FILE_MODE)?
+    let (tmp_path, fd) = open_unique_temp(path, MARKER_FILE_MODE)?
     let tmp_os: std.path.OsPath = std.path.OsPath.from_str(tmp_path)
     let write_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
@@ -209,40 +209,25 @@ pub fn read_boot_id() -> Result<str, BootError> needs { std.sys.Fs } {
 /// modifying the file.
 pub fn read_marker(root: str) -> Result<Option<str>, BootError> needs { std.sys.Fs } {
     let path: str = marker_path(root)
-    let .Some(bytes) = read_limited(path, MAX_BOOT_MARKER_BYTES)? else {
+    let .Some(bytes) = read_limited(path.clone(), MAX_BOOT_MARKER_BYTES)? else {
         return .Ok(.None)
     }
-    let value: std.json.Value = try {
-        std.json.Value.parse_bytes(bytes.view_of())?
+    let text: str = try {
+        std.text.from_utf8(bytes)?
     } catch {
-        std.json.Bad { .. } => return .Err(.MalformedMarker { path }),
+        std.Malformed { .. } => return .Err(.MalformedMarker { path }),
     }
-    if !value.is_object() {
-        return .Err(.MalformedMarker { path })
+    // Single pure parser shared with `host/boot` (`exec-current`).
+    match host.parse_boot_marker(text) {
+        .Ok(marker) => .Ok(.Some(marker.boot_id)),
+        .Err(reason) => match reason {
+            .MarkerSchemaUnsupported { schema } => .Err(.UnsupportedSchema { schema: schema.to_u64() }),
+            _ => .Err(.MalformedMarker { path }),
+        },
     }
-    let .Some(schema_view) = value.get_view("schema") else {
-        return .Err(.MalformedMarker { path })
-    }
-    let .Some(schema_u64) = schema_view.as_u64() else {
-        return .Err(.MalformedMarker { path })
-    }
-    if schema_u64 != BOOT_MARKER_SCHEMA.to_u64() {
-        return .Err(.UnsupportedSchema { schema: schema_u64 })
-    }
-    let .Some(id_view) = value.get_view("boot_id") else {
-        return .Err(.MalformedMarker { path })
-    }
-    let .Some(boot_id) = id_view.as_str() else {
-        return .Err(.MalformedMarker { path })
-    }
-    let trimmed: str = boot_id.trim().clone()
-    if trimmed.is_empty() {
-        return .Err(.MalformedMarker { path })
-    }
-    .Ok(.Some(trimmed))
 }
 
-/// Records `boot_id` atomically in `state/boot-recovery.json` (schema v1, mode `0o600`).
+/// Records `boot_id` atomically in `state/boot-recovery.json` (schema v1, mode `0o644`).
 pub fn record_boot_id(root: str, boot_id: str) -> Result<(), BootError> needs { std.sys.Fs } {
     let trimmed: str = boot_id.trim().clone()
     if trimmed.is_empty() {

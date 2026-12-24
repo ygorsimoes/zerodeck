@@ -17,7 +17,7 @@
 /// 6. Reload systemd and enable units (`host.rs:432-436`).
 /// 7. If starting, stop old / start new and verify full authenticated readiness (`host.rs:437-442`).
 /// 8. Record `HostIdentity` and confirm state (`host.rs:443-470`).
-/// 9. Move journal to `Published`/`Committing`, write `last-committed` marker, and clean up
+/// 9. Move journal to `Committing`, write `last-committed` marker, and clean up
 ///    backups (`host.rs:311-325`, `bootstrap.rs:256-269`).
 ///
 /// Reuses the pure `journal` kernel (`Dep { name: "journal", caps: [] }`) for post-failure /
@@ -314,12 +314,9 @@ pub enum FailureAction {
         reload_daemon: bool,
         restart_previous: bool,
     },
-    /// Commit marker already matches (or phase is Confirmed): preserve the new state even if
-    /// backup cleanup failed.
+    /// Commit marker already matches: preserve the new state even if backup cleanup failed.
     PreserveNewState {
         journal_action: journal.Action,
         cleanup_warning: bool,
     },
-    /// Ambiguous or non-canonical commit marker: fail closed and touch nothing.
-    FailClosedAmbiguous,
 }

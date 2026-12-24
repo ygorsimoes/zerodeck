@@ -148,10 +148,8 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
     }
     let covered = validate_root_list(manifest.roots)?
     if manifest.schema == LEGACY_BACKUP_SCHEMA {
-        // Schema 1 carries no `root_states` (`backup.rs:58-60`).
-        if !manifest.root_states.is_empty() {
-            return .Err(.InvalidField { field: "root_states" })
-        }
+        // Rust tolerates an unused/default `root_states` field on schema 1 manifests
+        // (`backup.rs:54-62`); restore ignores it for legacy schema 1.
         return .Ok(())
     }
 
@@ -162,7 +160,6 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
         let _ = covered_set.insert_str_view(root)
     }
     let seen_roots = std.Set.new<str>()
-    let total_size = 0u64
     for entry in manifest.root_states {
         if !covered_set.contains_str(entry.root) {
             return .Err(.UncoveredRootState { root: entry.root.clone() })
@@ -171,23 +168,6 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
             return .Err(.DuplicateRootState { root: entry.root.clone() })
         }
         let _ = seen_roots.insert_str_view(entry.root)
-
-        if entry.state != .Present && !entry.files.is_empty() {
-            return .Err(.UnexpectedContents { root: entry.root.clone(), state: entry.state })
-        }
-        let seen_paths = std.Set.new<str>()
-        let expected_root = Option<str>.Some(entry.root.clone())
-        for f in entry.files {
-            validate_file_entry(f, expected_root)?
-            if seen_paths.contains_str(f.path) {
-                return .Err(.DuplicatePath { path: f.path.clone() })
-            }
-            let _ = seen_paths.insert_str_view(f.path)
-            total_size = sat_add(total_size, f.size)
-            if total_size > MAX_BACKUP_BYTES {
-                return .Err(.ArchiveTooLarge { size: total_size, max: MAX_BACKUP_BYTES })
-            }
-        }
     }
     for root in covered {
         if !seen_roots.contains_str(root) {

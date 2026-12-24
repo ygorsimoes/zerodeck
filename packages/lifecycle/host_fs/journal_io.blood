@@ -263,7 +263,7 @@ pub fn begin_journal(
         schema: journal.JOURNAL_SCHEMA,
         entries,
         backups,
-        phase: .Prepared,
+        phase: .Mutating,
         created_at,
     }
     let bytes = journal.to_bytes(value.clone())
@@ -275,14 +275,14 @@ pub fn begin_journal(
     }
 }
 
-/// Updates the journal phase to `published` before writing the commit marker.
+/// Updates the journal phase to `committing` before writing the commit marker.
 pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
     let next = journal.Journal {
         id: j.id,
         schema: j.schema,
         entries: j.entries.clone(),
         backups: j.backups.clone(),
-        phase: .Published,
+        phase: .Committing,
         created_at: j.created_at,
     }
     let bytes = journal.to_bytes(next.clone())

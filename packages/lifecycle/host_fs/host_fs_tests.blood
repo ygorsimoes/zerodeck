@@ -83,7 +83,7 @@ test "apply plan writes modes, secret 0600, journal before mutation, marker, and
             }
         }
         assert parsed.id == id
-        assert parsed.phase == .Published
+        assert parsed.phase == .Committing
 
         // Second apply is idempotent (committed journal is cleaned before beginning again).
         let second = apply_install_plan(plan, 1700000001u64)

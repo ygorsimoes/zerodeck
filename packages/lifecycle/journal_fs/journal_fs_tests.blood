@@ -25,7 +25,7 @@ priv fn make_sample_journal(id_text: str, root: str) -> journal.Journal fails { 
         schema: journal.JOURNAL_SCHEMA,
         entries,
         backups,
-        phase: .Prepared,
+        phase: .Mutating,
         created_at: 1700000001u64,
     }
 }

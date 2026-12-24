@@ -7,35 +7,78 @@
 /// model-checked invariants for this machine are deferred.
 namespace activation
 
-const GEN_A: str = "gen-a"
-const GEN_B: str = "gen-b"
+const GEN_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const GEN_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
-fn intact_ab() -> Vec<str> {
-    let values = Vec.new<str>()
-    values.push(GEN_A.clone())
-    values.push(GEN_B.clone())
+fn ga() -> state.GenerationId {
+    let .Some(id) = state.parse_generation_id(GEN_A.clone()) else {
+        assert false
+        return state.GenerationId { value: GEN_A.clone() }
+    }
+    id
+}
+
+fn gb() -> state.GenerationId {
+    let .Some(id) = state.parse_generation_id(GEN_B.clone()) else {
+        assert false
+        return state.GenerationId { value: GEN_B.clone() }
+    }
+    id
+}
+
+fn uid(raw: str) -> std.Uuid {
+    try {
+        std.Uuid.parse(raw)?
+    } catch {
+        std.Malformed { .. } => std.Uuid.nil(),
+    }
+}
+
+fn intact_ab() -> Vec<state.GenerationId> {
+    let values = Vec.new<state.GenerationId>()
+    values.push(ga())
+    values.push(gb())
     values
 }
 
-fn only_a() -> Vec<str> {
-    let values = Vec.new<str>()
-    values.push(GEN_A.clone())
+fn only_a() -> Vec<state.GenerationId> {
+    let values = Vec.new<state.GenerationId>()
+    values.push(ga())
     values
 }
 
-fn empty_names() -> Vec<str> {
-    Vec.new<str>()
+fn empty_names() -> Vec<state.GenerationId> {
+    Vec.new<state.GenerationId>()
+}
+
+fn sample_preview() -> state.PreviewSession {
+    state.PreviewSession {
+        schema: state.PREVIEW_SESSION_SCHEMA,
+        pr: 7u64,
+        tested_sha: "1111111111111111111111111111111111111111",
+        scope: .Managed,
+        version: "0.2.0",
+        build_id: "build-preview",
+        digest: gb(),
+        assets: .None,
+        anchor: .None,
+        anchor_host: .None,
+        anchor_host_backup: .None,
+        previous_preview: .None,
+        entered_at: 1u64,
+        expires: 2u64,
+    }
 }
 
 fn upgrade_request() -> Request {
     Request {
         schema: REQUEST_SCHEMA,
-        id: "tx-1",
+        id: uid("00000000-0000-4000-8000-000000000011"),
         kind: .Upgrade,
-        generation: GEN_B.clone(),
-        expected_active: .Some(GEN_A.clone()),
-        release_digest: .Some(GEN_B.clone()),
-        preview_digest: .None,
+        generation: gb(),
+        expected_active: .Some(ga()),
+        release_digest: .Some(gb()),
+        preview: .None,
         preview_exit: false,
         start_service: false,
     }
@@ -44,46 +87,47 @@ fn upgrade_request() -> Request {
 fn rollback_request() -> Request {
     Request {
         schema: REQUEST_SCHEMA,
-        id: "tx-rollback",
+        id: uid("00000000-0000-4000-8000-000000000012"),
         kind: .Rollback,
-        generation: GEN_A.clone(),
-        expected_active: .Some(GEN_B.clone()),
+        generation: ga(),
+        expected_active: .Some(gb()),
         release_digest: .None,
-        preview_digest: .None,
+        preview: .None,
         preview_exit: false,
         start_service: false,
     }
 }
 
-fn intent(phase: TransactionPhase) -> Intent {
-    Intent {
-        id: "tx-1",
-        previous: .Some(GEN_A.clone()),
-        candidate: GEN_B.clone(),
+fn intent(phase: state.TransactionPhase) -> state.PendingTransaction {
+    let pending = state.runtime_pending(
+        uid("00000000-0000-4000-8000-000000000001"),
+        .Some(ga()),
+        gb(),
         phase,
-        was_running: true,
-        start_attempted: false,
-        preview: .None,
-        preview_exit: false,
-    }
+    )
+    pending.was_running = true
+    pending
 }
 
-fn journal_for(pending: Option<Intent>) -> Journal {
+fn journal_for(pending: Option<state.PendingTransaction>) -> Journal {
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
+        generation: ga(),
+        selection: .Unknown,
+        data_schema: 1u32,
+    })
+    st.pending = pending.clone()
     Journal {
-        intent: pending.clone(),
+        state: st,
         request: .Some(upgrade_request()),
-        confirmed: .Some(GEN_A.clone()),
-        rollback_target: .None,
-        quarantined: empty_names(),
     }
 }
 
-fn facts_for(mode: RecoveryMode, current: Option<str>, active: bool) -> DiskFacts {
+fn facts_for(mode: RecoveryMode, current: Option<state.GenerationId>, active: bool) -> DiskFacts {
     DiskFacts {
         mode,
         current: current.clone(),
         intact: intact_ab(),
-        quarantined: empty_names(),
         service_active: active,
     }
 }
@@ -116,9 +160,9 @@ fn expected_confirmed() -> RecoveryAction {
 
 fn expected_reverted(
     current: CurrentUpdate,
-    start: Option<str>,
+    start: Option<state.GenerationId>,
     stop: bool,
-    quarantine: Option<str>,
+    quarantine: Option<state.GenerationId>,
 ) -> RecoveryAction {
     RecoveryAction {
         outcome: .Reverted,
@@ -132,7 +176,11 @@ fn expected_reverted(
     }
 }
 
-fn expected_stopped(stop: bool, quarantine: Option<str>, owned: bool) -> RecoveryAction {
+fn expected_stopped(
+    stop: bool,
+    quarantine: Option<state.GenerationId>,
+    owned: bool,
+) -> RecoveryAction {
     RecoveryAction {
         outcome: .StoppedWithoutGeneration,
         current: .Clear,
@@ -153,10 +201,9 @@ fn apply_checked(
 ) -> RecoveryState {
     let action = recover(journal.clone(), facts.clone())
     assert action == expected
-    // Determinism: pure call on the same snapshot returns the same action.
     assert recover(journal.clone(), facts.clone()) == action
-    let state = apply_recovery(journal, facts, action)
-    let second = recover(state.journal.clone(), state.facts.clone())
+    let st = apply_recovery(journal, facts, action)
+    let second = recover(st.journal.clone(), st.facts.clone())
     assert second.outcome == .NoOp
     assert second.current == .Keep
     assert second.start_service == .None
@@ -165,165 +212,174 @@ fn apply_checked(
     assert !second.clear_pending
     assert !second.remove_request
     assert !second.require_good_generation
-    let after_second = apply_recovery(state.journal.clone(), state.facts.clone(), second)
-    assert after_second == state
-    state
+    let after_second = apply_recovery(st.journal.clone(), st.facts.clone(), second)
+    assert after_second == st
+    st
+}
+
+fn confirmed_generation(journal: Journal) -> Option<state.GenerationId> {
+    match journal.state.confirmed.clone() {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
 }
 
 test "AfterLock leaves disk untouched and preserves an unowned request" {
     let journal = journal_for(.None)
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
+    let facts = facts_for(.AfterApply, .Some(ga()), true)
     assert journal.request.is_some()
-    let state = apply_checked(journal, facts, expected_noop())
-    assert state.journal.intent == .None
-    assert state.journal.request.is_some()
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
+    let st = apply_checked(journal, facts, expected_noop())
+    assert st.journal.state.pending == .None
+    assert st.journal.request.is_some()
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
 }
 
 test "BeforeIntent writes nothing and preserves the request for retry" {
     let journal = journal_for(.None)
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
-    let state = apply_checked(journal, facts, expected_noop())
-    assert state.journal.intent == .None
-    assert state.journal.request.is_some()
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
+    let facts = facts_for(.AfterApply, .Some(ga()), true)
+    let st = apply_checked(journal, facts, expected_noop())
+    assert st.journal.state.pending == .None
+    assert st.journal.request.is_some()
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
 }
 
 test "AfterIntent reverts Prepared without restarting an active previous daemon" {
     let journal = journal_for(.Some(intent(.Prepared)))
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(ga()), true)
+    let st = apply_checked(
         journal,
         facts,
         expected_reverted(.Keep, .None, false, .None),
     )
-    assert state.journal.intent == .None
-    assert state.journal.request == .None
-    assert state.journal.confirmed == .Some(GEN_A.clone())
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
+    assert st.journal.state.pending == .None
+    assert st.journal.request == .None
+    assert confirmed_generation(st.journal.clone()) == .Some(ga())
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
 }
 
 test "AfterStop restarts the previous generation after rollback" {
     let journal = journal_for(.Some(intent(.Stopped)))
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(ga()), false)
+    let st = apply_checked(
         journal,
         facts,
-        expected_reverted(.Keep, .Some(GEN_A.clone()), false, .None),
+        expected_reverted(.Keep, .Some(ga()), false, .None),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
-    assert state.journal.intent == .None
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
+    assert st.journal.state.pending == .None
 }
 
 test "BeforeSwitch restores the previous reference and starts it" {
     let journal = journal_for(.Some(intent(.Stopped)))
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(ga()), false)
+    let st = apply_checked(
         journal,
         facts,
-        expected_reverted(.Keep, .Some(GEN_A.clone()), false, .None),
+        expected_reverted(.Keep, .Some(ga()), false, .None),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
 }
 
 test "AfterSwitch switches current back to previous and starts it" {
     let journal = journal_for(.Some(intent(.Switched)))
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), false)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(gb()), false)
+    let st = apply_checked(
         journal,
         facts,
         expected_reverted(
-            .Set { generation: GEN_A.clone() },
-            .Some(GEN_A.clone()),
+            .Set { generation: ga() },
+            .Some(ga()),
             true,
             .None,
         ),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
-    assert !contains_str(state.journal.quarantined, GEN_B.clone())
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
+    assert !contains_generation(st.journal.state.quarantined, gb())
 }
 
 test "AfterStart stops the candidate, reverts and quarantines it" {
     let pending = intent(.Verifying)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(gb()), true)
+    let st = apply_checked(
         journal,
         facts,
         expected_reverted(
-            .Set { generation: GEN_A.clone() },
-            .Some(GEN_A.clone()),
+            .Set { generation: ga() },
+            .Some(ga()),
             true,
-            .Some(GEN_B.clone()),
+            .Some(gb()),
         ),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
-    assert contains_str(state.journal.quarantined, GEN_B.clone())
-    assert state.journal.intent == .None
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
+    assert contains_generation(st.journal.state.quarantined, gb())
+    assert st.journal.state.pending == .None
 }
 
 test "BeforeConfirm reverts even though readiness may have passed before durable commit" {
     let pending = intent(.Verifying)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(gb()), true)
+    let st = apply_checked(
         journal,
         facts,
         expected_reverted(
-            .Set { generation: GEN_A.clone() },
-            .Some(GEN_A.clone()),
+            .Set { generation: ga() },
+            .Some(ga()),
             true,
-            .Some(GEN_B.clone()),
+            .Some(gb()),
         ),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.journal.confirmed == .Some(GEN_A.clone())
-    assert contains_str(state.journal.quarantined, GEN_B.clone())
+    assert st.facts.current == .Some(ga())
+    assert confirmed_generation(st.journal.clone()) == .Some(ga())
+    assert contains_generation(st.journal.state.quarantined, gb())
 }
 
-test "AfterConfirm commits a durable confirmation without restarting" {
+test "AfterConfirm commits through UpdateState::confirm without restarting" {
     let pending = intent(.Confirmed)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
-    let state = apply_checked(journal, facts, expected_confirmed())
-    assert state.facts.current == .Some(GEN_B.clone())
-    assert state.facts.service_active
-    assert state.journal.confirmed == .Some(GEN_B.clone())
-    assert state.journal.rollback_target == .Some(GEN_A.clone())
-    assert state.journal.intent == .None
-    assert state.journal.request == .None
-    assert state.journal.quarantined.is_empty()
+    let facts = facts_for(.AfterApply, .Some(gb()), true)
+    let st = apply_checked(journal, facts, expected_confirmed())
+    assert st.facts.current == .Some(gb())
+    assert st.facts.service_active
+    assert confirmed_generation(st.journal.clone()) == .Some(gb())
+    assert st.journal.state.rollback_target == .Some(ga())
+    assert st.journal.state.rollback_selection == .Some(.Unknown)
+    assert st.journal.state.pending == .None
+    assert st.journal.request == .None
+    assert st.journal.state.quarantined.is_empty()
+    assert st.journal.state.last_committed_transaction == .Some(uid("00000000-0000-4000-8000-000000000001"))
 }
 
 test "BeforePreviousRestart starts previous and quarantines a started candidate" {
     let pending = intent(.Reverting)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(ga()), false)
+    let st = apply_checked(
         journal,
         facts,
         expected_reverted(
             .Keep,
-            .Some(GEN_A.clone()),
+            .Some(ga()),
             false,
-            .Some(GEN_B.clone()),
+            .Some(gb()),
         ),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
-    assert contains_str(state.journal.quarantined, GEN_B.clone())
-    assert state.journal.intent == .None
+    assert st.facts.current == .Some(ga())
+    assert st.facts.service_active
+    assert contains_generation(st.journal.state.quarantined, gb())
+    assert st.journal.state.pending == .None
 }
 
 test "the ten checkpoint names match activation.rs exactly" {
@@ -347,89 +403,73 @@ test "current changed externally invalidates a Confirmed phase and reverts" {
     let pending = intent(.Confirmed)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    // A durable-looking Confirmed marker is ignored when current no longer names the candidate.
-    let facts = facts_for(.BeforeBootStart, .Some(GEN_A.clone()), false)
-    let state = apply_checked(
+    let facts = facts_for(.BeforeBootStart, .Some(ga()), false)
+    let st = apply_checked(
         journal,
         facts,
-        expected_reverted(.Keep, .None, false, .Some(GEN_B.clone())),
+        expected_reverted(.Keep, .None, false, .Some(gb())),
     )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert !state.facts.service_active
-    assert state.journal.confirmed == .Some(GEN_A.clone())
-    assert state.journal.intent == .None
-    assert contains_str(state.journal.quarantined, GEN_B.clone())
+    assert st.facts.current == .Some(ga())
+    assert !st.facts.service_active
+    assert confirmed_generation(st.journal.clone()) == .Some(ga())
+    assert st.journal.state.pending == .None
+    assert contains_generation(st.journal.state.quarantined, gb())
 }
 
-test "a quarantined candidate is never confirmed and recovery falls back to previous" {
+test "Confirmed branch only requires phase Confirmed and current == candidate" {
+    // Rust `recovery_inner` checks only `pending.phase == Confirmed && current == candidate`;
+    // integrity and quarantine of the candidate are not rechecked in this branch.
     let pending = intent(.Confirmed)
     pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    journal.quarantined.push(GEN_B.clone())
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
-    assert !generation_allowed(journal.quarantined.clone(), GEN_B.clone())
-    let state = apply_checked(
-        journal,
-        facts,
-        expected_reverted(
-            .Set { generation: GEN_A.clone() },
-            .Some(GEN_A.clone()),
-            true,
-            .Some(GEN_B.clone()),
-        ),
-    )
-    assert state.facts.current == .Some(GEN_A.clone())
-    assert state.facts.service_active
-    assert state.journal.confirmed == .Some(GEN_A.clone())
-    // Quarantine remains single-entry and still blocks the candidate.
-    let matches: u64 = 0u64
-    for item in state.journal.quarantined {
-        if item == GEN_B {
-            matches = matches + 1u64
-        }
-    }
-    assert matches == 1u64
+    journal.state.quarantined.push(gb())
+    let facts = facts_for(.AfterApply, .Some(gb()), true)
+    assert !generation_allowed(journal.state.quarantined.clone(), gb())
+    let st = apply_checked(journal, facts, expected_confirmed())
+    assert st.facts.current == .Some(gb())
+    assert st.facts.service_active
+    assert confirmed_generation(st.journal.clone()) == .Some(gb())
+    assert st.journal.state.rollback_target == .Some(ga())
 }
 
-test "no intact generation clears an invalid current reference and prevents start" {
+test "no pending transaction is always a no-op even when current is not intact" {
     let journal = journal_for(.None)
     journal.request = .Some(upgrade_request())
     let facts = DiskFacts {
         mode: .AfterApply,
-        current: .Some(GEN_B.clone()),
+        current: .Some(gb()),
         intact: only_a(),
-        quarantined: empty_names(),
         service_active: true,
     }
-    let state = apply_checked(journal, facts, expected_stopped(true, .None, false))
-    assert state.facts.current == .None
-    assert !state.facts.service_active
-    assert state.journal.request.is_some()
-    assert state.journal.intent == .None
+    let st = apply_checked(journal, facts, expected_noop())
+    assert st.facts.current == .Some(gb())
+    assert st.facts.service_active
+    assert st.journal.request.is_some()
+    assert st.journal.state.pending == .None
 }
 
 test "failed first install with no previous clears current and never starts" {
-    let pending = Intent {
-        id: "tx-first",
-        previous: .None,
-        candidate: GEN_B.clone(),
-        phase: .Verifying,
-        was_running: true,
-        start_attempted: true,
-        preview: .None,
-        preview_exit: false,
-    };
+    let pending = state.runtime_pending(
+        uid("00000000-0000-4000-8000-000000000013"),
+        .None,
+        gb(),
+        .Verifying,
+    )
+    pending.was_running = true
+    pending.start_attempted = true
     let journal = journal_for(.Some(pending))
-    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
-    let state = apply_checked(
+    let facts = facts_for(.AfterApply, .Some(gb()), true)
+    let st = apply_checked(
         journal,
         facts,
-        expected_stopped(true, .Some(GEN_B.clone()), true),
+        expected_stopped(true, .Some(gb()), true),
     )
-    assert state.facts.current == .None
-    assert !state.facts.service_active
-    assert state.journal.intent == .None
-    assert contains_str(state.journal.quarantined, GEN_B.clone())
+    assert st.facts.current == .None
+    assert !st.facts.service_active
+    assert st.journal.state.pending == .None
+    assert contains_generation(st.journal.state.quarantined, gb())
+    // Rust `abandon_without_generation` does not clear the persisted confirmed field.
+    assert confirmed_generation(st.journal.clone()) == .Some(ga())
 }
 
 test "readiness rejects a stale invocation despite matching version and build" {
@@ -438,7 +478,6 @@ test "readiness rejects a stale invocation despite matching version and build" {
         build_id: "build-new",
         baseline_invocation: .Some("inv-old"),
     }
-    // systemd still reports the pre-restart invocation: the unit never restarted.
     let not_restarted = ReadyObservation {
         unit_active: true,
         main_pid: 42u64,
@@ -451,7 +490,6 @@ test "readiness rejects a stale invocation despite matching version and build" {
     assert verify_readiness(expected.clone(), not_restarted)
         == .Err(.ServiceNotRestarted)
 
-    // A new systemd invocation exists, but an old process answered `/readyz`.
     let stale_response = ReadyObservation {
         unit_active: true,
         main_pid: 42u64,
@@ -500,34 +538,35 @@ test "readiness rejects a stale invocation despite matching version and build" {
 }
 
 test "rollback with stopped service restores previous without starting anything" {
-    let pending = Intent {
-        id: "tx-rollback",
-        previous: .Some(GEN_B.clone()),
-        candidate: GEN_A.clone(),
-        phase: .Switched,
-        was_running: false,
-        start_attempted: false,
-        preview: .None,
-        preview_exit: false,
-    };
+    let pending = state.runtime_pending(
+        uid("00000000-0000-4000-8000-000000000012"),
+        .Some(gb()),
+        ga(),
+        .Switched,
+    )
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
+        generation: gb(),
+        selection: .Unknown,
+        data_schema: 1u32,
+    })
+    st.pending = .Some(pending)
+    st.rollback_target = .Some(ga())
     let journal = Journal {
-        intent: .Some(pending),
+        state: st,
         request: .Some(rollback_request()),
-        confirmed: .Some(GEN_B.clone()),
-        rollback_target: .Some(GEN_A.clone()),
-        quarantined: empty_names(),
-    };
-    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
-    let state = apply_checked(
+    }
+    let facts = facts_for(.AfterApply, .Some(ga()), false)
+    let recovered = apply_checked(
         journal,
         facts,
-        expected_reverted(.Set { generation: GEN_B.clone() }, .None, false, .None),
+        expected_reverted(.Set { generation: gb() }, .None, false, .None),
     )
-    assert state.facts.current == .Some(GEN_B.clone())
-    assert !state.facts.service_active
-    assert state.journal.confirmed == .Some(GEN_B.clone())
-    assert state.journal.intent == .None
-    assert state.journal.request == .None
+    assert recovered.facts.current == .Some(gb())
+    assert !recovered.facts.service_active
+    assert confirmed_generation(recovered.journal.clone()) == .Some(gb())
+    assert recovered.journal.state.pending == .None
+    assert recovered.journal.request == .None
 }
 
 test "request validation enforces the closed upgrade/preview/rollback shapes" {
@@ -536,25 +575,24 @@ test "request validation enforces the closed upgrade/preview/rollback shapes" {
 
     let preview = Request {
         schema: REQUEST_SCHEMA,
-        id: "tx-preview",
+        id: uid("00000000-0000-4000-8000-000000000014"),
         kind: .Preview,
-        generation: GEN_B.clone(),
-        expected_active: .Some(GEN_A.clone()),
-        release_digest: .Some(GEN_B.clone()),
-        preview_digest: .Some(GEN_B.clone()),
+        generation: gb(),
+        expected_active: .Some(ga()),
+        release_digest: .Some(gb()),
+        preview: .Some(sample_preview()),
         preview_exit: false,
         start_service: false,
     }
     assert preview.validate() == .Ok(true)
 
     let missing_preview = Request {
-        preview_digest: .None,
+        preview: .None,
         ..preview.clone()
     }
     assert missing_preview.validate() == .Err(.MissingPreview)
 
     let preview_exit = Request {
-        kind: .Preview,
         preview_exit: true,
         ..preview
     }
@@ -567,7 +605,7 @@ test "request validation enforces the closed upgrade/preview/rollback shapes" {
     assert rollback_start.validate() == .Err(.RollbackWithStart)
 
     let rollback_release = Request {
-        release_digest: .Some(GEN_A.clone()),
+        release_digest: .Some(ga()),
         ..rollback_request()
     }
     assert rollback_release.validate() == .Err(.RollbackWithRelease)

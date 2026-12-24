@@ -34,6 +34,7 @@ implementation note at the top points to [ADR 0023](0023-blood-migration-in-one-
 | [0021](0021-native-qam-adapter.md) | The native QAM adapter is a reversible contract over Steam's UI | Steam UI |
 | [0022](0022-qam-admin-authorization.md) | QAM administration requires authorization outside the Steam page | Security and QAM |
 | [0023](0023-blood-migration-in-one-pull-request.md) | The ZeroDeck runtime migrates to Blood in a single pull request | Migration |
+| [0024](0024-blood-lifecycle-strict-administration.md) | Blood lifecycle persistence mirrors Rust; admin plans keep strict validation | Updates and security |
 
 ## Related references
 

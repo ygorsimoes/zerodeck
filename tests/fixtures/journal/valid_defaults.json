@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "transaction_id": "00000000-0000-4000-8000-000000000004",
-  "phase": "prepared",
+  "phase": "mutating",
   "created_at": 1700000004,
   "backups": [
     {

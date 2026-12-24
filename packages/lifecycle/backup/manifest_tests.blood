@@ -27,6 +27,25 @@ fn v2_manifest_json() -> str {
     "{\"schema\":2,\"created_unix\":1700000001,\"source\":\"/home/deck/homebrew\",\"roots\":[\"settings\",\"data\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"present\",\"files\":[{\"path\":\"settings/loader.json\",\"sha256\":\"$SHA_A\",\"size\":20,\"mode\":384}]},{\"root\":\"data\",\"state\":\"empty\"}]}"
 }
 
+fn bytes_contains(bytes: Vec<u8>, needle: str) -> bool {
+    if needle.len() == 0u64 || bytes.len() < needle.len() {
+        return false
+    }
+    for start in 0u64..=(bytes.len() - needle.len()) {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if bytes[start + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
 test "v1 happy path parses, encodes deterministically, and replaces both roots" {
     let raw = str_to_bytes(v1_manifest_json())
     let .Ok(m) = parse(raw.view_of(), MAX_MANIFEST_BYTES) else {
@@ -50,7 +69,7 @@ test "v1 happy path parses, encodes deterministically, and replaces both roots" 
     entries.push(file_entry("settings/loader.json", SHA_A, 20u64))
     entries.push(file_entry("data/state.bin", SHA_B, 32u64))
 
-    let .Ok(plan) = plan_restore(m, entries, SHA_C, SHA_C, 512u64, TX_ID) else {
+    let .Ok(plan) = plan_restore(m, entries, Vec.new<str>(), SHA_C, SHA_C, 512u64, TX_ID) else {
         assert false
         return
     }
@@ -71,7 +90,7 @@ test "v1 ambiguous missing root preserves existing tree with warning" {
     let entries = Vec.new<FileEntry>()
     entries.push(file_entry("data/state.bin", SHA_B, 10u64))
 
-    let .Ok(plan) = plan_restore(m.clone(), entries, SHA_C, SHA_C, 128u64, TX_ID) else {
+    let .Ok(plan) = plan_restore(m.clone(), entries, Vec.new<str>(), SHA_C, SHA_C, 128u64, TX_ID) else {
         assert false
         return
     }
@@ -117,13 +136,14 @@ test "v2 distinguishes absent, empty, and present roots" {
     assert m.schema == BACKUP_SCHEMA
     assert m.root_states.len() == 2u64
     assert m.root_states[0u64].state == .Present
-    assert m.root_states[0u64].files.len() == 1u64
     assert m.root_states[1u64].state == .Empty
+    // The legacy/experimental per-file `files` key is ignored like Rust serde and never re-encoded.
 
     // Roundtrip deterministic encoding.
     let b1 = to_bytes(m.clone())
     let b2 = to_bytes(m.clone())
     assert b1 == b2
+    assert !bytes_contains(b1.clone(), "\"files\"")
     let .Ok(m2) = parse(b1.view_of(), MAX_MANIFEST_BYTES) else {
         assert false
         return
@@ -133,7 +153,7 @@ test "v2 distinguishes absent, empty, and present roots" {
     // Plan with present settings + empty data.
     let entries = Vec.new<FileEntry>()
     entries.push(file_entry("settings/loader.json", SHA_A, 20u64))
-    let .Ok(plan) = plan_restore(m, entries, SHA_C, SHA_C, 128u64, TX_ID) else {
+    let .Ok(plan) = plan_restore(m, entries, Vec.new<str>(), SHA_C, SHA_C, 128u64, TX_ID) else {
         assert false
         return
     }
@@ -153,7 +173,7 @@ test "v2 distinguishes absent, empty, and present roots" {
         assert false
         return
     }
-    let .Ok(pa) = plan_restore(ma.clone(), Vec.new<FileEntry>(), SHA_C, SHA_C, 64u64, TX_ID) else {
+    let .Ok(pa) = plan_restore(ma.clone(), Vec.new<FileEntry>(), Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) else {
         assert false
         return
     }
@@ -163,7 +183,7 @@ test "v2 distinguishes absent, empty, and present roots" {
     }
     let sneaky = Vec.new<FileEntry>()
     sneaky.push(file_entry("data/sneaky.txt", SHA_B, 6u64))
-    assert plan_restore(ma, sneaky, SHA_C, SHA_C, 64u64, TX_ID) == .Err(.UnexpectedContents {
+    assert plan_restore(ma, sneaky, Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) == .Err(.UnexpectedContents {
         root: ROOT_DATA,
         state: .Absent,
     })
@@ -175,7 +195,7 @@ test "v2 distinguishes absent, empty, and present roots" {
     }
     let sneaky2 = Vec.new<FileEntry>()
     sneaky2.push(file_entry("data/sneaky.txt", SHA_B, 6u64))
-    assert plan_restore(me, sneaky2, SHA_C, SHA_C, 64u64, TX_ID) == .Err(.UnexpectedContents {
+    assert plan_restore(me, sneaky2, Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) == .Err(.UnexpectedContents {
         root: ROOT_DATA,
         state: .Empty,
     })
@@ -191,7 +211,7 @@ test "uncovered root stays intact even if archive carries entries for it" {
     let entries = Vec.new<FileEntry>()
     entries.push(file_entry("data/state.bin", SHA_B, 12u64))
 
-    let .Ok(plan) = plan_restore(m, entries, SHA_C, SHA_C, 64u64, TX_ID) else {
+    let .Ok(plan) = plan_restore(m, entries, Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) else {
         assert false
         return
     }
@@ -219,20 +239,20 @@ test "archive or file larger than 256 MiB is refused" {
         return
     }
     let over = MAX_BACKUP_BYTES + 1u64
-    assert plan_restore(m.clone(), Vec.new<FileEntry>(), SHA_C, SHA_C, over, TX_ID) == .Err(.ArchiveTooLarge {
+    assert plan_restore(m.clone(), Vec.new<FileEntry>(), Vec.new<str>(), SHA_C, SHA_C, over, TX_ID) == .Err(.ArchiveTooLarge {
         size: over,
         max: MAX_BACKUP_BYTES,
     })
 
     let big_entries = Vec.new<FileEntry>()
     big_entries.push(file_entry("settings/big.bin", SHA_A, MAX_BACKUP_BYTES + 1u64))
-    assert plan_restore(m, big_entries, SHA_C, SHA_C, 1024u64, TX_ID) == .Err(.ArchiveTooLarge {
+    assert plan_restore(m, big_entries, Vec.new<str>(), SHA_C, SHA_C, 1024u64, TX_ID) == .Err(.ArchiveTooLarge {
         size: MAX_BACKUP_BYTES + 1u64,
         max: MAX_BACKUP_BYTES,
     })
 }
 
-test "sha mismatch on archive or manifest file inventory is refused" {
+test "sha mismatch on archive digest is refused and unknown manifest files are ignored" {
     let raw = str_to_bytes(v2_manifest_json())
     let .Ok(m) = parse(raw.view_of(), MAX_MANIFEST_BYTES) else {
         assert false
@@ -241,17 +261,16 @@ test "sha mismatch on archive or manifest file inventory is refused" {
     let entries = Vec.new<FileEntry>()
     entries.push(file_entry("settings/loader.json", SHA_A, 20u64))
 
-    assert plan_restore(m.clone(), entries.clone(), SHA_A, SHA_B, 100u64, TX_ID) == .Err(.DigestMismatch {
+    assert plan_restore(m.clone(), entries.clone(), Vec.new<str>(), SHA_A, SHA_B, 100u64, TX_ID) == .Err(.DigestMismatch {
         expected: SHA_A,
         actual: SHA_B,
     })
 
+    // The manifest `files` inventory is not part of schema 2; the archive entry digest is the
+    // only content authority (matching Rust `BackupRootEntry` which ignores unknown fields).
     let tampered_entries = Vec.new<FileEntry>()
     tampered_entries.push(file_entry("settings/loader.json", SHA_B, 20u64))
-    assert plan_restore(m, tampered_entries, SHA_C, SHA_C, 100u64, TX_ID) == .Err(.DigestMismatch {
-        expected: SHA_A,
-        actual: SHA_B,
-    })
+    assert plan_restore(m, tampered_entries, Vec.new<str>(), SHA_C, SHA_C, 100u64, TX_ID).is_ok()
 }
 
 test "abort marker wins both before and after confirmation marker" {
@@ -316,12 +335,25 @@ test "abort marker wins both before and after confirmation marker" {
     }
 }
 
-test "trust.json is forbidden and path traversal is rejected" {
+test "only root state/trust.json is forbidden; nested plugin state/trust.json is allowed" {
     assert is_forbidden_path("state/trust.json")
     assert is_forbidden_path("/home/.zerodeck/state/trust.json")
-    assert is_forbidden_path("trust.json")
+    assert !is_forbidden_path("trust.json")
+    assert !is_forbidden_path("/home/.zerodeck/trust.json")
     assert !is_forbidden_path("settings/loader.json")
+    assert !is_forbidden_path("settings/state/trust.json")
+    assert !is_forbidden_path("/home/.zerodeck/settings/state/trust.json")
+    assert !is_forbidden_path("data/state/trust.json")
+    assert !is_forbidden_path("/home/.zerodeck/data/state/trust.json")
     assert forbidden_paths().len() >= 1u64
+
+    let nested = Vec.new<FileEntry>()
+    nested.push(file_entry("settings/state/trust.json", SHA_A, 4u64))
+    let .Ok(v1m) = parse(str_to_bytes(v1_manifest_json()).view_of(), MAX_MANIFEST_BYTES) else {
+        assert false
+        return
+    }
+    assert plan_restore(v1m, nested, Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID).is_ok()
 
     let .Ok(m) = parse(str_to_bytes(v1_manifest_json()).view_of(), MAX_MANIFEST_BYTES) else {
         assert false
@@ -344,7 +376,7 @@ test "trust.json is forbidden and path traversal is rejected" {
 
     let traversal = Vec.new<FileEntry>()
     traversal.push(file_entry("../escape.txt", SHA_A, 4u64))
-    assert plan_restore(m, traversal, SHA_C, SHA_C, 64u64, TX_ID) == .Err(.InvalidPath {
+    assert plan_restore(m, traversal, Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) == .Err(.InvalidPath {
         path: "../escape.txt",
     })
 }
@@ -379,4 +411,77 @@ test "restoring twice is idempotent and leaves trust untouched" {
     assert once.settings == .PresentNew
     assert once.data == .Empty
     assert once.trust_preserved
+}
+
+test "schema 1 accepts and ignores root_states like Rust serde" {
+    let json = "{\"schema\":1,\"created_unix\":1,\"source\":\"legacy\",\"roots\":[\"settings\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"empty\"}]}"
+    let .Ok(m) = parse(str_to_bytes(json).view_of(), MAX_MANIFEST_BYTES) else {
+        assert false
+        return
+    }
+    assert m.schema == LEGACY_BACKUP_SCHEMA
+    assert m.root_states.len() == 1u64
+    // Restore still follows schema-1 rules: staged dir replaces, missing dir preserves with warning.
+    let .Ok(empty_plan) = plan_restore(m.clone(), Vec.new<FileEntry>(), Vec.new<str>(), SHA_C, SHA_C, 64u64, TX_ID) else {
+        assert false
+        return
+    }
+    match empty_plan.root_plans[0u64].action {
+        .PreserveWithWarning { .. } => {}
+        _ => assert false,
+    }
+    let staged = Vec.new<str>()
+    staged.push(ROOT_SETTINGS.clone())
+    let .Ok(replace_plan) = plan_restore(m, Vec.new<FileEntry>(), staged, SHA_C, SHA_C, 64u64, TX_ID) else {
+        assert false
+        return
+    }
+    match replace_plan.root_plans[0u64].action {
+        .Replace { files } => assert files.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "plan_restore uses staging path_exists for directory-only roots (schema 2)" {
+    let json = "{\"schema\":2,\"created_unix\":1,\"source\":\"test\",\"roots\":[\"settings\",\"data\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"present\"},{\"root\":\"data\",\"state\":\"empty\"}]}"
+    let .Ok(m) = parse(str_to_bytes(json).view_of(), MAX_MANIFEST_BYTES) else {
+        assert false
+        return
+    }
+    // Directory-only present root: no file entries, but staging/<root> exists.
+    let staged = Vec.new<str>()
+    staged.push(ROOT_SETTINGS.clone())
+    let .Ok(plan) = plan_restore(m.clone(), Vec.new<FileEntry>(), staged.clone(), SHA_C, SHA_C, 64u64, TX_ID) else {
+        assert false
+        return
+    }
+    match plan.root_plans[0u64].action {
+        .Replace { files } => assert files.is_empty(),
+        _ => assert false,
+    }
+    match plan.root_plans[1u64].action {
+        .RecreateEmpty => {}
+        _ => assert false,
+    }
+    // Present root missing from staging is refused.
+    let missing = Vec.new<str>()
+    assert plan_restore(m.clone(), Vec.new<FileEntry>(), missing, SHA_C, SHA_C, 64u64, TX_ID)
+        == .Err(.MissingContents { root: ROOT_SETTINGS })
+
+    // Directory-only contents under an empty root are refused by staging presence.
+    let staged_both = Vec.new<str>()
+    staged_both.push(ROOT_SETTINGS.clone())
+    staged_both.push(ROOT_DATA.clone())
+    assert plan_restore(m, Vec.new<FileEntry>(), staged_both, SHA_C, SHA_C, 64u64, TX_ID)
+        == .Err(.UnexpectedContents { root: ROOT_DATA, state: .Empty })
+
+    let absent_json = "{\"schema\":2,\"created_unix\":1,\"source\":\"test\",\"roots\":[\"data\"],\"root_states\":[{\"root\":\"data\",\"state\":\"absent\"}]}"
+    let .Ok(ma) = parse(str_to_bytes(absent_json).view_of(), MAX_MANIFEST_BYTES) else {
+        assert false
+        return
+    }
+    let staged_data = Vec.new<str>()
+    staged_data.push(ROOT_DATA.clone())
+    assert plan_restore(ma, Vec.new<FileEntry>(), staged_data, SHA_C, SHA_C, 64u64, TX_ID)
+        == .Err(.UnexpectedContents { root: ROOT_DATA, state: .Absent })
 }

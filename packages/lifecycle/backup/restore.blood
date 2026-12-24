@@ -1,6 +1,15 @@
 /// Pure restore plan construction from validated backup manifests.
 namespace backup
 
+priv fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
 /// Filters archive entries belonging to `root`, returning them sorted by path.
 priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
     let out = Vec.new<FileEntry>()
@@ -21,9 +30,12 @@ priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
 ///    cumulative size <= 256 MiB).
 /// 4. Keeps roots outside `manifest.roots` strictly untouched (`found04_06`).
 /// 5. Emits ordered steps: validate -> recover stale -> stage -> park/swap -> confirm -> cleanup.
+/// `staged_roots` lists the root directories observed to exist in the extracted staging tree
+/// (`path_exists(staging/<root>)`), including directory-only roots with no regular file entries.
 pub fn plan_restore(
     manifest: Manifest,
     archive_entries: Vec<FileEntry>,
+    staged_roots: Vec<str>,
     expected_sha256: str,
     actual_sha256: str,
     archive_bytes: u64,
@@ -48,7 +60,7 @@ pub fn plan_restore(
     }
     let tx_id = parsed_tx.text()
 
-    validate_manifest(manifest)?
+    validate_manifest(manifest.clone())?
 
     // Validate every entry in the archive before planning any swap (`backup.rs:1375-1448`).
     let seen_paths = std.Set.new<str>()
@@ -89,58 +101,26 @@ pub fn plan_restore(
                 return .Err(.MissingRootState { root: root.clone() })
             }
             let root_entry = manifest.root_states[root_idx]
-            let files = entries_for_root(archive_entries, root)
+            let files = entries_for_root(archive_entries.clone(), root)
+            // Rust `plan_schema_two_root` checks `path_exists(&staged)`; a directory-only staged
+            // root counts as contents for absent/empty and as present for a present root.
+            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
             match root_entry.state {
                 .Absent => {
-                    if !files.is_empty() {
+                    if staged_exists {
                         return .Err(.UnexpectedContents { root: root.clone(), state: .Absent })
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .Remove })
                 }
                 .Empty => {
-                    if !files.is_empty() {
+                    if staged_exists {
                         return .Err(.UnexpectedContents { root: root.clone(), state: .Empty })
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .RecreateEmpty })
                 }
                 .Present => {
-                    if files.is_empty() {
+                    if !staged_exists {
                         return .Err(.MissingContents { root: root.clone() })
-                    }
-                    // If the manifest declared a per-file inventory, enforce exact match on
-                    // paths, sizes, and SHA-256 digests. Index observed paths once instead of
-                    // repeatedly scanning and cloning `files` / `root_entry.files`.
-                    if !root_entry.files.is_empty() {
-                        let observed_index = std.Map.new<str, u64>()
-                        for i in 0..files.len() {
-                            if !observed_index.contains_str(files[i].path) {
-                                observed_index.insert(files[i].path.clone(), i)
-                            }
-                        }
-                        for declared in root_entry.files {
-                            let .Some(oi) = observed_index.lookup_str(declared.path) else {
-                                return .Err(.MissingContents { root: root.clone() })
-                            }
-                            let observed = files[oi]
-                            if observed.sha256 != declared.sha256 {
-                                return .Err(.DigestMismatch {
-                                    expected: declared.sha256.clone(),
-                                    actual: observed.sha256,
-                                })
-                            }
-                            if observed.size != declared.size {
-                                return .Err(.InvalidField { field: "size" })
-                            }
-                        }
-                        let declared_paths = std.Set.new<str>()
-                        for declared in root_entry.files {
-                            let _ = declared_paths.insert_str_view(declared.path)
-                        }
-                        for observed in files {
-                            if !declared_paths.contains_str(observed.path) {
-                                return .Err(.UnexpectedContents { root: root.clone(), state: .Present })
-                            }
-                        }
                     }
                     root_plans.push(RootPlan { root: root.clone(), action: .Replace { files } })
                 }
@@ -151,8 +131,9 @@ pub fn plan_restore(
         // Missing entries are ambiguous (absent vs empty), so preserve the installed tree with a
         // warning instead of inferring deletion or emptying.
         for root in covered {
-            let files = entries_for_root(archive_entries, root)
-            if files.is_empty() {
+            let files = entries_for_root(archive_entries.clone(), root)
+            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            if !staged_exists {
                 let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
                 warnings.push(warning.clone())
                 root_plans.push(RootPlan {

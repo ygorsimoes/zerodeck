@@ -1,0 +1,375 @@
+/// Golden-fixture tests for the pure `UpdateState` schema v2 codec, v1 migration and confirm.
+namespace state
+
+const SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path = "tests/fixtures/state/$name"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    return bytes
+}
+
+fn gen(value: str) -> GenerationId {
+    let .Some(id) = parse_generation_id(value.clone()) else {
+        assert false
+        return GenerationId { value: SHA_A.clone() }
+    }
+    id
+}
+
+fn uuid(value: str) -> std.Uuid {
+    try {
+        std.Uuid.parse(value)?
+    } catch {
+        std.Malformed { .. } => std.Uuid.nil(),
+    }
+}
+
+test "empty golden fixture decodes, encodes byte-for-byte, and carries v2 defaults" {
+    provide { std.sys.Host } {
+        let bytes = fixture("empty.json")
+        let .Ok(parsed) = parse_v2(bytes.view_of()) else {
+            assert false
+            return
+        }
+        assert parsed == empty()
+        assert parsed.schema == 2u32
+        assert parsed.rollback_data_schema == 1u32
+        assert parsed.confirmed.is_none()
+        assert parsed.pending.is_none()
+        assert to_bytes(parsed.clone()) == bytes
+        let .Ok(reparsed) = parse_document(to_bytes(parsed).view_of(), .None) else {
+            assert false
+            return
+        }
+        assert reparsed == parsed
+    }
+}
+
+test "full runtime golden fixture covers selection, PreviewSession, HostIdentity and roundtrips bytes" {
+    provide { std.sys.Host } {
+        let bytes = fixture("full_runtime.json")
+        let .Ok(parsed) = parse_v2(bytes.view_of()) else {
+            assert false
+            return
+        }
+        assert parsed.schema == 2u32
+        let .Some(confirmed) = parsed.confirmed.clone() else { assert false; return }
+        assert confirmed.generation == gen(SHA_B)
+        assert confirmed.selection == Selection.Pinned {
+            identity: ReleaseIdentity { version: "0.1.7", build_id: "build-old" },
+        }
+        assert confirmed.data_schema == 1u32
+        assert parsed.rollback_target == .Some(gen(SHA_C))
+        assert parsed.rollback_selection == .Some(.Unknown)
+        assert parsed.quarantined.len() == 1u64
+        assert parsed.quarantined[0u64] == gen(SHA_C)
+        assert parsed.last_committed_transaction == .Some(uuid("00000000-0000-4000-8000-000000000002"))
+        assert parsed.last_result == .Some("previous run ok")
+        assert parsed.last_error.is_none()
+        let .Some(host) = parsed.host.clone() else { assert false; return }
+        assert host.version == "0.1.7"
+        assert host.digest == gen(SHA_B)
+        assert host.units_digest == "units-digest"
+        assert host.min_controller == "0.1.0"
+
+        let .Some(preview) = parsed.preview.clone() else { assert false; return }
+        assert preview.schema == 1u32
+        assert preview.pr == 42u64
+        assert preview.scope == .Managed
+        assert preview.digest == gen(SHA_A)
+        assert preview.assets.is_none()
+        assert preview.anchor.is_none()
+        assert preview.entered_at == 1700000000u64
+        assert preview.expires == 1700086400u64
+
+        let .Some(pending) = parsed.pending.clone() else { assert false; return }
+        assert pending.id == uuid("00000000-0000-4000-8000-000000000001")
+        assert pending.phase == .Verifying
+        assert pending.was_running
+        assert !pending.start_attempted
+        assert pending.selection == .Follow { channel: .Stable }
+        assert pending.data_schema == 1u32
+        assert pending.operation == .Runtime {
+            previous: .Some(gen(SHA_B)),
+            candidate: gen(SHA_A),
+        }
+
+        assert to_bytes(parsed.clone()) == bytes
+        let .Ok(reparsed) = parse_v2(to_bytes(parsed.clone()).view_of()) else {
+            assert false
+            return
+        }
+        assert reparsed == parsed
+    }
+}
+
+test "full host_and_runtime golden fixture preserves assets, host identity, anchor and preview_exit" {
+    provide { std.sys.Host } {
+        let bytes = fixture("full_host_runtime.json")
+        let .Ok(parsed) = parse_v2(bytes.view_of()) else {
+            assert false
+            return
+        }
+        assert parsed.rollback_selection == .Some(.Follow { channel: .Testing })
+        assert parsed.rollback_data_schema == 2u32
+        assert parsed.last_error == .Some("interrupted trial")
+        let .Some(pending) = parsed.pending.clone() else { assert false; return }
+        assert pending.phase == .Confirmed
+        assert pending.start_attempted
+        assert pending.preview_exit
+        assert pending.selection == .Pinned {
+            identity: ReleaseIdentity { version: "0.2.0", build_id: "build-new" },
+        }
+        let .Some(preview) = pending.preview.clone() else { assert false; return }
+        assert preview.scope == .Full
+        let .Some(assets) = preview.assets.clone() else { assert false; return }
+        assert assets.managed.name == "managed.tar.gz"
+        assert assets.managed.size == 100u64
+        assert assets.recover.digest == SHA_A
+        assert assets.units == "units-full-digest"
+        let .Some(anchor) = preview.anchor.clone() else { assert false; return }
+        assert anchor.generation == gen(SHA_B)
+        assert anchor.selection == .Follow { channel: .Beta }
+        assert preview.anchor_host.is_some()
+        assert preview.anchor_host_backup == .Some("/home/.zerodeck/state/recovery/anchor")
+        assert preview.previous_preview == .Some(gen(SHA_C))
+        match pending.operation {
+            .HostAndRuntime { previous, candidate, previous_host, candidate_host } => {
+                assert previous == .Some(gen(SHA_B))
+                assert candidate == gen(SHA_A)
+                assert previous_host.is_some()
+                assert candidate_host.version == "0.2.0"
+                assert candidate_host.min_controller == "0.1.7"
+            }
+            _ => assert false,
+        }
+        assert to_bytes(parsed.clone()) == bytes
+    }
+}
+
+test "UpdateState::confirm commits runtime candidate, rotates rollback and clears pending" {
+    provide { std.sys.Host } {
+        let .Ok(original) = parse_v2(fixture("full_runtime.json").view_of()) else {
+            assert false
+            return
+        }
+        let confirmed = original.confirm()
+        let .Some(c) = confirmed.confirmed.clone() else { assert false; return }
+        assert c.generation == gen(SHA_A)
+        assert c.selection == .Follow { channel: .Stable }
+        assert c.data_schema == 1u32
+        // The pending preview had no anchor, so it replaces rollback_target and is installed.
+        assert confirmed.rollback_target.is_none()
+        assert confirmed.rollback_selection == .Some(.Pinned {
+            identity: ReleaseIdentity { version: "0.1.7", build_id: "build-old" },
+        })
+        assert confirmed.rollback_data_schema == 1u32
+        assert confirmed.pending.is_none()
+        assert confirmed.host == original.host
+        let .Some(preview) = confirmed.preview.clone() else { assert false; return }
+        assert preview.pr == 42u64
+        assert confirmed.last_committed_transaction == .Some(uuid("00000000-0000-4000-8000-000000000001"))
+    }
+}
+
+test "confirm inherits previous selection for Unknown and keeps host-only transactions pending" {
+    let id = uuid("00000000-0000-4000-8000-000000000009")
+    let base = empty()
+    base.confirmed = .Some(ConfirmedGeneration {
+        generation: gen(SHA_B),
+        selection: .Follow { channel: .Beta },
+        data_schema: 1u32,
+    })
+    let runtime = runtime_pending(id.clone(), .Some(gen(SHA_B)), gen(SHA_A), .Verifying)
+    base.pending = .Some(runtime)
+    let after = base.confirm()
+    let .Some(c) = after.confirmed.clone() else { assert false; return }
+    assert c.generation == gen(SHA_A)
+    assert c.selection == .Follow { channel: .Beta }
+    assert after.rollback_target == .Some(gen(SHA_B))
+    assert after.rollback_selection == .Some(.Follow { channel: .Beta })
+    assert after.pending.is_none()
+
+    // A host-only transaction is committed by the host flow, not confirm.
+    let host_state = base.clone()
+    let host = HostIdentity {
+        version: "0.2.0",
+        digest: gen(SHA_A),
+        units_digest: "u",
+        min_controller: "0.1.0",
+    }
+    host_state.pending = .Some(PendingTransaction {
+        id: id.clone(),
+        operation: .Host { previous: .None, candidate: host.clone() },
+        phase: .Confirmed,
+        was_running: false,
+        start_attempted: false,
+        rollback_target: .None,
+        selection: .Unknown,
+        data_schema: 1u32,
+        preview: .None,
+        preview_exit: false,
+    })
+    let host_after = host_state.confirm()
+    assert host_after.pending.is_some()
+    assert host_after.host.is_none()
+    assert host_after.confirmed == host_state.confirmed
+}
+
+test "confirm updates host candidate and removes preview when returning to its anchor" {
+    let id = uuid("00000000-0000-4000-8000-00000000000a")
+    let st = empty()
+    let preview = PreviewSession {
+        schema: 1u32,
+        pr: 7u64,
+        tested_sha: "1111111111111111111111111111111111111111",
+        scope: .Managed,
+        version: "0.3.0".clone(),
+        build_id: "b".clone(),
+        digest: gen(SHA_B),
+        assets: .None,
+        anchor: .Some(ConfirmedGeneration {
+            generation: gen(SHA_A),
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        }),
+        anchor_host: .None,
+        anchor_host_backup: .None,
+        previous_preview: .None,
+        entered_at: 10u64,
+        expires: 100u64,
+    }
+    st.preview = .Some(preview.clone())
+    st.confirmed = .Some(ConfirmedGeneration {
+        generation: gen(SHA_B),
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+    st.pending = .Some(PendingTransaction {
+        id: id.clone(),
+        operation: .HostAndRuntime {
+            previous: .Some(gen(SHA_B)),
+            candidate: gen(SHA_A),
+            previous_host: .None,
+            candidate_host: HostIdentity {
+                version: "0.2.0",
+                digest: gen(SHA_A),
+                units_digest: "new",
+                min_controller: "0.1.0",
+            },
+        },
+        phase: .Confirmed,
+        was_running: false,
+        start_attempted: false,
+        rollback_target: .None,
+        selection: .Unknown,
+        data_schema: 1u32,
+        preview: .None,
+        preview_exit: false,
+    })
+    let after = st.confirm()
+    let .Some(c) = after.confirmed.clone() else { assert false; return }
+    assert c.generation == gen(SHA_A)
+    assert after.preview.is_none()
+    assert after.rollback_target.is_none()
+    let .Some(host) = after.host.clone() else { assert false; return }
+    assert host.digest == gen(SHA_A)
+    assert host.units_digest == "new"
+    assert after.last_committed_transaction == .Some(id)
+}
+
+test "v1 migration reconciles pending against current, preserves fields and records a note" {
+    provide { std.sys.Host } {
+        let bytes = fixture("v1_pending.json")
+        let .Ok(migrated) = migrate_v1(bytes.view_of(), .Some(gen(SHA_A))) else {
+            assert false
+            return
+        }
+        assert migrated.schema == 2u32
+        let .Some(confirmed) = migrated.confirmed.clone() else { assert false; return }
+        assert confirmed.generation == gen(SHA_B)
+        assert confirmed.selection == .Unknown
+        assert confirmed.data_schema == 1u32
+        assert migrated.rollback_target == .Some(gen(SHA_C))
+        assert migrated.rollback_selection.is_none()
+        assert migrated.quarantined.len() == 1u64
+        let .Some(pending) = migrated.pending.clone() else { assert false; return }
+        assert pending.phase == .Verifying
+        assert pending.was_running
+        assert pending.rollback_target == .Some(gen(SHA_C))
+        assert pending.operation == .Runtime {
+            previous: .Some(gen(SHA_B)),
+            candidate: gen(SHA_A),
+        }
+        let .Some(note) = migrated.last_result.clone() else { assert false; return }
+        assert note.contains("reconciled v1 pending transaction")
+        assert to_bytes(migrated.clone()) == to_bytes(migrated.clone())
+        let .Ok(reparsed) = parse_document(to_bytes(migrated.clone()).view_of(), .None) else {
+            assert false
+            return
+        }
+        assert reparsed == migrated
+    }
+}
+
+test "v1 migration drops stale pending when current differs or already confirmed" {
+    provide { std.sys.Host } {
+        let bytes = fixture("v1_pending.json")
+        let .Ok(dropped) = migrate_v1(bytes.view_of(), .None) else {
+            assert false
+            return
+        }
+        assert dropped.pending.is_none()
+        let .Some(confirmed) = dropped.confirmed.clone() else { assert false; return }
+        assert confirmed.generation == gen(SHA_B)
+        let .Some(note) = dropped.last_result.clone() else { assert false; return }
+        assert note.contains("dropped v1 transaction")
+
+        let already = "{\"schema\":1,\"last_confirmed\":\"${SHA_A}\",\"pending\":{\"id\":\"00000000-0000-4000-8000-000000000001\",\"candidate\":\"${SHA_A}\",\"phase\":\"confirmed\"}}"
+        let raw = std.bytes.of_str(already)
+        let .Ok(mig) = migrate_v1(raw.view_of(), .Some(gen(SHA_B))) else {
+            assert false
+            return
+        }
+        assert mig.pending.is_none()
+        let .Some(c) = mig.confirmed.clone() else { assert false; return }
+        assert c.generation == gen(SHA_A)
+        let .Some(note2) = mig.last_result.clone() else { assert false; return }
+        assert note2.contains("migrated confirmed transaction")
+    }
+}
+
+test "invalid schema and invalid field types are rejected with typed codes" {
+    let future = std.bytes.of_str("{\"schema\":9}")
+    assert parse_document(future.view_of(), .None) == .Err(.UnsupportedSchema { schema: 9u64 })
+    let missing = std.bytes.of_str("{\"confirmed\":null}")
+    assert parse_document(missing.view_of(), .None) == .Err(.UnsupportedSchema { schema: 0u64 })
+    let bad_gen = std.bytes.of_str("{\"schema\":2,\"quarantined\":[\"short\"]}")
+    match parse_v2(bad_gen.view_of()) {
+        .Err(.InvalidGenerationId { field, .. }) => assert field == "quarantined",
+        _ => assert false,
+    }
+    let bad_selection = std.bytes.of_str("{\"schema\":2,\"confirmed\":{\"generation\":\"${SHA_A}\",\"selection\":{\"follow\":\"nightly\"}}}")
+    assert parse_v2(bad_selection.view_of()) == .Err(.InvalidField { field: "follow" })
+    let bad_version = std.bytes.of_str("{\"schema\":2,\"host\":{\"version\":\"v1\",\"digest\":\"${SHA_A}\",\"units_digest\":\"u\",\"min_controller\":\"1.0.0\"}}")
+    assert parse_v2(bad_version.view_of()) == .Err(.InvalidVersion { field: "version", value: "v1" })
+    assert !valid_version("1.2")
+    assert valid_version("1.2.3-beta.1+build.5")
+}
+
+test "to_bytes emits Rust serde_json pretty bytes with trailing newline" {
+    let st = empty()
+    let got = to_bytes(st)
+    let expected = "{\n  \"schema\": 2,\n  \"confirmed\": null,\n  \"rollback_target\": null,\n  \"rollback_selection\": null,\n  \"rollback_data_schema\": 1,\n  \"quarantined\": [],\n  \"pending\": null,\n  \"host\": null,\n  \"preview\": null,\n  \"last_committed_transaction\": null,\n  \"last_result\": null,\n  \"last_error\": null\n}\n"
+    assert got == std.bytes.of_str(expected)
+}

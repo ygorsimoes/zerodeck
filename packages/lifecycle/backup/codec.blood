@@ -10,53 +10,6 @@ priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, BackupError> {
     .Ok(value)
 }
 
-priv fn parse_file_entry_json(item: std.json.Value, root: str) -> Result<FileEntry, BackupError> {
-    if !item.is_object() {
-        return .Err(.InvalidField { field: "files" })
-    }
-    let path_v = match item.get_view("path") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "path" }),
-    }
-    let path = match path_v.as_str() {
-        .Some(s) => s,
-        .None => return .Err(.InvalidField { field: "path" }),
-    }
-    let sha_v = match item.get_view("sha256") {
-        .Some(v) => v,
-        .None => return .Err(.MissingField { field: "sha256" }),
-    }
-    let sha256 = match sha_v.as_str() {
-        .Some(s) => s,
-        .None => return .Err(.InvalidField { field: "sha256" }),
-    }
-    let size = match item.get_view("size") {
-        .Some(v) => match v.as_u64() {
-            .Some(n) => n,
-            .None => return .Err(.InvalidField { field: "size" }),
-        },
-        .None => 0u64,
-    }
-    let mode_u64 = match item.get_view("mode") {
-        .Some(v) => match v.as_u64() {
-            .Some(n) => n,
-            .None => return .Err(.InvalidField { field: "mode" }),
-        },
-        .None => DEFAULT_FILE_MODE.to_u64(),
-    }
-    if mode_u64 > U32_MAX {
-        return .Err(.InvalidField { field: "mode" })
-    }
-    let entry = FileEntry {
-        path,
-        sha256,
-        size,
-        mode: mode_u64.to_u32(),
-    }
-    validate_file_entry(entry.clone(), .Some(root.clone()))?
-    .Ok(entry)
-}
-
 /// Parses a schema v1 or v2 backup manifest from raw bytes.
 ///
 /// Rejects oversized input before JSON parsing and refuses unknown/future schemas without mutating
@@ -152,23 +105,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Manifest, BackupError> {
                     .Some(s) => s,
                     .None => return .Err(.InvalidRootState { value: state_str }),
                 }
-                let files = Vec.new<FileEntry>()
-                match item.get_view("files") {
-                    .None => {}
-                    .Some(files_v) => {
-                        if !files_v.is_array() {
-                            return .Err(.InvalidField { field: "files" })
-                        }
-                        for j in 0u64..files_v.len() {
-                            let .Some(fv) = files_v.at_view(j) else {
-                                return .Err(.MalformedJson)
-                            }
-                            let parsed_file = parse_file_entry_json(fv, root.clone())?
-                            files.push(parsed_file)
-                        }
-                    }
-                }
-                root_states.push(RootEntry { root, state, files })
+                root_states.push(RootEntry { root, state })
             }
         }
     }
@@ -199,9 +136,9 @@ priv fn sort_files(move files: Vec<FileEntry>) -> Vec<FileEntry> {
 /// Deterministic compact JSON encoding matching Rust field names and trailing newline
 /// (`crates/zerodeck-updater/src/backup.rs:47-62`).
 ///
-/// `root_states` is omitted for schema 1 (matching `skip_serializing_if = "Vec::is_empty"`).
-/// Inside each schema 2 `root_states` entry, `files` is omitted when empty and sorted by path
-/// when present.
+/// `root_states` is omitted for schema 1 when empty (matching `skip_serializing_if =
+/// "Vec::is_empty"`). Each schema 2 entry is exactly `{ root, state }`; there is no file
+/// inventory extension.
 pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -230,23 +167,6 @@ pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
                     w.str(entry.root)
                     w.key("state")
                     w.str(entry.state.as_str())
-                    if !entry.files.is_empty() {
-                        w.key("files")
-                        w.begin_array()
-                        for f in sort_files(entry.files.clone()) {
-                            w.begin_object()
-                            w.key("path")
-                            w.str(f.path)
-                            w.key("sha256")
-                            w.str(f.sha256)
-                            w.key("size")
-                            w.u64(f.size)
-                            w.key("mode")
-                            w.u64(f.mode.to_u64())
-                            w.end_object()
-                        }
-                        w.end_array()
-                    }
                     w.end_object()
                 }
                 .None => {}

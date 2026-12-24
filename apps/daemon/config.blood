@@ -1,0 +1,251 @@
+/// CLI flags, environment paths, and ephemeral auth token generation for `zerodeckd`.
+namespace daemon
+
+pub const DEFAULT_HOST: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 1337u16
+pub const DEFAULT_VERSION: str = "0.1.7"
+pub const DEFAULT_BUILD_ID: str = "blood-vertical-slice"
+pub const SHUTDOWN_BUDGET_MS: u64 = 12000u64
+
+/// Resolved daemon configuration parsed from CLI args and environment variables.
+@derive(Eq)
+pub struct DaemonConfig {
+    pub host: str,
+    pub port: u16,
+    pub unprivileged_path: str,
+    pub privileged_path: str,
+    pub user_home: str,
+    pub plugins_dir: str,
+    pub settings_dir: str,
+    pub runtime_dir: str,
+    pub log_dir: str,
+    pub python_bin: str,
+    pub python_host_dir: str,
+    pub version: str,
+    pub build_id: str,
+    pub invocation_id: str,
+    pub safe_mode: bool,
+    pub check_config: bool,
+    pub healthcheck: bool,
+}
+
+/// Parses a decimal `u16` port (`0`..=`65535`).
+pub fn parse_port(raw: str) -> Option<u16> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 65535u32 {
+            return .None
+        }
+    }
+    .Some(acc.to_u16())
+}
+
+/// Parses Rust clap `BoolishValueParser` booleans.
+pub fn parse_boolish(raw: str) -> bool {
+    raw == "1"
+        || raw == "true"
+        || raw == "TRUE"
+        || raw == "True"
+        || raw == "yes"
+        || raw == "YES"
+        || raw == "on"
+        || raw == "ON"
+}
+
+fn join_path(base: str, child: str) -> str {
+    if base.len() == 0u64 {
+        return child.clone()
+    }
+    if base.byte(base.len() - 1u64) == 47u8 {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Resolves the `hosts/python` module directory from env or standard locations.
+pub fn resolve_python_host_dir(override_dir: Option<str>) -> str needs { std.sys.Fs } {
+    if override_dir is .Some(d) {
+        if d.len() > 0u64 {
+            return d
+        }
+    }
+    let candidates: [str; 3] = [
+        "/opt/zerodeck/python",
+        "hosts/python",
+        "/workspace/hosts/python",
+    ]
+    for c in candidates {
+        let init_path = join_path(c, "zerodeck_py_host/__init__.py")
+        if (try std.sys.Fs.exists(init_path)) is .Ok(true) {
+            return c.clone()
+        }
+    }
+    "hosts/python"
+}
+
+/// Resolves the Python 3 interpreter path.
+pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs } {
+    if override_bin is .Some(b) {
+        if b.len() > 0u64 {
+            return b
+        }
+    }
+    let candidates: [str; 2] = ["/usr/bin/python3", "/bin/python3"]
+    for c in candidates {
+        if (try std.sys.Fs.exists(c)) is .Ok(true) {
+            return c.clone()
+        }
+    }
+    "/usr/bin/python3"
+}
+
+/// Loads daemon configuration from environment variables and CLI arguments (excluding `argv[0]`).
+pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let user_home = env_nonempty("DECKY_USER_HOME")
+        ?? env_nonempty("HOME")
+        ?? "/home/deck"
+    let default_unpriv = join_path(user_home, "homebrew")
+    let unpriv = env_nonempty("UNPRIVILEGED_PATH") ?? default_unpriv
+    let priv_path = env_nonempty("PRIVILEGED_PATH") ?? unpriv.clone()
+    let host = env_nonempty("SERVER_HOST") ?? DEFAULT_HOST
+    let port: u16 = match env_nonempty("SERVER_PORT") {
+        .Some(raw) => match parse_port(raw) {
+            .Some(p) => p,
+            .None => return .Err("invalid SERVER_PORT: ${raw}"),
+        },
+        .None => DEFAULT_PORT,
+    }
+    let safe_mode = match env_nonempty("ZERODECK_SAFE_MODE") {
+        .Some(v) => parse_boolish(v),
+        .None => false,
+    }
+    let check_config = false
+    let healthcheck = false
+    let version = env_nonempty("ZERODECK_VERSION") ?? DEFAULT_VERSION
+    let build_id = env_nonempty("ZERODECK_BUILD_ID") ?? DEFAULT_BUILD_ID
+    let invocation_id = env_nonempty("INVOCATION_ID") ?? ""
+    let py_bin_opt = env_nonempty("ZERODECK_PYTHON_BIN")
+    let py_host_opt = env_nonempty("ZERODECK_PYTHON_HOST")
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--check-config" {
+            check_config = true
+            i = i + 1u64
+        } else if arg == "--healthcheck" {
+            healthcheck = true
+            i = i + 1u64
+        } else if arg == "--safe-mode" {
+            safe_mode = true
+            i = i + 1u64
+        } else if arg == "--host" {
+            if i + 1u64 >= args.len() {
+                return .Err("--host requires a value")
+            }
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.len() > 7u64 && std.bytes.eq(arg[0u64..7u64], "--host=") {
+            host = arg[7u64..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--port" {
+            if i + 1u64 >= args.len() {
+                return .Err("--port requires a value")
+            }
+            let raw = args[i + 1u64]
+            match parse_port(raw) {
+                .Some(p) => port = p,
+                .None => return .Err("invalid --port: ${raw}"),
+            }
+            i = i + 2u64
+        } else if arg.len() > 7u64 && std.bytes.eq(arg[0u64..7u64], "--port=") {
+            let raw = arg[7u64..arg.len()]
+            match parse_port(raw) {
+                .Some(p) => port = p,
+                .None => return .Err("invalid --port: ${raw}"),
+            }
+            i = i + 1u64
+        } else if arg == "--python-host" {
+            if i + 1u64 >= args.len() {
+                return .Err("--python-host requires a value")
+            }
+            py_host_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--python-bin" {
+            if i + 1u64 >= args.len() {
+                return .Err("--python-bin requires a value")
+            }
+            py_bin_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+    }
+
+    let plugins_dir = join_path(unpriv, "plugins")
+    let settings_dir = join_path(unpriv, "settings")
+    let runtime_dir = join_path(unpriv, "data")
+    let log_dir = join_path(unpriv, "logs")
+    let python_bin = resolve_python_bin(py_bin_opt)
+    let python_host_dir = resolve_python_host_dir(py_host_opt)
+
+    .Ok(DaemonConfig {
+        host,
+        port,
+        unprivileged_path: unpriv,
+        privileged_path: priv_path,
+        user_home,
+        plugins_dir,
+        settings_dir,
+        runtime_dir,
+        log_dir,
+        python_bin,
+        python_host_dir,
+        version,
+        build_id,
+        invocation_id,
+        safe_mode,
+        check_config,
+        healthcheck,
+    })
+}
+
+priv const HEX_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Encodes `raw` bytes as lowercase hexadecimal.
+pub fn hex_encode(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for b in raw {
+        out.push_byte(HEX_DIGITS[((b >> 4u8) & 15u8).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 15u8).to_u64()])
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Generates a 256-bit (64 hex chars) ephemeral `X-Decky-Auth` token using `std.sys.Random`.
+pub fn generate_auth_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64)?
+    hex_encode(raw.view_of())
+}

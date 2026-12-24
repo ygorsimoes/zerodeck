@@ -1,0 +1,203 @@
+/// Unit and dispatcher tests for `apps/daemon` (`zerodeckd`).
+namespace daemon
+
+test "parse_port accepts valid ports and rejects out-of-range or non-numeric input" {
+    assert parse_port("0") == .Some(0u16)
+    assert parse_port("1337") == .Some(1337u16)
+    assert parse_port("65535") == .Some(65535u16)
+    assert parse_port("") is .None
+    assert parse_port("65536") is .None
+    assert parse_port("13a7") is .None
+    assert parse_port("-1") is .None
+}
+
+test "generate_auth_token produces distinct 64-char hex tokens" {
+    let t1 = generate_auth_token()?
+    let t2 = generate_auth_token()?
+    assert t1.len() == 64u64
+    assert t2.len() == 64u64
+    assert t1 != t2
+}
+
+test "load_plugin_asset serves files inside jail and blocks traversal" {
+    let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let plugins_dir = td.path()
+    let plugin_dir = "${plugins_dir}/ci-echo"
+    std.sys.Fs.create_dir(plugin_dir)?
+    std.sys.Fs.write("${plugin_dir}/index.js", std.bytes.of_str("console.log('ok')"))?
+    std.sys.Fs.write("${plugins_dir}/secret.txt", std.bytes.of_str("nope"))?
+
+    let ok = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
+    assert ok is .Some(_)
+    if ok is .Some(asset) {
+        assert asset.content_type == "application/javascript; charset=utf-8"
+        let text = std.bytes.to_str(asset.body.view_of()) ?? ""
+        assert text == "console.log('ok')"
+    }
+
+    assert load_plugin_asset(plugins_dir, "ci-echo", "../secret.txt") is .None
+    assert load_plugin_asset(plugins_dir, "../etc", "passwd") is .None
+    assert load_plugin_asset(plugins_dir, "ci-echo", "missing.js") is .None
+}
+
+test "all 25 WS routes dispatch cleanly without panic" {
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("route-table-test")
+    let id: u64 = 1u64
+    for r in contracts.routes.WS_ROUTES {
+        let args = if r.name == "loader/call_plugin_method" {
+            "[\"ci-echo\",\"echo\",\"hi\"]"
+        } else {
+            "[]"
+        }
+        let act = coord.handle_call(
+            1000u64,
+            1u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall { id, route: r.name.clone(), args_json: args },
+            "[]",
+            "[]",
+        )
+        if r.name == "utilities/ping" {
+            assert act is .SendNow { frame: .Reply { result_json: "\"pong\"", .. } }
+        } else if r.name == "zerodeck/health" || r.name == "loader/get_plugins" {
+            assert act is .SendNow { frame: .Reply { .. } }
+        } else if r.name == "loader/call_plugin_method" {
+            assert act is .InvokePlugin { plugin_name: "ci-echo", method_name: "echo", .. }
+        } else {
+            assert act is .SendNow { frame: .Error { name: "BackendError", .. } }
+        }
+        id = id + 1u64
+    }
+
+    // Unknown route fails closed with RouteNotFoundError.
+    let unknown = coord.handle_call(
+        1000u64,
+        1u64,
+        scope,
+        replay.WS_CODE_CALL,
+        ParsedCall { id: 999u64, route: "nonexistent/route", args_json: "[]" },
+        "[]",
+        "[]",
+    )
+    assert unknown is .SendNow { frame: .Error { name: "RouteNotFoundError", .. } }
+}
+
+test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
+    let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+    let scope = replay.SyncScope.Session("id41-session")
+
+    // Call 1 occupies the single execution permit.
+    let act1 = coord.handle_call(
+        1_000u64,
+        10u64,
+        scope.clone(),
+        replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"first\"]" },
+        "[]",
+        "[]",
+    )
+    let ipc1 = match act1 {
+        .InvokePlugin { ipc_id, .. } => ipc_id,
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    // Call ID 41 is admitted into ReplayCache as InFlight with has_permit = false
+    // (simulating admission before permit acquisition).
+    let key41 = match replay.make_dedup_key(
+        scope.clone(),
+        41u64,
+        "loader/call_plugin_method",
+        "[\"ci-echo\",\"echo\",\"mutate-41\"]",
+    ) {
+        .Ok(k) => k,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let admit41 = replay.admit(
+        mut coord.cache,
+        2_000u64,
+        scope.clone(),
+        replay.WS_CODE_CALL,
+        41u64,
+        "loader/call_plugin_method",
+        "[\"ci-echo\",\"echo\",\"mutate-41\"]",
+    )
+    assert admit41 is .Leader { replay_safe: false, .. }
+    let subs41 = Vec.new<u64>()
+    subs41.push(10u64)
+    coord.pending.push(PendingCall {
+        ipc_id: "41",
+        plugin_name: "ci-echo",
+        key: key41.clone(),
+        subscribers: subs41,
+    })
+    assert coord.cache.get(key41.clone()) is .Some(.InFlight { has_permit: false, .. })
+
+    // Connection 10 drops BEFORE ID 41 acquires a permit.
+    coord.on_disconnect(10u64)
+    assert coord.cache.get(key41.clone()) is .Some(.InFlight { has_permit: false, .. })
+
+    // Connection 20 reconnects on the same session and sends FULL_SYNC for ID 41.
+    // Must JOIN the existing InFlight entry, never execute twice or return Indeterminate.
+    let sync1 = coord.handle_call(
+        3_000u64,
+        20u64,
+        scope.clone(),
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert sync1 is .Joined
+
+    // Call 1 finishes, freeing the permit; ID 41 now acquires it and completes once.
+    let _ = coord.complete_ipc(
+        4_000u64,
+        "ci-echo",
+        IpcReply { ipc_id: ipc1, success: true, res_json: "\"done1\"", error_name: "", error_message: "" },
+    )
+    assert coord.cache.try_acquire_permit(key41.clone())
+    let outs41 = coord.complete_ipc(
+        5_000u64,
+        "ci-echo",
+        IpcReply { ipc_id: "41", success: true, res_json: "{\"plugin\":\"CI Echo\",\"value\":\"mutate-41\"}", error_name: "", error_message: "" },
+    )
+    assert outs41.len() == 1u64
+    assert outs41[0u64].token_raw == 20u64
+
+    // Replay before ACK still returns the cached Completed reply.
+    let replay_hit = coord.handle_call(
+        6_000u64,
+        20u64,
+        scope.clone(),
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert replay_hit is .SendNow { frame: .Reply { id: 41u64, .. } }
+
+    // ACK (type 3) removes the Completed entry.
+    let evicted = coord.handle_ack(7_000u64, scope.clone(), 41u64)
+    assert evicted == 1u64
+
+    // Second FULL_SYNC after ACK fails closed with IndeterminateCallOutcome.
+    let sync2 = coord.handle_call(
+        8_000u64,
+        20u64,
+        scope,
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert sync2 is .SendNow { frame: .Error { id: 41u64, name: "IndeterminateCallOutcome", .. } }
+}

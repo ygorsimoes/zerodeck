@@ -1,0 +1,87 @@
+/// `storage.SafePath`-backed `gateway_http.PluginAssetLoader` for `GET /plugins/{name}/*path`.
+namespace daemon
+
+priv const MAX_PLUGIN_ASSET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    gateway_http.eq_ascii_ci(a, b)
+}
+
+priv fn has_suffix_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
+}
+
+/// Minimal MIME type inference for plugin static assets.
+pub fn content_type_for_path(path: str) -> str {
+    if has_suffix_ci(path, ".js") || has_suffix_ci(path, ".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if has_suffix_ci(path, ".css") {
+        "text/css; charset=utf-8"
+    } else if has_suffix_ci(path, ".json") {
+        "application/json"
+    } else if has_suffix_ci(path, ".html") || has_suffix_ci(path, ".htm") {
+        "text/html; charset=utf-8"
+    } else if has_suffix_ci(path, ".svg") {
+        "image/svg+xml"
+    } else if has_suffix_ci(path, ".png") {
+        "image/png"
+    } else if has_suffix_ci(path, ".jpg") || has_suffix_ci(path, ".jpeg") {
+        "image/jpeg"
+    } else if has_suffix_ci(path, ".txt") || has_suffix_ci(path, ".md") || has_suffix_ci(path, ".py") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn is_safe_plugin_name(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
+/// symlinks, and non-regular files.
+pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs } {
+    if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
+        return .None
+    }
+    let root_jail = match storage.SafePath.new(plugins_dir) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let plugin_rel = "${name}/${rel_path}"
+    let opened = match root_jail.open(plugin_rel) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let data = match opened.read_all(MAX_PLUGIN_ASSET_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            opened.close()
+            return .None
+        }
+    }
+    opened.close()
+    .Some(gateway_http.AssetBody {
+        content_type: content_type_for_path(rel_path),
+        body: move data,
+    })
+}
+
+/// `gateway_http.PluginAssetLoader` layer jailed to `plugins_dir`.
+pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs } {
+    fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_asset(plugins_dir, name, rel_path)
+    }
+}

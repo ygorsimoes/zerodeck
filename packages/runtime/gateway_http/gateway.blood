@@ -15,6 +15,24 @@ pub const ROUTE_HEALTHZ: u32 = 0u32
 pub const ROUTE_READYZ: u32 = 1u32
 pub const ROUTE_AUTH_TOKEN: u32 = 2u32
 pub const ROUTE_WS: u32 = 3u32
+pub const ROUTE_PLUGIN_ASSET: u32 = 4u32
+
+/// Static plugin asset payload returned by `PluginAssetLoader`.
+pub struct AssetBody {
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+/// Port implemented by the daemon (using `storage.SafePath`) to serve `GET /plugins/{name}/*path`
+/// without granting `Fs` authority inside `gateway_http`.
+pub service PluginAssetLoader {
+    fn load(name: str, rel_path: str) -> Option<AssetBody>;
+}
+
+/// Default no-op asset loader for tests and servers that do not serve plugin files.
+pub layer NoPluginAssets: PluginAssetLoader {
+    fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
+}
 
 /// Runtime configuration injected into the HTTP gateway.
 ///
@@ -62,6 +80,13 @@ pub fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(.Get, "/auth/token", ROUTE_AUTH_TOKEN)?
 }
 
+/// Registers the daemon HTTP routes plus `GET /plugins/{name}/*path` and `GET /ws`.
+pub fn register_daemon_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_http_routes(mut b)?
+    b.add(.Get, "/plugins/{name}/*path", ROUTE_PLUGIN_ASSET)?
+    b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
+}
+
 /// Builds the `200 OK` response for `GET /healthz`.
 pub fn healthz_response() -> http.Response {
     http.Response.json<HealthPayload>(200u16, HealthPayload { status: "ok" })
@@ -86,11 +111,9 @@ pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
         .with_added_header("Access-Control-Expose-Headers", CAPABILITIES_HEADER)
 }
 
-/// Handles one routed HTTP request against the minimal ZeroDeck route table.
-///
-/// Enforces path safety, loopback `Host` guard, strict CORS (including `OPTIONS` preflight),
-/// `404`/`405` closed defaults, and `X-Decky-Auth`-only enforcement on `/readyz`.
-pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
+/// Handles one routed HTTP request against the ZeroDeck route table, serving
+/// `GET /plugins/{name}/*path` via the ambient `PluginAssetLoader`.
+pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader } {
     let cors = steam_cors_config()
     if has_unsafe_path_tokens(req.path()) {
         let resp = http.Response.text(403u16, "Forbidden")
@@ -135,10 +158,35 @@ pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Re
                 readyz_response(cfg)
             }
         }
+        ROUTE_PLUGIN_ASSET => {
+            let name = req.param(0u64) ?? ""
+            let rel = req.param(1u64) ?? ""
+            if name.len() == 0u64 || rel.len() == 0u64 {
+                http.Response.text(404u16, "Not Found")
+            } else {
+                match PluginAssetLoader.load(name, rel) {
+                    .Some(asset) => {
+                        let out = http.Response.bytes(200u16, asset.content_type, std.bytes.Bytes.from_vec(move asset.body))
+                        out
+                    }
+                    .None => http.Response.text(404u16, "Not Found"),
+                }
+            }
+        }
         _ => http.Response.status(404u16),
     }
     req.apply_cors(mut resp, cors)
     resp
+}
+
+/// Handles one routed HTTP request against the minimal ZeroDeck route table.
+///
+/// Enforces path safety, loopback `Host` guard, strict CORS (including `OPTIONS` preflight),
+/// `404`/`405` closed defaults, and `X-Decky-Auth`-only enforcement on `/readyz`.
+pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
+    provide { NoPluginAssets } {
+        handle_http_request_with_assets(cfg, mut req)
+    }
 }
 
 /// `http.App` layer backed by `GatewayConfig`.

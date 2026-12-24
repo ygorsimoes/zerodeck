@@ -1,6 +1,419 @@
-/// `zerodeckd` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeckd` — Blood vertical slice daemon entrypoint.
+///
+/// Wires:
+/// - `config`: CLI/env parsing + `std.sys.Random` ephemeral `X-Decky-Auth` token
+/// - `assets`: `storage.SafePath`-jailed `GET /plugins/{name}/*path`
+/// - `worker`: `processes.spawn_c` Python workers (`hosts/python/zerodeck_py_host --fd`)
+/// - `dispatch`: `replay.ReplayCache` + 4 live WS routes (`utilities/ping`, `zerodeck/health`,
+///   `loader/get_plugins`, `loader/call_plugin_method`) + wire error for remaining routes
+/// - `gateway_http`: `http.Reactor` + `http.SignalCycle` (`SIGTERM`/`SIGINT`) + `WsLoop`
+/// - `notify`: `sd_notify("READY=1")` on start, `sd_notify("STOPPING=1")` on shutdown
 namespace daemon
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeckd (blood bootstrap)")
+priv fn build_plugins_json(workers: Vec<PluginWorker>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8) // '['
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(std.json.encode(workers.items[i].summary()))
+    }
+    out.push_byte(93u8) // ']'
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8) // '['
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(std.json.encode(workers.items[i].health()))
+    }
+    out.push_byte(93u8) // ']'
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+priv fn scope_from_session(raw: Option<str>) -> replay.SyncScope {
+    match replay.parse_session_param(raw) {
+        .Ok(scope) => scope,
+        .Err(_) => .Legacy,
+    }
+}
+
+priv fn enqueue_to_token(mut ws_loop: gateway_http.WsLoop, token_raw: u64, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let _ = ws_loop.enqueue_text(std.sys.Token { raw: token_raw }, text)
+}
+
+priv fn dispatch_invoke_plugin(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    ipc_id: str,
+    plugin_name: str,
+    method_name: str,
+    args_json: str,
+) -> Vec<OutboundWs> needs { std.sys.Net } {
+    let found = false
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].info.name == plugin_name {
+            found = true
+            if workers.items[i].dead {
+                return coord.fail_ipc(now_ns, ipc_id, "PluginFailedError", "plugin `${plugin_name}` worker is stopped")
+            }
+            if !workers.items[i].enqueue_call(ipc_id, method_name, args_json) {
+                return coord.fail_ipc(now_ns, ipc_id, "WorkerStopped", "failed to write IPC call to `${plugin_name}`")
+            }
+            break
+        }
+    }
+    if !found {
+        return coord.fail_ipc(now_ns, ipc_id, "PluginNotFoundError", "plugin `${plugin_name}` is not loaded")
+    }
+    Vec.new<OutboundWs>()
+}
+
+priv fn process_ws_message(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let scope = scope_from_session(ws_loop.session_of(token))
+    match parse_ws_inbound(text) {
+        .Invalid { id, code: _, message } => {
+            enqueue_to_token(mut ws_loop, token.raw, encode_ws_error(id, "ValueError", message))
+        }
+        .Ack { id } => {
+            let _ = coord.handle_ack(now_ns, scope, id)
+        }
+        .Call { call } => {
+            let plugins_json = if call.route == "loader/get_plugins" {
+                build_plugins_json(workers)
+            } else {
+                "[]"
+            }
+            let health_json = if call.route == "zerodeck/health" {
+                build_health_json(workers)
+            } else {
+                "[]"
+            }
+            match coord.handle_call(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json) {
+                .SendNow { frame } => {
+                    enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                }
+                .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _ } => {
+                    let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json)
+                    for item in errs {
+                        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                    }
+                }
+                .Joined => {}
+            }
+        }
+        .FullSync { calls } => {
+            for call in calls {
+                let plugins_json = if call.route == "loader/get_plugins" {
+                    build_plugins_json(workers)
+                } else {
+                    "[]"
+                }
+                let health_json = if call.route == "zerodeck/health" {
+                    build_health_json(workers)
+                } else {
+                    "[]"
+                }
+                match coord.handle_call(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json) {
+                    .SendNow { frame } => {
+                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                    }
+                    .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _ } => {
+                        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json)
+                        for item in errs {
+                            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                        }
+                    }
+                    .Joined => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn poll_workers(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        let was_dead = workers.items[i].dead
+        let replies = workers.items[i].poll()
+        let pname = workers.items[i].info.name.clone()
+        for rep in replies {
+            let outs = coord.complete_ipc(now_ns, pname.clone(), rep)
+            for item in outs {
+                enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+            }
+        }
+        if !was_dead && workers.items[i].dead {
+            let outs = coord.discard_plugin_calls(now_ns, pname)
+            for item in outs {
+                enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+            }
+        }
+    }
+}
+
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net } {
+    for w in move workers {
+        let _ = w.stop()
+    }
+}
+
+priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
+    let addr = "${host}:${port}"
+    let fd = match (try std.sys.Net.connect(addr)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("healthcheck failed: connect ${addr}")
+            return 1i32
+        }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /healthz HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(req)
+    let _ = try std.sys.Net.send_from(fd, buf, 0u64)
+    let rx = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+    let text = (try rx.to_str()) ?? ""
+    if text.contains("200") && text.contains("ok") {
+        return 0i32
+    }
+    std.sys.Stdio.eprintln("healthcheck failed: unexpected response")
+    1i32
+}
+
+priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    processes.SpawnHost,
+    notify.NotifyHost,
+} {
+    let python_host_ready = probe_python_host(cfg.python_bin, cfg.python_host_dir)
+    let discovered = discover_plugins(cfg.plugins_dir)
+    std.sys.Stdio.eprintln(
+        "zerodeckd starting version=${cfg.version} plugins_dir=${cfg.plugins_dir} discovered=${discovered.len()} python_host_ready=${python_host_ready}",
+    )
+
+    if cfg.check_config {
+        if !python_host_ready {
+            std.sys.Stdio.eprintln("check-config failed: python host not found at ${cfg.python_host_dir}")
+            return 1i32
+        }
+        return 0i32
+    }
+
+    let auth_token = match (try generate_auth_token()) {
+        .Ok(tok) => tok,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("zerodeckd failed to generate auth token from Random")
+            return 1i32
+        }
+    }
+
+    let workers = Vec.new_linear<PluginWorker>()
+    if !cfg.safe_mode && python_host_ready {
+        let gen_seq: u64 = 1u64
+        for p in discovered {
+            let pname = p.name.clone()
+            match spawn_plugin_worker(cfg, p, gen_seq) {
+                .Ok(w) => {
+                    std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${pname} pid=${w.pid}")
+                    workers.push_linear(move w)
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
+                }
+            }
+            gen_seq = gen_seq + 1u64
+        }
+    }
+
+    let queue = gateway_http.WsDetachQueue.new()
+    let ws_loop = match (try gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)) {
+        .Ok(l) => l,
+        .Err(_) => {
+            stop_all_workers(move workers)
+            queue.release()
+            std.sys.Stdio.eprintln("zerodeckd failed to open WsLoop poller")
+            return 1i32
+        }
+    }
+
+    let gw_cfg = gateway_http.GatewayConfig {
+        version: cfg.version.clone(),
+        build_id: cfg.build_id.clone(),
+        python_host_ready,
+        safe_mode: cfg.safe_mode,
+        invocation_id: cfg.invocation_id.clone(),
+        auth_token,
+    }
+    let srv_cfg = gateway_http.GatewayServerConfig {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        max_conns: 256u64,
+        drain_ms: SHUTDOWN_BUDGET_MS,
+        tick_ms: 5u64,
+    }
+
+    let server_opt: Option<gateway_http.GatewayServer> = provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        match (try gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue.share())) {
+            .Ok(s) => .Some(move s),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}: ${storage.io_error_detail(err)}")
+                .None
+            }
+            http.RouteConflict { reason, .. } => {
+                std.sys.Stdio.eprintln("zerodeckd route conflict: ${reason}")
+                .None
+            }
+        }
+    }
+    let .Some(server) = move server_opt else {
+        ws_loop.close()
+        stop_all_workers(move workers)
+        queue.release()
+        return 1i32
+    }
+
+    let bound_port = server.port()
+    std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
+    let _ = notify.ready()
+
+    let coord = CallCoordinator.new()
+    let notified_stopping = false
+    let shutdown_deadline_ns: u64 = 0u64
+
+    provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        loop {
+            let keep_http = match (try server.step()) {
+                .Ok(k) => k,
+                .Err(_) => false,
+            }
+            let now_ns = std.sys.Clock.now()
+
+            if server.is_draining() && !notified_stopping {
+                notified_stopping = true
+                coord.shutting_down = true
+                shutdown_deadline_ns = now_ns + SHUTDOWN_BUDGET_MS * 1_000_000u64
+                let _ = try notify.notify("STOPPING=1")
+                std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
+            }
+
+            // Adopt any newly upgraded WebSocket sockets from the HTTP reactor.
+            let _ = queue.drain_into(mut ws_loop, now_ns)
+
+            // Drive WebSocket I/O (short wait so worker replies and HTTP stay responsive).
+            let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || coord.pending.len() > 0u64 {
+                .Some(1_000_000u64)
+            } else {
+                .Some(0u64)
+            }
+            if (try ws_loop.step_at(now_ns, ws_wait_ns)) is .Ok(report) {
+                for closed in report.closed {
+                    coord.on_disconnect(closed.token.raw)
+                }
+                for ev in report.events {
+                    if ev.event is .Message { text } {
+                        process_ws_message(mut ws_loop, mut workers, mut coord, now_ns, ev.token, text)
+                    }
+                }
+            }
+
+            // Poll Python workers for completed IPC replies and route them to attached WS clients.
+            poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+
+            // Exit promptly once draining finishes or the 12 s budget elapses.
+            if notified_stopping {
+                if !keep_http || now_ns >= shutdown_deadline_ns {
+                    break
+                }
+                // If no HTTP connections remain and no WS replies are in flight, finish right away.
+                if server.is_drained() && coord.pending.len() == 0u64 {
+                    break
+                }
+            } else if !keep_http {
+                break
+            }
+        }
+    }
+
+    ws_loop.close()
+    server.close()
+    queue.release()
+    stop_all_workers(move workers)
+    std.sys.Stdio.eprintln("zerodeckd stopped")
+    0i32
+}
+
+pub fn main() needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Process,
+} {
+    let raw_args = std.os.args()
+    let cli_args = Vec.new<str>()
+    if raw_args.len() > 1u64 {
+        for i in 1u64..raw_args.len() {
+            cli_args.push(raw_args[i].clone())
+        }
+    }
+    let cfg = match load_config(cli_args.view_of()) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeckd: ${err}")
+            std.sys.Process.exit(2u8)
+            return
+        }
+    }
+    if cfg.healthcheck {
+        let code = run_healthcheck(cfg.host, cfg.port)
+        std.sys.Process.exit(code.to_u8())
+        return
+    }
+    let exit_code = provide { processes.SpawnHost, notify.NotifyHost } {
+        run_daemon(cfg)
+    }
+    if exit_code != 0i32 {
+        std.sys.Process.exit(exit_code.to_u8())
+    }
 }

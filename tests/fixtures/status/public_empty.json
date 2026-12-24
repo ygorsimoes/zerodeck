@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "controller_version": "0.1.7",
+  "current": null,
+  "last_confirmed": null,
+  "rollback": null,
+  "installed_version": null,
+  "installed_build_id": null,
+  "installed_digest": null,
+  "selected_channel": null,
+  "pinned": false,
+  "pending": null,
+  "preview": null,
+  "update": null,
+  "quarantined": 0,
+  "updated_at": 1
+}

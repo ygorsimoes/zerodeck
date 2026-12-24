@@ -1,6 +1,724 @@
-/// `zerodeckctl` — placeholder do commit de bootstrap; o daemon real chega na fatia vertical.
+/// `zerodeckctl` — ZeroDeck managed loader controller entry point.
+///
+/// Parses the controller and public-wrapper command surfaces
+/// (`status|doctor|update|upgrade|switch|rollback|repair|backup|restore|uninstall|qam|reset-cef|logs`)
+/// and dispatches each operation. Exit codes: `0` success, `1` runtime/usage error, `2` usage or
+/// uninstall confirmation required, `75` candidate staged while the managed service is stopped.
 namespace controller
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("zerodeckctl (blood bootstrap)")
+pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+pub const DEFAULT_KEEP_LIST: str = "/etc/atomic-update.conf.d/zerodeck.conf"
+pub const DEFAULT_USER_HOME: str = "/home/deck"
+pub const DEFAULT_SYSTEMCTL: str = "systemctl"
+pub const DEFAULT_LINES: u16 = 100u16
+pub const VERSION_TEXT: str = "0.1.7"
+
+@derive(Eq)
+pub struct Cli {
+    pub root: str,
+    pub json: bool,
+    pub json_before: bool,
+    pub yes: bool,
+    pub quiet: bool,
+    pub no_color: bool,
+    pub check: bool,
+    pub offline: bool,
+    pub verbose: bool,
+    pub controller: str,
+    pub help: bool,
+    pub version: bool,
+    pub subcommand: str,
+    pub positionals: Vec<str>,
+    pub channel: Option<str>,
+    pub check_only: bool,
+    pub read_only: bool,
+    pub apply: bool,
+    pub start: bool,
+    pub full: bool,
+    pub output: Option<str>,
+    pub homebrew: str,
+    pub archive: Option<str>,
+    pub sha256: Option<str>,
+    pub retain: Option<str>,
+    pub systemd_dir: str,
+    pub config_dir: str,
+    pub keep_list: str,
+    pub user_home: str,
+    pub systemctl: str,
+    pub user_integration: bool,
+    pub follow: bool,
+    pub lines: u16,
+    pub install: bool,
+    pub ready_url: Option<str>,
+    pub plugin_root: Option<str>,
+    pub steam_home: Option<str>,
+}
+
+fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn main_defaults() -> Cli needs { std.sys.Env } {
+    Cli {
+        root: main_env("ZERODECK_UPDATE_ROOT") ?? DEFAULT_ROOT.clone(),
+        json: false,
+        json_before: false,
+        yes: false,
+        quiet: false,
+        no_color: false,
+        check: false,
+        offline: false,
+        verbose: false,
+        controller: main_env("ZERODECK_CONTROLLER") ?? DEFAULT_CONTROLLER.clone(),
+        help: false,
+        version: false,
+        subcommand: "".clone(),
+        positionals: Vec.new<str>(),
+        channel: .None,
+        check_only: false,
+        read_only: false,
+        apply: false,
+        start: false,
+        full: false,
+        output: .None,
+        homebrew: main_env("UNPRIVILEGED_PATH") ?? DEFAULT_HOMEBREW.clone(),
+        archive: .None,
+        sha256: .None,
+        retain: .None,
+        systemd_dir: DEFAULT_SYSTEMD_DIR.clone(),
+        config_dir: main_env("ZERODECK_CONFIG_DIR") ?? DEFAULT_CONFIG_DIR.clone(),
+        keep_list: DEFAULT_KEEP_LIST.clone(),
+        user_home: main_env("DECKY_USER_HOME") ?? DEFAULT_USER_HOME.clone(),
+        systemctl: main_env("ZERODECK_SYSTEMCTL") ?? DEFAULT_SYSTEMCTL.clone(),
+        user_integration: false,
+        follow: false,
+        lines: DEFAULT_LINES,
+        install: false,
+        ready_url: .None,
+        plugin_root: .None,
+        steam_home: .None,
+    }
+}
+
+fn main_split_flag(arg: str) -> (str, Option<str>) {
+    match ops_text_find(arg.clone(), "=".clone()) {
+        .Some(eq) => (arg[0u64..eq].clone(), .Some(arg[eq + 1u64..arg.len()].clone())),
+        .None => (arg.clone(), .None),
+    }
+}
+
+fn main_usage(message: str) -> OpError {
+    op_usage(message)
+}
+
+fn main_flag_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), OpError> {
+    match inline {
+        .Some(v) => {
+            if v.len() == 0u64 {
+                return .Err(main_usage("a value is required for `${flag}` but none was supplied"))
+            }
+            .Ok((v.clone(), i))
+        }
+        .None => {
+            if i >= args.len() {
+                return .Err(main_usage("a value is required for `${flag}` but none was supplied"))
+            }
+            .Ok((args[i].clone(), i + 1u64))
+        }
+    }
+}
+
+fn main_bool_inline(flag: str, inline: Option<str>) -> Result<(), OpError> {
+    match inline {
+        .Some(v) => .Err(main_usage("unexpected value '${v}' for '${flag}'; no value was expected")),
+        .None => .Ok(()),
+    }
+}
+
+fn main_parse_lines(raw: str) -> Result<u16, OpError> {
+    let parsed: Result<u64, str> = try {
+        .Ok(std.num.parse_u64(raw.clone())?)
+    } catch {
+        _ => .Err("invalid".clone())
+    }
+    match parsed {
+        .Ok(n) => {
+            if n < 1u64 || n > 1000u64 {
+                return .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000"))
+            }
+            .Ok(n.to_u16())
+        }
+        .Err(_) => .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000")),
+    }
+}
+
+/// Parses argv excluding argv[0].
+pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
+    let cli = main_defaults()
+    let i = 0u64
+    let after_double_dash = false
+    while i < args.len() {
+        let raw = args[i].clone()
+        if after_double_dash {
+            if cli.subcommand.len() == 0u64 {
+                cli.subcommand = raw.clone()
+            } else {
+                cli.positionals.push(raw.clone())
+            }
+            i = i + 1u64
+            continue
+        }
+        if raw == "--" {
+            after_double_dash = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "-h" || raw == "--help" {
+            cli.help = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "-V" || raw == "--version" {
+            cli.version = true
+            i = i + 1u64
+            continue
+        }
+        if std.text.starts_with(raw.clone(), "--") {
+            let (name, inline) = main_split_flag(raw.clone())
+            match name {
+                "--root" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--root".clone(), inline)?
+                    cli.root = v
+                    i = next
+                }
+                "--controller" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--controller".clone(), inline)?
+                    cli.controller = v
+                    i = next
+                }
+                "--channel" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--channel".clone(), inline)?
+                    if v != "stable" && v != "beta" && v != "testing" {
+                        return .Err(main_usage("invalid value '${v}' for '--channel <CHANNEL>': possible values: stable, beta, testing"))
+                    }
+                    cli.channel = .Some(v)
+                    i = next
+                }
+                "--output" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--output".clone(), inline)?
+                    cli.output = .Some(v)
+                    i = next
+                }
+                "--homebrew" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--homebrew".clone(), inline)?
+                    cli.homebrew = v
+                    i = next
+                }
+                "--archive" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--archive".clone(), inline)?
+                    cli.archive = .Some(v)
+                    i = next
+                }
+                "--sha256" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--sha256".clone(), inline)?
+                    cli.sha256 = .Some(v)
+                    i = next
+                }
+                "--retain" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--retain".clone(), inline)?
+                    cli.retain = .Some(v)
+                    i = next
+                }
+                "--systemd-dir" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--systemd-dir".clone(), inline)?
+                    cli.systemd_dir = v
+                    i = next
+                }
+                "--config-dir" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--config-dir".clone(), inline)?
+                    cli.config_dir = v
+                    i = next
+                }
+                "--keep-list" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--keep-list".clone(), inline)?
+                    cli.keep_list = v
+                    i = next
+                }
+                "--user-home" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--user-home".clone(), inline)?
+                    cli.user_home = v
+                    i = next
+                }
+                "--systemctl" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--systemctl".clone(), inline)?
+                    cli.systemctl = v
+                    i = next
+                }
+                "--lines" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--lines".clone(), inline)?
+                    cli.lines = main_parse_lines(v)?
+                    i = next
+                }
+                "--ready-url" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--ready-url".clone(), inline)?
+                    cli.ready_url = .Some(v)
+                    i = next
+                }
+                "--plugin-root" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--plugin-root".clone(), inline)?
+                    cli.plugin_root = .Some(v)
+                    i = next
+                }
+                "--steam-home" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--steam-home".clone(), inline)?
+                    cli.steam_home = .Some(v)
+                    i = next
+                }
+                "--json" => {
+                    main_bool_inline("--json".clone(), inline)?
+                    cli.json = true
+                    if cli.subcommand.len() == 0u64 {
+                        cli.json_before = true
+                    }
+                    i = i + 1u64
+                }
+                "--yes" => {
+                    main_bool_inline("--yes".clone(), inline)?
+                    cli.yes = true
+                    i = i + 1u64
+                }
+                "--quiet" => {
+                    main_bool_inline("--quiet".clone(), inline)?
+                    cli.quiet = true
+                    i = i + 1u64
+                }
+                "--no-color" => {
+                    main_bool_inline("--no-color".clone(), inline)?
+                    cli.no_color = true
+                    i = i + 1u64
+                }
+                "--check" => {
+                    main_bool_inline("--check".clone(), inline)?
+                    cli.check = true
+                    i = i + 1u64
+                }
+                "--offline" => {
+                    main_bool_inline("--offline".clone(), inline)?
+                    cli.offline = true
+                    i = i + 1u64
+                }
+                "--verbose" => {
+                    main_bool_inline("--verbose".clone(), inline)?
+                    cli.verbose = true
+                    i = i + 1u64
+                }
+                "--check-only" => {
+                    main_bool_inline("--check-only".clone(), inline)?
+                    cli.check_only = true
+                    i = i + 1u64
+                }
+                "--read-only" => {
+                    main_bool_inline("--read-only".clone(), inline)?
+                    cli.read_only = true
+                    i = i + 1u64
+                }
+                "--apply" => {
+                    main_bool_inline("--apply".clone(), inline)?
+                    cli.apply = true
+                    i = i + 1u64
+                }
+                "--start" => {
+                    main_bool_inline("--start".clone(), inline)?
+                    cli.start = true
+                    i = i + 1u64
+                }
+                "--full" => {
+                    main_bool_inline("--full".clone(), inline)?
+                    cli.full = true
+                    i = i + 1u64
+                }
+                "--follow" => {
+                    main_bool_inline("--follow".clone(), inline)?
+                    cli.follow = true
+                    i = i + 1u64
+                }
+                "--install" => {
+                    main_bool_inline("--install".clone(), inline)?
+                    cli.install = true
+                    i = i + 1u64
+                }
+                "--user-integration" => {
+                    main_bool_inline("--user-integration".clone(), inline)?
+                    cli.user_integration = true
+                    i = i + 1u64
+                }
+                _ => return .Err(main_usage("unexpected argument '${raw}' found")),
+            }
+            continue
+        }
+        if std.text.starts_with(raw.clone(), "-") {
+            return .Err(main_usage("unexpected argument '${raw}' found"))
+        }
+        if cli.subcommand.len() == 0u64 {
+            cli.subcommand = raw.clone()
+        } else {
+            cli.positionals.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+    .Ok(cli)
+}
+
+fn main_help_text() -> str {
+    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status      Print the installed, staged and pending state\n  doctor      Read-only diagnostics for the installation\n  update      Verify/stage a release or print an offline check report\n  upgrade     Activate the staged update (exit 75 when --start is required)\n  switch      Select stable, beta, back, an exact version or pr <N>\n  rollback    Restore the retained rollback generation\n  repair      Check the installation and reinstall via zerodeck-install\n  backup      Export plugin settings and data to a new verified archive (mode 0600)\n              --output must not already exist (existing files, symlinks and directories are refused)\n  restore     Restore plugin settings and data from a verified archive\n  uninstall   Remove the managed installation and keep user data\n  qam         Inspect or change the native QAM mode (status|off|auto|on)\n  reset-cef   Reset CEF safe mode using the local daemon\n  logs        Show bounded, redacted service logs\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version"
+}
+
+fn main_offline_supported(cli: Cli) -> bool {
+    if cli.subcommand == "update" || cli.subcommand == "status" || cli.subcommand == "doctor"
+        || cli.subcommand == "logs" || cli.subcommand == "rollback" || cli.subcommand == "completions"
+    {
+        return true
+    }
+    if cli.subcommand == "switch" && cli.positionals.len() == 1u64 && cli.positionals[0u64] == "back" {
+        return true
+    }
+    false
+}
+
+fn main_json_supported(cli: Cli) -> bool {
+    match cli.subcommand.clone() {
+        "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
+        | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs" => true,
+        _ => false,
+    }
+}
+
+fn main_check_supported(cli: Cli) -> bool {
+    cli.subcommand == "update" || cli.subcommand == "upgrade" || cli.subcommand == "repair"
+}
+
+fn main_validate(cli: Cli) -> Result<(), OpError> {
+    if cli.help || cli.version {
+        return .Ok(())
+    }
+    if cli.subcommand.len() == 0u64 {
+        return .Err(main_usage("a subcommand is required; use `zerodeckctl --help`"))
+    }
+    if cli.subcommand == "dashboard" || cli.subcommand == "tui" {
+        if cli.json {
+            return .Err(op_fail("--json is not supported by this command"))
+        }
+        return .Err(op_fail("dashboard requires an interactive terminal; use `zerodeck status --json`"))
+    }
+    if cli.subcommand == "completions" {
+        return .Err(op_fail("completions are handled by the public zerodeck wrapper"))
+    }
+    if cli.subcommand != "status" && cli.subcommand != "doctor" && cli.subcommand != "update"
+        && cli.subcommand != "upgrade" && cli.subcommand != "qam" && cli.subcommand != "switch"
+        && cli.subcommand != "rollback" && cli.subcommand != "repair" && cli.subcommand != "backup"
+        && cli.subcommand != "restore" && cli.subcommand != "uninstall"
+        && cli.subcommand != "reset-cef" && cli.subcommand != "logs"
+    {
+        if cli.json_before {
+            return .Err(op_fail("--json is not supported by this command"))
+        }
+        return .Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))
+    }
+    if cli.json && cli.json_before && !main_json_supported(cli.clone()) {
+        return .Err(op_fail("--json is not supported by this command"))
+    }
+    if cli.json && cli.json_before && cli.subcommand == "switch" {
+        return .Err(op_fail("--json is not supported by this command"))
+    }
+    if cli.check && !main_check_supported(cli.clone()) {
+        if cli.subcommand == "backup" {
+            return .Err(op_fail("--check is not supported by `backup`; export always writes a new archive"))
+        }
+        return .Err(op_fail("--check is not supported by this command; use `--help`"))
+    }
+    if cli.offline && !main_offline_supported(cli.clone()) {
+        return .Err(op_fail("--offline is not supported by this command"))
+    }
+    if cli.yes && cli.subcommand == "backup" {
+        return .Err(op_fail("--yes is not supported by `backup`; export always writes a new archive"))
+    }
+    if cli.subcommand == "upgrade" && cli.json && !cli.check {
+        return .Err(op_fail("--json with `upgrade` requires `--check`"))
+    }
+    if cli.subcommand == "update" {
+        if cli.read_only && !cli.check_only {
+            return .Err(main_usage("`--read-only` requires `--check-only`"))
+        }
+        if cli.offline && !cli.check_only {
+            return .Err(main_usage("`--offline` requires `--check-only`"))
+        }
+        if cli.apply && cli.check_only {
+            return .Err(main_usage("`--apply` cannot be used with `--check-only`"))
+        }
+        if cli.start && !cli.apply {
+            return .Err(main_usage("`--start` requires `--apply`"))
+        }
+    }
+    if cli.subcommand == "backup" && cli.output is .None {
+        return .Err(main_usage("the following required arguments were not provided: --output <OUTPUT>"))
+    }
+    if cli.subcommand == "restore" {
+        if cli.archive is .None || cli.sha256 is .None {
+            return .Err(main_usage("the following required arguments were not provided: --archive <ARCHIVE> --sha256 <SHA256>"))
+        }
+    }
+    if cli.subcommand == "qam" {
+        if cli.positionals.len() != 1u64 {
+            return .Err(main_usage("a qam action is required: status, off, auto or on"))
+        }
+        let action = cli.positionals[0u64].clone()
+        if action != "status" && action != "off" && action != "auto" && action != "on" {
+            return .Err(main_usage("invalid value '${action}' for '<ACTION>': possible values: status, off, auto, on"))
+        }
+    }
+    if cli.subcommand == "switch" {
+        if cli.positionals.len() == 0u64 {
+            return .Err(main_usage("the following required arguments were not provided: <TARGET>..."))
+        }
+        if cli.positionals.len() > 2u64 {
+            return .Err(main_usage("unexpected argument; switch accepts at most two target words"))
+        }
+    }
+    .Ok(())
+}
+
+fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
+    let observed: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(root.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match observed {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if !main_root_is_dir(root.clone()) {
+        return op_from_result(.Err(op_fail("update root not found: ${root}")))
+    }
+    match read_state(root.clone()) {
+        .Ok(.Some(state)) => {
+            let status = build_controller_status(root.clone(), state.clone())
+            let text = if json {
+                controller_status_text(status)
+            } else {
+                render_controller_status_text(status)
+            }
+            op_ok(text)
+        }
+        .Ok(.None) => op_ok(public_status_cli_text(root.clone(), json)),
+        .Err(_) => op_ok(public_status_cli_text(root.clone(), json)),
+    }
+}
+
+fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let plugin_root: str = match cli.plugin_root.clone() {
+        .Some(v) => v,
+        .None => match main_env("PRIVILEGED_PATH") {
+            .Some(v) => v,
+            .None => DEFAULT_HOMEBREW.clone(),
+        },
+    }
+    let steam_home: str = match cli.steam_home.clone() {
+        .Some(v) => v,
+        .None => match main_env("DECKY_USER_HOME") {
+            .Some(v) => v,
+            .None => DEFAULT_USER_HOME.clone(),
+        },
+    }
+    let options = DoctorOptions {
+        root: cli.root.clone(),
+        systemd_dir: cli.systemd_dir.clone(),
+        plugins_dir: host.path_join(plugin_root, "plugins"),
+        steam_home,
+        systemctl: cli.systemctl.clone(),
+    }
+    let report = run_doctor(options)
+    let failures = report.failures()
+    let text = if cli.json { report.render_json() } else { report.render() }
+    if failures == 0u64 {
+        op_ok(text)
+    } else {
+        OpOutcome {
+            exit_code: 1u8,
+            stdout: text,
+            stderr: "zerodeckctl: doctor found ${failures} failure(s)\n".clone(),
+        }
+    }
+}
+
+fn main_dispatch(cli: Cli) -> OpOutcome needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    match cli.subcommand.clone() {
+        "status" => main_status(cli.root.clone(), cli.json),
+        "doctor" => main_doctor(cli.clone()),
+        "update" => op_update(
+            cli.root.clone(),
+            cli.channel.clone(),
+            cli.check_only,
+            cli.read_only,
+            cli.offline,
+            cli.json,
+            cli.quiet,
+            cli.apply,
+            cli.start,
+        ),
+        "upgrade" => {
+            if cli.check {
+                op_update(
+                    cli.root.clone(),
+                    cli.channel.clone(),
+                    true,
+                    true,
+                    cli.offline,
+                    cli.json,
+                    cli.quiet,
+                    false,
+                    false,
+                )
+            } else {
+                op_upgrade(cli.root.clone(), cli.start, cli.channel.clone(), cli.json)
+            }
+        }
+        "switch" => {
+            let target = vec_join(cli.positionals.clone(), " ".clone())
+            op_switch(cli.root.clone(), target, cli.start, cli.full, cli.json)
+        }
+        "rollback" => op_rollback(cli.root.clone(), cli.json),
+        "repair" => op_repair(
+            cli.root.clone(),
+            cli.controller.clone(),
+            cli.check,
+            cli.yes,
+            cli.json,
+            cli.quiet,
+            cli.no_color,
+        ),
+        "backup" => match cli.output.clone() {
+            .Some(output) => op_backup(cli.homebrew.clone(), output, cli.json),
+            .None => op_from_result(.Err(main_usage("the following required arguments were not provided: --output <OUTPUT>"))),
+        },
+        "restore" => match (cli.archive.clone(), cli.sha256.clone()) {
+            (.Some(archive), .Some(sha256)) => op_restore(
+                cli.root.clone(),
+                cli.homebrew.clone(),
+                archive,
+                sha256,
+                cli.systemctl.clone(),
+                cli.json,
+            ),
+            _ => op_from_result(.Err(main_usage("the following required arguments were not provided: --archive <ARCHIVE> --sha256 <SHA256>"))),
+        },
+        "uninstall" => {
+            if cli.user_integration {
+                return op_from_result(.Err(op_fail("uninstall --user-integration must run as the desktop user via the public wrapper")))
+            }
+            op_uninstall(
+                cli.root.clone(),
+                cli.yes,
+                cli.retain.clone(),
+                cli.systemd_dir.clone(),
+                cli.config_dir.clone(),
+                cli.keep_list.clone(),
+                cli.homebrew.clone(),
+                cli.systemctl.clone(),
+                cli.json,
+                std.sys.Stdio.is_tty(0),
+            )
+        }
+        "qam" => {
+            let action = match cli.positionals.len() == 1u64 {
+                true => cli.positionals[0u64].clone(),
+                false => "".clone(),
+            }
+            op_qam(cli.root.clone(), action, cli.json)
+        }
+        "reset-cef" => op_reset_cef(cli.quiet, cli.json),
+        "logs" => {
+            if cli.install {
+                op_from_result(.Err(op_fail("logs --install is handled by the public wrapper's report reader")))
+            } else {
+                op_logs(cli.follow, cli.lines, cli.json)
+            }
+        }
+        _ => op_from_result(.Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))),
+    }
+}
+
+/// Runs one CLI invocation without calling `exit`; returns the exact streams and exit code.
+pub fn run_cli(args: [str]) -> OpOutcome needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    match parse_cli(args) {
+        .Err(err) => OpOutcome {
+            exit_code: err.exit_code,
+            stdout: err.stdout.clone(),
+            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+        },
+        .Ok(cli) => {
+            if cli.help {
+                return op_ok("${main_help_text()}\n".clone())
+            }
+            if cli.version {
+                return op_ok("zerodeckctl ${VERSION_TEXT}\n".clone())
+            }
+            match main_validate(cli.clone()) {
+                .Err(err) => OpOutcome {
+                    exit_code: err.exit_code,
+                    stdout: err.stdout.clone(),
+                    stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+                },
+                .Ok(()) => main_dispatch(cli),
+            }
+        }
+    }
+}
+
+fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
+    if outcome.stdout.len > 0u64 {
+        let bytes = std.bytes.of_str(outcome.stdout.clone())
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        let _ = written
+    }
+    if outcome.stderr.len > 0u64 {
+        let bytes = std.bytes.of_str(outcome.stderr.clone())
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_err_bytes(bytes.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        let _ = written
+    }
+    if outcome.exit_code != 0u8 {
+        std.sys.Process.exit(outcome.exit_code)
+    }
+}
+
+pub fn main() needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let args = std.os.args()
+    let outcome = run_cli(args.view_of())
+    main_emit(outcome)
 }

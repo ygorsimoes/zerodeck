@@ -65,22 +65,29 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f "${ROOT}/workspace.blood" ]] || die "no workspace.blood under ${ROOT}" "pass --root DIR pointing at the ZeroDeck checkout"
-if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+if [[ ! "${PORT}" =~ ^[1-9][0-9]*$ ]] || (( PORT < 1 || PORT > 65535 )); then
   die "invalid port: ${PORT}" "pass --port between 1 and 65535"
 fi
 ROOT="$(cd "${ROOT}" && pwd)"
+[[ -w "${ROOT}" ]] || die "checkout ${ROOT} is not writable" "run as its owner or pass --root DIR pointing at a writable checkout"
 if [[ "${HOME_SET}" -eq 0 ]]; then HOME_DIR="${ROOT}/.dev-home"; fi
-HOME_DIR="$(mkdir -p "${HOME_DIR}" && cd "${HOME_DIR}" && pwd)"
-mkdir -p "${HOME_DIR}/bin" "${HOME_DIR}/plugins" "${HOME_DIR}/settings" "${HOME_DIR}/logs" "${HOME_DIR}/data"
+mkdir -p "${HOME_DIR}/bin" "${HOME_DIR}/plugins" "${HOME_DIR}/settings" "${HOME_DIR}/logs" "${HOME_DIR}/data" \
+  || die "cannot create dev home ${HOME_DIR}" "pass --home DIR pointing to a writable directory"
+HOME_DIR="$(cd "${HOME_DIR}" && pwd)"
 
 detect_env() {
   if [[ -n "${ZERODECK_IN_CONTAINER:-}" || -f /.dockerenv || -f /run/.containerenv ]]; then
     echo "container"
   elif [[ -r /etc/os-release ]]; then
-    local id name
+    local id name version
     id="$(. /etc/os-release; printf '%s' "${ID:-unknown}")"
     name="$(. /etc/os-release; printf '%s' "${NAME:-Linux}")"
-    if [[ "${id}" == "steamos" ]]; then echo "SteamOS (${name})"; else echo "${name}"; fi
+    version="$(. /etc/os-release; printf '%s' "${VERSION:-}")"
+    if [[ "${id}" == "steamos" ]]; then
+      if [[ -n "${version}" ]]; then echo "SteamOS ${version}"; else echo "SteamOS"; fi
+    else
+      echo "${name}"
+    fi
   else
     echo "Linux"
   fi
@@ -109,10 +116,11 @@ else
     docker build -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood" \
       || die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, then rerun"
   fi
+  # Reuse an existing host cache; never mount a missing path because Docker would create it as root.
   CACHE_HOST="${HOME:-${HOME_DIR}}/.cache/blood"
-  if [[ ! -d "${CACHE_HOST}/pkgs" ]]; then
+  if [[ ! -d "${CACHE_HOST}" ]]; then
     CACHE_HOST="${HOME_DIR}/blood-cache"
-    mkdir -p "${CACHE_HOST}"
+    mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache in ${CACHE_HOST}" "pass --home DIR pointing to a writable directory"
   fi
   BIN_DIR="/dev-home/bin"
   run_blood() {

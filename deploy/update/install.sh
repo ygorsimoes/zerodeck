@@ -43,7 +43,7 @@ usage: ${PROGRAM} [options]
   -h, --help                      Show this message
 
 After installing, run \`zerodeck doctor\` to verify the service.
-To remove ZeroDeck, run uninstall.sh or \`zerodeck uninstall\`.
+To remove ZeroDeck later, run uninstall.sh (or \`zerodeck uninstall\` once installed).
 EOF
     exit 0
 }
@@ -136,7 +136,11 @@ chmod 0755 "${helper}"
 
 # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
 # helper the terminal for plan confirmation and sudo prompts while bash keeps reading the pipe.
-announce "Starting the signed installer..."
+if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+    announce "Checking the signed install plan..."
+else
+    announce "Installing ZeroDeck ${TAG}..."
+fi
 if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; then
     "$helper" install --keys "$keys" "${args[@]}" </dev/tty
 else

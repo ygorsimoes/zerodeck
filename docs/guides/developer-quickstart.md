@@ -5,10 +5,9 @@
 ## Prerequisites
 
 - Linux on Steam Deck (SteamOS), Arch/Debian, or the pinned dev container.
-- Either Docker (the script builds the pinned `tools/blood/Dockerfile` image) or Blood `0.0.22`
-  on `PATH` for `--native`.
-- `curl` or `wget` (for the `/healthz` check), `python3`, and `git` (Blood fetches its pinned
-  packages from GitHub on the first run).
+- Either Docker (the script builds `tools/blood/Dockerfile` if needed) or Blood `0.0.22` on `PATH`
+  for `--native`.
+- `curl` or `wget` (for `/healthz`), `python3`, and `git` (Blood fetches pinned packages once).
 
 ## Run it
 
@@ -18,20 +17,14 @@ cd zerodeck
 ./scripts/dev-run.sh
 ```
 
-The script detects the environment (SteamOS, another distro, or a container), uses host Blood
-when present or the pinned Docker image otherwise, builds `daemon.main` and `zerodeck_cli.main`,
-and starts `zerodeckd` in the foreground:
+The script detects the environment (SteamOS, another distro, or a container), uses host Blood or
+the pinned Docker image, builds `daemon.main` and `zerodeck_cli.main`, and runs `zerodeckd` in the
+foreground on `http://127.0.0.1:1337` (`/healthz` is polled before the ready line):
 
-- URL: `http://127.0.0.1:1337` (`/healthz` is polled before the ready line)
-- Dev home: `./.dev-home` (plugins, settings, data, logs, and `bin/zerodeckd`, `bin/zerodeck`)
-- Flags: `--home DIR`, `--root DIR`, `--port N`, `--build-only`, `--check`, `--docker`, `--native`
+- Dev home: `./.dev-home` (plugins, settings, data, logs, `bin/zerodeckd`, `bin/zerodeck`).
+- Flags: `--home DIR`, `--root DIR`, `--port N`, `--build-only`, `--check`, `--docker`, `--native`.
 - No root is needed; press `Ctrl-C` to stop the daemon.
-
-If the port is busy or you want a disposable home:
-
-```bash
-./scripts/dev-run.sh --home /tmp/zd-dev --port 1338
-```
+- Port busy? `./scripts/dev-run.sh --home /tmp/zd-dev --port 1338`.
 
 ## Tests and checks
 
@@ -39,8 +32,7 @@ If the port is busy or you want a disposable home:
 ./scripts/dev-run.sh --check   # blood check + blood test --engine native
 ```
 
-`--check` uses the same toolchain selection as the run command and exits without starting the
-daemon.
+`--check` uses the same toolchain selection and exits without starting the daemon.
 
 ## Install on a Steam Deck
 
@@ -51,8 +43,16 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/insta
 zerodeck doctor
 ```
 
-Preview the signed plan without changing the host by adding `--dry-run` after `bash -s --`.
-Uninstall with the published entry point (plugins, settings and data are preserved):
+Preview the signed plan without changing the host:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
+  | bash -s -- --dry-run
+```
+
+`./scripts/install.sh --help` shows the options from a checkout; release packaging fills in the tag,
+helper digest and signing keys. Uninstall with `uninstall.sh` or `zerodeck uninstall` (plugins,
+settings and data are preserved):
 
 ```bash
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
@@ -60,10 +60,10 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/unins
 
 ## Troubleshooting
 
-- **No Docker and no Blood:** install Blood `0.0.22` or Docker with the daemon running, or pass
-  `--docker` / `--native` explicitly. The first Docker run builds `zerodeck-blood-dev:0.0.22`.
-- **No internet:** the first `blood` invocation fetches the lockfile packages from GitHub. Reuse
-  the cache in `~/.cache/blood` (or `.dev-home/blood-cache`) from an online run.
+- **No Docker and no Blood:** install Blood `0.0.22` or Docker, or pass `--docker` / `--native`.
+  The first Docker run builds `zerodeck-blood-dev:0.0.22`.
+- **No internet:** the first run fetches lockfile packages from GitHub; reuse `~/.cache/blood` or
+  `.dev-home/blood-cache` from an online run.
 - **Port 1337 already in use:** stop Decky Loader or another `zerodeckd`, or pass `--port 1338`.
-- **CEF not found:** `dev-run.sh` only starts the daemon. QAM/CEF features need Steam running with
-  remote debugging enabled; the daemon and its HTTP/WebSocket endpoints work without it.
+- **CEF not found:** `dev-run.sh` only starts the daemon; QAM/CEF features need Steam running with
+  remote debugging enabled. HTTP/WebSocket endpoints work without it.

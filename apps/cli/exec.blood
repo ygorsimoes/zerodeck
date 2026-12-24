@@ -413,10 +413,14 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
         },
         .LogsInstall { logs_dir } => read_latest_install_report(logs_dir),
         .Dashboard { stdin_tty, stdout_tty } => {
+            let flags: GlobalFlags = cmd.flags()
+            if flags.json && !flags.json_before {
+                return execute_command(.Status { flags }, paths, env)
+            }
             if !stdin_tty || !stdout_tty {
                 return failure(NOT_A_TERMINAL_MESSAGE)
             }
-            failure("dashboard interactive terminal UI is not implemented in the Blood CLI yet")
+            failure("dashboard interactive UI runs through the public zerodeck entry point")
         }
         .ResetCef { ready_url: _, quiet: _ } => failure(
             "reset-cef requires daemon HTTP access, which is not enabled for the Blood CLI yet",

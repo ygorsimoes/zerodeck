@@ -193,7 +193,8 @@ prompt.
 | `q` / `Ctrl-C` | Quit the dashboard. |
 
 `NO_COLOR=1` (or `zerodeck --no-color dashboard`) uses a monochrome fallback with reversed, bold
-and dim attributes instead of colors. `--json` is not supported by the dashboard.
+and dim attributes instead of colors. `zerodeck dashboard --json` prints the controller status
+snapshot as JSON; placing global `--json` before the subcommand is rejected.
 
 ### QAM mode
 

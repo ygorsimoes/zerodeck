@@ -68,11 +68,17 @@ fn validate_command(cmd: Command) -> Result<(), CliError> {
         _ => {}
     }
     if flags.json && !supports_json(cmd) {
-        return .Err(CliError.new(
-            .UnsupportedFlag,
-            "--json is not supported by this command",
-            .Error,
-        ))
+        let allowed_after = match cmd {
+            .Dashboard { flags: f } => !f.json_before,
+            _ => false,
+        }
+        if !allowed_after {
+            return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--json is not supported by this command",
+                .Error,
+            ))
+        }
     }
     if flags.check && !supports_check(cmd) {
         match cmd {
@@ -181,6 +187,9 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
                 "--json" => {
                     reject_bool_value("--json", inline)?
                     flags.json = true
+                    if sub_name is .None {
+                        flags.json_before = true
+                    }
                     continue
                 }
                 "--quiet" => {

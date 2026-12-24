@@ -1,0 +1,378 @@
+/// Interactive `zerodeckctl dashboard` / `tui` adapter (controller-local facts).
+namespace controller
+
+const DASH_ALT_ENTER: str = "\x1b[?1049h\x1b[?25l"
+const DASH_ALT_LEAVE: str = "\x1b[?25h\x1b[?1049l\x1b[0m"
+const DASH_HOME: str = "\x1b[H"
+
+fn dash_write(s: str) -> Result<(), str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s.clone())
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err("cannot write dashboard: ${err}"),
+    }
+}
+
+fn dash_write_ignore(s: str) needs { std.sys.Stdio } {
+    let _ = dash_write(s)
+}
+
+fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(1i32)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Some(ws) => {
+            let cols: u64 = if ws.cols >= 20u16 { ws.cols.to_u64() } else { 80u64 }
+            let rows: u64 = if ws.rows >= 6u16 { ws.rows.to_u64() } else { 24u64 }
+            (cols, rows)
+        }
+        .None => (80u64, 24u64),
+    }
+}
+
+fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let res: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        .Ok(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(mode) => .Ok(mode),
+        .Err(err) => .Err("cannot enable raw mode: ${err}"),
+    }
+}
+
+fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Tty.restore(fd, mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    let _ = res
+    let _ = std.os.into_raw(move fd)
+}
+
+fn dash_euid() -> u32 {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => 1000u32,
+    }
+}
+
+fn dash_ctx(cli: Cli) -> terminal.CommandContext {
+    terminal.CommandContext {
+        controller: cli.controller.clone(),
+        root: cli.root.clone(),
+        euid: dash_euid(),
+        no_color: cli.no_color,
+    }
+}
+
+fn dash_theme(cli: Cli) -> terminal.Theme needs { std.sys.Env } {
+    let env_no_color: bool = match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.len > 0u64,
+        .None => false,
+    }
+    if cli.no_color || env_no_color {
+        terminal.Theme.monochrome()
+    } else {
+        terminal.Theme.color()
+    }
+}
+
+fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.sys.Fs, std.sys.Clock } {
+    let text = match read_state(cli.root.clone()) {
+        .Ok(.Some(state)) => {
+            let status = build_controller_status(cli.root.clone(), state)
+            controller_status_text(status)
+        }
+        .Ok(.None) => public_status_cli_text(cli.root.clone(), true),
+        .Err(_) => public_status_cli_text(cli.root.clone(), true),
+    }
+    match terminal.parse_status(text) {
+        .Ok(status) => .Ready(status),
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn dash_load_doctor(cli: Cli) -> terminal.Load<terminal.DoctorView>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let plugin_root: str = match cli.plugin_root.clone() {
+        .Some(v) => v,
+        .None => dash_env_nonempty("PRIVILEGED_PATH") ?? DEFAULT_HOMEBREW.clone(),
+    }
+    let steam_home: str = match cli.steam_home.clone() {
+        .Some(v) => v,
+        .None => dash_env_nonempty("DECKY_USER_HOME") ?? DEFAULT_USER_HOME.clone(),
+    }
+    let options = DoctorOptions {
+        root: cli.root.clone(),
+        systemd_dir: cli.systemd_dir.clone(),
+        plugins_dir: host.path_join(plugin_root, "plugins"),
+        steam_home,
+        systemctl: cli.systemctl.clone(),
+    }
+    let report = run_doctor(options)
+    match terminal.parse_doctor(report.render_json()) {
+        .Ok(doctor) => .Ready(doctor),
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let _ = cli
+    let out = op_logs(false, 200u16, false)
+    if out.exit_code != 0u8 {
+        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "logs failed".clone() }
+        return .Failed(detail)
+    }
+    .Ready(out.stdout)
+}
+
+fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let out = op_qam(cli.root.clone(), "status".clone(), true)
+    if out.exit_code != 0u8 {
+        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "qam status failed".clone() }
+        return .Failed(detail)
+    }
+    if out.stdout.trim().len == 0u64 {
+        return .Failed("qam status returned no JSON".clone())
+    }
+    match terminal.parse_qam(out.stdout) {
+        .Ok(qam) => .Ready(qam),
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_action_cli(cli: Cli, action: terminal.Action) -> Cli {
+    let next = cli.clone()
+    next.json = false
+    next.check = false
+    next.apply = false
+    next.start = false
+    next.check_only = false
+    next.read_only = false
+    next.positionals = Vec.new<str>()
+    match action {
+        .UpdateCheck => {
+            next.subcommand = "update".clone()
+            next.check_only = true
+            next.read_only = true
+        }
+        .Upgrade => {
+            next.subcommand = "update".clone()
+            next.apply = true
+            next.start = true
+        }
+        .SwitchStable => {
+            next.subcommand = "switch".clone()
+            next.positionals.push("stable".clone())
+            next.start = true
+        }
+        .SwitchBeta => {
+            next.subcommand = "switch".clone()
+            next.positionals.push("beta".clone())
+            next.start = true
+        }
+        .SwitchBack => {
+            next.subcommand = "switch".clone()
+            next.positionals.push("back".clone())
+            next.start = true
+        }
+        .Rollback => next.subcommand = "rollback".clone(),
+        .QamOff => {
+            next.subcommand = "qam".clone()
+            next.positionals.push("off".clone())
+        }
+        .QamAuto => {
+            next.subcommand = "qam".clone()
+            next.positionals.push("auto".clone())
+        }
+        .QamOn => {
+            next.subcommand = "qam".clone()
+            next.positionals.push("on".clone())
+        }
+    }
+    next
+}
+
+fn dash_apply_loads(
+    mut machine: terminal.Machine,
+    cli: Cli,
+    reload: terminal.ReloadTargets,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if reload.status {
+        let load = dash_load_status(cli.clone())
+        let generation = machine.status_generation()
+        let _ = machine.apply_update(.Status { generation, load })
+    }
+    if reload.doctor {
+        let load = dash_load_doctor(cli.clone())
+        let generation = machine.status_generation()
+        let _ = machine.apply_update(.Doctor { generation, load })
+    }
+    if reload.logs {
+        let load = dash_load_logs(cli.clone())
+        let generation = machine.logs_generation()
+        let _ = machine.apply_update(.Logs { generation, load })
+    }
+}
+
+fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+    dash_restore_raw(mode)
+    dash_write_ignore(DASH_ALT_LEAVE)
+}
+
+fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio } {
+    match dash_enter_raw() {
+        .Ok(mode) => {
+            dash_write_ignore(DASH_HOME)
+            dash_write_ignore(DASH_ALT_ENTER)
+            .Some(mode)
+        }
+        .Err(_) => .None,
+    }
+}
+
+fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { std.sys.Stdio } {
+    let frame = terminal.render_ansi(machine.clone(), ctx)
+    dash_write_ignore(DASH_HOME)
+    dash_write_ignore(frame)
+}
+
+/// Runs the interactive controller dashboard. Only reached from `main` on a real terminal.
+pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock
+} {
+    let ctx = dash_ctx(cli.clone())
+    let (cols, rows) = dash_size()
+    let machine = terminal.Machine.with_theme_size(dash_theme(cli.clone()), cols, rows)
+    let saved_mode: std.sys.TtyMode = match dash_enter_raw() {
+        .Ok(mode) => mode,
+        .Err(err) => return op_from_result(.Err(op_fail(err))),
+    }
+    match dash_write(DASH_ALT_ENTER) {
+        .Ok(()) => {}
+        .Err(err) => {
+            dash_restore_raw(saved_mode)
+            return op_from_result(.Err(op_fail(err)))
+        }
+    }
+    dash_draw(machine, ctx.clone())
+    let start = machine.start_effects()
+    dash_apply_loads(mut machine, cli.clone(), start.reload)
+    dash_draw(machine, ctx)
+    let decoder = terminal.KeyDecoder.new()
+    let active_mode = saved_mode
+    let quit = false
+    while !quit {
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n: u64 = match read_res {
+            .Ok(count) => count,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let keys = decoder.feed(buf.view_of())
+        for key in keys {
+            let effect = machine.handle_event(.Key(key))
+            if effect.quit {
+                quit = true
+                break
+            }
+            if effect.reload.status || effect.reload.doctor || effect.reload.logs {
+                dash_apply_loads(mut machine, cli.clone(), effect.reload)
+            }
+            if effect.load_qam {
+                dash_suspend(active_mode)
+                let load = dash_load_qam(cli.clone())
+                let _ = machine.apply_update(.Qam { load })
+                match dash_resume() {
+                    .Some(new_mode) => active_mode = new_mode,
+                    .None => {
+                        quit = true
+                        break
+                    }
+                }
+            }
+            match effect.action {
+                .Some(action) => {
+                    dash_suspend(active_mode)
+                    let action_cli = dash_action_cli(cli.clone(), action)
+                    let result = main_dispatch(action_cli)
+                    if result.exit_code == 0u8 {
+                        machine.set_message("Action completed.")
+                    } else {
+                        let detail: str = if result.stderr.trim().len > 0u64 {
+                            result.stderr.trim().clone()
+                        } else if result.stdout.trim().len > 0u64 {
+                            result.stdout.trim().clone()
+                        } else {
+                            "controller action failed".clone()
+                        }
+                        machine.set_error("Action failed: ${detail}")
+                    }
+                    if action is .QamOff | .QamAuto | .QamOn {
+                        machine.set_qam(.NeedsAuthorization)
+                    }
+                    match dash_resume() {
+                        .Some(new_mode) => active_mode = new_mode,
+                        .None => {
+                            quit = true
+                            break
+                        }
+                    }
+                    let refresh = machine.refresh_effects()
+                    dash_apply_loads(mut machine, cli.clone(), refresh.reload)
+                }
+                .None => {}
+            }
+            if machine.should_quit() {
+                quit = true
+                break
+            }
+            dash_draw(machine, ctx.clone())
+        }
+        if quit || machine.should_quit() {
+            break
+        }
+        let (new_cols, new_rows) = dash_size()
+        if new_cols != machine.width() || new_rows != machine.height() {
+            let resize = machine.handle_event(.Resize { width: new_cols, height: new_rows })
+            if resize.redraw {
+                dash_draw(machine, ctx.clone())
+            }
+        }
+    }
+    dash_restore_raw(active_mode)
+    dash_write_ignore(DASH_ALT_LEAVE)
+    op_ok("".clone())
+}

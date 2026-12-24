@@ -58,7 +58,7 @@ fn read_version() -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Tty } {
     let args = std.os.args()
     let env = read_env_defaults()
     match parse_with_env(args.view_of(), env) {
@@ -77,7 +77,24 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } 
         .Ok(cmd) => {
             let paths: TargetPaths = load_target_paths()
             let env: TargetEnv = load_target_env(paths)
-            let outcome: ExecOutcome = execute_command(cmd, paths, env)
+            let outcome: ExecOutcome = match cmd {
+                .Dashboard { flags: flags_view } => {
+                    let flags = flags_view.clone()
+                    if flags.json {
+                        execute_command(.Status { flags }, paths, env)
+                    } else if !env.stdin_tty || !env.stdout_tty {
+                        ExecOutcome {
+                            exit_code: 1u8,
+                            stdout: "".clone(),
+                            stderr: "".clone(),
+                            error_message: .Some(NOT_A_TERMINAL_MESSAGE.clone()),
+                        }
+                    } else {
+                        run_dashboard_command(flags, env)
+                    }
+                }
+                _ => execute_command(cmd, paths, env),
+            }
             emit_outcome(outcome)
         }
         .Err(err) => {

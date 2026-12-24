@@ -1,0 +1,11 @@
+/// Pure outbound HTTP/SSRF policy, address classification, DNS pinning, redirect hop evaluation,
+/// and proxy header filtering rules.
+///
+/// Zero capabilities (`caps: []`), zero dependencies: reusable across `gateway_fetch`,
+/// `platform/network`, `runtime/plugins`, and `lifecycle/selection`.
+Package {
+    name: "network_policy"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+}

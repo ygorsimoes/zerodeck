@@ -1,0 +1,801 @@
+/// Pinned multi-hop streaming HTTP/1.1 client for `/fetch`.
+///
+/// Enforces `network_policy` on every hop:
+/// - resolves hostnames through injected `HostResolver`
+/// - validates and pins the target via `network_policy.validate_and_pin`
+/// - connects strictly to approved pinned IP addresses (both IPv4 and IPv6) via `std.sys.Net`
+/// - preserves the original hostname in the `Host` header (and `sni_name` for future TLS)
+/// - follows at most `max_redirects` (default 5) with method/body rewriting and cross-origin
+///   credential stripping via `network_policy.evaluate_hop`
+/// - streams response body chunks with bounded per-chunk buffer and per-chunk idle timeout
+///
+/// Cleartext `http://` only for now: `https://` returns `FetchError.TlsNotAvailable`
+/// (`TODO(tls_native)`) AFTER policy validation so SSRF blocks still return `403`.
+/// Strictly limited to `Net`, `Poll`, and `Clock`: zero `Fs`, `Process`, or unaudited TLS use.
+namespace gateway_fetch
+
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 30_000u64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
+pub const DEFAULT_STREAM_CHUNK_BYTES: u64 = 16_384u64
+pub const DEFAULT_MAX_REPLY_HEAD_BYTES: u64 = 65_536u64
+priv const MAX_INTERIM_RESPONSES: u64 = 8u64
+priv const UPSTREAM_POLL_TOKEN: u64 = 1u64
+
+/// Configuration for the `/fetch` proxy and pinned upstream client.
+pub struct FetchConfig {
+    pub policy: network_policy.OutboundPolicy,
+    pub max_request_body_bytes: u64,
+    pub max_redirects: u64,
+    pub connect_timeout_ms: u64,
+    pub header_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub stream_chunk_bytes: u64,
+    pub auth_token: str,
+    pub enforce_auth: bool,
+}
+
+/// Default production `/fetch` configuration (`16 MiB` request body, `5` redirects,
+/// production plugin SSRF policy).
+pub fn FetchConfig.default() -> FetchConfig {
+    FetchConfig {
+        policy: network_policy.OutboundPolicy.plugin(),
+        max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
+        max_redirects: network_policy.DEFAULT_MAX_REDIRECTS,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        header_timeout_ms: DEFAULT_HEADER_TIMEOUT_MS,
+        idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+        stream_chunk_bytes: DEFAULT_STREAM_CHUNK_BYTES,
+        auth_token: "",
+        enforce_auth: false,
+    }
+}
+
+/// Typed failure returned by `open_upstream_pinned` and `UpstreamStream.read_chunk`.
+pub enum FetchError {
+    Policy { error: network_policy.PolicyError },
+    /// Outbound HTTPS requested after passing policy validation.
+    /// `TODO(tls_native)`: wire native mbedTLS/OpenSSL provider when available.
+    TlsNotAvailable { host: str, port: u16 },
+    Timeout { phase: str },
+    Upstream { detail: str },
+}
+
+/// Maps a `FetchError` to the HTTP response status code returned by `/fetch`.
+pub fn fetch_error_status(err: FetchError) -> u16 {
+    match err {
+        .Policy { error } => network_policy.policy_error_status(error),
+        .TlsNotAvailable { .. } => 501u16,
+        .Timeout { .. } => 504u16,
+        .Upstream { .. } => 502u16,
+    }
+}
+
+/// Maps a `FetchError` to a human-readable message safe for HTTP error bodies.
+pub fn fetch_error_message(err: FetchError) -> str {
+    match err {
+        .Policy { error } => network_policy.policy_error_message(error),
+        .TlsNotAvailable { .. } => "TODO(tls_native): outbound HTTPS is not yet implemented",
+        .Timeout { phase } => {
+            let s = std.text.with_capacity(phase.len() + 32u64)
+            s.push("upstream request timed out during ")
+            s.push(phase)
+            s
+        }
+        .Upstream { detail } => detail.clone(),
+    }
+}
+
+/// Converts a `network_policy.HttpMethod` to `http.Method`.
+pub fn to_http_method(m: network_policy.HttpMethod) -> http.Method {
+    match m {
+        .Get => .Get,
+        .Head => .Head,
+        .Post => .Post,
+        .Put => .Put,
+        .Delete => .Delete,
+        .Patch => .Patch,
+        .Options => .Options,
+    }
+}
+
+/// Converts an `http.Method` to `network_policy.HttpMethod` (rejects CONNECT/TRACE/QUERY).
+pub fn to_policy_method(m: http.Method) -> Option<network_policy.HttpMethod> {
+    match m {
+        .Get => .Some(.Get),
+        .Head => .Some(.Head),
+        .Post => .Some(.Post),
+        .Put => .Some(.Put),
+        .Delete => .Some(.Delete),
+        .Patch => .Some(.Patch),
+        .Options => .Some(.Options),
+        _ => .None,
+    }
+}
+
+/// Converts a validated `network_policy.Url` to `http.Url`.
+priv fn to_http_url(url: network_policy.Url) -> http.Url {
+    let scheme: http.Scheme = match url.scheme {
+        .Http => .Http,
+        .Https => .Https,
+    }
+    http.Url {
+        scheme,
+        host: url.host.clone(),
+        port: url.port,
+        target: url.path_and_query.clone(),
+    }
+}
+
+/// Converts a pinned `network_policy.IpAddr` and port to `std.sys.SocketAddr` (IPv4 or IPv6).
+pub fn to_socket_addr(ip: network_policy.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4 { a, b, c, d } => {
+            let word = (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: word }, port)
+        }
+        .V6 { s0, s1, s2, s3, s4, s5, s6, s7 } => {
+            let hi = (s0.to_u64() << 48u64) | (s1.to_u64() << 32u64) | (s2.to_u64() << 16u64) | s3.to_u64()
+            let lo = (s4.to_u64() << 48u64) | (s5.to_u64() << 32u64) | (s6.to_u64() << 16u64) | s7.to_u64()
+            std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi, lo }, port)
+        }
+    }
+}
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn ms_to_timespec(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0u64 {
+        return .None
+    }
+    let sec = (ms / 1000u64).to_i64()
+    let nsec = ((ms % 1000u64) * 1_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+priv fn has_crlf_or_ctl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 && b != 9u8 {
+            return true
+        }
+        if b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Serializes `headers` into CRLF-terminated lines for `http.format_request_head`.
+/// Drops any `Host`, `Connection`, `Content-Length`, or `Transfer-Encoding` entries because
+/// `http.format_request_head` emits the authoritative values for the current hop.
+pub fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
+    let out = std.text.with_capacity(256u64)
+    for h in headers {
+        if has_crlf_or_ctl(h.name) || has_crlf_or_ctl(h.value) {
+            continue
+        }
+        if h.name.is_empty() {
+            continue
+        }
+        if network_policy.is_hop_by_hop_header(h.name)
+            || network_policy.find_header([network_policy.HeaderPair { name: h.name.clone(), value: "" }], "host") is .Some(_)
+            || network_policy.find_header([network_policy.HeaderPair { name: h.name.clone(), value: "" }], "content-length") is .Some(_)
+        {
+            continue
+        }
+        out.push(h.name)
+        out.push(": ")
+        out.push(h.value)
+        out.push("\r\n")
+    }
+    out
+}
+
+/// Parses raw CRLF-terminated `Name: value\r\n` header lines into `HeaderPair` entries.
+pub fn parse_header_lines(raw: str) -> Vec<network_policy.HeaderPair> {
+    let out = Vec.new<network_policy.HeaderPair>()
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end = n
+        for i in pos..n {
+            if raw.byte(i) == 10u8 {
+                line_end = i
+                break
+            }
+        }
+        let content_end = if line_end > pos && raw.byte(line_end - 1u64) == 13u8 {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        if content_end > pos {
+            let line = raw[pos..content_end]
+            if find_opt(line, ":") is .Some(colon) {
+                let name = line[0u64..colon].trim()
+                let value = line[(colon + 1u64)..line.len()].trim()
+                if !name.is_empty() {
+                    out.push(network_policy.HeaderPair {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                }
+            }
+        }
+        pos = line_end + 1u64
+    }
+    out
+}
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == 0u64 {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        .Some(0u64)
+    } else {
+        .Some(deadline_ns - now)
+    }
+}
+
+priv fn deadline_from_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0u64 {
+        0u64
+    } else {
+        std.sys.Clock.now() + ms * 1_000_000u64
+    }
+}
+
+priv fn wait_fd_ready(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    flag: std.sys.InterestFlag,
+    deadline_ns: u64,
+    phase: str,
+) needs { std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    let rem = remaining_ns(deadline_ns)
+    if rem is .Some(0u64) {
+        fail FetchError.Timeout { phase: phase.clone() }
+    }
+    let interest = std.sys.Interest.of(flag)
+    let raw_fd = fd.borrow().raw_fd()
+    let tok = std.sys.Token { raw: UPSTREAM_POLL_TOKEN }
+    let mod_res = try std.sys.Poll.modify(mut poller, raw_fd, tok, interest)
+    if mod_res is .Err(err) {
+        fail FetchError.Upstream { detail: "poll modify failed: ${err.path}" }
+    }
+    let n = try {
+        std.sys.Poll.wait(mut poller, mut events, rem)?
+    } catch {
+        err => {
+            if is_retryable_io(err) {
+                return
+            }
+            fail FetchError.Upstream { detail: "poll wait failed" }
+        }
+    }
+    if n == 0u64 {
+        fail FetchError.Timeout { phase: phase.clone() }
+    }
+}
+
+priv fn write_all_with_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    data: [u8],
+    deadline_ns: u64,
+    phase: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")?)
+        } catch {
+            err => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Writable, deadline_ns, phase)?
+                    .None
+                } else {
+                    fail FetchError.Upstream { detail: "socket write failed" }
+                }
+            }
+        }
+        if step is .Some(n) {
+            if n == 0u64 {
+                fail FetchError.Upstream { detail: "peer closed connection during write" }
+            }
+            off = off + n
+        }
+    }
+}
+
+priv fn read_some_with_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    phase: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    let scratch = std.bytes.Bytes.with_capacity(max_bytes)
+    loop {
+        scratch.clear()
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut scratch, max_bytes)?)
+        } catch {
+            err => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Readable, deadline_ns, phase)?
+                    .None
+                } else {
+                    fail FetchError.Upstream { detail: "socket read failed" }
+                }
+            }
+        }
+        if step is .Some(n) {
+            if n > 0u64 {
+                out.push_bytes(scratch.view_of())
+            }
+            return n
+        }
+    }
+}
+
+priv fn find_double_crlf(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let lim = data.len() - 3u64
+    for i in 0u64..lim {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn open_pinned_socket(
+    pin: network_policy.PinnedTarget,
+    connect_timeout_ms: u64,
+) -> std.os.Fd needs { std.sys.Net } fails { FetchError } {
+    let timeout = ms_to_timespec(connect_timeout_ms)
+    let last_detail: str = "no approved addresses"
+    for addr in pin.addrs {
+        // Defense in depth: re-verify candidate belongs strictly to the pinned target.
+        if !network_policy.is_addr_pinned(pin, addr, pin.port) {
+            continue
+        }
+        let sock_addr = to_socket_addr(addr, pin.port)
+        let res = try std.sys.Net.connect(sock_addr, timeout)
+        match move res {
+            .Ok(fd) => {
+                let nb = try std.sys.Net.set_nonblocking(fd, true)
+                if nb is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail FetchError.Upstream { detail: "failed to set upstream socket non-blocking" }
+                }
+                return move fd
+            }
+            .Err(err) => {
+                if err.kind is .TimedOut {
+                    fail FetchError.Timeout { phase: "connect" }
+                }
+                last_detail = "connect to pinned address failed"
+            }
+        }
+    }
+    fail FetchError.Upstream { detail: last_detail }
+}
+
+/// Linear handle to an open, pinned, streaming HTTP/1.1 upstream response.
+///
+/// Must be consumed via `UpstreamStream.close(move s)`. Reads never buffer the full body.
+pub linear struct UpstreamStream {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    pub status: u16,
+    pub minor: u8,
+    pub headers: Vec<network_policy.HeaderPair>,
+    pub framing: http.BodyFraming,
+    priv chunked: http.ChunkedDecoder,
+    priv remaining: u64,
+    priv leftover: std.bytes.Bytes,
+    priv leftover_pos: u64,
+    priv wire_buf: std.bytes.Bytes,
+    priv idle_timeout_ms: u64,
+    priv stream_chunk_bytes: u64,
+    priv finished: bool,
+}
+
+/// Closes the underlying socket and poller of `s`.
+pub fn UpstreamStream.close(move s: UpstreamStream) needs { std.sys.Net, std.sys.Poll } {
+    let UpstreamStream {
+        fd,
+        poller,
+        events: _,
+        status: _,
+        minor: _,
+        headers: _,
+        framing: _,
+        chunked: _,
+        remaining: _,
+        leftover: _,
+        leftover_pos: _,
+        wire_buf: _,
+        idle_timeout_ms: _,
+        stream_chunk_bytes: _,
+        finished: _,
+    } = move s
+    let raw_fd = fd.borrow().raw_fd()
+    let _ = try std.sys.Poll.deregister(mut poller, raw_fd)
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// True when `s`'s response carries a body to stream (i.e. framing is not `Empty`).
+pub fn UpstreamStream.has_body(s: UpstreamStream) -> bool {
+    !(s.framing is .Empty)
+}
+
+priv fn take_leftover_upto(mut s: UpstreamStream, max_bytes: u64, mut out: std.bytes.Bytes) -> u64 {
+    let avail = if s.leftover_pos >= s.leftover.len() { 0u64 } else { s.leftover.len() - s.leftover_pos }
+    if avail == 0u64 || max_bytes == 0u64 {
+        return 0u64
+    }
+    let take = if avail < max_bytes { avail } else { max_bytes }
+    out.push_bytes(s.leftover.view_range(s.leftover_pos, s.leftover_pos + take))
+    s.leftover_pos = s.leftover_pos + take
+    if s.leftover_pos >= s.leftover.len() {
+        s.leftover.clear()
+        s.leftover_pos = 0u64
+    }
+    take
+}
+
+/// Pulls the next decoded response-body chunk (up to `stream_chunk_bytes`), or `None` at clean EOF.
+///
+/// Enforces `idle_timeout_ms` on every socket read. Never buffers the full upstream response.
+pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FetchError }
+{
+    if s.finished {
+        return .None
+    }
+    let chunk_cap = if s.stream_chunk_bytes == 0u64 { DEFAULT_STREAM_CHUNK_BYTES } else { s.stream_chunk_bytes }
+    match s.framing {
+        .Empty => {
+            s.finished = true
+            .None
+        }
+        .Sized { .. } => {
+            if s.remaining == 0u64 {
+                s.finished = true
+                return .None
+            }
+            let want = if s.remaining < chunk_cap { s.remaining } else { chunk_cap }
+            let out = std.bytes.Bytes.with_capacity(want)
+            let got = take_leftover_upto(mut s, want, mut out)
+            if got == 0u64 {
+                let dl = deadline_from_ms(s.idle_timeout_ms)
+                got = read_some_with_deadline(s.fd, mut s.poller, mut s.events, mut out, want, dl, "body read")?
+                if got == 0u64 {
+                    fail FetchError.Upstream { detail: "upstream truncated Content-Length body" }
+                }
+            }
+            s.remaining = s.remaining - got
+            if s.remaining == 0u64 {
+                s.finished = true
+            }
+            .Some(out.into_vec())
+        }
+        .UntilClose => {
+            let out = std.bytes.Bytes.with_capacity(chunk_cap)
+            let got = take_leftover_upto(mut s, chunk_cap, mut out)
+            if got == 0u64 {
+                let dl = deadline_from_ms(s.idle_timeout_ms)
+                got = read_some_with_deadline(s.fd, mut s.poller, mut s.events, mut out, chunk_cap, dl, "body read")?
+                if got == 0u64 {
+                    s.finished = true
+                    return .None
+                }
+            }
+            .Some(out.into_vec())
+        }
+        .Chunked => {
+            // Move any leftover bytes from the head read into wire_buf once.
+            if s.leftover_pos < s.leftover.len() {
+                s.wire_buf.push_bytes(s.leftover.view_range(s.leftover_pos, s.leftover.len()))
+                s.leftover.clear()
+                s.leftover_pos = 0u64
+            }
+            loop {
+                if s.wire_buf.len() > 0u64 {
+                    let decoded = std.bytes.Bytes.new()
+                    let consumed = try {
+                        s.chunked.feed(s.wire_buf.view_of(), mut decoded)?
+                    } catch {
+                        http.BadReply { .. } => fail FetchError.Upstream { detail: "malformed chunked upstream response" },
+                    }
+                    if consumed > 0u64 {
+                        s.wire_buf.consume(consumed)
+                    }
+                    if s.chunked.is_done() {
+                        s.finished = true
+                        if decoded.len() > 0u64 {
+                            return .Some(decoded.into_vec())
+                        }
+                        return .None
+                    }
+                    if decoded.len() > 0u64 {
+                        return .Some(decoded.into_vec())
+                    }
+                }
+                let dl = deadline_from_ms(s.idle_timeout_ms)
+                let got = read_some_with_deadline(s.fd, mut s.poller, mut s.events, mut s.wire_buf, chunk_cap, dl, "body read")?
+                if got == 0u64 {
+                    if !s.chunked.is_done() {
+                        fail FetchError.Upstream { detail: "upstream truncated chunked body" }
+                    }
+                    s.finished = true
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn close_pair(move fd: std.os.Fd, move poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let raw_fd = fd.borrow().raw_fd()
+    let _ = try std.sys.Poll.deregister(mut poller, raw_fd)
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Validates, pins, connects, and follows up to `cfg.max_redirects` redirects, returning an open
+/// streaming `UpstreamStream` positioned at the first byte of the final response body.
+pub fn open_upstream_pinned(
+    cfg: FetchConfig,
+    init_method: network_policy.HttpMethod,
+    raw_url: str,
+    raw_headers: Vec<network_policy.HeaderPair>,
+    req_body: Vec<u8>,
+) -> UpstreamStream
+    needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FetchError }
+{
+    let method = init_method
+    let policy = cfg.policy.clone().with_max_redirects(cfg.max_redirects)
+    let current = match network_policy.validate_url(policy, raw_url) {
+        .Ok(u) => u,
+        .Err(error) => fail FetchError.Policy { error },
+    }
+    let headers = network_policy.build_upstream_headers(raw_headers)
+    let body = req_body.clone()
+    let max_hops = cfg.max_redirects
+
+    let hop: u64 = 0u64
+    while hop <= max_hops {
+        // Re-validate current hop URL before resolving or dialing.
+        if network_policy.validate_parsed_url(policy, current) is .Err(error) {
+            fail FetchError.Policy { error }
+        }
+        // TODO(tls_native): route `Scheme.Https` through native mbedTLS/OpenSSL provider using
+        // `pin.sni_name` for SNI and certificate verification. Refused AFTER policy checks so
+        // SSRF blocks against `https://127.0.0.1` or `https://169.254.169.254` still return 403.
+        if current.scheme == .Https {
+            fail FetchError.TlsNotAvailable {
+                host: current.host.clone(),
+                port: current.port,
+            }
+        }
+
+        let resolved_addrs = try {
+            HostResolver.resolve(current.host)?
+        } catch {
+            err => fail FetchError.Upstream { detail: "DNS resolution failed for ${err.host}: ${err.detail}" },
+        }
+        let pin = match network_policy.validate_and_pin(
+            policy,
+            current,
+            network_policy.HostResolved {
+                name: current.host.clone(),
+                addrs: resolved_addrs,
+            },
+        ) {
+            .Ok(p) => p,
+            .Err(error) => fail FetchError.Policy { error },
+        }
+
+        let fd = open_pinned_socket(pin, cfg.connect_timeout_ms)?
+        let poller = match (try std.sys.Poll.open()) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                fail FetchError.Upstream { detail: "failed to open poller for upstream socket" }
+            }
+        }
+        let raw_fd = fd.borrow().raw_fd()
+        let reg_res = try std.sys.Poll.register(
+            mut poller,
+            raw_fd,
+            std.sys.Token { raw: UPSTREAM_POLL_TOKEN },
+            std.sys.Interest.of(.Writable),
+        )
+        if reg_res is .Err(_) {
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            fail FetchError.Upstream { detail: "failed to register upstream socket on poller" }
+        }
+        let events = Vec.new<std.sys.PollEvent>()
+        let hdr_deadline = deadline_from_ms(cfg.header_timeout_ms)
+
+        let extra_headers = format_header_lines(headers)
+        let req_head = match (try http.format_request_head(
+            to_http_method(method),
+            to_http_url(current),
+            "*/*",
+            extra_headers,
+            body.len(),
+            false,
+        )) {
+            .Ok(h) => h,
+            .Err(_) => {
+                close_pair(move fd, move poller)
+                fail FetchError.Policy { error: .InvalidUrl { detail: "invalid HTTP request head" } }
+            }
+        }
+
+        let w_err: Option<FetchError> = try {
+            write_all_with_deadline(fd, mut poller, mut events, req_head, hdr_deadline, "request send")?
+            if body.len() > 0u64 {
+                write_all_with_deadline(fd, mut poller, mut events, body.view_of(), hdr_deadline, "request body send")?
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if w_err is .Some(e) {
+            close_pair(move fd, move poller)
+            fail e
+        }
+
+        // Read response head, skipping bounded 1xx interim responses (except 101).
+        let rx = std.bytes.Bytes.new()
+        let head_only = method == .Head
+        let interim_count: u64 = 0u64
+        let parsed_opt: Option<http.ReplyHead> = .None
+        let r_err: Option<FetchError> = try {
+            loop {
+                let end_opt = find_double_crlf(rx.view_of())
+                if end_opt is .Some(head_end) {
+                    let head = match (try http.parse_reply_head(rx.view_of(), head_only)) {
+                        .Ok(h) => h,
+                        .Err(_) => fail FetchError.Upstream { detail: "malformed upstream HTTP response head" },
+                    }
+                    if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+                        interim_count = interim_count + 1u64
+                        if interim_count > MAX_INTERIM_RESPONSES {
+                            fail FetchError.Upstream { detail: "too many 1xx interim responses from upstream" }
+                        }
+                        rx.consume(head_end)
+                        continue
+                    }
+                    parsed_opt = .Some(head)
+                    break
+                }
+                if rx.len() >= DEFAULT_MAX_REPLY_HEAD_BYTES {
+                    fail FetchError.Upstream { detail: "upstream response head too large" }
+                }
+                let want = DEFAULT_MAX_REPLY_HEAD_BYTES - rx.len()
+                let read_cap = if want < 8192u64 { want } else { 8192u64 }
+                let got = read_some_with_deadline(fd, mut poller, mut events, mut rx, read_cap, hdr_deadline, "response headers")?
+                if got == 0u64 {
+                    fail FetchError.Upstream { detail: "upstream closed connection before response headers" }
+                }
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if r_err is .Some(e) {
+            close_pair(move fd, move poller)
+            fail e
+        }
+        let .Some(reply_head) = parsed_opt else {
+            close_pair(move fd, move poller)
+            fail FetchError.Upstream { detail: "missing upstream response head" }
+        }
+
+        let resp_headers = parse_header_lines(reply_head.headers)
+        if network_policy.is_redirect_status(reply_head.status) {
+            if network_policy.find_header(resp_headers, "location") is .Some(location) {
+                close_pair(move fd, move poller)
+                let decision = match network_policy.evaluate_hop(
+                    policy,
+                    network_policy.Hop {
+                        index: hop,
+                        status: reply_head.status,
+                        method,
+                        current,
+                        location,
+                        headers,
+                        has_body: body.len() > 0u64,
+                        body_reusable: true,
+                    },
+                ) {
+                    .Ok(d) => d,
+                    .Err(error) => fail FetchError.Policy { error },
+                }
+                match decision {
+                    .Follow { next_url, method: next_method, headers: next_headers, drop_body, .. } => {
+                        current = next_url
+                        method = next_method
+                        headers = next_headers
+                        if drop_body {
+                            body = Vec.new<u8>()
+                        }
+                        hop = hop + 1u64
+                        continue
+                    }
+                    .Stop => {
+                        fail FetchError.Upstream { detail: "unexpected redirect evaluation stop" }
+                    }
+                }
+            }
+        }
+
+        // Preserve any body bytes already read past `reply_head.body_start`.
+        let leftover = std.bytes.Bytes.new()
+        if reply_head.body_start < rx.len() {
+            leftover.push_bytes(rx.view_range(reply_head.body_start, rx.len()))
+        }
+        let remaining: u64 = match reply_head.framing {
+            .Sized { len } => len,
+            _ => 0u64,
+        }
+        let filtered_headers = network_policy.filter_response_headers(resp_headers)
+        return UpstreamStream {
+            fd,
+            poller,
+            events,
+            status: reply_head.status,
+            minor: reply_head.minor,
+            headers: filtered_headers,
+            framing: reply_head.framing,
+            chunked: http.ChunkedDecoder.new(),
+            remaining,
+            leftover,
+            leftover_pos: 0u64,
+            wire_buf: std.bytes.Bytes.new(),
+            idle_timeout_ms: cfg.idle_timeout_ms,
+            stream_chunk_bytes: cfg.stream_chunk_bytes,
+            finished: reply_head.framing is .Empty,
+        }
+    }
+
+    fail FetchError.Policy { error: .TooManyRedirects { max: max_hops } }
+}

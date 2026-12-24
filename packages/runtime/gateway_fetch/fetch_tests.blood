@@ -58,7 +58,7 @@ fn read_full_http_req(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let head_str = std.text.from_utf8_lossy(buf.view_range(0u64, head_end))
     let content_len: u64 = 0u64
     for line in head_str.split("\r\n") {
-        if line.len() >= 15u64 && gateway_http.eq_ascii_ci(line[0u64..15u64], "content-length:") {
+        if line.len() >= 15u64 && http_policy.eq_ascii_ci(line[0u64..15u64], "content-length:") {
             let v = line[15u64..line.len()].trim()
             let parsed_len: Option<u64> = try { std.num.parse_u64(v)? }
             if parsed_len is .Some(n) {

@@ -1,0 +1,73 @@
+/// Contract-driven HTTP route table for the daemon router.
+///
+/// The 18 entries mirror `packages/contracts/routes.blood::HTTP_ROUTES` one-for-one
+/// (pattern, method, auth, handler kind). `register_declared_routes` registers each entry;
+/// the parity test compares this table with the frozen contract.
+namespace gateway_http
+
+@derive(Eq)
+pub struct DeclaredHttpRoute {
+    pub pattern: str
+    pub router_pattern: str
+    pub method: str
+    pub auth: str
+    pub handler_kind: str
+    pub route_id: u32
+}
+
+/// Exact 18 routes in `build_router` / contract declaration order.
+pub const DECLARED_HTTP_ROUTES: [DeclaredHttpRoute; 18] = [
+    DeclaredHttpRoute { pattern: "/healthz", router_pattern: "/healthz", method: "GET", auth: "public", handler_kind: "health", route_id: ROUTE_HEALTHZ },
+    DeclaredHttpRoute { pattern: "/readyz", router_pattern: "/readyz", method: "GET", auth: "token", handler_kind: "health", route_id: ROUTE_READYZ },
+    DeclaredHttpRoute { pattern: "/cef/status", router_pattern: "/cef/status", method: "GET", auth: "token", handler_kind: "cef", route_id: ROUTE_CEF_STATUS },
+    DeclaredHttpRoute { pattern: "/cef/bootstrap", router_pattern: "/cef/bootstrap", method: "POST", auth: "token", handler_kind: "cef", route_id: ROUTE_CEF_BOOTSTRAP },
+    DeclaredHttpRoute { pattern: "/cef/reset", router_pattern: "/cef/reset", method: "POST", auth: "token", handler_kind: "cef", route_id: ROUTE_CEF_RESET },
+    DeclaredHttpRoute { pattern: "/auth/token", router_pattern: "/auth/token", method: "GET", auth: "public", handler_kind: "auth", route_id: ROUTE_AUTH_TOKEN },
+    DeclaredHttpRoute { pattern: "/ws", router_pattern: "/ws", method: "GET", auth: "token-header-or-query", handler_kind: "ws", route_id: ROUTE_WS },
+    DeclaredHttpRoute { pattern: "/fetch", router_pattern: "/fetch", method: "ANY", auth: "token-header-or-query", handler_kind: "proxy", route_id: ROUTE_FETCH },
+    DeclaredHttpRoute { pattern: "/methods/{method_name}", router_pattern: "/methods/{method_name}", method: "POST", auth: "token", handler_kind: "legacy-method", route_id: ROUTE_LEGACY_METHOD },
+    DeclaredHttpRoute { pattern: "/frontend/{*path}", router_pattern: "/frontend/*path", method: "GET", auth: "public-get", handler_kind: "static", route_id: ROUTE_FRONTEND },
+    DeclaredHttpRoute { pattern: "/static/{*path}", router_pattern: "/static/*path", method: "GET", auth: "public-get", handler_kind: "static", route_id: ROUTE_STATIC },
+    DeclaredHttpRoute { pattern: "/locales/{*path}", router_pattern: "/locales/*path", method: "GET", auth: "public-get", handler_kind: "static", route_id: ROUTE_LOCALES },
+    DeclaredHttpRoute { pattern: "/plugins/load_main/{name}", router_pattern: "/plugins/load_main/{name}", method: "GET", auth: "public-get", handler_kind: "static", route_id: ROUTE_PLUGIN_LOAD_MAIN },
+    DeclaredHttpRoute { pattern: "/plugins/{name}/frontend_bundle", router_pattern: "/plugins/{name}/frontend_bundle", method: "GET", auth: "public-get", handler_kind: "plugin-asset", route_id: ROUTE_PLUGIN_FRONTEND_BUNDLE },
+    DeclaredHttpRoute { pattern: "/plugins/{name}/dist/{*path}", router_pattern: "/plugins/{name}/dist/*path", method: "GET", auth: "public-get", handler_kind: "plugin-asset", route_id: ROUTE_PLUGIN_DIST },
+    DeclaredHttpRoute { pattern: "/plugins/{name}/assets/{*path}", router_pattern: "/plugins/{name}/assets/*path", method: "GET", auth: "public-get", handler_kind: "plugin-asset", route_id: ROUTE_PLUGIN_ASSETS },
+    DeclaredHttpRoute { pattern: "/plugins/{name}/{*path}", router_pattern: "/plugins/{name}/*path", method: "GET", auth: "public-get", handler_kind: "plugin-asset", route_id: ROUTE_PLUGIN_ASSET },
+    DeclaredHttpRoute { pattern: "/plugins/{name}/data/{*path}", router_pattern: "/plugins/{name}/data/*path", method: "GET", auth: "public-get", handler_kind: "plugin-data", route_id: ROUTE_PLUGIN_DATA },
+]
+
+priv fn method_from_name(raw: str) -> http.Method {
+    match raw {
+        "GET" => .Get,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "DELETE" => .Delete,
+        "PATCH" => .Patch,
+        "OPTIONS" => .Options,
+        _ => .Get,
+    }
+}
+
+/// Registers the exact 18 contract routes. `/fetch` (contract method `ANY`) is registered for
+/// every standard method supported by the router, each with a unique route id.
+pub fn register_declared_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for r in DECLARED_HTTP_ROUTES {
+        if r.route_id == ROUTE_FETCH {
+            let body_cap: Option<u64> = .Some(MAX_FETCH_BODY_BYTES)
+            b.add(.Get, r.router_pattern, ROUTE_FETCH, http.RoutePolicy { max_body: body_cap })?
+            b.add(.Post, r.router_pattern, ROUTE_FETCH_POST, http.RoutePolicy { max_body: body_cap })?
+            b.add(.Put, r.router_pattern, ROUTE_FETCH_PUT, http.RoutePolicy { max_body: body_cap })?
+            b.add(.Delete, r.router_pattern, ROUTE_FETCH_DELETE, http.RoutePolicy { max_body: body_cap })?
+            b.add(.Patch, r.router_pattern, ROUTE_FETCH_PATCH, http.RoutePolicy { max_body: body_cap })?
+            b.add(.Options, r.router_pattern, ROUTE_FETCH_OPTIONS, http.RoutePolicy { max_body: body_cap })?
+        } else {
+            let policy: http.RoutePolicy = if r.route_id == ROUTE_WS {
+                http.RoutePolicy { route_kind: .Upgrade }
+            } else {
+                http.RoutePolicy {}
+            }
+            b.add(method_from_name(r.method), r.router_pattern, r.route_id, policy)?
+        }
+    }
+}

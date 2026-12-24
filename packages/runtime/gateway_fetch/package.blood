@@ -13,6 +13,6 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: false }
         Dep { name: "network_policy", caps: [] }
-        Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http_policy", caps: [] }
     ]
 }

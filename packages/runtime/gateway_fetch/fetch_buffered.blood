@@ -1,0 +1,116 @@
+/// Buffered `/fetch?fetch_url=<url>` handler for the embedded `gateway_http` router.
+///
+/// Reuses the pinned multi-hop client (`open_upstream_pinned`) and all policy/header
+/// sanitization rules from the streaming proxy while returning one buffered `http.Response`.
+/// The daemon server enforces the 16 MiB request-body cap before calling this helper.
+namespace gateway_fetch
+
+pub const MAX_BUFFERED_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Eq)
+pub struct BufferedFetchResponse {
+    pub status: u16,
+    pub headers: Vec<network_policy.HeaderPair>,
+    pub body: Vec<u8>,
+    pub is_error: bool,
+}
+
+/// Handles one parsed `/fetch` request with the pinned client and a bounded buffered response.
+pub fn handle_fetch_buffered(
+    cfg: FetchConfig,
+    req: http.Request,
+) -> BufferedFetchResponse needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let query = req.query()
+    let path = req.path()
+    if !std.bytes.eq(path, "/fetch") {
+        return buffered_error(404u16, "Not Found")
+    }
+    let fetch_url_opt = extract_fetch_url(query)
+    let .Some(fetch_url_raw) = fetch_url_opt else {
+        return buffered_error(400u16, "missing fetch_url query parameter")
+    }
+    let fetch_url = fetch_url_raw.trim().clone()
+    if fetch_url.len() == 0u64 {
+        return buffered_error(400u16, "missing fetch_url query parameter")
+    }
+    let .Some(policy_method) = to_policy_method(req.method()) else {
+        return buffered_error(400u16, "unsupported HTTP method")
+    }
+    let body_bytes_view = req.body_bytes()
+    if body_bytes_view.len() > cfg.max_request_body_bytes {
+        return buffered_error(413u16, "request body too large")
+    }
+    let req_headers = parse_request_headers(req.rx.view_of(), req.head)
+    let body_buf = std.bytes.Bytes.with_capacity(body_bytes_view.len())
+    body_buf.push_bytes(body_bytes_view)
+    let body = body_buf.into_vec()
+
+    let upstream_opt: Option<UpstreamStream> = match (try open_upstream_pinned(
+        cfg,
+        policy_method,
+        fetch_url,
+        req_headers,
+        body,
+    )) {
+        .Ok(u) => .Some(move u),
+        .Err(err) => {
+            let status = fetch_error_status(err.clone())
+            let msg = fetch_error_message(err)
+            return buffered_error(status, msg)
+        }
+    }
+    let .Some(upstream) = upstream_opt else {
+        return buffered_error(502u16, "upstream unavailable")
+    }
+
+    let status = upstream.status
+    let upstream_headers = upstream.headers.clone()
+    let has_body = upstream.has_body() && !(req.method() is .Head)
+    let body_out = std.bytes.Bytes.with_capacity(4096u64)
+    if has_body {
+        loop {
+            match (try upstream.read_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    if body_out.len() + chunk.len() > MAX_BUFFERED_RESPONSE_BYTES {
+                        upstream.close()
+                        return buffered_error(502u16, "upstream response too large for buffered gateway")
+                    }
+                    body_out.push_bytes(chunk.view_of())
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    upstream.close()
+                    let st = fetch_error_status(err.clone())
+                    let msg = fetch_error_message(err)
+                    return buffered_error(st, msg)
+                }
+            }
+        }
+    }
+    upstream.close()
+
+    let headers_out = Vec.new<network_policy.HeaderPair>()
+    for h in upstream_headers {
+        if network_policy.is_body_header(h.name) && h.name != "content-type" {
+            continue
+        }
+        headers_out.push(h.clone())
+    }
+    BufferedFetchResponse {
+        status,
+        headers: headers_out,
+        body: body_out.into_vec(),
+        is_error: false,
+    }
+}
+
+priv fn buffered_error(status: u16, msg: str) -> BufferedFetchResponse {
+    let bytes = std.bytes.Bytes.with_capacity(msg.len())
+    bytes.push_str(msg)
+    BufferedFetchResponse {
+        status,
+        headers: Vec.new<network_policy.HeaderPair>(),
+        body: bytes.into_vec(),
+        is_error: true,
+    }
+}

@@ -1,7 +1,11 @@
-/// `storage.SafePath`-backed `gateway_http.PluginAssetLoader` for `GET /plugins/{name}/*path`.
+/// `storage.SafePath`-backed `gateway_http.PluginAssetLoader` for static and plugin files.
+///
+/// Every file is opened through `SafePath` (component-wise `openat`, symlink rejection) so
+/// `/frontend/*`, `/static/*`, `/locales/*`, `/plugins/load_main/*`, `/plugins/{name}/*`, and
+/// `/plugins/{name}/data/*` stay inside their configured roots.
 namespace daemon
 
-priv const MAX_PLUGIN_ASSET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_ASSET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 priv fn eq_ci(a: str, b: str) -> bool {
     gateway_http.eq_ascii_ci(a, b)
@@ -14,13 +18,13 @@ priv fn has_suffix_ci(s: str, suffix: str) -> bool {
     eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
 }
 
-/// Minimal MIME type inference for plugin static assets.
+/// MIME type inference matching `crates/zerodeck-server/src/routes/static_files.rs`.
 pub fn content_type_for_path(path: str) -> str {
     if has_suffix_ci(path, ".js") || has_suffix_ci(path, ".mjs") {
-        "application/javascript; charset=utf-8"
+        "text/javascript; charset=utf-8"
     } else if has_suffix_ci(path, ".css") {
         "text/css; charset=utf-8"
-    } else if has_suffix_ci(path, ".json") {
+    } else if has_suffix_ci(path, ".json") || has_suffix_ci(path, ".map") {
         "application/json"
     } else if has_suffix_ci(path, ".html") || has_suffix_ci(path, ".htm") {
         "text/html; charset=utf-8"
@@ -30,8 +34,39 @@ pub fn content_type_for_path(path: str) -> str {
         "image/png"
     } else if has_suffix_ci(path, ".jpg") || has_suffix_ci(path, ".jpeg") {
         "image/jpeg"
-    } else if has_suffix_ci(path, ".txt") || has_suffix_ci(path, ".md") || has_suffix_ci(path, ".py") {
+    } else if has_suffix_ci(path, ".webp") {
+        "image/webp"
+    } else if has_suffix_ci(path, ".woff2") {
+        "font/woff2"
+    } else if has_suffix_ci(path, ".wasm") {
+        "application/wasm"
+    } else if has_suffix_ci(path, ".gif") {
+        "image/gif"
+    } else if has_suffix_ci(path, ".ico") {
+        "image/x-icon"
+    } else if has_suffix_ci(path, ".avif") {
+        "image/avif"
+    } else if has_suffix_ci(path, ".ttf") {
+        "font/ttf"
+    } else if has_suffix_ci(path, ".otf") {
+        "font/otf"
+    } else if has_suffix_ci(path, ".woff") {
+        "font/woff"
+    } else if has_suffix_ci(path, ".txt")
+        || has_suffix_ci(path, ".md")
+        || has_suffix_ci(path, ".py")
+    {
         "text/plain; charset=utf-8"
+    } else if has_suffix_ci(path, ".mp3") {
+        "audio/mpeg"
+    } else if has_suffix_ci(path, ".ogg") {
+        "audio/ogg"
+    } else if has_suffix_ci(path, ".wav") {
+        "audio/wav"
+    } else if has_suffix_ci(path, ".mp4") {
+        "video/mp4"
+    } else if has_suffix_ci(path, ".webm") {
+        "video/webm"
     } else {
         "application/octet-stream"
     }
@@ -50,6 +85,34 @@ priv fn is_safe_plugin_name(name: str) -> bool {
     true
 }
 
+priv fn load_jailed_file(root: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if root.len() == 0u64 || rel_path.len() == 0u64 {
+        return .None
+    }
+    let root_jail = match storage.SafePath.new(root) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let opened = match root_jail.open(rel_path) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let modified_ns: Option<i64> = .Some(opened.stat.modified.ns)
+    let data = match opened.read_all(MAX_ASSET_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            opened.close()
+            return .None
+        }
+    }
+    opened.close()
+    .Some(gateway_http.AssetBody {
+        content_type: content_type_for_path(rel_path),
+        body: move data,
+        modified_ns,
+    })
+}
+
 /// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
 /// symlinks, and non-regular files.
 pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
@@ -65,7 +128,8 @@ pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<g
         .Ok(o) => o,
         .Err(_) => return .None,
     }
-    let data = match opened.read_all(MAX_PLUGIN_ASSET_BYTES) {
+    let modified_ns: Option<i64> = .Some(opened.stat.modified.ns)
+    let data = match opened.read_all(MAX_ASSET_BYTES) {
         .Ok(bytes) => bytes,
         .Err(_) => {
             opened.close()
@@ -76,12 +140,201 @@ pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<g
     .Some(gateway_http.AssetBody {
         content_type: content_type_for_path(rel_path),
         body: move data,
+        modified_ns,
     })
 }
 
-/// `gateway_http.PluginAssetLoader` layer jailed to `plugins_dir`.
+priv fn read_manifest_name(plugin_dir: str) -> str needs { std.sys.Fs } {
+    let manifest = "${plugin_dir}/plugin.json"
+    let text: str = try {
+        std.sys.Fs.read_text(manifest)?.clone()
+    } catch {
+        _ => return "",
+    }
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "name" && values[i] is .Str(s) && s.len() > 0u64 {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn plugin_dir_has_content(dir: str) -> bool needs { std.sys.Fs } {
+    let has_json = (try std.sys.Fs.exists("${dir}/plugin.json")) is .Ok(true)
+    let has_main = (try std.sys.Fs.exists("${dir}/main.py")) is .Ok(true)
+    has_json || has_main
+}
+
+/// Resolves a plugin by manifest `name` first, then by directory name. Returns
+/// `(directory_name, canonical_plugin_path)`.
+priv fn find_plugin_dir(plugins_dir: str, plugin_id: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !is_safe_plugin_name(plugin_id) {
+        return .None
+    }
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let by_name_dir: Option<str> = .None
+    let by_name_path: Option<str> = .None
+    let by_dir_name: Option<str> = .None
+    let by_dir_path: Option<str> = .None
+    for entry in entries {
+        let ename = entry.name.clone()
+        if ename.len() == 0u64 || ename.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "${plugins_dir}/${ename}"
+        if !plugin_dir_has_content(path) {
+            continue
+        }
+        if ename == plugin_id && by_dir_name is .None {
+            by_dir_name = .Some(ename.clone())
+            by_dir_path = .Some(path.clone())
+        }
+        let mname = read_manifest_name(path)
+        if mname == plugin_id && by_name_dir is .None {
+            by_name_dir = .Some(ename.clone())
+            by_name_path = .Some(path.clone())
+        }
+    }
+    match (by_name_dir, by_name_path) {
+        (.Some(d), .Some(p)) => return .Some((d, p)),
+        _ => {}
+    }
+    match (by_dir_name, by_dir_path) {
+        (.Some(d), .Some(p)) => .Some((d, p)),
+        _ => .None,
+    }
+}
+
+pub fn load_static_file(
+    frontend_dir: Option<str>,
+    root: gateway_http.StaticRoot,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(base) = frontend_dir else {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return .None
+    }
+    match root {
+        .Frontend => load_jailed_file(base, rel_path),
+        .Static => load_jailed_file("${base}/static", rel_path),
+        .Locales => load_jailed_file("${base}/locales", rel_path),
+    }
+}
+
+pub fn load_plugin_scope_file(
+    plugins_dir: str,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some((dir_name, plugin_path)) = find_plugin_dir(plugins_dir, name) else {
+        return .None
+    }
+    match scope {
+        .FrontendBundle => load_jailed_file("${plugin_path}/dist", "index.js"),
+        .Dist => load_jailed_file("${plugin_path}/dist", rel_path),
+        .Assets => load_jailed_file("${plugin_path}/assets", rel_path),
+        .Data => {
+            if data_dir.len() == 0u64 {
+                return .None
+            }
+            load_jailed_file("${data_dir}/${dir_name}", rel_path)
+        }
+        .Relative => {
+            let dist_opt = load_jailed_file("${plugin_path}/dist", rel_path)
+            match dist_opt {
+                .Some(asset) => .Some(asset),
+                .None => load_jailed_file("${plugin_path}/assets", rel_path),
+            }
+        }
+    }
+}
+
+/// Lists discovered plugin names (manifest `name`, falling back to directory name).
+pub fn discover_plugin_names(plugins_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return out,
+    }
+    for entry in entries {
+        let ename = entry.name.clone()
+        if ename.len() == 0u64 || ename.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "${plugins_dir}/${ename}"
+        if !plugin_dir_has_content(path) {
+            continue
+        }
+        let mname = read_manifest_name(path)
+        if mname.len() > 0u64 {
+            out.push(mname)
+        } else {
+            out.push(ename)
+        }
+    }
+    out
+}
+
+/// Full `PluginAssetLoader` layer jailed to the configured plugin, frontend and data roots.
+pub layer FsGatewayAssets(
+    plugins_dir: str,
+    frontend_dir: Option<str>,
+    data_dir: str,
+): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file(plugins_dir, data_dir, name, .Relative, rel_path)
+    }
+
+    fn load_static(root: gateway_http.StaticRoot, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_static_file(frontend_dir, root, rel_path)
+    }
+
+    fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file(plugins_dir, data_dir, name, scope, rel_path)
+    }
+
+    fn plugin_names() -> Vec<str> {
+        discover_plugin_names(plugins_dir)
+    }
+}
+
+/// Backward-compatible plugin-only loader (`frontend_dir = None`, no plugin data root).
 pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
     fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_asset(plugins_dir, name, rel_path)
+    }
+
+    fn load_static(_root: gateway_http.StaticRoot, _rel_path: str) -> Option<gateway_http.AssetBody> {
+        .None
+    }
+
+    fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
+        match scope {
+            .Dist => load_plugin_asset(plugins_dir, name, "dist/${rel_path}"),
+            .Assets => load_plugin_asset(plugins_dir, name, "assets/${rel_path}"),
+            .FrontendBundle => load_plugin_asset(plugins_dir, name, "dist/index.js"),
+            .Relative => load_plugin_asset(plugins_dir, name, rel_path),
+            .Data => .None,
+        }
+    }
+
+    fn plugin_names() -> Vec<str> {
+        discover_plugin_names(plugins_dir)
     }
 }

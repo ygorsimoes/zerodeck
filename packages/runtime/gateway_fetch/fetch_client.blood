@@ -794,3 +794,12 @@ pub fn open_upstream_pinned(
 
     fail FetchError.Policy { error: .TooManyRedirects { max: max_hops } }
 }
+
+/// Test helper: default `/fetch` config with loopback permitted only on `ports` and no auth check.
+pub fn FetchConfig.for_loopback_ports_for_testing(ports: Vec<u16>) -> FetchConfig {
+    let cfg = FetchConfig.default()
+    cfg.policy = network_policy.OutboundPolicy.for_loopback_ports_for_testing(ports)
+    cfg.auth_token = ""
+    cfg.enforce_auth = false
+    cfg
+}

@@ -624,12 +624,13 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
             assert json_i64(unknown_v.clone(), "type") == -1i64
             assert json_error_name(unknown_v) == "RouteNotFoundError"
 
-            // 10) Known but unimplemented route returns wire BackendError, never panic.
-            let unimpl = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":6,\"route\":\"loader/get_settings\",\"args\":[]}", 25u64)
-            assert unimpl.len() >= 1u64
-            let unimpl_v = parse_json_or_null(unimpl[0u64])
-            assert json_i64(unimpl_v.clone(), "type") == -1i64
-            assert json_error_name(unimpl_v) == "BackendError"
+            // 10) Implemented non-slice route loader/get_settings returns the settings object.
+            let settings = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":6,\"route\":\"loader/get_settings\",\"args\":[]}", 25u64)
+            assert settings.len() >= 1u64
+            let settings_v = parse_json_or_null(settings[0u64])
+            assert json_i64(settings_v.clone(), "type") == 1i64
+            assert json_i64(settings_v.clone(), "id") == 6i64
+            assert settings[0u64].contains("\"result\":{}")
         }
     }
 }
@@ -809,5 +810,141 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
         let elapsed_ns = if after_ns > sig_ns.to_u64() { after_ns - sig_ns.to_u64() } else { 0u64 }
         let elapsed_ms = elapsed_ns / 1_000_000u64
         assert elapsed_ms <= 12000u64
+    }
+}
+
+priv fn http_once_test(
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    port: u16,
+    req: str,
+) -> str needs {
+    gateway_http.PluginAssetLoader,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+} {
+    let client = match (try open_client(port)) {
+        .Ok(c) => c,
+        .Err(_) => return "",
+    }
+    let data = std.bytes.of_str(req)
+    let _ = client.send_nb(data.view_of())
+    let turns = 0u64
+    let extra = 0u64
+    while turns < 40u64 {
+        pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+        let _ = client.recv_available(65536u64)
+        if find_header_end(client.rx.view_of()) is .Some(_) {
+            extra = extra + 1u64
+            if extra >= 4u64 {
+                break
+            }
+        }
+        turns = turns + 1u64
+    }
+    let text = bytes_to_str(client.rx.view_of())
+    client.close()
+    text
+}
+
+test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http-full")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let _ = write_ci_echo(root)?
+        let fe = "${root}/frontend"
+        std.sys.Fs.make_dir_all("${fe}/static")?
+        std.sys.Fs.make_dir_all("${fe}/locales")?
+        std.sys.Fs.write("${fe}/app.js", std.bytes.of_str("console.log('front')"))?
+        std.sys.Fs.write("${fe}/static/app.css", std.bytes.of_str("body{}"))?
+        std.sys.Fs.write("${fe}/locales/en.json", std.bytes.of_str("{\"ok\":true}"))?
+        std.sys.Fs.make_dir_all("${root}/plugins/ci-echo/dist")?
+        std.sys.Fs.make_dir_all("${root}/plugins/ci-echo/assets")?
+        std.sys.Fs.make_dir_all("${root}/data/ci-echo")?
+        std.sys.Fs.write("${root}/plugins/ci-echo/dist/index.js", std.bytes.of_str("export default 1"))?
+        std.sys.Fs.write("${root}/plugins/ci-echo/dist/app.js", std.bytes.of_str("console.log('dist')"))?
+        std.sys.Fs.write("${root}/plugins/ci-echo/assets/icon.svg", std.bytes.of_str("<svg/>"))?
+        std.sys.Fs.write("${root}/data/ci-echo/settings.json", std.bytes.of_str("{\"x\":1}"))?
+        std.sys.Fs.write("${root}/secret.txt", std.bytes.of_str("TOPSECRET"))?
+        let cfg = integration_config(root)
+        cfg.frontend_dir = .Some(fe)
+        provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            defer stop_all_workers(move workers)
+            let coord = CallCoordinator.new()
+            let .Some(server) = move open_test_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+
+            let front = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /frontend/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert front.contains("200 OK")
+            assert front.contains("text/javascript")
+            assert front.contains("console.log('front')")
+
+            let css = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /static/app.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert css.contains("200 OK")
+            assert css.contains("text/css")
+
+            let loc = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /locales/en.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert loc.contains("200 OK")
+            assert loc.contains("application/json")
+
+            let dist = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /plugins/ci-echo/dist/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert dist.contains("200 OK")
+            assert dist.contains("console.log('dist')")
+
+            let asset = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /plugins/ci-echo/assets/icon.svg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert asset.contains("200 OK")
+            assert asset.contains("image/svg+xml")
+
+            let main_js = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /plugins/load_main/ci-echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert main_js.contains("200 OK")
+            assert main_js.contains("export default 1")
+            assert main_js.contains("no-store")
+
+            let data = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /plugins/ci-echo/data/settings.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert data.contains("200 OK")
+            assert data.contains("{\"x\":1}")
+
+            let ping = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "POST /methods/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Decky-Auth: ${IT_AUTH}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            assert ping.contains("200 OK")
+            assert ping.contains("pong")
+            let ping_unauth = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "POST /methods/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            assert ping_unauth.contains("403")
+
+            let cef_denied = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /cef/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert cef_denied.contains("403")
+            let cef = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /cef/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Decky-Auth: ${IT_AUTH}\r\nConnection: close\r\n\r\n")
+            assert cef.contains("503")
+            assert cef.contains("CEF supervisor is not running")
+
+            let trav = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /frontend/%2e%2e/secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert trav.contains("403")
+            assert !trav.contains("TOPSECRET")
+            let trav2 = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /plugins/ci-echo/dist/%2e%2e/secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert trav2.contains("403")
+            assert !trav2.contains("TOPSECRET")
+
+            let wrong_method = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            assert wrong_method.contains("405")
+            let missing = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Decky-Auth: ${IT_AUTH}\r\nConnection: close\r\n\r\n")
+            assert missing.contains("404")
+            let missing_unauth = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert missing_unauth.contains("403")
+        }
     }
 }

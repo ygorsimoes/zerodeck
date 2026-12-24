@@ -1,0 +1,136 @@
+/// Path-jailed `utilities/filepicker` execution using `inventory` pure filtering/sorting.
+namespace daemon
+
+priv fn u64_from_ns(ns: i64) -> u64 {
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn find_realpath(items: Vec<(str, str)>, name: str) -> str {
+    for item in items {
+        if item.0 == name {
+            return item.1.clone()
+        }
+    }
+    ""
+}
+
+/// Parses `utilities/filepicker` arguments and lists the jailed directory.
+/// Returns the listing JSON or a wire `(error_name, message)`.
+pub fn list_filepicker_for_args(
+    args_json: str,
+    roots: Vec<str>,
+    home: str,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let query = match parse_filepicker_query(args_json) {
+        .Ok(q) => q,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    let normalized = match inventory.normalize_query(query.clone()) {
+        .Ok(q) => q,
+        .Err(.FilterTooLong { max, .. }) => {
+            return .Err(("ValueError", "filepicker filter exceeds maximum length of ${max} characters"))
+        }
+    }
+    let safe_set = match storage.SafePathSet.from_existing(roots) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("BackendError", "file picker roots are unavailable")),
+    }
+    let requested = match query.path {
+        .Some(raw) => if raw.len() > 0u64 { raw } else { home.clone() },
+        .None => home.clone(),
+    }
+    let canonical_dir = match safe_set.resolve(requested) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(("BackendError", "file picker path is outside the allowed roots")),
+    }
+    let dir_st = match (try std.sys.Fs.stat(canonical_dir)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("BackendError", "file picker directory is not readable")),
+    }
+    if !(dir_st.kind is .Dir) {
+        return .Err(("BackendError", "requested filepicker path is not a directory"))
+    }
+    let entries = match (try std.sys.Fs.list(canonical_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .Err(("BackendError", "file picker directory is not readable")),
+    }
+    let facts = Vec.new<inventory.EntryFact>()
+    let realpaths = Vec.new<(str, str)>()
+    for entry in entries {
+        let name = entry.name.clone()
+        if !query.show_hidden && name.len() > 0u64 && name.byte(0u64) == 46u8 {
+            continue
+        }
+        if name.len() == 0u64 {
+            continue
+        }
+        let candidate = "${canonical_dir}/${name}"
+        let canonical_entry = match safe_set.resolve(candidate) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let st = match (try std.sys.Fs.stat(canonical_entry.clone())) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let is_dir = st.kind is .Dir
+        let is_regular = st.kind is .File
+        if !is_dir && !is_regular {
+            continue
+        }
+        realpaths.push((name.clone(), canonical_entry.clone()))
+        facts.push(inventory.EntryFact {
+            name: name.clone(),
+            within_roots: true,
+            exists: true,
+            is_dir,
+            is_regular_file: is_regular,
+            size: if is_dir { 0u64 } else { st.len },
+            modified_ms: u64_from_ns(st.modified.ns),
+        })
+    }
+    let selected = inventory.select_and_sort_entries(normalized, facts)
+    let kept = selected.0
+    let truncated = selected.1
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"path\":${std.json.encode(canonical_dir.clone())},\"realpath\":${std.json.encode(canonical_dir.clone())},\"files\":[")
+    for i in 0u64..kept.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let fact = kept[i].clone()
+        let entry_path = "${canonical_dir}/${fact.name}"
+        let rp = find_realpath(realpaths.clone(), fact.name.clone())
+        let secs = fact.modified_ms.to_f64() / 1000.0
+        out.push_str("{\"name\":${std.json.encode(fact.name.clone())},\"path\":${std.json.encode(entry_path)},\"realpath\":${std.json.encode(rp)},\"isdir\":${json_bool(fact.is_dir)},\"size\":${fact.size},\"modified\":${std.json.encode(secs)}}")
+    }
+    out.push_str("],\"truncated\":${json_bool(truncated)}}")
+    let text = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(("BackendError", "failed to encode filepicker listing")),
+    }
+    .Ok(text)
+}
+
+/// Precomputes the filepicker listing when `route` is `utilities/filepicker`.
+pub fn precompute_filepicker(
+    coord: CallCoordinator,
+    route: str,
+    args_json: str,
+) -> (Option<str>, Option<(str, str)>) needs { std.sys.Fs } {
+    if route != "utilities/filepicker" {
+        return (.None, .None)
+    }
+    let home = if coord.filepicker_home.len() > 0u64 {
+        coord.filepicker_home.clone()
+    } else if coord.filepicker_roots.len() > 0u64 {
+        coord.filepicker_roots[0u64].clone()
+    } else {
+        ""
+    }
+    match list_filepicker_for_args(args_json, coord.filepicker_roots.clone(), home) {
+        .Ok(json) => (.Some(json), .None),
+        .Err(err) => (.None, .Some((err.0.clone(), err.1.clone()))),
+    }
+}

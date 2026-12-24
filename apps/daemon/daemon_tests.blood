@@ -34,7 +34,7 @@ test "load_plugin_asset serves files inside jail and blocks traversal" {
         let ok = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
         assert ok is .Some(_)
         if ok is .Some(asset) {
-            assert asset.content_type == "application/javascript; charset=utf-8"
+            assert asset.content_type == "text/javascript; charset=utf-8"
             let text = std.bytes.to_str(asset.body.view_of()) ?? ""
             assert text == "console.log('ok')"
         }
@@ -50,28 +50,25 @@ test "all 25 WS routes dispatch cleanly without panic" {
     let scope = replay.SyncScope.Session("route-table-test")
     let id: u64 = 1u64
     for r in contracts.routes.WS_ROUTES {
-        let args = if r.name == "loader/call_plugin_method" {
-            "[\"ci-echo\",\"echo\",\"hi\"]"
-        } else {
-            "[]"
-        }
         let act = coord.handle_call(
             1000u64,
             1u64,
             scope.clone(),
             replay.WS_CODE_CALL,
-            ParsedCall { id, route: r.name.clone(), args_json: args },
+            ParsedCall { id, route: r.name.clone(), args_json: "[]" },
             "[]",
             "[]",
         )
-        if r.name == "utilities/ping" {
-            assert act is .SendNow { frame: .Reply { result_json: "\"pong\"", .. } }
-        } else if r.name == "zerodeck/health" || r.name == "loader/get_plugins" {
-            assert act is .SendNow { frame: .Reply { .. } }
-        } else if r.name == "loader/call_plugin_method" {
-            assert act is .InvokePlugin { plugin_name: "ci-echo", method_name: "echo", .. }
-        } else {
-            assert act is .SendNow { frame: .Error { name: "BackendError", .. } }
+        match act {
+            .SendNow { frame: .Error { name, message, .. } } => {
+                assert name != "RouteNotFoundError"
+                assert !message.contains("not implemented in this vertical slice")
+            }
+            .InvokePlugin { .. } => assert false,
+            .SendNow { frame: .Reply { .. } } => {}
+            .SendNow { frame: .Discard { .. } } => assert false,
+            .Joined => assert false,
+            .Queued => assert false,
         }
         id = id + 1u64
     }

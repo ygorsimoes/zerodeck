@@ -446,11 +446,13 @@ pub fn PluginWorker.enqueue_call(
     ipc_id: str,
     method: str,
     args_json: str,
+    legacy: bool = false,
 ) -> bool needs { std.sys.Net } {
     if w.dead {
         return false
     }
-    let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}}\n"
+    let legacy_tail = if legacy { ",\"legacy\":true" } else { "" }
+    let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}${legacy_tail}}\n"
     w.tx_buf.push_str(line)
     let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
     w.tx_off = next_off

@@ -1,14 +1,11 @@
 /// WebSocket RPC dispatch and replay-cache coordinator for `zerodeckd`.
 ///
-/// Wires `replay.ReplayCache` (per `SyncScope`), `contracts.routes` (25 WS routes),
-/// and the 4 implemented vertical-slice routes:
-/// - `utilities/ping`
-/// - `zerodeck/health`
-/// - `loader/get_plugins`
-/// - `loader/call_plugin_method`
+/// Wires `replay.ReplayCache` (per `SyncScope`), `contracts.routes` (25 WS routes), and the
+/// contract route handlers in `ws_routes.blood`.
 ///
-/// Known unimplemented routes return `type: -1` with wire code `BackendError` (never panic).
-/// Unknown routes fail closed with `RouteNotFoundError`.
+/// Known routes that depend on an unported subsystem return the Rust contract error
+/// (`AdminUnavailableError`, `CefUnavailableError`, `BackendError`). Unknown routes fail closed
+/// with `RouteNotFoundError`.
 namespace daemon
 
 /// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
@@ -185,6 +182,7 @@ pub struct PendingCall {
     pub args_json: str,
     pub key: replay.DedupKey,
     pub subscribers: Vec<u64>,
+    pub legacy: bool = false,
 }
 
 /// One promoted call ready to be written to its plugin worker.
@@ -193,6 +191,7 @@ pub struct PluginInvocation {
     pub plugin_name: str,
     pub method_name: str,
     pub args_json: str,
+    pub legacy: bool = false,
 }
 
 /// Daemon-side replay cache + pending IPC call table.
@@ -203,6 +202,25 @@ pub struct CallCoordinator {
     pub next_ipc_id: u64,
     pub shutting_down: bool,
     pub inventory_revision: u64,
+    /// In-memory `loader.json` settings object (JSON text, root object).
+    pub settings_json: str,
+    pub settings_dirty: bool,
+    pub disabled_plugins: Vec<str>,
+    pub plugin_order: Vec<str>,
+    pub version: str,
+    pub build_id: str,
+    pub safe_mode: bool,
+    pub python_host_ready: bool,
+    pub invocation_id: str,
+    /// Optional raw persisted `update-check.json` snapshot.
+    pub update_status_raw: Option<str>,
+    /// False until a live CEF supervisor is wired; `/cef/*` and `zerodeck/cef/*` return contract errors.
+    pub cef_available: bool,
+    /// False until the controller admin backend is wired; `zerodeck/system/*` returns AdminUnavailableError.
+    pub admin_available: bool,
+    /// Allowed roots for `utilities/filepicker` (`user_home`, `/run/media`, unprivileged root).
+    pub filepicker_roots: Vec<str>,
+    pub filepicker_home: str,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -214,6 +232,20 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         next_ipc_id: 1u64,
         shutting_down: false,
         inventory_revision: 1u64,
+        settings_json: "{}",
+        settings_dirty: false,
+        disabled_plugins: Vec.new<str>(),
+        plugin_order: Vec.new<str>(),
+        version: "0.1.7",
+        build_id: "blood",
+        safe_mode: false,
+        python_host_ready: false,
+        invocation_id: "",
+        update_status_raw: .None,
+        cef_available: false,
+        admin_available: false,
+        filepicker_roots: Vec.new<str>(),
+        filepicker_home: "",
     }
 }
 
@@ -232,6 +264,20 @@ pub fn CallCoordinator.with_limits(
         next_ipc_id: 1u64,
         shutting_down: false,
         inventory_revision: 1u64,
+        settings_json: "{}",
+        settings_dirty: false,
+        disabled_plugins: Vec.new<str>(),
+        plugin_order: Vec.new<str>(),
+        version: "0.1.7",
+        build_id: "blood",
+        safe_mode: false,
+        python_host_ready: false,
+        invocation_id: "",
+        update_status_raw: .None,
+        cef_available: false,
+        admin_available: false,
+        filepicker_roots: Vec.new<str>(),
+        filepicker_home: "",
     }
 }
 
@@ -246,6 +292,7 @@ pub enum DispatchAction {
         method_name: str,
         args_json: str,
         key: replay.DedupKey,
+        legacy: bool = false,
     },
     /// Joined an existing `InFlight` call; reply will arrive when that call completes.
     Joined,
@@ -295,8 +342,10 @@ priv fn wants_include_revision(args_json: str) -> bool {
     false
 }
 
-/// Parses `[plugin_name, method_name, ...call_args]` for `loader/call_plugin_method`.
-priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, str)> {
+/// Parses plugin RPC arguments for both `loader/call_plugin_method` (positional args array) and
+/// `loader/call_legacy_plugin_method` (optional kwargs object). Returns
+/// `(plugin_name, method_name, forwarded_args_json, legacy)`.
+pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
     let parsed = match (try std.json.Value.parse(args_json)) {
         .Ok(v) => v,
         .Err(_) => return .Err(("ValueError", "invalid args JSON")),
@@ -319,6 +368,19 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
         return .Err(("PermissionError", "cannot call private or empty plugin method `${method_name}`"))
     }
+    if legacy_call {
+        if items.len() < 3u64 {
+            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        }
+        let third = items[2u64].clone()
+        if third is .Null {
+            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        }
+        if third is .Object { .. } {
+            return .Ok((plugin_name.clone(), method_name.clone(), std.json.encode(third), true))
+        }
+        return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
+    }
     let rest = std.bytes.Bytes.new()
     rest.push_byte(91u8) // '['
     for i in 2u64..items.len() {
@@ -333,7 +395,7 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
     } catch {
         std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
     }
-    .Ok((plugin_name, method_name, rest_json))
+    .Ok((plugin_name.clone(), method_name.clone(), rest_json, false))
 }
 
 /// Admits and dispatches one call (`code` is `0` for `CALL` or `4` for `FULL_SYNC`).
@@ -346,6 +408,32 @@ pub fn CallCoordinator.handle_call(
     call: ParsedCall,
     plugins_json: str,
     health_json: str,
+) -> DispatchAction {
+    coord.handle_call_with(
+        now_ns,
+        token_raw,
+        scope,
+        code,
+        call,
+        plugins_json,
+        health_json,
+        .None,
+        .None,
+    )
+}
+
+/// Same as `handle_call` with optional precomputed runtime data for `utilities/filepicker`.
+pub fn CallCoordinator.handle_call_with(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    code: i16,
+    call: ParsedCall,
+    plugins_json: str,
+    health_json: str,
+    filepicker_json: Option<str>,
+    filepicker_error: Option<(str, str)>,
 ) -> DispatchAction {
     if coord.shutting_down {
         return .SendNow {
@@ -400,14 +488,15 @@ pub fn CallCoordinator.handle_call(
                 let _ = coord.cache.complete(now_ns, key, frame)
                 return .SendNow { frame }
             }
-            if call.route == "loader/call_plugin_method" {
-                match parse_plugin_call_args(call.args_json) {
+            if call.route == "loader/call_plugin_method" || call.route == "loader/call_legacy_plugin_method" {
+                let legacy_call = call.route == "loader/call_legacy_plugin_method"
+                match parse_plugin_rpc_args(legacy_call, call.args_json) {
                     .Err((ename, emsg)) => {
                         let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
                         let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
-                    .Ok((plugin_name, method_name, forward_args)) => {
+                    .Ok((plugin_name, method_name, forward_args, legacy_flag)) => {
                         let subs = Vec.new<u64>()
                         subs.push(token_raw)
                         if !coord.cache.try_acquire_permit(key) {
@@ -418,6 +507,7 @@ pub fn CallCoordinator.handle_call(
                                 args_json: forward_args,
                                 key,
                                 subscribers: subs,
+                                legacy: legacy_flag,
                             })
                             return .Queued
                         }
@@ -430,6 +520,7 @@ pub fn CallCoordinator.handle_call(
                             args_json: forward_args.clone(),
                             key: key.clone(),
                             subscribers: subs,
+                            legacy: legacy_flag,
                         })
                         return .InvokePlugin {
                             ipc_id,
@@ -437,23 +528,23 @@ pub fn CallCoordinator.handle_call(
                             method_name,
                             args_json: forward_args,
                             key,
+                            legacy: legacy_flag,
                         }
                     }
                 }
             }
-            // Known route in the 25-route table not yet implemented -> BackendError (never panic).
-            // Unknown route -> RouteNotFoundError (fail-closed, matches dispatch.rs:84-89).
-            let frame = match contracts.routes.ws_route(call.route) {
-                .Some(_) => replay.ReplyFrame.Error {
-                    id: call.id,
-                    name: "BackendError",
-                    message: "Route ${call.route} is not implemented in this vertical slice.",
-                },
-                .None => replay.ReplyFrame.Error {
-                    id: call.id,
-                    name: "RouteNotFoundError",
-                    message: "Route ${call.route} does not exist.",
-                },
+            let route_result = dispatch_route(
+                mut coord,
+                call.route,
+                call.args_json,
+                call.id,
+                plugins_json,
+                filepicker_json,
+                filepicker_error,
+            )
+            let frame = match route_result {
+                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }
+                .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
             }
             let _ = coord.cache.complete(now_ns, key, frame)
             .SendNow { frame }
@@ -478,6 +569,7 @@ pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
                 plugin_name: coord.pending[i].plugin_name.clone(),
                 method_name: coord.pending[i].method_name.clone(),
                 args_json: coord.pending[i].args_json.clone(),
+                legacy: coord.pending[i].legacy,
             })
         }
         i = i + 1u64

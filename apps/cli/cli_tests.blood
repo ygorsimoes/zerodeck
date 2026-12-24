@@ -25,23 +25,6 @@ fn parse_err(args: [str]) -> CliError needs { std.test.Asserts } {
     }
 }
 
-fn read_repo_version() -> str needs { std.sys.Fs, std.test.Asserts } {
-    try {
-        std.sys.Fs.read_text("VERSION")?.trim()
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            try {
-                std.sys.Fs.read_text("../../VERSION")?.trim()
-            } catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => {
-                    std.test.fail_msg("could not read VERSION file")
-                    ""
-                }
-            }
-        }
-    }
-}
-
 // --- 1. Subcommand contract tests ---
 
 test "qam accepts status off auto on with optional json and needs privilege" {
@@ -331,19 +314,13 @@ test "restore requires archive and sha256 and needs privilege" {
     assert parse_err(["--json", "restore", "--archive", "a", "--sha256", "b"]).kind == .UnsupportedFlag
 }
 
-test "uninstall forwards yes only when requested and maps missing confirmation to exit 2" {
+test "uninstall forwards plain command and lets the controller own confirmation" {
     let plain = parse_ok(["uninstall"])
     assert needs_privilege(plain)
     let .Some(plain_args) = controller_args(plain) else { assert false; return }
-    assert !std.text.join(plain_args, " ").contains("--yes")
-    match uninstall_confirmation(plain.flags().clone()) {
-        .Err(err) => {
-            assert err.kind == .UninstallRequiresConfirmation
-            assert err.exit_code == .Usage
-            assert err.exit_code.code() == 2u8
-        }
-        .Ok(_) => assert false,
-    }
+    assert std.text.join(plain_args, " ") == "uninstall --root /home/.zerodeck"
+    // Controller returns exit 2/prompts when unconfirmed; the wrapper must not pre-reject.
+    assert uninstall_confirmation(plain.flags().clone()) is .Ok(())
 
     let with_yes = parse_ok(["--yes", "uninstall"])
     let .Some(yes_args) = controller_args(with_yes) else { assert false; return }
@@ -423,14 +400,59 @@ test "exit codes match StartRequired 75 and Usage or Confirmation 2" {
     assert exit_code_for(.StartRequired) == .StartRequired
 }
 
-test "version flag matches VERSION file without hardcoding" {
+test "version flag uses the generated contracts version constant without cwd I/O" {
     let cmd = parse_ok(["--version"])
     assert cmd is .Version { .. }
     let short = parse_ok(["-V"])
     assert short is .Version { .. }
-    let v = provide { std.sys.SystemFs } { read_repo_version() }
+    let v = contracts.version.DECLARED_VERSION
     assert !v.is_empty()
     assert version_text(v) == "zerodeck ${v}"
+}
+
+test "clap-compatible parsing rejects missing option values duplicates and consumes double dash" {
+    let missing_output = parse_err(["backup", "--output", "--json"])
+    assert missing_output.kind == .MissingValue
+    assert missing_output.exit_code == .Usage
+
+    // A global flag immediately in a subcommand option's value position is not swallowed.
+    let missing_output_extra = parse_err(["backup", "--output", "--json", "extra"])
+    assert missing_output_extra.kind == .MissingValue
+
+    let missing_channel = parse_err(["update", "--channel", "--json"])
+    assert missing_channel.kind == .MissingValue
+    assert missing_channel.exit_code == .Usage
+
+    let dup_json = parse_err(["--json", "status", "--json"])
+    assert dup_json.kind == .DuplicateArgument
+    assert dup_json.exit_code == .Usage
+    let dup_root = parse_err(["--root", "/a", "status", "--root=/b"])
+    assert dup_root.kind == .DuplicateArgument
+    let dup_channel = parse_err(["update", "--channel", "stable", "--channel=beta"])
+    assert dup_channel.kind == .DuplicateArgument
+    let dup_lines = parse_err(["logs", "--lines", "1", "--lines", "2"])
+    assert dup_lines.kind == .DuplicateArgument
+    let dup_full = parse_err(["switch", "pr", "1", "--full", "--full"])
+    assert dup_full.kind == .DuplicateArgument
+    let dup_output = parse_err(["backup", "--output", "/a", "--output", "/b"])
+    assert dup_output.kind == .DuplicateArgument
+    let dup_archive = parse_err(["restore", "--archive", "/a", "--archive", "/b", "--sha256", "x"])
+    assert dup_archive.kind == .DuplicateArgument
+
+    assert parse_ok(["status", "--"]) is .Status { .. }
+    assert parse_ok(["restart", "--"]) is .Restart { .. }
+    assert parse_ok(["uninstall", "--"]) is .Uninstall { .. }
+    assert parse_ok(["rollback", "--"]) is .Rollback { .. }
+    assert parse_err(["status", "--", "--json"]).kind == .UnexpectedArgument
+    let switch_dash = parse_ok(["switch", "--", "--full"])
+    match switch_dash {
+        .Switch { target, full, .. } => {
+            assert full == false
+            assert target.len() == 1u64
+            assert target[0u64] == "--full"
+        }
+        _ => assert false,
+    }
 }
 
 // --- 3. Help text snapshots for every command ---
@@ -512,10 +534,54 @@ test "json renderers match controller schemas and escape strings" {
         .Some("digest-1"),
         .Some("stable"),
         false,
+        .None,
+        .None,
+        .None,
         0u64,
         1u64,
     )
     assert status == "{\"schema\":1,\"controller_version\":\"0.1.7\",\"current\":\"aaaa\",\"last_confirmed\":\"aaaa\",\"rollback\":null,\"installed_version\":\"0.1.7\",\"installed_build_id\":\"build-1\",\"installed_digest\":\"digest-1\",\"selected_channel\":\"stable\",\"pinned\":false,\"pending\":null,\"preview\":null,\"update\":null,\"quarantined\":0,\"updated_at\":1}"
+
+    let rich_status = status_public_json(
+        "0.1.7",
+        .None,
+        .Some("aaaa"),
+        .Some("roll"),
+        .Some("0.1.7"),
+        .None,
+        .None,
+        .None,
+        true,
+        .Some(PublicPending {
+            phase: "switched",
+            candidate: .Some("bbbb"),
+            previous: .Some("aaaa"),
+            was_running: true,
+        }),
+        .Some(PublicPreview {
+            pr: 7u64,
+            version: "0.2.0".clone(),
+            build_id: "build-p".clone(),
+            digest: "digest-p".clone(),
+            tested_sha: .Some("sha-p".clone()),
+            scope: .Some("full".clone()),
+            anchor: .Some("anchor-p".clone()),
+            previous_preview: .None,
+            expires: 77u64,
+        }),
+        .Some(PublicUpdate {
+            checked_at: 9u64,
+            channel: "stable".clone(),
+            outcome: .Available,
+            available_version: .Some("0.2.0".clone()),
+            available_digest: .Some("digest-p".clone()),
+            valid_until: .Some(99u64),
+            failure: .None,
+        }),
+        2u64,
+        1234u64,
+    )
+    assert rich_status == "{\"schema\":1,\"controller_version\":\"0.1.7\",\"current\":null,\"last_confirmed\":\"aaaa\",\"rollback\":\"roll\",\"installed_version\":\"0.1.7\",\"installed_build_id\":null,\"installed_digest\":null,\"selected_channel\":null,\"pinned\":true,\"pending\":{\"phase\":\"switched\",\"candidate\":\"bbbb\",\"previous\":\"aaaa\",\"was_running\":true},\"preview\":{\"pr\":7,\"version\":\"0.2.0\",\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"tested_sha\":\"sha-p\",\"scope\":\"full\",\"anchor\":\"anchor-p\",\"previous_preview\":null,\"expires\":77},\"update\":{\"checked_at\":9,\"channel\":\"stable\",\"outcome\":\"available\",\"available_version\":\"0.2.0\",\"available_digest\":\"digest-p\",\"valid_until\":99,\"failure\":null},\"quarantined\":2,\"updated_at\":1234}"
 
     let checks: [DoctorCheckJson] = [
         DoctorCheckJson { name: "active generation", status: "ok", detail: "gen\"1", code: .Some("OK") },
@@ -526,6 +592,17 @@ test "json renderers match controller schemas and escape strings" {
     assert update_check_unavailable_json(.Beta) == "{\"kind\":\"unavailable\",\"channel\":\"beta\",\"available\":null}"
     assert update_check_pinned_json("0.1.7", "bld") == "{\"kind\":\"pinned\",\"pinned\":\"0.1.7\",\"build_id\":\"bld\",\"available\":null}"
     assert update_check_error_json(.Some(.Stable), "boom") == "{\"kind\":\"error\",\"channel\":\"stable\",\"available\":null,\"error\":\"boom\"}"
+    let preview = UpdateCheckPreview {
+        pr: 7u64,
+        version: "0.2.0-preview.1".clone(),
+        build_id: "build-p".clone(),
+        digest: "digest-p".clone(),
+        scope: "managed".clone(),
+        expires: 77u64,
+    }
+    assert update_check_preview_json(preview.clone(), .None) == "{\"kind\":\"preview\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":null}"
+    assert update_check_preview_json(preview.clone(), .Some(ReleaseSummary { version: "0.1.8".clone(), digest: "dig".clone(), build_id: "bld".clone() })) == "{\"kind\":\"preview\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":{\"version\":\"0.1.8\",\"digest\":\"dig\",\"build_id\":\"bld\"}}"
+    assert update_check_preview_error_json(preview, "boom") == "{\"kind\":\"error\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":null,\"error\":\"boom\"}"
 
     assert qam_status_json(
         .Auto,

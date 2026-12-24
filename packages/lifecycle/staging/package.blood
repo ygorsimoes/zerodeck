@@ -4,7 +4,7 @@
 /// (`caps: []`). The network adapter executes the returned `StagePlan`.
 Package {
     name: "staging"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: []
     deps: [

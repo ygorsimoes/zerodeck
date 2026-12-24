@@ -9,6 +9,7 @@
 Package {
     name: "processes"
     src: "."
+    version: "0.1.7"
     caps: []
     test_caps: [.Fs, .Clock, .Process]
     ffi: Ffi {

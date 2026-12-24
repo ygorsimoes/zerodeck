@@ -139,3 +139,51 @@ Other traps: `Mutex` re-entry/poison traps; unseeded `std.Map`/`Set`/`OrderedMap
 8. **Every changed durable/codec rule gets a `*_tests.blood` proof: seeded `(seed: u64)` roots, `MemFs`/`Clock.Test`/`Env.Test`/`Stdio.Capture`, `TempDir` only for real disk, `verify` property/model/linearizability/mutation gates, plus `--fuzz`/`--replay` and `--asan`/`--tsan`/`--ubsan` runs.** (testing.md, pkg/verify README, compiler-workflow.md, blood-defaults.md)
 9. **Follow the lexicon: omit redundant syntax, pass `mut`/`move` at call sites, use the clone ladder with explicit `.clone()` only for owned duplicates, `T.new`/`T.from_*`/`T.try_*`/`T.as_*`/`T.to_*`/`T.into_*`, bare `Error` names, no file-scope prefixes, explicit `pub`/`priv`.** (style.md, naming.md, blood-style.md §7)
 10. **Treat every trap as a process exit that skips cleanup: use checked/Option paths for untrusted input, clamp conversions, bound arithmetic with `@overflow(wrap)` only where wrapping is intended, avoid hostile-key `Map` and large `Copy` structs, and keep unaudited `pkg/tls`/`std.crypto` out of production.** (traps.md, blood-defaults.md, perf.md, pkg/tls README)
+
+## 10. Rules applied in the CLI, graph, version and DTO tooling correction pass
+
+The following rules are now enforced in code and scripts, not only described:
+
+- **Single version writer.** Root `VERSION` is the only declared version. `tools/gen-version.sh`
+  writes every Blood `package.blood` `version:` field, the marked `DECLARED_VERSION` /
+  `DECLARED_PYTHON_VERSION` constants in `packages/contracts/version.blood`, and the independent
+  generated `apps/recover/version.blood` constant. `apps/cli/main.blood` consumes
+  `contracts.version.DECLARED_VERSION`; `apps/recover/cli.blood` consumes its generated
+  `DECLARED_VERSION`. Neither binary reads a `VERSION` file from the cwd nor keeps a literal
+  `VERSION_TEXT`. `tools/check-version.sh` runs `tools/gen-version.sh --check` and rejects those
+  forbidden patterns from any cwd.
+- **CLI JSON parity.** `status_public_json` renders the real `PublicStatus` fields (`pending`,
+  `preview`, `update`, plus all scalar fields), never hardcoded nulls. The five
+  `UpdateCheckReport` shapes (`available`, `unavailable`, `pinned`, `preview`, `error`) and the
+  preview-bearing error are rendered explicitly; the preview object keeps the sorted key order of
+  Rust's `serde_json::Value` (BTreeMap without `preserve_order`).
+- **Clap-compatible CLI parsing.** An option expecting a separate value rejects a following option
+  token (`--output --json`) instead of swallowing it, including when the next token is a global
+  flag; duplicate global or subcommand flags are rejected with `DuplicateArgument`; `--` is
+  consumed uniformly as the option terminator. Public `uninstall` does not require local `--yes`:
+  it forwards the plain command and lets the controller own confirmation/exit `2`. `repair` is a
+  direct installer flow (`install --force-reinstall --root --keys --config-dir` plus optional
+  `--check`/`--yes` and metadata/targets URLs read from `<config-dir>/update.env`); `reset-cef` is
+  modeled as a direct daemon flow.
+- **Permission-matrix graph gate.** `tools/check-graph.sh` parses `package.blood` manifests and
+  `package.lock` (including nested `Dep`/caps blocks) and enforces the §5.2 matrix: allowed
+  direct/test dependencies per app/package (seven apps: `daemon`, `cli`, `controller`, `installer`,
+  `recover`, `release`, `signer`; external `test_deps` only for lock `test_only` providers),
+  declared `caps` within the role ceiling, mandatory `caps: []` for pure domain packages, `Dep`
+  caps not exceeding the target package or lock ceiling, `pkg/http` only from
+  `packages/runtime/gateway*`, transitive unreviewed-crypto blocking (including through `pkg/http`
+  outside the gateway exception), `apps/recover` independence (only `recover_reader`), FFI only in
+  `packages/platform/*` with explicit `symbols` and only the `spawn.c`/`safe_open.c` C shims,
+  `allow_ffi: true` only from apps/platform to an FFI platform provider, TLS source references
+  blocked, and `std.crypto` allowed only in `packages/lifecycle/trust_crypto/trust_crypto.blood`.
+- **DTO generator metadata and atomic output.** `tools/dto-gen` validates every metadata field it
+  reads: `rename_all` must derive the declared wire names from `rust_name`; `optional_fields_nullable`
+  derives `nullable = optional && optional_fields_nullable`; `skip_serializing_if_none` requires an
+  optional field; `default` is validated (field default is metadata-only for TS, variant default is
+  only valid on a single `string_enum` variant); `untagged` must match `untagged_enum`; `tag` is
+  required only for `tagged_enum`; `flatten` is only valid on structs with struct targets and is
+  cycle-detected. Output is written with atomic `write_durable` and orphan `.ts` files are removed;
+  the 44 golden TypeScript files remain byte-for-byte identical.
+- **Current workspace state.** 7 apps, 32 packages under `packages/`, 1 tool (`tools/dto-gen`), 40
+  `package.blood` manifests, 65 `*_tests.blood` files and 538 native tests passing, with
+  `check-graph: ok (40 pacotes)` and `check-version: ok (0.1.7)`.

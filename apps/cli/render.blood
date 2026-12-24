@@ -74,7 +74,181 @@ pub fn status_unavailable_json() -> str {
     "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
 }
 
-/// Redacted `PublicStatus` summary JSON emitted by `zerodeck status --json`.
+/// Redacted pending activation entry nested in `PublicStatus` (`public_status.rs:34-39`).
+@derive(Eq)
+pub struct PublicPending {
+    pub phase: str,
+    pub candidate: Option<str>,
+    pub previous: Option<str>,
+    pub was_running: bool,
+}
+
+/// Redacted active preview entry nested in `PublicStatus` (`public_status.rs:43-57`).
+@derive(Eq)
+pub struct PublicPreview {
+    pub pr: u64,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub tested_sha: Option<str>,
+    pub scope: Option<str>,
+    pub anchor: Option<str>,
+    pub previous_preview: Option<str>,
+    pub expires: u64,
+}
+
+/// Result of the most recent signed update check (`update.rs`).
+@derive(Copy, Eq)
+pub enum UpdateOutcome {
+    UpToDate,
+    Available,
+    Failed,
+}
+
+pub fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
+    match outcome {
+        .UpToDate => "up_to_date",
+        .Available => "available",
+        .Failed => "failed",
+    }
+}
+
+/// Coarse failure code of the most recent signed update check (`update.rs`).
+@derive(Copy, Eq)
+pub enum UpdateCheckFailure {
+    Unreachable,
+    Rejected,
+    Expired,
+    Invalid,
+}
+
+pub fn UpdateCheckFailure.as_str(failure: UpdateCheckFailure) -> str {
+    match failure {
+        .Unreachable => "unreachable",
+        .Rejected => "rejected",
+        .Expired => "expired",
+        .Invalid => "invalid",
+    }
+}
+
+/// Public-safe summary of the last signed update check (`public_status.rs:96-104`).
+@derive(Eq)
+pub struct PublicUpdate {
+    pub checked_at: u64,
+    pub channel: str,
+    pub outcome: UpdateOutcome,
+    pub available_version: Option<str>,
+    pub available_digest: Option<str>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<UpdateCheckFailure>,
+}
+
+/// Release summary emitted in `UpdateCheckReport.available` (`main.rs:5710-5722`).
+@derive(Eq)
+pub struct ReleaseSummary {
+    pub version: str,
+    pub digest: str,
+    pub build_id: str,
+}
+
+/// Preview summary emitted in `UpdateCheckReport.preview` (`main.rs:5734-5745`).
+@derive(Eq)
+pub struct UpdateCheckPreview {
+    pub pr: u64,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub scope: str,
+    pub expires: u64,
+}
+
+fn push_json_opt_u64(mut b: std.bytes.Bytes, value: Option<u64>) {
+    match value {
+        .Some(n) => b.push_u64(n),
+        .None => b.push_str("null"),
+    }
+}
+
+fn push_json_bool(mut b: std.bytes.Bytes, value: bool) {
+    if value {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+fn push_public_pending_json(mut b: std.bytes.Bytes, pending: Option<PublicPending>) {
+    match pending {
+        .None => b.push_str("null"),
+        .Some(p) => {
+            b.push_str("{\"phase\":")
+            push_json_str(mut b, p.phase)
+            b.push_str(",\"candidate\":")
+            push_json_opt_str(mut b, p.candidate)
+            b.push_str(",\"previous\":")
+            push_json_opt_str(mut b, p.previous)
+            b.push_str(",\"was_running\":")
+            push_json_bool(mut b, p.was_running)
+            b.push_str("}")
+        }
+    }
+}
+
+fn push_public_preview_json(mut b: std.bytes.Bytes, preview: Option<PublicPreview>) {
+    match preview {
+        .None => b.push_str("null"),
+        .Some(p) => {
+            b.push_str("{\"pr\":")
+            b.push_u64(p.pr)
+            b.push_str(",\"version\":")
+            push_json_str(mut b, p.version)
+            b.push_str(",\"build_id\":")
+            push_json_str(mut b, p.build_id)
+            b.push_str(",\"digest\":")
+            push_json_str(mut b, p.digest)
+            b.push_str(",\"tested_sha\":")
+            push_json_opt_str(mut b, p.tested_sha)
+            b.push_str(",\"scope\":")
+            push_json_opt_str(mut b, p.scope)
+            b.push_str(",\"anchor\":")
+            push_json_opt_str(mut b, p.anchor)
+            b.push_str(",\"previous_preview\":")
+            push_json_opt_str(mut b, p.previous_preview)
+            b.push_str(",\"expires\":")
+            b.push_u64(p.expires)
+            b.push_str("}")
+        }
+    }
+}
+
+fn push_public_update_json(mut b: std.bytes.Bytes, update: Option<PublicUpdate>) {
+    match update {
+        .None => b.push_str("null"),
+        .Some(u) => {
+            b.push_str("{\"checked_at\":")
+            b.push_u64(u.checked_at)
+            b.push_str(",\"channel\":")
+            push_json_str(mut b, u.channel)
+            b.push_str(",\"outcome\":")
+            push_json_str(mut b, u.outcome.as_str())
+            b.push_str(",\"available_version\":")
+            push_json_opt_str(mut b, u.available_version)
+            b.push_str(",\"available_digest\":")
+            push_json_opt_str(mut b, u.available_digest)
+            b.push_str(",\"valid_until\":")
+            push_json_opt_u64(mut b, u.valid_until)
+            b.push_str(",\"failure\":")
+            match u.failure {
+                .Some(f) => push_json_str(mut b, f.as_str()),
+                .None => b.push_str("null"),
+            }
+            b.push_str("}")
+        }
+    }
+}
+
+/// Redacted `PublicStatus` summary JSON emitted by `zerodeck status --json`
+/// (`crates/zerodeck-updater/src/public_status.rs:61-132`).
 pub fn status_public_json(
     controller_version: str,
     current: Option<str>,
@@ -85,6 +259,9 @@ pub fn status_public_json(
     installed_digest: Option<str>,
     selected_channel: Option<str>,
     pinned: bool,
+    pending: Option<PublicPending>,
+    preview: Option<PublicPreview>,
+    update: Option<PublicUpdate>,
     quarantined: u64,
     updated_at: u64,
 ) -> str {
@@ -106,8 +283,14 @@ pub fn status_public_json(
     b.push_str(",\"selected_channel\":")
     push_json_opt_str(mut b, selected_channel)
     b.push_str(",\"pinned\":")
-    if pinned { b.push_str("true") } else { b.push_str("false") }
-    b.push_str(",\"pending\":null,\"preview\":null,\"update\":null,\"quarantined\":")
+    push_json_bool(mut b, pinned)
+    b.push_str(",\"pending\":")
+    push_public_pending_json(mut b, pending)
+    b.push_str(",\"preview\":")
+    push_public_preview_json(mut b, preview)
+    b.push_str(",\"update\":")
+    push_public_update_json(mut b, update)
+    b.push_str(",\"quarantined\":")
     b.push_u64(quarantined)
     b.push_str(",\"updated_at\":")
     b.push_u64(updated_at)
@@ -128,7 +311,7 @@ pub struct DoctorCheckJson {
 pub fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"healthy\":")
-    if healthy { b.push_str("true") } else { b.push_str("false") }
+    push_json_bool(mut b, healthy)
     b.push_str(",\"checks\":[")
     let i: u64 = 0u64
     while i < checks.len() {
@@ -156,8 +339,42 @@ pub fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
     bytes_to_json(b)
 }
 
+fn push_release_summary_json(mut b: std.bytes.Bytes, available: Option<ReleaseSummary>) {
+    match available {
+        .None => b.push_str("null"),
+        .Some(release) => {
+            b.push_str("{\"version\":")
+            push_json_str(mut b, release.version)
+            b.push_str(",\"digest\":")
+            push_json_str(mut b, release.digest)
+            b.push_str(",\"build_id\":")
+            push_json_str(mut b, release.build_id)
+            b.push_str("}")
+        }
+    }
+}
+
+fn push_update_check_preview_json(mut b: std.bytes.Bytes, preview: UpdateCheckPreview) {
+    // Rust builds this object as serde_json::Value (BTreeMap, no preserve_order), so keys
+    // serialize in sorted byte order rather than source order.
+    b.push_str("{\"build_id\":")
+    push_json_str(mut b, preview.build_id)
+    b.push_str(",\"digest\":")
+    push_json_str(mut b, preview.digest)
+    b.push_str(",\"expires\":")
+    b.push_u64(preview.expires)
+    b.push_str(",\"pr\":")
+    b.push_u64(preview.pr)
+    b.push_str(",\"scope\":")
+    push_json_str(mut b, preview.scope)
+    b.push_str(",\"version\":")
+    push_json_str(mut b, preview.version)
+    b.push_str("}")
+}
+
 /// Discriminated `UpdateCheckReport` JSON emitted by `update --json` / `upgrade --check --json`
-/// (`main.rs:5660-5705`).
+/// (`main.rs:5660-5705`): all five variants (`available`, `unavailable`, `pinned`, `preview`,
+/// `error`, including the preview-bearing error).
 pub fn update_check_available_json(
     channel: Channel,
     version: str,
@@ -167,13 +384,13 @@ pub fn update_check_available_json(
     let b = std.bytes.Bytes.new()
     b.push_str("{\"kind\":\"available\",\"channel\":")
     push_json_str(mut b, channel.as_str())
-    b.push_str(",\"available\":{\"version\":")
-    push_json_str(mut b, version)
-    b.push_str(",\"digest\":")
-    push_json_str(mut b, digest)
-    b.push_str(",\"build_id\":")
-    push_json_str(mut b, build_id)
-    b.push_str("}}")
+    b.push_str(",\"available\":")
+    push_release_summary_json(mut b, .Some(ReleaseSummary {
+        version: version.clone(),
+        digest: digest.clone(),
+        build_id: build_id.clone(),
+    }))
+    b.push_str("}")
     bytes_to_json(b)
 }
 
@@ -195,17 +412,52 @@ pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
     bytes_to_json(b)
 }
 
-pub fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
+pub fn update_check_preview_json(
+    preview: UpdateCheckPreview,
+    available: Option<ReleaseSummary>,
+) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"kind\":\"error\",\"channel\":")
+    b.push_str("{\"kind\":\"preview\",\"preview\":")
+    push_update_check_preview_json(mut b, preview)
+    b.push_str(",\"available\":")
+    push_release_summary_json(mut b, available)
+    b.push_str("}")
+    bytes_to_json(b)
+}
+
+fn update_check_error_with(
+    channel: Option<Channel>,
+    preview: Option<UpdateCheckPreview>,
+    error: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":\"error\"")
     match channel {
-        .Some(ch) => push_json_str(mut b, ch.as_str()),
-        .None => b.push_str("null"),
+        .Some(ch) => {
+            b.push_str(",\"channel\":")
+            push_json_str(mut b, ch.as_str())
+        }
+        .None => {}
+    }
+    match preview {
+        .Some(p) => {
+            b.push_str(",\"preview\":")
+            push_update_check_preview_json(mut b, p)
+        }
+        .None => {}
     }
     b.push_str(",\"available\":null,\"error\":")
     push_json_str(mut b, error)
     b.push_str("}")
     bytes_to_json(b)
+}
+
+pub fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
+    update_check_error_with(channel, .None, error)
+}
+
+pub fn update_check_preview_error_json(preview: UpdateCheckPreview, error: str) -> str {
+    update_check_error_with(.None, .Some(preview.clone()), error)
 }
 
 /// JSON emitted by `zerodeck qam status --json` (`main.rs:4220`).

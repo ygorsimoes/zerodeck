@@ -174,9 +174,106 @@ test "parse_dto rejects future schema and unknown kind" {
     std.test.assert_eq("unknown kind rejected", res2.is_err(), true)
 }
 
-test "write_all writes all 44 files to target dir" {
+priv fn render_one(json_text: str) -> Result<str, GenError> {
+    let dto = parse_dto(json_text, "Test.json")?
+    let all = Vec.new<DtoSpec>()
+    all.push(clone_dto(dto))
+    render_dto(dto, all.view_of())
+}
+
+test "rename_all derives and validates struct field and enum variant wire names" {
+    let ok_struct = "{\"schema\":1,\"name\":\"Renamed\",\"kind\":\"struct\",\"rename_all\":\"camelCase\",\"untagged\":false,\"optional_fields_nullable\":false,\"fields\":[{\"rust_name\":\"release_id\",\"name\":\"releaseId\",\"type\":\"u64\",\"optional\":false,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false}]}"
+    match render_one(ok_struct) {
+        .Ok(content) => std.test.assert_eq("derived camelCase name", content.contains("releaseId: number,"), true),
+        .Err(_) => assert false,
+    }
+    let bad_struct = "{\"schema\":1,\"name\":\"Renamed\",\"kind\":\"struct\",\"rename_all\":\"camelCase\",\"untagged\":false,\"optional_fields_nullable\":false,\"fields\":[{\"rust_name\":\"release_id\",\"name\":\"release_id\",\"type\":\"u64\",\"optional\":false,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false}]}"
+    std.test.assert_eq("inconsistent field name rejected", parse_dto(bad_struct, "Renamed.json").is_err(), true)
+
+    let ok_enum = "{\"schema\":1,\"name\":\"State\",\"kind\":\"string_enum\",\"rename_all\":\"snake_case\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"UpToDate\",\"name\":\"up_to_date\",\"doc\":[]}]}"
+    match render_one(ok_enum) {
+        .Ok(content) => std.test.assert_eq("derived variant name", content.contains("\"up_to_date\""), true),
+        .Err(_) => assert false,
+    }
+    let bad_enum = "{\"schema\":1,\"name\":\"State\",\"kind\":\"string_enum\",\"rename_all\":\"kebab-case\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"CliOnly\",\"name\":\"cli_only\",\"doc\":[]}]}"
+    std.test.assert_eq("inconsistent variant name rejected", parse_dto(bad_enum, "State.json").is_err(), true)
+}
+
+test "optional nullable skip and default metadata are validated" {
+    let nullable_ok = "{\"schema\":1,\"name\":\"Opt\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":true,\"fields\":[{\"rust_name\":\"maybe\",\"name\":\"maybe\",\"type\":\"string\",\"optional\":true,\"nullable\":true,\"default\":true,\"skip_serializing_if_none\":true}]}"
+    match render_one(nullable_ok) {
+        .Ok(content) => std.test.assert_eq("optional nullable rendered", content.contains("maybe?: string | null,"), true),
+        .Err(_) => assert false,
+    }
+    let optional_only = "{\"schema\":1,\"name\":\"Opt\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"fields\":[{\"rust_name\":\"maybe\",\"name\":\"maybe\",\"type\":\"string\",\"optional\":true,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false}]}"
+    match render_one(optional_only) {
+        .Ok(content) => {
+            std.test.assert_eq("optional without nullable rendered", content.contains("maybe?: string,"), true)
+            std.test.assert_eq("no nullable union", content.contains("maybe?: string | null"), false)
+        }
+        .Err(_) => assert false,
+    }
+    let nullable_mismatch = "{\"schema\":1,\"name\":\"Opt\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":true,\"fields\":[{\"rust_name\":\"maybe\",\"name\":\"maybe\",\"type\":\"string\",\"optional\":true,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false}]}"
+    std.test.assert_eq("nullable mismatch rejected", parse_dto(nullable_mismatch, "Opt.json").is_err(), true)
+    let required_nullable = "{\"schema\":1,\"name\":\"Opt\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":true,\"fields\":[{\"rust_name\":\"always\",\"name\":\"always\",\"type\":\"string\",\"optional\":false,\"nullable\":true,\"default\":false,\"skip_serializing_if_none\":false}]}"
+    std.test.assert_eq("required nullable rejected", parse_dto(required_nullable, "Opt.json").is_err(), true)
+    let skip_required = "{\"schema\":1,\"name\":\"Opt\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"fields\":[{\"rust_name\":\"always\",\"name\":\"always\",\"type\":\"string\",\"optional\":false,\"nullable\":false,\"default\":true,\"skip_serializing_if_none\":true}]}"
+    std.test.assert_eq("skip_serializing_if_none requires optional", parse_dto(skip_required, "Opt.json").is_err(), true)
+    // `default` on a required field is valid serde metadata and must not change the TS shape.
+    let default_required = "{\"schema\":1,\"name\":\"Def\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"fields\":[{\"rust_name\":\"value\",\"name\":\"value\",\"type\":\"u64\",\"optional\":false,\"nullable\":false,\"default\":true,\"skip_serializing_if_none\":false}]}"
+    match render_one(default_required) {
+        .Ok(content) => std.test.assert_eq("default field stays required", content.contains("value: number,"), true),
+        .Err(_) => assert false,
+    }
+    let bad_variant_default = "{\"schema\":1,\"name\":\"Choice\",\"kind\":\"tagged_enum\",\"tag\":\"kind\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"One\",\"name\":\"one\",\"default\":true,\"doc\":[],\"fields\":[]}]}"
+    std.test.assert_eq("variant default only on string enum", parse_dto(bad_variant_default, "Choice.json").is_err(), true)
+    let duplicate_variant_default = "{\"schema\":1,\"name\":\"State\",\"kind\":\"string_enum\",\"rename_all\":\"snake_case\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"One\",\"name\":\"one\",\"default\":true,\"doc\":[]},{\"rust_name\":\"Two\",\"name\":\"two\",\"default\":true,\"doc\":[]}]}"
+    std.test.assert_eq("duplicate variant default rejected", parse_dto(duplicate_variant_default, "State.json").is_err(), true)
+}
+
+test "tagged and untagged metadata match kind and render correctly" {
+    let tagged_ok = "{\"schema\":1,\"name\":\"Tagged\",\"kind\":\"tagged_enum\",\"rename_all\":\"snake_case\",\"tag\":\"kind\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"CheckNow\",\"name\":\"check_now\",\"doc\":[],\"fields\":[]}]}"
+    match render_one(tagged_ok) {
+        .Ok(content) => std.test.assert_eq("tagged enum renders tag", content.contains("{ \"kind\": \"check_now\" }"), true),
+        .Err(_) => assert false,
+    }
+    let tagged_no_tag = "{\"schema\":1,\"name\":\"Tagged\",\"kind\":\"tagged_enum\",\"rename_all\":\"snake_case\",\"tag\":null,\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"CheckNow\",\"name\":\"check_now\",\"doc\":[],\"fields\":[]}]}"
+    std.test.assert_eq("tagged enum requires tag", parse_dto(tagged_no_tag, "Tagged.json").is_err(), true)
+    let untagged_ok = "{\"schema\":1,\"name\":\"Choice\",\"kind\":\"untagged_enum\",\"rename_all\":null,\"tag\":null,\"untagged\":true,\"optional_fields_nullable\":false,\"variants\":[{\"rust_name\":\"Alpha\",\"type\":\"Alpha\",\"doc\":[]},{\"rust_name\":\"Beta\",\"type\":\"Beta\",\"doc\":[]}]}"
+    match render_one(untagged_ok) {
+        .Ok(content) => std.test.assert_eq("untagged union rendered", content.contains("export type Choice = Alpha | Beta;"), true),
+        .Err(_) => assert false,
+    }
+    let untagged_bad_kind = "{\"schema\":1,\"name\":\"Choice\",\"kind\":\"tagged_enum\",\"tag\":\"kind\",\"untagged\":true,\"optional_fields_nullable\":false,\"variants\":[]}"
+    std.test.assert_eq("untagged=true vs tagged kind rejected", parse_dto(untagged_bad_kind, "Choice.json").is_err(), true)
+    let untagged_missing_flag = "{\"schema\":1,\"name\":\"Choice\",\"kind\":\"untagged_enum\",\"untagged\":false,\"optional_fields_nullable\":false,\"variants\":[]}"
+    std.test.assert_eq("untagged kind requires untagged=true", parse_dto(untagged_missing_flag, "Choice.json").is_err(), true)
+}
+
+test "flatten rejects unknown targets and cycles" {
+    let unknown_json = "{\"schema\":1,\"name\":\"A\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"flatten\":[\"Missing\"],\"fields\":[]}"
+    let a = parse_dto(unknown_json, "A.json")?
+    let only = Vec.new<DtoSpec>()
+    only.push(clone_dto(a))
+    std.test.assert_eq("unknown flatten target rejected", generate_from_dtos(only.view_of()).is_err(), true)
+
+    let a_json = "{\"schema\":1,\"name\":\"A\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"flatten\":[\"B\"],\"fields\":[]}"
+    let b_json = "{\"schema\":1,\"name\":\"B\",\"kind\":\"struct\",\"untagged\":false,\"optional_fields_nullable\":false,\"flatten\":[\"A\"],\"fields\":[]}"
+    let da = parse_dto(a_json, "A.json")?
+    let db = parse_dto(b_json, "B.json")?
+    let cycle = Vec.new<DtoSpec>()
+    cycle.push(clone_dto(da))
+    cycle.push(clone_dto(db))
+    std.test.assert_eq("flatten cycle rejected", generate_from_dtos(cycle.view_of()).is_err(), true)
+}
+
+test "write_all writes all 44 files atomically and removes stale ts files" {
     provide { std.sys.SystemFs } {
         let out_dir = ".blood/dto-gen-test-out"
+        let _ = try { std.sys.Fs.remove_tree(out_dir)?; () } catch { _ => () }
+        std.sys.Fs.make_dir_all(out_dir)?
+        std.sys.Fs.write("$out_dir/Stale.ts", std.bytes.of_str("stale"))?
+        std.sys.Fs.write("$out_dir/keep.txt", std.bytes.of_str("keep"))?
         let written = match write_all("contracts/dto", out_dir) {
             .Ok(n) => n,
             .Err(_) => {
@@ -185,8 +282,12 @@ test "write_all writes all 44 files to target dir" {
             }
         }
         std.test.assert_eq("wrote 44 files", written, 44)
+        std.test.assert_eq("stale ts removed", std.sys.Fs.exists("$out_dir/Stale.ts")?, false)
+        std.test.assert_eq("non-ts kept", std.sys.Fs.exists("$out_dir/keep.txt")?, true)
         let out_names = list_golden_ts_names(out_dir)
         std.test.assert_eq("out dir has 44 ts files", out_names.len(), 44)
+        let entries = std.sys.Fs.list(out_dir)?
+        std.test.assert_eq("no temp files left behind", entries.len(), 45)
         let golden_dir = "frontend/src/protocol/generated"
         for i in 0u64..out_names.len() {
             let name = out_names[i]
@@ -194,5 +295,6 @@ test "write_all writes all 44 files to target dir" {
             let b = read_file_bytes("$golden_dir/$name")
             std.test.assert_eq("written file matches golden", bytes_equal(a.view_of(), b.view_of()), true)
         }
+        let _ = try { std.sys.Fs.remove_tree(out_dir)?; () } catch { _ => () }
     }
 }

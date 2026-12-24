@@ -4,6 +4,7 @@ namespace zerodeck_cli
 fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let target = Vec.new<str>()
     let full = false
+    let seen_full = false
     let saw_dd = false
     let i: u64 = 0u64
     while i < tokens.len() {
@@ -17,7 +18,9 @@ fn parse_switch(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--full" => {
+                    if seen_full { return .Err(duplicate_arg("--full")) }
                     reject_bool_value("--full", inline)?
+                    seen_full = true
                     full = true
                 }
                 _ => {

@@ -1,7 +1,7 @@
 /// `zerodeck` entry point.
 ///
-/// Serves `--help`, `help [SUBCOMMAND]` and `--version` (reading `VERSION` from disk) and
-/// delegates every other command through `zerodeck_cli.execute_command`.
+/// Serves `--help`, `help [SUBCOMMAND]` and `--version` from the generated version constant
+/// and delegates every other command through `zerodeck_cli.execute_command`.
 namespace zerodeck_cli
 
 fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -48,16 +48,6 @@ fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
     }
 }
 
-fn read_version() -> Result<str, str> needs { std.sys.Fs } {
-    try {
-        let raw = std.sys.Fs.read_text("VERSION")?
-        .Ok(raw.trim())
-    } catch {
-        std.sys.IoError { .. } => .Err("cannot read VERSION"),
-        std.Malformed { .. } => .Err("VERSION is not valid UTF-8"),
-    }
-}
-
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
     let env = read_env_defaults()
@@ -66,13 +56,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } 
             write_stdout_line(help_text(target))
         }
         .Ok(.Version { .. }) => {
-            match read_version() {
-                .Ok(v) => write_stdout_line(version_text(v)),
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("zerodeck: ${msg}")
-                    std.sys.Process.exit(ExitCode.Usage.code())
-                }
-            }
+            write_stdout_line(version_text(contracts.version.DECLARED_VERSION))
         }
         .Ok(cmd) => {
             let paths: TargetPaths = load_target_paths()

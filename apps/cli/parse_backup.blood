@@ -4,6 +4,8 @@ namespace zerodeck_cli
 fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<Command, CliError> {
     let output: Option<str> = .None
     let homebrew = env.homebrew.clone()
+    let seen_output = false
+    let seen_homebrew = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -19,13 +21,17 @@ fn parse_backup(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<C
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--output" => {
+                    if seen_output { return .Err(duplicate_arg("--output")) }
                     let (v, next_i) = take_value(tokens, i, "--output", inline)?
                     i = next_i
+                    seen_output = true
                     output = .Some(v)
                 }
                 "--homebrew" => {
+                    if seen_homebrew { return .Err(duplicate_arg("--homebrew")) }
                     let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
                     i = next_i
+                    seen_homebrew = true
                     homebrew = v
                 }
                 _ => {
@@ -55,6 +61,9 @@ fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<
     let archive: Option<str> = .None
     let sha256: Option<str> = .None
     let homebrew = env.homebrew.clone()
+    let seen_archive = false
+    let seen_sha256 = false
+    let seen_homebrew = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -70,18 +79,24 @@ fn parse_restore(tokens: [str], flags: GlobalFlags, env: EnvDefaults) -> Result<
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--archive" => {
+                    if seen_archive { return .Err(duplicate_arg("--archive")) }
                     let (v, next_i) = take_value(tokens, i, "--archive", inline)?
                     i = next_i
+                    seen_archive = true
                     archive = .Some(v)
                 }
                 "--sha256" => {
+                    if seen_sha256 { return .Err(duplicate_arg("--sha256")) }
                     let (v, next_i) = take_value(tokens, i, "--sha256", inline)?
                     i = next_i
+                    seen_sha256 = true
                     sha256 = .Some(v)
                 }
                 "--homebrew" => {
+                    if seen_homebrew { return .Err(duplicate_arg("--homebrew")) }
                     let (v, next_i) = take_value(tokens, i, "--homebrew", inline)?
                     i = next_i
+                    seen_homebrew = true
                     homebrew = v
                 }
                 _ => {

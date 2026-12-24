@@ -1,0 +1,16 @@
+/// Loopback DevTools HTTP + RFC 6455 WebSocket transport adapter for `packages/runtime/steam`.
+///
+/// Strictly limited to `[.Net, .Clock]` (no `Fs`, no `Process`, no `pkg/http`, no TLS).
+/// Reuses `ws_session` frame codec (`caps: []`), `steam` state machine (`caps: []`), and
+/// `steam_bundle` injection assembly / CDP JSON codecs (`caps: []`).
+Package {
+    name: "cef_cdp"
+    version: "0.1.0"
+    caps: [.Net, .Clock]
+    test_caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "steam", caps: [] }
+        Dep { name: "steam_bundle", caps: [] }
+        Dep { name: "ws_session", caps: [] }
+    ]
+}

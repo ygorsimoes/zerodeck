@@ -1,0 +1,407 @@
+/// Incremental ZIP reader over an open descriptor (`pread` only, ADR 0006).
+///
+/// The archive is never read whole: the EOCD tail (bounded by 22 + 65,535 comment bytes) and the
+/// central directory are located with `std.sys.Fs.read_at` (`pread`), every local header is
+/// cross-checked, and `open_entry` returns a resumable stream. Stored entries copy directly from
+/// the descriptor; deflated entries are decoded incrementally through the resumable RFC 1952/1951
+/// machinery of `std.compress.gzip` (whose member body is the shared `std.compress.deflate`
+/// codec). The stream computes CRC-32 with `std.hash.crc32_from` on every delivered chunk and
+/// verifies size and CRC at the end, without holding the uncompressed entry in memory.
+namespace archives
+
+priv const EOCD_TAIL_MAX: u64 = 22u64 + 65_535u64
+priv const ZIP_READ_CHUNK: u64 = 65_536u64
+
+priv const GZIP_HEADER: [u8; 10] = [
+    0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+]
+
+/// Parsed ZIP descriptor plus its validated central-directory entries.
+pub struct ZipReader {
+    priv fd: std.os.Fd,
+    priv size: u64,
+    priv entries: Vec<ZipEntry>,
+}
+
+priv struct ParsedZip {
+    priv size: u64,
+    priv entries: Vec<ZipEntry>,
+}
+
+/// A single entry's incremental output stream. The borrow of the reader's descriptor is tracked
+/// by `open_entry`'s `from { r }` origin so the descriptor cannot be closed mid-copy.
+pub struct ZipEntryStream {
+    priv fd: view std.os.Fd,
+    priv method: ZipMethod,
+    priv expected_crc: u32,
+    priv expected_size: u64,
+    priv compressed_size: u64,
+    priv compressed_pos: u64,
+    priv compressed_left: u64,
+    priv total_out: u64,
+    priv crc: u32,
+    priv decoder: std.compress.gzip.Decoder,
+    priv header_sent: bool,
+    priv trailer_sent: bool,
+    priv done: bool,
+}
+
+priv fn read_exact_at(fd: std.os.Fd, at: u64, len: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    if at > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - at {
+        fail .Truncated
+    }
+    if len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0u64
+    while got < len {
+        let want: u64 = len - got
+        let n: u64 = std.sys.Fs.read_at(fd, at + got, want, mut out)?
+        if n == 0u64 {
+            fail .Truncated
+        }
+        if n > want {
+            fail .Malformed
+        }
+        got += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_fd(fd: std.os.Fd, limits: ZipLimits)
+    -> ParsedZip needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let size: u64 = std.sys.Fs.size(fd)?
+    if size > limits.max_archive_bytes {
+        fail .ArchiveTooLarge { size, max: limits.max_archive_bytes }
+    }
+    let tail_len: u64 = if size < EOCD_TAIL_MAX { size } else { EOCD_TAIL_MAX }
+    let tail_start: u64 = size - tail_len
+    let tail: Vec<u8> = read_exact_at(fd, tail_start, tail_len)?
+    let eocd: ZipEocd = match parse_eocd(tail.view_of(), size, limits) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let cd: Vec<u8> = if eocd.central_size == 0u64 {
+        Vec.new<u8>()
+    } else {
+        read_exact_at(fd, eocd.central_offset, eocd.central_size)?
+    }
+    let entries: Vec<ZipEntry> = match parse_central_directory(cd.view_of(), eocd, limits) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+
+    // Validate every local header before exposing any entry. A local header must live before the
+    // central directory and its payload must not overlap the central directory or run past EOF.
+    let idx: u64 = 0u64
+    while idx < entries.len() {
+        let off: u64 = entries[idx].local_header_offset
+        if off > eocd.central_offset || eocd.central_offset - off < 30u64 {
+            fail .Truncated
+        }
+        let header: Vec<u8> = read_exact_at(fd, off, 30u64)?
+        let local: ZipLocalHeader = match validate_local_header(header.view_of(), entries[idx]) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+        let name_start: u64 = off + 30u64
+        if local.name_len > eocd.central_offset - name_start {
+            fail .Truncated
+        }
+        let  name_end: u64 = name_start + local.name_len
+        if local.extra_len > eocd.central_offset - name_end {
+            fail .Truncated
+        }
+        let data_start: u64 = name_end + local.extra_len
+        let local_name: Vec<u8> = read_exact_at(fd, name_start, local.name_len)?
+        if !local_name_matches(local_name.view_of(), entries[idx].raw_name) {
+            fail .HeaderMismatch { name: entries[idx].raw_name.clone() }
+        }
+        let comp_size: u64 = entries[idx].compressed_size
+        if comp_size > eocd.central_offset - data_start {
+            fail .Truncated
+        }
+        entries[idx].data_offset = data_start
+        idx += 1u64
+    }
+    ParsedZip { size, entries }
+}
+
+/// Opens `path` read-only and parses its ZIP metadata with the default project limits.
+pub fn ZipReader.open(path: str) -> ZipReader needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    ZipReader.open_with(path, ZipLimits.default())?
+}
+
+/// Opens `path` read-only and parses its ZIP metadata under explicit `limits`.
+pub fn ZipReader.open_with(path: str, limits: ZipLimits)
+    -> ZipReader needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    ZipReader.from_fd(move fd, limits)?
+}
+
+/// Takes ownership of `fd`, parses it and closes the descriptor again if parsing fails.
+pub fn ZipReader.from_fd(move fd: std.os.Fd, limits: ZipLimits)
+    -> ZipReader needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let parsed: ParsedZip = try {
+        parse_fd(fd, limits)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd);
+            fail err
+        },
+    }
+    ZipReader { fd, size: parsed.size, entries: parsed.entries }
+}
+
+/// Closes the descriptor. Any live entry streams must have been dropped first.
+pub fn ZipReader.close(move r: ZipReader) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move r.fd)
+}
+
+/// Descriptor size in bytes (from the initial bounded parse).
+pub fn ZipReader.size(r: ZipReader) -> u64 { r.size }
+
+/// Central-directory entries in archive order. Duplicate names are preserved (Rust `zip` policy).
+pub fn ZipReader.entries(r: ZipReader) -> [ZipEntry] {
+    r.entries.view_of()
+}
+
+/// Opens the `index`th entry as an incremental, CRC-checked stream.
+pub fn ZipReader.open_entry(r: ZipReader, index: u64)
+    -> ZipEntryStream from { r } fails { ZipError } {
+    if index >= r.entries.len() {
+        fail .EntryOutOfRange { index }
+    }
+    let entry = r.entries[index]
+    let decoder: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: std.u64.MAX },
+    )
+    ZipEntryStream {
+        fd: r.fd,
+        method: entry.method,
+        expected_crc: entry.crc32,
+        expected_size: entry.uncompressed_size,
+        compressed_size: entry.compressed_size,
+        compressed_pos: entry.data_offset,
+        compressed_left: entry.compressed_size,
+        total_out: 0u64,
+        crc: 0u32,
+        decoder: decoder,
+        header_sent: false,
+        trailer_sent: false,
+        done: false,
+    }
+}
+
+priv fn gzip_failure(s: ZipEntryStream, err: std.compress.gzip.Error) -> ZipError {
+    if err is .ChecksumMismatch {
+        if s.total_out != s.expected_size {
+            return .SizeMismatch { expected: s.expected_size, actual: s.total_out }
+        }
+        return .CrcMismatch { expected: s.expected_crc, actual: s.crc }
+    }
+    match err {
+        .BadMagic | .Corrupt => .CorruptDeflate,
+        .Truncated => .Truncated,
+        .OutputTooLarge => .DeflateLimit,
+        .ChecksumMismatch => .CrcMismatch { expected: s.expected_crc, actual: s.crc },
+    }
+}
+
+priv fn observe(mut s: ZipEntryStream, out: Vec<u8>, start: u64) -> u64 fails { ZipError } {
+    let end: u64 = out.len()
+    let produced: u64 = end - start
+    if produced > 0u64 {
+        let chunk: [u8] = out[start..end]
+        s.crc = std.hash.crc32_from(s.crc, chunk)
+        s.total_out += produced
+        if s.total_out > s.expected_size {
+            fail .SizeMismatch { expected: s.expected_size, actual: s.total_out }
+        }
+    }
+    produced
+}
+
+priv fn verify_end(mut s: ZipEntryStream) -> () fails { ZipError } {
+    if s.total_out != s.expected_size {
+        fail .SizeMismatch { expected: s.expected_size, actual: s.total_out }
+    }
+    if s.crc != s.expected_crc {
+        fail .CrcMismatch { expected: s.expected_crc, actual: s.crc }
+    }
+    s.done = true
+}
+
+priv fn next_stored(mut s: ZipEntryStream, mut out: Vec<u8>, budget: u64)
+    -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let remaining: u64 = s.expected_size - s.total_out
+    if remaining == 0u64 {
+        verify_end(mut s)?
+        return .None
+    }
+    let want: u64 = if remaining < budget { remaining } else { budget }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let n: u64 = std.sys.Fs.read_at(s.fd, s.compressed_pos, want, mut chunk)?
+    if n == 0u64 {
+        fail .Truncated
+    }
+    if n > want {
+        fail .SizeMismatch { expected: s.expected_size, actual: s.total_out + n }
+    }
+    let start: u64 = out.len()
+    out.push_bytes(chunk.view_of())
+    s.compressed_pos += n
+    if s.compressed_left < n {
+        fail .Truncated
+    }
+    s.compressed_left -= n
+    let produced: u64 = observe(mut s, out, start)?
+    if s.total_out == s.expected_size {
+        verify_end(mut s)?
+    }
+    .Some(produced)
+}
+
+priv fn next_deflated(mut s: ZipEntryStream, mut out: Vec<u8>, budget: u64)
+    -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    loop {
+        // Drain any decoded bytes already staged in the decoder before feeding more input.
+        let start: u64 = out.len()
+        let drain_res: Result<(u64, u64), std.compress.gzip.Error> = try {
+            .Ok(s.decoder.push_bounded(b"", budget, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match drain_res {
+            .Err(err) => fail gzip_failure(s, err),
+            .Ok(pair) => {
+                let _ = pair
+            },
+        }
+        let produced: u64 = observe(mut s, out, start)?
+        if produced > 0u64 {
+            return .Some(produced)
+        }
+
+        if !s.header_sent {
+            s.header_sent = true
+            let feed_start: u64 = out.len()
+            let header: [u8] = GZIP_HEADER
+            let res: Result<(u64, u64), std.compress.gzip.Error> = try {
+                .Ok(s.decoder.push_bounded(header, budget, mut out)?)
+            } catch {
+                err => .Err(err),
+            }
+            match res {
+                .Err(err) => fail gzip_failure(s, err),
+                .Ok(pair) => {
+                    let _ = pair
+                },
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        if s.compressed_left > 0u64 {
+            let want: u64 = if s.compressed_left < ZIP_READ_CHUNK { s.compressed_left } else { ZIP_READ_CHUNK }
+            let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+            let got: u64 = std.sys.Fs.read_at(s.fd, s.compressed_pos, want, mut input)?
+            if got == 0u64 {
+                fail .Truncated
+            }
+            if got > want {
+                fail .Truncated
+            }
+            s.compressed_pos += got
+            s.compressed_left -= got
+            let feed_start: u64 = out.len()
+            let res: Result<(u64, u64), std.compress.gzip.Error> = try {
+                .Ok(s.decoder.push_bounded(input.view_of(), budget, mut out)?)
+            } catch {
+                err => .Err(err),
+            }
+            match res {
+                .Err(err) => fail gzip_failure(s, err),
+                .Ok(pair) => {
+                    let _ = pair
+                },
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        if !s.trailer_sent {
+            s.trailer_sent = true
+            let trailer: [u8; 8] = [0u8; 8]
+            std.bytes.store_u32_le_slice(mut trailer, 0u64, s.expected_crc)
+            std.bytes.store_u32_le_slice(
+                mut trailer,
+                4u64,
+                (s.expected_size & 0xffff_ffffu64).to_u32(),
+            )
+            let feed_start: u64 = out.len()
+            let res: Result<(u64, u64), std.compress.gzip.Error> = try {
+                .Ok(s.decoder.push_bounded(trailer, budget, mut out)?)
+            } catch {
+                err => .Err(err),
+            }
+            match res {
+                .Err(err) => fail gzip_failure(s, err),
+                .Ok(pair) => {
+                    let _ = pair
+                },
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        let finish_start: u64 = out.len()
+        let finish_res: Result<u64, std.compress.gzip.Error> = try {
+            .Ok(s.decoder.finish_bounded(budget, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match finish_res {
+            .Err(err) => fail gzip_failure(s, err),
+            .Ok(count) => {
+                let _ = count
+            },
+        }
+        let made: u64 = observe(mut s, out, finish_start)?
+        if made > 0u64 {
+            return .Some(made)
+        }
+        if s.decoder.is_finished() {
+            verify_end(mut s)?
+            return .None
+        }
+        fail .Truncated
+    }
+    .None
+}
+
+/// Appends up to `max_step` decoded bytes (0 means one 64 KiB step) to `out`, returning the
+/// number produced or `None` once the entry completed and its CRC-32 and size were verified.
+pub fn ZipEntryStream.next(mut s: ZipEntryStream, mut out: Vec<u8>, max_step: u64)
+    -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    if s.done {
+        return .None
+    }
+    let budget: u64 = if max_step == 0u64 { ZIP_READ_CHUNK } else { max_step }
+    if s.method is .Stored {
+        next_stored(mut s, mut out, budget)?
+    } else {
+        next_deflated(mut s, mut out, budget)?
+    }
+}

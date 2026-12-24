@@ -1,0 +1,17 @@
+/// `archives`: incremental ZIP and TAR readers for plugin and release archives.
+///
+/// ADR 0006 requires plugin archives to be read from their open descriptor instead of being
+/// buffered whole (the Blood 0.0.22 `pkg/zip` is whole-buffer). `zip_reader` locates the EOCD and
+/// central directory with bounded `pread`, validates every header, and streams entries through a
+/// resumable DEFLATE decoder while checking CRC-32 as bytes are copied. `tar_reader` streams
+/// USTAR/PAX/GNU metadata and content, optionally through `std.compress.gzip`, and applies the
+/// release-staging type policy from `crates/zerodeck-release/src/archive.rs`.
+///
+/// `caps: [.Fs]` is the smallest authority for descriptor reads; the pure format and path helpers
+/// use no capabilities, and the package capability ceiling is `.Fs`.
+Package {
+    name: "archives"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs]
+}

@@ -1,0 +1,771 @@
+/// Incremental TAR (USTAR/PAX/GNU) reader, optionally wrapped in gzip.
+///
+/// The accepted entry policy mirrors release staging in
+/// `crates/zerodeck-release/src/archive.rs`: the module header (`:1-4`) accepts only regular
+/// files and directories, rejects links (`:276-283`), rejects devices/FIFOs and every other
+/// unsupported type (`:284-291`), rejects duplicate entries (`:293-296`), validates normalized
+/// paths (`:235-250`), and refuses group/other-writable modes (`:297-309`). The resource ceilings
+/// reuse the project archive bounds (`crates/zerodeck-core/src/archive.rs:12-16` and
+/// `crates/zerodeck-core/src/installer.rs:26-27`): 10,000 entries, 64 MiB per entry, and 512 MiB
+/// total uncompressed content.
+///
+/// Every byte is pulled incrementally from the open descriptor; gzip input is decoded through
+/// `std.compress.gzip.Decoder` with a bounded step, and `TarCounters` accounts for ordinary
+/// headers, metadata extension blocks (PAX `x`/`g` and GNU `L`/`K`), and file content separately.
+namespace archives
+
+pub const TAR_BLOCK_SIZE: u64 = 512u64
+priv const TAR_READ_CHUNK: u64 = 65_536u64
+/// 10,000 entries: `crates/zerodeck-core/src/archive.rs:15-16`.
+pub const DEFAULT_MAX_TAR_ENTRIES: u64 = 10_000u64
+/// 512 MiB total uncompressed: `crates/zerodeck-core/src/archive.rs:12-13`.
+pub const DEFAULT_MAX_TAR_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+/// 64 MiB per entry: `pkg/zip` reference cap carried over as the archive entry ceiling.
+pub const DEFAULT_MAX_TAR_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// Bound on one PAX/GNU metadata payload, matching `pkg/tar`'s 64 KiB extension cap.
+pub const DEFAULT_MAX_TAR_METADATA_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show, Copy)
+pub struct TarLimits {
+    pub max_entries: u64 = DEFAULT_MAX_TAR_ENTRIES
+    pub max_total_bytes: u64 = DEFAULT_MAX_TAR_TOTAL_BYTES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_TAR_ENTRY_BYTES
+    pub max_metadata_bytes: u64 = DEFAULT_MAX_TAR_METADATA_BYTES
+}
+
+pub fn TarLimits.default() -> TarLimits { TarLimits {} }
+
+/// Accepted entry types: staging rejects links, devices, FIFOs and sparse entries.
+@derive(Eq, Show, Copy)
+pub enum TarKind {
+    File,
+    Directory,
+}
+
+/// One accepted entry. Call `next_data` to stream a file's bytes; `next_entry` skips unread data.
+@derive(Eq, Show)
+pub struct TarEntry {
+    pub path: str,
+    pub kind: TarKind,
+    pub size: u64,
+    pub mode: u32,
+}
+
+/// Byte and block counters split across ordinary headers, metadata extensions and file contents.
+@derive(Eq, Show, Copy)
+pub struct TarCounters {
+    /// Ordinary entry header blocks (512 bytes each, metadata headers excluded).
+    pub header_blocks: u64 = 0u64,
+    /// Metadata extension header + payload/padding blocks (PAX `x`/`g`, GNU `L`/`K`).
+    pub metadata_blocks: u64 = 0u64,
+    /// Regular-file payload blocks including their 512-byte tail padding.
+    pub content_blocks: u64 = 0u64,
+    /// `header_blocks * 512`.
+    pub header_bytes: u64 = 0u64,
+    /// `metadata_blocks * 512`.
+    pub metadata_bytes: u64 = 0u64,
+    /// Actual regular-file payload bytes (padding excluded).
+    pub content_bytes: u64 = 0u64,
+    pub entries: u64 = 0u64,
+    pub files: u64 = 0u64,
+    pub directories: u64 = 0u64,
+    /// The two zero blocks terminating the archive.
+    pub end_blocks: u64 = 0u64,
+}
+
+/// Typed failures from TAR header/metadata parsing or staging policy.
+@derive(Eq, Show)
+pub enum TarError {
+    Truncated,
+    MalformedHeader { offset: u64 },
+    ChecksumMismatch { offset: u64 },
+    PaxMalformed { offset: u64 },
+    InvalidName,
+    UnsafePath { name: str },
+    LinkRejected { name: str },
+    UnsupportedType { name: str, flag: u8 },
+    SparseRejected { name: str },
+    DuplicateEntry { path: str },
+    InsecureMode { path: str, mode: u32 },
+    MetadataTooLarge { size: u64, max: u64 },
+    TooManyEntries { count: u64, max: u64 },
+    EntryTooLarge { path: str, size: u64, max: u64 },
+    TotalTooLarge { size: u64, max: u64 },
+    InvalidGzip,
+    GzipChecksum,
+}
+
+/// Incremental TAR reader owning one descriptor. Plain TAR and gzip-compressed TAR are detected
+/// from the magic on open; both paths are streamed with fixed-size buffers.
+pub struct TarReader {
+    priv fd: std.os.Fd,
+    priv file_size: u64,
+    priv file_pos: u64,
+    priv gzip: bool,
+    priv decoder: std.compress.gzip.Decoder,
+    priv gzip_done: bool,
+    priv in_buf: std.bytes.Bytes,
+    priv carry: std.bytes.Bytes,
+    priv raw_pos: u64,
+    priv limits: TarLimits,
+    priv counters: TarCounters,
+    priv seen: std.Set<str>,
+    priv pending_path: Option<str>,
+    priv pending_link: Option<str>,
+    priv pending_size: Option<u64>,
+    priv pending_sparse: bool,
+    priv pending_long_name: Option<str>,
+    priv pending_long_link: Option<str>,
+    priv global_path: Option<str>,
+    priv global_link: Option<str>,
+    priv global_size: Option<u64>,
+    priv global_sparse: bool,
+    priv total_declared: u64,
+    priv current_remaining: u64,
+    priv current_padding: u64,
+    priv finished: bool,
+}
+
+priv fn map_gzip_error(err: std.compress.gzip.Error) -> TarError {
+    match err {
+        .BadMagic | .Corrupt => .InvalidGzip,
+        .Truncated => .Truncated,
+        .ChecksumMismatch => .GzipChecksum,
+        .OutputTooLarge => .TotalTooLarge { size: std.u64.MAX, max: 0u64 },
+    }
+}
+
+/// Skips leading spaces, accepts NUL/space termination, and parses GNU base-256 positive fields.
+priv fn parse_num(field: [u8]) -> Option<u64> {
+    let n: u64 = field.len
+    if n == 0u64 { return .None }
+    if (field[0] & 0x80u8) != 0u8 {
+        if field[0] == 0xffu8 { return .None }
+        let value: u64 = (field[0] & 0x7fu8).to_u64()
+        let i: u64 = 1u64
+        while i < n {
+            if value > (std.u64.MAX >> 8u64) { return .None }
+            value = (value << 8u64) | field[i].to_u64()
+            i += 1u64
+        }
+        return .Some(value)
+    }
+    let i: u64 = 0u64
+    while i < n && field[i] == 32u8 { i += 1u64 }
+    if i == n { return .Some(0u64) }
+    if field[i] == 0u8 {
+        let j: u64 = i
+        while j < n {
+            if field[j] != 0u8 { return .None }
+            j += 1u64
+        }
+        return .Some(0u64)
+    }
+    let value: u64 = 0u64
+    while i < n {
+        let c: u8 = field[i]
+        if c == 0u8 || c == 32u8 {
+            let j: u64 = i
+            while j < n {
+                if field[j] != 0u8 && field[j] != 32u8 { return .None }
+                j += 1u64
+            }
+            return .Some(value)
+        }
+        if c < 48u8 || c > 55u8 { return .None }
+        let digit: u64 = (c - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 8u64 { return .None }
+        value = value * 8u64 + digit
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn parse_decimal(text: str) -> Option<u64> {
+    if text.len == 0u64 { return .None }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit: u64 = (c - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 { return .None }
+        value = value * 10u64 + digit
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn pad_for(size: u64) -> u64 {
+    let rem: u64 = size % TAR_BLOCK_SIZE
+    if rem == 0u64 { 0u64 } else { TAR_BLOCK_SIZE - rem }
+}
+
+priv fn is_zero_block(block: [u8]) -> bool {
+    if block.len != TAR_BLOCK_SIZE { return false }
+    let i: u64 = 0u64
+    while i < TAR_BLOCK_SIZE {
+        if block[i] != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn checksum_ok(block: [u8]) -> bool {
+    let stored_opt: Option<u64> = parse_num(block[148u64..156u64])
+    let .Some(stored) = stored_opt else { return false }
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < TAR_BLOCK_SIZE {
+        let b: u64 = if i >= 148u64 && i < 156u64 { 32u64 } else { block[i].to_u64() }
+        sum += b
+        i += 1u64
+    }
+    sum == stored
+}
+
+priv fn trim_trailing_nul(bytes: [u8]) -> u64 {
+    let end: u64 = bytes.len
+    while end > 0u64 && bytes[end - 1u64] == 0u8 { end -= 1u64 }
+    end
+}
+
+priv fn decode_name_bytes(bytes: [u8]) -> Result<str, TarError> {
+    if std.bytes.find_byte(bytes, 0u64, bytes.len, 0u8) < bytes.len {
+        return .Err(.InvalidName)
+    }
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidName),
+    }
+    .Ok(text)
+}
+
+priv fn header_name(block: [u8]) -> Result<str, TarError> {
+    let name_end: u64 = std.bytes.find_byte(block, 0u64, 100u64, 0u8)
+    let name_bytes: [u8] = block[0u64..name_end]
+    let ustar_magic: bool = block[257u64] == 117u8 && block[258u64] == 115u8
+        && block[259u64] == 116u8 && block[260u64] == 97u8 && block[261u64] == 114u8
+    if ustar_magic && block[262u64] == 0u8 && block[345u64] != 0u8 {
+        let prefix_end: u64 = std.bytes.find_byte(block, 345u64, 500u64, 0u8)
+        let prefix_bytes: [u8] = block[345u64..prefix_end]
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix_end - 345u64 + 1u64 + name_end)
+        out.push_bytes(prefix_bytes)
+        out.push_byte(47u8)
+        out.push_bytes(name_bytes)
+        let joined: str = try {
+            std.bytes.Bytes.into_str(move out)?
+        } catch {
+            std.Malformed { .. } => return .Err(.InvalidName),
+        }
+        return .Ok(joined)
+    }
+    decode_name_bytes(name_bytes)
+}
+
+priv fn is_all_zeros(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fill_plain(mut r: TarReader, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.file_pos >= r.file_size { return false }
+    let rem: u64 = r.file_size - r.file_pos
+    let want: u64 = if limit > 0u64 && limit < rem { limit } else { rem }
+    let step: u64 = if want > TAR_READ_CHUNK { TAR_READ_CHUNK } else { want }
+    let n: u64 = std.sys.Fs.read_at(r.fd, r.file_pos, step, mut r.carry)?
+    if n == 0u64 {
+        r.file_pos = r.file_size
+        return false
+    }
+    r.file_pos += n
+    true
+}
+
+priv fn fill_gzip(mut r: TarReader, budget: u64)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    if r.gzip_done { return false }
+    if r.decoder.is_finished() {
+        r.gzip_done = true
+        return false
+    }
+    loop {
+        let tmp: Vec<u8> = []
+        let drain_res: Result<(u64, u64), std.compress.gzip.Error> = try {
+            .Ok(r.decoder.push_bounded(b"", budget, mut tmp)?)
+        } catch {
+            err => .Err(err),
+        }
+        match drain_res {
+            .Err(err) => fail map_gzip_error(err),
+            .Ok(pair) => {
+                let (_taken, made) = pair
+                if made > 0u64 {
+                    r.carry.push_bytes(tmp.view_of())
+                    return true
+                }
+            },
+        }
+        if r.file_pos < r.file_size {
+            let rem: u64 = r.file_size - r.file_pos
+            let want: u64 = if rem < TAR_READ_CHUNK { rem } else { TAR_READ_CHUNK }
+            r.in_buf.clear()
+            let got: u64 = std.sys.Fs.read_at(r.fd, r.file_pos, want, mut r.in_buf)?
+            if got == 0u64 {
+                r.file_pos = r.file_size
+                continue
+            }
+            r.file_pos += got
+            let tmp2: Vec<u8> = []
+            let feed_res: Result<(u64, u64), std.compress.gzip.Error> = try {
+                .Ok(r.decoder.push_bounded(r.in_buf.view_of(), budget, mut tmp2)?)
+            } catch {
+                err => .Err(err),
+            }
+            match feed_res {
+                .Err(err) => fail map_gzip_error(err),
+                .Ok(pair) => {
+                    let (_taken, made) = pair
+                    if made > 0u64 {
+                        r.carry.push_bytes(tmp2.view_of())
+                        return true
+                    }
+                },
+            }
+            continue
+        }
+        let tmp3: Vec<u8> = []
+        let finish_res: Result<u64, std.compress.gzip.Error> = try {
+            .Ok(r.decoder.finish_bounded(budget, mut tmp3)?)
+        } catch {
+            err => .Err(err),
+        }
+        match finish_res {
+            .Err(err) => fail map_gzip_error(err),
+            .Ok(made) => {
+                if made > 0u64 {
+                    r.carry.push_bytes(tmp3.view_of())
+                    return true
+                }
+                if r.decoder.is_finished() {
+                    r.gzip_done = true
+                    return false
+                }
+                fail .Truncated
+            },
+        }
+    }
+    false
+}
+
+priv fn ensure(mut r: TarReader, want: u64)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    while r.carry.len() < want {
+        let step: u64 = if want > TAR_READ_CHUNK { want } else { TAR_READ_CHUNK }
+        let got: bool = if r.gzip {
+            fill_gzip(mut r, TAR_READ_CHUNK)?
+        } else {
+            fill_plain(mut r, step)?
+        }
+        if !got {
+            return false
+        }
+    }
+    true
+}
+
+priv fn take_exact(mut r: TarReader, len: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    if len == 0u64 { return Vec.new<u8>() }
+    if !ensure(mut r, len)? { fail .Truncated }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(r.carry.view_of()[0..len])
+    r.carry.consume(len)
+    r.raw_pos += len
+    out
+}
+
+priv fn drop_raw(mut r: TarReader, count: u64)
+    -> () needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let left: u64 = count
+    while left > 0u64 {
+        if !ensure(mut r, 1u64)? { fail .Truncated }
+        let avail: u64 = r.carry.len()
+        let take: u64 = if avail < left { avail } else { left }
+        r.carry.consume(take)
+        r.raw_pos += take
+        left -= take
+    }
+}
+
+priv fn finish_source(mut r: TarReader)
+    -> () needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    if !r.gzip { return () }
+    while !r.gzip_done {
+        let produced: bool = fill_gzip(mut r, TAR_READ_CHUNK)?
+        if !produced && r.gzip_done { break }
+        r.carry.clear()
+    }
+}
+
+priv fn apply_pax(mut r: TarReader, payload: [u8], global: bool, offset: u64)
+    -> () fails { TarError } {
+    let n: u64 = payload.len
+    let at: u64 = 0u64
+    while at < n {
+        let p: u64 = at
+        let len: u64 = 0u64
+        let digits: u64 = 0u64
+        while p < n && payload[p] != 32u8 {
+            let c: u8 = payload[p]
+            if c < 48u8 || c > 57u8 { fail .PaxMalformed { offset } }
+            let d: u64 = (c - 48u8).to_u64()
+            if len > (std.u64.MAX - d) / 10u64 { fail .PaxMalformed { offset } }
+            len = len * 10u64 + d
+            digits += 1u64
+            p += 1u64
+        }
+        if p >= n || digits == 0u64 || len < digits + 4u64 || len > n - at {
+            fail .PaxMalformed { offset }
+        }
+        let rec_end: u64 = at + len
+        if payload[rec_end - 1u64] != 10u8 { fail .PaxMalformed { offset } }
+        let eq: u64 = at + digits + 1u64
+        let found_eq: u64 = rec_end - 1u64
+        let eq_at: u64 = eq
+        while eq_at < rec_end - 1u64 && payload[eq_at] != 61u8 { eq_at += 1u64 }
+        if eq_at >= rec_end - 1u64 { fail .PaxMalformed { offset } }
+        let key: str = try {
+            std.bytes.to_str(payload[eq..eq_at])?
+        } catch {
+            std.Malformed { .. } => fail .PaxMalformed { offset },
+        }
+        let val: str = try {
+            std.bytes.to_str(payload[eq_at + 1u64..found_eq])?
+        } catch {
+            std.Malformed { .. } => fail .PaxMalformed { offset },
+        }
+        if key == "path" {
+            if global { r.global_path = .Some(val) } else { r.pending_path = .Some(val) }
+        } else if key == "linkpath" {
+            if global { r.global_link = .Some(val) } else { r.pending_link = .Some(val) }
+        } else if key == "size" {
+            let parsed_size = parse_decimal(val)
+            let .Some(sz) = parsed_size else { fail .PaxMalformed { offset } }
+            if global { r.global_size = .Some(sz) } else { r.pending_size = .Some(sz) }
+        } else if key == "GNU.sparse.name" || key.starts_with("GNU.sparse.") {
+            if global { r.global_sparse = true } else { r.pending_sparse = true }
+        }
+        at = rec_end
+    }
+}
+
+priv fn handle_metadata(mut r: TarReader, block: [u8], flag: u8, offset: u64)
+    -> () needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let size_opt: Option<u64> = parse_num(block[124u64..136u64])
+    let .Some(size) = size_opt else { fail .MalformedHeader { offset } }
+    if size > r.limits.max_metadata_bytes {
+        fail .MetadataTooLarge { size, max: r.limits.max_metadata_bytes }
+    }
+    let blocks: u64 = 1u64 + (size / TAR_BLOCK_SIZE) + (if pad_for(size) > 0u64 { 1u64 } else { 0u64 })
+    r.counters.metadata_blocks += blocks
+    r.counters.metadata_bytes += blocks * TAR_BLOCK_SIZE
+    let payload: Vec<u8> = take_exact(mut r, size)?
+    let pad: u64 = pad_for(size)
+    if pad > 0u64 { drop_raw(mut r, pad)? }
+    let payload_bytes: [u8] = payload.view_of()
+    if flag == 120u8 || flag == 103u8 {
+        apply_pax(mut r, payload_bytes, flag == 103u8, offset)?
+    } else if flag == 76u8 {
+        let end: u64 = trim_trailing_nul(payload_bytes)
+        let name: str = try {
+            std.bytes.to_str(payload_bytes[0u64..end])?
+        } catch {
+            std.Malformed { .. } => fail .InvalidName,
+        }
+        if r.pending_long_name is .Some(_) { fail .PaxMalformed { offset } }
+        r.pending_long_name = .Some(name)
+    } else if flag == 75u8 {
+        let end: u64 = trim_trailing_nul(payload_bytes)
+        let link: str = try {
+            std.bytes.to_str(payload_bytes[0u64..end])?
+        } catch {
+            std.Malformed { .. } => fail .InvalidName,
+        }
+        if r.pending_long_link is .Some(_) { fail .PaxMalformed { offset } }
+        r.pending_long_link = .Some(link)
+    } else {
+        fail .MalformedHeader { offset }
+    }
+}
+
+priv fn clear_pending(mut r: TarReader) {
+    r.pending_path = .None
+    r.pending_link = .None
+    r.pending_size = .None
+    r.pending_sparse = false
+    r.pending_long_name = .None
+    r.pending_long_link = .None
+}
+
+priv fn finish_current(mut r: TarReader)
+    -> () needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    while r.current_remaining > 0u64 {
+        if !ensure(mut r, 1u64)? { fail .Truncated }
+        let avail: u64 = r.carry.len()
+        let take: u64 = if avail < r.current_remaining { avail } else { r.current_remaining }
+        r.carry.consume(take)
+        r.raw_pos += take
+        r.current_remaining -= take
+        r.counters.content_bytes += take
+    }
+    if r.current_padding > 0u64 {
+        let pad: u64 = r.current_padding
+        r.current_padding = 0u64
+        drop_raw(mut r, pad)?
+    }
+}
+
+priv struct HeaderFields {
+    priv kind: TarKind,
+    priv mode: u32,
+    priv size: u64,
+    priv name: str,
+}
+
+priv fn parse_entry_header(mut r: TarReader, block: [u8], flag: u8, offset: u64)
+    -> HeaderFields needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let raw_name_res: Result<str, TarError> = header_name(block)
+    let raw_name: str = match raw_name_res {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+    let name_opt: Option<str> = if r.pending_path is .Some(_) {
+        r.pending_path
+    } else if r.pending_long_name is .Some(_) {
+        r.pending_long_name
+    } else if r.global_path is .Some(_) {
+        r.global_path
+    } else {
+        .Some(raw_name)
+    }
+    let .Some(name) = name_opt else { fail .InvalidName }
+
+    let mode_opt: Option<u64> = parse_num(block[100u64..108u64])
+    let .Some(mode_u64) = mode_opt else { fail .MalformedHeader { offset } }
+    let mode: u32 = mode_u64.to_u32()
+    let size_opt: Option<u64> = parse_num(block[124u64..136u64])
+    let .Some(header_size) = size_opt else { fail .MalformedHeader { offset } }
+    let size: u64 = if r.pending_size is .Some(_) {
+        r.pending_size ?? header_size
+    } else if r.global_size is .Some(_) {
+        r.global_size ?? header_size
+    } else {
+        header_size
+    }
+
+    if flag == 49u8 || flag == 50u8 {
+        fail .LinkRejected { name }
+    }
+    if flag == 83u8 || r.pending_sparse || r.global_sparse {
+        fail .SparseRejected { name }
+    }
+    let kind: TarKind = if flag == 0u8 || flag == 48u8 {
+        .File
+    } else if flag == 53u8 {
+        .Directory
+    } else {
+        fail .UnsupportedType { name, flag }
+    }
+
+    let path_res = normalize_entry_path(name)
+    let path: str = match path_res {
+        .Ok(value) => value,
+        .Err(_) => fail .UnsafePath { name },
+    }
+    if r.seen.contains_str(path) {
+        fail .DuplicateEntry { path }
+    }
+    r.seen.insert(path.clone())
+    if (mode & 0o022u32) != 0u32 {
+        fail .InsecureMode { path, mode }
+    }
+    if kind is .Directory && size != 0u64 {
+        fail .UnsupportedType { name: path, flag }
+    }
+    if r.counters.entries >= r.limits.max_entries {
+        fail .TooManyEntries { count: r.counters.entries + 1u64, max: r.limits.max_entries }
+    }
+    if kind is .File {
+        if size > r.limits.max_entry_bytes {
+            fail .EntryTooLarge { path, size, max: r.limits.max_entry_bytes }
+        }
+        let next_total: u64 = if r.total_declared > std.u64.MAX - size {
+            std.u64.MAX
+        } else {
+            r.total_declared + size
+        }
+        if next_total > r.limits.max_total_bytes {
+            fail .TotalTooLarge { size: next_total, max: r.limits.max_total_bytes }
+        }
+        r.total_declared = next_total
+    }
+    HeaderFields { kind, mode, size, name: path }
+}
+
+/// Opens a plain or gzip-compressed TAR with default limits; gzip is detected from its magic.
+pub fn TarReader.open(path: str) -> TarReader needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    TarReader.open_with(path, TarLimits.default())?
+}
+
+/// Opens `path` and streams TAR/gzip under explicit `limits`.
+pub fn TarReader.open_with(path: str, limits: TarLimits)
+    -> TarReader needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let init = try {
+        let size: u64 = std.sys.Fs.size(fd)?
+        let magic: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        let is_gzip: bool = if size >= 2u64 {
+            let got: u64 = std.sys.Fs.read_at(fd, 0u64, 2u64, mut magic)?
+            got == 2u64 && magic.byte(0u64) == 0x1fu8 && magic.byte(1u64) == 0x8bu8
+        } else {
+            false
+        }
+        (size, is_gzip)
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd);
+            fail err
+        },
+    }
+    let (size, is_gzip) = init
+    let decoder: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: std.u64.MAX },
+    )
+    TarReader {
+        fd,
+        file_size: size,
+        file_pos: 0u64,
+        gzip: is_gzip,
+        decoder,
+        gzip_done: false,
+        in_buf: std.bytes.Bytes.with_capacity(TAR_READ_CHUNK),
+        carry: std.bytes.Bytes.new(),
+        raw_pos: 0u64,
+        limits,
+        counters: TarCounters {},
+        seen: std.Set.new<str>(),
+        pending_path: .None,
+        pending_link: .None,
+        pending_size: .None,
+        pending_sparse: false,
+        pending_long_name: .None,
+        pending_long_link: .None,
+        global_path: .None,
+        global_link: .None,
+        global_size: .None,
+        global_sparse: false,
+        total_declared: 0u64,
+        current_remaining: 0u64,
+        current_padding: 0u64,
+        finished: false,
+    }
+}
+
+/// Closes the descriptor and discards decoder buffers.
+pub fn TarReader.close(move r: TarReader) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move r.fd)
+}
+
+/// Running byte/block counters.
+pub fn TarReader.counters(r: TarReader) -> TarCounters { r.counters }
+
+/// Returns the next accepted entry, skipping any unread payload of the previous one.
+/// Stops cleanly after the two terminating zero blocks (and validates the gzip trailer first).
+pub fn TarReader.next_entry(mut r: TarReader)
+    -> Option<TarEntry> needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    if r.finished { return .None }
+    finish_current(mut r)?
+    loop {
+        let header_off: u64 = r.raw_pos
+        let block: Vec<u8> = take_exact(mut r, TAR_BLOCK_SIZE)?
+        let bytes: [u8] = block.view_of()
+        if is_zero_block(bytes) {
+            let block2: Vec<u8> = take_exact(mut r, TAR_BLOCK_SIZE)?
+            if !is_zero_block(block2.view_of()) {
+                fail .MalformedHeader { offset: r.raw_pos - TAR_BLOCK_SIZE }
+            }
+            r.counters.end_blocks += 2u64
+            finish_source(mut r)?
+            r.finished = true
+            return .None
+        }
+        if !checksum_ok(bytes) {
+            fail .ChecksumMismatch { offset: header_off }
+        }
+        let flag: u8 = bytes[156u64]
+        if flag == 120u8 || flag == 103u8 || flag == 76u8 || flag == 75u8 {
+            handle_metadata(mut r, bytes, flag, header_off)?
+            continue
+        }
+        r.counters.header_blocks += 1u64
+        r.counters.header_bytes += TAR_BLOCK_SIZE
+        let fields: HeaderFields = parse_entry_header(mut r, bytes, flag, header_off)?
+        let kind: TarKind = fields.kind
+        let size: u64 = fields.size
+        let path: str = fields.name
+        let mode: u32 = fields.mode
+        if kind is .File {
+            r.current_remaining = size
+            r.current_padding = pad_for(size)
+            r.counters.files += 1u64
+            r.counters.content_blocks += (size / TAR_BLOCK_SIZE)
+                + (if pad_for(size) > 0u64 { 1u64 } else { 0u64 })
+        } else {
+            r.current_remaining = 0u64
+            r.current_padding = 0u64
+            r.counters.directories += 1u64
+        }
+        r.counters.entries += 1u64
+        clear_pending(mut r)
+        return .Some(TarEntry { path, kind, size, mode })
+    }
+    .None
+}
+
+/// Appends up to `max_step` bytes (0 means one 64 KiB chunk) of the current regular file to `out`.
+/// Returns `None` once the current entry has no more payload; the final chunk consumes padding.
+pub fn TarReader.next_data(mut r: TarReader, mut out: Vec<u8>, max_step: u64)
+    -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    if r.current_remaining == 0u64 {
+        if r.current_padding > 0u64 {
+            let pad: u64 = r.current_padding
+            r.current_padding = 0u64
+            drop_raw(mut r, pad)?
+        }
+        return .None
+    }
+    let budget: u64 = if max_step == 0u64 { TAR_READ_CHUNK } else { max_step }
+    let want: u64 = if r.current_remaining < budget { r.current_remaining } else { budget }
+    if !ensure(mut r, 1u64)? { fail .Truncated }
+    let avail: u64 = r.carry.len()
+    let take: u64 = if avail < want { avail } else { want }
+    let start: u64 = out.len()
+    out.push_bytes(r.carry.view_of()[0..take])
+    r.carry.consume(take)
+    r.raw_pos += take
+    r.current_remaining -= take
+    r.counters.content_bytes += take
+    let produced: u64 = out.len() - start
+    if r.current_remaining == 0u64 && r.current_padding > 0u64 {
+        let pad: u64 = r.current_padding
+        r.current_padding = 0u64
+        drop_raw(mut r, pad)?
+    }
+    .Some(produced)
+}

@@ -19,9 +19,6 @@ defaults:
   run:
     shell: bash
 
-env:
-  CARGO_INCREMENTAL: "0"
-
 jobs:
   fuzz-nightly:
     name: fuzz-nightly
@@ -38,7 +35,7 @@ jobs:
       - uses: ./.github/actions/dev-image
         with:
           target: fuzz
-          cargo-cache: fuzz
+          blood-cache: fuzz
       - name: Restore fuzz corpus
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

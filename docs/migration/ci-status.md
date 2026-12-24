@@ -1,8 +1,91 @@
 # Blood Migration CI Status
 
 - **Date:** 2026-12-24
-- **Base branch commit tested:** `cc4d5bf` (`refactor/zerodeck-blood`, PR #127)
-- **Container image:** built from `tools/blood/Dockerfile` (digest-pinned `ubuntu:24.04`)
+- **Branch:** `refactor/zerodeck-blood` (PR #127, `ygorsimoes/zd-ci3`)
+- **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
+  (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
+  SHA-256 for its `blood` / `dev` / `blood-builder` stages.
+
+## Pipeline after block 14
+
+### `.github/workflows/ci.yml`
+
+The old Rust-only jobs (`rust`, `deny`, `coverage`, `fuzz`) are replaced by one required
+`blood` job. The non-Rust jobs are kept: `python-tests` / `python`, `frontend`, `website`,
+`docker`, `lifecycle` and `privileged`. `.github/workflows/pr-lint.yml`,
+`preview.yml` and `channels.yml` are intentionally untouched in this block; release/qualify
+workflows migrate in block 14b.
+
+The `blood` job:
+
+1. checks out the repository with `persist-credentials: false`;
+2. installs `just@1.59.0`;
+3. restores and prepares `~/.cache/blood`;
+4. builds `zerodeck-blood-dev:0.0.22` from `tools/blood/Dockerfile`;
+5. runs `just check-blood`.
+
+`just check-blood` expands to the following exact commands (each Blood command runs through
+`docker run --rm --user 0:0 -e HOME=/root -v "$PWD:/workspace" -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" -w /workspace zerodeck-blood-dev:0.0.22`,
+or directly when already inside the dev container / with `ZERODECK_NATIVE=1`):
+
+```sh
+blood pkg fetch
+blood check
+./tools/check-graph.sh
+./tools/check-version.sh
+blood pkg fetch
+blood test --engine native
+blood test --engine vm
+blood pkg fetch
+mkdir -p .blood/bin
+rm -rf .blood/dto-gen-out
+blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
+./.blood/bin/zerodeck-dto-gen
+diff -ru frontend/src/protocol/generated .blood/dto-gen-out   # after asserting 44 + 44 TS files
+blood pkg fetch
+mkdir -p .blood/bin
+blood build daemon.main -o .blood/bin/zerodeckd
+blood build zerodeck_cli.main -o .blood/bin/zerodeck
+blood build controller.main -o .blood/bin/zerodeckctl
+blood build installer.main -o .blood/bin/zerodeck-install
+blood build recover.main -o .blood/bin/zerodeck-recover
+blood build release.main -o .blood/bin/zerodeck-release
+blood build signer.main -o .blood/bin/zerodeck-signer
+```
+
+`just` keeps the CI-used recipe names (`ci`, `check`, `test`, `lint`, `fmt`, `dev`,
+`check-python`, `check-frontend`, `check-release`, `test-lifecycle`, `test-recovery`,
+`test-qualification`, `test-privileged`, `py-matrix`, `py-test-on`, `lint-infra`, `smoke`,
+`check-runtime`, `build-browser-harness`, …). Frontend and Python recipes are unchanged.
+Blood verification recipes are `check-blood` (with `check-rust` kept as an alias), `check-protocol`,
+`update-protocol`, `deny`, `fuzz` and `fuzz-all`.
+
+### Repository `Dockerfile` and `compose.yaml`
+
+- `blood` stage: pinned `ubuntu:24.04` + Clang/lld 18 + Blood `0.0.22` downloaded with the
+  fail-closed SHA-256 check.
+- `toolchain` / `dev` stage: derived from `blood`; keeps Node 26 / pnpm 12.29.0, Python 3.12,
+  ruff, pyright, just 1.59.0, git-cliff 2.14.2, gh 2.106.1 and Playwright Chromium. Cargo,
+  cargo-deny, cargo-llvm-cov, cargo-fuzz and the nightly toolchain are gone.
+- `fuzz` stage: same dev image; seeded fuzz campaigns use `blood test --fuzz`.
+- `blood-builder` stage: copies `apps/`, `packages/`, `tools/`, `contracts/`, `workspace.blood`,
+  `package.lock` and `VERSION`, runs `blood pkg fetch`, then `blood build --release` for the five
+  runtime binaries (`daemon.main` → `zerodeckd`, `zerodeck_cli.main` → `zerodeck`,
+  `controller.main` → `zerodeckctl`, `installer.main` → `zerodeck-install`,
+  `recover.main` → `zerodeck-recover`).
+- `runtime` stage: still `debian:bookworm-slim`, non-root user `zerodeck`, `/homebrew` working
+  directory, `EXPOSE 1337`, `STOPSIGNAL SIGTERM`, and the same
+  `HEALTHCHECK ["/usr/local/bin/zerodeckd", "--healthcheck"]`; copies the Blood binaries,
+  `hosts/python/zerodeck_py_host` and `frontend/dist`. `ZERODECK_BUILD_ID` / `ZERODECK_VERSION`
+  are passed through as runtime environment values (with the existing
+  `ZERODECK_REQUIRE_BUILD_ID=1` guard for real releases) and
+  `ZERODECK_FRONTEND_DIR=/opt/zerodeck/frontend` exposes the packaged frontend.
+- `compose.yaml`: the dev volume mounts hold `.blood/`, the Blood package cache and the pnpm
+  store instead of Cargo `target/` / `.cargo`; the `daemon` service runs `blood run daemon.main`;
+  the `privileged-test` service keeps its separate root-owned Blood volumes and capabilities.
+
+`rust-toolchain.toml`, `rustfmt.toml` and `deny.toml` are intentionally kept for block 15 and are
+not referenced by the new CI workflow or Blood recipes.
 
 ## Image Toolchain
 
@@ -13,94 +96,120 @@
 | LLD | `Ubuntu LLD 18.1.3 (compatible with GNU linkers)` |
 | Python | `Python 3.12.3` |
 | glibc (image) | `ldd (Ubuntu GLIBC 2.39-0ubuntu8.14) 2.39` |
-| git | `git version 2.43.0` (added in this pass) |
+| git | `git version 2.43.0` |
 
-## Verification Summary
+## Local verification (working tree)
 
-| Check | Result | Notes |
+| Check | Result | Output / notes |
 | --- | --- | --- |
+| `bash -n deploy/update/tests/release.sh deploy/update/tests/release-fixture.sh deploy/update/tests/entrypoints.sh deploy/update/tests/git_cliff_baseline.sh` | pass | modified release script syntax-checked |
+| `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml')); yaml.safe_load(open('.github/actions/dev-image/action.yml'))"` | pass | both YAML files parse |
+| `just --list` / `just --evaluate` | pass | recipes parse; Blood wrapper resolves |
 | `./tools/check-version.sh` | pass | `check-version: ok (0.1.7)` |
-| `./tools/check-graph.sh` | pass | `check-graph: ok (14 pacotes)` |
-| `blood pkg fetch` (clean `HOME`) | pass | `pkg: 4 verified dependencies` (required adding `git` to `tools/blood/Dockerfile`) |
-| `blood check` | pass | `ok: check` |
-| `blood test --engine native` | pass | `115/115` executed and passed (`--user 0:0`, `0` failed, `0` skipped, `0` refused) |
-| `blood build` (7 apps) | pass | All 7 apps built cleanly; `apps/cli` entrypoint is `zerodeck_cli.main` |
-| `blood lint` | exit 1 (warnings) | 28 `needless_clone` items fixed; 34 repo items remain (plus 28 upstream `http`/`tls` advice items) |
+| `./tools/check-graph.sh` | pass | `check-graph: ok (38 pacotes)` |
+| `blood check` | pass | `ok: check` (container `--user 0:0` with host package cache mounted) |
+| `blood test --engine native` | pass | `ok listed=0 picked=483 executed=483 passed=483 failed=0 skipped=0 refused=0` |
+| `blood test --engine vm` | pass (refusals expected) | `listed=0 picked=483 executed=327 passed=327 failed=0 skipped=0 refused=156` — VM refuses tests with host-only effects |
+| `blood build` (7 apps) | pass | `daemon.main`, `zerodeck_cli.main`, `controller.main`, `installer.main`, `recover.main`, `release.main`, `signer.main` |
+| `blood build dto_gen.main` + byte comparison | pass | generator emits 44 TS files matching `frontend/src/protocol/generated/` (also covered by `tools/dto-gen` golden tests) |
+
+The full 7-app build was executed in `zerodeck-blood-dev:0.0.22-verify` (the same Blood `0.0.22`
+toolchain plus `git`) with the host package cache mounted read-only at `/root/.cache/blood`;
+counts above are for the current tree (commit `30ecac9` plus the block 14 tooling changes).
 
 ## Native Test Counts by Package
 
-Executed at workspace root with `docker run --rm --user 0:0` and `blood test --engine native`.
-Per-package counts match `blood test --list` (`115` total).
+Current tree: **483** tests across **38** package directories (`blood test --list`: `listed=483`).
+The per-package table is the static `test "..."` inventory (matches the workspace total and the
+previous `test-inventory.md` package matter); packages with zero own tests are exercised through
+their callers' suites or remain bootstrap shells.
 
-| Package | Passed | Refused | Notes |
-| --- | ---: | ---: | --- |
-| `apps/cli` (`zerodeck_cli`) | 22 | 0 | Contract-only phase (block 09a) |
-| `apps/controller` | 0 | 0 (1 when targeted) | Bootstrap shell; `blood test --list apps/controller` refuses with `no matching tests` |
-| `apps/daemon` | 0 | 0 (1 when targeted) | Bootstrap shell; no tests yet |
-| `apps/installer` | 0 | 0 (1 when targeted) | Bootstrap shell; no tests yet |
-| `apps/recover` | 0 | 0 (1 when targeted) | Bootstrap shell; no tests yet |
-| `apps/release` | 0 | 0 (1 when targeted) | Bootstrap shell; no tests yet |
-| `apps/signer` | 0 | 0 (1 when targeted) | Bootstrap shell; no tests yet |
-| `packages/lifecycle/journal` | 6 | 0 | Pure journal parser/reconciler |
-| `packages/lifecycle/recover_reader` | 5 | 0 | Independent recovery reader vs shared corpus |
-| `packages/platform/notify` | 4 | 0 | `sd_notify` Unix/abstract socket tests |
-| `packages/platform/processes` | 10 | 0 | Includes root-only `drop_privs` test (executed under `--user 0:0`) |
-| `packages/runtime/gateway_http` | 13 | 0 | Loopback HTTP/WS adapter over `pkg/http` |
-| `packages/runtime/steam` | 43 | 0 | Pure CEF state machine and QAM mode rules |
-| `packages/runtime/ws_session` | 12 | 0 | Pure RFC 6455 session codec and state machine |
-| **Total** | **115** | **0** | Workspace run: `executed=115 passed=115 failed=0 skipped=0 refused=0` |
+| Package | Tests | Notes |
+| --- | ---: | --- |
+| `apps/cli` (`zerodeck_cli`) | 36 | CLI parser, completions, command execution |
+| `apps/controller` | 0 | Bootstrap shell |
+| `apps/daemon` | 20 | Unit + vertical-slice loopback HTTP/WS/worker tests |
+| `apps/installer` | 5 | Host transaction CLI parser/plan/install/host |
+| `apps/recover` | 12 | Independent recovery binary and reader integration |
+| `apps/release` | 22 | Version/archive/parity/doctor/release tests |
+| `apps/signer` | 0 | Bootstrap shell |
+| `packages/contracts` | 26 | DTO contracts, wire codecs, parity properties |
+| `packages/lifecycle/activation` | 18 | Ten activation checkpoints and rollback |
+| `packages/lifecycle/admin` | 18 | Admin plan/lease/window/authorization |
+| `packages/lifecycle/backup` | 10 | Backup manifest/restore validation |
+| `packages/lifecycle/boot_fs` | 4 | Boot state adapter |
+| `packages/lifecycle/host` | 12 | Host install decisions |
+| `packages/lifecycle/host_fs` | 7 | Host filesystem adapter |
+| `packages/lifecycle/journal` | 7 | Recovery journal parser/reconciler |
+| `packages/lifecycle/journal_fs` | 8 | Journal filesystem adapter |
+| `packages/lifecycle/recover_reader` | 7 | Independent recovery reader |
+| `packages/lifecycle/selection` | 13 | Channel/pin/downgrade/preview selection |
+| `packages/lifecycle/staging` | 6 | Staging limits and validation |
+| `packages/lifecycle/trust` | 10 | Monotonic trust floor and expiry |
+| `packages/lifecycle/trust_crypto` | 9 | Isolated Ed25519 boundary |
+| `packages/platform/archives` | 17 | Zip/tar safety, path guard, fuzz seed |
+| `packages/platform/hash` | 2 | SHA-256 vectors |
+| `packages/platform/network/policy` | 9 | SSRF/redirect/header policy |
+| `packages/platform/notify` | 4 | `sd_notify` socket tests |
+| `packages/platform/processes` | 12 | Spawn/FFI/privilege drop/pdeathsig |
+| `packages/platform/storage` | 33 | SafePath, durable writes, ownership, layout |
+| `packages/platform/storage/pure` | 0 | Pure decisions exercised via `storage` and `host_fs` suites |
+| `packages/runtime/cef_cdp` | 7 | CDP transport/codec |
+| `packages/runtime/gateway_fetch` | 6 | Fetch/SSRF/limits |
+| `packages/runtime/gateway_http` | 23 | HTTP/WS reactor, auth, CORS, limits |
+| `packages/runtime/http_policy` | 0 | Policy helpers exercised via gateway suites |
+| `packages/runtime/inventory` | 5 | Settings/plugin inventory |
+| `packages/runtime/plugins` | 20 | Preflight, jail, lifecycle, rollback |
+| `packages/runtime/replay` | 18 | Replay cache/state/TTL/quotas |
+| `packages/runtime/steam` | 44 | CEF state machine and QAM mode rules |
+| `packages/runtime/steam_bundle` | 7 | Loopback/TLS/userinfo policy |
+| `packages/runtime/ws_session` | 19 | RFC 6455 codec/state machine/fuzz seed |
+| `tools/dto-gen` | 7 | Golden 44-file parity, determinism, property tests |
+| **Total** | **483** | Workspace native run: `executed=483 passed=483 failed=0 refused=0` |
 
-## Built Binaries
+## Build Entry Points
 
-Sizes, SHA-256 digests, and max `GLIBC_` symbol floor (`objdump -T`) for the binaries built at commit `cc4d5bf` before lint-only `needless_clone` cleanup:
+| App | Package entry | Output binary in `just` / container |
+| --- | --- | --- |
+| `apps/daemon` | `daemon.main` | `zerodeckd` |
+| `apps/cli` | `zerodeck_cli.main` | `zerodeck` |
+| `apps/controller` | `controller.main` | `zerodeckctl` |
+| `apps/installer` | `installer.main` | `zerodeck-install` |
+| `apps/recover` | `recover.main` | `zerodeck-recover` |
+| `apps/release` | `release.main` | `zerodeck-release` |
+| `apps/signer` | `signer.main` | `zerodeck-signer` |
 
-| Entry | Output | Size (bytes) | `GLIBC_` floor | SHA-256 |
-| --- | --- | ---: | --- | --- |
-| `daemon.main` | `/tmp/zd-daemon` | 113344 | `GLIBC_2.34` | `4289c91e048260967a57d4c54a8231a8734d9faca37bc631b9d220d4932de919` |
-| `zerodeck_cli.main` | `/tmp/zd-cli` | 212224 | `GLIBC_2.34` | `70cd554134925f4994bbd70ab7ce440256799f8ace3e058805b140d80127b865` |
-| `controller.main` | `/tmp/zd-controller` | 113344 | `GLIBC_2.34` | `574157cb0c083252f892a9015d33cfb788c2d67b21fb3ad9eb485516f01a7a2e` |
-| `installer.main` | `/tmp/zd-installer` | 113344 | `GLIBC_2.34` | `06476fb77f47c69d0180b0c54a7d75f4d167056389c10c47f032b8fee9498638` |
-| `recover.main` | `/tmp/zd-recover` | 113344 | `GLIBC_2.34` | `a8fca136f750d4e02df779dbef7af1ff2d244d0381b0542f5963fef38b4491d` |
-| `release.main` | `/tmp/zd-release` | 113344 | `GLIBC_2.34` | `219cfca3c4d0eef686ec5923bbcf542cecb498a0dff30c1969facf01872013bb` |
-| `signer.main` | `/tmp/zd-signer` | 113344 | `GLIBC_2.34` | `c721b66d664ff4db23b2a307c4ef558a4b0096256bc88ab85c51c258061e6530` |
-
-`ldd /tmp/zd-daemon` (and `/tmp/zd-cli`) links only `libc.so.6`:
-
-```text
-linux-vdso.so.1
-libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6
-/lib64/ld-linux-x86-64.so.2
-```
-
-## Fixes Applied in This Verification Pass
-
-- `tools/blood/Dockerfile`: added `git` to `apt-get install` so `blood pkg fetch` works inside clean containers without a pre-populated host cache.
-- `tools/blood/Dockerfile`: replaced `| head -n 1` with `| sed -n '1p'` under `pipefail` to avoid intermittent SIGPIPE (`exit code: 141`) during image builds.
-- `tools/blood/README.md`: documented `git` and mounting `$HOME/.cache/blood` (or running `blood pkg fetch`).
-- Removed 28 `advice lint[needless_clone]` findings across:
-  - `packages/runtime/gateway_http/gateway.blood` (1)
-  - `packages/platform/notify/notify_tests.blood` (7)
-  - `packages/platform/processes/spawn_tests.blood` (5)
-  - `packages/runtime/steam/qam_mode.blood` (2)
-  - `packages/runtime/steam/machine.blood` (4)
-  - `packages/runtime/steam/machine_tests.blood` (9)
+`apps/cli` keeps the `zerodeck_cli.main` entrypoint because its package name is `cli`; the
+Dockerfile and CI build commands use the exact declared entry names.
 
 ## Known Issues & Open Gaps
 
-- **Remaining `blood lint` findings (34 repo items; 28 upstream `http`/`tls` advice items):**
-  - `24 warning lint[unwired_export]` in `apps/cli`: expected during contract-only phase (block 09a) until block 09b wires the controller executor.
-  - `2 warning lint[empty_catch_swallow]`: `apps/cli/main.blood:14` (`write_stdout_line`) and `packages/platform/processes/spawn_tests.blood:77` (`pdeath_aux_parent` best-effort error-path write).
-  - `1 warning lint[sleep_in_test]`: `packages/platform/processes/spawn_tests.blood:267` (real `pdeathsig` delivery wait after parent `SIGKILL`).
-  - `2 advice lint[large_copy_struct]`: `notify.UnixSockAddr` (110 B) and `processes.SpawnReq` (96 B), kept as-is for FFI/ABI layout.
-  - `2 advice lint[bool_param_flag]`: `steam.make_qam` and `zerodeck_cli.qam_status_json` (public signatures kept unchanged).
-  - `1 advice lint[swappable_str_params]`: `steam.decide_bootstrap_reuse` (public signature kept unchanged).
-  - `2 advice lint[silent_try_discard]`: `packages/runtime/gateway_http/ws_loop.blood:584` and `:854` (teardown deregister/close).
-- **`pkg/verify` offline models absent:** no property/model-checking proofs are checked in yet.
-- **Query auth (`?auth=`) & HTTP route parity:** `gateway_http/auth.blood` restricts `?auth=` strictly to `/ws` and `/fetch` (`is_query_auth_path`); full route parity (all 18 HTTP routes, `/methods`, streaming `/fetch`) is not yet wired into `apps/daemon`.
-- **Entrypoint naming:** `apps/cli/package.blood` declares `zerodeck_cli.main`; `blood build cli.main` fails with `error: expected exactly one build entry: cli.main`.
-- **Offline package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood` into the image; offline runs must mount the host cache or run `blood pkg fetch` once with network access.
-- **Bootstrap shells:** `controller`, `daemon`, `installer`, `recover`, `release`, and `signer` are still minimal placeholders with zero tests.
-- **Transitive `pkg/http` capabilities:** `workspace.blood` grants `.Clock`, `.Fs`, and `.Net` transitively for `schedule`, `tls`, and `tls.io`; `tools/check-graph.sh` blocks direct `tls`/`tls.io` dependencies and TLS references inside `packages/runtime/gateway*`.
-- **Root-only test gating:** `processes.spawn drop_privs` returns early when `euid != 0`; run with `--user 0:0` to exercise credential dropping.
-- **Tooling gaps:** Blood 0.0.22 has no line-coverage tool equivalent to `llvm-cov`, and `blood test --fuzz` runs on the VM rather than libFuzzer.
+- **Left for block 14b (release/qualify):** the release-tooling recipes
+  (`release`, `preview-prepare`, `preview-publish`, `update-channels`, `promote-image-aliases`,
+  `qualify-release`, `_qualify-release`, `_dist`, `_test-qualification`, `_docs-links`,
+  `sync-release-locks`, and the `release-fixture.sh` archive CLI cases) and the
+  release/qualify/preview/channels workflows still drive the legacy Rust `zerodeck-release`
+  commands that are not wired into `apps/release` yet (network/GitHub/Ed25519/docs-links/
+  qualification subcommands; `apps/release/main.blood` also needs its argument-offset fix).
+  `check-release` runs the Blood `apps/release` suite plus `entrypoints.sh` and
+  `git_cliff_baseline.sh`; the `check-runtime` Docker smoke therefore still depends on the
+  legacy archive packager until 14b replaces it with the Blood release tool; the Blood runtime
+  image itself is built by the new `blood-builder` stage.
+- **`just test-qualification` / lifecycle job:** preserved verbatim during this block because the
+  packaged lifecycle harness in `crates/zerodeck-updater` is the protected qualification harness
+  (AGENTS invariant: never weaken lifecycle tests); 14b owns its release/qualify migration.
+- **`apps/release` coverage:** `versions check|sync|bump` and `archive validate|identity|mutate|pack`
+  are wired; GitHub/network/signing/qualification subcommands remain for 14b.
+- **`just docs-links`:** still uses the legacy Rust test; 14b ports it with the release tool.
+- **`blood test --engine vm`:** executes 327 of 483 tests; 156 tests with host effects
+  (filesystem, process, sockets, CLI execution) are refused by the VM engine as expected. Native
+  runs execute all 483.
+- **`blood lint`:** not part of the required CI job; remaining warnings include the expected
+  `apps/cli` contract-only `unwired_export` entries and upstream `http`/`tls` advice items.
+- **`apps/controller` and `apps/signer`:** still bootstrap shells with zero tests.
+- **`rust-toolchain.toml`, `rustfmt.toml`, `deny.toml`, `crates/`, `Cargo.toml`, `Cargo.lock`:**
+  retained until block 15; the new CI/Build recipes do not reference them.
+- **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
+  CI caches/restores it and `blood pkg fetch` seeds it when missing (requires `git`, included in the
+  image).
 - **No Steam Deck / Game Mode hardware run** has been performed yet.

@@ -1,0 +1,12 @@
+/// Parity tests ported from `crates/zerodeck-updater/src/catalog.rs` channel parsing.
+namespace trust
+
+test "parity catalog channel_parses_only_the_signed_loader_channels" {
+    assert parse_channel("stable") == .Some(.Stable)
+    assert parse_channel("beta") == .Some(.Beta)
+    assert parse_channel("testing") == .Some(.Testing)
+    assert parse_channel("nightly") == .None
+    assert parse_channel("") == .None
+    assert parse_channel("Stable") == .None
+    assert parse_channel(" beta") == .None
+}

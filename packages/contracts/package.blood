@@ -2,6 +2,7 @@ Package {
     name: "contracts"
     caps: []
     test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
     batches: [
         Batch {
             name: "lib"

@@ -17,4 +17,5 @@ Package {
     deps: [
         Dep { name: "storage_pure", source: .Path { path: "../storage/pure" }, caps: [] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

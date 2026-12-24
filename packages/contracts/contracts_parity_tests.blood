@@ -1,0 +1,171 @@
+/// Parity tests ported from Rust protocol/wire tests:
+/// - `crates/zerodeck-protocol/src/lib.rs`
+/// - `crates/zerodeck-protocol/tests/wire_dto.rs`
+namespace contracts.tests
+
+priv fn parity_rejects_ws(raw: str) -> bool {
+    let decoded = try {
+        std.json.decode<contracts.wire.WsMessage>(raw)?
+    } catch {
+        std.json.Bad { .. } => return true,
+    }
+    let _ = decoded
+    false
+}
+
+test "parity protocol ws_error_code_is_negative_one_and_roundtrips" {
+    let call_raw = "{\"type\": 0, \"id\": 1, \"route\": \"loader/get_plugins\", \"args\": []}"
+    let decoded = std.json.decode<contracts.wire.WsMessage>(call_raw)?
+    match decoded {
+        .Call { id, route, args } => {
+            assert id == 1u64
+            assert route == "loader/get_plugins"
+            assert args.len() == 0u64
+        },
+        _ => assert false,
+    }
+    let err_msg = contracts.wire.WsMessage.Error {
+        id: 42u64,
+        error: contracts.wire.WsErrorDetail {
+            name: "RuntimeError",
+            error: "boom",
+            traceback: .Some("Traceback..."),
+        },
+    }
+    let text = std.json.encode(err_msg.clone())
+    assert text.contains("\"type\":-1")
+    assert text.contains("\"id\":42")
+    assert text.contains("\"name\":\"RuntimeError\"")
+    let back = std.json.decode<contracts.wire.WsMessage>(text)?
+    assert back == err_msg
+    assert std.json.encode(back) == text
+}
+
+test "parity protocol ws_unknown_message_type_returns_protocol_error" {
+    let raw = "{\"type\": 99, \"id\": 1}"
+    assert parity_rejects_ws(raw)
+    assert contracts.wire.WsCode.from_wire(99i64) is .None
+    assert contracts.error.ProtocolError.message(
+        contracts.error.ProtocolError.UnknownMessageType(99i64),
+    ) == "unknown message type code: 99"
+}
+
+test "parity protocol ws_full_sync_nested_payloads_decode" {
+    let raw = "{\"type\": 4, \"messages\": [{\"type\": 0, \"id\": 7, \"route\": \"utilities/ping\", \"args\": []}]}"
+    let decoded = std.json.decode<contracts.wire.WsMessage>(raw)?
+    match decoded {
+        .FullSync { messages } => {
+            assert messages.len() == 1u64
+            assert messages[0u64].id == 7u64
+            assert messages[0u64].route == "utilities/ping"
+            assert messages[0u64].args.len() == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parity protocol manifest_backend_is_optional_present_and_roundtrips" {
+    let raw = "{\"name\":\"Native\",\"author\":\"Alice\",\"flags\":[],\"api_version\":1,\"backend\":\"bin/backend\"}"
+    let plugin = std.json.decode<contracts.plugin.PluginManifest>(raw)?
+    assert plugin.backend == .Some("bin/backend")
+    let encoded = std.json.encode(plugin)
+    assert encoded.contains("\"backend\":\"bin/backend\"")
+    let absent_raw = "{\"name\":\"Legacy\",\"author\":\"Bob\",\"flags\":[],\"api_version\":0}"
+    let absent = std.json.decode<contracts.plugin.PluginManifest>(absent_raw)?
+    assert absent.backend == .None
+    assert std.json.encode(absent).contains("\"backend\":null")
+}
+
+test "parity protocol plugin_load_type_serializes_as_integer_zero_and_one" {
+    assert contracts.plugin.PLUGIN_LOAD_TYPE_LEGACY_EVAL_IIFE == 0u8
+    assert contracts.plugin.PLUGIN_LOAD_TYPE_ES_MODULE_V1 == 1u8
+    let legacy = contracts.plugin.PluginEntry {
+        name: "Legacy",
+        version: .None,
+        load_type: 0u8,
+        disabled: false,
+        loadable: true,
+        passive: false,
+        state: .Stopped,
+        failure_reason: .None,
+        revision: .None,
+    }
+    assert std.json.encode(legacy).contains("\"load_type\":0")
+    let esm = contracts.plugin.PluginEntry {
+        load_type: 1u8,
+        ..legacy.clone()
+    }
+    assert std.json.encode(esm).contains("\"load_type\":1")
+}
+
+test "parity wire_dto static_plugin_summary_defaults_to_stopped_not_running" {
+    let fixture = "{\"name\":\"StaticDemo\",\"version\":null,\"load_type\":0,\"disabled\":false,\"loadable\":true,\"passive\":false,\"state\":\"Stopped\",\"failure_reason\":null,\"revision\":null}"
+    let summary = std.json.decode<contracts.plugin.PluginEntry>(fixture)?
+    assert summary.state == .Stopped
+    assert summary.state != .Running
+    assert !summary.passive
+    assert summary.failure_reason == .None
+    assert summary.version == .None
+    assert summary.revision == .None
+    assert std.json.encode(summary) == fixture
+}
+
+test "parity wire_dto health_entries_roundtrip_null_metrics_and_reject_unknown_state" {
+    let fixture = "[{\"name\":\"RunningPlugin\",\"state\":\"Running\",\"pid\":4321,\"rss_bytes\":1048576,\"cpu_seconds\":1.5},{\"name\":\"StoppedPlugin\",\"state\":\"Stopped\",\"pid\":null,\"rss_bytes\":null,\"cpu_seconds\":null}]"
+    let entries = std.json.decode<Vec<contracts.plugin.PluginHealthEntry>>(fixture)?
+    assert entries.len() == 2u64
+    assert entries[0u64].name == "RunningPlugin"
+    assert entries[0u64].state == .Running
+    assert entries[0u64].pid == .Some(4321u32)
+    assert entries[0u64].rss_bytes == .Some(1048576u64)
+    assert entries[0u64].cpu_seconds == .Some(1.5)
+    assert entries[1u64].name == "StoppedPlugin"
+    assert entries[1u64].state == .Stopped
+    assert entries[1u64].pid == .None
+    assert entries[1u64].rss_bytes == .None
+    assert entries[1u64].cpu_seconds == .None
+    let encoded = std.json.encode(entries[1u64].clone())
+    assert encoded.contains("\"pid\":null")
+    assert encoded.contains("\"rss_bytes\":null")
+    assert encoded.contains("\"cpu_seconds\":null")
+    let unknown = "{\"name\":\"Broken\",\"state\":\"Mystery\",\"pid\":null,\"rss_bytes\":null,\"cpu_seconds\":null}"
+    let rejected = try {
+        let _ = std.json.decode<contracts.plugin.PluginHealthEntry>(unknown)?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert rejected
+}
+
+test "parity wire_dto plugin_states_serialize_wire_strings_and_reject_unknown" {
+    let states: [contracts.plugin.PluginState; 6] = [
+        .Stopped,
+        .Starting,
+        .Running,
+        .BackingOff,
+        .Failed,
+        .Stopping,
+    ]
+    let wires: [str; 6] = [
+        "\"Stopped\"",
+        "\"Starting\"",
+        "\"Running\"",
+        "\"BackingOff\"",
+        "\"Failed\"",
+        "\"Stopping\"",
+    ]
+    for i in 0u64..6u64 {
+        let encoded = std.json.encode(states[i])
+        assert encoded == wires[i]
+        let decoded = std.json.decode<contracts.plugin.PluginState>(encoded)?
+        assert decoded == states[i]
+    }
+    let rejected = try {
+        let _ = std.json.decode<contracts.plugin.PluginState>("\"Mystery\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert rejected
+}

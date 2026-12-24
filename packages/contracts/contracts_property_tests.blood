@@ -1,0 +1,123 @@
+/// Property tests for wire discriminators, error code membership, and WsMessage JSON.
+namespace contracts.tests
+
+priv fn try_decode_ws(raw: str) -> Option<contracts.wire.WsMessage> {
+    let parsed = try {
+        std.json.decode<contracts.wire.WsMessage>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn ws_code_at(index: u64) -> contracts.wire.WsCode {
+    match index {
+        0u64 => .Error,
+        1u64 => .Call,
+        2u64 => .Reply,
+        3u64 => .Discard,
+        4u64 => .ReceivedResponse,
+        5u64 => .FullSync,
+        _ => .Event,
+    }
+}
+
+priv fn ipc_code_at(index: u64) -> contracts.wire.IpcCode {
+    match index {
+        0u64 => .Call,
+        1u64 => .Response,
+        2u64 => .Event,
+        _ => .Startup,
+    }
+}
+
+priv fn draw_message(mut t: std.Tape) -> contracts.wire.WsMessage {
+    let id = std.Draw.draw<u64>(mut t)
+    match t.pick(7u64) {
+        0u64 => .Error {
+            id,
+            error: contracts.wire.WsErrorDetail {
+                name: "BackendError",
+                error: "failed",
+                traceback: if t.bool() { .Some("trace") } else { .None },
+            },
+        },
+        1u64 => .Call {
+            id,
+            route: if t.bool() { "utilities/ping" } else { "loader/get_plugins" },
+            args: Vec.new<std.json.Value>(),
+        },
+        2u64 => .Reply { id, result: std.json.Value.Null },
+        3u64 => .Discard { id },
+        4u64 => .ReceivedResponse { id },
+        5u64 => {
+            let messages = Vec.new<contracts.wire.WsCallPayload>()
+            messages.push(contracts.wire.WsCallPayload {
+                id: id + 1u64,
+                route: "utilities/ping",
+                args: Vec.new<std.json.Value>(),
+            })
+            .FullSync { messages }
+        },
+        _ => .Event {
+            event: "zerodeck/health",
+            args: Vec.new<std.json.Value>(),
+        },
+    }
+}
+
+test "arbitrary strings never trap WsMessage decoding and decodes re-encode stably" {
+    verify.property(name: "ws_message_fuzz", seed: 0x5EED_C0DE, trials: 256u64) { mut t =>
+        let raw = if t.bool() { t.ascii(180u64) } else { t.utf8(120u64) }
+        match try_decode_ws(raw) {
+            .None => true,
+            .Some(msg) => {
+                let encoded = std.json.encode(msg.clone())
+                match try_decode_ws(encoded) {
+                    .Some(again) => again == msg && std.json.encode(again.clone()) == encoded,
+                    .None => false,
+                }
+            },
+        }
+    }
+}
+
+test "generated WsMessage frames round-trip through JSON" {
+    verify.property(name: "ws_message_roundtrip", seed: 0x5EED_C0DF, trials: 192u64) { mut t =>
+        let msg = draw_message(mut t)
+        let encoded = std.json.encode(msg.clone())
+        match try_decode_ws(encoded) {
+            .Some(back) => back == msg && std.json.encode(back.clone()) == encoded,
+            .None => false,
+        }
+    }
+}
+
+test "WsCode, IpcCode and wire error codes round-trip across their domains" {
+    verify.property(name: "wire_codes_roundtrip", seed: 0x5EED_C0E0, trials: 192u64) { mut t =>
+        let ws = ws_code_at(t.pick(7u64))
+        let ws_back = contracts.wire.WsCode.from_wire(ws.wire().to_i64())
+        let ws_ok = match ws_back {
+            .Some(code) => code == ws,
+            .None => false,
+        }
+        let ipc = ipc_code_at(t.pick(4u64))
+        let ipc_back = contracts.wire.IpcCode.from_wire(ipc.wire())
+        let ipc_ok = match ipc_back {
+            .Some(code) => code == ipc,
+            .None => false,
+        }
+        let known_index = t.uint_span(0u64, 28u64)
+        let known = contracts.error.WIRE_ERROR_CODES[known_index]
+        let known_ok = contracts.error.is_wire_error_code(known)
+        let candidate = t.ascii(32u64)
+        let expected = false
+        for code in contracts.error.WIRE_ERROR_CODES {
+            if code == candidate {
+                expected = true
+            }
+        }
+        let membership_ok = contracts.error.is_wire_error_code(candidate) == expected
+        ws_ok && ipc_ok && known_ok && membership_ok
+    }
+}

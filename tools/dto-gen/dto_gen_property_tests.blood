@@ -1,0 +1,75 @@
+/// Property tests for deterministic DTO TypeScript generation.
+namespace dto_gen
+
+const PROP_CHILD_JSON: str = "{\"schema\":1,\"name\":\"Inner\",\"source\":\"test.rs\",\"kind\":\"struct\",\"doc\":[\"Inner doc.\"],\"rename_all\":null,\"tag\":null,\"untagged\":false,\"deny_unknown_fields\":true,\"optional_fields_nullable\":true,\"flatten\":[],\"fields\":[{\"rust_name\":\"id\",\"name\":\"id\",\"type\":\"Uuid\",\"optional\":false,\"nullable\":false,\"default\":false,\"skip_serializing_if_none\":false,\"doc\":[\"Id.\"]}]}"
+const PROP_OUTER_JSON: str = "{\"schema\":1,\"name\":\"Outer\",\"source\":\"test.rs\",\"kind\":\"struct\",\"doc\":[\"Outer doc.\"],\"rename_all\":\"camelCase\",\"tag\":null,\"untagged\":false,\"deny_unknown_fields\":false,\"optional_fields_nullable\":true,\"flatten\":[\"Inner\"],\"fields\":[{\"rust_name\":\"item_list\",\"name\":\"itemList\",\"type\":\"Array<string>\",\"optional\":true,\"nullable\":true,\"default\":true,\"skip_serializing_if_none\":false,\"doc\":[\"Items.\"]}]}"
+
+priv fn same_generated(a: [GeneratedFile], b: [GeneratedFile]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i].name != b[i].name || a[i].content != b[i].content {
+            return false
+        }
+    }
+    true
+}
+
+test "generator output is invariant under random input ordering and repeated runs" {
+    verify.property(name: "dto_order_determinism", seed: 0x5EED_D70, trials: 32u64) { mut t =>
+        let child_forward = match parse_dto(PROP_CHILD_JSON, "Inner.json") {
+            .Ok(dto) => dto,
+            .Err(_) => return false,
+        }
+        let outer_forward = match parse_dto(PROP_OUTER_JSON, "Outer.json") {
+            .Ok(dto) => dto,
+            .Err(_) => return false,
+        }
+        let child_reverse = match parse_dto(PROP_CHILD_JSON, "Inner.json") {
+            .Ok(dto) => dto,
+            .Err(_) => return false,
+        }
+        let outer_reverse = match parse_dto(PROP_OUTER_JSON, "Outer.json") {
+            .Ok(dto) => dto,
+            .Err(_) => return false,
+        }
+        let forward = Vec.new<DtoSpec>()
+        let reverse = Vec.new<DtoSpec>()
+        if t.bool() {
+            forward.push(child_forward)
+            forward.push(outer_forward)
+            reverse.push(outer_reverse)
+            reverse.push(child_reverse)
+        } else {
+            forward.push(outer_forward)
+            forward.push(child_forward)
+            reverse.push(child_reverse)
+            reverse.push(outer_reverse)
+        }
+        let first = match generate_from_dtos(forward.view_of()) {
+            .Ok(files) => files,
+            .Err(_) => return false,
+        }
+        let repeated = match generate_from_dtos(forward.view_of()) {
+            .Ok(files) => files,
+            .Err(_) => return false,
+        }
+        let reordered = match generate_from_dtos(reverse.view_of()) {
+            .Ok(files) => files,
+            .Err(_) => return false,
+        }
+        same_generated(first.view_of(), repeated.view_of())
+            && same_generated(first.view_of(), reordered.view_of())
+    }
+}
+
+test "parse_dto never traps on arbitrary text and always yields a typed error" {
+    verify.property(name: "dto_parse_fuzz", seed: 0x5EED_D71, trials: 192u64) { mut t =>
+        let raw = if t.bool() { t.ascii(160u64) } else { t.utf8(100u64) }
+        match parse_dto(raw, "Fuzz.json") {
+            .Ok(dto) => dto.schema == DTO_SCHEMA && dto.name.len > 0u64,
+            .Err(_) => true,
+        }
+    }
+}

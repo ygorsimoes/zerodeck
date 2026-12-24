@@ -437,3 +437,36 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
         assert total_large
     }
 }
+
+test "zip reader never returns an entry path outside the jail for fuzzed names" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-path-fuzz")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tape = std.tape.fresh(seed)
+        for i in 0u64..12u64 {
+            let name = tape.ascii(80u64)
+            let bytes = build_zip([stored_fixture(name, std.bytes.of_str("x"))], "")
+            let path = write_zip(td, "path-fuzz-${i}.zip", bytes)?
+            let safe = try {
+                let zr = ZipReader.open(path)?
+                let entries = ZipReader.entries(zr)
+                let all_ok = true
+                for entry in entries {
+                    match normalize_entry_path(entry.path) {
+                        .Ok(canonical) => {
+                            if canonical != entry.path {
+                                all_ok = false
+                            }
+                        },
+                        .Err(_) => all_ok = false,
+                    }
+                }
+                ZipReader.close(move zr)
+                all_ok
+            } catch {
+                _ => true,
+            }
+            assert safe
+        }
+    }
+}

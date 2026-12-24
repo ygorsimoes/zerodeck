@@ -1,0 +1,93 @@
+/// Property tests for the archive entry-path jail (`path_guard.blood`).
+namespace archives
+
+priv fn ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn jail_safe(path: str) -> bool {
+    let n = path.len
+    if n == 0u64 || n > PATH_MAX {
+        return false
+    }
+    if path.byte(0u64) == 47u8 {
+        return false
+    }
+    if std.bytes.find_byte(path, 0u64, n, 0u8) < n {
+        return false
+    }
+    if std.bytes.find_byte(path, 0u64, n, 92u8) < n {
+        return false
+    }
+    if n >= 2u64 && ascii_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+        return false
+    }
+    let segments = 0u64
+    for segment in path.split("/") {
+        if segment.len == 0u64 || segment == "." || segment == ".." {
+            return false
+        }
+        if segment.len > NAME_MAX {
+            return false
+        }
+        segments = segments + 1u64
+    }
+    segments > 0u64
+}
+
+test "normalized entry path output always stays inside the archive jail" {
+    verify.property(name: "archive_path_jail", seed: 0x5EED_A2C1, trials: 256u64) { mut t =>
+        let raw = if t.bool() { t.ascii(96u64) } else { t.utf8(64u64) }
+        match normalize_entry_path(raw) {
+            .Ok(path) => jail_safe(path),
+            .Err(_) => true,
+        }
+    }
+}
+
+test "normalize_entry_path rejects every hostile path class" {
+    verify.property(name: "archive_path_hostile", seed: 0x5EED_A2C2, trials: 128u64) { mut t =>
+        let segment = ""
+        let segment_len = t.uint_span(1u64, 16u64)
+        let alphabet = "abcxyz012"
+        for _ in 0u64..segment_len {
+            let choice = t.pick(alphabet.len())
+            segment.push(alphabet[choice..choice + 1u64])
+        }
+        let hostile_class = t.pick(8u64)
+        let bad = ""
+        if hostile_class == 0u64 {
+            bad = "/${segment}"
+        } else if hostile_class == 1u64 {
+            bad = "${segment}/../${segment}"
+        } else if hostile_class == 2u64 {
+            bad = "${segment}\\${segment}"
+        } else if hostile_class == 3u64 {
+            bad = "C:${segment}"
+        } else if hostile_class == 4u64 {
+            bad = ""
+        } else if hostile_class == 5u64 {
+            let long_component = ""
+            for _ in 0u64..256u64 {
+                long_component.push("a")
+            }
+            bad = long_component
+        } else if hostile_class == 6u64 {
+            let nul_name = std.bytes.Bytes.new()
+            nul_name.push_str(segment)
+            nul_name.push_byte(0u8)
+            nul_name.push_str(segment)
+            bad = std.bytes.Bytes.into_str(move nul_name) ?? ""
+        } else {
+            let huge = ""
+            for _ in 0u64..2050u64 {
+                huge.push("aa")
+            }
+            bad = huge
+        }
+        match normalize_entry_path(bad) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+    }
+}

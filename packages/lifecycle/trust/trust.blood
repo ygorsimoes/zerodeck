@@ -1,0 +1,1133 @@
+/// Pure monotonic trust floor (`state/trust.json`, schema v1).
+///
+/// Rewritten in Blood from the contracts documented in:
+/// - `crates/zerodeck-updater/src/state.rs:14,690-740` (`TrustState`, `TRUST_STATE_SCHEMA = 1`)
+/// - `crates/zerodeck-updater/src/catalog.rs:34-46,412-498,610-695` (channel floor, clock,
+///   trusted root, expiry, `min_updater`, downgrade policy)
+/// - `crates/zerodeck-updater/src/preview.rs:190-220` and
+///   `crates/zerodeck-protocol/src/preview.rs:6-10,185-230` (preview sequence, revocations, expiry)
+/// - `crates/zerodeck-updater/src/main.rs:1609-1658` (authoritative local revocations, pinned
+///   preview keyring, monotonic preview sequence and trusted time)
+/// - `crates/zerodeck-updater/src/bin/zerodeck-install.rs:993,1197,1309,1378,1403`
+///   (`descriptor_sequences` for exact-release descriptors)
+/// - `docs/architecture/adr/0018-channel-selection-and-pinning.md`
+///
+/// Deliberate tightening vs Rust:
+/// - In Rust `catalog.rs:465` and `zerodeck-protocol/src/preview.rs:193`, sequence check uses `<`
+///   (allowing re-reads of the exact same sequence). Here `accept(existing, candidate, now_ns)`
+///   enforces STRICT forward progress (`candidate.sequence > floor`) so equal sequence is rejected
+///   as a replay, matching the block 10b invariant contract.
+///
+/// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
+namespace trust
+
+// `crates/zerodeck-updater/src/state.rs:14`.
+pub const TRUST_STATE_SCHEMA: u32 = 1u32
+// `crates/zerodeck-updater/src/catalog.rs:34`.
+pub const CHANNEL_SCHEMA: u32 = 1u32
+// `crates/zerodeck-protocol/src/preview.rs:6-10`.
+pub const PREVIEW_DESCRIPTOR_SCHEMA_V1: u32 = 1u32
+pub const PREVIEW_DESCRIPTOR_SCHEMA_V2: u32 = 2u32
+pub const PREVIEW_INDEX_SCHEMA: u32 = 1u32
+// `crates/zerodeck-updater/src/catalog.rs:32`.
+pub const MAX_TRUST_BYTES: u64 = 64u64 * 1024u64
+pub const NS_PER_SEC: u64 = 1000000000u64
+
+/// Signed release channel (`crates/zerodeck-updater/src/catalog.rs:38-68`).
+@derive(Copy, Eq)
+pub enum Channel {
+    Stable,
+    Beta,
+    Testing,
+}
+
+/// Lowercase wire name for `Channel` (`catalog.rs:58-65`).
+pub fn Channel.as_str(ch: Channel) -> str {
+    match ch {
+        .Stable => "stable",
+        .Beta => "beta",
+        .Testing => "testing",
+    }
+}
+
+/// Parses only the three signed channel names (`catalog.rs:48-55`).
+pub fn parse_channel(value: str) -> Option<Channel> {
+    if value == "stable" {
+        .Some(.Stable)
+    } else if value == "beta" {
+        .Some(.Beta)
+    } else if value == "testing" {
+        .Some(.Testing)
+    } else {
+        .None
+    }
+}
+
+/// Operator selection policy (`crates/zerodeck-updater/src/state.rs:50-59`, ADR 0018).
+@derive(Eq)
+pub enum Selection {
+    Unknown,
+    Follow { channel: Channel },
+    Pinned { tag: str, version: str, build_id: str },
+}
+
+/// One entry in `TrustState.channel_sequences` (kept sorted by channel name).
+@derive(Eq)
+pub struct ChannelSeq {
+    pub channel: str,
+    pub sequence: u64,
+}
+
+/// One entry in `TrustState.descriptor_sequences` (kept sorted by release tag).
+@derive(Eq)
+pub struct DescriptorSeq {
+    pub tag: str,
+    pub sequence: u64,
+}
+
+/// Monotonic trust state (`crates/zerodeck-updater/src/state.rs:692-717`).
+///
+/// Field names match `state/trust.json` schema v1 exactly. Recovery and rollback MUST NEVER
+/// restore this file.
+@derive(Eq)
+pub struct TrustState {
+    pub schema: u32,
+    pub channel_sequences: Vec<ChannelSeq>,
+    pub descriptor_sequences: Vec<DescriptorSeq>,
+    pub preview_sequence: u64,
+    pub preview_revocations: Vec<str>,
+    /// Last accepted trusted time observation in Unix seconds (`state.rs:710`).
+    pub trusted_time: Option<u64>,
+    /// SHA-256 hex digest of the pinned `trusted-root.json` (`state.rs:713`).
+    pub trusted_root: Option<str>,
+    /// SHA-256 hex digest of the pinned `preview-root.json` (`state.rs:716`).
+    pub preview_root: Option<str>,
+}
+
+/// Builds an empty schema v1 `TrustState` (`crates/zerodeck-updater/src/state.rs:720-735`).
+pub fn empty_state() -> TrustState {
+    TrustState {
+        schema: TRUST_STATE_SCHEMA,
+        channel_sequences: Vec.new<ChannelSeq>(),
+        descriptor_sequences: Vec.new<DescriptorSeq>(),
+        preview_sequence: 0u64,
+        preview_revocations: Vec.new<str>(),
+        trusted_time: .None,
+        trusted_root: .None,
+        preview_root: .None,
+    }
+}
+
+/// Candidate metadata presented for admission against the monotonic trust floor.
+@derive(Eq)
+pub enum TrustCandidate {
+    /// Signed channel document (`catalog.rs:189-201,412-498`).
+    ChannelUpdate {
+        channel: Channel,
+        sequence: u64,
+        expires_ns: u64,
+        version: str,
+        min_updater: str,
+        updater_version: str,
+        trusted_root: str,
+        installed_version: Option<str>,
+        allow_downgrade: bool,
+    },
+    /// Signed exact-release descriptor (`zerodeck-install.rs:993,1197,1309`).
+    ExactDescriptor {
+        tag: str,
+        sequence: u64,
+        expires_ns: u64,
+        version: str,
+        min_updater: str,
+        updater_version: str,
+        trusted_root: str,
+        pinned: bool,
+    },
+    /// Signed preview index (`preview.rs:190-220`, `main.rs:1609-1645`).
+    /// Previews have their own sequence counter, completely independent of channel sequences.
+    PreviewIndex {
+        sequence: u64,
+        expires_ns: u64,
+        revocations: Vec<str>,
+        preview_root: str,
+    },
+    /// Selecting a specific preview entry against the authoritative local revocation list
+    /// (`main.rs:1646-1657`).
+    PreviewEntry {
+        pr: u64,
+        digest: str,
+        expires_ns: u64,
+        preview_root: str,
+    },
+}
+
+/// Typed rejection reasons returned by `accept` and `parse`.
+@derive(Eq)
+pub enum RejectReason {
+    MalformedJson,
+    MissingField { field: str },
+    InvalidField { field: str },
+    OverLimit { size: u64, max: u64 },
+    UnsupportedSchema { schema: u64 },
+    ClockRollback { now_s: u64, floor_s: u64 },
+    MetadataExpired { expires_s: u64, now_s: u64 },
+    SequenceNotAdvancing { scope: str, candidate: u64, floor: u64 },
+    RootChanged { kind: str, expected: str, actual: str },
+    InvalidDigest { field: str, value: str },
+    InvalidRevocation { value: str },
+    RevocationDropped { revocation: str },
+    Revoked { revocation: str },
+    UpdaterTooOld { required: str, current: str },
+    InvalidVersion { field: str, value: str },
+    DowngradeBlocked { candidate: str, installed: str },
+    InvalidTag { tag: str },
+    NoCandidate,
+}
+
+/// Stable machine-readable rejection code for tests and diagnostics.
+pub fn RejectReason.code(reason: RejectReason) -> str {
+    match reason {
+        .MalformedJson => "malformed_json",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .OverLimit { .. } => "over_limit",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .ClockRollback { .. } => "clock_rollback",
+        .MetadataExpired { .. } => "metadata_expired",
+        .SequenceNotAdvancing { .. } => "sequence_not_advancing",
+        .RootChanged { .. } => "root_changed",
+        .InvalidDigest { .. } => "invalid_digest",
+        .InvalidRevocation { .. } => "invalid_revocation",
+        .RevocationDropped { .. } => "revocation_dropped",
+        .Revoked { .. } => "revoked",
+        .UpdaterTooOld { .. } => "updater_too_old",
+        .InvalidVersion { .. } => "invalid_version",
+        .DowngradeBlocked { .. } => "downgrade_blocked",
+        .InvalidTag { .. } => "invalid_tag",
+        .NoCandidate => "no_candidate",
+    }
+}
+
+/// Outcome of `accept(existing, candidate, now_ns)`.
+@derive(Eq)
+pub enum AcceptDecision {
+    Accept(TrustState),
+    Reject(RejectReason),
+}
+
+// --- Pure validation and comparison helpers ---
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn str_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_positive_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    if val == 0u64 { .None } else { .Some(val) }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+/// Validates a preview revocation entry `<pr>/<64-char-lowercase-hex>`
+/// (`crates/zerodeck-protocol/src/preview.rs:201-212`).
+pub fn is_valid_revocation(value: str) -> bool {
+    let slash_idx = 0u64
+    let found = false
+    for i in 0u64..value.len() {
+        if value.byte(i) == 47u8 {
+            if found {
+                return false
+            }
+            slash_idx = i
+            found = true
+        }
+    }
+    if !found || slash_idx == 0u64 || slash_idx + 65u64 != value.len() {
+        return false
+    }
+    let pr_buf = std.bytes.Bytes.with_capacity(slash_idx)
+    for i in 0u64..slash_idx {
+        pr_buf.push_byte(value.byte(i))
+    }
+    let pr_str = try {
+        pr_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    if parse_positive_u64(pr_str).is_none() {
+        return false
+    }
+    for i in (slash_idx + 1u64)..value.len() {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonical revocation key `<pr>/<digest>`.
+pub fn revocation_key(pr: u64, digest: str) -> str {
+    "$pr/$digest"
+}
+
+// --- Minimal SemVer 2.0.0 parser and comparator (`major.minor.patch[-pre][+build]`) ---
+
+@derive(Eq)
+struct ParsedSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str,
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
+    if raw.is_empty() {
+        return .None
+    }
+    // Strip optional build metadata (+...).
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let core_and_pre = slice_str(raw, 0u64, end)
+
+    // Split optional prerelease (-...).
+    let dash = core_and_pre.len()
+    for i in 0u64..core_and_pre.len() {
+        if core_and_pre.byte(i) == 45u8 {
+            dash = i
+            break
+        }
+    }
+    let core = slice_str(core_and_pre, 0u64, dash)
+    let pre = if dash < core_and_pre.len() {
+        let p = slice_str(core_and_pre, dash + 1u64, core_and_pre.len())
+        if p.is_empty() {
+            return .None
+        }
+        p
+    } else {
+        ""
+    }
+
+    // Parse major.minor.patch.
+    let dot1 = 0u64
+    let dot2 = 0u64
+    let dots = 0u64
+    for i in 0u64..core.len() {
+        if core.byte(i) == 46u8 {
+            if dots == 0u64 {
+                dot1 = i
+            } else if dots == 1u64 {
+                dot2 = i
+            } else {
+                return .None
+            }
+            dots = dots + 1u64
+        }
+    }
+    if dots != 2u64 {
+        return .None
+    }
+    let .Some(major) = parse_u64_strict(slice_str(core, 0u64, dot1)) else { return .None }
+    let .Some(minor) = parse_u64_strict(slice_str(core, dot1 + 1u64, dot2)) else { return .None }
+    let .Some(patch) = parse_u64_strict(slice_str(core, dot2 + 1u64, core.len())) else { return .None }
+    .Some(ParsedSemVer { major, minor, patch, pre })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    if a == b {
+        return 0i32
+    }
+    if str_less(a, b) { -1i32 } else { 1i32 }
+}
+
+priv fn split_dots(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in s.split(".") {
+        out.push(part.clone())
+    }
+    out
+}
+
+/// SemVer 2.0.0 prerelease precedence: numeric < non-numeric, shorter < longer.
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    if a == b {
+        return 0i32
+    }
+    if a.is_empty() {
+        return 1i32
+    }
+    if b.is_empty() {
+        return -1i32
+    }
+    let pa = split_dots(a)
+    let pb = split_dots(b)
+    let min_len = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..min_len {
+        let ia = pa[i]
+        let ib = pb[i]
+        if ia == ib {
+            continue
+        }
+        let na = parse_u64_strict(ia)
+        let nb = parse_u64_strict(ib)
+        match na {
+            .Some(va) => match nb {
+                .Some(vb) => return cmp_u64(va, vb),
+                .None => return -1i32,
+            },
+            .None => match nb {
+                .Some(_) => return 1i32,
+                .None => return cmp_str_lex(ia, ib),
+            },
+        }
+    }
+    cmp_u64(pa.len(), pb.len())
+}
+
+/// Returns -1 if `a < b`, 0 if equal, 1 if `a > b`.
+priv fn cmp_semver(a: ParsedSemVer, b: ParsedSemVer) -> i32 {
+    let c = cmp_u64(a.major, b.major)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.minor, b.minor)
+    if c != 0i32 { return c }
+    let c = cmp_u64(a.patch, b.patch)
+    if c != 0i32 { return c }
+    cmp_prerelease(a.pre, b.pre)
+}
+
+// --- Monotonic state helpers ---
+
+/// Reads the current sequence floor for `channel` (0 if never recorded).
+pub fn channel_floor(state: TrustState, channel: Channel) -> u64 {
+    let name = channel.as_str()
+    for entry in state.channel_sequences {
+        if entry.channel == name {
+            return entry.sequence
+        }
+    }
+    0u64
+}
+
+/// Reads the current sequence floor for exact-release descriptor `tag` (0 if never recorded).
+pub fn descriptor_floor(state: TrustState, tag: str) -> u64 {
+    for entry in state.descriptor_sequences {
+        if entry.tag == tag {
+            return entry.sequence
+        }
+    }
+    0u64
+}
+
+priv fn sort_channel_seqs(items: Vec<ChannelSeq>) -> Vec<ChannelSeq> {
+    let out = Vec.with_capacity<ChannelSeq>(items.len())
+    for item in items {
+        out.push(item.clone())
+    }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if str_less(out[j].channel, out[i].channel) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sort_descriptor_seqs(items: Vec<DescriptorSeq>) -> Vec<DescriptorSeq> {
+    let out = Vec.with_capacity<DescriptorSeq>(items.len())
+    for item in items {
+        out.push(item.clone())
+    }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if str_less(out[j].tag, out[i].tag) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sort_strings_unique(items: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in items {
+        if !str_contains(out.clone(), item) {
+            out.push(item.clone())
+        }
+    }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if str_less(out[j], out[i]) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn upsert_channel_seq(items: Vec<ChannelSeq>, channel: str, sequence: u64) -> Vec<ChannelSeq> {
+    let out = Vec.new<ChannelSeq>()
+    let updated = false
+    for entry in items {
+        if entry.channel == channel {
+            let next_seq = if sequence > entry.sequence { sequence } else { entry.sequence }
+            out.push(ChannelSeq { channel: entry.channel.clone(), sequence: next_seq })
+            updated = true
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !updated {
+        out.push(ChannelSeq { channel: channel.clone(), sequence })
+    }
+    sort_channel_seqs(out)
+}
+
+priv fn upsert_descriptor_seq(items: Vec<DescriptorSeq>, tag: str, sequence: u64) -> Vec<DescriptorSeq> {
+    let out = Vec.new<DescriptorSeq>()
+    let updated = false
+    for entry in items {
+        if entry.tag == tag {
+            let next_seq = if sequence > entry.sequence { sequence } else { entry.sequence }
+            out.push(DescriptorSeq { tag: entry.tag.clone(), sequence: next_seq })
+            updated = true
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !updated {
+        out.push(DescriptorSeq { tag: tag.clone(), sequence })
+    }
+    sort_descriptor_seqs(out)
+}
+
+priv fn advance_time(existing: Option<u64>, now_s: u64) -> u64 {
+    match existing {
+        .Some(floor) => if now_s > floor { now_s } else { floor },
+        .None => now_s,
+    }
+}
+
+priv fn check_clock_and_expiry(
+    existing: TrustState,
+    expires_ns: u64,
+    now_ns: u64,
+) -> Result<u64, RejectReason> {
+    let now_s = now_ns / NS_PER_SEC
+    let expires_s = expires_ns / NS_PER_SEC
+    // Trusted time only advances: clock rollback is a hard rejection, never a retreat
+    // (`crates/zerodeck-updater/src/catalog.rs:417-420`).
+    match existing.trusted_time {
+        .Some(floor_s) => {
+            if now_s < floor_s {
+                return .Err(.ClockRollback { now_s, floor_s })
+            }
+        }
+        .None => {}
+    }
+    // Metadata expiration fails closed (`catalog.rs:455-459`, `preview.rs:197`).
+    if expires_ns <= now_ns {
+        return .Err(.MetadataExpired { expires_s, now_s })
+    }
+    .Ok(now_s)
+}
+
+priv fn check_pinned_root(
+    existing_root: Option<str>,
+    candidate_root: str,
+    kind: str,
+) -> Result<str, RejectReason> {
+    if !is_valid_sha256(candidate_root) {
+        return .Err(.InvalidDigest { field: kind.clone(), value: candidate_root.clone() })
+    }
+    match existing_root {
+        .Some(accepted) => {
+            if accepted != candidate_root {
+                return .Err(.RootChanged {
+                    kind: kind.clone(),
+                    expected: accepted.clone(),
+                    actual: candidate_root.clone(),
+                })
+            }
+        }
+        .None => {}
+    }
+    .Ok(candidate_root.clone())
+}
+
+priv fn check_min_updater(min_updater: str, updater_version: str) -> Result<(), RejectReason> {
+    let .Some(req) = parse_semver(min_updater) else {
+        return .Err(.InvalidVersion { field: "min_updater", value: min_updater.clone() })
+    }
+    let .Some(cur) = parse_semver(updater_version) else {
+        return .Err(.InvalidVersion { field: "updater_version", value: updater_version.clone() })
+    }
+    if cmp_semver(req, cur) > 0i32 {
+        return .Err(.UpdaterTooOld { required: min_updater.clone(), current: updater_version.clone() })
+    }
+    .Ok(())
+}
+
+/// Evaluates whether `candidate` may advance the monotonic `existing` trust state at `now_ns`.
+///
+/// Invariants enforced on every path:
+/// 1. Schema must be `TRUST_STATE_SCHEMA` (1).
+/// 2. Trusted time only advances (clock backwards -> `Reject(.ClockRollback)`).
+/// 3. Metadata expiration fails closed (`expires_ns <= now_ns` -> `Reject(.MetadataExpired)`).
+/// 4. Pinned keyring digest (`trusted_root` / `preview_root`) cannot silently change.
+/// 5. Sequences must STRICTLY advance (`candidate > floor`); equal and lower values are rejected.
+/// 6. Channel (`stable`/`beta`/`testing`), exact descriptor, and preview floors are independent.
+/// 7. Revocations are permanent: a known revocation cannot be dropped or selected again.
+/// 8. `min_updater` is enforced against `updater_version`.
+/// 9. An explicit downgrade or pin never lowers any sequence, revocation, or trusted-time floor.
+pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> AcceptDecision {
+    if existing.schema != TRUST_STATE_SCHEMA {
+        return .Reject(.UnsupportedSchema { schema: existing.schema.to_u64() })
+    }
+
+    match candidate {
+        .ChannelUpdate {
+            channel,
+            sequence,
+            expires_ns,
+            version,
+            min_updater,
+            updater_version,
+            trusted_root,
+            installed_version,
+            allow_downgrade,
+        } => {
+            let now_s = match check_clock_and_expiry(existing.clone(), expires_ns, now_ns) {
+                .Ok(t) => t,
+                .Err(r) => return .Reject(r),
+            }
+            let root = match check_pinned_root(existing.trusted_root.clone(), trusted_root, "trusted_root") {
+                .Ok(r) => r,
+                .Err(err) => return .Reject(err),
+            }
+            let ch_name = channel.as_str()
+            let floor = channel_floor(existing.clone(), channel)
+            // Strict forward progress: equal or lower sequence is rejected (tighter than
+            // `catalog.rs:465` which checks `<` for same-sequence reloads).
+            if sequence <= floor {
+                return .Reject(.SequenceNotAdvancing {
+                    scope: ch_name,
+                    candidate: sequence,
+                    floor,
+                })
+            }
+            let .Some(cand_ver) = parse_semver(version) else {
+                return .Reject(.InvalidVersion { field: "version", value: version.clone() })
+            }
+            match check_min_updater(min_updater, updater_version) {
+                .Ok(_) => {}
+                .Err(err) => return .Reject(err),
+            }
+            match installed_version {
+                .Some(inst_raw) => {
+                    let .Some(inst_ver) = parse_semver(inst_raw) else {
+                        return .Reject(.InvalidVersion { field: "installed_version", value: inst_raw.clone() })
+                    }
+                    if cmp_semver(cand_ver, inst_ver) < 0i32 && !allow_downgrade {
+                        return .Reject(.DowngradeBlocked {
+                            candidate: version.clone(),
+                            installed: inst_raw.clone(),
+                        })
+                    }
+                }
+                .None => {}
+            }
+            let next_channels = upsert_channel_seq(existing.channel_sequences, ch_name, sequence)
+            .Accept(TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                channel_sequences: next_channels,
+                descriptor_sequences: existing.descriptor_sequences.clone(),
+                preview_sequence: existing.preview_sequence,
+                preview_revocations: existing.preview_revocations.clone(),
+                trusted_time: .Some(advance_time(existing.trusted_time, now_s)),
+                trusted_root: .Some(root),
+                preview_root: existing.preview_root.clone(),
+            })
+        }
+
+        .ExactDescriptor {
+            tag,
+            sequence,
+            expires_ns,
+            version,
+            min_updater,
+            updater_version,
+            trusted_root,
+            pinned: _,
+        } => {
+            if tag.is_empty() {
+                return .Reject(.InvalidTag { tag: tag.clone() })
+            }
+            let now_s = match check_clock_and_expiry(existing.clone(), expires_ns, now_ns) {
+                .Ok(t) => t,
+                .Err(r) => return .Reject(r),
+            }
+            let root = match check_pinned_root(existing.trusted_root.clone(), trusted_root, "trusted_root") {
+                .Ok(r) => r,
+                .Err(err) => return .Reject(err),
+            }
+            let floor = descriptor_floor(existing.clone(), tag)
+            if sequence <= floor {
+                return .Reject(.SequenceNotAdvancing {
+                    scope: tag.clone(),
+                    candidate: sequence,
+                    floor,
+                })
+            }
+            if parse_semver(version).is_none() {
+                return .Reject(.InvalidVersion { field: "version", value: version.clone() })
+            }
+            match check_min_updater(min_updater, updater_version) {
+                .Ok(_) => {}
+                .Err(err) => return .Reject(err),
+            }
+            let next_descriptors = upsert_descriptor_seq(existing.descriptor_sequences, tag, sequence)
+            .Accept(TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                channel_sequences: existing.channel_sequences.clone(),
+                descriptor_sequences: next_descriptors,
+                preview_sequence: existing.preview_sequence,
+                preview_revocations: existing.preview_revocations.clone(),
+                trusted_time: .Some(advance_time(existing.trusted_time, now_s)),
+                trusted_root: .Some(root),
+                preview_root: existing.preview_root.clone(),
+            })
+        }
+
+        .PreviewIndex {
+            sequence,
+            expires_ns,
+            revocations,
+            preview_root,
+        } => {
+            let now_s = match check_clock_and_expiry(existing.clone(), expires_ns, now_ns) {
+                .Ok(t) => t,
+                .Err(r) => return .Reject(r),
+            }
+            let root = match check_pinned_root(existing.preview_root.clone(), preview_root, "preview_root") {
+                .Ok(r) => r,
+                .Err(err) => return .Reject(err),
+            }
+            if sequence <= existing.preview_sequence {
+                return .Reject(.SequenceNotAdvancing {
+                    scope: "preview",
+                    candidate: sequence,
+                    floor: existing.preview_sequence,
+                })
+            }
+            for rev in revocations {
+                if !is_valid_revocation(rev) {
+                    return .Reject(.InvalidRevocation { value: rev.clone() })
+                }
+            }
+            // Local revocations are permanent (`main.rs:1627-1633`, `zerodeck-install.rs:1402`).
+            for known in existing.preview_revocations {
+                if !str_contains(revocations.clone(), known) {
+                    return .Reject(.RevocationDropped { revocation: known.clone() })
+                }
+            }
+            let merged = Vec.new<str>()
+            for known in existing.preview_revocations {
+                merged.push(known.clone())
+            }
+            for rev in revocations {
+                merged.push(rev.clone())
+            }
+            let next_revocations = sort_strings_unique(merged)
+            let next_preview_seq = if sequence > existing.preview_sequence {
+                sequence
+            } else {
+                existing.preview_sequence
+            }
+            .Accept(TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                channel_sequences: existing.channel_sequences.clone(),
+                descriptor_sequences: existing.descriptor_sequences.clone(),
+                preview_sequence: next_preview_seq,
+                preview_revocations: next_revocations,
+                trusted_time: .Some(advance_time(existing.trusted_time, now_s)),
+                trusted_root: existing.trusted_root.clone(),
+                preview_root: .Some(root),
+            })
+        }
+
+        .PreviewEntry {
+            pr,
+            digest,
+            expires_ns,
+            preview_root,
+        } => {
+            let now_s = match check_clock_and_expiry(existing.clone(), expires_ns, now_ns) {
+                .Ok(t) => t,
+                .Err(r) => return .Reject(r),
+            }
+            let root = match check_pinned_root(existing.preview_root.clone(), preview_root, "preview_root") {
+                .Ok(r) => r,
+                .Err(err) => return .Reject(err),
+            }
+            if pr == 0u64 || !is_valid_sha256(digest) {
+                return .Reject(.InvalidDigest { field: "preview_digest", value: digest.clone() })
+            }
+            let key = revocation_key(pr, digest)
+            if str_contains(existing.preview_revocations.clone(), key) {
+                return .Reject(.Revoked { revocation: key })
+            }
+            .Accept(TrustState {
+                schema: TRUST_STATE_SCHEMA,
+                channel_sequences: existing.channel_sequences.clone(),
+                descriptor_sequences: existing.descriptor_sequences.clone(),
+                preview_sequence: existing.preview_sequence,
+                preview_revocations: existing.preview_revocations.clone(),
+                trusted_time: .Some(advance_time(existing.trusted_time, now_s)),
+                trusted_root: existing.trusted_root.clone(),
+                preview_root: .Some(root),
+            })
+        }
+    }
+}
+
+/// Resolves an operator `Selection` against candidate metadata (`ADR 0018`).
+///
+/// An explicit pin overrides the channel selection, but MUST still pass `accept` so it can never
+/// bypass the monotonic trust floor (sequence, root, clock, expiry, `min_updater`).
+pub fn resolve_selection(
+    existing: TrustState,
+    selection: Selection,
+    channel_candidate: Option<TrustCandidate>,
+    pin_candidate: Option<TrustCandidate>,
+    now_ns: u64,
+) -> AcceptDecision {
+    match selection {
+        .Pinned { .. } => match pin_candidate {
+            .Some(pin) => accept(existing, pin, now_ns),
+            .None => .Reject(.NoCandidate),
+        },
+        .Follow { .. } => match channel_candidate {
+            .Some(ch) => accept(existing, ch, now_ns),
+            .None => .Reject(.NoCandidate),
+        },
+        .Unknown => .Reject(.NoCandidate),
+    }
+}
+
+// --- Deterministic JSON encoding/decoding for `state/trust.json` (schema v1) ---
+
+/// Encodes `TrustState` deterministically matching Rust `trust.json` field names (`state.rs:692-717`).
+pub fn to_bytes(state: TrustState) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(state.schema.to_u64())
+    w.key("channel_sequences")
+    w.begin_object()
+    for cs in sort_channel_seqs(state.channel_sequences) {
+        w.key(cs.channel)
+        w.u64(cs.sequence)
+    }
+    w.end_object()
+    w.key("descriptor_sequences")
+    w.begin_object()
+    for ds in sort_descriptor_seqs(state.descriptor_sequences) {
+        w.key(ds.tag)
+        w.u64(ds.sequence)
+    }
+    w.end_object()
+    w.key("preview_sequence")
+    w.u64(state.preview_sequence)
+    w.key("preview_revocations")
+    w.begin_array()
+    for rev in sort_strings_unique(state.preview_revocations) {
+        w.str(rev)
+    }
+    w.end_array()
+    w.key("trusted_time")
+    match state.trusted_time {
+        .Some(t) => w.u64(t),
+        .None => w.null(),
+    }
+    w.key("trusted_root")
+    match state.trusted_root {
+        .Some(r) => w.str(r),
+        .None => w.null(),
+    }
+    w.key("preview_root")
+    match state.preview_root {
+        .Some(r) => w.str(r),
+        .None => w.null(),
+    }
+    w.end_object()
+    let out = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+/// Extracts a flat JSON `{ "key": u64, ... }` map field from a parsed `std.json.Value`.
+priv fn parse_u64_map_value(root: std.json.Value, field: str) -> Result<Vec<DescriptorSeq>, RejectReason> {
+    let .Some(obj) = root.get_view(field) else {
+        return .Ok(Vec.new<DescriptorSeq>())
+    }
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err(.InvalidField { field: field.clone() })
+            }
+            let out = Vec.with_capacity<DescriptorSeq>(keys.len())
+            for i in 0u64..keys.len() {
+                let .Some(n) = values[i].as_u64() else {
+                    return .Err(.InvalidField { field: field.clone() })
+                }
+                out.push(DescriptorSeq { tag: keys[i].clone(), sequence: n })
+            }
+            .Ok(out)
+        }
+        _ => .Err(.InvalidField { field: field.clone() }),
+    }
+}
+
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, RejectReason> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+/// Parses a `state/trust.json` schema v1 document from raw bytes with an explicit size bound.
+pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+
+    let schema_u64 = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "schema" }),
+        },
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    if schema_u64 != TRUST_STATE_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_u64 })
+    }
+
+    let raw_channels = parse_u64_map_value(value.clone(), "channel_sequences")?
+    let channel_sequences = Vec.new<ChannelSeq>()
+    for entry in raw_channels {
+        channel_sequences = upsert_channel_seq(channel_sequences, entry.tag, entry.sequence)
+    }
+
+    let raw_descriptors = parse_u64_map_value(value.clone(), "descriptor_sequences")?
+    let descriptor_sequences = Vec.new<DescriptorSeq>()
+    for entry in raw_descriptors {
+        descriptor_sequences = upsert_descriptor_seq(descriptor_sequences, entry.tag, entry.sequence)
+    }
+
+    let preview_sequence = match value.get_view("preview_sequence") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "preview_sequence" }),
+        },
+        .None => 0u64,
+    }
+
+    let preview_revocations = Vec.new<str>()
+    match value.get_view("preview_revocations") {
+        .None => {}
+        .Some(arr) => {
+            if !arr.is_array() {
+                return .Err(.InvalidField { field: "preview_revocations" })
+            }
+            for i in 0u64..arr.len() {
+                let .Some(item) = arr.at_view(i) else { return .Err(.MalformedJson) }
+                let .Some(rev) = item.as_str() else {
+                    return .Err(.InvalidField { field: "preview_revocations" })
+                }
+                if !is_valid_revocation(rev) {
+                    return .Err(.InvalidRevocation { value: rev })
+                }
+                preview_revocations.push(rev)
+            }
+        }
+    }
+    preview_revocations = sort_strings_unique(preview_revocations)
+
+    let trusted_time: Option<u64> = match value.get_view("trusted_time") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_u64() {
+                .Some(n) => .Some(n),
+                .None => return .Err(.InvalidField { field: "trusted_time" }),
+            }
+        },
+    }
+
+    let trusted_root: Option<str> = match value.get_view("trusted_root") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => {
+                    if !is_valid_sha256(s) {
+                        return .Err(.InvalidDigest { field: "trusted_root", value: s })
+                    }
+                    .Some(s)
+                }
+                .None => return .Err(.InvalidField { field: "trusted_root" }),
+            }
+        },
+    }
+
+    let preview_root: Option<str> = match value.get_view("preview_root") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => {
+                    if !is_valid_sha256(s) {
+                        return .Err(.InvalidDigest { field: "preview_root", value: s })
+                    }
+                    .Some(s)
+                }
+                .None => return .Err(.InvalidField { field: "preview_root" }),
+            }
+        },
+    }
+
+    .Ok(TrustState {
+        schema: TRUST_STATE_SCHEMA,
+        channel_sequences,
+        descriptor_sequences,
+        preview_sequence,
+        preview_revocations,
+        trusted_time,
+        trusted_root,
+        preview_root,
+    })
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "storage"
+    version: "0.1.7"
+    caps: [.Fs, .Clock, .Env]
+    test_caps: [.Fs, .Clock, .Env]
+    deps: [
+        Dep { name: "storage_pure", source: .Path { path: "pure" } }
+    ]
+}

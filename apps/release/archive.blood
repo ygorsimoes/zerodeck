@@ -709,7 +709,7 @@ pub fn parse_checksums_text(text: str, required_name: str) -> Result<Vec<Checksu
     let seen_names: Vec<str> = []
     let covers_required: bool = false
     for raw_line in split_lines(text) {
-        let line: str = raw_line.trim()
+        let line: str = raw_line.trim().clone()
         if line.len == 0u64 {
             continue
         }
@@ -717,8 +717,8 @@ pub fn parse_checksums_text(text: str, required_name: str) -> Result<Vec<Checksu
         while ws < line.len && line.byte(ws) != 32u8 && line.byte(ws) != 9u8 {
             ws += 1u64
         }
-        let digest: str = line[0u64..ws]
-        let rest: str = line[ws..line.len].trim()
+        let digest: str = line[0u64..ws].clone()
+        let rest: str = line[ws..line.len].trim().clone()
         if rest.len == 0u64 || !is_lower_hex_sha256(digest) {
             return .Err("malformed checksum line: '${line}'")
         }
@@ -743,11 +743,11 @@ pub fn parse_checksums_text(text: str, required_name: str) -> Result<Vec<Checksu
                 return .Err("duplicate checksum entry: ${name}")
             }
         }
-        seen_names.push(name)
+        seen_names.push(name.clone())
         if name == required_name {
             covers_required = true
         }
-        entries.push(ChecksumEntry { name, digest })
+        entries.push(ChecksumEntry { name: name.clone(), digest: digest.clone() })
     }
     if !covers_required {
         return .Err("checksum manifest does not cover ${required_name}")
@@ -990,7 +990,7 @@ priv fn check_identity(
     if expected_bid.len > 0u64 && build_id != expected_bid {
         return .Err("release.json build_id '${build_id}' does not match expected '${expected_bid}'")
     }
-    .Ok((version, build_id))
+    .Ok((version.clone(), build_id.clone()))
 }
 
 priv fn sibling_archive_path(archive_path: str) -> Option<str> {
@@ -1245,6 +1245,14 @@ pub fn write_deterministic_archive_from_dir(
     level: u8,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let entries: Vec<TarWriteEntry> = []
+    if prefix.len > 0u64 {
+        entries.push(TarWriteEntry {
+            name: prefix.clone(),
+            is_dir: true,
+            mode: 0o755u32,
+            data: Vec.new<u8>(),
+        })
+    }
     collect_dir_entries(directory, "", prefix, mut entries)?
     let gz: Vec<u8> = build_deterministic_tar_gz(entries, level)?
     let dest_parent: str = parent_dir(destination)

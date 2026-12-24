@@ -109,6 +109,21 @@ priv fn write_bytes_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.test.As
     }
 }
 
+priv fn write_exec_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    write_bytes_file(path, bytes)
+    let fd = std.sys.Fs.open(path, .Read)?
+    let mode_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, 0o755u32)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match mode_res {
+        .Ok(()) => {}
+        .Err(e) => std.test.fail_msg("chmod ${path}: ${e.kind}"),
+    }
+}
+
 priv fn write_sums_for(dir: str, names: [str]) needs { std.sys.Fs, std.test.Asserts } {
     let digests: Vec<str> = []
     for name in names {
@@ -359,7 +374,7 @@ test "package_from_stages enforces arch rules, emits candidate.json, and validat
     assert is_nonzero_sha256(u_a)
 
     // candidate.json schema matches release.rs:1603-1616.
-    let assets: [AssetRecord; 1] = [AssetRecord { name: FIXTURE_MANAGED_NAME, sha256: u_a, size: 1234u64 }]
+    let assets: [AssetRecord; 1] = [AssetRecord { name: FIXTURE_MANAGED_NAME, sha256: u_a.clone(), size: 1234u64 }]
     let cand = format_candidate_json(
         "v0.1.0", "0.1.0", "stable", 99u64,
         "1111111111111111111111111111111111111111",
@@ -390,17 +405,11 @@ test "package_from_stages creates valid deterministic manual and managed layout"
         let doc_bytes: [u8] = "fixture\n"
         for bin_name in MANUAL_BINARIES {
             let p = path_join(manual_stage, "bin/${bin_name}")
-            write_bytes_file(p, exec_bytes)
-            let fd = std.sys.Fs.open(p, .Read)?
-            std.sys.set_file_mode(fd, 0o755u32)?
-            std.sys.Fs.close_quiet(move fd)
+            write_exec_file(p, exec_bytes)?
         }
         for s in ["install.sh", "uninstall.sh"] {
             let p = path_join(manual_stage, s)
-            write_bytes_file(p, exec_bytes)
-            let fd = std.sys.Fs.open(p, .Read)?
-            std.sys.set_file_mode(fd, 0o755u32)?
-            std.sys.Fs.close_quiet(move fd)
+            write_exec_file(p, exec_bytes)?
         }
         for rel in [
             "trusted-root.json",
@@ -424,10 +433,7 @@ test "package_from_stages creates valid deterministic manual and managed layout"
 
         // Populate managed stage with package.rs layout.
         let mgd_bin = path_join(managed_stage, "bin/zerodeckd")
-        write_bytes_file(mgd_bin, exec_bytes)
-        let mfd = std.sys.Fs.open(mgd_bin, .Read)?
-        std.sys.set_file_mode(mfd, 0o755u32)?
-        std.sys.Fs.close_quiet(move mfd)
+        write_exec_file(mgd_bin, exec_bytes)?
         write_bytes_file(path_join(managed_stage, "python/zerodeck_py_host/__init__.py"), doc_bytes)
         write_bytes_file(path_join(managed_stage, "frontend/index.js"), doc_bytes)
 
@@ -437,9 +443,9 @@ test "package_from_stages creates valid deterministic manual and managed layout"
             version: "0.1.0",
             build_id: "ci-123-abc",
             arch: "amd64",
-            manual_stage_dir: manual_stage,
-            managed_stage_dir: managed_stage,
-            outdir,
+            manual_stage_dir: manual_stage.clone(),
+            managed_stage_dir: managed_stage.clone(),
+            outdir: outdir.clone(),
         }) {
             .Ok(list) => list,
             .Err(e) => {
@@ -465,9 +471,9 @@ test "package_from_stages creates valid deterministic manual and managed layout"
             version: "0.1.0",
             build_id: "ci-123-abc",
             arch: "amd64",
-            manual_stage_dir: manual_stage,
-            managed_stage_dir: managed_stage,
-            outdir: outdir2,
+            manual_stage_dir: manual_stage.clone(),
+            managed_stage_dir: managed_stage.clone(),
+            outdir: outdir2.clone(),
         })
         assert sha256_file(manual_out) == sha256_file(path_join(outdir2, FIXTURE_MANUAL_NAME))
         assert sha256_file(managed_out) == sha256_file(path_join(outdir2, FIXTURE_MANAGED_NAME))

@@ -335,7 +335,7 @@ pub fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str,
             let end: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 34u8)
             let name: str = if end < rest.len { rest[0u64..end].clone() } else { rest.clone() }
             current = contains_str(local_names, name)
-            out.push(line)
+            out.push(line.clone())
             continue
         }
         if current && line.starts_with("version = \"") {
@@ -347,13 +347,13 @@ pub fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str,
                     out.push("version = \"${expected}\"")
                     changed = true
                 } else {
-                    out.push(line)
+                    out.push(line.clone())
                 }
                 current = false
                 continue
             }
         }
-        out.push(line)
+        out.push(line.clone())
     }
     let rebuilt: str = std.text.join(out, "\n")
     rebuilt.push("\n")
@@ -391,13 +391,13 @@ pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
             }
             saw_start = true
             in_block = true
-            out.push(line)
+            out.push(line.clone())
             continue
         }
         if line.trim() == "# x-zerodeck-end" && in_block {
             saw_end = true
             in_block = false
-            out.push(line)
+            out.push(line.clone())
             continue
         }
         if in_block && line.starts_with("zerodeck-") {
@@ -413,7 +413,7 @@ pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
                 continue
             }
         }
-        out.push(line)
+        out.push(line.clone())
     }
     if !bumped_marker {
         return .Err("Cargo.toml has no # x-zerodeck-version marker")
@@ -446,7 +446,7 @@ pub fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
             out.push("ARG VERSION=${version}")
             replaced = true
         } else {
-            out.push(line)
+            out.push(line.clone())
         }
     }
     if !replaced {
@@ -475,7 +475,7 @@ pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
         let clean: str = strip_comment(line)
         if clean.starts_with("[") && clean.ends_with("]") {
             in_project = clean == "[project]"
-            out.push(line)
+            out.push(line.clone())
             continue
         }
         if in_project && !replaced && clean.starts_with("version = \"") {
@@ -483,7 +483,7 @@ pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
             replaced = true
             continue
         }
-        out.push(line)
+        out.push(line.clone())
     }
     if !replaced {
         return .Err("hosts/python/pyproject.toml has no [project].version")

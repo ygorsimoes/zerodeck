@@ -10,6 +10,7 @@ pub fn journal_paths_for(
     config_dir: str,
     keep_list_dir: str,
     destination: str,
+    replace: bool,
     destination_existed: bool,
 ) -> Vec<str> {
     let raw = Vec.new<str>()
@@ -24,7 +25,9 @@ pub fn journal_paths_for(
     raw.push(path_join(config_dir, "update.env"))
     raw.push(path_join(config_dir, "preview-root.json"))
     raw.push(path_join(keep_list_dir, "zerodeck.conf"))
-    if !destination_existed {
+    // Rust `host.rs:233-238,566-604`: the caller passes `destination_existed && !replace` to the
+    // journal helper, which includes the destination unless it existed and is not being replaced.
+    if !(destination_existed && !replace) {
         raw.push(destination.clone())
     }
     for unit in managed_units() {
@@ -48,11 +51,11 @@ pub fn journal_paths_for(
 
 /// Decides what to do when a host installation fails or is interrupted at `stage`.
 ///
-/// Reuses `journal.decide` directly so host-transaction recovery and `zerodeck-recover` agree:
-/// - Before commit (no matching marker / unconfirmed phase): restore consistent previous state.
-/// - After commit (matching canonical marker or `Confirmed` phase): preserve the new state even
-///   if cleanup failed.
-/// - Ambiguous/non-canonical marker: fail closed and touch nothing.
+/// Mirrors Rust `host.rs:100-110` error handling: the only commit proof is
+/// `RecoveryJournal::is_committed` (the trimmed marker text equals the journal transaction id).
+/// A readable but different/non-canonical marker is not a commit proof, so failure restores the
+/// journal exactly like `journal.restore`; when the marker matches, the committed state is
+/// preserved even if cleanup failed.
 pub fn on_failure(
     stage: InstallStage,
     tx_journal: Option<journal.Journal>,
@@ -75,7 +78,15 @@ pub fn on_failure(
                     journal_action: .CleanupOnly,
                     cleanup_warning: cleanup_failed,
                 },
-                .Nothing => .FailClosedAmbiguous,
+                .Nothing => .RestoreConsistentSet {
+                    journal_action: .RestoreBackups,
+                    stop_service: service_now.zerodeck_active,
+                    disable_zerodeck: !service_before.zerodeck_enabled && service_now.zerodeck_enabled,
+                    disable_recovery: !service_before.recovery_enabled && service_now.recovery_enabled,
+                    disable_check_timer: !service_before.check_timer_enabled && service_now.check_timer_enabled,
+                    reload_daemon: true,
+                    restart_previous: service_before.zerodeck_active,
+                },
                 .RestoreBackups => .RestoreConsistentSet {
                     journal_action: .RestoreBackups,
                     stop_service: service_now.zerodeck_active,

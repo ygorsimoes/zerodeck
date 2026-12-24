@@ -22,7 +22,7 @@ test "parity journal trust_state_is_not_restored_because_it_is_never_listed" {
             _ => assert false,
         }
 
-        let valid_bytes = parity_read_fixture("valid_prepared.json")
+        let valid_bytes = parity_read_fixture("valid_mutating.json")
         let prepared = parse(valid_bytes.view_of(), MAX_JOURNAL_BYTES)?
         assert reconcile(State { journal: prepared.clone(), marker: .None }) == .RestoreBackups
         let marker = prepared.id.text()

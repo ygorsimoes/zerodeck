@@ -27,7 +27,7 @@ pub fn to_bytes(state: TrustState) -> Vec<u8> {
     w.u64(state.preview_sequence)
     w.key("preview_revocations")
     w.begin_array()
-    for rev in sort_strings_unique(state.preview_revocations.clone()) {
+    for rev in state.preview_revocations {
         w.str(rev)
     }
     w.end_array()
@@ -138,14 +138,10 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
                 let .Some(rev) = item.as_str() else {
                     return .Err(.InvalidField { field: "preview_revocations" })
                 }
-                if !is_valid_revocation(rev) {
-                    return .Err(.InvalidRevocation { value: rev })
-                }
                 preview_revocations.push(rev)
             }
         }
     }
-    preview_revocations = sort_strings_unique(move preview_revocations)
 
     let trusted_time: Option<u64> = match value.get_view("trusted_time") {
         .None => .None,
@@ -165,12 +161,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
             .None
         } else {
             match v.as_str() {
-                .Some(s) => {
-                    if !is_valid_sha256(s) {
-                        return .Err(.InvalidDigest { field: "trusted_root", value: s })
-                    }
-                    .Some(s)
-                }
+                .Some(s) => .Some(s),
                 .None => return .Err(.InvalidField { field: "trusted_root" }),
             }
         },
@@ -182,12 +173,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
             .None
         } else {
             match v.as_str() {
-                .Some(s) => {
-                    if !is_valid_sha256(s) {
-                        return .Err(.InvalidDigest { field: "preview_root", value: s })
-                    }
-                    .Some(s)
-                }
+                .Some(s) => .Some(s),
                 .None => return .Err(.InvalidField { field: "preview_root" }),
             }
         },

@@ -221,6 +221,14 @@ pub fn is_csrf_exempt(method: http.Method, path: [u8]) -> bool {
     std.bytes.eq(path, "/healthz") || std.bytes.eq(path, "/auth/token")
 }
 
+/// True for paths whose clients cannot set custom headers (`/ws` and `/fetch`), so they may
+/// authenticate with `?auth=<token>` instead of `X-Decky-Auth`.
+///
+/// Mirrors `QUERY_AUTH_PATHS` in `crates/zerodeck-server/src/auth.rs`.
+pub fn is_query_auth_path(path: [u8]) -> bool {
+    std.bytes.eq(path, "/ws") || std.bytes.eq(path, "/fetch")
+}
+
 /// Extracts the raw `auth` value from a query string (without the leading `?`).
 pub fn query_auth_token(query: [u8]) -> Option<str> {
     let n = query.len()
@@ -295,7 +303,8 @@ pub fn format_request_log(method: http.Method, target: str, status: u16) -> str 
 /// Authorizes an incoming HTTP request against `expected_token`.
 ///
 /// Checks path safety, loopback `Host` header (when present), `OPTIONS` preflight, exact exempt
-/// paths, `X-Decky-Auth` header, and (when `allow_query_auth` is `true`) the `?auth=` parameter.
+/// paths, `X-Decky-Auth` header, and (only when `allow_query_auth` is `true` AND `path` is in
+/// `is_query_auth_path`: `/ws` or `/fetch`) the `?auth=` parameter.
 pub fn authorize_request(req: http.Request, expected_token: str, allow_query_auth: bool) -> AuthVerdict {
     let path = req.path()
     if has_unsafe_path_tokens(path) {
@@ -314,7 +323,7 @@ pub fn authorize_request(req: http.Request, expected_token: str, allow_query_aut
             return .Allow
         }
     }
-    if allow_query_auth {
+    if allow_query_auth && is_query_auth_path(path) {
         if query_auth_token(req.query()) is .Some(provided) {
             if tokens_match(provided, expected_token) {
                 return .Allow

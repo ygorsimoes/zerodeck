@@ -7,9 +7,10 @@
 ///
 /// Note on `http.StreamApp.on_upgrade_detach`: `pkg/http` invokes `on_upgrade_detach`
 /// synchronously on the reactor thread with a non-blocking `DetachedConn` -> `http.Duplex`.
-/// This slice exposes single-step non-blocking `pump_ws_step` for Poller-driven loops and
-/// loopback tests; `GatewayStreamApp.on_upgrade_detach` drains any pipelined bytes immediately
-/// and cleanly closes the detached connection without blocking the reactor thread.
+/// Use `WsLoop` and `GatewayStreamAppWithQueue` (in `ws_loop.blood`) to multiplex detached
+/// connections across turns on a `std.sys.Poller` without blocking the reactor thread.
+/// `GatewayStreamApp.on_upgrade_detach` keeps the minimal standalone behavior for `call_stream`
+/// tests: it drains any pipelined bytes immediately and closes the detached connection.
 namespace gateway_http
 
 pub const WS_VERSION: str = "13"
@@ -202,6 +203,39 @@ pub fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
 }
 
+/// Shared request handler for `StreamApp` layers serving plain HTTP routes plus `GET /ws`.
+///
+/// Validates auth (`X-Decky-Auth` or `?auth=` on `/ws` only) and RFC 6455 headers before
+/// returning `StreamAction.UpgradeDetach` with a `101 Switching Protocols` response.
+pub fn handle_stream_request(
+    cfg: GatewayConfig,
+    mut req: http.Request,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction {
+    let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
+    if req.route_id == ROUTE_WS {
+        if authorize_request(req, cfg.auth_token, true) != .Allow {
+            http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
+            return .Respond
+        }
+        match validate_ws_upgrade_headers(req) {
+            .Err(reason) => {
+                http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
+                return .Respond
+            }
+            .Ok(accept) => {
+                write_ws_101_response(mut tx, accept)
+                return .UpgradeDetach
+            }
+        }
+    }
+    let resp = handle_http_request(cfg, mut req)
+    http.write_response(mut tx, move resp, date, close, mode)
+    .Respond
+}
+
 /// `http.StreamApp` layer serving `/healthz`, `/readyz`, `/auth/token`, and `GET /ws`.
 ///
 /// The `/ws` route validates auth (`X-Decky-Auth` or `?auth=`) and RFC 6455 headers before
@@ -222,26 +256,7 @@ pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.N
         close: bool,
         mut tx: std.bytes.Bytes,
     ) -> http.StreamAction {
-        let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
-        if req.route_id == ROUTE_WS {
-            if authorize_request(req, cfg.auth_token, true) != .Allow {
-                http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
-                return .Respond
-            }
-            match validate_ws_upgrade_headers(req) {
-                .Err(reason) => {
-                    http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
-                    return .Respond
-                }
-                .Ok(accept) => {
-                    write_ws_101_response(mut tx, accept)
-                    return .UpgradeDetach
-                }
-            }
-        }
-        let resp = handle_http_request(cfg, mut req)
-        http.write_response(mut tx, move resp, date, close, mode)
-        .Respond
+        handle_stream_request(cfg, mut req, date, close, mut tx)
     }
 
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
@@ -251,7 +266,7 @@ pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.N
         let session = ws_session.Session.new(ws_session.Config.default())
         let now_ns: u64 = std.sys.Clock.now()
         let rx_buf = std.bytes.Bytes.new()
-        // Drain any already-buffered pipelined WebSocket bytes without blocking the reactor thread.
+        // Standalone fallback (no external WsLoop): drain pipelined bytes without blocking.
         let (done_duplex, _res) = pump_ws_step(move duplex, mut session, now_ns, mut rx_buf, DEFAULT_WS_READ_BYTES)
         done_duplex.close()
     }

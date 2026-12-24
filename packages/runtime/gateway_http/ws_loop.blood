@@ -1,0 +1,855 @@
+/// Multiplexed non-blocking WebSocket session loop over `std.sys.Poller` and `http.Duplex`.
+///
+/// Design:
+/// - `ws_session.Session` stays completely pure (no sockets, no clock, no `needs`).
+/// - Each detached `http.Duplex` is owned linearly inside a `WsConn` and registered on a
+///   single `std.sys.Poller` under a unique monotonic `std.sys.Token` (skipping the reserved
+///   `WAKE_CHANNEL_TOKEN`..=`WAKE_TOKEN` range so stale events can never hit a new connection).
+/// - On every turn:
+///   1. Computes the earliest `Session.next_deadline_ns()` across all active connections (or
+///      `0` when any connection still has unread buffered bytes inside `http.Duplex` that OS
+///      readiness polling will not report).
+///   2. Calls `std.sys.Poll.wait` with that exact timeout (capped by optional `max_wait_ns`).
+///   3. For each ready connection: drains `Duplex.read` (bounded per turn) into
+///      `Session.feed(now_ns, bytes)`, appends immediate outbound frames (pong, close echo,
+///      protocol-error close), and flushes `tx_buf` via `Duplex.write` + `Duplex.flush` when
+///      writable or newly queued.
+///   4. Runs `Session.poll(now_ns)` for deadlines (ping interval, pong timeout, awaiting
+///      expiration), writes emitted frames, and arms/disarms `InterestFlag.Writable` strictly
+///      according to whether unsent bytes remain.
+///   5. On EOF, completed close handshake, idle-timeout close flush, or socket error:
+///      deregisters the fd from `Poller`, closes `Duplex`, and records byte/close counters.
+/// - `WsDetachQueue` bridges `http.StreamApp.on_upgrade_detach` (which `pkg/http` calls
+///   synchronously on the reactor thread with no handle to a loop) into `WsLoop` without
+///   blocking the reactor.
+///
+/// Strictly limited to `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock` (plus pure
+/// `std.sync.Shared`/`Mutex` for the detach hand-off queue); no `Fs`, `Process`, or TLS.
+namespace gateway_http
+
+priv const WS_MAX_READ_ROUNDS_PER_TURN: u64 = 16u64
+priv const WS_MAX_TOKEN_RAW: u64 = 18446744073709551359u64 // WAKE_CHANNEL_TOKEN - 1
+
+/// Why a multiplexed WebSocket connection ended.
+@derive(Copy, Eq)
+pub enum WsCloseReason {
+    /// Clean RFC 6455 close handshake completed (and close echo flushed).
+    CleanClose,
+    /// Peer closed the underlying TCP stream (EOF or hangup).
+    PeerClosed,
+    /// Keepalive ping went unanswered past `pong_timeout_ns`.
+    IdleTimeout,
+    /// Underlying socket error or poll registration failure.
+    IoError,
+    /// Explicitly closed during `WsLoop.close`.
+    Shutdown,
+}
+
+/// One session event tagged with the connection's poller token and reactor `ConnId`.
+pub struct WsConnEvent {
+    pub token: std.sys.Token,
+    pub conn_id: http.ConnId,
+    pub event: ws_session.Event,
+}
+
+/// Accounting record emitted once when a connection leaves `WsLoop`.
+@derive(Copy, Eq)
+pub struct WsCloseReport {
+    pub token: std.sys.Token,
+    pub conn_id: http.ConnId,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub reason: WsCloseReason,
+}
+
+/// Summary returned by one `WsLoop.step` / `WsLoop.step_at` turn.
+pub struct WsStepReport {
+    pub polled_events: u64,
+    pub events: Vec<WsConnEvent>,
+    pub closed: Vec<WsCloseReport>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub pings_sent: u64,
+    pub close_idle: u64,
+    pub expired_awaiting: u64,
+}
+
+priv fn WsStepReport.empty(polled_events: u64) -> WsStepReport {
+    WsStepReport {
+        polled_events,
+        events: Vec.new<WsConnEvent>(),
+        closed: Vec.new<WsCloseReport>(),
+        bytes_in: 0u64,
+        bytes_out: 0u64,
+        pings_sent: 0u64,
+        close_idle: 0u64,
+        expired_awaiting: 0u64,
+    }
+}
+
+/// Non-linear internal representation of a detached socket waiting to enter `WsLoop`.
+///
+/// Mirrors `pkg/http`'s own `DetachedSlot`: unpacked from `http.DetachedConn` on hand-off
+/// inside `on_upgrade_detach` and reconstructed via `http.Duplex.from_fd` when drained.
+priv struct QueuedDetach {
+    priv id: http.ConnId,
+    priv fd: i32,
+    priv buffered: std.bytes.Bytes,
+}
+
+/// Shareable queue bridging `http.StreamApp.on_upgrade_detach` to `WsLoop`.
+pub struct WsDetachQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<QueuedDetach>>>,
+}
+
+/// Creates a new empty `WsDetachQueue`.
+pub fn WsDetachQueue.new() -> WsDetachQueue {
+    WsDetachQueue {
+        inner: std.sync.Shared.new<std.sync.Mutex<Vec<QueuedDetach>>>(
+            std.sync.Mutex.new<Vec<QueuedDetach>>(Vec.new<QueuedDetach>()),
+        ),
+    }
+}
+
+/// Returns a shared reference to the same queue; release every reference with `.release()`.
+pub fn WsDetachQueue.share(q: WsDetachQueue) -> WsDetachQueue {
+    WsDetachQueue { inner: std.sync.Shared.share<std.sync.Mutex<Vec<QueuedDetach>>>(q.inner) }
+}
+
+priv fn mutex_push_detach(m: std.sync.Mutex<Vec<QueuedDetach>>, mut pending: Option<QueuedDetach>) {
+    std.sync.Mutex.with<Vec<QueuedDetach>, ()>(m, |mut items: Vec<QueuedDetach>| {
+        let taken = std.mem.replace<Option<QueuedDetach>>(mut pending, .None)
+        if move taken is .Some(item) {
+            items.push(move item)
+        }
+    })
+}
+
+priv fn mutex_detach_len(m: std.sync.Mutex<Vec<QueuedDetach>>) -> u64 {
+    std.sync.Mutex.with<Vec<QueuedDetach>, u64>(m, |mut items: Vec<QueuedDetach>| -> u64 {
+        items.len()
+    })
+}
+
+priv fn mutex_take_all_detach(m: std.sync.Mutex<Vec<QueuedDetach>>) -> Vec<QueuedDetach> {
+    std.sync.Mutex.with<Vec<QueuedDetach>, Vec<QueuedDetach>>(m, |mut items: Vec<QueuedDetach>| -> Vec<QueuedDetach> {
+        std.mem.replace<Vec<QueuedDetach>>(mut items, Vec.new<QueuedDetach>())
+    })
+}
+
+/// Enqueues a detached connection without blocking the reactor thread.
+pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) {
+    let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
+    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered })
+    std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<Vec<QueuedDetach>>| {
+            mutex_push_detach(m, mut pending)
+        },
+    )
+}
+
+/// Number of detached connections currently waiting to be adopted.
+pub fn WsDetachQueue.len(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<Vec<QueuedDetach>>| -> u64 {
+            mutex_detach_len(m)
+        },
+    )
+}
+
+/// Drains all queued detached connections into `ws_loop`, registering them on its poller.
+///
+/// Returns how many connections were adopted. Failed registrations are closed cleanly.
+pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let batch: Vec<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, Vec<QueuedDetach>>(
+        q.inner,
+        |m: std.sync.Mutex<Vec<QueuedDetach>>| -> Vec<QueuedDetach> {
+            mutex_take_all_detach(m)
+        },
+    )
+    let adopted: u64 = 0u64
+    for item in move batch {
+        let QueuedDetach { id, fd, buffered } = move item
+        let duplex = http.Duplex.from_fd(id, std.os.from_raw(fd), move buffered)
+        if (try ws_loop.adopt_duplex(move duplex, now_ns)) is .Ok(_) {
+            adopted = adopted + 1u64
+        }
+    }
+    adopted
+}
+
+/// Releases this queue reference, closing any un-drained detached descriptors when the last
+/// reference is dropped.
+pub fn WsDetachQueue.release(move q: WsDetachQueue) needs { std.sys.Net } {
+    let WsDetachQueue { inner } = move q
+    std.sync.Shared.release_with<std.sync.Mutex<Vec<QueuedDetach>>>(
+        move inner,
+        |move m: std.sync.Mutex<Vec<QueuedDetach>>| {
+            let items = std.sync.Mutex.into_inner<Vec<QueuedDetach>>(move m)
+            for item in move items {
+                let QueuedDetach { id: _, fd, buffered: _ } = move item
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+            }
+        },
+    )
+}
+
+/// `http.StreamApp` layer that shares `handle_stream_request` with `GatewayStreamApp` and
+/// hands off detached `/ws` connections into `queue` without blocking the reactor thread.
+pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_stream_routes(mut b)?
+    }
+
+    fn check_head(_req: http.Request) -> http.HeadVerdict {
+        .Proceed
+    }
+
+    fn handle(
+        _id: http.ConnId,
+        mut req: http.Request,
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        handle_stream_request(cfg, mut req, date, close, mut tx)
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        queue.push(move detached)
+    }
+}
+
+/// Linear owner of one active WebSocket connection inside `WsLoop`.
+priv linear struct WsConn {
+    priv token: std.sys.Token,
+    priv conn_id: http.ConnId,
+    priv duplex: http.Duplex,
+    priv session: ws_session.Session,
+    priv tx_buf: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv watched: std.sys.Interest,
+    priv bytes_in: u64,
+    priv bytes_out: u64,
+    priv peer_eof: bool,
+    priv close_after_flush: bool,
+    priv dead: bool,
+    priv close_reason: WsCloseReason,
+}
+
+/// Readiness flags coalesced across all `PollEvent`s matching one connection token.
+@derive(Copy)
+priv struct TokenFlags {
+    priv matched: bool,
+    priv readable: bool,
+    priv writable: bool,
+    priv hangup: bool,
+    priv error: bool,
+}
+
+priv fn collect_token_flags(events: [std.sys.PollEvent], token: std.sys.Token) -> TokenFlags {
+    let flags = TokenFlags {
+        matched: false,
+        readable: false,
+        writable: false,
+        hangup: false,
+        error: false,
+    }
+    for ev in events {
+        if ev.token.raw == token.raw {
+            flags.matched = true
+            if ev.readable { flags.readable = true }
+            if ev.writable { flags.writable = true }
+            if ev.hangup { flags.hangup = true }
+            if ev.error { flags.error = true }
+        }
+    }
+    flags
+}
+
+priv fn tx_pending_len(tx_buf: std.bytes.Bytes, tx_off: u64) -> u64 {
+    if tx_off >= tx_buf.len() { 0u64 } else { tx_buf.len() - tx_off }
+}
+
+priv fn desired_interest(has_write: bool, peer_eof: bool, state: ws_session.SessionState) -> std.sys.Interest {
+    let want_read = !peer_eof && state != .Closed
+    if want_read && has_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if has_write {
+        std.sys.Interest.of(.Writable)
+    } else if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.empty()
+    }
+}
+
+priv fn append_frames(mut tx_buf: std.bytes.Bytes, frames: Vec<Vec<u8>>) {
+    for frame in frames {
+        tx_buf.push_bytes(frame.view_of())
+    }
+}
+
+/// Writes queued outbound bytes from `tx_buf[tx_off..]` into `duplex` until drained or blocked.
+///
+/// Returns `(next_duplex, next_tx_off, bytes_written, ended, failed)`.
+priv fn flush_tx_buf(
+    move d: http.Duplex,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_off: u64,
+) -> (http.Duplex, u64, u64, bool, bool) needs { std.sys.Net } {
+    let cur = move d
+    let written: u64 = 0u64
+    let ended = false
+    let failed = false
+    while tx_off < tx_buf.len() {
+        let slice = tx_buf.view_range(tx_off, tx_buf.len())
+        let (next, flow) = http.Duplex.write(move cur, slice)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 {
+                    break
+                }
+                tx_off = tx_off + n
+                written = written + n
+            }
+            .Blocked => break,
+            .Ended => {
+                ended = true
+                break
+            }
+            .Failed { .. } => {
+                failed = true
+                break
+            }
+        }
+    }
+    if tx_off >= tx_buf.len() {
+        tx_buf.clear()
+        tx_off = 0u64
+        if !ended && !failed {
+            let (next, flushed) = http.Duplex.flush(move cur)
+            cur = move next
+            match flushed {
+                .Done | .Pending => {}
+                .Failed { .. } => { failed = true }
+            }
+        }
+    } else if tx_off > 0u64 && tx_off * 2u64 >= tx_buf.len() {
+        tx_buf.consume(tx_off)
+        tx_off = 0u64
+    }
+    (move cur, tx_off, written, ended, failed)
+}
+
+/// Outcome of driving one connection turn.
+priv linear enum ConnTurnOutcome {
+    Keep { conn: WsConn },
+    Close { conn: WsConn },
+}
+
+/// Runs read -> feed -> poll deadlines -> write flush on a single `WsConn`.
+priv fn drive_conn_turn(
+    move conn: WsConn,
+    now_ns: u64,
+    flags: TokenFlags,
+    force_read: bool,
+    mut rx_buf: std.bytes.Bytes,
+    max_read: u64,
+    mut report: WsStepReport,
+) -> ConnTurnOutcome needs { std.sys.Net } {
+    let WsConn {
+        token,
+        conn_id,
+        duplex,
+        session,
+        tx_buf,
+        tx_off,
+        watched,
+        bytes_in,
+        bytes_out,
+        peer_eof,
+        close_after_flush,
+        dead,
+        close_reason,
+    } = move conn
+
+    let cur = move duplex
+
+    // 1. Read path (drain buffered bytes or socket readiness up to WS_MAX_READ_ROUNDS_PER_TURN).
+    if (force_read || flags.readable || flags.hangup || flags.error) && !peer_eof && !dead && session.state() != .Closed {
+        let saw_blocked = false
+        let rounds: u64 = 0u64
+        while rounds < WS_MAX_READ_ROUNDS_PER_TURN && !peer_eof && !dead && session.state() != .Closed {
+            rx_buf.clear()
+            let (next, rflow) = http.Duplex.read(move cur, mut rx_buf, max_read)
+            cur = move next
+            rounds = rounds + 1u64
+            match rflow {
+                .Moved { n } => {
+                    if n == 0u64 {
+                        if cur.needs_recv() {
+                            break
+                        }
+                        continue
+                    }
+                    bytes_in = bytes_in + n
+                    report.bytes_in = report.bytes_in + n
+                    let outcome = session.feed(now_ns, rx_buf.view_of())
+                    for ev in move outcome.events {
+                        report.events.push(WsConnEvent { token, conn_id, event: move ev })
+                    }
+                    append_frames(mut tx_buf, outcome.outbound)
+                    if session.state() == .Closed {
+                        close_reason = .CleanClose
+                    }
+                }
+                .Blocked => {
+                    saw_blocked = true
+                    break
+                }
+                .Ended => {
+                    peer_eof = true
+                    if session.state() != .Closed {
+                        close_reason = .PeerClosed
+                    }
+                    break
+                }
+                .Failed { .. } => {
+                    dead = true
+                    close_reason = .IoError
+                    break
+                }
+            }
+        }
+        if (flags.hangup || flags.error) && saw_blocked && !peer_eof && !dead {
+            peer_eof = true
+            if session.state() != .Closed {
+                close_reason = .PeerClosed
+            }
+        }
+    }
+
+    // 2. Timer deadline path (`Session.poll(now_ns)`).
+    if !dead {
+        let actions = session.poll(now_ns)
+        for act in move actions {
+            match move act {
+                .SendPing { frame } => {
+                    tx_buf.push_bytes(frame.view_of())
+                    report.pings_sent = report.pings_sent + 1u64
+                }
+                .CloseIdle { frame, .. } => {
+                    tx_buf.push_bytes(frame.view_of())
+                    report.close_idle = report.close_idle + 1u64
+                    close_after_flush = true
+                    close_reason = .IdleTimeout
+                }
+                .ExpireAwaiting { ids } => {
+                    report.expired_awaiting = report.expired_awaiting + ids.len()
+                }
+            }
+        }
+    }
+
+    // 3. Write path: flush queued frames whenever writable or newly queued.
+    if !dead && (flags.writable || tx_pending_len(tx_buf, tx_off) > 0u64 || cur.wants_write()) {
+        let (next, next_off, sent, w_ended, w_failed) = flush_tx_buf(move cur, mut tx_buf, mut tx_off)
+        cur = move next
+        tx_off = next_off
+        bytes_out = bytes_out + sent
+        report.bytes_out = report.bytes_out + sent
+        if w_ended {
+            dead = true
+            if session.state() != .Closed {
+                close_reason = .PeerClosed
+            }
+        } else if w_failed {
+            dead = true
+            close_reason = .IoError
+        }
+    }
+
+    let pending_write = tx_pending_len(tx_buf, tx_off) > 0u64 || cur.wants_write()
+    let should_close = dead
+        || (close_after_flush && !pending_write)
+        || (session.state() == .Closed && !pending_write)
+        || (peer_eof && !pending_write)
+
+    let rebuilt = WsConn {
+        token,
+        conn_id,
+        duplex: move cur,
+        session,
+        tx_buf,
+        tx_off,
+        watched,
+        bytes_in,
+        bytes_out,
+        peer_eof,
+        close_after_flush,
+        dead,
+        close_reason,
+    }
+    if should_close {
+        ConnTurnOutcome.Close { conn: move rebuilt }
+    } else {
+        ConnTurnOutcome.Keep { conn: move rebuilt }
+    }
+}
+
+/// Multiplexed WebSocket session loop owning a `std.sys.Poller` and all active `http.Duplex`
+/// connections.
+pub linear struct WsLoop {
+    priv poller: std.sys.Poller,
+    priv poll_events: Vec<std.sys.PollEvent>,
+    priv conns: Vec<WsConn>,
+    priv session_cfg: ws_session.Config,
+    priv rx_buf: std.bytes.Bytes,
+    priv max_read: u64,
+    priv next_token_raw: u64,
+    priv total_bytes_in: u64,
+    priv total_bytes_out: u64,
+    priv total_closed: u64,
+    priv total_pings_sent: u64,
+    priv total_close_idle: u64,
+    priv total_expired_awaiting: u64,
+}
+
+/// Opens a new `WsLoop` backed by the ambient `std.sys.Poll` provider.
+pub fn WsLoop.open(session_cfg: ws_session.Config, max_read: u64) -> WsLoop needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let eff_read = if max_read == 0u64 { DEFAULT_WS_READ_BYTES } else { max_read }
+    WsLoop {
+        poller,
+        poll_events: Vec.new<std.sys.PollEvent>(),
+        conns: Vec.new_linear<WsConn>(),
+        session_cfg: session_cfg.clone(),
+        rx_buf: std.bytes.Bytes.new(),
+        max_read: eff_read,
+        next_token_raw: 1u64,
+        total_bytes_in: 0u64,
+        total_bytes_out: 0u64,
+        total_closed: 0u64,
+        total_pings_sent: 0u64,
+        total_close_idle: 0u64,
+        total_expired_awaiting: 0u64,
+    }
+}
+
+priv fn WsLoop.alloc_token(mut l: WsLoop) -> std.sys.Token {
+    let raw = l.next_token_raw
+    let next = if raw >= WS_MAX_TOKEN_RAW { 1u64 } else { raw + 1u64 }
+    l.next_token_raw = next
+    std.sys.Token { raw }
+}
+
+priv fn WsLoop.record_report(mut l: WsLoop, report: WsStepReport) {
+    l.total_bytes_in = l.total_bytes_in + report.bytes_in
+    l.total_bytes_out = l.total_bytes_out + report.bytes_out
+    l.total_closed = l.total_closed + report.closed.len()
+    l.total_pings_sent = l.total_pings_sent + report.pings_sent
+    l.total_close_idle = l.total_close_idle + report.close_idle
+    l.total_expired_awaiting = l.total_expired_awaiting + report.expired_awaiting
+}
+
+priv fn close_conn(
+    mut poller: std.sys.Poller,
+    move conn: WsConn,
+    override_reason: Option<WsCloseReason>,
+    deregister: bool,
+) -> WsCloseReport needs { std.sys.Net, std.sys.Poll } {
+    let WsConn {
+        token,
+        conn_id,
+        duplex,
+        session: _,
+        tx_buf: _,
+        tx_off: _,
+        watched: _,
+        bytes_in,
+        bytes_out,
+        peer_eof: _,
+        close_after_flush: _,
+        dead: _,
+        close_reason,
+    } = move conn
+    if deregister {
+        let fd = duplex.fd()
+        let _ = try std.sys.Poll.deregister(mut poller, fd)
+    }
+    duplex.close()
+    let reason = match override_reason {
+        .Some(r) => r,
+        .None => close_reason,
+    }
+    WsCloseReport { token, conn_id, bytes_in, bytes_out, reason }
+}
+
+/// Converts a `http.DetachedConn` to `http.Duplex` and registers it into `l`.
+pub fn WsLoop.adopt(mut l: WsLoop, move detached: http.DetachedConn, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let duplex = http.Duplex.from_detached(move detached)
+    l.adopt_duplex(move duplex, now_ns)?
+}
+
+/// Registers an already-detached `http.Duplex` into `l`, anchors its `ws_session.Session` clock
+/// at `now_ns`, and drains any already-buffered pipelined bytes before parking on `Poller`.
+pub fn WsLoop.adopt_duplex(mut l: WsLoop, move duplex: http.Duplex, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let token = l.alloc_token()
+    let conn_id = duplex.id()
+    let session = ws_session.Session.new(l.session_cfg.clone())
+    // Anchor keepalive clock immediately so next_deadline_ns() is accurate before first wait.
+    let init_conn = WsConn {
+        token,
+        conn_id,
+        duplex: move duplex,
+        session,
+        tx_buf: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        watched: std.sys.Interest.empty(),
+        bytes_in: 0u64,
+        bytes_out: 0u64,
+        peer_eof: false,
+        close_after_flush: false,
+        dead: false,
+        close_reason: .CleanClose,
+    }
+    let no_flags = TokenFlags {
+        matched: false,
+        readable: false,
+        writable: false,
+        hangup: false,
+        error: false,
+    }
+    let report = WsStepReport.empty(0u64)
+    let has_buf = init_conn.duplex.buffered_len() > 0u64 || !init_conn.duplex.needs_recv()
+    let turn = drive_conn_turn(move init_conn, now_ns, no_flags, has_buf, mut l.rx_buf, l.max_read, mut report)
+    match move turn {
+        ConnTurnOutcome.Close { conn } => {
+            let closed_rep = close_conn(mut l.poller, move conn, .None, false)
+            report.closed.push(closed_rep)
+            l.record_report(report)
+            token
+        }
+        ConnTurnOutcome.Keep { conn } => {
+            let has_write = tx_pending_len(conn.tx_buf, conn.tx_off) > 0u64 || conn.duplex.wants_write()
+            let interest = desired_interest(has_write, conn.peer_eof, conn.session.state())
+            if interest.is_empty() {
+                let closed_rep = close_conn(mut l.poller, move conn, .None, false)
+                report.closed.push(closed_rep)
+                l.record_report(report)
+                return token
+            }
+            let fd = conn.duplex.fd()
+            match (try std.sys.Poll.register(mut l.poller, fd, token, interest)) {
+                .Ok(()) => {
+                    conn.watched = interest
+                    l.conns.push_linear(move conn)
+                    l.record_report(report)
+                    token
+                }
+                .Err(err) => {
+                    let closed_rep = close_conn(mut l.poller, move conn, .Some(.IoError), false)
+                    report.closed.push(closed_rep)
+                    l.record_report(report)
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Computes the earliest upcoming `ws_session.Session.next_deadline_ns()` across all active
+/// connections, or `None` when no connections are active.
+pub fn WsLoop.next_deadline_ns(l: WsLoop) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        let dl = l.conns.items[i].session.next_deadline_ns()
+        if dl is .Some(t) {
+            earliest = match earliest {
+                .None => .Some(t),
+                .Some(cur) => .Some(if t < cur { t } else { cur }),
+            }
+        }
+    }
+    earliest
+}
+
+priv fn WsLoop.compute_wait_timeout_ns(l: WsLoop, now_ns: u64, max_wait_ns: Option<u64>) -> Option<u64> {
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        // Buffered plaintext inside http.Duplex is invisible to OS poll readiness.
+        if !l.conns.items[i].duplex.needs_recv() {
+            return .Some(0u64)
+        }
+    }
+    let timeout = max_wait_ns
+    if l.next_deadline_ns() is .Some(dl) {
+        let delta = if dl <= now_ns { 0u64 } else { dl - now_ns }
+        timeout = match timeout {
+            .None => .Some(delta),
+            .Some(cap) => .Some(if delta < cap { delta } else { cap }),
+        }
+    }
+    timeout
+}
+
+/// Runs one `Poll.wait` + event/deadline turn using a caller-supplied timestamp `now_ns`.
+pub fn WsLoop.step_at(mut l: WsLoop, now_ns: u64, max_wait_ns: Option<u64>) -> WsStepReport needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let timeout_ns = l.compute_wait_timeout_ns(now_ns, max_wait_ns)
+    let ready_count = std.sys.Poll.wait(mut l.poller, mut l.poll_events, timeout_ns)?
+    l.process_ready(now_ns, ready_count)
+}
+
+/// Runs one `Poll.wait` + event/deadline turn using the ambient `std.sys.Clock`.
+pub fn WsLoop.step(mut l: WsLoop, max_wait_ns: Option<u64>) -> WsStepReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let before_ns = std.sys.Clock.now()
+    let timeout_ns = l.compute_wait_timeout_ns(before_ns, max_wait_ns)
+    let ready_count = std.sys.Poll.wait(mut l.poller, mut l.poll_events, timeout_ns)?
+    let after_ns = std.sys.Clock.now()
+    l.process_ready(after_ns, ready_count)
+}
+
+priv fn WsLoop.process_ready(mut l: WsLoop, now_ns: u64, ready_count: u64) -> WsStepReport needs { std.sys.Net, std.sys.Poll } {
+    let report = WsStepReport.empty(ready_count)
+    let old = std.mem.replace<Vec<WsConn>>(mut l.conns, Vec.new_linear<WsConn>())
+    let kept = Vec.new_linear<WsConn>()
+    for conn in move old {
+        let flags = collect_token_flags(l.poll_events.view_of(), conn.token)
+        let force_read = !conn.duplex.needs_recv()
+        let turn = drive_conn_turn(move conn, now_ns, flags, force_read, mut l.rx_buf, l.max_read, mut report)
+        match move turn {
+            ConnTurnOutcome.Close { conn: dead_conn } => {
+                let rep = close_conn(mut l.poller, move dead_conn, .None, true)
+                report.closed.push(rep)
+            }
+            ConnTurnOutcome.Keep { conn: live_conn } => {
+                let has_write = tx_pending_len(live_conn.tx_buf, live_conn.tx_off) > 0u64 || live_conn.duplex.wants_write()
+                let want = desired_interest(has_write, live_conn.peer_eof, live_conn.session.state())
+                if want.is_empty() {
+                    let rep = close_conn(mut l.poller, move live_conn, .None, true)
+                    report.closed.push(rep)
+                } else if want != live_conn.watched {
+                    let fd = live_conn.duplex.fd()
+                    match (try std.sys.Poll.modify(mut l.poller, fd, live_conn.token, want)) {
+                        .Ok(()) => {
+                            live_conn.watched = want
+                            kept.push_linear(move live_conn)
+                        }
+                        .Err(_) => {
+                            let rep = close_conn(mut l.poller, move live_conn, .Some(.IoError), true)
+                            report.closed.push(rep)
+                        }
+                    }
+                } else {
+                    kept.push_linear(move live_conn)
+                }
+            }
+        }
+    }
+    for conn in move kept {
+        l.conns.push_linear(move conn)
+    }
+    l.record_report(report)
+    move report
+}
+
+/// Queues raw encoded frame bytes onto `token`'s outbound buffer and arms `Writable` interest.
+///
+/// Returns `false` if `token` is not active (or `Poll.modify` fails, in which case the connection
+/// is closed and counted).
+pub fn WsLoop.enqueue_frame(mut l: WsLoop, token: std.sys.Token, frame: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Vec<WsConn>>(mut l.conns, Vec.new_linear<WsConn>())
+    let kept = Vec.new_linear<WsConn>()
+    let found = false
+    for conn in move old {
+        if conn.token.raw == token.raw && !found {
+            conn.tx_buf.push_bytes(frame)
+            let want = desired_interest(true, conn.peer_eof, conn.session.state())
+            if want != conn.watched {
+                let fd = conn.duplex.fd()
+                match (try std.sys.Poll.modify(mut l.poller, fd, conn.token, want)) {
+                    .Ok(()) => {
+                        conn.watched = want
+                        kept.push_linear(move conn)
+                        found = true
+                    }
+                    .Err(_) => {
+                        let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
+                        l.total_closed = l.total_closed + 1u64
+                    }
+                }
+            } else {
+                kept.push_linear(move conn)
+                found = true
+            }
+        } else {
+            kept.push_linear(move conn)
+        }
+    }
+    for conn in move kept {
+        l.conns.push_linear(move conn)
+    }
+    found
+}
+
+/// Number of currently active connections managed by `l`.
+pub fn WsLoop.active_count(l: WsLoop) -> u64 { l.conns.len_linear() }
+
+/// True when `token` is currently active and watching `InterestFlag.Writable`.
+pub fn WsLoop.is_watching_write(l: WsLoop, token: std.sys.Token) -> bool {
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        if l.conns.items[i].token.raw == token.raw {
+            return l.conns.items[i].watched.contains(.Writable)
+        }
+    }
+    false
+}
+
+/// Total inbound wire bytes read across all connections (active and closed).
+pub fn WsLoop.total_bytes_in(l: WsLoop) -> u64 { l.total_bytes_in }
+
+/// Total outbound wire bytes written across all connections (active and closed).
+pub fn WsLoop.total_bytes_out(l: WsLoop) -> u64 { l.total_bytes_out }
+
+/// Total connections closed and deregistered by `l`.
+pub fn WsLoop.total_closed(l: WsLoop) -> u64 { l.total_closed }
+
+/// Total keepalive Ping frames emitted by `Session.poll`.
+pub fn WsLoop.total_pings_sent(l: WsLoop) -> u64 { l.total_pings_sent }
+
+/// Total idle-timeout Close frames emitted by `Session.poll`.
+pub fn WsLoop.total_close_idle(l: WsLoop) -> u64 { l.total_close_idle }
+
+/// Total awaiting calls expired by `Session.poll`.
+pub fn WsLoop.total_expired_awaiting(l: WsLoop) -> u64 { l.total_expired_awaiting }
+
+/// Deregisters and closes every active connection, then closes the underlying `std.sys.Poller`.
+pub fn WsLoop.close(move l: WsLoop) needs { std.sys.Net, std.sys.Poll } {
+    let WsLoop {
+        poller,
+        poll_events: _,
+        conns,
+        session_cfg: _,
+        rx_buf: _,
+        max_read: _,
+        next_token_raw: _,
+        total_bytes_in: _,
+        total_bytes_out: _,
+        total_closed: _,
+        total_pings_sent: _,
+        total_close_idle: _,
+        total_expired_awaiting: _,
+    } = move l
+    for conn in move conns {
+        let _ = close_conn(mut poller, move conn, .Some(.Shutdown), true)
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}

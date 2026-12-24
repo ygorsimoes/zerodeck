@@ -1,0 +1,1187 @@
+/// Tests for offline controller operations: qam, reset-cef, repair, logs, backup, restore,
+/// uninstall, rollback, switch, update and upgrade.
+namespace controller
+
+fn ot_sha(fill: str) -> GenerationId {
+    let text = std.text.repeat(fill.clone(), 64u64)
+    let .Some(id) = parse_generation_id(text) else {
+        assert false
+        return GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+    }
+    id
+}
+
+fn ot_uuid(raw: str) -> std.Uuid {
+    let parsed: Result<std.Uuid, std.Malformed> = try {
+        .Ok(std.Uuid.parse(raw.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match parsed {
+        .Ok(id) => id,
+        .Err(_) => std.Uuid.nil(),
+    }
+}
+
+fn ot_mkdir(path: str) needs { std.sys.Fs } {
+    match host_fs.create_dir_mode(path.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn ot_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn ot_write_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } {
+    match host_fs.write_file_durable(path.clone(), bytes, mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn ot_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } {
+    let path = host.path_join(dir.clone(), name)
+    ot_write(path.clone(), "#!/bin/sh\n${body}", 0o755u32)
+    path
+}
+
+fn ot_generation(root: str, id: GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+    let dir = generation_dir(root.clone(), id)
+    let dirs = [
+        host.path_join(dir.clone(), "bin"),
+        host.path_join(dir.clone(), "frontend"),
+        host.path_join(dir.clone(), "python/zerodeck_py_host"),
+    ]
+    for d in dirs {
+        ot_mkdir(d)
+    }
+    ot_write(host.path_join(dir.clone(), "release.json"), "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}", 0o644u32)
+    ot_write(host.path_join(dir.clone(), "bin/zerodeckd"), "#!/bin/sh\n", 0o755u32)
+    ot_write(host.path_join(dir.clone(), "frontend/index.js"), "console.log('ok')\n", 0o644u32)
+    ot_write(host.path_join(dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
+}
+
+fn ot_write_state(root: str, st: UpdateState) needs { std.sys.Fs } {
+    let bytes = to_bytes(st)
+    ot_write_bytes(state_path(root.clone()), bytes.view_of(), 0o600u32)
+}
+
+fn ot_write_catalog(root: str, channel: str, version: str, digest: GenerationId, build_id: str) needs { std.sys.Fs } {
+    ot_mkdir(host.path_join(root.clone(), "state"))
+    let text = "{\"schema\":1,\"last_verified_at\":1700000000,\"expires_at\":1900000000,\"authorization\":{\"channel\":\"${channel}\",\"version\":\"${version}\",\"digest\":\"${digest.as_str()}\",\"size\":123,\"build_id\":\"${build_id}\",\"min_updater\":\"0.1.0\",\"target\":\"v${version}/zerodeck.tar.gz\"},\"selection\":{\"channel\":\"${channel}\",\"updater_version\":\"0.1.7\",\"installed_version\":null,\"installed_digest\":null}}"
+    ot_write(host.path_join(host.path_join(root.clone(), "state"), "catalog.json"), text, 0o600u32)
+}
+
+fn ot_read_json(root: str, rel: str) -> std.json.Value needs { std.sys.Fs } {
+    let path = host.path_join(root.clone(), rel)
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(bytes) => match (try std.json.Value.parse_bytes(bytes.view_of())) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                std.json.Value.Null
+            }
+        },
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn ot_json_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key.clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// qam
+// ---------------------------------------------------------------------------
+
+test "qam defaults to auto, writes private state, reports runtime and is idempotent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+
+        let status = op_qam(root.clone(), "status".clone(), true)
+        assert status.exit_code == 0u8
+        assert std.text.contains(status.stdout.clone(), "\"mode\": \"auto\"")
+        assert std.text.contains(status.stdout.clone(), "\"source\": \"default\"")
+        assert std.text.contains(status.stdout.clone(), "\"pending\": true")
+
+        let set_off = op_qam(root.clone(), "off".clone(), true)
+        assert set_off.exit_code == 0u8
+        assert set_off.stdout == "{\n  \"mode\": \"off\"\n}\n"
+        let mode_file = qam_mode_path(root.clone())
+        let st = std.sys.Fs.lstat(mode_file.clone())?
+        assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+        let set_off2 = op_qam(root.clone(), "off".clone(), true)
+        assert set_off2.stdout == set_off.stdout
+        assert std.sys.Fs.read_text(mode_file)? == "\"off\""
+
+        let status_off = op_qam(root.clone(), "status".clone(), false)
+        assert std.text.contains(status_off.stdout.clone(), "qam mode: off (state)")
+        assert std.text.contains(status_off.stdout.clone(), "application pending: yes")
+
+        // Live runtime snapshot for the current process clears pending.
+        let pid_text = "${std.sys.Process.pid()}"
+        ot_write(
+            qam_runtime_path(root.clone()),
+            "{\"schema\":1,\"pid\":${pid_text},\"daemon_instance\":\"d1\",\"updated_at\":1700000000,\"mode\":\"off\",\"desired\":\"off\",\"pending\":false,\"surface\":\"native\",\"phase\":\"ready\",\"state\":\"active\"}",
+            0o600u32,
+        )
+        let live = op_qam(root.clone(), "status".clone(), true)
+        assert live.exit_code == 0u8
+        assert std.text.contains(live.stdout.clone(), "\"active\": {")
+        assert std.text.contains(live.stdout.clone(), "\"effective_surface\": \"native\"")
+        assert std.text.contains(live.stdout.clone(), "\"pending\": false")
+
+        // Dead daemon pid is treated as not reporting.
+        ot_write(
+            qam_runtime_path(root.clone()),
+            "{\"schema\":1,\"pid\":4294967295,\"daemon_instance\":\"d1\",\"updated_at\":1,\"mode\":\"off\",\"desired\":\"off\",\"pending\":false,\"surface\":\"native\",\"phase\":\"ready\",\"state\":\"active\"}",
+            0o600u32,
+        )
+        let stale = op_qam(root.clone(), "status".clone(), true)
+        assert std.text.contains(stale.stdout.clone(), "\"active\": null")
+        assert std.text.contains(stale.stdout.clone(), "\"pending\": true")
+
+        // Environment override wins over the root-owned file.
+        let env_map = std.sys.EnvMap.from([("ZERODECK_QAM_NATIVE", "on")])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let env_status = op_qam(root.clone(), "status".clone(), true)
+            assert std.text.contains(env_status.stdout.clone(), "\"mode\": \"on\"")
+            assert std.text.contains(env_status.stdout.clone(), "\"source\": \"environment\"")
+        }
+        let cli = run_cli(["--root".clone(), root.clone(), "qam".clone(), "status".clone(), "--json".clone()])
+        assert cli.exit_code == 0u8
+        assert std.text.contains(cli.stdout.clone(), "\"mode\": \"off\"")
+        assert std.text.contains(cli.stdout.clone(), "\"pending\": true")
+    }
+}
+
+test "qam rejects malformed runtime snapshots and invalid actions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        ot_write(qam_runtime_path(root.clone()), "{not-json", 0o600u32)
+        let bad = op_qam(root.clone(), "status".clone(), true)
+        assert bad.exit_code == 1u8
+        assert std.text.contains(bad.stderr.clone(), "not valid JSON")
+        let invalid = op_qam(root.clone(), "bogus".clone(), false)
+        assert invalid.exit_code == 2u8
+        assert std.text.contains(invalid.stderr.clone(), "invalid qam action")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reset-cef
+// ---------------------------------------------------------------------------
+
+fn ot_fake_curl(dir: str, response: str, token: str) -> str needs { std.sys.Fs } {
+    let log = host.path_join(dir.clone(), "curl.log")
+    let body = "printf '%s\\n' \"$*\" >> '${log}'\ncase \"$*\" in\n *auth/token*) printf '%s' '${token}' ;;\n *cef/reset*) printf '%s' '${response}' ;;\n *) printf '' ;;\nesac\nexit 0\n"
+    ot_script(dir, "curl".clone(), body)
+}
+
+test "reset-cef uses the loopback token and reset endpoint with json and text output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
+        ot_mkdir(bin.clone())
+        let curl = ot_fake_curl(bin.clone(), "{\"reset\":true}", "tok-123")
+        let env_map = std.sys.EnvMap.from([("PATH", bin.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+        let ok = op_reset_cef(false, false)
+        assert ok.exit_code == 0u8
+        assert ok.stdout == "CEF safe mode reset: true\n"
+        let log = std.sys.Fs.read_text(host.path_join(bin.clone(), "curl.log"))?
+        assert std.text.contains(log.clone(), "/auth/token")
+        assert std.text.contains(log.clone(), "X-Decky-Auth: tok-123")
+        assert std.text.contains(log.clone(), "/cef/reset")
+        assert std.text.contains(log.clone(), "POST")
+
+        let fetched = std.sys.Fs.read_text(host.path_join(bin.clone(), "curl.log"))?
+        assert fetched == log
+
+        let json = op_reset_cef(false, true)
+        assert json.exit_code == 0u8
+        assert json.stdout == "{\"reset\":true}\n"
+
+        let quiet = op_reset_cef(true, false)
+        assert quiet.exit_code == 0u8
+        assert quiet.stdout == ""
+
+        let cli = run_cli(["--json".clone(), "reset-cef".clone()])
+        assert cli.exit_code == 0u8
+        assert cli.stdout == "{\"reset\":true}\n"
+        let cli_plain = run_cli(["reset-cef".clone()])
+        assert cli_plain.exit_code == 0u8
+        assert std.text.contains(cli_plain.stdout.clone(), "CEF safe mode reset: true")
+
+        // Denied reset and empty token fail closed.
+        let _ = ot_fake_curl(bin.clone(), "{\"reset\":false}", "tok-123")
+        let denied = op_reset_cef(false, false)
+        assert denied.exit_code == 1u8
+        assert std.text.contains(denied.stderr.clone(), "not accepted")
+        let _ = ot_fake_curl(bin.clone(), "{\"reset\":true}", "")
+        let no_token = op_reset_cef(false, false)
+        assert no_token.exit_code == 1u8
+        assert std.text.contains(no_token.stderr.clone(), "did not return a token")
+        let _ = curl
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// repair
+// ---------------------------------------------------------------------------
+
+fn ot_repair_fixture(base: str, exit_code: u8) -> (str, str, str) needs { std.sys.Fs } {
+    let bin = host.path_join(base.clone(), "bin")
+    let config = host.path_join(base.clone(), "config")
+    let root = host.path_join(base.clone(), "root")
+    ot_mkdir(bin.clone())
+    ot_mkdir(config.clone())
+    ot_mkdir(root.clone())
+    ot_write(host.path_join(config.clone(), "trusted-root.json"), "{}", 0o644u32)
+    ot_write(
+        host.path_join(config.clone(), "update.env"),
+        "ZERODECK_UPDATE_METADATA_URL=https://example.test/channels\nZERODECK_UPDATE_TARGETS_URL=https://example.test/releases\n",
+        0o644u32,
+    )
+    let controller = host.path_join(bin.clone(), "zerodeckctl")
+    ot_write(controller.clone(), "#!/bin/sh\nexit 0\n", 0o755u32)
+    let log = host.path_join(base.clone(), "installer.log")
+    let env_log = host.path_join(base.clone(), "installer.env")
+    let installer = host.path_join(bin.clone(), "zerodeck-install")
+    let body = "printf '%s\\n' \"$@\" > '${log}'\nprintf '%s' \"$${NO_COLOR-unset}\" > '${env_log}'\nprintf 'installed'\nexit ${exit_code}\n"
+    ot_write(installer.clone(), "#!/bin/sh\n${body}", 0o755u32)
+    (controller, config, root)
+}
+
+test "repair forwards installer args, metadata endpoints and exit code" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let (controller, config, root) = ot_repair_fixture(base.clone(), 0u8)
+        let env_map = std.sys.EnvMap.from([("ZERODECK_CONFIG_DIR", config.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+        let args = Vec.new<str>()
+        args.push("--root")
+        args.push(root.clone())
+        args.push("--controller")
+        args.push(controller.clone())
+        args.push("--no-color")
+        args.push("--check")
+        args.push("--yes")
+        args.push("repair")
+        let out = run_cli(args.view_of())
+        assert out.exit_code == 0u8
+        assert out.stdout == "installed"
+        assert out.stderr == ""
+        let log = std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))?
+        assert std.text.contains(log.clone(), "install\n--force-reinstall\n")
+        assert std.text.contains(log.clone(), "--root\n${root}\n")
+        assert std.text.contains(log.clone(), "--keys\n${config}/trusted-root.json\n")
+        assert std.text.contains(log.clone(), "--config-dir\n${config}\n")
+        assert std.text.contains(log.clone(), "--check\n")
+        assert std.text.contains(log.clone(), "--yes\n")
+        assert std.text.contains(log.clone(), "--metadata-url\nhttps://example.test/channels\n")
+        assert std.text.contains(log.clone(), "--targets-url\nhttps://example.test/releases\n")
+        assert std.sys.Fs.read_text(host.path_join(base.clone(), "installer.env"))? == "1"
+
+        // Real reinstall without --yes fails closed before invoking the installer.
+        let _ = ot_write(host.path_join(base.clone(), "installer.log"), "", 0o644u32)
+        let refused = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "repair".clone()])
+        assert refused.exit_code == 1u8
+        assert std.text.contains(refused.stderr.clone(), "--yes")
+        assert std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))? == ""
+
+        // Installer nonzero code propagates verbatim; --json emits one object.
+        let _ = ot_repair_fixture(base.clone(), 9u8)
+        let failed = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "--yes".clone(), "repair".clone()])
+        assert failed.exit_code == 9u8
+        let _ = ot_repair_fixture(base.clone(), 0u8)
+        let json_args = Vec.new<str>()
+        json_args.push("--root")
+        json_args.push(root.clone())
+        json_args.push("--controller")
+        json_args.push(controller.clone())
+        json_args.push("repair")
+        json_args.push("--check")
+        json_args.push("--json")
+        let js = run_cli(json_args.view_of())
+        assert js.exit_code == 0u8
+        assert std.text.contains(js.stdout.clone(), "\"ok\": true")
+        assert std.text.contains(js.stdout.clone(), "\"exit_code\": 0")
+
+        // Missing installer fails before any mutation.
+        let rm_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(host.path_join(host.path_join(base.clone(), "bin"), "zerodeck-install"))?) } catch { e => .Err(e) }
+        assert rm_res is .Ok(())
+        let missing = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "--check".clone(), "repair".clone()])
+        assert missing.exit_code == 1u8
+        assert std.text.contains(missing.stderr.clone(), "repair requires the pinned installer")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// logs
+// ---------------------------------------------------------------------------
+
+test "logs redacts credentials and CDP endpoints while forwarding unit arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-logs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
+        ot_mkdir(bin.clone())
+        let log = host.path_join(bin.clone(), "journalctl.log")
+        let body = "printf '%s\\n' \"$*\" > '${log}'\nprintf '%s\\n' 'zerodeckd: GET /cef/status?auth=deadbeef X-Decky-Auth: abc123 token=supersecret http://127.0.0.1:8080/json'\nexit 0\n"
+        let _ = ot_script(bin.clone(), "journalctl".clone(), body)
+        let env_map = std.sys.EnvMap.from([("PATH", bin.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+        let text = op_logs(false, 10u16, false)
+        assert text.exit_code == 0u8
+        for secret in ["deadbeef", "abc123", "supersecret", "127.0.0.1:8080"] {
+            assert !std.text.contains(text.stdout.clone(), secret)
+        }
+        assert std.text.contains(text.stdout.clone(), "/cef/status")
+        assert std.text.contains(text.stdout.clone(), "<cdp-endpoint>")
+        let args = std.sys.Fs.read_text(log.clone())?
+        for unit in ["zerodeck.service", "zerodeck-apply.service", "zerodeck-admin.service", "zerodeck-recovery.service"] {
+            assert std.text.contains(args.clone(), "--unit ${unit}")
+        }
+        assert std.text.contains(args.clone(), "--lines 10")
+
+        let js = op_logs(false, 10u16, true)
+        assert js.exit_code == 0u8
+        assert std.text.contains(js.stdout.clone(), "\"lines\"")
+        assert std.text.contains(js.stdout.clone(), "/cef/status")
+        assert !std.text.contains(js.stdout.clone(), "deadbeef")
+        let cli = run_cli(["logs".clone(), "--lines".clone(), "10".clone(), "--json".clone()])
+        assert cli.exit_code == 0u8
+        assert std.text.contains(cli.stdout.clone(), "\"lines\"")
+
+        // A failing journalctl reports the adm/sudo hint.
+        let _ = ot_script(bin.clone(), "journalctl".clone(), "exit 1\n")
+        let failed = op_logs(false, 5u16, false)
+        assert failed.exit_code == 1u8
+        assert std.text.contains(failed.stderr.clone(), "adm group or sudo")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// backup / restore
+// ---------------------------------------------------------------------------
+
+fn ot_backup_homebrew(base: str) -> str needs { std.sys.Fs } {
+    let hb = host.path_join(base.clone(), "homebrew")
+    ot_mkdir(host.path_join(hb.clone(), "settings/plugin"))
+    ot_mkdir(host.path_join(hb.clone(), "data/plugin"))
+    ot_write(host.path_join(hb.clone(), "settings/plugin/settings.json"), "{\"token\":\"do-not-touch\"}\n", 0o644u32)
+    ot_write(host.path_join(hb.clone(), "data/plugin/state.bin"), "state-bytes", 0o600u32)
+    hb
+}
+
+fn ot_hash_file(path: str) -> str needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    let bytes = match res {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    hash.sha256_hex(bytes.view_of())
+}
+
+fn ot_inactive_systemctl(dir: str) -> str needs { std.sys.Fs } {
+    ot_script(dir, "systemctl".clone(), "case \"$1\" in\n is-active) exit 3 ;;\n *) exit 0 ;;\nesac\n")
+}
+
+test "backup creates a private verified gzip tar archive and refuses overwrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        std.sys.Clock.Test.advance(std.time.seconds(1700000000i64))
+        let hb = ot_backup_homebrew(base.clone())
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "backup.tar.gz")
+        let res = op_backup(hb.clone(), archive.clone(), true)
+        assert res.exit_code == 0u8
+        assert std.text.contains(res.stdout.clone(), "\"sha256\"")
+        assert std.text.contains(res.stdout.clone(), "\"bytes\"")
+        let st = std.sys.Fs.lstat(archive.clone())?
+        assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+        let actual = ot_hash_file(archive.clone())
+        assert std.text.contains(res.stdout.clone(), actual.clone())
+        let bytes = std.sys.Fs.read(archive.clone())?
+        assert bytes.len() > 2u64 && bytes.byte(0u64) == 0x1fu8 && bytes.byte(1u64) == 0x8bu8
+
+        // Second backup to the same path fails without replacing the bytes.
+        let before = std.sys.Fs.read(archive.clone())?
+        let second = op_backup(hb.clone(), archive.clone(), false)
+        assert second.exit_code == 1u8
+        assert std.text.contains(second.stderr.clone(), "already exists")
+        let after = std.sys.Fs.read(archive.clone())?
+        assert after == before
+
+        // --check backup is rejected before creating anything.
+        let missing_archive = host.path_join(out_dir.clone(), "never.tar.gz")
+        let cli = run_cli(["--check".clone(), "backup".clone(), "--output".clone(), missing_archive.clone(), "--homebrew".clone(), hb.clone()])
+        assert cli.exit_code == 1u8
+        assert std.text.contains(cli.stderr.clone(), "--check is not supported")
+        assert !std.sys.Fs.exists(missing_archive.clone())?
+        let yes_cli = run_cli(["--yes".clone(), "backup".clone(), "--output".clone(), missing_archive.clone(), "--homebrew".clone(), hb.clone()])
+        assert yes_cli.exit_code == 1u8
+        assert std.text.contains(yes_cli.stderr.clone(), "--yes is not supported")
+        assert !std.sys.Fs.exists(missing_archive.clone())?
+
+        let cli_archive = host.path_join(out_dir.clone(), "cli.tar.gz")
+        let good_cli = run_cli(["backup".clone(), "--output".clone(), cli_archive.clone(), "--homebrew".clone(), hb.clone(), "--json".clone()])
+        assert good_cli.exit_code == 0u8
+        assert std.text.contains(good_cli.stdout.clone(), "\"sha256\"")
+        assert std.sys.Fs.exists(cli_archive.clone())?
+    }
+}
+
+test "backup fails without partial output on symlink or special entries" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = host.path_join(base.clone(), "homebrew")
+        ot_mkdir(host.path_join(hb.clone(), "settings"))
+        ot_mkdir(host.path_join(hb.clone(), "data"))
+        let outside = host.path_join(base.clone(), "outside.txt")
+        ot_write(outside.clone(), "secret", 0o644u32)
+        let link: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.symlink(outside.clone(), host.path_join(hb.clone(), "settings/link.txt"))?) } catch { e => .Err(e) }
+        assert link is .Ok(())
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "bad.tar.gz")
+        let res = op_backup(hb.clone(), archive.clone(), false)
+        if res.exit_code != 1u8 {
+            std.test.fail_msg("unexpected exit ${res.exit_code}: ${res.stdout} ${res.stderr}")
+        }
+        if !std.text.contains(res.stderr.clone(), "symlink") {
+            std.test.fail_msg("unexpected stderr: ${res.stderr}")
+        }
+        assert !std.sys.Fs.exists(archive.clone())?
+    }
+}
+
+test "restore roundtrips backup, is idempotent, and fails closed on wrong digest or active service" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = ot_backup_homebrew(base.clone())
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "backup.tar.gz")
+        let made = op_backup(hb.clone(), archive.clone(), false)
+        assert made.exit_code == 0u8
+        let sha = ot_hash_file(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-homebrew")
+        ot_mkdir(host.path_join(target_hb.clone(), "settings"))
+        ot_write(host.path_join(target_hb.clone(), "settings/old.txt"), "old", 0o644u32)
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin.clone())
+
+        let restored = op_restore(root.clone(), target_hb.clone(), archive.clone(), sha.clone(), systemctl.clone(), true)
+        assert restored.exit_code == 0u8
+        assert std.text.contains(restored.stdout.clone(), "\"restored\"")
+        assert std.text.contains(restored.stdout.clone(), "settings")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/plugin/settings.json"))? == "{\"token\":\"do-not-touch\"}\n"
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "data/plugin/state.bin"))? == "state-bytes"
+        assert !std.sys.Fs.exists(host.path_join(target_hb.clone(), "settings/old.txt"))?
+        let names = std.sys.Fs.list(target_hb.clone())?
+        assert names.len() == 2u64
+        for name in names {
+            assert !std.text.starts_with(name.name.clone(), ".")
+        }
+
+        // Idempotent second restore produces the same tree and no artifact leftovers.
+        let second = op_restore(root.clone(), target_hb.clone(), archive.clone(), sha.clone(), systemctl.clone(), false)
+        assert second.exit_code == 0u8
+        assert std.text.contains(second.stdout.clone(), "restored: roots=data,settings")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/plugin/settings.json"))? == "{\"token\":\"do-not-touch\"}\n"
+        let entries = std.sys.Fs.list(target_hb.clone())?
+        assert entries.len() == 2u64
+
+        // Wrong digest fails before mutating anything.
+        ot_write(host.path_join(target_hb.clone(), "settings/keep.txt"), "keep", 0o644u32)
+        let wrong = op_restore(root.clone(), target_hb.clone(), archive.clone(), std.text.repeat("0".clone(), 64u64), systemctl.clone(), false)
+        assert wrong.exit_code == 1u8
+        assert std.text.contains(wrong.stderr.clone(), "digest mismatch")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/keep.txt"))? == "keep"
+
+        // An active managed service blocks restore before any mutation.
+        let active_script = ot_script(bin.clone(), "systemctl-active".clone(), "case \"$1\" in\n is-active) exit 0 ;;\n *) exit 0 ;;\nesac\n")
+        let active = op_restore(root.clone(), target_hb.clone(), archive.clone(), sha.clone(), active_script, false)
+        assert active.exit_code == 1u8
+        assert std.text.contains(active.stderr.clone(), "stop the managed service")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/keep.txt"))? == "keep"
+
+        let cli_args = Vec.new<str>()
+        cli_args.push("--root")
+        cli_args.push(root.clone())
+        cli_args.push("restore")
+        cli_args.push("--archive")
+        cli_args.push(archive.clone())
+        cli_args.push("--sha256")
+        cli_args.push(sha.clone())
+        cli_args.push("--homebrew")
+        cli_args.push(target_hb.clone())
+        cli_args.push("--systemctl")
+        cli_args.push(systemctl.clone())
+        cli_args.push("--json")
+        let cli = run_cli(cli_args.view_of())
+        assert cli.exit_code == 0u8
+        assert std.text.contains(cli.stdout.clone(), "\"restored\"")
+        let direct = op_restore(root, target_hb.clone(), archive.clone(), sha, systemctl, false)
+        assert direct.exit_code == 0u8
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/plugin/settings.json"))? == "{\"token\":\"do-not-touch\"}\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// uninstall
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+struct OtUninstall {
+    root: str,
+    homebrew: str,
+    systemd: str,
+    config: str,
+    keep: str,
+    polkit: str,
+    systemctl: str,
+}
+
+fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> OtUninstall needs { std.sys.Fs } {
+    let root = host.path_join(base.clone(), "root")
+    let homebrew = host.path_join(base.clone(), "homebrew")
+    let systemd = host.path_join(base.clone(), "systemd")
+    let config = host.path_join(base.clone(), "config")
+    let keep = host.path_join(base.clone(), "keep-list.conf")
+    let polkit_dir = host.path_join(base.clone(), "polkit-1/actions")
+    let polkit = host.path_join(polkit_dir.clone(), "com.zerodeck.admin.policy")
+    let dirs = [root.clone(), host.path_join(root.clone(), "generations"), homebrew.clone(), systemd.clone(), config.clone(), polkit_dir.clone()]
+    for d in dirs {
+        ot_mkdir(d)
+    }
+    let a = ot_sha("a".clone());
+    ot_write(host.path_join(root.clone(), "current"), "${a.as_str()}\n", 0o600u32)
+    let units = host.managed_units()
+    for unit in units {
+        ot_write(host.path_join(systemd.clone(), unit.clone()), "[Unit]\n", 0o644u32)
+        ot_mkdir(host.path_join(systemd.clone(), "${unit}.d"))
+    }
+    ot_write(host.path_join(config.clone(), "trusted-root.json"), "{}", 0o644u32)
+    ot_write(polkit.clone(), "<policyconfig/>\n", 0o644u32)
+    ot_write(keep.clone(), "", 0o644u32)
+    ot_write(host.path_join(homebrew.clone(), "plugin.py"), "print('keep')\n", 0o644u32)
+
+    let log = host.path_join(base.clone(), "systemctl.log")
+    let apply_code = if apply_active { "0" } else { "3" }
+    let service_code = if service_active { "0" } else { "3" }
+    let body = "printf '%s\\n' \"$*\" >> '${log}'\ncase \"$1\" in\n is-active)\n   case \"$4\" in\n     zerodeck-apply.service) exit ${apply_code} ;;\n     zerodeck.service) exit ${service_code} ;;\n     *) exit 3 ;;\n   esac ;;\n *) exit 0 ;;\nesac\n"
+    let systemctl = ot_script(base.clone(), "systemctl".clone(), body)
+    OtUninstall { root, homebrew, systemd, config, keep, polkit, systemctl }
+}
+
+test "uninstall removes managed artifacts, retains root, preserves data and is idempotent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        std.sys.Clock.Test.advance(std.time.seconds(100i64))
+        let f = ot_uninstall_fixture(base.clone(), false, false)
+        let res = op_uninstall(
+            f.root.clone(), true, .None, f.systemd.clone(), f.config.clone(),
+            f.keep.clone(), f.homebrew.clone(), f.systemctl.clone(), true, false,
+        )
+        assert res.exit_code == 0u8
+        assert std.text.contains(res.stdout.clone(), "\"uninstalled\": true")
+        assert std.text.contains(res.stdout.clone(), "\"units_removed\": 6")
+        assert std.text.contains(res.stdout.clone(), "\"config_removed\": true")
+        assert !std.sys.Fs.exists(f.root.clone())?
+        let retained = host.path_join(base.clone(), "root.removed-100")
+        assert std.sys.Fs.exists(retained.clone())?
+        assert !std.sys.Fs.exists(f.config.clone())?
+        assert !std.sys.Fs.exists(f.keep.clone())?
+        assert !std.sys.Fs.exists(f.polkit.clone())?
+        for unit in host.managed_units() {
+            assert !std.sys.Fs.exists(host.path_join(f.systemd.clone(), unit.clone()))?
+            assert !std.sys.Fs.exists(host.path_join(f.systemd.clone(), "${unit}.d"))?
+        }
+        assert std.sys.Fs.read_text(host.path_join(f.homebrew.clone(), "plugin.py"))? == "print('keep')\n"
+        let sidecar = host.uninstall_sidecar_path(f.root.clone())
+        assert !std.sys.Fs.exists(sidecar)?
+        let log = std.sys.Fs.read_text(host.path_join(base.clone(), "systemctl.log"))?
+        assert std.text.contains(log.clone(), "disable --now zerodeck-check.timer")
+        assert std.text.contains(log.clone(), "disable --now zerodeck.service zerodeck-recovery.service")
+        assert std.text.contains(log.clone(), "daemon-reload")
+
+        // Second execution finds nothing managed and exits 0 without touching homebrew.
+        let again = op_uninstall(
+            f.root.clone(), true, .None, f.systemd.clone(), f.config.clone(),
+            f.keep.clone(), f.homebrew.clone(), f.systemctl.clone(), true, false,
+        )
+        assert again.exit_code == 0u8
+        assert std.text.contains(again.stdout.clone(), "\"uninstalled\": false")
+        assert std.sys.Fs.read_text(host.path_join(f.homebrew.clone(), "plugin.py"))? == "print('keep')\n"
+
+        let base_cli = host.path_join(base.clone(), "cli");
+        ot_mkdir(base_cli.clone())
+        let fc = ot_uninstall_fixture(base_cli, false, false)
+        let cli_args = Vec.new<str>()
+        cli_args.push("--root")
+        cli_args.push(fc.root.clone())
+        cli_args.push("--systemd-dir")
+        cli_args.push(fc.systemd.clone())
+        cli_args.push("--config-dir")
+        cli_args.push(fc.config.clone())
+        cli_args.push("--keep-list")
+        cli_args.push(fc.keep.clone())
+        cli_args.push("--homebrew")
+        cli_args.push(fc.homebrew.clone())
+        cli_args.push("--systemctl")
+        cli_args.push(fc.systemctl.clone())
+        cli_args.push("uninstall")
+        cli_args.push("--yes")
+        cli_args.push("--json")
+        let cli = run_cli(cli_args.view_of())
+        assert cli.exit_code == 0u8
+        assert std.text.contains(cli.stdout.clone(), "\"uninstalled\": true")
+        assert std.text.contains(cli.stdout.clone(), "\"units_removed\": 6")
+    }
+}
+
+test "uninstall requires --yes, refuses pending activation and active apply, and mutates nothing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall-refuse")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        std.sys.Clock.Test.advance(std.time.seconds(200i64))
+        let f = ot_uninstall_fixture(base.clone(), false, false)
+        let no_yes = op_uninstall(
+            f.root.clone(), false, .None, f.systemd.clone(), f.config.clone(),
+            f.keep.clone(), f.homebrew.clone(), f.systemctl.clone(), true, false,
+        )
+        assert no_yes.exit_code == 2u8
+        assert std.text.contains(no_yes.stderr.clone(), "--yes")
+        assert std.sys.Fs.exists(f.root.clone())?
+        assert std.sys.Fs.exists(host.path_join(f.systemd.clone(), "zerodeck.service"))?
+
+        // Pending activation blocks before any mutation.
+        let st = empty()
+        let a = ot_sha("a".clone())
+        st.pending = .Some(runtime_pending(
+            ot_uuid("00000000-0000-4000-8000-000000000001".clone()),
+            .None,
+            a.clone(),
+            .Verifying,
+        ))
+        ot_write_state(f.root.clone(), st)
+        let pending = op_uninstall(
+            f.root.clone(), true, .None, f.systemd.clone(), f.config.clone(),
+            f.keep.clone(), f.homebrew.clone(), f.systemctl.clone(), false, false,
+        )
+        assert pending.exit_code == 1u8
+        assert std.text.contains(pending.stderr.clone(), "pending_activation")
+        assert std.sys.Fs.exists(f.root.clone())?
+        assert std.sys.Fs.exists(f.config.clone())?
+
+        // Active apply service refuses before writing an intent or removing anything.
+        let base2 = host.path_join(base.clone(), "active-apply")
+        ot_mkdir(base2.clone())
+        let f2 = ot_uninstall_fixture(base2, true, false)
+        let busy = op_uninstall(
+            f2.root.clone(), true, .None, f2.systemd.clone(), f2.config.clone(),
+            f2.keep.clone(), f2.homebrew.clone(), f2.systemctl.clone(), false, false,
+        )
+        assert busy.exit_code == 1u8
+        assert std.text.contains(busy.stderr.clone(), "apply_still_running")
+        assert std.sys.Fs.exists(f2.root.clone())?
+        assert std.sys.Fs.exists(f2.config.clone())?
+        assert !std.sys.Fs.exists(host.uninstall_sidecar_path(f2.root.clone()))?
+
+        // Existing retain path is refused.
+        let base3 = host.path_join(base.clone(), "retain-taken")
+        ot_mkdir(base3.clone())
+        let f3 = ot_uninstall_fixture(base3, false, false)
+        let taken = host.path_join(base.clone(), "taken-retain")
+        ot_mkdir(taken.clone())
+        let exists = op_uninstall(
+            f3.root.clone(), true, .Some(taken.clone()), f3.systemd.clone(), f3.config.clone(),
+            f3.keep.clone(), f3.homebrew.clone(), f3.systemctl.clone(), false, false,
+        )
+        assert exists.exit_code == 1u8
+        assert std.text.contains(exists.stderr.clone(), "retain_already_exists")
+        assert std.sys.Fs.exists(f3.root.clone())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rollback and switch
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+struct OtSwitch {
+    root: str,
+    a: GenerationId,
+    b: GenerationId,
+}
+
+fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
+    let root = host.path_join(base.clone(), "root")
+    ot_mkdir(root.clone())
+    let a = ot_sha("a".clone())
+    let b = ot_sha("b".clone())
+    ot_generation(root.clone(), a.clone(), "0.1.6".clone(), "old".clone())
+    ot_generation(root.clone(), b.clone(), "0.1.7".clone(), "new".clone())
+    ot_write(current_path(root.clone()), "${a.as_str()}\n", 0o600u32)
+    let st = empty()
+    st.confirmed = .Some(ConfirmedGeneration {
+        generation: a.clone(),
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+    st.rollback_target = .Some(b.clone())
+    st.rollback_selection = .Some(.Follow { channel: .Beta })
+    ot_write_state(root.clone(), st)
+    OtSwitch { root, a, b }
+}
+
+test "rollback swaps confirmed and retained generations and records last committed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let f = ot_switch_fixture(std.r#test.TempDir.path(td).clone())
+        std.sys.Clock.Test.advance(std.time.seconds(1700000300i64))
+        let res = run_cli(["--root".clone(), f.root.clone(), "rollback".clone(), "--json".clone()])
+        assert res.exit_code == 0u8
+        assert std.text.contains(res.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
+        assert std.text.contains(res.stdout.clone(), "\"rollback\": \"${f.a.as_str()}\"")
+        assert std.text.contains(res.stdout.clone(), "\"changed\": true")
+        assert read_current(f.root.clone()) == .Some(f.b.clone())
+        let st = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => {
+                assert false
+                return
+            }
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert st.confirmed == .Some(ConfirmedGeneration {
+            generation: f.b.clone(),
+            selection: .Follow { channel: .Beta },
+            data_schema: 1u32,
+        })
+        assert st.rollback_target == .Some(f.a.clone())
+        assert st.rollback_selection == .Some(.Follow { channel: .Stable })
+        let .Some(tx) = st.last_committed_transaction.clone() else {
+            assert false
+            return
+        }
+        let marker = match read_last_committed(f.root.clone()) {
+            .Ok(.Some(m)) => m,
+            .Ok(.None) => "".clone(),
+            .Err(_) => "".clone(),
+        }
+        assert marker == tx.text()
+        assert std.text.contains(st.last_result.clone() ?? "", "rolled back")
+
+        // A second rollback swaps back cleanly with no stale artifacts.
+        let back = op_rollback(f.root.clone(), true)
+        assert back.exit_code == 0u8
+        assert std.text.contains(back.stdout.clone(), "\"active\": \"${f.a.as_str()}\"")
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+        let st2 = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => {
+                assert false
+                return
+            }
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert st2.rollback_target == .Some(f.b.clone())
+        assert st2.confirmed != .None
+    }
+}
+
+test "rollback refuses missing target, active preview and quarantined target without mutation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_switch_fixture(base.clone())
+        let before = std.sys.Fs.read_text(state_path(f.root.clone()))?
+
+        let st = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => empty(),
+            .Err(_) => empty(),
+        }
+        st.quarantined.push(f.b.clone())
+        ot_write_state(f.root.clone(), st.clone())
+        let quarantined = op_rollback(f.root.clone(), false)
+        assert quarantined.exit_code == 1u8
+        assert std.text.contains(quarantined.stderr.clone(), "quarantined")
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+
+        st.quarantined.truncate(0u64)
+        st.preview = .Some(PreviewSession {
+            schema: 1u32,
+            pr: 7u64,
+            tested_sha: std.text.repeat("1".clone(), 40u64),
+            scope: .Managed,
+            version: "0.2.0-preview".clone(),
+            build_id: "prev".clone(),
+            digest: f.b.clone(),
+            assets: .None,
+            anchor: .None,
+            anchor_host: .None,
+            anchor_host_backup: .None,
+            previous_preview: .None,
+            entered_at: 1u64,
+            expires: 2u64,
+        })
+        ot_write_state(f.root.clone(), st.clone())
+        let preview = op_rollback(f.root.clone(), false)
+        assert preview.exit_code == 1u8
+        assert std.text.contains(preview.stderr.clone(), "preview is active")
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+
+        st.preview = .None
+        st.rollback_target = .None
+        ot_write_state(f.root.clone(), st)
+        let missing = op_rollback(f.root.clone(), false)
+        assert missing.exit_code == 1u8
+        assert std.text.contains(missing.stderr.clone(), "no rollback target")
+        let after = std.sys.Fs.read_text(state_path(f.root.clone()))?
+        assert after != before
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+    }
+}
+
+test "switch channel is idempotent and uses persisted catalog authorization offline" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_switch_fixture(base.clone())
+        let before_state = read_state(f.root.clone())
+
+        let stable = op_switch(f.root.clone(), "stable".clone(), false, false, true)
+        assert stable.exit_code == 0u8
+        assert std.text.contains(stable.stdout.clone(), "\"changed\": false")
+        assert std.text.contains(stable.stdout.clone(), "\"active\": \"${f.a.as_str()}\"")
+        let after = read_state(f.root.clone())
+        assert after == before_state
+
+        ot_write_catalog(f.root.clone(), "beta", "0.1.7", f.b.clone(), "new")
+        let to_beta = run_cli(["--root".clone(), f.root.clone(), "switch".clone(), "beta".clone(), "--json".clone()])
+        assert to_beta.exit_code == 0u8
+        assert std.text.contains(to_beta.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
+        assert std.text.contains(to_beta.stdout.clone(), "\"changed\": true")
+        assert read_current(f.root.clone()) == .Some(f.b.clone())
+        let after_beta = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => {
+                assert false
+                return
+            }
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert after_beta.confirmed == .Some(ConfirmedGeneration {
+            generation: f.b.clone(),
+            selection: .Follow { channel: .Beta },
+            data_schema: 1u32,
+        })
+        assert after_beta.rollback_target == .Some(f.a.clone())
+
+        let again = op_switch(f.root.clone(), "beta".clone(), false, false, true)
+        assert again.exit_code == 0u8
+        assert std.text.contains(again.stdout.clone(), "\"changed\": false")
+        assert read_state(f.root.clone()) == .Ok(.Some(after_beta.clone()))
+    }
+}
+
+test "switch exact version, preview no-op and invalid targets" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch-exact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_switch_fixture(base.clone())
+        let exact = run_cli(["--root".clone(), f.root.clone(), "switch".clone(), "v0.1.7".clone(), "--json".clone()])
+        assert exact.exit_code == 0u8
+        assert std.text.contains(exact.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
+        let st = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => {
+                assert false
+                return
+            }
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert st.confirmed == .Some(ConfirmedGeneration {
+            generation: f.b.clone(),
+            selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+            data_schema: 1u32,
+        })
+        let exact_again = op_switch(f.root.clone(), "v0.1.7".clone(), false, false, true)
+        assert exact_again.exit_code == 0u8
+        assert std.text.contains(exact_again.stdout.clone(), "\"changed\": false")
+
+        let invalid = op_switch(f.root.clone(), "v9.9.9".clone(), false, false, false)
+        assert invalid.exit_code == 1u8
+        assert std.text.contains(invalid.stderr.clone(), "invalid target")
+        let full_bad = op_switch(f.root.clone(), "stable".clone(), false, true, false)
+        assert full_bad.exit_code == 1u8
+        assert std.text.contains(full_bad.stderr.clone(), "--full requires a pr preview")
+
+        // Preview offline no-op when PR matches, network refusal otherwise.
+        let pst = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => empty(),
+            .Err(_) => empty(),
+        }
+        pst.preview = .Some(PreviewSession {
+            schema: 1u32,
+            pr: 7u64,
+            tested_sha: std.text.repeat("1".clone(), 40u64),
+            scope: .Managed,
+            version: "0.2.0-preview".clone(),
+            build_id: "prev".clone(),
+            digest: f.b.clone(),
+            assets: .None,
+            anchor: .None,
+            anchor_host: .None,
+            anchor_host_backup: .None,
+            previous_preview: .None,
+            entered_at: 1u64,
+            expires: 2u64,
+        })
+        ot_write_state(f.root.clone(), pst)
+        let noop = op_switch(f.root.clone(), "pr 7".clone(), false, false, true)
+        assert noop.exit_code == 0u8
+        assert std.text.contains(noop.stdout.clone(), "\"changed\": false")
+        let other = op_switch(f.root.clone(), "pr 8".clone(), false, false, false)
+        assert other.exit_code == 1u8
+        assert std.text.contains(other.stderr.clone(), "preview descriptor")
+        let bad_pr = op_switch(f.root.clone(), "pr x".clone(), false, false, false)
+        assert bad_pr.exit_code == 1u8
+        assert std.text.contains(bad_pr.stderr.clone(), "must be a number")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// update / upgrade
+// ---------------------------------------------------------------------------
+
+fn ot_update_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
+    let f = ot_switch_fixture(base.clone())
+    // Fresh state without a rollback target, following stable.
+    let st = empty()
+    st.confirmed = .Some(ConfirmedGeneration {
+        generation: f.a.clone(),
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+    ot_write_state(f.root.clone(), st)
+    f
+}
+
+fn ot_inactive_systemctl_bin(base: str) -> str needs { std.sys.Fs } {
+    let bin = host.path_join(base.clone(), "bin")
+    ot_mkdir(bin.clone())
+    let _ = ot_inactive_systemctl(bin.clone())
+    host.path_join(bin.clone(), "systemctl")
+}
+
+test "update offline check reports available/unavailable/pinned/error with exit codes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-check")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_update_fixture(base.clone())
+
+        let unavailable = op_update(f.root.clone(), .None, true, true, true, true, false, false, false)
+        assert unavailable.exit_code == 0u8
+        assert unavailable.stdout == "{\"kind\":\"unavailable\",\"channel\":\"stable\",\"available\":null}\n"
+
+        ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
+        let available = op_update(f.root.clone(), .None, true, true, true, true, false, false, false)
+        assert available.exit_code == 0u8
+        assert available.stdout == "{\"kind\":\"available\",\"channel\":\"stable\",\"available\":{\"version\":\"0.1.7\",\"digest\":\"${f.b.as_str()}\",\"build_id\":\"new\"}}\n"
+        let text = op_update(f.root.clone(), .None, true, true, true, false, false, false, false)
+        assert text.exit_code == 0u8
+        assert std.text.contains(text.stdout.clone(), "available (offline)")
+        let cli_offline = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--check-only".clone(), "--offline".clone(), "--json".clone()])
+        assert cli_offline.exit_code == 0u8
+        assert cli_offline.stdout == available.stdout
+
+        let st = empty()
+        st.confirmed = .Some(ConfirmedGeneration {
+            generation: f.b.clone(),
+            selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+            data_schema: 1u32,
+        })
+        ot_write_state(f.root.clone(), st)
+        let pinned = op_update(f.root.clone(), .None, true, true, true, true, false, false, false)
+        assert pinned.exit_code == 0u8
+        assert pinned.stdout == "{\"kind\":\"pinned\",\"pinned\":\"0.1.7\",\"build_id\":\"new\",\"available\":null}\n"
+        let pinned_apply = op_update(f.root.clone(), .None, false, false, false, false, false, true, false)
+        assert pinned_apply.exit_code == 1u8
+        assert std.text.contains(pinned_apply.stderr.clone(), "pinned")
+
+        let error = op_update(f.root.clone(), .Some("stable".clone()), true, true, false, true, false, false, false)
+        assert error.exit_code == 1u8
+        assert std.text.contains(error.stdout.clone(), "\"kind\":\"error\"")
+        assert std.text.contains(error.stdout.clone(), "network catalog check")
+    }
+}
+
+test "update apply returns StartRequired 75 when stopped and activates with --start" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-apply")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_update_fixture(base.clone())
+        ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
+        let systemctl = ot_inactive_systemctl_bin(base.clone())
+        let env_map = std.sys.EnvMap.from([("ZERODECK_SYSTEMCTL", systemctl.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let cli_need_start = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--apply".clone(), "--json".clone()])
+            assert cli_need_start.exit_code == 75u8
+            assert std.text.contains(cli_need_start.stderr.clone(), "staged")
+            let need_start = op_update(f.root.clone(), .None, false, false, false, false, false, true, false)
+            assert need_start.exit_code == 75u8
+            assert std.text.contains(need_start.stderr.clone(), "staged")
+            assert read_current(f.root.clone()) == .Some(f.a.clone())
+
+            let applied = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
+            assert applied.exit_code == 0u8
+            assert std.text.contains(applied.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
+            assert std.text.contains(applied.stdout.clone(), "\"changed\": true")
+            assert read_current(f.root.clone()) == .Some(f.b.clone())
+            let st = match read_state(f.root.clone()) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => {
+                    assert false
+                    return
+                }
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert st.confirmed == .Some(ConfirmedGeneration {
+                generation: f.b.clone(),
+                selection: .Follow { channel: .Stable },
+                data_schema: 1u32,
+            })
+            assert st.rollback_target == .Some(f.a.clone())
+
+            let again = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
+            assert again.exit_code == 0u8
+            assert std.text.contains(again.stdout.clone(), "\"changed\": false")
+            let cli_again = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--apply".clone(), "--start".clone(), "--json".clone()])
+            assert cli_again.exit_code == 0u8
+            assert std.text.contains(cli_again.stdout.clone(), "\"changed\": false")
+        }
+    }
+}
+
+test "upgrade requires --start when stopped and refuses pinned selections" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_update_fixture(base.clone())
+        ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
+        let systemctl = ot_inactive_systemctl_bin(base.clone())
+        let env_map = std.sys.EnvMap.from([("ZERODECK_SYSTEMCTL", systemctl.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let need_start = op_upgrade(f.root.clone(), false, .None, false)
+            assert need_start.exit_code == 75u8
+            assert read_current(f.root.clone()) == .Some(f.a.clone())
+            let started = op_upgrade(f.root.clone(), true, .None, true)
+            assert started.exit_code == 0u8
+            assert read_current(f.root.clone()) == .Some(f.b.clone())
+            assert std.text.contains(started.stdout.clone(), "\"changed\": true")
+
+            let pinned = empty()
+            pinned.confirmed = .Some(ConfirmedGeneration {
+                generation: f.b.clone(),
+                selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+                data_schema: 1u32,
+            })
+            ot_write_state(f.root.clone(), pinned)
+            let refused = op_upgrade(f.root.clone(), true, .None, false)
+            assert refused.exit_code == 1u8
+            assert std.text.contains(refused.stderr.clone(), "pinned")
+        }
+    }
+}
+
+test "update apply without a verified catalog fails without mutation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-noauth")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let f = ot_update_fixture(std.r#test.TempDir.path(td).clone())
+        let res = op_update(f.root.clone(), .None, false, false, false, false, false, true, true)
+        assert res.exit_code == 1u8
+        assert std.text.contains(res.stderr.clone(), "no verified release")
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+    }
+}

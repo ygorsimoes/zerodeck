@@ -2,5 +2,23 @@ Package {
     name: "controller"
     version: "0.1.7"
     entry: "controller.main"
-    caps: [.Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "activation", caps: [] }
+        Dep { name: "archives", caps: [.Fs] }
+        Dep { name: "backup", caps: [] }
+        Dep { name: "boot_fs", caps: [.Fs] }
+        Dep { name: "hash", caps: [] }
+        Dep { name: "host", caps: [] }
+        Dep { name: "host_fs", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "journal", caps: [] }
+        Dep { name: "plugins", caps: [] }
+        Dep { name: "replay", caps: [] }
+        Dep { name: "selection", caps: [] }
+        Dep { name: "steam", caps: [] }
+        Dep { name: "steam_bundle", caps: [] }
+        Dep { name: "storage", caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "trust", caps: [] }
+    ]
 }

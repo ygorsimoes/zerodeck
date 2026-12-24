@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "controller_version": "0.1.7",
+  "current": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "last_confirmed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "rollback": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "installed_version": "0.1.8",
+  "installed_build_id": "build-pin",
+  "installed_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "selected_channel": null,
+  "pinned": true,
+  "pending": null,
+  "preview": null,
+  "update": {
+    "checked_at": 1700000200,
+    "channel": "testing",
+    "outcome": "failed",
+    "available_version": null,
+    "available_digest": null,
+    "valid_until": null,
+    "failure": "unreachable"
+  },
+  "quarantined": 0,
+  "updated_at": 1700000201
+}

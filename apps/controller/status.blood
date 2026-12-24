@@ -1,0 +1,1240 @@
+/// Public status snapshot, controller status document and human renderers.
+///
+/// Mirrors `crates/zerodeck-updater/src/public_status.rs` and the `status_document` /
+/// `run_public_status` / `run_status` contracts in `crates/zerodeck-updater/src/main.rs`.
+/// The public snapshot is world-readable (`0644`); redaction guarantees no paths, URLs, tokens
+/// or journal text leave the private state (`0600`).
+namespace controller
+
+pub const PUBLIC_STATUS_SCHEMA: u32 = 1u32
+pub const PUBLIC_STATUS_NOT_AVAILABLE_DETAIL: str =
+    "no readable public status snapshot; it is refreshed on the next install, update or check"
+pub const PUBLIC_STATUS_UNAVAILABLE_JSON: str =
+    "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
+
+@derive(Eq)
+pub struct PublicPending {
+    pub phase: str,
+    pub candidate: Option<str>,
+    pub previous: Option<str>,
+    pub was_running: bool,
+}
+
+@derive(Eq)
+pub struct PublicPreview {
+    pub pr: u64,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub tested_sha: Option<str>,
+    pub scope: Option<str>,
+    pub anchor: Option<str>,
+    pub previous_preview: Option<str>,
+    pub expires: u64,
+}
+
+@derive(Eq)
+pub struct PublicUpdate {
+    pub checked_at: u64,
+    pub channel: str,
+    pub outcome: str,
+    pub available_version: Option<str>,
+    pub available_digest: Option<str>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<str>,
+}
+
+@derive(Eq)
+pub struct PublicStatus {
+    pub schema: u32,
+    pub controller_version: str,
+    pub current: Option<str>,
+    pub last_confirmed: Option<str>,
+    pub rollback: Option<str>,
+    pub installed_version: Option<str>,
+    pub installed_build_id: Option<str>,
+    pub installed_digest: Option<str>,
+    pub selected_channel: Option<str>,
+    pub pinned: bool,
+    pub pending: Option<PublicPending>,
+    pub preview: Option<PublicPreview>,
+    pub update: Option<PublicUpdate>,
+    pub quarantined: u64,
+    pub updated_at: u64,
+}
+
+@derive(Eq)
+pub struct PublicRelease {
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub channel: str,
+    pub size: u64,
+}
+
+@derive(Eq)
+pub struct StatusRequest {
+    pub kind: str,
+    pub generation: str,
+}
+
+/// One parsed private status document (`zerodeckctl --json status`).
+@derive(Eq)
+pub struct ControllerStatus {
+    pub active: Option<str>,
+    pub rollback: Option<str>,
+    pub candidate: Option<PublicRelease>,
+    pub candidate_unknown: bool,
+    pub quarantine: Vec<str>,
+    pub pending: Option<PublicPending>,
+    pub preview: Option<PublicPreview>,
+    pub request: Option<StatusRequest>,
+    pub request_invalid: bool,
+    pub last_result: str,
+    pub last_error: str,
+}
+
+pub fn valid_sha256_hex(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = value.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_version_label(value: str) -> bool {
+    valid_version(value.clone())
+}
+
+fn valid_iso_sha(value: str) -> bool {
+    if value.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        let b = value.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn json_opt_str(mut w: std.json.Writer, value: Option<str>) {
+    match value {
+        .Some(s) => w.str(s),
+        .None => w.null(),
+    }
+}
+
+fn json_opt_u64(mut w: std.json.Writer, value: Option<u64>) {
+    match value {
+        .Some(n) => w.u64(n),
+        .None => w.null(),
+    }
+}
+
+fn status_write_public_pending(mut w: std.json.Writer, value: PublicPending) {
+    w.begin_object()
+    w.key("phase")
+    w.str(value.phase.clone())
+    w.key("candidate")
+    json_opt_str(mut w, value.candidate.clone())
+    w.key("previous")
+    json_opt_str(mut w, value.previous.clone())
+    w.key("was_running")
+    w.bool(value.was_running)
+    w.end_object()
+}
+
+fn status_write_opt_public_pending(mut w: std.json.Writer, value: Option<PublicPending>) {
+    match value {
+        .Some(pending) => status_write_public_pending(mut w, pending),
+        .None => w.null(),
+    }
+}
+
+fn status_write_public_preview(mut w: std.json.Writer, value: PublicPreview) {
+    w.begin_object()
+    w.key("pr")
+    w.u64(value.pr)
+    w.key("version")
+    w.str(value.version.clone())
+    w.key("build_id")
+    w.str(value.build_id.clone())
+    w.key("digest")
+    w.str(value.digest.clone())
+    w.key("tested_sha")
+    json_opt_str(mut w, value.tested_sha.clone())
+    w.key("scope")
+    json_opt_str(mut w, value.scope.clone())
+    w.key("anchor")
+    json_opt_str(mut w, value.anchor.clone())
+    w.key("previous_preview")
+    json_opt_str(mut w, value.previous_preview.clone())
+    w.key("expires")
+    w.u64(value.expires)
+    w.end_object()
+}
+
+fn status_write_opt_public_preview(mut w: std.json.Writer, value: Option<PublicPreview>) {
+    match value {
+        .Some(preview) => status_write_public_preview(mut w, preview),
+        .None => w.null(),
+    }
+}
+
+fn status_write_public_update(mut w: std.json.Writer, value: PublicUpdate) {
+    w.begin_object()
+    w.key("checked_at")
+    w.u64(value.checked_at)
+    w.key("channel")
+    w.str(value.channel.clone())
+    w.key("outcome")
+    w.str(value.outcome.clone())
+    w.key("available_version")
+    json_opt_str(mut w, value.available_version.clone())
+    w.key("available_digest")
+    json_opt_str(mut w, value.available_digest.clone())
+    w.key("valid_until")
+    json_opt_u64(mut w, value.valid_until.clone())
+    w.key("failure")
+    json_opt_str(mut w, value.failure.clone())
+    w.end_object()
+}
+
+fn status_write_opt_public_update(mut w: std.json.Writer, value: Option<PublicUpdate>) {
+    match value {
+        .Some(update) => status_write_public_update(mut w, update),
+        .None => w.null(),
+    }
+}
+
+fn status_write_public_status(mut w: std.json.Writer, value: PublicStatus) {
+    w.begin_object()
+    w.key("schema")
+    w.u64(value.schema.to_u64())
+    w.key("controller_version")
+    w.str(value.controller_version.clone())
+    w.key("current")
+    json_opt_str(mut w, value.current.clone())
+    w.key("last_confirmed")
+    json_opt_str(mut w, value.last_confirmed.clone())
+    w.key("rollback")
+    json_opt_str(mut w, value.rollback.clone())
+    w.key("installed_version")
+    json_opt_str(mut w, value.installed_version.clone())
+    w.key("installed_build_id")
+    json_opt_str(mut w, value.installed_build_id.clone())
+    w.key("installed_digest")
+    json_opt_str(mut w, value.installed_digest.clone())
+    w.key("selected_channel")
+    json_opt_str(mut w, value.selected_channel.clone())
+    w.key("pinned")
+    w.bool(value.pinned)
+    w.key("pending")
+    status_write_opt_public_pending(mut w, value.pending.clone())
+    w.key("preview")
+    status_write_opt_public_preview(mut w, value.preview.clone())
+    w.key("update")
+    status_write_opt_public_update(mut w, value.update.clone())
+    w.key("quarantined")
+    w.u64(value.quarantined)
+    w.key("updated_at")
+    w.u64(value.updated_at)
+    w.end_object()
+}
+
+fn status_pretty_with_newline(compact: str) -> str {
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(value) => value,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Pretty JSON text of `status` matching `serde_json::to_string_pretty` plus newline.
+pub fn public_status_text(status: PublicStatus) -> str {
+    let w = std.json.Writer.new()
+    status_write_public_status(mut w, status)
+    let compact = w.finish()
+    status_pretty_with_newline(compact)
+}
+
+pub fn public_status_bytes(status: PublicStatus) -> Vec<u8> {
+    let text = public_status_text(status)
+    std.bytes.of_str(text)
+}
+
+fn status_parse_phase_name(raw: str) -> Option<str> {
+    match raw {
+        "prepared" | "journaled" | "stopped" | "switched" | "verifying" | "committing"
+        | "confirmed" | "reverting" => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+fn status_parse_outcome_name(raw: str) -> Option<str> {
+    match raw {
+        "up_to_date" | "available" | "failed" => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+fn status_parse_failure_name(raw: str) -> Option<str> {
+    match raw {
+        "unreachable" | "rejected" | "expired" | "invalid" => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+fn status_parse_opt_str_value(value: std.json.Value, field: str) -> Result<Option<str>, StoreError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            let .Some(text) = v.as_str() else {
+                return .Err(.Invalid { path: "", code: "invalid_field", detail: "field `${field}` is not a string" })
+            }
+            .Ok(.Some(text.clone()))
+        }
+    }
+}
+
+fn status_parse_opt_u64_value(value: std.json.Value, field: str) -> Result<Option<u64>, StoreError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            let .Some(n) = v.as_u64() else {
+                return .Err(.Invalid { path: "", code: "invalid_field", detail: "field `${field}` is not an unsigned integer" })
+            }
+            .Ok(.Some(n))
+        }
+    }
+}
+
+priv fn status_parse_pending_value(value: std.json.Value) -> Result<PublicPending, StoreError> {
+    if !value.is_object() {
+        return .Err(.Invalid { path: "", code: "invalid_field", detail: "pending is not an object" })
+    }
+    let .Some(phase_v) = value.get_view("phase") else {
+        return .Err(.Invalid { path: "", code: "missing_field", detail: "pending.phase is missing" })
+    }
+    let .Some(phase_raw) = phase_v.as_str() else {
+        return .Err(.Invalid { path: "", code: "invalid_field", detail: "pending.phase is not a string" })
+    }
+    let .Some(phase) = status_parse_phase_name(phase_raw.clone()) else {
+        return .Err(.Invalid { path: "", code: "invalid_field", detail: "pending.phase is invalid" })
+    }
+    let candidate = status_parse_opt_str_value(value.clone(), "candidate")?
+    let previous = status_parse_opt_str_value(value.clone(), "previous")?
+    let was_running = match value.get_view("was_running") {
+        .None => false,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "pending.was_running is not a boolean" }),
+        },
+    }
+    .Ok(PublicPending { phase, candidate, previous, was_running })
+}
+
+priv fn status_parse_preview_value(value: std.json.Value) -> Result<PublicPreview, StoreError> {
+    if !value.is_object() {
+        return .Err(.Invalid { path: "", code: "invalid_field", detail: "preview is not an object" })
+    }
+    let pr = match value.get_view("pr") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "preview.pr is invalid" }),
+        },
+        .None => 0u64,
+    }
+    let version = match status_parse_opt_str_value(value.clone(), "version")? { .Some(v) => v, .None => "".clone() }
+    let build_id = match status_parse_opt_str_value(value.clone(), "build_id")? { .Some(v) => v, .None => "".clone() }
+    let digest = match status_parse_opt_str_value(value.clone(), "digest")? { .Some(v) => v, .None => "".clone() }
+    let tested_sha = status_parse_opt_str_value(value.clone(), "tested_sha")?
+    let scope = status_parse_opt_str_value(value.clone(), "scope")?
+    let anchor = status_parse_opt_str_value(value.clone(), "anchor")?
+    let previous_preview = status_parse_opt_str_value(value.clone(), "previous_preview")?
+    let expires = match value.get_view("expires") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "preview.expires is invalid" }),
+        },
+        .None => 0u64,
+    }
+    .Ok(PublicPreview {
+        pr,
+        version,
+        build_id,
+        digest,
+        tested_sha,
+        scope,
+        anchor,
+        previous_preview,
+        expires,
+    })
+}
+
+priv fn status_parse_update_value(value: std.json.Value) -> Result<PublicUpdate, StoreError> {
+    if !value.is_object() {
+        return .Err(.Invalid { path: "", code: "invalid_field", detail: "update is not an object" })
+    }
+    let checked_at = match value.get_view("checked_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "update.checked_at is invalid" }),
+        },
+        .None => 0u64,
+    }
+    let channel = match status_parse_opt_str_value(value.clone(), "channel")? { .Some(v) => v, .None => "".clone() }
+    let outcome_raw = match status_parse_opt_str_value(value.clone(), "outcome")? { .Some(v) => v, .None => "".clone() }
+    let outcome = match status_parse_outcome_name(outcome_raw.clone()) {
+        .Some(name) => name,
+        .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "update.outcome is invalid" }),
+    }
+    let failure_raw = status_parse_opt_str_value(value.clone(), "failure")?
+    let failure: Option<str> = match failure_raw {
+        .Some(raw) => match status_parse_failure_name(raw.clone()) {
+            .Some(name) => .Some(name),
+            .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "update.failure is invalid" }),
+        },
+        .None => .None,
+    }
+    let available_version = status_parse_opt_str_value(value.clone(), "available_version")?
+    let available_digest = status_parse_opt_str_value(value.clone(), "available_digest")?
+    let valid_until = status_parse_opt_u64_value(value.clone(), "valid_until")?
+    .Ok(PublicUpdate {
+        checked_at,
+        channel,
+        outcome,
+        available_version,
+        available_digest,
+        valid_until,
+        failure,
+    })
+}
+
+/// Parses `state/update-check.json` (`UpdateStatus`) into its public-safe summary.
+/// Missing, malformed or unsupported-schema snapshots yield `None` (never a failure).
+pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs } {
+    let path = update_check_path(root)
+    let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) | .Err(_) => return .None,
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !value.is_object() {
+        return .None
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if schema != 1u64 {
+        return .None
+    }
+    let checked_at = match value.get_view("checked_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let channel_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "channel") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some(channel) = channel_opt else { return .None }
+    let outcome_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "outcome") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some(outcome_raw) = outcome_opt else { return .None }
+    let outcome = match status_parse_outcome_name(outcome_raw.clone()) {
+        .Some(name) => name,
+        .None => return .None,
+    }
+    let available_version: Option<str> = .None
+    let available_digest: Option<str> = .None
+    match value.get_view("available") {
+        .None => {}
+        .Some(v) => {
+            if !v.is_null() {
+                if !v.is_object() {
+                    return .None
+                }
+                let ver_opt: Option<str> = match status_parse_opt_str_value(v.clone(), "version") {
+                    .Ok(val) => val,
+                    .Err(_) => return .None,
+                }
+                let .Some(ver) = ver_opt else { return .None }
+                available_version = Option.Some(ver)
+                let dig_opt: Option<str> = match status_parse_opt_str_value(v.clone(), "digest") {
+                    .Ok(val) => val,
+                    .Err(_) => return .None,
+                }
+                let .Some(dig) = dig_opt else { return .None }
+                available_digest = Option.Some(dig)
+            }
+        }
+    }
+    let valid_until = match status_parse_opt_u64_value(value.clone(), "valid_until") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let failure: Option<str> = .None
+    match value.get_view("failure") {
+        .None => {}
+        .Some(v) => {
+            if !v.is_null() {
+                let .Some(raw) = v.as_str() else { return .None }
+                let .Some(name) = status_parse_failure_name(raw.clone()) else { return .None }
+                failure = .Some(name)
+            }
+        }
+    }
+    .Some(PublicUpdate {
+        checked_at,
+        channel,
+        outcome,
+        available_version,
+        available_digest,
+        valid_until,
+        failure,
+    })
+}
+
+/// Builds the redacted public snapshot from durable private state (`public_status.rs:106-140`).
+pub fn build_public_status(root: str, state: UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
+    let current: Option<str> = match read_current(root.clone()) {
+        .Some(g) => .Some(g.as_str()),
+        .None => .None,
+    }
+    let last_confirmed: Option<str> = match state.confirmed.clone() {
+        .Some(c) => .Some(c.generation.as_str()),
+        .None => .None,
+    }
+    let rollback: Option<str> = match state.rollback_target.clone() {
+        .Some(g) => .Some(g.as_str()),
+        .None => .None,
+    }
+    let installed_version: Option<str> = .None
+    let installed_build_id: Option<str> = .None
+    let installed_digest: Option<str> = .None
+    match state.confirmed.clone() {
+        .Some(confirmed) => {
+            match read_generation_release(root.clone(), confirmed.generation.clone()) {
+                .Some(info) => {
+                    installed_version = .Some(info.version)
+                    installed_build_id = .Some(info.build_id)
+                    installed_digest = .Some(confirmed.generation.as_str())
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let selected_channel: Option<str> = .None
+    let pinned = false
+    match state.confirmed.clone() {
+        .Some(confirmed) => match confirmed.selection {
+            .Follow { channel } => selected_channel = .Some(channel.as_str()),
+            .Pinned { .. } => pinned = true,
+            .Unknown => {}
+        },
+        .None => {}
+    }
+    let pending: Option<PublicPending> = match state.pending.clone() {
+        .Some(p) => .Some(PublicPending {
+            phase: p.phase.as_str(),
+            candidate: match p.runtime_candidate() {
+                .Some(g) => .Some(g.as_str()),
+                .None => .None,
+            },
+            previous: match p.runtime_previous() {
+                .Some(g) => .Some(g.as_str()),
+                .None => .None,
+            },
+            was_running: p.was_running,
+        }),
+        .None => .None,
+    }
+    let preview: Option<PublicPreview> = match state.preview.clone() {
+        .Some(session) => .Some(public_preview_of(session)),
+        .None => .None,
+    }
+    let update = read_public_update(root.clone())
+    let quarantined = state.quarantined.len()
+    let result = PublicStatus {
+        schema: PUBLIC_STATUS_SCHEMA,
+        controller_version: "0.1.7".clone(),
+        current,
+        last_confirmed,
+        rollback,
+        installed_version,
+        installed_build_id,
+        installed_digest,
+        selected_channel,
+        pinned,
+        pending,
+        preview,
+        update,
+        quarantined,
+        updated_at: host_fs.now_secs(),
+    }
+    result
+}
+
+fn public_preview_of(session: PreviewSession) -> PublicPreview {
+    PublicPreview {
+        pr: session.pr,
+        version: session.version.clone(),
+        build_id: session.build_id.clone(),
+        digest: session.digest.as_str(),
+        tested_sha: .Some(session.tested_sha.clone()),
+        scope: .Some(match session.scope {
+            .Managed => "managed".clone(),
+            .Full => "full".clone(),
+        }),
+        anchor: match session.anchor.clone() {
+            .Some(anchor) => .Some(anchor.generation.as_str()),
+            .None => .None,
+        },
+        previous_preview: match session.previous_preview.clone() {
+            .Some(prev) => .Some(prev.as_str()),
+            .None => .None,
+        },
+        expires: session.expires,
+    }
+}
+
+/// Parses `public-status.json` (`PublicStatus`), returning `None` when absent or unusable.
+pub fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs } {
+    let path = public_status_path(root)
+    let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) | .Err(_) => return .None,
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !value.is_object() {
+        return .None
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if schema != PUBLIC_STATUS_SCHEMA.to_u64() {
+        return .None
+    }
+    let cv_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "controller_version") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some(controller_version) = cv_opt else { return .None }
+    let current: Option<str> = match status_parse_opt_str_value(value.clone(), "current") {
+        .Ok(v) => v,
+        .Err(_) => match status_parse_opt_str_value(value.clone(), "active") {
+            .Ok(v2) => v2,
+            .Err(_) => return .None,
+        },
+    }
+    let last_confirmed = match status_parse_opt_str_value(value.clone(), "last_confirmed") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let rollback = match status_parse_opt_str_value(value.clone(), "rollback") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let installed_version = match status_parse_opt_str_value(value.clone(), "installed_version") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let installed_build_id = match status_parse_opt_str_value(value.clone(), "installed_build_id") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let installed_digest = match status_parse_opt_str_value(value.clone(), "installed_digest") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let selected_channel = match status_parse_opt_str_value(value.clone(), "selected_channel") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let pinned = match value.get_view("pinned") {
+        .None => false,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .None,
+        },
+    }
+    let pending: Option<PublicPending> = match value.get_view("pending") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match status_parse_pending_value(v) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => return .None,
+                }
+            }
+        }
+    }
+    let preview: Option<PublicPreview> = match value.get_view("preview") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match status_parse_preview_value(v) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => return .None,
+                }
+            }
+        }
+    }
+    let update: Option<PublicUpdate> = match value.get_view("update") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match status_parse_update_value(v) {
+                    .Ok(u) => .Some(u),
+                    .Err(_) => return .None,
+                }
+            }
+        }
+    }
+    let quarantined = match value.get_view("quarantined") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => 0u64,
+    }
+    let updated_at = match value.get_view("updated_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => 0u64,
+    }
+    .Some(PublicStatus {
+        schema: schema.to_u32(),
+        controller_version,
+        current,
+        last_confirmed,
+        rollback,
+        installed_version,
+        installed_build_id,
+        installed_digest,
+        selected_channel,
+        pinned,
+        pending,
+        preview,
+        update,
+        quarantined,
+        updated_at,
+    })
+}
+
+/// Refreshes `<root>/public-status.json` for `state`; failures are swallowed (best effort).
+pub fn write_status_sidecar_best_effort(root: str, state: UpdateState) needs { std.sys.Fs, std.sys.Clock } {
+    let status = build_public_status(root.clone(), state)
+    let bytes = public_status_bytes(status)
+    let path = public_status_path(root)
+    match status_write_public_text_bytes(path, bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+fn status_write_public_text_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+    match host_fs.write_file_durable(path.clone(), bytes, PUBLIC_MODE, false) {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err(.Io { path: path.clone(), kind: .Invalid }),
+    }
+}
+
+/// Reads the candidate release persisted in `state/catalog.json`.
+pub fn read_catalog_candidate(root: str) -> Result<Option<PublicRelease>, StoreError> needs { std.sys.Fs } {
+    let path = std.path.join_in(.Posix, std.path.join_in(.Posix, root, STATE_DIR), "catalog.json")
+    let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => return .Ok(.None),
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.Invalid { path, code: "malformed_json", detail: "catalog state is not JSON" }),
+    }
+    if !value.is_object() {
+        return .Err(.Invalid { path, code: "invalid_field", detail: "catalog state is not an object" })
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Ok(.None),
+        },
+        .None => return .Ok(.None),
+    }
+    if schema != 1u64 {
+        return .Err(.Invalid { path, code: "unsupported_schema", detail: "catalog schema is not 1" })
+    }
+    let .Some(auth_v) = value.get_view("authorization") else { return .Ok(.None) }
+    if auth_v.is_null() {
+        return .Ok(.None)
+    }
+    if !auth_v.is_object() {
+        return .Err(.Invalid { path, code: "invalid_field", detail: "catalog authorization is not an object" })
+    }
+    let .Some(version) = status_parse_opt_str_value(auth_v.clone(), "version")? else {
+        return .Err(.Invalid { path, code: "missing_field", detail: "authorization.version missing" })
+    }
+    let .Some(build_id) = status_parse_opt_str_value(auth_v.clone(), "build_id")? else {
+        return .Err(.Invalid { path, code: "missing_field", detail: "authorization.build_id missing" })
+    }
+    let .Some(digest) = status_parse_opt_str_value(auth_v.clone(), "digest")? else {
+        return .Err(.Invalid { path, code: "missing_field", detail: "authorization.digest missing" })
+    }
+    let .Some(channel) = status_parse_opt_str_value(auth_v.clone(), "channel")? else {
+        return .Err(.Invalid { path, code: "missing_field", detail: "authorization.channel missing" })
+    }
+    let size = match auth_v.get_view("size") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.Invalid { path, code: "invalid_field", detail: "authorization.size invalid" }),
+        },
+        .None => return .Err(.Invalid { path, code: "missing_field", detail: "authorization.size missing" }),
+    }
+    .Ok(.Some(PublicRelease { version, build_id, digest, channel, size }))
+}
+
+fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreError> needs { std.sys.Fs } {
+    let path = apply_request_path(root)
+    let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => return .Ok((.None, false)),
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Ok((.None, true)),
+    }
+    if !value.is_object() {
+        return .Ok((.None, true))
+    }
+    let kind_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "kind") {
+        .Ok(v) => v,
+        .Err(_) => return .Ok((.None, true)),
+    }
+    let .Some(kind_raw) = kind_opt else { return .Ok((.None, true)) }
+    let kind: str = match kind_raw {
+        "upgrade" => "upgrade".clone(),
+        "rollback" => "rollback".clone(),
+        "preview" => "preview".clone(),
+        _ => return .Ok((.None, true)),
+    }
+    let generation_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "generation") {
+        .Ok(val) => val,
+        .Err(_) => return .Ok((.None, true)),
+    }
+    let .Some(generation) = generation_opt else { return .Ok((.None, true)) }
+    .Ok((Option.Some(StatusRequest { kind, generation }), false))
+}
+
+fn redact_status_text(value: str, root: str) -> str {
+    let replaced = if root.len() > 0u64 { value.replace(root, "<root>") } else { value.clone() }
+    let out = Vec.new<str>()
+    for token in replaced.split(" ") {
+        let trimmed = token.trim()
+        let cleaned = trim_path_punctuation(trimmed.clone())
+        let looks = cleaned.starts_with("/")
+            || cleaned.starts_with("./")
+            || cleaned.starts_with("../")
+            || cleaned.starts_with("~/")
+            || cleaned.starts_with("<root>")
+        if looks {
+            out.push("<path>".clone())
+        } else {
+            out.push(token.clone())
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < out.len() {
+        if i > 0u64 {
+            b.push_byte(32u8)
+        }
+        b.push_str(out[i].clone())
+        i = i + 1u64
+    }
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn trim_path_punctuation(text: str) -> str {
+    let start = 0u64
+    let end = text.len()
+    while start < end {
+        let b = text.byte(start)
+        if b == 96u8 || b == 39u8 || b == 34u8 || b == 58u8 || b == 44u8 || b == 59u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = text.byte(end - 1u64)
+        if b == 96u8 || b == 39u8 || b == 34u8 || b == 58u8 || b == 44u8 || b == 59u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    text[start..end].clone()
+}
+
+/// Builds the full controller status document (`status_document` in `main.rs:3230-3286`).
+pub fn build_controller_status(root: str, state: UpdateState) -> ControllerStatus needs { std.sys.Fs } {
+    let active: Option<str> = match read_current(root.clone()) {
+        .Some(g) => .Some(g.as_str()),
+        .None => .None,
+    }
+    let rollback: Option<str> = match state.rollback_target.clone() {
+        .Some(g) => .Some(g.as_str()),
+        .None => .None,
+    }
+    let candidate: Option<PublicRelease> = .None
+    let candidate_unknown = false
+    match read_catalog_candidate(root.clone()) {
+        .Ok(.Some(rel)) => candidate = .Some(rel),
+        .Ok(.None) => {}
+        .Err(_) => candidate_unknown = true,
+    }
+    let quarantine = Vec.new<str>()
+    for g in state.quarantined.clone() {
+        quarantine.push(g.as_str())
+    }
+    let pending: Option<PublicPending> = match state.pending.clone() {
+        .Some(p) => .Some(PublicPending {
+            phase: p.phase.as_str(),
+            candidate: match p.runtime_candidate() {
+                .Some(g) => .Some(g.as_str()),
+                .None => .None,
+            },
+            previous: match p.runtime_previous() {
+                .Some(g) => .Some(g.as_str()),
+                .None => .None,
+            },
+            was_running: p.was_running,
+        }),
+        .None => .None,
+    }
+    let preview: Option<PublicPreview> = match state.preview.clone() {
+        .Some(session) => .Some(public_preview_of(session)),
+        .None => .None,
+    }
+    let (request, request_invalid): (Option<StatusRequest>, bool) = match read_apply_request(root.clone()) {
+        .Ok((r, inv)) => (r, inv),
+        .Err(_) => (.None, true),
+    }
+    let last_result = redact_status_text(match state.last_result.clone() {
+        .Some(t) => t,
+        .None => "none".clone(),
+    }, root.clone())
+    let last_error = redact_status_text(match state.last_error.clone() {
+        .Some(t) => t,
+        .None => "none".clone(),
+    }, root)
+    ControllerStatus {
+        active,
+        rollback,
+        candidate,
+        candidate_unknown,
+        quarantine,
+        pending,
+        preview,
+        request,
+        request_invalid,
+        last_result,
+        last_error,
+    }
+}
+
+fn status_write_opt_str_field(mut w: std.json.Writer, key: str, value: Option<str>) {
+    w.key(key)
+    json_opt_str(mut w, value)
+}
+
+fn status_write_controller_status(mut w: std.json.Writer, status: ControllerStatus) {
+    w.begin_object()
+    status_write_opt_str_field(mut w, "active", status.active.clone())
+    status_write_opt_str_field(mut w, "rollback", status.rollback.clone())
+    w.key("candidate")
+    if status.candidate_unknown {
+        w.str("unknown")
+    } else {
+        match status.candidate.clone() {
+            .Some(rel) => {
+                w.begin_object()
+                w.key("version")
+                w.str(rel.version.clone())
+                w.key("build_id")
+                w.str(rel.build_id.clone())
+                w.key("digest")
+                w.str(rel.digest.clone())
+                w.key("channel")
+                w.str(rel.channel.clone())
+                w.key("size")
+                w.u64(rel.size)
+                w.end_object()
+            }
+            .None => w.null(),
+        }
+    }
+    w.key("quarantine")
+    w.begin_array()
+    for item in status.quarantine.clone() {
+        w.str(item)
+    }
+    w.end_array()
+    w.key("pending")
+    status_write_opt_public_pending(mut w, status.pending.clone())
+    w.key("request")
+    if status.request_invalid {
+        w.str("invalid")
+    } else {
+        match status.request.clone() {
+            .Some(req) => {
+                w.begin_object()
+                w.key("kind")
+                w.str(req.kind.clone())
+                w.key("generation")
+                w.str(req.generation.clone())
+                w.end_object()
+            }
+            .None => w.null(),
+        }
+    }
+    w.key("preview")
+    match status.preview.clone() {
+        .Some(preview) => {
+            w.begin_object()
+            w.key("pr")
+            w.u64(preview.pr)
+            w.key("version")
+            w.str(preview.version.clone())
+            w.key("build_id")
+            w.str(preview.build_id.clone())
+            w.key("digest")
+            w.str(preview.digest.clone())
+            w.key("anchor")
+            match preview.anchor.clone() {
+                .Some(anchor) => w.str(anchor),
+                .None => w.null(),
+            }
+            w.key("expires")
+            w.u64(preview.expires)
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    w.key("last_result")
+    w.str(status.last_result.clone())
+    w.key("last_error")
+    w.str(status.last_error.clone())
+    w.end_object()
+}
+
+pub fn controller_status_text(status: ControllerStatus) -> str {
+    let w = std.json.Writer.new()
+    status_write_controller_status(mut w, status)
+    status_pretty_with_newline(w.finish())
+}
+
+/// Public snapshot bytes when private state is absent/unreadable, or unavailable JSON text.
+pub fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs } {
+    match read_public_status(root.clone()) {
+        .Some(status) => {
+            if json {
+                public_status_text(status)
+            } else {
+                render_public_status_text(status)
+            }
+        }
+        .None => {
+            if json {
+                "${PUBLIC_STATUS_UNAVAILABLE_JSON}\n".clone()
+            } else {
+                "status: unavailable (no readable public snapshot; it is refreshed on the next install, update or check)\n".clone()
+            }
+        }
+    }
+}
+
+fn update_outcome_human(outcome: str) -> str {
+    match outcome {
+        "up_to_date" => "up-to-date".clone(),
+        "available" => "available".clone(),
+        "failed" => "failed".clone(),
+        _ => outcome.clone(),
+    }
+}
+
+fn update_failure_human(failure: str) -> str {
+    match failure {
+        "unreachable" | "rejected" | "expired" | "invalid" => failure.clone(),
+        _ => failure.clone(),
+    }
+}
+
+pub fn render_public_status_text(status: PublicStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    let installed_version = match status.installed_version.clone() { .Some(v) => v, .None => "unknown".clone() }
+    let installed_build = match status.installed_build_id.clone() { .Some(v) => v, .None => "unknown".clone() }
+    b.push_str("runtime: ${installed_version} (${installed_build})\n")
+    let selection = if status.pinned { "pinned".clone() } else {
+        match status.selected_channel.clone() { .Some(v) => v, .None => "unknown".clone() }
+    }
+    b.push_str("selection: ${selection}\n")
+    let current = match status.current.clone() { .Some(v) => v, .None => "none".clone() }
+    b.push_str("current: ${current}\n")
+    let last_confirmed = match status.last_confirmed.clone() { .Some(v) => v, .None => "none".clone() }
+    b.push_str("last confirmed: ${last_confirmed}\n")
+    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none".clone() }
+    b.push_str("rollback: ${rollback}\n")
+    match status.pending.clone() {
+        .Some(p) => {
+            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host".clone() }
+            let running = if p.was_running { "true" } else { "false" }
+            b.push_str("pending: ${p.phase} candidate=${candidate} was_running=${running}\n")
+        }
+        .None => b.push_str("pending: none\n"),
+    }
+    match status.preview.clone() {
+        .Some(p) => b.push_str("preview: pr=${p.pr} version=${p.version} digest=${p.digest}\n"),
+        .None => b.push_str("preview: none\n"),
+    }
+    match status.update.clone() {
+        .Some(u) => {
+            b.push_str("last check: ${u.channel} ${update_outcome_human(u.outcome.clone())} (checked at ${u.checked_at})\n")
+            match u.available_version.clone() {
+                .Some(v) => b.push_str("available: ${v}\n"),
+                .None => {}
+            }
+            match u.failure.clone() {
+                .Some(f) => b.push_str("check failure: ${update_failure_human(f)}\n"),
+                .None => {}
+            }
+        }
+        .None => b.push_str("last check: none\n"),
+    }
+    b.push_str("quarantine: ${status.quarantined}\n")
+    b.push_str("controller: ${status.controller_version}\n")
+    b.push_str("source: public snapshot; run `sudo zerodeckctl status` for private detail\n")
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn render_controller_status_text(status: ControllerStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    let active = match status.active.clone() { .Some(v) => v, .None => "none".clone() }
+    b.push_str("active: ${active}\n")
+    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none".clone() }
+    b.push_str("rollback: ${rollback}\n")
+    if status.candidate_unknown {
+        b.push_str("candidate: unknown\n")
+    } else {
+        match status.candidate.clone() {
+            .Some(rel) => b.push_str("candidate: ${rel.version} (${rel.channel}) build=${rel.build_id} digest=${rel.digest} size=${rel.size}\n"),
+            .None => b.push_str("candidate: none\n"),
+        }
+    }
+    if status.quarantine.len() == 0u64 {
+        b.push_str("quarantine: none\n")
+    } else {
+        b.push_str("quarantine: ${status.quarantine.len()}\n")
+        for g in status.quarantine.clone() {
+            b.push_str("  ${g}\n")
+        }
+    }
+    match status.pending.clone() {
+        .Some(p) => {
+            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host".clone() }
+            let previous = match p.previous.clone() { .Some(v) => v, .None => "none".clone() }
+            let running = if p.was_running { "true" } else { "false" }
+            b.push_str("pending: ${p.phase} candidate=${candidate} previous=${previous} was_running=${running}\n")
+        }
+        .None => b.push_str("pending: none\n"),
+    }
+    if status.request_invalid {
+        b.push_str("request: invalid\n")
+    } else {
+        match status.request.clone() {
+            .Some(req) => b.push_str("request: ${req.kind} candidate=${req.generation}\n"),
+            .None => b.push_str("request: none\n"),
+        }
+    }
+    match status.preview.clone() {
+        .Some(p) => {
+            let anchor = match p.anchor.clone() { .Some(v) => v, .None => "none".clone() }
+            b.push_str("preview: pr=${p.pr} version=${p.version} digest=${p.digest} anchor=${anchor}\n")
+        }
+        .None => b.push_str("preview: none\n"),
+    }
+    b.push_str("last_result: ${status.last_result}\n")
+    b.push_str("last_error: ${status.last_error}\n")
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}

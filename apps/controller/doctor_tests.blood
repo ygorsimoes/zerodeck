@@ -1,0 +1,312 @@
+/// Tests for controller doctor checks: healthy installation plus digest, permission and missing
+/// active-reference failures.
+namespace controller
+
+fn dt_sha(fill: str) -> GenerationId {
+    let text = std.text.repeat(fill.clone(), 64u64)
+    let .Some(id) = parse_generation_id(text) else {
+        assert false
+        return GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+    }
+    id
+}
+
+fn dt_write_file(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn dt_fake_systemctl(dir: str) -> str needs { std.sys.Fs } {
+    let path = host.path_join(dir.clone(), "systemctl")
+    dt_write_file(path.clone(), "#!/bin/sh\nexit 0\n", 0o755u32)
+    path
+}
+
+fn dt_write_generation(root: str, id: GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+    let gen_dir = generation_dir(root.clone(), id)
+    let dirs = [
+        host.path_join(gen_dir.clone(), "bin"),
+        host.path_join(gen_dir.clone(), "frontend"),
+        host.path_join(gen_dir.clone(), "python/zerodeck_py_host"),
+    ]
+    for d in dirs {
+        match host_fs.create_dir_mode(d, 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+    }
+    dt_write_file(host.path_join(gen_dir.clone(), "release.json"), "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}", 0o644u32)
+    dt_write_file(host.path_join(gen_dir.clone(), "bin/zerodeckd"), "#!/bin/sh\n", 0o755u32)
+    dt_write_file(host.path_join(gen_dir.clone(), "frontend/index.js"), "console.log('ok')\n", 0o644u32)
+    dt_write_file(host.path_join(gen_dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
+}
+
+fn dt_write_integrity(root: str, id: GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+    let entries = Vec.new<DocIntegrityEntry>()
+    let dir = generation_dir(root.clone(), id.clone())
+    match doc_collect_tree(dir, "", mut entries) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("generation")
+    w.str(id.as_str())
+    w.key("version")
+    w.str(version)
+    w.key("build_id")
+    w.str(build_id)
+    w.key("entries")
+    w.begin_array()
+    for item in entries {
+        w.begin_object()
+        w.key("path")
+        w.str(item.path.clone())
+        w.key("kind")
+        w.str(if item.is_dir { "directory".clone() } else { "file".clone() })
+        w.key("size")
+        w.u64(item.size)
+        w.key("mode")
+        w.u64(item.mode.to_u64())
+        w.key("sha256")
+        match item.sha256 {
+            .Some(h) => w.str(h),
+            .None => w.null(),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    let text: str = match (try std.json.format_pretty(compact.clone())) {
+        .Ok(formatted) => "${formatted}\n".clone(),
+        .Err(_) => "${compact}\n".clone(),
+    }
+    dt_write_file(integrity_path(root.clone(), id), text, 0o600u32)
+}
+
+@derive(Eq)
+struct DtFixture {
+    root: str,
+    systemd_dir: str,
+    plugins_dir: str,
+    steam_home: str,
+    systemctl: str,
+    generation: GenerationId,
+}
+
+fn dt_seed(base: str, write_integrity: bool) -> DtFixture needs { std.sys.Fs } {
+    let root = host.path_join(base.clone(), "root")
+    let systemd_dir = host.path_join(base.clone(), "systemd")
+    let plugin_root = host.path_join(base.clone(), "homebrew")
+    let plugins_dir = host.path_join(plugin_root.clone(), "plugins")
+    let steam_home = host.path_join(base.clone(), "steam-home")
+    let steam_root = host.path_join(steam_home.clone(), ".steam/steam")
+    let dirs = [root.clone(), systemd_dir.clone(), plugins_dir.clone(), steam_root.clone()]
+    for d in dirs {
+        match host_fs.create_dir_mode(d, 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+    }
+    let gen = dt_sha("a".clone())
+    dt_write_generation(root.clone(), gen.clone(), "0.1.1".clone(), "b".clone())
+    dt_write_file(current_path(root.clone()), "${gen.as_str()}\n", 0o600u32)
+    if write_integrity {
+        dt_write_integrity(root.clone(), gen.clone(), "0.1.1".clone(), "b".clone())
+    }
+    let st = empty()
+    st.confirmed = .Some(ConfirmedGeneration {
+        generation: gen.clone(),
+        selection: .Unknown,
+        data_schema: 1u32,
+    })
+    let state_bytes = to_bytes(st)
+    let state_path_value = state_path(root.clone())
+    match host_fs.write_file_durable(state_path_value.clone(), state_bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    for unit in EXPECTED_UNITS {
+        dt_write_file(host.path_join(systemd_dir.clone(), unit), "[Unit]\n", 0o644u32)
+    }
+    dt_write_file(host.path_join(steam_root, ".cef-enable-remote-debugging"), "", 0o644u32)
+    let systemctl = dt_fake_systemctl(base)
+    DtFixture { root, systemd_dir, plugins_dir, steam_home, systemctl, generation: gen }
+}
+
+fn dt_options(f: DtFixture) -> DoctorOptions {
+    DoctorOptions {
+        root: f.root.clone(),
+        systemd_dir: f.systemd_dir.clone(),
+        plugins_dir: f.plugins_dir.clone(),
+        steam_home: f.steam_home.clone(),
+        systemctl: f.systemctl.clone(),
+    }
+}
+
+fn dt_status_of(report: DoctorReport, name: str) -> Option<Check> {
+    for c in report.checks {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+test "doctor healthy installation has no failures and reports every check" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-good")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let f = dt_seed(std.r#test.TempDir.path(td).clone(), true)
+        let report = run_doctor(dt_options(f.clone()))
+        assert report.is_healthy()
+        assert report.failures() == 0u64
+        let text = report.render()
+        assert std.text.contains(text.clone(), "doctor:")
+        assert std.text.contains(text.clone(), "ok   active generation: ${f.generation.as_str()}")
+        let active = match dt_status_of(report.clone(), "active generation".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert active.detail == f.generation.as_str()
+        let integrity = match dt_status_of(report.clone(), "generation integrity".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert integrity.status is .Ok
+        assert integrity.detail == "content matches authenticated inventory"
+        let files = match dt_status_of(report.clone(), "generation files".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert files.status is .Ok
+        let json = report.render_json()
+        assert std.text.contains(json.clone(), "\"healthy\": true")
+        assert std.text.contains(json.clone(), "\"checks\"")
+    }
+}
+
+test "doctor detects a tampered generation digest" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-digest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = dt_seed(base, true)
+        dt_write_file(host.path_join(generation_dir(f.root.clone(), f.generation.clone()), "frontend/index.js"), "tampered\n", 0o644u32)
+        let report = run_doctor(dt_options(f.clone()))
+        assert !report.is_healthy()
+        let integrity = match dt_status_of(report.clone(), "generation integrity".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert integrity.status is .Fail
+        assert integrity.code == .Some("integrity_mismatch".clone())
+        let json = report.render_json()
+        assert std.text.contains(json.clone(), "\"code\": \"integrity_mismatch\"")
+    }
+}
+
+test "doctor detects a non-executable generation binary permission" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-perm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = dt_seed(base, false)
+        dt_write_file(host.path_join(generation_dir(f.root.clone(), f.generation.clone()), "bin/zerodeckd"), "#!/bin/sh\n", 0o644u32)
+        let report = run_doctor(dt_options(f.clone()))
+        assert !report.is_healthy()
+        let files = match dt_status_of(report.clone(), "generation files".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert files.status is .Fail
+        assert std.text.contains(files.detail.clone(), "not executable: bin/zerodeckd")
+    }
+}
+
+test "doctor flags a missing active generation reference and absent marker" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = dt_seed(base.clone(), false)
+        let cur_path = current_path(f.root.clone())
+        let rm: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(cur_path)?) } catch { e => .Err(e) }
+        assert rm is .Ok(())
+        let marker = host.path_join(host.path_join(f.steam_home.clone(), ".steam/steam"), ".cef-enable-remote-debugging")
+        let rm2: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(marker)?) } catch { e => .Err(e) }
+        assert rm2 is .Ok(())
+        let report = run_doctor(dt_options(f.clone()))
+        assert !report.is_healthy()
+        let active = match dt_status_of(report.clone(), "active generation".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert active.status is .Fail
+        assert active.detail == "current reference is absent"
+        let env_check = match dt_status_of(report.clone(), "environment".clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert env_check.code == .Some("marker_absent".clone())
+    }
+}
+
+test "doctor CLI exit codes: healthy 0, failures 1, json flag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = dt_seed(base, true)
+        let args = Vec.new<str>()
+        args.push("--root")
+        args.push(f.root.clone())
+        args.push("--systemd-dir")
+        args.push(f.systemd_dir.clone())
+        args.push("--plugin-root")
+        args.push(host.path_join(f.root.clone(), "homebrew"))
+        args.push("--steam-home")
+        args.push(f.steam_home.clone())
+        args.push("--systemctl")
+        args.push(f.systemctl.clone())
+        args.push("doctor")
+        args.push("--json")
+        let ok = run_cli(args.view_of())
+        assert ok.exit_code == 0u8
+        assert std.text.contains(ok.stdout.clone(), "\"healthy\": true")
+        assert ok.stderr == ""
+
+        dt_write_file(host.path_join(generation_dir(f.root.clone(), f.generation.clone()), "frontend/index.js"), "tampered\n", 0o644u32)
+        let bad = run_cli(args.view_of())
+        assert bad.exit_code == 1u8
+        assert std.text.contains(bad.stdout.clone(), "\"healthy\": false")
+        assert std.text.contains(bad.stderr.clone(), "doctor found 1 failure(s)")
+    }
+}

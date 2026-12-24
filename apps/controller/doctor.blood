@@ -1,0 +1,997 @@
+/// Read-only diagnostics for a managed installation (`zerodeckctl doctor`).
+///
+/// Mirrors the offline checks in `crates/zerodeck-updater/src/doctor.rs`: update root,
+/// environment, active generation, generation files, generation integrity inventory, update
+/// state, pending/quarantine/confirmation, plugin store, root ownership, systemd units, plus
+/// monotonic trust and recovery-journal checks. Every check reports `ok`, `warn` or `fail`; only
+/// `fail` makes the command exit non-zero. Nothing here writes to disk or restarts a service.
+namespace controller
+
+pub const EXPECTED_UNITS: [str; 6] = [
+    "zerodeck.service",
+    "zerodeck-apply.service",
+    "zerodeck-admin.service",
+    "zerodeck-recovery.service",
+    "zerodeck-check.service",
+    "zerodeck-check.timer",
+]
+
+@derive(Copy, Eq)
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+pub fn CheckStatus.label(status: CheckStatus) -> str {
+    match status {
+        .Ok => "ok  ",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+pub fn CheckStatus.as_str(status: CheckStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+@derive(Eq)
+pub struct Check {
+    pub name: str,
+    pub status: CheckStatus,
+    pub detail: str,
+    pub code: Option<str>,
+}
+
+pub fn check_new(name: str, status: CheckStatus, detail: str) -> Check {
+    Check { name: name.clone(), status, detail: detail.clone(), code: .None }
+}
+
+pub fn check_with_code(check: Check, code: str) -> Check {
+    Check {
+        name: check.name.clone(),
+        status: check.status,
+        detail: check.detail.clone(),
+        code: .Some(code.clone()),
+    }
+}
+
+@derive(Eq)
+pub struct DoctorOptions {
+    pub root: str,
+    pub systemd_dir: str,
+    pub plugins_dir: str,
+    pub steam_home: str,
+    pub systemctl: str,
+}
+
+@derive(Eq)
+pub struct DoctorReport {
+    pub checks: Vec<Check>,
+}
+
+pub fn DoctorReport.failures(report: DoctorReport) -> u64 {
+    let n = 0u64
+    for c in report.checks {
+        if c.status is .Fail {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn DoctorReport.warnings(report: DoctorReport) -> u64 {
+    let n = 0u64
+    for c in report.checks {
+        if c.status is .Warn {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn DoctorReport.is_healthy(report: DoctorReport) -> bool {
+    report.failures() == 0u64
+}
+
+pub fn DoctorReport.render(report: DoctorReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in report.checks {
+        b.push_str("${c.status.label()} ${c.name}: ${c.detail}\n")
+    }
+    let ok = report.checks.len() - report.failures() - report.warnings()
+    b.push_str("doctor: ${ok} ok, ${report.warnings()} warn, ${report.failures()} fail\n")
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn doc_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opts)
+}
+
+/// Pretty JSON matching the Rust `render_json` shape (`healthy` + `checks`).
+pub fn DoctorReport.render_json(report: DoctorReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("checks")
+    w.begin_array()
+    for c in report.checks.clone() {
+        w.begin_object()
+        match c.code.clone() {
+            .Some(code) => {
+                w.key("code")
+                w.str(code)
+            }
+            .None => {}
+        }
+        w.key("detail")
+        w.str(c.detail.clone())
+        w.key("name")
+        w.str(c.name.clone())
+        w.key("status")
+        w.str(c.status.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("healthy")
+    w.bool(report.is_healthy())
+    w.end_object()
+    let compact = w.finish()
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(v) => v,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn doc_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+fn doc_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match doc_lstat_opt(path) {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+fn doc_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    match doc_lstat_opt(path) {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+}
+
+fn doc_check_update_root(root: str) -> Check needs { std.sys.Fs } {
+    if doc_dir_exists(root.clone()) {
+        check_new("update root", .Ok, root.clone())
+    } else {
+        check_new("update root", .Fail, "${root} is not a directory")
+    }
+}
+
+fn doc_read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match read_optional_bytes(path, 64u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .None,
+        .Err(_) => return .None,
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+fn doc_parse_os_release(text: str) -> Option<(str, Option<str>, Option<str>)> {
+    let id: Option<str> = .None
+    let version_id: Option<str> = .None
+    let build_id: Option<str> = .None
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let eq = std.bytes.find_byte(line, 0u64, line.len(), 61u8)
+        if eq >= line.len() {
+            continue
+        }
+        let key = line[0u64..eq].trim()
+        let value = line[eq + 1u64..line.len()].trim().clone()
+        if value.len() >= 2u64 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) {
+            value = value[1u64..value.len() - 1u64].clone()
+        }
+        match key {
+            "ID" => id = .Some(value.clone()),
+            "VERSION_ID" => version_id = .Some(value.clone()),
+            "BUILD_ID" => build_id = .Some(value.clone()),
+            _ => {}
+        }
+    }
+    let .Some(id_value) = id else { return .None }
+    .Some((id_value, version_id, build_id))
+}
+
+fn doc_env_summary(
+    os_id: Option<str>,
+    os_version: Option<str>,
+    os_build: Option<str>,
+    client_channel: Option<str>,
+    client_running: bool,
+    marker: str,
+) -> str {
+    let os = match os_id.clone() {
+        .Some(id) => {
+            let name = if id == "steamos" { "SteamOS".clone() } else { id.clone() }
+            match (os_version.clone(), os_build.clone()) {
+                (.Some(ver), .Some(build)) => "${name} ${ver} (${build})"
+                (.Some(ver), .None) => "${name} ${ver}"
+                (.None, .Some(build)) => "${name} build ${build}"
+                (.None, .None) => name
+            }
+        }
+        .None => "system unknown".clone(),
+    }
+    let client = match (client_channel.clone(), client_running) {
+        (.Some(ch), true) => "Steam client ${ch} (running)"
+        (.Some(ch), false) => "Steam client ${ch} (not running)"
+        (.None, true) => "Steam client (channel unknown, running)"
+        (.None, false) => "Steam client not detected"
+    }
+    let debugger = match marker {
+        "present" => "CEF debugging enabled"
+        "absent" => "CEF debugging not enabled"
+        "invalid" => "CEF marker is not a regular file"
+        _ => "CEF debugging unknown"
+    }
+    "${os}; ${client}; ${debugger}"
+}
+
+fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
+    let os: Option<(str, Option<str>, Option<str>)> = match doc_read_text_file("/etc/os-release") {
+        .Some(t) => doc_parse_os_release(t),
+        .None => match doc_read_text_file("/usr/lib/os-release") {
+            .Some(t) => doc_parse_os_release(t),
+            .None => .None,
+        },
+    }
+    let os_id: Option<str> = .None
+    let os_version: Option<str> = .None
+    let os_build: Option<str> = .None
+    match os {
+        .Some(parsed) => {
+            let (i, v, b) = parsed
+            os_id = .Some(i)
+            os_version = v
+            os_build = b
+        }
+        .None => {}
+    }
+    let roots = Vec.with_capacity<str>(3u64)
+    roots.push(std.path.join_in(.Posix, home.clone(), ".steam/steam"))
+    roots.push(std.path.join_in(.Posix, home.clone(), ".local/share/Steam"))
+    roots.push(std.path.join_in(.Posix, home.clone(), ".var/app/com.valvesoftware.Steam/.local/share/Steam"))
+    let root_exists = false
+    let marker_state = "unknown".clone()
+    let marker_found = false
+    for raw_root in roots {
+        let root = host.trim_trailing_slashes(raw_root.clone())
+        if !doc_dir_exists(root.clone()) {
+            continue
+        }
+        root_exists = true
+        let marker_path = std.path.join_in(.Posix, root, ".cef-enable-remote-debugging")
+        let observed: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(marker_path.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match move observed {
+            .Ok(st) => {
+                if st.kind is .File {
+                    marker_state = "present".clone()
+                    marker_found = true
+                    break
+                } else {
+                    marker_state = "invalid".clone()
+                    marker_found = true
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind is .NotFound {
+                } else {
+                    marker_state = "invalid".clone()
+                    marker_found = true
+                    break
+                }
+            }
+        }
+    }
+    if root_exists && !marker_found {
+        marker_state = "absent".clone()
+    }
+    let client_channel: Option<str> = .None
+    let client_running = false
+    let summary = doc_env_summary(os_id.clone(), os_version.clone(), os_build.clone(), client_channel.clone(), client_running, marker_state.clone())
+    let steamos = match os_id { .Some(id) => id == "steamos", .None => false }
+    let marker_absent = marker_state == "absent"
+    let marker_invalid = marker_state == "invalid"
+    let status: CheckStatus = if steamos && !marker_absent && !marker_invalid { .Ok } else { .Warn }
+    let detail = summary
+    if marker_absent {
+        detail = "${detail} · next: enable Steam CEF debugging (installer opt-in or Steam developer settings) and restart Steam"
+    }
+    if marker_invalid {
+        detail = "${detail} · next: the marker path exists but is not a regular file; inspect it before enabling CEF debugging"
+    }
+    let check = check_new("environment", status, detail)
+    if marker_absent {
+        check_with_code(check, "marker_absent")
+    } else if marker_invalid {
+        check_with_code(check, "marker_invalid")
+    } else {
+        check
+    }
+}
+
+fn doc_check_generation_files(root: str, generation: GenerationId) -> Check needs { std.sys.Fs } {
+    let dir = generation_dir(root, generation.clone())
+    let required = [
+        "release.json",
+        "bin/zerodeckd",
+        "frontend/index.js",
+        "python/zerodeck_py_host/__init__.py",
+    ]
+    let missing = Vec.new<str>()
+    for rel in required {
+        if !doc_file_exists(std.path.join_in(.Posix, dir.clone(), rel)) {
+            missing.push(rel.clone())
+        }
+    }
+    let not_exec = Vec.new<str>()
+    let daemon = std.path.join_in(.Posix, dir.clone(), "bin/zerodeckd")
+    match doc_lstat_opt(daemon) {
+        .Some(st) => {
+            if (st.mode.to_u32() & 0o111u32) == 0u32 {
+                not_exec.push("bin/zerodeckd".clone())
+            }
+        }
+        .None => {}
+    }
+    if missing.len() == 0u64 && not_exec.len() == 0u64 {
+        check_new("generation files", .Ok, "4 entries present")
+    } else {
+        let problems = Vec.new<str>()
+        if missing.len() > 0u64 {
+            let list = vec_join(missing, ", ")
+            problems.push("missing: ${list}")
+        }
+        if not_exec.len() > 0u64 {
+            let list = vec_join(not_exec, ", ")
+            problems.push("not executable: ${list}")
+        }
+        check_new("generation files", .Fail, "${vec_join(problems, "; ")} under ${dir}")
+    }
+}
+
+fn vec_join(items: Vec<str>, sep: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_str(sep.clone())
+        }
+        b.push_str(items[i].clone())
+        i = i + 1u64
+    }
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+@derive(Eq)
+struct DocIntegrityEntry {
+    path: str,
+    is_dir: bool,
+    size: u64,
+    mode: u32,
+    sha256: Option<str>,
+}
+
+@derive(Eq)
+struct DocIntegrity {
+    generation: str,
+    version: str,
+    build_id: str,
+    entries: Vec<DocIntegrityEntry>,
+}
+
+fn doc_parse_integrity(bytes: [u8]) -> Result<DocIntegrity, str> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid inventory JSON")
+    }
+    if !value.is_object() {
+        return .Err("inventory is not an object")
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => return .Err("inventory schema is not an integer") },
+        .None => return .Err("inventory schema is missing"),
+    }
+    if schema != 1u64 {
+        return .Err("inventory schema is not 1")
+    }
+    let generation = match status_parse_opt_str_value(value.clone(), "generation") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("inventory generation is missing"),
+        .Err(_) => return .Err("inventory generation is invalid"),
+    }
+    let version = match status_parse_opt_str_value(value.clone(), "version") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("inventory version is missing"),
+        .Err(_) => return .Err("inventory version is invalid"),
+    }
+    let build_id = match status_parse_opt_str_value(value.clone(), "build_id") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("inventory build_id is missing"),
+        .Err(_) => return .Err("inventory build_id is invalid"),
+    }
+    let .Some(entries_v) = value.get_view("entries") else { return .Err("inventory entries are missing") }
+    if !entries_v.is_array() {
+        return .Err("inventory entries are not an array")
+    }
+    let entries = Vec.with_capacity<DocIntegrityEntry>(entries_v.len())
+    let i = 0u64
+    while i < entries_v.len() {
+        let .Some(item) = entries_v.at_view(i) else { return .Err("inventory entry is missing") }
+        if !item.is_object() {
+            return .Err("inventory entry is not an object")
+        }
+        let path = match status_parse_opt_str_value(item.clone(), "path") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return .Err("inventory entry path is missing"),
+            .Err(_) => return .Err("inventory entry path is invalid"),
+        }
+        let kind = match status_parse_opt_str_value(item.clone(), "kind") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => return .Err("inventory entry kind is missing"),
+            .Err(_) => return .Err("inventory entry kind is invalid"),
+        }
+        let is_dir = if kind == "directory" { true } else if kind == "file" { false } else { return .Err("inventory entry kind is invalid") }
+        let size = match item.get_view("size") {
+            .Some(v) => match v.as_u64() { .Some(n) => n, .None => return .Err("inventory entry size is invalid") },
+            .None => return .Err("inventory entry size is missing"),
+        }
+        let mode = match item.get_view("mode") {
+            .None => 0u32,
+            .Some(v) => {
+                if v.is_null() {
+                    0u32
+                } else {
+                    match v.as_u64() {
+                        .Some(n) => n.to_u32(),
+                        .None => return .Err("inventory entry mode is invalid"),
+                    }
+                }
+            }
+        }
+        let sha = match status_parse_opt_str_value(item.clone(), "sha256") {
+            .Ok(v) => v,
+            .Err(_) => return .Err("inventory entry sha256 is invalid"),
+        }
+        entries.push(DocIntegrityEntry { path, is_dir, size, mode, sha256: sha })
+        i = i + 1u64
+    }
+    .Ok(DocIntegrity { generation, version, build_id, entries })
+}
+
+fn doc_collect_tree(tree: str, relative: str, mut out: Vec<DocIntegrityEntry>) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = if relative.len() == 0u64 { tree.clone() } else { std.path.join_in(.Posix, tree.clone(), relative.clone()) }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => return .Err("cannot read directory: ${e.kind}")
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let child_rel = if relative.len() == 0u64 { name.clone() } else { "${relative}/${name}" }
+        let child_path = std.path.join_in(.Posix, tree.clone(), child_rel.clone())
+        let .Some(st) = doc_lstat_opt(child_path.clone()) else {
+            return .Err("cannot inspect `${child_rel}`")
+        }
+        if st.kind is .Symlink {
+            return .Err("generation contains symlink `${child_rel}`")
+        }
+        if st.kind is .Dir {
+            out.push(DocIntegrityEntry { path: child_rel.clone(), is_dir: true, size: 0u64, mode: 0u32, sha256: .None })
+            doc_collect_tree(tree.clone(), child_rel, mut out)?
+        } else if st.kind is .File {
+            let raw: Result<std.bytes.Bytes, str> = try {
+                let b = std.sys.Fs.read_regular_bounded_nofollow(child_path.clone(), 512u64 * 1024u64 * 1024u64)?
+                Result.Ok(b)
+            } catch {
+                e => Result.Err("cannot hash `${child_rel}`: ${e.kind}")
+            }
+            let bytes = match move raw {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(msg),
+            }
+            let digest = hash.sha256_hex(bytes.view_of())
+            out.push(DocIntegrityEntry {
+                path: child_rel.clone(),
+                is_dir: false,
+                size: st.len,
+                mode: st.mode.to_u32() & 0o777u32,
+                sha256: .Some(digest),
+            })
+        } else {
+            return .Err("generation contains special file `${child_rel}`")
+        }
+    }
+    .Ok(())
+}
+
+fn doc_check_generation_integrity(root: str, generation: GenerationId) -> Check needs { std.sys.Fs } {
+    let path = integrity_path(root.clone(), generation.clone())
+    let bytes = match read_optional_bytes(path.clone(), 32u64 * 1024u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => {
+            return check_with_code(
+                check_new(
+                    "generation integrity",
+                    .Warn,
+                    "legacy generation has no authenticated integrity inventory; content is not proven",
+                ),
+                "integrity_unverified",
+            )
+        }
+        .Err(err) => {
+            return check_with_code(
+                check_new("generation integrity", .Fail, StoreError.message(err)),
+                "integrity_mismatch",
+            )
+        }
+    }
+    let doc = match doc_parse_integrity(bytes.view_of()) {
+        .Ok(value) => value,
+        .Err(detail) => {
+            return check_with_code(
+                check_new("generation integrity", .Fail, "invalid inventory: ${detail}"),
+                "integrity_mismatch",
+            )
+        }
+    }
+    if doc.generation != generation.as_str() {
+        return check_with_code(
+            check_new("generation integrity", .Fail, "inventory schema or generation binding is invalid"),
+            "integrity_mismatch",
+        )
+    }
+    match read_generation_release(root.clone(), generation.clone()) {
+        .Some(info) => {
+            if doc.version != info.version || doc.build_id != info.build_id {
+                return check_with_code(
+                    check_new("generation integrity", .Fail, "inventory identity differs from release.json"),
+                    "integrity_mismatch",
+                )
+            }
+        }
+        .None => {}
+    }
+    let actual = Vec.new<DocIntegrityEntry>()
+    let dir = generation_dir(root.clone(), generation.clone())
+    match doc_collect_tree(dir.clone(), "", mut actual) {
+        .Ok(()) => {}
+        .Err(detail) => {
+            return check_with_code(
+                check_new("generation integrity", .Fail, detail),
+                "integrity_mismatch",
+            )
+        }
+    }
+    if actual.len() != doc.entries.len() {
+        return check_with_code(
+            check_new(
+                "generation integrity",
+                .Fail,
+                "entry count differs: expected ${doc.entries.len()}, found ${actual.len()}",
+            ),
+            "integrity_mismatch",
+        )
+    }
+    let i = 0u64
+    while i < doc.entries.len() {
+        let expected = doc.entries[i]
+        let found = actual[i]
+        if expected.path != found.path || expected.is_dir != found.is_dir {
+            return check_with_code(
+                check_new("generation integrity", .Fail, "entry mismatch at `${expected.path}`"),
+                "integrity_mismatch",
+            )
+        }
+        if expected.is_dir != found.is_dir {
+            return check_with_code(
+                check_new("generation integrity", .Fail, "entry kind mismatch at `${expected.path}`"),
+                "integrity_mismatch",
+            )
+        }
+        if expected.size != found.size {
+            return check_with_code(
+                check_new("generation integrity", .Fail, "content or permissions changed for `${expected.path}`"),
+                "integrity_mismatch",
+            )
+        }
+        if !expected.is_dir {
+            if expected.mode != found.mode || expected.sha256 != found.sha256 {
+                return check_with_code(
+                    check_new("generation integrity", .Fail, "content or permissions changed for `${expected.path}`"),
+                    "integrity_mismatch",
+                )
+            }
+        }
+        i = i + 1u64
+    }
+    check_new("generation integrity", .Ok, "content matches authenticated inventory")
+}
+
+fn doc_check_public_sidecar(root: str, mut checks: Vec<Check>) needs { std.sys.Fs } {
+    let path = public_status_path(root)
+    match doc_lstat_opt(path) {
+        .Some(st) => {
+            if (st.mode.to_u32() & 0o004u32) == 0u32 {
+                checks.push(check_new(
+                    "public status",
+                    .Warn,
+                    "the public status snapshot is not readable by other users",
+                ))
+            }
+        }
+        .None => {}
+    }
+}
+
+fn doc_check_confirmation(active: GenerationId, confirmed: Option<GenerationId>, pending: bool) -> Check {
+    match confirmed {
+        .Some(c) => {
+            if c == active {
+                check_new("generation confirmation", .Ok, "current is the last confirmed generation")
+            } else if pending {
+                check_new("generation confirmation", .Warn, "an activation is in progress")
+            } else {
+                check_new(
+                    "generation confirmation",
+                    .Warn,
+                    "current ${active.as_str()} is not the last confirmed generation ${c.as_str()}",
+                )
+            }
+        }
+        .None => check_new("generation confirmation", .Warn, "no confirmed generation is recorded"),
+    }
+}
+
+fn doc_checks_from_public(root: str, active: Option<GenerationId>, public: PublicStatus) -> Vec<Check> needs { std.sys.Fs } {
+    let checks = Vec.new<Check>()
+    checks.push(check_new(
+        "update state",
+        .Warn,
+        "private state is not readable; reporting the public snapshot (run with sudo for full detail)",
+    ))
+    doc_check_public_sidecar(root, mut checks)
+    match public.pending.clone() {
+        .Some(p) => {
+            let candidate = match p.candidate.clone() { .Some(c) => c, .None => "host".clone() }
+            checks.push(check_new("pending transaction", .Warn, "candidate ${candidate} (${p.phase})"))
+        }
+        .None => checks.push(check_new("pending transaction", .Ok, "none")),
+    }
+    if public.quarantined == 0u64 {
+        checks.push(check_new("quarantine", .Ok, "none"))
+    } else {
+        checks.push(check_new("quarantine", .Warn, "${public.quarantined} generation(s) need review"))
+    }
+    match active {
+        .Some(act) => {
+            let confirmed: Option<GenerationId> = match public.last_confirmed.clone() {
+                .Some(raw) => parse_generation_id(raw),
+                .None => .None,
+            }
+            checks.push(doc_check_confirmation(act, confirmed, public.pending.is_some()))
+        }
+        .None => {}
+    }
+    checks
+}
+
+fn doc_check_update_state(root: str, active: Option<GenerationId>) -> Vec<Check> needs { std.sys.Fs } {
+    let read = read_state(root.clone())
+    let state: UpdateState = match read {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => empty(),
+        .Err(err) => {
+            match read_public_status(root.clone()) {
+                .Some(public) => return doc_checks_from_public(root.clone(), active, public),
+                .None => {
+                    if err.code() == "io" {
+                        let checks = Vec.new<Check>()
+                        checks.push(check_new(
+                            "update state",
+                            .Warn,
+                            "private state is not readable and no public snapshot exists; run with sudo for full detail",
+                        ))
+                        return checks
+                    }
+                    let checks = Vec.new<Check>()
+                    checks.push(check_new("update state", .Fail, StoreError.message(err)))
+                    return checks
+                }
+            }
+        }
+    }
+    let checks = Vec.new<Check>()
+    match state.pending.clone() {
+        .Some(p) => {
+            let candidate = match p.runtime_candidate() {
+                .Some(g) => g.as_str(),
+                .None => "host".clone(),
+            }
+            checks.push(check_new(
+                "pending transaction",
+                .Warn,
+                "candidate ${candidate} (${p.phase.debug_name()})",
+            ))
+        }
+        .None => checks.push(check_new("pending transaction", .Ok, "none")),
+    }
+    if state.quarantined.len() == 0u64 {
+        checks.push(check_new("quarantine", .Ok, "none"))
+    } else {
+        checks.push(check_new(
+            "quarantine",
+            .Warn,
+            "${state.quarantined.len()} generation(s) need review",
+        ))
+    }
+    match state.last_error.clone() {
+        .Some(err) => checks.push(check_new("last update error", .Warn, err.clone())),
+        .None => {}
+    }
+    match active {
+        .Some(act) => {
+            let confirmed: Option<GenerationId> = match state.confirmed.clone() {
+                .Some(c) => .Some(c.generation),
+                .None => .None,
+            }
+            checks.push(doc_check_confirmation(act, confirmed, state.pending.is_some()))
+        }
+        .None => {}
+    }
+    checks
+}
+
+fn doc_check_plugin_leftovers(plugins_dir: str) -> Check needs { std.sys.Fs } {
+    if !doc_dir_exists(plugins_dir.clone()) {
+        return check_new("plugin store", .Warn, "${plugins_dir} does not exist")
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(plugins_dir.clone())?)
+    } catch {
+        e => .Err(e)
+    }
+    let entries = match listed {
+        .Ok(list) => list,
+        .Err(_) => return check_new("plugin store", .Warn, "${plugins_dir} is unreadable"),
+    }
+    let replacements = 0u64
+    let staging = 0u64
+    let downloads = 0u64
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with(".") {
+            continue
+        }
+        let hidden = name[1u64..name.len()].clone()
+        if std.text.contains(hidden.clone(), ".previous-") {
+            replacements = replacements + 1u64
+        } else if std.text.ends_with(hidden.clone(), ".extract-staging") {
+            staging = staging + 1u64
+        } else if std.text.starts_with(hidden.clone(), "download-") && std.text.ends_with(hidden.clone(), ".zip") {
+            downloads = downloads + 1u64
+        }
+    }
+    let leftovers = replacements + staging + downloads
+    if leftovers == 0u64 {
+        check_new("plugin store", .Ok, plugins_dir.clone())
+    } else {
+        check_new(
+            "plugin store",
+            .Warn,
+            "interrupted replacements: ${replacements}; staging trees: ${staging}; abandoned downloads: ${downloads} (the daemon removes them on its next start)",
+        )
+    }
+}
+
+fn doc_check_tree_modes(dir: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let path = if relative.len() == 0u64 { dir.clone() } else { std.path.join_in(.Posix, dir.clone(), relative.clone()) }
+    let .Some(st) = doc_lstat_opt(path.clone()) else {
+        return .Some(relative.clone())
+    }
+    if st.kind is .Symlink {
+        return .Some("symlink at `${relative}`".clone())
+    }
+    let meta = storage.entry_meta_from_stat(0u32, st)
+    match storage.check_entry(meta) {
+        .Some(kind) => return .Some(storage.ownership_violation_message(path.clone(), kind)),
+        .None => {}
+    }
+    if st.kind is .Dir {
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.list(path.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        let entries = match listed {
+            .Ok(list) => list,
+            .Err(_) => return .Some("unreadable directory `${relative}`".clone())
+        }
+        for entry in entries {
+            let child = if relative.len() == 0u64 { entry.name.clone() } else { "${relative}/${entry.name}" }
+            match doc_check_tree_modes(dir.clone(), child) {
+                .Some(bad) => return .Some(bad),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+fn doc_check_privileged_plugins(plugins_dir: str) -> Check needs { std.sys.Fs } {
+    if !doc_dir_exists(plugins_dir.clone()) {
+        return check_new("privileged plugins", .Ok, "plugin store is not present")
+    }
+    let euid = match std.os.current_euid() { .Some(v) => v, .None => 1000u32 }
+    if euid != 0u32 {
+        return check_new("privileged plugins", .Ok, "not running as root; ownership policy is not checked")
+    }
+    match doc_check_tree_modes(plugins_dir.clone(), "") {
+        .Some(bad) => check_new("privileged plugins", .Warn, "root plugins will be refused: ${bad}"),
+        .None => check_new("privileged plugins", .Ok, "the plugin tree is root-controlled"),
+    }
+}
+
+fn doc_check_systemd_units(dir: str) -> Check needs { std.sys.Fs } {
+    let missing = Vec.new<str>()
+    for unit in EXPECTED_UNITS {
+        if !doc_file_exists(std.path.join_in(.Posix, dir.clone(), unit)) {
+            missing.push(unit.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        check_new("systemd units", .Ok, "${EXPECTED_UNITS.len()} units")
+    } else {
+        check_new(
+            "systemd units",
+            .Warn,
+            "missing in ${dir}: ${vec_join(missing, ", ")}",
+        )
+    }
+}
+
+fn doc_check_trust(root: str) -> Check needs { std.sys.Fs } {
+    let path = trust_path(root)
+    if !doc_file_exists(path) {
+        return check_new("trust state", .Ok, "none recorded")
+    }
+    match read_trust(root) {
+        .Ok(state) => check_new("trust state", .Ok, "monotonic floor valid (${state.channel_sequences.len()} channel sequence(s))"),
+        .Err(err) => check_with_code(check_new("trust state", .Fail, StoreError.message(err)), "trust_invalid"),
+    }
+}
+
+fn doc_check_journal(root: str) -> Check needs { std.sys.Fs } {
+    match host_fs.read_journal(root.clone()) {
+        .Ok(.None) => check_new("recovery journal", .Ok, "none"),
+        .Ok(.Some(j)) => {
+            let marker = match host_fs.read_marker(root.clone()) {
+                .Ok(m) => m,
+                .Err(err) => return check_new("recovery journal", .Fail, host_fs.HostFsError.message(err)),
+            }
+            match journal.decide(journal.State { journal: j.clone(), marker }) {
+                .RestoreBackups => check_with_code(
+                    check_new("recovery journal", .Warn, "interrupted transaction ${j.id.text()} needs recovery"),
+                    "journal_active",
+                ),
+                .CleanupOnly => check_new("recovery journal", .Ok, "committed transaction cleanup pending"),
+                .Nothing => check_with_code(
+                    check_new("recovery journal", .Warn, "commit marker is non-canonical; refusing to mutate"),
+                    "journal_ambiguous",
+                ),
+            }
+        }
+        .Err(err) => check_new("recovery journal", .Fail, host_fs.HostFsError.message(err)),
+    }
+}
+
+fn doc_check_service(systemctl: str) -> Check needs { std.sys.Process } {
+    match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(true) => check_new("managed service", .Ok, "active"),
+        .Ok(false) => check_new("managed service", .Warn, "inactive"),
+        .Err(err) => check_new("managed service", .Warn, "unavailable: ${host_fs.HostFsError.message(err)}"),
+    }
+}
+
+/// Runs every read-only check and returns the report.
+pub fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let checks = Vec.new<Check>()
+    checks.push(doc_check_update_root(options.root.clone()))
+    checks.push(doc_check_environment(options.steam_home.clone()))
+
+    let active: Option<GenerationId> = .None
+    let active_path = current_path(options.root.clone())
+    if doc_file_exists(active_path.clone()) {
+        match read_current(options.root.clone()) {
+            .Some(g) => {
+                active = .Some(g.clone())
+                checks.push(check_new("active generation", .Ok, g.as_str()))
+            }
+            .None => {
+                checks.push(check_new("active generation", .Fail, "current reference is invalid"))
+            }
+        }
+    } else {
+        checks.push(check_new("active generation", .Fail, "current reference is absent"))
+    }
+    match active.clone() {
+        .Some(generation) => {
+            checks.push(doc_check_generation_files(options.root.clone(), generation.clone()))
+            checks.push(doc_check_generation_integrity(options.root.clone(), generation.clone()))
+        }
+        .None => {}
+    }
+    for check in doc_check_update_state(options.root.clone(), active.clone()) {
+        checks.push(check.clone())
+    }
+    checks.push(doc_check_plugin_leftovers(options.plugins_dir.clone()))
+    checks.push(doc_check_privileged_plugins(options.plugins_dir.clone()))
+    checks.push(doc_check_systemd_units(options.systemd_dir.clone()))
+    checks.push(doc_check_trust(options.root.clone()))
+    checks.push(doc_check_journal(options.root.clone()))
+    checks.push(doc_check_service(options.systemctl.clone()))
+    DoctorReport { checks }
+}

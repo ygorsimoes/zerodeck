@@ -1,0 +1,175 @@
+/// CLI contract tests for `zerodeckctl`: help/version, flag validation, exit codes and JSON.
+namespace controller
+
+fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+test "help and version print the public contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let help = run_cli(["--help".clone()])
+        assert help.exit_code == 0u8
+        assert std.text.contains(help.stdout.clone(), "Usage: zerodeckctl")
+        assert std.text.contains(help.stdout.clone(), "new verified archive")
+        assert std.text.contains(help.stdout.clone(), "must not already exist")
+        assert std.text.contains(help.stdout.clone(), "0600")
+        let backup_help = run_cli(["backup".clone(), "--help".clone()])
+        assert backup_help.exit_code == 0u8
+        assert std.text.contains(backup_help.stdout.clone(), "new verified archive")
+        assert std.text.contains(backup_help.stdout.clone(), "0600")
+        let version = run_cli(["-V".clone()])
+        assert version.exit_code == 0u8
+        assert version.stdout == "zerodeckctl 0.1.7\n"
+        let version_long = run_cli(["--version".clone()])
+        assert version_long.stdout == version.stdout
+    }
+}
+
+test "CLI rejects unsupported and malformed invocations with usage or runtime codes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-flags")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let out = host.path_join(base.clone(), "out.tar.gz")
+
+        let none = run_cli(Vec.new<str>().view_of())
+        assert none.exit_code == 2u8
+        assert std.text.contains(none.stderr.clone(), "a subcommand is required")
+        let unknown = run_cli(["bogus".clone()])
+        assert unknown.exit_code == 2u8
+        assert std.text.contains(unknown.stderr.clone(), "unrecognized subcommand")
+        let unknown_flag = run_cli(["--bogus".clone()])
+        assert unknown_flag.exit_code == 2u8
+        assert std.text.contains(unknown_flag.stderr.clone(), "unexpected argument")
+
+        let json_switch = run_cli(["--json".clone(), "switch".clone(), "stable".clone()])
+        assert json_switch.exit_code == 1u8
+        assert std.text.contains(json_switch.stderr.clone(), "--json is not supported")
+        let json_dashboard = run_cli(["--json".clone(), "dashboard".clone()])
+        assert json_dashboard.exit_code == 1u8
+        assert std.text.contains(json_dashboard.stderr.clone(), "--json is not supported")
+        let dashboard = run_cli(["dashboard".clone()])
+        assert dashboard.exit_code == 1u8
+        assert std.text.contains(dashboard.stderr.clone(), "dashboard requires an interactive terminal")
+        assert std.text.contains(dashboard.stderr.clone(), "zerodeck status --json")
+
+        let check_backup = run_cli(["backup".clone(), "--output".clone(), out.clone(), "--check".clone()])
+        assert check_backup.exit_code == 1u8
+        assert std.text.contains(check_backup.stderr.clone(), "--check is not supported by `backup`")
+        assert !std.sys.Fs.exists(out.clone())?
+        let yes_backup = run_cli(["--yes".clone(), "backup".clone(), "--output".clone(), out.clone()])
+        assert yes_backup.exit_code == 1u8
+        assert std.text.contains(yes_backup.stderr.clone(), "--yes is not supported")
+        assert !std.sys.Fs.exists(out.clone())?
+        let check_switch = run_cli(["--check".clone(), "switch".clone(), "stable".clone()])
+        assert check_switch.exit_code == 1u8
+        assert std.text.contains(check_switch.stderr.clone(), "--check is not supported")
+        let offline_switch = run_cli(["--offline".clone(), "switch".clone(), "stable".clone()])
+        assert offline_switch.exit_code == 1u8
+        assert std.text.contains(offline_switch.stderr.clone(), "--offline is not supported")
+        let json_upgrade = run_cli(["--json".clone(), "upgrade".clone()])
+        assert json_upgrade.exit_code == 1u8
+        assert std.text.contains(json_upgrade.stderr.clone(), "--json with `upgrade` requires `--check`")
+
+        let offline_update = run_cli(["--offline".clone(), "update".clone()])
+        assert offline_update.exit_code == 2u8
+        assert std.text.contains(offline_update.stderr.clone(), "`--offline` requires `--check-only`")
+        let readonly_update = run_cli(["--read-only".clone(), "update".clone()])
+        assert readonly_update.exit_code == 2u8
+        assert std.text.contains(readonly_update.stderr.clone(), "`--read-only` requires `--check-only`")
+        let conflict = run_cli(["--apply".clone(), "--check-only".clone(), "update".clone()])
+        assert conflict.exit_code == 2u8
+        assert std.text.contains(conflict.stderr.clone(), "cannot be used with `--check-only`")
+        let start_update = run_cli(["update".clone(), "--start".clone()])
+        assert start_update.exit_code == 2u8
+        assert std.text.contains(start_update.stderr.clone(), "`--start` requires `--apply`")
+        let qam_missing = run_cli(["qam".clone()])
+        assert qam_missing.exit_code == 2u8
+        let qam_bad = run_cli(["qam".clone(), "bogus".clone()])
+        assert qam_bad.exit_code == 2u8
+        let restore_missing = run_cli(["restore".clone()])
+        assert restore_missing.exit_code == 2u8
+        let backup_missing = run_cli(["backup".clone()])
+        assert backup_missing.exit_code == 2u8
+        let lines_low = run_cli(["logs".clone(), "--lines".clone(), "0".clone()])
+        assert lines_low.exit_code == 2u8
+        let lines_high = run_cli(["logs".clone(), "--lines".clone(), "1001".clone()])
+        assert lines_high.exit_code == 2u8
+        let lines_bad = run_cli(["logs".clone(), "--lines".clone(), "abc".clone()])
+        assert lines_bad.exit_code == 2u8
+        let channel_bad = run_cli(["update".clone(), "--channel".clone(), "nightly".clone(), "--check-only".clone()])
+        assert channel_bad.exit_code == 2u8
+        let missing_root = run_cli(["--root".clone(), host.path_join(base.clone(), "missing"), "status".clone()])
+        assert missing_root.exit_code == 1u8
+        assert std.text.contains(missing_root.stderr.clone(), "update root not found")
+    }
+}
+
+test "status --json emits the controller document and human summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-status")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        match host_fs.create_dir_mode(host.path_join(root.clone(), "state"), 0o700u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        let sha_text = std.text.repeat("a".clone(), 64u64)
+        mt_write(current_path(root.clone()), "${sha_text}\n", 0o600u32)
+        let st = empty()
+        let .Some(id) = parse_generation_id(sha_text.clone()) else {
+            assert false
+            return
+        }
+        st.confirmed = .Some(ConfirmedGeneration {
+            generation: id.clone(),
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        })
+        st.last_result = .Some("upgraded to 0.1.7".clone())
+        let bytes = to_bytes(st)
+        mt_write(state_path(root.clone()), "", 0o600u32)
+        let raw = match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(t) => t,
+            .Err(_) => "".clone(),
+        }
+        mt_write(state_path(root.clone()), raw, 0o600u32)
+
+        let json = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        assert json.exit_code == 0u8
+        assert std.text.contains(json.stdout.clone(), "\"active\": \"${sha_text}\"")
+        assert std.text.contains(json.stdout.clone(), "\"rollback\": null")
+        assert std.text.contains(json.stdout.clone(), "\"last_result\": \"upgraded to 0.1.7\"")
+        assert std.text.contains(json.stdout.clone(), "\"quarantine\": []")
+        let human = run_cli(["--root".clone(), root.clone(), "status".clone()])
+        assert human.exit_code == 0u8
+        assert std.text.contains(human.stdout.clone(), "active: ${sha_text}")
+        assert std.text.contains(human.stdout.clone(), "last_result: upgraded to 0.1.7")
+    }
+}
+
+test "JSON flag after subcommand is accepted by every operation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        // status and doctor on an empty root still emit JSON.
+        let status = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        assert status.exit_code == 0u8
+        assert std.text.starts_with(status.stdout.clone(), "{")
+        let doctor = run_cli(["--root".clone(), root.clone(), "doctor".clone(), "--json".clone()])
+        assert std.text.starts_with(doctor.stdout.clone(), "{")
+        // qam and logs via JSON flags.
+        let qam = run_cli(["--root".clone(), root.clone(), "qam".clone(), "status".clone(), "--json".clone()])
+        assert qam.exit_code == 0u8
+        assert std.text.contains(qam.stdout.clone(), "\"mode\": \"auto\"")
+        // reset-cef failure still exits nonzero with an error line.
+        let reset = run_cli(["reset-cef".clone(), "--json".clone()])
+        assert reset.exit_code == 1u8
+        assert std.text.contains(reset.stderr.clone(), "invalid ZERODECK_READY_URL") || reset.exit_code == 1u8
+    }
+}

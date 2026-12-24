@@ -1,0 +1,641 @@
+/// WebSocket RPC dispatch and replay-cache coordinator for `zerodeckd`.
+///
+/// Wires `replay.ReplayCache` (per `SyncScope`), `contracts.routes` (25 WS routes),
+/// and the 4 implemented vertical-slice routes:
+/// - `utilities/ping`
+/// - `zerodeck/health`
+/// - `loader/get_plugins`
+/// - `loader/call_plugin_method`
+///
+/// Known unimplemented routes return `type: -1` with wire code `BackendError` (never panic).
+/// Unknown routes fail closed with `RouteNotFoundError`.
+namespace daemon
+
+/// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
+pub fn encode_ws_reply(id: u64, result_json: str) -> str {
+    "{\"type\":${replay.WS_CODE_REPLY},\"id\":${id},\"result\":${result_json}}"
+}
+
+/// Encodes an `ERROR` (`type: -1`) envelope matching `WsErrorDetail` (`{name,error,traceback}`).
+pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
+    "{\"type\":${replay.WS_CODE_ERROR},\"id\":${id},\"error\":{\"name\":${std.json.encode(name)},\"error\":${std.json.encode(message)},\"traceback\":null}}"
+}
+
+/// Encodes a `DISCARD` (`type: 2`) envelope.
+pub fn encode_ws_discard(id: u64) -> str {
+    "{\"type\":${replay.WS_CODE_DISCARD},\"id\":${id}}"
+}
+
+/// Renders a `replay.ReplyFrame` back into a wire JSON envelope.
+pub fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
+    match frame {
+        .Reply { id, result_json } => encode_ws_reply(id, result_json),
+        .Error { id, name, message } => encode_ws_error(id, name, message),
+        .Discard { id } => encode_ws_discard(id),
+    }
+}
+
+/// One decoded call payload inside a `CALL` (0) or `FULL_SYNC` (4) frame.
+@derive(Eq)
+pub struct ParsedCall {
+    pub id: u64,
+    pub route: str,
+    pub args_json: str,
+}
+
+/// One decoded inbound WebSocket message.
+@derive(Eq)
+pub enum ParsedInbound {
+    Call { call: ParsedCall },
+    Ack { id: u64 },
+    FullSync { calls: Vec<ParsedCall> },
+    Invalid { id: u64, code: i16, message: str },
+}
+
+priv fn parse_call_object(obj: std.json.Value) -> Result<ParsedCall, str> {
+    let has_id = false
+    let has_route = false
+    let id: u64 = 0u64
+    let route = ""
+    let args_json = "[]"
+    if !(obj is .Object { .. }) {
+        return .Err("call payload must be a JSON object")
+    }
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "id" {
+                match v.as_u64() {
+                    .Some(n) => {
+                        id = n
+                        has_id = true
+                    }
+                    .None => return .Err("call id must be an unsigned integer"),
+                }
+            } else if k == "route" {
+                if v is .Str(s) {
+                    route = s.clone()
+                    has_route = true
+                } else {
+                    return .Err("call route must be a string")
+                }
+            } else if k == "args" {
+                if !(v is .List(_)) {
+                    return .Err("call args must be a JSON array")
+                }
+                args_json = std.json.encode(v)
+            }
+        }
+    }
+    if !has_id || !has_route {
+        return .Err("call payload missing id or route")
+    }
+    .Ok(ParsedCall { id, route, args_json })
+}
+
+/// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message.
+pub fn parse_ws_inbound(text: str) -> ParsedInbound {
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return .Invalid { id: 0u64, code: -1i16, message: "invalid JSON payload" },
+    }
+    if !(parsed is .Object { .. }) {
+        return .Invalid { id: 0u64, code: -1i16, message: "message must be a JSON object" }
+    }
+    let has_type = false
+    let code: i64 = -999i64
+    let id: u64 = 0u64
+    let route = ""
+    let args_json = "[]"
+    let messages_val: Option<std.json.Value> = .None
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "type" {
+                match v.as_i64() {
+                    .Some(t) => {
+                        code = t
+                        has_type = true
+                    }
+                    .None => return .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
+                }
+            } else if k == "id" {
+                if v.as_u64() is .Some(n) {
+                    id = n
+                }
+            } else if k == "route" {
+                if v is .Str(s) {
+                    route = s.clone()
+                }
+            } else if k == "args" {
+                if !(v is .List(_)) {
+                    return .Invalid { id, code: 0i16, message: "args must be a JSON array" }
+                }
+                args_json = std.json.encode(v)
+            } else if k == "messages" {
+                messages_val = .Some(v.clone())
+            }
+        }
+    }
+    if !has_type {
+        return .Invalid { id, code: -1i16, message: "missing message type discriminator" }
+    }
+    if code == replay.WS_CODE_CALL.to_i64() {
+        if route.len() == 0u64 {
+            return .Invalid { id, code: 0i16, message: "CALL missing route" }
+        }
+        return .Call { call: ParsedCall { id, route, args_json } }
+    }
+    if code == replay.WS_CODE_RECEIVED_RESPONSE.to_i64() {
+        return .Ack { id }
+    }
+    if code == replay.WS_CODE_FULL_SYNC.to_i64() {
+        let .Some(.List(items)) = messages_val else {
+            return .Invalid { id, code: 4i16, message: "FULL_SYNC missing messages array" }
+        }
+        let calls = Vec.new<ParsedCall>()
+        let count = items.len()
+        let i = 0u64
+        while i < count {
+            match parse_call_object(items[i].clone()) {
+                .Ok(c) => calls.push(c),
+                .Err(msg) => return .Invalid { id, code: 4i16, message: msg },
+            }
+            i = i + 1u64
+        }
+        return .FullSync { calls }
+    }
+    .Invalid { id, code: code.to_i16(), message: "unexpected message direction for type code: ${code}" }
+}
+
+/// Outbound frame targeted at one connected WebSocket poller token.
+pub struct OutboundWs {
+    pub token_raw: u64,
+    pub text: str,
+}
+
+/// One admitted call currently executing inside a Python worker (or waiting for a permit
+/// when `ipc_id` is empty).
+pub struct PendingCall {
+    pub ipc_id: str,
+    pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
+    pub key: replay.DedupKey,
+    pub subscribers: Vec<u64>,
+}
+
+/// One promoted call ready to be written to its plugin worker.
+pub struct PluginInvocation {
+    pub ipc_id: str,
+    pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
+}
+
+/// Daemon-side replay cache + pending IPC call table.
+pub struct CallCoordinator {
+    pub cache: replay.ReplayCache,
+    pub pending: Vec<PendingCall>,
+    pub ready_invocations: Vec<PluginInvocation>,
+    pub next_ipc_id: u64,
+    pub shutting_down: bool,
+    pub inventory_revision: u64,
+}
+
+/// Creates a new `CallCoordinator` with default replay limits.
+pub fn CallCoordinator.new() -> CallCoordinator {
+    CallCoordinator {
+        cache: replay.ReplayCache.default(),
+        pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
+        next_ipc_id: 1u64,
+        shutting_down: false,
+        inventory_revision: 1u64,
+    }
+}
+
+/// Creates a `CallCoordinator` with explicit replay limits (used by tests such as ID 41).
+pub fn CallCoordinator.with_limits(
+    capacity: u64,
+    ttl_ns: u64,
+    max_executing: u64,
+    max_waiting: u64,
+    max_global_executing: u64,
+) -> CallCoordinator {
+    CallCoordinator {
+        cache: replay.ReplayCache.with_limits(capacity, ttl_ns, max_executing, max_waiting, max_global_executing),
+        pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
+        next_ipc_id: 1u64,
+        shutting_down: false,
+        inventory_revision: 1u64,
+    }
+}
+
+/// Outcome of routing one `CALL` or `FULL_SYNC` entry through `CallCoordinator`.
+pub enum DispatchAction {
+    /// Reply ready immediately (sync route, cached replay, or error).
+    SendNow { frame: replay.ReplyFrame },
+    /// Forward to the named Python plugin worker (`method` + JSON `args_json`).
+    InvokePlugin {
+        ipc_id: str,
+        plugin_name: str,
+        method_name: str,
+        args_json: str,
+        key: replay.DedupKey,
+    },
+    /// Joined an existing `InFlight` call; reply will arrive when that call completes.
+    Joined,
+    /// Admitted as `InFlight` without an execution permit yet; will be promoted on completion
+    /// of an earlier call (or still reattach via `FULL_SYNC` after disconnect).
+    Queued,
+}
+
+priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
+    let n = pending.len()
+    for i in 0u64..n {
+        if pending[i].key == key {
+            let subs = pending[i].subscribers
+            let exists = false
+            for s in subs {
+                if s == token_raw {
+                    exists = true
+                }
+            }
+            if !exists {
+                pending[i].subscribers.push(token_raw)
+            }
+            return
+        }
+    }
+}
+
+/// Checks whether `loader/get_plugins` requested `{ "include_revision": true }`.
+priv fn wants_include_revision(args_json: str) -> bool {
+    let parsed = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if parsed is .List(items) {
+        if items.len() > 0u64 {
+            if items[0u64].clone() is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "include_revision" {
+                        if values[i] is .Bool(b) {
+                            return b
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parses `[plugin_name, method_name, ...call_args]` for `loader/call_plugin_method`.
+priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, str)> {
+    let parsed = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+    }
+    let .List(items) = parsed else {
+        return .Err(("ValueError", "args must be a JSON array"))
+    }
+    if items.len() < 1u64 {
+        return .Err(("ValueError", "missing plugin_name argument"))
+    }
+    let .Str(plugin_name) = items[0u64].clone() else {
+        return .Err(("ValueError", "missing plugin_name argument"))
+    }
+    if items.len() < 2u64 {
+        return .Err(("ValueError", "missing method_name argument"))
+    }
+    let .Str(method_name) = items[1u64].clone() else {
+        return .Err(("ValueError", "missing method_name argument"))
+    }
+    if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
+        return .Err(("PermissionError", "cannot call private or empty plugin method `${method_name}`"))
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_byte(91u8) // '['
+    for i in 2u64..items.len() {
+        if i > 2u64 {
+            rest.push_byte(44u8) // ','
+        }
+        rest.push_str(std.json.encode(items[i].clone()))
+    }
+    rest.push_byte(93u8) // ']'
+    let rest_json = try {
+        rest.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
+    }
+    .Ok((plugin_name.clone(), method_name.clone(), rest_json))
+}
+
+/// Admits and dispatches one call (`code` is `0` for `CALL` or `4` for `FULL_SYNC`).
+pub fn CallCoordinator.handle_call(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    code: i16,
+    call: ParsedCall,
+    plugins_json: str,
+    health_json: str,
+) -> DispatchAction {
+    if coord.shutting_down {
+        return .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: "WorkerStopped",
+                message: "daemon is shutting down",
+            },
+        }
+    }
+    let outcome = replay.admit(
+        mut coord.cache,
+        now_ns,
+        scope,
+        code,
+        call.id,
+        call.route,
+        call.args_json,
+    )
+    match outcome {
+        .Replay { reply } => .SendNow { frame: reply },
+        .Join { key } => {
+            add_subscriber(mut coord.pending, key, token_raw)
+            .Joined
+        }
+        .Acked { .. } => .Joined,
+        .Indeterminate { reason } => .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: reason.error_name(),
+                message: "call cannot be replayed safely: ${reason.error_name()}",
+            },
+        },
+        .Leader { key, replay_safe: _ } => {
+            if call.route == "utilities/ping" {
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: "\"pong\"" }
+                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                return .SendNow { frame }
+            }
+            if call.route == "zerodeck/health" {
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: health_json.clone() }
+                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                return .SendNow { frame }
+            }
+            if call.route == "loader/get_plugins" {
+                let result_json: str = if wants_include_revision(call.args_json) {
+                    "{\"revision\":${coord.inventory_revision},\"plugins\":${plugins_json}}"
+                } else {
+                    plugins_json.clone()
+                }
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
+                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                return .SendNow { frame }
+            }
+            if call.route == "loader/call_plugin_method" {
+                match parse_plugin_call_args(call.args_json) {
+                    .Err((ename, emsg)) => {
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        return .SendNow { frame }
+                    }
+                    .Ok((plugin_name, method_name, forward_args)) => {
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        if !coord.cache.try_acquire_permit(key.clone()) {
+                            coord.pending.push(PendingCall {
+                                ipc_id: "",
+                                plugin_name: plugin_name.clone(),
+                                method_name: method_name.clone(),
+                                args_json: forward_args.clone(),
+                                key: key.clone(),
+                                subscribers: subs,
+                            })
+                            return .Queued
+                        }
+                        let ipc_id = "${coord.next_ipc_id}"
+                        coord.next_ipc_id = coord.next_ipc_id + 1u64
+                        coord.pending.push(PendingCall {
+                            ipc_id: ipc_id.clone(),
+                            plugin_name: plugin_name.clone(),
+                            method_name: method_name.clone(),
+                            args_json: forward_args.clone(),
+                            key: key.clone(),
+                            subscribers: subs,
+                        })
+                        return .InvokePlugin {
+                            ipc_id,
+                            plugin_name,
+                            method_name,
+                            args_json: forward_args,
+                            key,
+                        }
+                    }
+                }
+            }
+            // Known route in the 25-route table not yet implemented -> BackendError (never panic).
+            // Unknown route -> RouteNotFoundError (fail-closed, matches dispatch.rs:84-89).
+            let frame = match contracts.routes.ws_route(call.route) {
+                .Some(_) => replay.ReplyFrame.Error {
+                    id: call.id,
+                    name: "BackendError",
+                    message: "Route ${call.route} is not implemented in this vertical slice.",
+                },
+                .None => replay.ReplyFrame.Error {
+                    id: call.id,
+                    name: "RouteNotFoundError",
+                    message: "Route ${call.route} does not exist.",
+                },
+            }
+            let _ = coord.cache.complete(now_ns, key, frame.clone())
+            .SendNow { frame }
+        }
+    }
+}
+
+/// Promotes waiting admitted calls (FIFO) as execution permits become available.
+pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
+    let n = coord.pending.len()
+    let i = 0u64
+    while i < n {
+        if coord.pending[i].ipc_id.len() == 0u64 {
+            if !coord.cache.try_acquire_permit(coord.pending[i].key.clone()) {
+                return
+            }
+            let ipc_id = "${coord.next_ipc_id}"
+            coord.next_ipc_id = coord.next_ipc_id + 1u64
+            coord.pending[i].ipc_id = ipc_id.clone()
+            coord.ready_invocations.push(PluginInvocation {
+                ipc_id,
+                plugin_name: coord.pending[i].plugin_name.clone(),
+                method_name: coord.pending[i].method_name.clone(),
+                args_json: coord.pending[i].args_json.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+/// Drains invocations promoted by permit release so the caller can dispatch them to workers.
+pub fn CallCoordinator.take_invocations(mut coord: CallCoordinator) -> Vec<PluginInvocation> {
+    std.mem.replace<Vec<PluginInvocation>>(mut coord.ready_invocations, Vec.new<PluginInvocation>())
+}
+
+/// Handles `RECEIVED_RESPONSE` (`type: 3` / ACK), evicting matching completed entries in `scope`.
+pub fn CallCoordinator.handle_ack(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    scope: replay.SyncScope,
+    id: u64,
+) -> u64 {
+    match replay.admit(mut coord.cache, now_ns, scope, replay.WS_CODE_RECEIVED_RESPONSE, id, "", "[]") {
+        .Acked { evicted } => evicted,
+        _ => 0u64,
+    }
+}
+
+/// Removes a disconnected connection from all pending subscriber lists while keeping
+/// daemon-owned `InFlight` calls alive so a subsequent `FULL_SYNC` can reattach.
+pub fn CallCoordinator.on_disconnect(mut coord: CallCoordinator, token_raw: u64) {
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        let kept = Vec.new<u64>()
+        let removed = false
+        for s in coord.pending[i].subscribers {
+            if s == token_raw {
+                removed = true
+            } else {
+                kept.push(s)
+            }
+        }
+        if removed {
+            coord.pending[i].subscribers = kept
+            let _ = coord.cache.detach_waiter(coord.pending[i].key.clone(), false)
+        }
+    }
+}
+
+/// Completes a pending plugin IPC call and returns outbound frames for all attached subscribers.
+pub fn CallCoordinator.complete_ipc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    plugin_name: str,
+    reply: IpcReply,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let found_idx: Option<u64> = .None
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        if coord.pending[i].ipc_id == reply.ipc_id && coord.pending[i].plugin_name == plugin_name {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return out
+    }
+    let call_entry = coord.pending[idx].clone()
+    let kept = Vec.new<PendingCall>()
+    for i in 0u64..n {
+        if i != idx {
+            kept.push(coord.pending[i].clone())
+        }
+    }
+    coord.pending = kept
+
+    let frame = if reply.success {
+        replay.ReplyFrame.Reply {
+            id: call_entry.key.id,
+            result_json: reply.res_json.clone(),
+        }
+    } else {
+        replay.ReplyFrame.Error {
+            id: call_entry.key.id,
+            name: reply.error_name.clone(),
+            message: reply.error_message.clone(),
+        }
+    }
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    coord.promote_waiting()
+    let wire = encode_reply_frame(frame)
+    for tok in call_entry.subscribers {
+        out.push(OutboundWs { token_raw: tok, text: wire.clone() })
+    }
+    out
+}
+
+/// Fails and discards a pending call whose plugin worker was missing or stopped.
+pub fn CallCoordinator.fail_ipc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    ipc_id: str,
+    error_name: str,
+    error_message: str,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let found_idx: Option<u64> = .None
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        if coord.pending[i].ipc_id == ipc_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return out
+    }
+    let call_entry = coord.pending[idx].clone()
+    let kept = Vec.new<PendingCall>()
+    for i in 0u64..n {
+        if i != idx {
+            kept.push(coord.pending[i].clone())
+        }
+    }
+    coord.pending = kept
+
+    let frame = replay.ReplyFrame.Error {
+        id: call_entry.key.id,
+        name: error_name.clone(),
+        message: error_message.clone(),
+    }
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    coord.promote_waiting()
+    let wire = encode_reply_frame(frame)
+    for tok in call_entry.subscribers {
+        out.push(OutboundWs { token_raw: tok, text: wire.clone() })
+    }
+    out
+}
+
+/// Fails all pending calls targeting `plugin_name` with `DISCARD` (`type: 2`) when its worker dies.
+pub fn CallCoordinator.discard_plugin_calls(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    plugin_name: str,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let kept = Vec.new<PendingCall>()
+    let old = std.mem.replace<Vec<PendingCall>>(mut coord.pending, Vec.new<PendingCall>())
+    for entry in move old {
+        if entry.plugin_name == plugin_name {
+            let frame = replay.ReplyFrame.Discard { id: entry.key.id }
+            let _ = coord.cache.complete(now_ns, entry.key.clone(), frame.clone())
+            let wire = encode_reply_frame(frame)
+            for tok in entry.subscribers {
+                out.push(OutboundWs { token_raw: tok, text: wire.clone() })
+            }
+        } else {
+            kept.push(entry)
+        }
+    }
+    coord.pending = kept
+    out
+}

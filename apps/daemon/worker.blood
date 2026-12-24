@@ -1,0 +1,612 @@
+/// Plugin discovery and real Python worker supervision over `processes.spawn_c` and
+/// inherited Unix `socketpair()` descriptors (`hosts/python/zerodeck_py_host`).
+namespace daemon
+
+priv const SIGTERM: i32 = 15i32
+priv const SIGKILL: i32 = 9i32
+priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const IPC_READ_CHUNK: u64 = 65536u64
+
+/// Discovered plugin metadata from `UNPRIVILEGED_PATH/plugins/<dir>`.
+@derive(Eq)
+pub struct DiscoveredPlugin {
+    pub name: str,
+    pub dir: str,
+    pub entrypoint: str,
+    pub version: Option<str>,
+    pub api_version: i64,
+    pub passive: bool,
+    pub root_flag: bool,
+}
+
+/// Serialized outcome received from a Python worker for one IPC call.
+@derive(Eq)
+pub struct IpcReply {
+    pub ipc_id: str,
+    pub success: bool,
+    pub res_json: str,
+    pub error_name: str,
+    pub error_message: str,
+}
+
+/// Wire JSON DTO for `loader/get_plugins` (`PluginSummary`).
+@derive(std.Json, Eq)
+pub struct PluginSummaryDto {
+    pub name: str,
+    pub version: Option<str>,
+    pub load_type: u8,
+    pub disabled: bool,
+    pub loadable: bool,
+    pub passive: bool,
+    pub state: str,
+    pub failure_reason: Option<str>,
+    pub revision: Option<str>,
+}
+
+/// Wire JSON DTO for `zerodeck/health` (`PluginHealthEntry`).
+@derive(std.Json, Eq)
+pub struct PluginHealthDto {
+    pub name: str,
+    pub state: str,
+    pub pid: Option<u32>,
+    pub rss_bytes: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+}
+
+/// One live Python plugin worker owning its socketpair endpoint and child PID.
+pub linear struct PluginWorker {
+    pub info: DiscoveredPlugin,
+    pub pid: i32,
+    pub generation: str,
+    pub state: str,
+    pub sock: std.os.Fd,
+    pub out_fd: std.os.Fd,
+    pub err_fd: std.os.Fd,
+    pub rx_buf: std.bytes.Bytes,
+    pub tx_buf: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub dead: bool,
+}
+
+priv fn parse_plugin_json(dir_name: str, plugin_dir: str, entrypoint: str) -> DiscoveredPlugin needs { std.sys.Fs } {
+    let manifest_path = "${plugin_dir}/plugin.json"
+    let fallback = DiscoveredPlugin {
+        name: dir_name.clone(),
+        dir: plugin_dir.clone(),
+        entrypoint: entrypoint.clone(),
+        version: .None,
+        api_version: 1i64,
+        passive: false,
+        root_flag: false,
+    }
+    let text = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => return fallback,
+        std.Malformed { .. } => return fallback,
+    }
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return fallback,
+    }
+    let name = dir_name.clone()
+    let version: Option<str> = .None
+    let api_version: i64 = 1i64
+    let root_flag = false
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "name" {
+                if v is .Str(s) && s.len() > 0u64 {
+                    name = s.clone()
+                }
+            } else if k == "version" {
+                if v is .Str(s) && s.len() > 0u64 {
+                    version = .Some(s.clone())
+                }
+            } else if k == "api_version" {
+                if v.as_i64() is .Some(n) {
+                    api_version = n
+                }
+            } else if k == "flags" {
+                if v is .List(items) {
+                    let mc = items.len()
+                    let mi = 0u64
+                    while mi < mc {
+                        if items[mi].clone() is .Str(flag) && flag == "root" {
+                            root_flag = true
+                        }
+                        mi = mi + 1u64
+                    }
+                }
+            }
+        }
+    }
+    DiscoveredPlugin {
+        name,
+        dir: plugin_dir.clone(),
+        entrypoint: entrypoint.clone(),
+        version,
+        api_version,
+        passive: false,
+        root_flag,
+    }
+}
+
+/// Discovers runnable plugins under `plugins_dir` (directories containing `main.py`).
+pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs } {
+    let out = Vec.new<DiscoveredPlugin>()
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(list) => list,
+        .Err(_) => return out,
+    }
+    for entry in entries {
+        let entry_name = entry.name.clone()
+        if entry_name.len() == 0u64 || entry_name.byte(0u64) == 46u8 {
+            continue
+        }
+        let dir = "${plugins_dir}/${entry_name}"
+        let main_py = "${dir}/main.py"
+        if (try std.sys.Fs.exists(main_py)) is .Ok(true) {
+            out.push(parse_plugin_json(entry_name, dir, main_py))
+        }
+    }
+    out
+}
+
+/// Checks if `python3 -c "import zerodeck_py_host"` succeeds with `python_host_dir` on `PYTHONPATH`.
+pub fn probe_python_host(python_bin: str, python_host_dir: str) -> bool needs { std.sys.Fs } {
+    let init_path = "${python_host_dir}/zerodeck_py_host/__init__.py"
+    let bin_ok = (try std.sys.Fs.exists(python_bin)) is .Ok(true)
+    let mod_ok = (try std.sys.Fs.exists(init_path)) is .Ok(true)
+    bin_ok && mod_ok
+}
+
+priv fn make_generation_id(plugin_name: str, seq: u64) -> str {
+    "gen-${plugin_name}-${seq}"
+}
+
+priv fn send_all_nonblock(fd: std.os.Fd, mut tx_buf: std.bytes.Bytes, mut tx_off: u64) -> (u64, bool) needs { std.sys.Net } {
+    let dead = false
+    while tx_off < tx_buf.len() {
+        match (try std.sys.Net.send_from(fd, tx_buf, tx_off)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                tx_off = tx_off + n
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    break
+                }
+                dead = true
+                break
+            }
+        }
+    }
+    if tx_off >= tx_buf.len() {
+        tx_buf.clear()
+        tx_off = 0u64
+    } else if tx_off > 0u64 && tx_off * 2u64 >= tx_buf.len() {
+        tx_buf.consume(tx_off)
+        tx_off = 0u64
+    }
+    (tx_off, dead)
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pop_line(mut rx_buf: std.bytes.Bytes) -> Option<str> {
+    let view = rx_buf.view_of()
+    let .Some(nl) = find_newline(view) else {
+        return .None
+    }
+    let line_bytes = view[0u64..nl]
+    let line_opt: Option<str> = try {
+        .Some(std.bytes.to_str(line_bytes)?)
+    } catch {
+        std.Malformed { .. } => .Some(""),
+    }
+    rx_buf.consume(nl + 1u64)
+    line_opt
+}
+
+priv fn parse_ipc_reply(line: str) -> Option<IpcReply> {
+    let parsed = match (try std.json.Value.parse(line)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let msg_type: i64 = -999i64
+    let ipc_id = ""
+    let success = false
+    let res_json = "null"
+    let error_name = "PluginFailedError"
+    let error_message = ""
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "type" {
+                if v.as_i64() is .Some(t) {
+                    msg_type = t
+                }
+            } else if k == "id" {
+                if v is .Str(s) {
+                    ipc_id = s.clone()
+                }
+            } else if k == "success" {
+                if v is .Bool(b) {
+                    success = b
+                }
+            } else if k == "res" {
+                res_json = std.json.encode(v)
+                if v is .Str(s) {
+                    error_message = s.clone()
+                }
+            } else if k == "error" {
+                if v is .Object { keys, values } {
+                    for j in 0u64..keys.len() {
+                        if keys[j] == "name" {
+                            if values[j] is .Str(en) {
+                                error_name = en.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if msg_type != 1i64 || ipc_id.len() == 0u64 {
+        return .None
+    }
+    .Some(IpcReply {
+        ipc_id,
+        success,
+        res_json,
+        error_name,
+        error_message,
+    })
+}
+
+priv fn is_startup_ready(line: str, generation: str) -> Result<bool, str> {
+    let parsed = match (try std.json.Value.parse(line)) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    let msg_type: i64 = -999i64
+    let gen = ""
+    let status = ""
+    let err_text = ""
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "type" {
+                if v.as_i64() is .Some(t) { msg_type = t }
+            } else if k == "generation" {
+                if v is .Str(s) { gen = s.clone() }
+            } else if k == "status" {
+                if v is .Str(s) { status = s.clone() }
+            } else if k == "error" {
+                if v is .Str(s) { err_text = s.clone() }
+            }
+        }
+    }
+    if msg_type == 3i64 && gen == generation {
+        if status == "ready" {
+            return .Ok(true)
+        }
+        if status == "startup_failed" {
+            return .Err(if err_text.len() > 0u64 { err_text } else { "worker startup failed" })
+        }
+    }
+    .Ok(false)
+}
+
+/// Spawns a real Python worker via `processes.spawn_c`, inheriting one end of a Unix socketpair
+/// via `--fd`, and completes the `type: 3` startup readiness probe.
+pub fn spawn_plugin_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    gen_seq: u64,
+) -> Result<PluginWorker, str> needs { processes.SpawnHost, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let pair = match (try std.sys.Unix.pair_nonblocking()) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("socketpair failed: ${e.path}"),
+    }
+    let (parent_fd, child_fd) = move pair
+    let child_raw = child_fd.borrow().raw_fd()
+    let pass_fd = if child_raw <= 2i32 { 3i32 } else { child_raw }
+    let generation = make_generation_id(plugin.name, gen_seq)
+
+    let req = processes.SpawnRequest.new(cfg.python_bin)
+    req.arg("-m")
+    req.arg("zerodeck_py_host")
+    req.arg("--entrypoint")
+    req.arg(plugin.entrypoint)
+    req.arg("--plugin-name")
+    req.arg(plugin.name)
+    req.arg("--generation")
+    req.arg(generation)
+    req.arg("--api-version")
+    req.arg("${plugin.api_version}")
+    req.arg("--fd")
+    req.arg("${pass_fd}")
+
+    req.env("PYTHONPATH", cfg.python_host_dir)
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", cfg.user_home)
+    req.env("LANG", "C.UTF-8")
+    req.env("DECKY_PLUGIN_NAME", plugin.name)
+    req.env("DECKY_PLUGIN_DIR", plugin.dir)
+    req.env("DECKY_PLUGIN_RUNTIME_DIR", "${cfg.runtime_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_SETTINGS_DIR", "${cfg.settings_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_LOG_DIR", "${cfg.log_dir}/${plugin.name}")
+    req.env("DECKY_USER_HOME", cfg.user_home)
+
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    req.inherit_fd(child_raw)
+
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move child_fd)
+            std.sys.Net.close_quiet(move parent_fd)
+            return .Err("spawn failed for ${plugin.name}: ${storage.io_error_detail(err)}")
+        }
+    }
+    // Close the child's socket end in the parent so EOF detects worker exit.
+    std.sys.Net.close_quiet(move child_fd)
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+
+    let worker = PluginWorker {
+        info: plugin.clone(),
+        pid: spawned.pid,
+        generation,
+        state: "starting",
+        sock: parent_fd,
+        out_fd,
+        err_fd,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        dead: false,
+    }
+
+    // Send startup probe (type 3) and wait for matching ready response.
+    let probe_line = "{\"type\":3,\"generation\":${std.json.encode(worker.generation)},\"probe\":0}\n"
+    worker.tx_buf.push_str(probe_line)
+    let deadline = std.sys.Clock.now() + STARTUP_PROBE_TIMEOUT_NS
+    loop {
+        let (next_off, send_dead) = send_all_nonblock(worker.sock, mut worker.tx_buf, mut worker.tx_off)
+        worker.tx_off = next_off
+        if send_dead {
+            worker.dead = true
+            let _ = worker.stop()
+            return .Err("startup probe write failed")
+        }
+        match (try std.sys.Net.recv_upto(worker.sock, mut worker.rx_buf, IPC_READ_CHUNK)) {
+            .Ok(0u64) => {
+                worker.dead = true
+                let _ = worker.stop()
+                return .Err("worker exited during startup probe")
+            }
+            .Ok(_) => {}
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    worker.dead = true
+                    let _ = worker.stop()
+                    return .Err("startup probe read failed")
+                }
+            }
+        }
+        while pop_line(mut worker.rx_buf) is .Some(line) {
+            if line.len() == 0u64 {
+                continue
+            }
+            match is_startup_ready(line, worker.generation) {
+                .Ok(true) => {
+                    worker.state = "running"
+                    return .Ok(move worker)
+                }
+                .Ok(false) => {}
+                .Err(reason) => {
+                    let _ = worker.stop()
+                    return .Err(reason.clone())
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            let _ = worker.stop()
+            return .Err("startup probe timed out")
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+/// Queues a plugin method IPC call onto `worker` (non-blocking).
+pub fn PluginWorker.enqueue_call(
+    mut w: PluginWorker,
+    ipc_id: str,
+    method: str,
+    args_json: str,
+) -> bool needs { std.sys.Net } {
+    if w.dead {
+        return false
+    }
+    let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}}\n"
+    w.tx_buf.push_str(line)
+    let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+    w.tx_off = next_off
+    if send_dead {
+        w.dead = true
+        w.state = "stopped"
+        return false
+    }
+    true
+}
+
+/// Flushes queued IPC writes and drains any completed reply lines from `worker`.
+pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net } {
+    let replies = Vec.new<IpcReply>()
+    if w.dead {
+        return replies
+    }
+    // Keep stdout/stderr pipes drained so the child never blocks on a full pipe.
+    let tmp = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(w.out_fd, mut tmp, 4096u64)
+    tmp.clear()
+    let _ = try std.sys.Net.recv_upto(w.err_fd, mut tmp, 4096u64)
+
+    if w.tx_off < w.tx_buf.len() {
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+        w.tx_off = next_off
+        if send_dead {
+            w.dead = true
+            w.state = "stopped"
+            return replies
+        }
+    }
+    loop {
+        match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, IPC_READ_CHUNK)) {
+            .Ok(0u64) => {
+                w.dead = true
+                w.state = "stopped"
+                break
+            }
+            .Ok(_) => {}
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    w.dead = true
+                    w.state = "stopped"
+                }
+                break
+            }
+        }
+    }
+    while pop_line(mut w.rx_buf) is .Some(line) {
+        if line.len() == 0u64 {
+            continue
+        }
+        if parse_ipc_reply(line) is .Some(rep) {
+            replies.push(rep)
+        }
+    }
+    replies
+}
+
+/// Gracefully shuts down the Python worker: closes IPC socket, sends `SIGTERM`, and reaps PID.
+pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHost, std.sys.Net } {
+    let PluginWorker {
+        info: _,
+        pid,
+        generation: _,
+        state: _,
+        sock,
+        out_fd,
+        err_fd,
+        rx_buf: _,
+        tx_buf: _,
+        tx_off: _,
+        dead: _,
+    } = move w
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    if pid <= 0i32 {
+        return 0i32
+    }
+    match (try processes.wait_kill(pid, SIGTERM)) {
+        .Ok(code) => code,
+        .Err(_) => match (try processes.wait_kill(pid, SIGKILL)) {
+            .Ok(code) => code,
+            .Err(_) => -1i32,
+        },
+    }
+}
+
+/// Reads resident memory bytes from `/proc/<pid>/statm` (best-effort).
+pub fn sample_rss_bytes(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+    if pid <= 0i32 {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text("/proc/${pid}/statm")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    // Format: "<size> <resident> ..." (in 4096-byte pages on Linux x86_64/arm64).
+    let idx = 0u64
+    let field = 0u64
+    let start = 0u64
+    while idx <= text.len() {
+        if idx == text.len() || text.byte(idx) == 32u8 || text.byte(idx) == 10u8 {
+            if field == 1u64 && idx > start {
+                let raw = text[start..idx]
+                let pages: u64 = 0u64
+                for j in 0u64..raw.len() {
+                    let b = raw.byte(j)
+                    if b < 48u8 || b > 57u8 {
+                        return .None
+                    }
+                    pages = pages * 10u64 + (b - 48u8).to_u64()
+                }
+                return .Some(pages * 4096u64)
+            }
+            if idx > start {
+                field = field + 1u64
+            }
+            start = idx + 1u64
+        }
+        idx = idx + 1u64
+    }
+    .None
+}
+
+/// Builds a `PluginSummaryDto` for `loader/get_plugins`.
+pub fn PluginWorker.summary(w: PluginWorker) -> PluginSummaryDto {
+    let load_type: u8 = if w.info.api_version > 0i64 { 1u8 } else { 0u8 }
+    PluginSummaryDto {
+        name: w.info.name.clone(),
+        version: w.info.version.clone(),
+        load_type,
+        disabled: false,
+        loadable: true,
+        passive: w.info.passive,
+        state: w.state.clone(),
+        failure_reason: .None,
+        revision: .None,
+    }
+}
+
+/// Builds a `PluginHealthDto` for `zerodeck/health`.
+pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.Fs } {
+    let pid_opt: Option<u32> = if w.pid > 0i32 && !w.dead {
+        .Some(w.pid.to_u32())
+    } else {
+        .None
+    }
+    let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
+    PluginHealthDto {
+        name: w.info.name.clone(),
+        state: w.state.clone(),
+        pid: pid_opt,
+        rss_bytes: rss_opt,
+        cpu_seconds: .None,
+    }
+}

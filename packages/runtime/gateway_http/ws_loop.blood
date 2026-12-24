@@ -95,55 +95,110 @@ priv struct QueuedDetach {
     priv id: http.ConnId,
     priv fd: i32,
     priv buffered: std.bytes.Bytes,
+    priv session: Option<str>,
+}
+
+/// Pending validated `?session=` query parameter captured in `StreamApp.handle` before
+/// `on_upgrade_detach` runs for the same `ConnId`.
+priv struct PendingSession {
+    priv id: http.ConnId,
+    priv session: Option<str>,
+}
+
+priv struct DetachState {
+    priv items: Vec<QueuedDetach>,
+    priv sessions: Vec<PendingSession>,
 }
 
 /// Shareable queue bridging `http.StreamApp.on_upgrade_detach` to `WsLoop`.
 pub struct WsDetachQueue {
-    priv inner: std.sync.Shared<std.sync.Mutex<Vec<QueuedDetach>>>,
+    priv inner: std.sync.Shared<std.sync.Mutex<DetachState>>,
 }
 
 /// Creates a new empty `WsDetachQueue`.
 pub fn WsDetachQueue.new() -> WsDetachQueue {
     WsDetachQueue {
-        inner: std.sync.Shared.new<std.sync.Mutex<Vec<QueuedDetach>>>(
-            std.sync.Mutex.new<Vec<QueuedDetach>>(Vec.new<QueuedDetach>()),
+        inner: std.sync.Shared.new<std.sync.Mutex<DetachState>>(
+            std.sync.Mutex.new<DetachState>(DetachState {
+                items: Vec.new<QueuedDetach>(),
+                sessions: Vec.new<PendingSession>(),
+            }),
         ),
     }
 }
 
 /// Returns a shared reference to the same queue; release every reference with `.release()`.
 pub fn WsDetachQueue.share(q: WsDetachQueue) -> WsDetachQueue {
-    WsDetachQueue { inner: std.sync.Shared.share<std.sync.Mutex<Vec<QueuedDetach>>>(q.inner) }
+    WsDetachQueue { inner: std.sync.Shared.share<std.sync.Mutex<DetachState>>(q.inner) }
 }
 
-priv fn mutex_push_detach(m: std.sync.Mutex<Vec<QueuedDetach>>, mut pending: Option<QueuedDetach>) {
-    std.sync.Mutex.with<Vec<QueuedDetach>, ()>(m, |mut items: Vec<QueuedDetach>| {
+priv fn take_pending_session(mut sessions: Vec<PendingSession>, id: http.ConnId) -> Option<str> {
+    let n = sessions.len()
+    let found: Option<str> = .None
+    let kept = Vec.new<PendingSession>()
+    let i: u64 = 0u64
+    while i < n {
+        if found is .None && sessions[i].id == id {
+            found = sessions[i].session.clone()
+        } else {
+            kept.push(PendingSession {
+                id: sessions[i].id,
+                session: sessions[i].session.clone(),
+            })
+        }
+        i = i + 1u64
+    }
+    sessions = kept
+    found
+}
+
+priv fn mutex_record_session(m: std.sync.Mutex<DetachState>, id: http.ConnId, session: Option<str>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        let _ = take_pending_session(mut st.sessions, id)
+        st.sessions.push(PendingSession { id, session: session.clone() })
+    })
+}
+
+priv fn mutex_push_detach(m: std.sync.Mutex<DetachState>, mut pending: Option<QueuedDetach>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
         let taken = std.mem.replace<Option<QueuedDetach>>(mut pending, .None)
         if move taken is .Some(item) {
-            items.push(move item)
+            let QueuedDetach { id, fd, buffered, session: _ } = move item
+            let session = take_pending_session(mut st.sessions, id)
+            st.items.push(QueuedDetach { id, fd, buffered, session })
         }
     })
 }
 
-priv fn mutex_detach_len(m: std.sync.Mutex<Vec<QueuedDetach>>) -> u64 {
-    std.sync.Mutex.with<Vec<QueuedDetach>, u64>(m, |mut items: Vec<QueuedDetach>| -> u64 {
-        items.len()
+priv fn mutex_detach_len(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 {
+        st.items.len()
     })
 }
 
-priv fn mutex_take_all_detach(m: std.sync.Mutex<Vec<QueuedDetach>>) -> Vec<QueuedDetach> {
-    std.sync.Mutex.with<Vec<QueuedDetach>, Vec<QueuedDetach>>(m, |mut items: Vec<QueuedDetach>| -> Vec<QueuedDetach> {
-        std.mem.replace<Vec<QueuedDetach>>(mut items, Vec.new<QueuedDetach>())
+priv fn mutex_take_all_detach(m: std.sync.Mutex<DetachState>) -> Vec<QueuedDetach> {
+    std.sync.Mutex.with<DetachState, Vec<QueuedDetach>>(m, |mut st: DetachState| -> Vec<QueuedDetach> {
+        std.mem.replace<Vec<QueuedDetach>>(mut st.items, Vec.new<QueuedDetach>())
     })
+}
+
+/// Records the validated `?session=` parameter for an upgrading WebSocket connection.
+pub fn WsDetachQueue.record_session(q: WsDetachQueue, id: http.ConnId, session: Option<str>) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| {
+            mutex_record_session(m, id, session.clone())
+        },
+    )
 }
 
 /// Enqueues a detached connection without blocking the reactor thread.
 pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) {
     let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
-    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered })
-    std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, ()>(
+    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
         q.inner,
-        |m: std.sync.Mutex<Vec<QueuedDetach>>| {
+        |m: std.sync.Mutex<DetachState>| {
             mutex_push_detach(m, mut pending)
         },
     )
@@ -151,9 +206,9 @@ pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) {
 
 /// Number of detached connections currently waiting to be adopted.
 pub fn WsDetachQueue.len(q: WsDetachQueue) -> u64 {
-    std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, u64>(
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
         q.inner,
-        |m: std.sync.Mutex<Vec<QueuedDetach>>| -> u64 {
+        |m: std.sync.Mutex<DetachState>| -> u64 {
             mutex_detach_len(m)
         },
     )
@@ -163,17 +218,17 @@ pub fn WsDetachQueue.len(q: WsDetachQueue) -> u64 {
 ///
 /// Returns how many connections were adopted. Failed registrations are closed cleanly.
 pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
-    let batch: Vec<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<Vec<QueuedDetach>>, Vec<QueuedDetach>>(
+    let batch: Vec<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Vec<QueuedDetach>>(
         q.inner,
-        |m: std.sync.Mutex<Vec<QueuedDetach>>| -> Vec<QueuedDetach> {
+        |m: std.sync.Mutex<DetachState>| -> Vec<QueuedDetach> {
             mutex_take_all_detach(m)
         },
     )
     let adopted: u64 = 0u64
     for item in move batch {
-        let QueuedDetach { id, fd, buffered } = move item
+        let QueuedDetach { id, fd, buffered, session } = move item
         let duplex = http.Duplex.from_fd(id, std.os.from_raw(fd), move buffered)
-        if (try ws_loop.adopt_duplex(move duplex, now_ns)) is .Ok(_) {
+        if (try ws_loop.adopt_duplex_with_session(move duplex, now_ns, session)) is .Ok(_) {
             adopted = adopted + 1u64
         }
     }
@@ -184,12 +239,12 @@ pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u
 /// reference is dropped.
 pub fn WsDetachQueue.release(move q: WsDetachQueue) needs { std.sys.Net } {
     let WsDetachQueue { inner } = move q
-    std.sync.Shared.release_with<std.sync.Mutex<Vec<QueuedDetach>>>(
+    std.sync.Shared.release_with<std.sync.Mutex<DetachState>>(
         move inner,
-        |move m: std.sync.Mutex<Vec<QueuedDetach>>| {
-            let items = std.sync.Mutex.into_inner<Vec<QueuedDetach>>(move m)
-            for item in move items {
-                let QueuedDetach { id: _, fd, buffered: _ } = move item
+        |move m: std.sync.Mutex<DetachState>| {
+            let st = std.sync.Mutex.into_inner<DetachState>(move m)
+            for item in move st.items {
+                let QueuedDetach { id: _, fd, buffered: _, session: _ } = move item
                 std.sys.Net.close_quiet(move std.os.from_raw(fd))
             }
         },
@@ -230,6 +285,7 @@ priv linear struct WsConn {
     priv conn_id: http.ConnId,
     priv duplex: http.Duplex,
     priv session: ws_session.Session,
+    priv session_id: Option<str>,
     priv tx_buf: std.bytes.Bytes,
     priv tx_off: u64,
     priv watched: std.sys.Interest,
@@ -368,6 +424,7 @@ priv fn drive_conn_turn(
         conn_id,
         duplex,
         session,
+        session_id,
         tx_buf,
         tx_off,
         watched,
@@ -486,6 +543,7 @@ priv fn drive_conn_turn(
         conn_id,
         duplex: move cur,
         session,
+        session_id,
         tx_buf,
         tx_off,
         watched,
@@ -569,6 +627,7 @@ priv fn close_conn(
         conn_id,
         duplex,
         session: _,
+        session_id: _,
         tx_buf: _,
         tx_off: _,
         watched: _,
@@ -600,6 +659,17 @@ pub fn WsLoop.adopt(mut l: WsLoop, move detached: http.DetachedConn, now_ns: u64
 /// Registers an already-detached `http.Duplex` into `l`, anchors its `ws_session.Session` clock
 /// at `now_ns`, and drains any already-buffered pipelined bytes before parking on `Poller`.
 pub fn WsLoop.adopt_duplex(mut l: WsLoop, move duplex: http.Duplex, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    l.adopt_duplex_with_session(move duplex, now_ns, .None)?
+}
+
+/// Registers an already-detached `http.Duplex` into `l` together with its validated optional
+/// `?session=` query identifier.
+pub fn WsLoop.adopt_duplex_with_session(
+    mut l: WsLoop,
+    move duplex: http.Duplex,
+    now_ns: u64,
+    session_id: Option<str>,
+) -> std.sys.Token needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let token = l.alloc_token()
     let conn_id = duplex.id()
     let session = ws_session.Session.new(l.session_cfg.clone())
@@ -609,6 +679,7 @@ pub fn WsLoop.adopt_duplex(mut l: WsLoop, move duplex: http.Duplex, now_ns: u64)
         conn_id,
         duplex: move duplex,
         session,
+        session_id: session_id.clone(),
         tx_buf: std.bytes.Bytes.new(),
         tx_off: 0u64,
         watched: std.sys.Interest.empty(),
@@ -801,6 +872,29 @@ pub fn WsLoop.enqueue_frame(mut l: WsLoop, token: std.sys.Token, frame: [u8]) ->
 
 /// Number of currently active connections managed by `l`.
 pub fn WsLoop.active_count(l: WsLoop) -> u64 { l.conns.len_linear() }
+
+/// Returns the validated `?session=` identifier associated with `token`, if any.
+pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        if l.conns.items[i].token.raw == token.raw {
+            return l.conns.items[i].session_id.clone()
+        }
+    }
+    .None
+}
+
+/// Encodes `text` as an unmasked RFC 6455 text frame and queues it onto `token`.
+pub fn WsLoop.enqueue_text(mut l: WsLoop, token: std.sys.Token, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let frame = ws_session.encode_text(text)
+    l.enqueue_frame(token, frame.view_of())
+}
+
+/// Sends a close frame and closes `token` on the next flush turn.
+pub fn WsLoop.enqueue_close(mut l: WsLoop, token: std.sys.Token, code: u16, reason: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let frame = ws_session.encode_close_lossy(code, reason)
+    l.enqueue_frame(token, frame.view_of())
+}
 
 /// True when `token` is currently active and watching `InterestFlag.Writable`.
 pub fn WsLoop.is_watching_write(l: WsLoop, token: std.sys.Token) -> bool {

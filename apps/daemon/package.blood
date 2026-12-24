@@ -2,5 +2,15 @@ Package {
     name: "daemon"
     version: "0.1.7"
     entry: "daemon.main"
-    caps: [.Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "notify", caps: [], allow_ffi: true }
+        Dep { name: "processes", caps: [], allow_ffi: true }
+        Dep { name: "replay", caps: [] }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Env] }
+        Dep { name: "ws_session", caps: [] }
+    ]
 }

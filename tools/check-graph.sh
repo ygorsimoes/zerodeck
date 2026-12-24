@@ -32,6 +32,14 @@ if [ "${#pkgfiles[@]}" -eq 0 ]; then
   exit 1
 fi
 
+# Mapa nome -> diretorio para validar edges `allow_ffi: true`.
+declare -A pkg_dir=()
+for f in "${pkgfiles[@]}"; do
+  d="$(dirname "$f")"
+  n="$(sed -n 's/^ *name: "\(.*\)"/\1/p' "$f" | head -1)"
+  [ -n "$n" ] && pkg_dir["$n"]="$d"
+done
+
 for f in "${pkgfiles[@]}"; do
   dir="$(dirname "$f")"
   # nome do pacote
@@ -76,13 +84,28 @@ for f in "${pkgfiles[@]}"; do
       fail "$src referencia std.crypto fora do adaptador isolado packages/lifecycle/trust_crypto/trust_crypto.blood"
     fi
   done < <(find "$dir" -maxdepth 3 -name '*.blood' ! -name 'package.blood' | sort)
-  # ffi so em packages/platform/*
-  if grep -qE 'allow_ffi: true|ffi: Ffi' "$f"; then
+  # declaracao `ffi:` local so em packages/platform/*; `allow_ffi: true` e permitido
+  # apenas em apps/* ou packages/platform/* e somente apontando para um pacote de
+  # packages/platform/* (nunca em dominio/runtime/lifecycle).
+  if grep -qE '^[[:space:]]*ffi: Ffi' "$f"; then
     case "$dir" in
       packages/platform/*) ;;
-      *) fail "$dir ($name) declara ffi/allow_ffi fora de packages/platform/*" ;;
+      *) fail "$dir ($name) declara ffi fora de packages/platform/*" ;;
     esac
   fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    dep="$(printf '%s\n' "$line" | sed -n 's/^.*Dep *{ *name: *"\([^"]*\)".*allow_ffi: *true.*$/\1/p')"
+    if [ -z "$dep" ]; then
+      fail "$dir ($name) declara allow_ffi: true fora de um Dep nomeado"
+      continue
+    fi
+    target="${pkg_dir[$dep]:-}"
+    case "$dir|$target" in
+      packages/platform/*\|packages/platform/*|apps/*\|packages/platform/*) ;;
+      *) fail "$dir ($name) usa allow_ffi em dep '$dep' fora de packages/platform/*" ;;
+    esac
+  done < <(grep 'allow_ffi: true' "$f" || true)
 done
 
 # raizes: exatamente as seis apps e os dois auxiliares

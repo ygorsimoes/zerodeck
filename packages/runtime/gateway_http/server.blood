@@ -1,0 +1,293 @@
+/// Live `http.Reactor` + `http.SignalCycle` server wrapper for `zerodeckd`.
+///
+/// Keeps all `pkg/http` types inside `gateway_http` so `apps/daemon` never depends on `pkg/http`
+/// directly (preserving the `tools/check-graph.sh` invariant). Strictly limited to plain HTTP/1.1
+/// loopback and WebSocket upgrade; no TLS, no `Fs`, no `Process`.
+namespace gateway_http
+
+/// Configuration for `GatewayServer.open`.
+pub struct GatewayServerConfig {
+    pub host: str,
+    pub port: u16,
+    pub max_conns: u64,
+    pub drain_ms: u64,
+    pub tick_ms: u64,
+}
+
+/// Default daemon server settings: `127.0.0.1:1337`, 256 connections, 12 s drain cap, 5 ms tick.
+pub fn GatewayServerConfig.default() -> GatewayServerConfig {
+    GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 1337u16,
+        max_conns: 256u64,
+        drain_ms: 12000u64,
+        tick_ms: 5u64,
+    }
+}
+
+/// Parses a dotted IPv4 address (`"127.0.0.1"`, `"0.0.0.0"`) or `"localhost"` into host-order `u32`.
+pub fn parse_bind_ipv4(host: str) -> Option<u32> {
+    if eq_ascii_ci(host, "localhost") {
+        return .Some(http.LOOPBACK)
+    }
+    let n = host.len()
+    let pos: u64 = 0u64
+    let acc: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        let start = pos
+        while pos < n && host.byte(pos) != 46u8 {
+            let c = host.byte(pos)
+            if c < 48u8 || c > 57u8 {
+                return .None
+            }
+            if digits == 1u64 && host.byte(start) == 48u8 {
+                return .None
+            }
+            val = val * 10u32 + (c - 48u8).to_u32()
+            if val > 255u32 {
+                return .None
+            }
+            digits = digits + 1u64
+            pos = pos + 1u64
+        }
+        if digits == 0u64 {
+            return .None
+        }
+        if idx < 3u64 {
+            if pos >= n || host.byte(pos) != 46u8 {
+                return .None
+            }
+            pos = pos + 1u64
+        } else if pos != n {
+            return .None
+        }
+        acc = (acc << 8u32) | val
+        idx = idx + 1u64
+    }
+    .Some(acc)
+}
+
+/// Request handler for the daemon `StreamApp`: handles `/healthz`, `/readyz`, `/auth/token`,
+/// `GET /plugins/{name}/*path` (via `PluginAssetLoader`), and `GET /ws` (validating auth,
+/// RFC 6455 upgrade headers, and optional `?session=` before recording it into `queue`).
+pub fn handle_daemon_stream_request(
+    cfg: GatewayConfig,
+    queue: WsDetachQueue,
+    conn_id: http.ConnId,
+    mut req: http.Request,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction needs { PluginAssetLoader } {
+    let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
+    if req.route_id == ROUTE_WS {
+        if authorize_request(req, cfg.auth_token, true) != .Allow {
+            http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
+            return .Respond
+        }
+        let session_opt: Option<str> = query_param(req.query(), "session")
+        if session_opt is .Some(raw_session) {
+            if !is_valid_ws_session_id(raw_session) {
+                http.write_response(mut tx, http.Response.text(400u16, "invalid session id"), date, true, mode)
+                return .Respond
+            }
+        }
+        match validate_ws_upgrade_headers(req) {
+            .Err(reason) => {
+                http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
+                return .Respond
+            }
+            .Ok(accept) => {
+                queue.record_session(conn_id, session_opt)
+                write_ws_101_response(mut tx, accept)
+                return .UpgradeDetach
+            }
+        }
+    }
+    let resp = handle_http_request_with_assets(cfg, mut req)
+    http.write_response(mut tx, move resp, date, close, mode)
+    .Respond
+}
+
+/// `http.StreamApp` layer serving all vertical-slice daemon HTTP routes plus `GET /ws`.
+pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_daemon_routes(mut b)?
+    }
+
+    fn check_head(_req: http.Request) -> http.HeadVerdict {
+        .Proceed
+    }
+
+    fn handle(
+        id: http.ConnId,
+        mut req: http.Request,
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        handle_daemon_stream_request(cfg, queue, id, mut req, date, close, mut tx)
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        queue.push(move detached)
+    }
+}
+
+/// Live HTTP/WS listener and reactor driven step-by-step by the daemon main loop.
+pub linear struct GatewayServer {
+    priv listener: std.os.Fd,
+    priv bound_port: u16,
+    priv router: http.Router,
+    priv reactor: http.Reactor,
+    priv transport: http.SocketTransport,
+    priv signals: std.sys.SignalWatcher,
+    priv gw_cfg: GatewayConfig,
+    priv queue: WsDetachQueue,
+    priv drain_ms: u64,
+    priv tick_ms: u64,
+}
+
+/// Opens the listener, registers `SIGTERM`/`SIGINT` watcher, compiles the daemon router,
+/// and prepares the `http.Reactor` for turn-by-turn polling.
+pub fn GatewayServer.open(
+    srv_cfg: GatewayServerConfig,
+    gw_cfg: GatewayConfig,
+    queue: WsDetachQueue,
+) -> GatewayServer needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let bind_ip = match parse_bind_ipv4(srv_cfg.host) {
+        .Some(ip) => ip,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, srv_cfg.host),
+    }
+    let router = provide { GatewayDaemonStreamApp(gw_cfg, queue) } {
+        http.compile_stream_app()?
+    }
+    let listener = http.listen_on(bind_ip, srv_cfg.port)?
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let signals = try {
+        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let config = http.Config {
+        max_body: 1048576u64,
+        idle_ms: 60000u64,
+        write_ms: 30000u64,
+        linger_ms: 2000u64,
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+        let reactor = http.Reactor.open(config, lraw, srv_cfg.max_conns)?
+        GatewayServer {
+            listener,
+            bound_port,
+            router,
+            reactor,
+            transport: http.SocketTransport { listener: lraw },
+            signals,
+            gw_cfg: gw_cfg.clone(),
+            queue: queue.share(),
+            drain_ms: srv_cfg.drain_ms,
+            tick_ms: srv_cfg.tick_ms,
+        }
+    } catch {
+        err => {
+            try {
+                std.sys.Signals.close(move signals)?
+            } catch {
+                std.sys.IoError { .. } => ()
+            }
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+/// Returns the actual bound TCP port (useful when started with `port = 0`).
+pub fn GatewayServer.port(s: GatewayServer) -> u16 {
+    s.bound_port
+}
+
+/// True once a termination signal (or explicit `begin_drain`) has started graceful drain.
+pub fn GatewayServer.is_draining(s: GatewayServer) -> bool {
+    s.reactor.is_draining()
+}
+
+/// True once graceful drain has completed with zero remaining HTTP connections.
+pub fn GatewayServer.is_drained(s: GatewayServer) -> bool {
+    s.reactor.is_drained()
+}
+
+/// Initiates graceful HTTP draining with a `drain_ms` budget.
+pub fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.reactor.is_draining() {
+        return
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    s.reactor.begin_drain_sockets(s.transport, now_ms, drain_ms)
+}
+
+/// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
+/// dispatches stream I/O, and returns `false` once draining has finished.
+pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let now = http.Now {
+        ms: now_ms,
+        date: http.date_header(std.time.Timestamp { ns: now_ms.to_i64() * 1_000_000i64 }),
+    }
+    let sig: Option<std.sys.Signal> = match (try std.sys.Signals.try_recv(s.signals)) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if sig is .Some(_) && !s.reactor.is_draining() {
+        s.reactor.begin_drain_sockets(s.transport, now_ms, s.drain_ms)
+    }
+    s.reactor.wait_capped(now_ms, s.tick_ms)?
+    provide { GatewayDaemonStreamApp(s.gw_cfg, s.queue) } {
+        http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
+    }
+    if s.reactor.is_draining() {
+        return !s.reactor.is_drained()
+    }
+    true
+}
+
+/// Releases the signal watcher, reactor, listener socket, and queue reference.
+pub fn GatewayServer.close(move s: GatewayServer) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let GatewayServer {
+        listener,
+        bound_port: _,
+        router: _,
+        reactor,
+        transport,
+        signals,
+        gw_cfg: _,
+        queue,
+        drain_ms: _,
+        tick_ms: _,
+    } = move s
+    reactor.close_sockets(transport)
+    try {
+        std.sys.Signals.close(move signals)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    std.sys.Net.close_quiet(move listener)
+    queue.release()
+}

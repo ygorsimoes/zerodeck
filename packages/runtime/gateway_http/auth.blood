@@ -229,16 +229,17 @@ pub fn is_query_auth_path(path: [u8]) -> bool {
     std.bytes.eq(path, "/ws") || std.bytes.eq(path, "/fetch")
 }
 
-/// Extracts the raw `auth` value from a query string (without the leading `?`).
-pub fn query_auth_token(query: [u8]) -> Option<str> {
+/// Extracts the raw value for `key` from a query string (without the leading `?`).
+pub fn query_param(query: [u8], key: str) -> Option<str> {
+    let klen = key.len()
     let n = query.len()
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i <= n {
         if i == n || query[i] == 38u8 {
             let pair = query[start..i]
-            if pair.len() >= 5u64 && std.bytes.eq(pair[0u64..5u64], "auth=") {
-                let raw_val = pair[5u64..pair.len()]
+            if pair.len() > klen && pair[klen] == 61u8 && std.bytes.eq(pair[0u64..klen], key) {
+                let raw_val = pair[(klen + 1u64)..pair.len()]
                 let val_opt: Option<str> = try {
                     .Some(std.bytes.to_str(raw_val)?)
                 } catch {
@@ -246,11 +247,39 @@ pub fn query_auth_token(query: [u8]) -> Option<str> {
                 }
                 return val_opt
             }
+            if pair.len() == klen && std.bytes.eq(pair, key) {
+                return .Some("")
+            }
             start = i + 1u64
         }
         i = i + 1u64
     }
     .None
+}
+
+/// Extracts the raw `auth` value from a query string (without the leading `?`).
+pub fn query_auth_token(query: [u8]) -> Option<str> {
+    query_param(query, "auth")
+}
+
+/// Validates an optional WebSocket `?session=` identifier (1..=64 ASCII `[A-Za-z0-9-]`).
+/// Matches `crates/zerodeck-server/src/ws_sync.rs:46-56`.
+pub fn is_valid_ws_session_id(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
 }
 
 /// Renders `target` (path + optional `?query`) with any `auth` query parameter replaced by

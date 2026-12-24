@@ -1,0 +1,413 @@
+/// Independent recovery-journal reader (schema v1) for `zerodeck-recover`.
+///
+/// This is intentionally a second implementation of the contract in
+/// `crates/zerodeck-recover/src/main.rs`, independent from `packages/lifecycle/journal` so a
+/// controller parser regression cannot make an interrupted transaction unreadable. It never
+/// touches `state/trust.json` and always requires canonical UUIDs
+/// (`crates/zerodeck-recover/src/main.rs:101-144`, ADR 0017).
+namespace recover_reader
+
+pub const JOURNAL_SCHEMA: u32 = 1u32
+pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(Eq)
+pub struct Entry {
+    pub path: str,
+    pub mode: u32,
+    pub existed: bool,
+    pub directory: bool,
+}
+
+@derive(Eq)
+pub struct BackupRef {
+    pub path: str,
+    pub backup: str,
+    pub mode: u32,
+    pub existed: bool,
+    pub directory: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Prepared,
+    Published,
+    Confirmed,
+}
+
+@derive(Eq)
+pub struct Journal {
+    pub id: std.Uuid,
+    pub schema: u32,
+    pub entries: Vec<Entry>,
+    pub backups: Vec<BackupRef>,
+    pub phase: Phase,
+    pub created_at: u64,
+}
+
+@derive(Eq)
+pub enum JournalError {
+    MalformedJson,
+    MissingField { field: str },
+    InvalidField { field: str },
+    InvalidUuid { value: str },
+    NonCanonicalUuid { value: str },
+    UnsupportedSchema { schema: u64 },
+    OverLimit { size: u64, max: u64 },
+    InvalidPhase { phase: str },
+    DuplicateEntry { path: str },
+    InvalidPath { path: str },
+    ForbiddenPath { path: str },
+}
+
+pub fn JournalError.code(err: JournalError) -> str {
+    match err {
+        .MalformedJson => "malformed_json",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .InvalidUuid { .. } => "invalid_uuid",
+        .NonCanonicalUuid { .. } => "noncanonical_uuid",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .OverLimit { .. } => "over_limit",
+        .InvalidPhase { .. } => "invalid_phase",
+        .DuplicateEntry { .. } => "duplicate_entry",
+        .InvalidPath { .. } => "invalid_path",
+        .ForbiddenPath { .. } => "forbidden_path",
+    }
+}
+
+/// Recovery decision: restore retained backups, clean up only, or refuse ambiguity.
+@derive(Eq)
+pub enum RecoveryAction {
+    RestoreBackups { paths: Vec<str> },
+    CleanupOnly,
+    Nothing,
+}
+
+/// Input to `decide_recovery`: journal, raw `last-committed` text, and abort marker presence.
+pub struct RecoveryState {
+    pub journal: Journal,
+    pub marker: Option<str>,
+    pub aborted: bool,
+}
+
+priv fn load_json(bytes: [u8]) -> Result<std.json.Value, JournalError> {
+    let parsed = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(parsed)
+}
+
+priv fn absolute_normalized(path: str) -> bool {
+    if !path.starts_with("/") || path.is_empty() {
+        return false
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trust_target(path: str) -> bool {
+    let state_seen = false
+    for segment in path.split("/") {
+        if state_seen && segment == "trust.json" {
+            return true
+        }
+        state_seen = segment == "state"
+    }
+    false
+}
+
+priv fn decode_phase(text: str) -> Option<Phase> {
+    if text == "prepared" || text == "mutating" {
+        .Some(.Prepared)
+    } else if text == "published" || text == "committing" {
+        .Some(.Published)
+    } else if text == "confirmed" {
+        .Some(.Confirmed)
+    } else {
+        .None
+    }
+}
+
+/// Parses a schema-v1 journal independently from the controller kernel.
+pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let root = load_json(bytes)?
+    if !root.is_object() {
+        return .Err(.MalformedJson)
+    }
+
+    let schema_value = match root.get_view("schema") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    let schema_number = match schema_value.as_u64() {
+        .Some(n) => n,
+        .None => return .Err(.InvalidField { field: "schema" }),
+    }
+    if schema_number != JOURNAL_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_number })
+    }
+
+    let id_value = match root.get_view("transaction_id") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "transaction_id" }),
+    }
+    let id_raw = match id_value.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "transaction_id" }),
+    }
+    let id_trimmed = id_raw.trim().clone()
+    let id = try {
+        std.Uuid.parse(id_trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidUuid { value: id_raw }),
+    }
+    if id.text() != id_trimmed {
+        return .Err(.NonCanonicalUuid { value: id_raw })
+    }
+
+    let phase_value = match root.get_view("phase") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "phase" }),
+    }
+    let phase_raw = match phase_value.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "phase" }),
+    }
+    let phase = match decode_phase(phase_raw) {
+        .Some(p) => p,
+        .None => return .Err(.InvalidPhase { phase: phase_raw }),
+    }
+
+    let created_at = match root.get_view("created_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "created_at" }),
+        },
+        .None => 0u64,
+    }
+
+    let backups_value = match root.get_view("backups") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "backups" }),
+    }
+    if !backups_value.is_array() {
+        return .Err(.InvalidField { field: "backups" })
+    }
+
+    let total = backups_value.len()
+    let entries = Vec.with_capacity<Entry>(total)
+    let backups = Vec.with_capacity<BackupRef>(total)
+    let unique_paths = Vec.with_capacity<str>(total)
+
+    for index in 0u64..total {
+        let item_opt = backups_value.at_view(index)
+        let .Some(record) = item_opt else {
+            return .Err(.MalformedJson)
+        }
+        if !record.is_object() {
+            return .Err(.InvalidField { field: "backups" })
+        }
+
+        let path_value = match record.get_view("path") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { field: "path" }),
+        }
+        let target_path = match path_value.as_str() {
+            .Some(s) => s,
+            .None => return .Err(.InvalidField { field: "path" }),
+        }
+        if !absolute_normalized(target_path) {
+            return .Err(.InvalidPath { path: target_path })
+        }
+        if trust_target(target_path) {
+            return .Err(.ForbiddenPath { path: target_path })
+        }
+        for existing in unique_paths {
+            if existing == target_path {
+                return .Err(.DuplicateEntry { path: target_path })
+            }
+        }
+        unique_paths.push(target_path.clone())
+
+        let backup_value = match record.get_view("backup") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { field: "backup" }),
+        }
+        let backup_path = match backup_value.as_str() {
+            .Some(s) => s,
+            .None => return .Err(.InvalidField { field: "backup" }),
+        }
+        if !absolute_normalized(backup_path) {
+            return .Err(.InvalidPath { path: backup_path })
+        }
+
+        let mode_number = match record.get_view("mode") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n,
+                .None => return .Err(.InvalidField { field: "mode" }),
+            },
+            .None => 384u64,
+        }
+        if mode_number > 4294967295u64 {
+            return .Err(.InvalidField { field: "mode" })
+        }
+        let mode = mode_number.to_u32()
+
+        let existed = match record.get_view("existed") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => return .Err(.InvalidField { field: "existed" }),
+            },
+            .None => true,
+        }
+        let directory = match record.get_view("directory") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => return .Err(.InvalidField { field: "directory" }),
+            },
+            .None => false,
+        }
+
+        entries.push(Entry {
+            path: target_path.clone(),
+            mode,
+            existed,
+            directory,
+        })
+        backups.push(BackupRef {
+            path: target_path,
+            backup: backup_path,
+            mode,
+            existed,
+            directory,
+        })
+    }
+
+    .Ok(Journal {
+        id,
+        schema: JOURNAL_SCHEMA,
+        entries,
+        backups,
+        phase,
+        created_at,
+    })
+}
+
+/// Deterministic encoding for differential round-trip tests.
+pub fn to_bytes(j: Journal) -> Vec<u8> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("schema")
+    writer.u64(j.schema.to_u64())
+    writer.key("transaction_id")
+    writer.str(j.id.text())
+    writer.key("phase")
+    match j.phase {
+        .Prepared => writer.str("prepared"),
+        .Published => writer.str("published"),
+        .Confirmed => writer.str("confirmed"),
+    }
+    writer.key("created_at")
+    writer.u64(j.created_at)
+    writer.key("backups")
+    writer.begin_array()
+    for entry in j.backups {
+        writer.begin_object()
+        writer.key("path")
+        writer.str(entry.path)
+        writer.key("backup")
+        writer.str(entry.backup)
+        writer.key("mode")
+        writer.u64(entry.mode.to_u64())
+        writer.key("existed")
+        writer.bool(entry.existed)
+        writer.key("directory")
+        writer.bool(entry.directory)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    let out = std.bytes.Bytes.with_capacity(writer.len() + 1u64)
+    out.push_str(writer.finish())
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+@derive(Copy, Eq)
+enum MarkerOutcome {
+    Missing,
+    Confirmed,
+    OtherTransaction,
+    Ambiguous,
+}
+
+// `crates/zerodeck-recover/src/main.rs:109-120`: markers must be canonical UUID text; any other
+// spelling is ambiguous and cannot confirm a commit.
+priv fn inspect_marker(marker: Option<str>, id: std.Uuid) -> MarkerOutcome {
+    let .Some(raw) = marker else {
+        return .Missing
+    }
+    let bare = raw.trim().clone()
+    let parsed = try {
+        std.Uuid.parse(bare)?
+    } catch {
+        std.Malformed { .. } => return .Ambiguous,
+    }
+    if parsed.text() != bare {
+        return .Ambiguous
+    }
+    if parsed == id {
+        .Confirmed
+    } else {
+        .OtherTransaction
+    }
+}
+
+priv fn backup_targets(j: Journal) -> Vec<str> {
+    let paths = Vec.with_capacity<str>(j.backups.len())
+    for entry in j.backups {
+        // Defense in depth: never restore monotonic trust state.
+        if !trust_target(entry.path) {
+            paths.push(entry.path.clone())
+        }
+    }
+    paths
+}
+
+/// Recovery decision with the recoverer's precedence:
+/// - abort marker wins over confirmation (`crates/zerodeck-updater/src/backup.rs:799-810`);
+/// - missing or different `last-committed` never confirms (`crates/zerodeck-recover/src/main.rs:116-129`);
+/// - `last-committed` confirms only with an equal canonical UUID;
+/// - `Confirmed` permits cleanup;
+/// - ambiguous markers do nothing;
+/// - trust (`state/trust.json`) is never restored (`zerodeck-recover/src/main.rs:4-6`).
+pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
+    if j.aborted {
+        return .RestoreBackups { paths: backup_targets(j.journal) }
+    }
+    let marker = inspect_marker(j.marker, j.journal.id)
+    if marker == .Ambiguous {
+        return .Nothing
+    }
+    if j.journal.phase == .Confirmed {
+        return .CleanupOnly
+    }
+    if marker == .Confirmed {
+        return .CleanupOnly
+    }
+    .RestoreBackups { paths: backup_targets(j.journal) }
+}
+
+/// Idempotent reconciliation entry point: repeated calls yield the same action.
+pub fn reconcile(j: RecoveryState) -> RecoveryAction {
+    decide_recovery(j)
+}

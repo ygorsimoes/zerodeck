@@ -1,0 +1,31 @@
+/// Parity tests ported from `crates/zerodeck-updater/src/journal.rs`.
+namespace journal
+
+priv fn parity_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path = "tests/fixtures/journal/$name"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    bytes
+}
+
+test "parity journal trust_state_is_not_restored_because_it_is_never_listed" {
+    provide { std.sys.Host } {
+        let bytes = parity_read_fixture("invalid_trust_target.json")
+        match parse(bytes.view_of(), MAX_JOURNAL_BYTES) {
+            .Err(.ForbiddenPath { path }) => assert path.ends_with("/state/trust.json"),
+            _ => assert false,
+        }
+
+        let valid_bytes = parity_read_fixture("valid_prepared.json")
+        let prepared = parse(valid_bytes.view_of(), MAX_JOURNAL_BYTES)?
+        assert reconcile(State { journal: prepared.clone(), marker: .None }) == .RestoreBackups
+        let marker = prepared.id.text()
+        assert reconcile(State { journal: prepared, marker: .Some(marker) }) == .CleanupOnly
+    }
+}

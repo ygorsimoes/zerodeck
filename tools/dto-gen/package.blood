@@ -4,4 +4,5 @@ Package {
     entry: "dto_gen.main"
     caps: [.Fs]
     test_caps: [.Fs]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -3,5 +3,8 @@ Package {
     version: "0.1.0"
     caps: []
     test_caps: [.Fs]
-    test_deps: [Dep { name: "journal" }]
+    test_deps: [
+        Dep { name: "journal" }
+        Dep { name: "verify", source: .Blood }
+    ]
 }

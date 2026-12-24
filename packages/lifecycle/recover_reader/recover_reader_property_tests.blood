@@ -1,0 +1,209 @@
+/// Property tests for the independent recovery journal parser and decision rules.
+namespace recover_reader
+
+priv fn controller_phase_tag(phase: journal.Phase) -> u8 {
+    match phase {
+        .Prepared => 1u8,
+        .Published => 2u8,
+        .Confirmed => 3u8,
+    }
+}
+
+priv fn recovery_phase_tag(phase: Phase) -> u8 {
+    match phase {
+        .Prepared => 1u8,
+        .Published => 2u8,
+        .Confirmed => 3u8,
+    }
+}
+
+priv fn is_trust_target(path: str) -> bool {
+    path == "/state/trust.json"
+        || path.ends_with("/state/trust.json")
+        || path == "state/trust.json"
+        || path.ends_with("/trust.json")
+}
+
+priv fn same_journal(a: journal.Journal, b: Journal) -> bool {
+    if a.schema != b.schema || a.id != b.id || a.created_at != b.created_at {
+        return false
+    }
+    if controller_phase_tag(a.phase) != recovery_phase_tag(b.phase) {
+        return false
+    }
+    if a.entries.len() != b.entries.len() || a.backups.len() != b.backups.len() {
+        return false
+    }
+    for i in 0u64..a.backups.len() {
+        if a.backups[i].path != b.backups[i].path {
+            return false
+        }
+        if a.backups[i].backup != b.backups[i].backup {
+            return false
+        }
+        if a.backups[i].mode != b.backups[i].mode {
+            return false
+        }
+        if a.backups[i].existed != b.backups[i].existed {
+            return false
+        }
+        if a.backups[i].directory != b.backups[i].directory {
+            return false
+        }
+    }
+    true
+}
+
+test "arbitrary bytes never trap and both journal parsers agree" {
+    verify.property(name: "journal_random_bytes", seed: 0x5EED_10A1, trials: 256u64) { mut t =>
+        let bytes = t.bytes(512u64)
+        let controller = journal.parse(bytes.view_of(), MAX_JOURNAL_BYTES)
+        let recovery = parse(bytes.view_of(), MAX_JOURNAL_BYTES)
+        match (controller, recovery) {
+            (.Ok(a), .Ok(b)) => same_journal(a, b),
+            (.Err(ea), .Err(eb)) => ea.code() == eb.code(),
+            _ => false,
+        }
+    }
+}
+
+test "structured journal mutations preserve parser agreement and fail-closed decisions" {
+    verify.property(name: "journal_structured", seed: 0x5EED_10A2, trials: 192u64) { mut t =>
+        let schema_choice = t.pick(4u64)
+        let schema = if schema_choice == 0u64 {
+            0u64
+        } else if schema_choice == 1u64 || schema_choice == 2u64 {
+            1u64
+        } else {
+            2u64
+        }
+        let id_choice = t.pick(6u64)
+        let id = if id_choice == 0u64 {
+            "00000000-0000-4000-8000-000000000001"
+        } else if id_choice == 1u64 {
+            "00000000-0000-4000-8000-000000000002"
+        } else if id_choice == 2u64 {
+            "00000000-0000-4000-8000-000000000003"
+        } else if id_choice == 3u64 {
+            "00000000-0000-4000-8000-00000000000A"
+        } else if id_choice == 4u64 {
+            "not-a-uuid"
+        } else {
+            ""
+        }
+        let phase_choice = t.pick(6u64)
+        let phase = if phase_choice == 0u64 {
+            "preparing"
+        } else if phase_choice == 1u64 {
+            "mutating"
+        } else if phase_choice == 2u64 {
+            "committing"
+        } else if phase_choice == 3u64 {
+            "published"
+        } else if phase_choice == 4u64 {
+            "confirmed"
+        } else {
+            "bogus"
+        }
+        let paths: [str; 6] = [
+            "/home/.zerodeck/state/update.json",
+            "/home/.zerodeck/settings/loader.json",
+            "/home/.zerodeck/state/trust.json",
+            "/home/../escape/update.json",
+            "relative/path",
+            "/home/.zerodeck/state/current",
+        ]
+        let target = paths[t.pick(6u64)]
+        let backup = "/home/.zerodeck/state/recovery/00000000-0000-4000-8000-000000000001/0.backup"
+        let text = "{\"schema\":${schema},\"transaction_id\":\"${id}\",\"phase\":\"${phase}\",\"created_at\":1700000001,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":384}]}"
+        let bytes = std.bytes.of_str(text)
+        let controller = journal.parse(bytes.view_of(), MAX_JOURNAL_BYTES)
+        let recovery = parse(bytes.view_of(), MAX_JOURNAL_BYTES)
+        let parsed_ok = match (controller, recovery) {
+            (.Ok(a), .Ok(b)) => {
+                if !same_journal(a.clone(), b.clone()) {
+                    return false
+                }
+                let encoded_controller = journal.to_bytes(a.clone())
+                match journal.parse(encoded_controller.view_of(), MAX_JOURNAL_BYTES) {
+                    .Ok(back) => if back != a { return false },
+                    .Err(_) => return false,
+                }
+                let encoded_recovery = to_bytes(b.clone())
+                match parse(encoded_recovery.view_of(), MAX_JOURNAL_BYTES) {
+                    .Ok(back) => if back != b { return false },
+                    .Err(_) => return false,
+                }
+                true
+            },
+            (.Err(ea), .Err(eb)) => {
+                if ea.code() != eb.code() {
+                    return false
+                }
+                false
+            },
+            _ => return false,
+        }
+        if !parsed_ok {
+            return true
+        }
+        let .Ok(j) = parse(bytes.view_of(), MAX_JOURNAL_BYTES) else {
+            return false
+        }
+        for backup in j.backups {
+            if is_trust_target(backup.path) {
+                return false
+            }
+        }
+        let marker_choice = t.pick(5u64)
+        let marker: Option<str> = if marker_choice == 0u64 {
+            .None
+        } else if marker_choice == 1u64 {
+            .Some(j.id.text())
+        } else if marker_choice == 2u64 {
+            .Some("${j.id.text()}\n")
+        } else if marker_choice == 3u64 {
+            .Some("00000000-0000-4000-8000-000000000099")
+        } else {
+            .Some("00000000-0000-4000-8000-00000000000A")
+        }
+        let aborted = t.bool()
+        let action = decide_recovery(RecoveryState {
+            journal: j.clone(),
+            marker: marker.clone(),
+            aborted,
+        })
+        match action {
+            .RestoreBackups { paths: restore } => {
+                for path in restore {
+                    if is_trust_target(path) {
+                        return false
+                    }
+                }
+            },
+            .CleanupOnly => {
+                if !aborted && j.phase != .Confirmed {
+                    let .Some(raw) = marker else {
+                        return false
+                    }
+                    if raw.trim() != j.id.text() {
+                        return false
+                    }
+                }
+            },
+            .Nothing => {
+                if aborted {
+                    return false
+                }
+            },
+        }
+        // Missing marker never confirms an unconfirmed journal.
+        if !aborted && marker is .None && j.phase != .Confirmed {
+            match action {
+                .RestoreBackups { .. } => {},
+                _ => return false,
+            }
+        }
+        true
+    }
+}

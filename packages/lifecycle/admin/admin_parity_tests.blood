@@ -1,0 +1,198 @@
+/// Pure parity tests ported from Rust administrative plan validation:
+/// - `crates/zerodeck-protocol/src/admin.rs` unit tests
+/// - `crates/zerodeck-updater/tests/admin_security.rs`
+/// - `crates/zerodeck-updater/src/admin/check.rs`
+namespace admin
+
+const NS_CK: u64 = 1_000_000_000u64
+const T0_CK: u64 = 1_000u64 * NS_CK
+const DIGEST_A_CK: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const DIGEST_B_CK: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn parity_state() -> CurrentState {
+    CurrentState {
+        confirmed_generation: .Some(DIGEST_A_CK),
+        installed_version: .Some("0.1.0"),
+        installed_build_id: .Some("build-old"),
+        installed_digest: .Some(DIGEST_A_CK),
+        available_version: .Some("0.2.0"),
+        available_digest: .Some(DIGEST_B_CK),
+        rollback_source: .Some(DIGEST_A_CK),
+        preview_anchor: .None,
+    }
+}
+
+priv fn parity_plan() -> Plan {
+    Plan {
+        schema: PLAN_SCHEMA,
+        id: "plan-1",
+        operation_id: "op-1",
+        action: .Upgrade { channel: .Some("stable") },
+        confirmed: .Some(InstalledRef {
+            version: "0.1.0",
+            build_id: "build-old",
+            channel: .Some("stable"),
+            digest: DIGEST_A_CK,
+        }),
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .Some("stable"),
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .None,
+        }),
+        source_generation: .None,
+        source_anchor: .None,
+        authorization: .CliOnly,
+        created_at_ns: T0_CK,
+        expires_at_ns: T0_CK + PLAN_WINDOW_NS,
+        authorized_at_ns: .None,
+        consumed: false,
+    }
+}
+
+test "parity admin exact_version_requires_semver_and_no_preview_scope" {
+    let base = parity_plan()
+    let state = parity_state()
+    let ok_plan = Plan {
+        action: .Switch { target: .ExactVersion { version: "v0.1.8" } },
+        target: .Some(Target {
+            version: "0.1.8",
+            channel: .None,
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .None,
+        }),
+        confirmed: .None,
+        ..base.clone()
+    }
+    assert valid_plan(ok_plan, T0_CK, state.clone()) == .Ok(true)
+
+    let bad_version = Plan {
+        action: .Switch { target: .ExactVersion { version: "../main" } },
+        ..ok_plan.clone()
+    }
+    assert valid_plan(bad_version, T0_CK, state.clone()) == .Err(.InvalidSemver)
+
+    let zero_pr = Plan {
+        action: .Switch { target: .Preview { pr: 0u64, full: false } },
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .Some("stable"),
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .Some(PreviewRef { pr: 0u64, commit: "abc", scope: .Managed }),
+        }),
+        ..ok_plan
+    }
+    assert valid_plan(zero_pr, T0_CK, state) == .Err(.InvalidPreview)
+}
+
+test "parity admin rollback_and_uninstall_reject_a_target" {
+    let base = parity_plan()
+    let state = parity_state()
+
+    let uninstall_with_target = Plan { action: .Uninstall, ..base.clone() }
+    assert valid_plan(uninstall_with_target, T0_CK, state.clone()) == .Err(.UnexpectedTarget)
+
+    let uninstall_ok = Plan {
+        action: .Uninstall,
+        target: .None,
+        confirmed: .None,
+        ..base.clone()
+    }
+    assert valid_plan(uninstall_ok, T0_CK, state.clone()) == .Ok(true)
+
+    let rollback_with_target = Plan {
+        action: .Rollback,
+        source_generation: .Some(DIGEST_A_CK),
+        ..base.clone()
+    }
+    assert valid_plan(rollback_with_target, T0_CK, state.clone()) == .Err(.UnexpectedTarget)
+
+    let rollback_ok = Plan {
+        action: .Rollback,
+        target: .None,
+        confirmed: .None,
+        source_generation: .Some(DIGEST_A_CK),
+        ..base
+    }
+    assert valid_plan(rollback_ok, T0_CK, state) == .Ok(true)
+}
+
+test "parity admin_security an_expired_plan_is_rejected_before_consumption" {
+    let base = parity_plan()
+    let state = parity_state()
+    assert valid_plan(base.clone(), T0_CK + PLAN_WINDOW_NS, state.clone()) == .Err(.Expired)
+    assert consume(base, T0_CK + PLAN_WINDOW_NS, state, true) == .Err(.Expired)
+}
+
+test "parity admin_plan a_consumed_plan_cannot_be_authorized_or_cancelled" {
+    let base = parity_plan()
+    let state = parity_state()
+    let .Ok(authorized) = authorize(base, T0_CK, state.clone()) else {
+        assert false
+        return
+    }
+    let .Ok(consumed) = consume(authorized, T0_CK + 1u64, state.clone(), true) else {
+        assert false
+        return
+    }
+    assert consumed.consumed
+    assert consume(consumed.clone(), T0_CK + 2u64, state.clone(), true) == .Err(.Consumed)
+    assert authorize(consumed, T0_CK + 2u64, state) == .Err(.Consumed)
+}
+
+test "parity admin_security an_unavailable_authorization_is_rejected" {
+    let plan = Plan { authorization: .Unavailable, ..parity_plan() }
+    assert valid_plan(plan.clone(), T0_CK, parity_state()) == .Err(.AuthorizationUnavailable)
+    assert consume(plan, T0_CK, parity_state(), true) == .Err(.AuthorizationUnavailable)
+}
+
+test "parity admin_security a_changed_signed_target_is_rejected_before_consumption" {
+    let plan = Plan {
+        target: .Some(Target {
+            version: "0.3.0",
+            channel: .Some("stable"),
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .None,
+        }),
+        authorized_at_ns: .Some(T0_CK),
+        ..parity_plan()
+    }
+    let state = parity_state()
+    assert valid_plan(plan.clone(), T0_CK, state.clone()) == .Err(.SignedTargetChanged)
+    assert consume(plan, T0_CK, state, true) == .Err(.SignedTargetChanged)
+}
+
+test "parity admin_check an_exact_version_must_match_the_signed_check" {
+    let base = parity_plan()
+    let state = parity_state()
+    let matching = Plan {
+        action: .Switch { target: .ExactVersion { version: "v0.1.8" } },
+        target: .Some(Target {
+            version: "0.1.8",
+            channel: .None,
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .None,
+        }),
+        confirmed: .None,
+        ..base.clone()
+    }
+    // Exact targets use their descriptor rather than the signed update check.
+    assert valid_plan(matching.clone(), T0_CK, state.clone()) == .Ok(true)
+
+    let mismatch = Plan {
+        target: .Some(Target {
+            version: "0.1.9",
+            channel: .None,
+            digest: .Some(DIGEST_B_CK),
+            host_digest: .None,
+            preview: .None,
+        }),
+        ..matching
+    }
+    assert valid_plan(mismatch, T0_CK, state) == .Err(.SignedTargetChanged)
+}

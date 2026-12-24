@@ -1,0 +1,45 @@
+/// Property tests for `journal_fs` bounded descriptor reads over real temporary files.
+namespace journal_fs
+
+priv fn fs_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "bounded descriptor read round-trips random bytes and rejects over-limit files" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = journal_path(td.path())
+        verify.property(name: "jfs_bounded_read", seed: 0x5EED_1F50, trials: 24u64) { mut t =>
+            let payload = t.bytes(200u64)
+            let limit = t.uint_span(0u64, 220u64)
+            match write_private_atomic(path.clone(), payload.view_of(), .Ordered) {
+                .Ok(()) => {},
+                .Err(_) => return false,
+            }
+            match read_file_limited(path.clone(), limit) {
+                .Ok(got_opt) => {
+                    if payload.len() > limit {
+                        return false
+                    }
+                    match got_opt {
+                        .Some(got) => fs_bytes_equal(got.view_of(), payload.view_of()),
+                        .None => false,
+                    }
+                },
+                .Err(.OverLimit { size, max }) => {
+                    size > max && payload.len() > limit && max == limit
+                },
+                .Err(_) => false,
+            }
+        }
+    }
+}

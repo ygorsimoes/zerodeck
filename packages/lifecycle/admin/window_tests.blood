@@ -1,0 +1,462 @@
+/// Exact boundary and precedence tests for the pure admin window, plan and decision machine.
+///
+/// Clock is always injected (`now_ns`); there is no real-time or filesystem access.
+///
+/// TODO(verify): `pkg/verify` is not cached in the pinned offline dev image, so the planned
+/// property models (window never expires before 300 s / a committed operation never expires) and
+/// the linearizability model of single-use consumption remain deferred.
+namespace admin
+
+const NS_S: u64 = 1_000_000_000u64
+const T0: u64 = 1_000u64 * NS_S
+const DIGEST_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const DIGEST_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn current_state() -> CurrentState {
+    CurrentState {
+        confirmed_generation: .Some(DIGEST_A),
+        installed_version: .Some("0.1.0"),
+        installed_build_id: .Some("build-old"),
+        installed_digest: .Some(DIGEST_A),
+        available_version: .Some("0.2.0"),
+        available_digest: .Some(DIGEST_B),
+        rollback_source: .Some(DIGEST_A),
+        preview_anchor: .None,
+    }
+}
+
+fn upgrade_plan() -> Plan {
+    Plan {
+        schema: PLAN_SCHEMA,
+        id: "plan-1",
+        operation_id: "op-1",
+        action: .Upgrade { channel: .Some("stable") },
+        confirmed: .Some(InstalledRef {
+            version: "0.1.0",
+            build_id: "build-old",
+            channel: .Some("stable"),
+            digest: DIGEST_A,
+        }),
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .Some("stable"),
+            digest: .Some(DIGEST_B),
+            host_digest: .None,
+            preview: .None,
+        }),
+        source_generation: .None,
+        source_anchor: .None,
+        authorization: .CliOnly,
+        created_at_ns: T0,
+        expires_at_ns: T0 + PLAN_WINDOW_NS,
+        authorized_at_ns: .None,
+        consumed: false,
+    }
+}
+
+fn applying_operation() -> OperationState {
+    OperationState.new("op-1", "plan-1", .Applying, T0)
+}
+
+test "plan expires at exact 299/300/301 second boundaries" {
+    let plan = upgrade_plan()
+    let state = current_state()
+    assert valid_plan(plan.clone(), T0 + 299u64 * NS_S, state.clone()) == .Ok(true)
+    assert valid_plan(plan.clone(), T0 + 300u64 * NS_S, state.clone()) == .Err(.Expired)
+    assert valid_plan(plan.clone(), T0 + 301u64 * NS_S, state.clone()) == .Err(.Expired)
+    // A lifetime longer than the 300 s plan window is rejected outright.
+    let stretched = Plan {
+        expires_at_ns: T0 + PLAN_WINDOW_NS + 1u64,
+        ..plan.clone()
+    }
+    assert valid_plan(stretched, T0, state) == .Err(.InvalidLifetime)
+}
+
+test "operation lease expires at exact 899/900/901 second boundaries" {
+    let op = applying_operation()
+    let markers = Markers.none()
+
+    let at_899 = window(.Some(op.clone()), markers.clone(), T0 + 899u64 * NS_S)
+    assert at_899.live
+    assert at_899.action == .None
+    let .Some(live_op) = at_899.operation else {
+        assert false
+        return
+    }
+    assert live_op.phase == .Applying
+
+    for seconds in 900u64..=901u64 {
+        let expired = window(.Some(op.clone()), markers.clone(), T0 + seconds * NS_S)
+        assert !expired.live
+        assert expired.action == .PersistFailed
+        let .Some(failed_op) = expired.operation else {
+            assert false
+            return
+        }
+        assert failed_op.phase == .Failed
+        assert failed_op.error == .Some(LEASE_EXPIRED_ERROR)
+        assert failed_op.finished_at_ns == .Some(T0 + seconds * NS_S)
+    }
+}
+
+test "durable commit wins after 901 seconds and over clock rollback" {
+    let op = applying_operation()
+    let now = T0 + 901u64 * NS_S
+    let committed = Markers {
+        committed_transaction: .Some("op-1"),
+        journal_marker: .None,
+        pending_transaction: .None,
+        public_pending_phase: .None,
+    }
+    let result = window(.Some(op.clone()), committed, now)
+    assert !result.live
+    assert result.action == .PersistSucceeded
+    let .Some(succeeded) = result.operation else {
+        assert false
+        return
+    }
+    assert succeeded.phase == .Succeeded
+    assert succeeded.error == .None
+    assert succeeded.finished_at_ns == .Some(now)
+
+    // The recovery-journal marker is equivalent proof (`operation.rs:31-34,102-117`).
+    let marker_only = Markers {
+        committed_transaction: .None,
+        journal_marker: .Some("op-1"),
+        pending_transaction: .None,
+        public_pending_phase: .None,
+    }
+    let via_marker = window(.Some(op.clone()), marker_only.clone(), now)
+    assert via_marker.action == .PersistSucceeded
+    let .Some(via_marker_op) = via_marker.operation else {
+        assert false
+        return
+    }
+    assert via_marker_op.phase == .Succeeded
+
+    // Even a backwards clock cannot turn a durable commit into a failure.
+    let backwards = window(.Some(op), marker_only, T0 - 1u64)
+    let .Some(backwards_op) = backwards.operation else {
+        assert false
+        return
+    }
+    assert backwards_op.phase == .Succeeded
+    assert backwards.action == .PersistSucceeded
+}
+
+test "backwards clock fails closed for uncommitted plans and operations" {
+    let plan = upgrade_plan()
+    let state = current_state()
+    assert valid_plan(plan, T0 - 1u64, state) == .Err(.ClockRollback)
+
+    let op = applying_operation()
+    let result = window(.Some(op), Markers.none(), T0 - 1u64)
+    assert !result.live
+    assert result.action == .PersistFailed
+    let .Some(failed) = result.operation else {
+        assert false
+        return
+    }
+    assert failed.phase == .Failed
+    assert failed.error == .Some(CLOCK_ROLLBACK_ERROR)
+}
+
+test "pending transaction stays live past the lease and projects a public phase" {
+    let op = applying_operation()
+    let markers = Markers {
+        committed_transaction: .None,
+        journal_marker: .None,
+        pending_transaction: .Some("op-1"),
+        public_pending_phase: .Some(.Reconnecting),
+    }
+    let now = T0 + 901u64 * NS_S
+    let projected = window(.Some(op.clone()), markers.clone(), now)
+    assert projected.live
+    assert projected.action == .PersistPhase { phase: .Reconnecting }
+    let .Some(reconnecting) = projected.operation else {
+        assert false
+        return
+    }
+    assert reconnecting.phase == .Reconnecting
+
+    let terminal_markers = Markers {
+        committed_transaction: .None,
+        journal_marker: .None,
+        pending_transaction: .Some("op-1"),
+        public_pending_phase: .Some(.Succeeded),
+    }
+    let terminal = window(.Some(op), terminal_markers, now)
+    assert !terminal.live
+    assert terminal.action == .PersistPhase { phase: .Succeeded }
+}
+
+test "plan is consumed once and the second consume fails deterministically" {
+    let state = current_state()
+    let plan = upgrade_plan()
+    let .Ok(authorized) = authorize(plan, T0, state.clone()) else {
+        assert false
+        return
+    }
+    assert authorized.authorized_at_ns == .Some(T0)
+    assert !authorized.consumed
+
+    let .Ok(consumed) = consume(authorized.clone(), T0 + 1u64 * NS_S, state.clone(), true)
+    else {
+        assert false
+        return
+    }
+    assert consumed.consumed
+    assert consumed.id == authorized.id
+
+    // Second consume of the persisted value fails, and replays give the same refusal.
+    assert consume(consumed.clone(), T0 + 2u64 * NS_S, state.clone(), true)
+        == .Err(.Consumed)
+    assert consume(consumed.clone(), T0 + 2u64 * NS_S, state.clone(), true)
+        == .Err(.Consumed)
+    assert valid_plan(consumed.clone(), T0 + 2u64 * NS_S, state.clone())
+        == .Err(.Consumed)
+}
+
+test "two authorizations on one plan: the second fails" {
+    let state = current_state()
+    let plan = upgrade_plan()
+    let .Ok(first) = authorize(plan.clone(), T0, state.clone()) else {
+        assert false
+        return
+    }
+    assert first.authorized_at_ns == .Some(T0)
+    assert authorize(first.clone(), T0 + 1u64 * NS_S, state.clone())
+        == .Err(.AlreadyAuthorized)
+    // The pure input was never mutated by the first authorization.
+    assert plan.authorized_at_ns == .None
+}
+
+test "plan validation binds confirmed generation, source, anchor and signed target" {
+    let state = current_state()
+    let plan = upgrade_plan()
+    assert valid_plan(plan.clone(), T0, state.clone()) == .Ok(true)
+
+    // Changed signed target or missing check.
+    let changed_target = CurrentState {
+        available_version: .Some("0.3.0"),
+        ..state.clone()
+    }
+    assert valid_plan(plan.clone(), T0, changed_target) == .Err(.SignedTargetChanged)
+    let missing_target = CurrentState {
+        available_version: .None,
+        ..state.clone()
+    }
+    assert valid_plan(plan.clone(), T0, missing_target) == .Err(.MissingSignedTarget)
+
+    // Confirmed generation disappeared or changed.
+    let no_generation = CurrentState {
+        confirmed_generation: .None,
+        ..state.clone()
+    }
+    assert valid_plan(plan.clone(), T0, no_generation)
+        == .Err(.MissingConfirmedGeneration)
+    let changed_generation = CurrentState {
+        installed_version: .Some("0.1.1"),
+        ..state.clone()
+    }
+    assert valid_plan(plan.clone(), T0, changed_generation)
+        == .Err(.ConfirmedGenerationChanged)
+
+    // Rollback source and preview anchor must match persisted state.
+    let rollback = Plan {
+        action: .Rollback,
+        target: .None,
+        source_generation: .Some(DIGEST_A),
+        source_anchor: .Some("anchor-a"),
+        ..plan.clone()
+    }
+    let rollback_state = CurrentState {
+        preview_anchor: .Some("anchor-a"),
+        ..state.clone()
+    }
+    assert valid_plan(rollback.clone(), T0, rollback_state) == .Ok(true)
+    let changed_source = CurrentState {
+        rollback_source: .Some(DIGEST_B),
+        preview_anchor: .Some("anchor-a"),
+        ..state.clone()
+    }
+    assert valid_plan(rollback.clone(), T0, changed_source)
+        == .Err(.SourceGenerationChanged)
+    let changed_anchor = CurrentState {
+        rollback_source: .Some(DIGEST_A),
+        preview_anchor: .Some("anchor-b"),
+        ..state
+    }
+    assert valid_plan(rollback, T0, changed_anchor) == .Err(.AnchorChanged)
+}
+
+test "authorization availability, required authorization and shape checks" {
+    let state = current_state()
+    let plan = upgrade_plan()
+
+    // require_authorization=true rejects an unauthorized plan; false still validates it.
+    assert consume(plan.clone(), T0, state.clone(), true) == .Err(.AuthorizationRequired)
+    assert consume(plan.clone(), T0, state.clone(), false).is_ok()
+
+    let unavailable = Plan {
+        authorization: .Unavailable,
+        ..plan.clone()
+    }
+    assert valid_plan(unavailable, T0, state.clone()) == .Err(.AuthorizationUnavailable)
+
+    let missing_target = Plan {
+        target: .None,
+        ..plan.clone()
+    }
+    assert valid_plan(missing_target, T0, state.clone()) == .Err(.MissingTarget)
+
+    let rollback_without_source = Plan {
+        action: .Rollback,
+        target: .None,
+        ..plan.clone()
+    }
+    assert valid_plan(rollback_without_source, T0, state.clone())
+        == .Err(.MissingSource)
+
+    let uninstall_with_target = Plan {
+        action: .Uninstall,
+        ..plan.clone()
+    }
+    assert valid_plan(uninstall_with_target, T0, state.clone())
+        == .Err(.UnexpectedTarget)
+
+    let exact = Plan {
+        action: .Switch {
+            target: .ExactVersion { version: "v0.2.0" },
+        },
+        ..plan
+    }
+    // An exact version uses its signed exact-release descriptor rather than the channel check.
+    assert valid_plan(exact, T0, CurrentState {
+        available_version: .None,
+        available_digest: .None,
+        ..state
+    }) == .Ok(true)
+}
+
+test "preview and channel plan shapes are closed" {
+    let state = current_state()
+    let preview = Plan {
+        schema: PLAN_SCHEMA,
+        id: "plan-preview",
+        operation_id: "op-preview",
+        action: .Switch { target: .Preview { pr: 123u64, full: true } },
+        confirmed: .None,
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .None,
+            digest: .Some(DIGEST_B),
+            host_digest: .None,
+            preview: .Some(PreviewRef {
+                pr: 123u64,
+                commit: "tested-sha",
+                scope: .Full,
+            }),
+        }),
+        source_generation: .None,
+        source_anchor: .None,
+        authorization: .CliOnly,
+        created_at_ns: T0,
+        expires_at_ns: T0 + PLAN_WINDOW_NS,
+        authorized_at_ns: .None,
+        consumed: false,
+    }
+    // A preview target is bound to its signed preview index, not the channel check.
+    assert valid_plan(preview.clone(), T0, CurrentState {
+        available_version: .None,
+        available_digest: .None,
+        ..state.clone()
+    }) == .Ok(true)
+
+    let managed_scope = Plan {
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .None,
+            digest: .Some(DIGEST_B),
+            host_digest: .None,
+            preview: .Some(PreviewRef {
+                pr: 123u64,
+                commit: "tested-sha",
+                scope: .Managed,
+            }),
+        }),
+        ..preview.clone()
+    }
+    assert valid_plan(managed_scope, T0, state.clone()) == .Err(.InvalidPreview)
+
+    let wrong_pr = Plan {
+        target: .Some(Target {
+            version: "0.2.0",
+            channel: .None,
+            digest: .Some(DIGEST_B),
+            host_digest: .None,
+            preview: .Some(PreviewRef {
+                pr: 124u64,
+                commit: "tested-sha",
+                scope: .Full,
+            }),
+        }),
+        ..preview
+    }
+    assert valid_plan(wrong_pr, T0, state.clone()) == .Err(.InvalidPreview)
+
+    let channel_mismatch = Plan {
+        action: .Upgrade { channel: .Some("beta") },
+        ..upgrade_plan()
+    }
+    assert valid_plan(channel_mismatch, T0, state.clone()) == .Err(.ChannelMismatch)
+
+    let invalid_channel = Plan {
+        action: .Upgrade { channel: .Some("nightly") },
+        ..upgrade_plan()
+    }
+    assert valid_plan(invalid_channel, T0, state) == .Err(.InvalidChannel)
+}
+
+test "operation transitions keep terminal phases closed" {
+    let op = applying_operation()
+    let .Ok(reconnecting) = op.transition(.Reconnecting, T0 + 1u64) else {
+        assert false
+        return
+    }
+    assert reconnecting.phase == .Reconnecting
+    assert reconnecting.finished_at_ns == .None
+
+    let .Ok(succeeded) = reconnecting.transition(.Succeeded, T0 + 2u64) else {
+        assert false
+        return
+    }
+    assert succeeded.phase == .Succeeded
+    assert succeeded.finished_at_ns == .Some(T0 + 2u64)
+    assert succeeded.error == .None
+
+    assert succeeded.clone().transition(.Failed { reason: "late".clone() }, T0 + 3u64)
+        == .Err(.Terminal { phase: .Succeeded })
+    assert succeeded.transition(.Progress { percent: 10u8 }, T0 + 3u64)
+        == .Err(.Terminal { phase: .Succeeded })
+
+    let downloading = OperationState.new("op-2", "plan-2", .Downloading, T0)
+    let .Ok(progress) = downloading.clone().transition(.Progress { percent: 50u8 }, T0)
+    else {
+        assert false
+        return
+    }
+    assert progress.progress == .Some(50u8)
+    assert downloading.transition(.Progress { percent: 101u8 }, T0)
+        == .Err(.InvalidProgress { percent: 101u8 })
+    assert downloading.clone().transition(.Failed { reason: "" }, T0)
+        == .Err(.MissingTerminalReason)
+    let .Ok(failed) = downloading.transition(.Failed { reason: "boom".clone() }, T0 + 4u64)
+    else {
+        assert false
+        return
+    }
+    assert failed.phase == .Failed
+    assert failed.error == .Some("boom")
+    assert failed.finished_at_ns == .Some(T0 + 4u64)
+}

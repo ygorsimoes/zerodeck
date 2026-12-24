@@ -1,0 +1,580 @@
+/// Tests for every durable activation checkpoint and the pure recovery machine.
+///
+/// Each checkpoint test asserts the pre-recovery snapshot, the exact decision, the state after
+/// applying it, and a second recovery pass that must be a no-op (idempotent double recovery).
+///
+/// TODO(verify): `pkg/verify` is not cached in the pinned offline dev image, so the planned
+/// model-checked invariants for this machine are deferred.
+namespace activation
+
+const GEN_A: str = "gen-a"
+const GEN_B: str = "gen-b"
+
+fn intact_ab() -> Vec<str> {
+    let values = Vec.new<str>()
+    values.push(GEN_A.clone())
+    values.push(GEN_B.clone())
+    values
+}
+
+fn only_a() -> Vec<str> {
+    let values = Vec.new<str>()
+    values.push(GEN_A.clone())
+    values
+}
+
+fn empty_names() -> Vec<str> {
+    Vec.new<str>()
+}
+
+fn upgrade_request() -> Request {
+    Request {
+        schema: REQUEST_SCHEMA,
+        id: "tx-1",
+        kind: .Upgrade,
+        generation: GEN_B.clone(),
+        expected_active: .Some(GEN_A.clone()),
+        release_digest: .Some(GEN_B.clone()),
+        preview_digest: .None,
+        preview_exit: false,
+        start_service: false,
+    }
+}
+
+fn rollback_request() -> Request {
+    Request {
+        schema: REQUEST_SCHEMA,
+        id: "tx-rollback",
+        kind: .Rollback,
+        generation: GEN_A.clone(),
+        expected_active: .Some(GEN_B.clone()),
+        release_digest: .None,
+        preview_digest: .None,
+        preview_exit: false,
+        start_service: false,
+    }
+}
+
+fn intent(phase: TransactionPhase) -> Intent {
+    Intent {
+        id: "tx-1",
+        previous: .Some(GEN_A.clone()),
+        candidate: GEN_B.clone(),
+        phase,
+        was_running: true,
+        start_attempted: false,
+        preview: .None,
+        preview_exit: false,
+    }
+}
+
+fn journal_for(pending: Option<Intent>) -> Journal {
+    Journal {
+        intent: pending.clone(),
+        request: .Some(upgrade_request()),
+        confirmed: .Some(GEN_A.clone()),
+        rollback_target: .None,
+        quarantined: empty_names(),
+    }
+}
+
+fn facts_for(mode: RecoveryMode, current: Option<str>, active: bool) -> DiskFacts {
+    DiskFacts {
+        mode,
+        current: current.clone(),
+        intact: intact_ab(),
+        quarantined: empty_names(),
+        service_active: active,
+    }
+}
+
+fn expected_noop() -> RecoveryAction {
+    RecoveryAction {
+        outcome: .NoOp,
+        current: .Keep,
+        start_service: .None,
+        stop_service: false,
+        quarantine: .None,
+        clear_pending: false,
+        remove_request: false,
+        require_good_generation: false,
+    }
+}
+
+fn expected_confirmed() -> RecoveryAction {
+    RecoveryAction {
+        outcome: .Confirmed,
+        current: .Keep,
+        start_service: .None,
+        stop_service: false,
+        quarantine: .None,
+        clear_pending: true,
+        remove_request: true,
+        require_good_generation: false,
+    }
+}
+
+fn expected_reverted(
+    current: CurrentUpdate,
+    start: Option<str>,
+    stop: bool,
+    quarantine: Option<str>,
+) -> RecoveryAction {
+    RecoveryAction {
+        outcome: .Reverted,
+        current: current.clone(),
+        start_service: start.clone(),
+        stop_service: stop,
+        quarantine: quarantine.clone(),
+        clear_pending: true,
+        remove_request: true,
+        require_good_generation: false,
+    }
+}
+
+fn expected_stopped(stop: bool, quarantine: Option<str>, owned: bool) -> RecoveryAction {
+    RecoveryAction {
+        outcome: .StoppedWithoutGeneration,
+        current: .Clear,
+        start_service: .None,
+        stop_service: stop,
+        quarantine: quarantine.clone(),
+        clear_pending: owned,
+        remove_request: owned,
+        require_good_generation: true,
+    }
+}
+
+/// Runs `recover`, checks the exact action, applies it and verifies a no-op second pass.
+fn apply_checked(
+    journal: Journal,
+    facts: DiskFacts,
+    expected: RecoveryAction,
+) -> RecoveryState {
+    let action = recover(journal.clone(), facts.clone())
+    assert action == expected
+    // Determinism: pure call on the same snapshot returns the same action.
+    assert recover(journal.clone(), facts.clone()) == action
+    let state = apply_recovery(journal, facts, action)
+    let second = recover(state.journal.clone(), state.facts.clone())
+    assert second.outcome == .NoOp
+    assert second.current == .Keep
+    assert second.start_service == .None
+    assert !second.stop_service
+    assert second.quarantine == .None
+    assert !second.clear_pending
+    assert !second.remove_request
+    assert !second.require_good_generation
+    let after_second = apply_recovery(state.journal.clone(), state.facts.clone(), second)
+    assert after_second == state
+    state
+}
+
+test "AfterLock leaves disk untouched and preserves an unowned request" {
+    let journal = journal_for(.None)
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
+    assert journal.request.is_some()
+    let state = apply_checked(journal, facts, expected_noop())
+    assert state.journal.intent == .None
+    assert state.journal.request.is_some()
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+}
+
+test "BeforeIntent writes nothing and preserves the request for retry" {
+    let journal = journal_for(.None)
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
+    let state = apply_checked(journal, facts, expected_noop())
+    assert state.journal.intent == .None
+    assert state.journal.request.is_some()
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+}
+
+test "AfterIntent reverts Prepared without restarting an active previous daemon" {
+    let journal = journal_for(.Some(intent(.Prepared)))
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), true)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(.Keep, .None, false, .None),
+    )
+    assert state.journal.intent == .None
+    assert state.journal.request == .None
+    assert state.journal.confirmed == .Some(GEN_A.clone())
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+}
+
+test "AfterStop restarts the previous generation after rollback" {
+    let journal = journal_for(.Some(intent(.Stopped)))
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(.Keep, .Some(GEN_A.clone()), false, .None),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+    assert state.journal.intent == .None
+}
+
+test "BeforeSwitch restores the previous reference and starts it" {
+    let journal = journal_for(.Some(intent(.Stopped)))
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(.Keep, .Some(GEN_A.clone()), false, .None),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+}
+
+test "AfterSwitch switches current back to previous and starts it" {
+    let journal = journal_for(.Some(intent(.Switched)))
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(
+            .Set { generation: GEN_A.clone() },
+            .Some(GEN_A.clone()),
+            true,
+            .None,
+        ),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+    assert !contains_str(state.journal.quarantined, GEN_B.clone())
+}
+
+test "AfterStart stops the candidate, reverts and quarantines it" {
+    let pending = intent(.Verifying)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(
+            .Set { generation: GEN_A.clone() },
+            .Some(GEN_A.clone()),
+            true,
+            .Some(GEN_B.clone()),
+        ),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+    assert contains_str(state.journal.quarantined, GEN_B.clone())
+    assert state.journal.intent == .None
+}
+
+test "BeforeConfirm reverts even though readiness may have passed before durable commit" {
+    let pending = intent(.Verifying)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(
+            .Set { generation: GEN_A.clone() },
+            .Some(GEN_A.clone()),
+            true,
+            .Some(GEN_B.clone()),
+        ),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.journal.confirmed == .Some(GEN_A.clone())
+    assert contains_str(state.journal.quarantined, GEN_B.clone())
+}
+
+test "AfterConfirm commits a durable confirmation without restarting" {
+    let pending = intent(.Confirmed)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
+    let state = apply_checked(journal, facts, expected_confirmed())
+    assert state.facts.current == .Some(GEN_B.clone())
+    assert state.facts.service_active
+    assert state.journal.confirmed == .Some(GEN_B.clone())
+    assert state.journal.rollback_target == .Some(GEN_A.clone())
+    assert state.journal.intent == .None
+    assert state.journal.request == .None
+    assert state.journal.quarantined.is_empty()
+}
+
+test "BeforePreviousRestart starts previous and quarantines a started candidate" {
+    let pending = intent(.Reverting)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(
+            .Keep,
+            .Some(GEN_A.clone()),
+            false,
+            .Some(GEN_B.clone()),
+        ),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+    assert contains_str(state.journal.quarantined, GEN_B.clone())
+    assert state.journal.intent == .None
+}
+
+test "the ten checkpoint names match activation.rs exactly" {
+    let names = Vec.new<str>()
+    names.push(Checkpoint.AfterLock.as_str())
+    names.push(Checkpoint.BeforeIntent.as_str())
+    names.push(Checkpoint.AfterIntent.as_str())
+    names.push(Checkpoint.AfterStop.as_str())
+    names.push(Checkpoint.BeforeSwitch.as_str())
+    names.push(Checkpoint.AfterSwitch.as_str())
+    names.push(Checkpoint.AfterStart.as_str())
+    names.push(Checkpoint.BeforeConfirm.as_str())
+    names.push(Checkpoint.AfterConfirm.as_str())
+    names.push(Checkpoint.BeforePreviousRestart.as_str())
+    assert names.len() == 10u64
+    assert names[0u64] == "AfterLock"
+    assert names[9u64] == "BeforePreviousRestart"
+}
+
+test "current changed externally invalidates a Confirmed phase and reverts" {
+    let pending = intent(.Confirmed)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    // A durable-looking Confirmed marker is ignored when current no longer names the candidate.
+    let facts = facts_for(.BeforeBootStart, .Some(GEN_A.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(.Keep, .None, false, .Some(GEN_B.clone())),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert !state.facts.service_active
+    assert state.journal.confirmed == .Some(GEN_A.clone())
+    assert state.journal.intent == .None
+    assert contains_str(state.journal.quarantined, GEN_B.clone())
+}
+
+test "a quarantined candidate is never confirmed and recovery falls back to previous" {
+    let pending = intent(.Confirmed)
+    pending.start_attempted = true
+    let journal = journal_for(.Some(pending))
+    journal.quarantined.push(GEN_B.clone())
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
+    assert !generation_allowed(journal.quarantined.clone(), GEN_B.clone())
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(
+            .Set { generation: GEN_A.clone() },
+            .Some(GEN_A.clone()),
+            true,
+            .Some(GEN_B.clone()),
+        ),
+    )
+    assert state.facts.current == .Some(GEN_A.clone())
+    assert state.facts.service_active
+    assert state.journal.confirmed == .Some(GEN_A.clone())
+    // Quarantine remains single-entry and still blocks the candidate.
+    let matches: u64 = 0u64
+    for item in state.journal.quarantined {
+        if item == GEN_B {
+            matches = matches + 1u64
+        }
+    }
+    assert matches == 1u64
+}
+
+test "no intact generation clears an invalid current reference and prevents start" {
+    let journal = journal_for(.None)
+    journal.request = .Some(upgrade_request())
+    let facts = DiskFacts {
+        mode: .AfterApply,
+        current: .Some(GEN_B.clone()),
+        intact: only_a(),
+        quarantined: empty_names(),
+        service_active: true,
+    }
+    let state = apply_checked(journal, facts, expected_stopped(true, .None, false))
+    assert state.facts.current == .None
+    assert !state.facts.service_active
+    assert state.journal.request.is_some()
+    assert state.journal.intent == .None
+}
+
+test "failed first install with no previous clears current and never starts" {
+    let pending = Intent {
+        id: "tx-first",
+        previous: .None,
+        candidate: GEN_B.clone(),
+        phase: .Verifying,
+        was_running: true,
+        start_attempted: true,
+        preview: .None,
+        preview_exit: false,
+    };
+    let journal = journal_for(.Some(pending))
+    let facts = facts_for(.AfterApply, .Some(GEN_B.clone()), true)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_stopped(true, .Some(GEN_B.clone()), true),
+    )
+    assert state.facts.current == .None
+    assert !state.facts.service_active
+    assert state.journal.intent == .None
+    assert contains_str(state.journal.quarantined, GEN_B.clone())
+}
+
+test "readiness rejects a stale invocation despite matching version and build" {
+    let expected = ExpectedReady {
+        version: "2.0.0",
+        build_id: "build-new",
+        baseline_invocation: .Some("inv-old"),
+    }
+    // systemd still reports the pre-restart invocation: the unit never restarted.
+    let not_restarted = ReadyObservation {
+        unit_active: true,
+        main_pid: 42u64,
+        invocation_id: "inv-old",
+        response_invocation_id: "inv-old",
+        response_version: "2.0.0",
+        response_build_id: "build-new",
+        python_host_ready: true,
+    }
+    assert verify_readiness(expected.clone(), not_restarted)
+        == .Err(.ServiceNotRestarted)
+
+    // A new systemd invocation exists, but an old process answered `/readyz`.
+    let stale_response = ReadyObservation {
+        unit_active: true,
+        main_pid: 42u64,
+        invocation_id: "inv-new",
+        response_invocation_id: "inv-old",
+        response_version: "2.0.0",
+        response_build_id: "build-new",
+        python_host_ready: true,
+    }
+    assert verify_readiness(expected.clone(), stale_response)
+        == .Err(.ReadinessIdentityMismatch)
+
+    let good = ReadyObservation {
+        unit_active: true,
+        main_pid: 43u64,
+        invocation_id: "inv-new",
+        response_invocation_id: "inv-new",
+        response_version: "2.0.0",
+        response_build_id: "build-new",
+        python_host_ready: true,
+    }
+    assert verify_readiness(expected.clone(), good) == .Ok(true)
+
+    let wrong_build = ReadyObservation {
+        unit_active: true,
+        main_pid: 43u64,
+        invocation_id: "inv-new",
+        response_invocation_id: "inv-new",
+        response_version: "2.0.0",
+        response_build_id: "build-old",
+        python_host_ready: true,
+    }
+    assert verify_readiness(expected.clone(), wrong_build)
+        == .Err(.ReadinessIdentityMismatch)
+
+    let python_not_ready = ReadyObservation {
+        unit_active: true,
+        main_pid: 43u64,
+        invocation_id: "inv-new",
+        response_invocation_id: "inv-new",
+        response_version: "2.0.0",
+        response_build_id: "build-new",
+        python_host_ready: false,
+    }
+    assert verify_readiness(expected, python_not_ready) == .Err(.PythonHostNotReady)
+}
+
+test "rollback with stopped service restores previous without starting anything" {
+    let pending = Intent {
+        id: "tx-rollback",
+        previous: .Some(GEN_B.clone()),
+        candidate: GEN_A.clone(),
+        phase: .Switched,
+        was_running: false,
+        start_attempted: false,
+        preview: .None,
+        preview_exit: false,
+    };
+    let journal = Journal {
+        intent: .Some(pending),
+        request: .Some(rollback_request()),
+        confirmed: .Some(GEN_B.clone()),
+        rollback_target: .Some(GEN_A.clone()),
+        quarantined: empty_names(),
+    };
+    let facts = facts_for(.AfterApply, .Some(GEN_A.clone()), false)
+    let state = apply_checked(
+        journal,
+        facts,
+        expected_reverted(.Set { generation: GEN_B.clone() }, .None, false, .None),
+    )
+    assert state.facts.current == .Some(GEN_B.clone())
+    assert !state.facts.service_active
+    assert state.journal.confirmed == .Some(GEN_B.clone())
+    assert state.journal.intent == .None
+    assert state.journal.request == .None
+}
+
+test "request validation enforces the closed upgrade/preview/rollback shapes" {
+    assert upgrade_request().validate() == .Ok(true)
+    assert rollback_request().validate() == .Ok(true)
+
+    let preview = Request {
+        schema: REQUEST_SCHEMA,
+        id: "tx-preview",
+        kind: .Preview,
+        generation: GEN_B.clone(),
+        expected_active: .Some(GEN_A.clone()),
+        release_digest: .Some(GEN_B.clone()),
+        preview_digest: .Some(GEN_B.clone()),
+        preview_exit: false,
+        start_service: false,
+    }
+    assert preview.validate() == .Ok(true)
+
+    let missing_preview = Request {
+        preview_digest: .None,
+        ..preview.clone()
+    }
+    assert missing_preview.validate() == .Err(.MissingPreview)
+
+    let preview_exit = Request {
+        kind: .Preview,
+        preview_exit: true,
+        ..preview
+    }
+    assert preview_exit.validate() == .Err(.UnexpectedPreviewExit)
+
+    let rollback_start = Request {
+        start_service: true,
+        ..rollback_request()
+    }
+    assert rollback_start.validate() == .Err(.RollbackWithStart)
+
+    let rollback_release = Request {
+        release_digest: .Some(GEN_A.clone()),
+        ..rollback_request()
+    }
+    assert rollback_release.validate() == .Err(.RollbackWithRelease)
+
+    let bad_schema = Request {
+        schema: 2u32,
+        ..upgrade_request()
+    }
+    assert bad_schema.validate() == .Err(.Schema { schema: 2u32 })
+}

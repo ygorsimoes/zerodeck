@@ -1,0 +1,535 @@
+/// Bounded, TTL-expiring replay cache for in-flight and completed unacknowledged WS RPC calls.
+///
+/// Authority:
+/// - `crates/zerodeck-server/src/ws_sync.rs:58-348` (`WsSyncCache`, `CacheEntry`, eviction, TTL)
+/// - `crates/zerodeck-server/src/state.rs:107-111` (default capacity 256, TTL 300 s,
+///   in-flight 64, queued 1024, global in-flight 256)
+/// - `packages/contracts/limits.blood:11-33` (mirrored limit constants)
+///
+/// Invariants:
+/// 1. Only `Completed` entries expire; TTL starts at **completion** (`stored_at_ns`), not admission.
+/// 2. Expiry boundary matches `ws_sync.rs:321`: `now_ns - stored_at_ns < ttl_ns` stays alive;
+///    at exactly `ttl_ns` (300 s) the entry is expired and pruned.
+/// 3. Only `Completed` entries count toward `capacity` (default 256). Under pressure, the
+///    oldest `Completed` entry (lowest `seq`) is evicted.
+/// 4. `InFlight` entries NEVER expire and are NEVER evicted for capacity.
+/// 5. `capacity == 0` completes and notifies waiters without retaining a `Completed` entry
+///    (`ws_sync.rs:289-293`).
+/// 6. `evict_id(scope, id)` removes ONLY `Completed` entries matching `(scope, id)` across all
+///    routes and `args_key`s (including reused ids with different args), leaving `InFlight`
+///    entries and other scopes untouched (`ws_sync.rs:241-246`).
+///
+/// Pure domain module (`caps: []`, no clock, no sockets, no `needs`).
+namespace replay
+
+/// Default completed-entry retention capacity (`crates/zerodeck-server/src/state.rs:107`).
+pub const DEFAULT_CACHE_CAPACITY: u64 = 256u64
+
+/// Default TTL for completed entries: 300 s in nanoseconds
+/// (`crates/zerodeck-server/src/state.rs:108`).
+pub const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
+
+/// Default per-connection executing call cap (`crates/zerodeck-server/src/state.rs:109`).
+pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+
+/// Default per-connection waiting call cap (`crates/zerodeck-server/src/state.rs:110`).
+pub const DEFAULT_MAX_WAITING: u64 = 1024u64
+
+/// Default global executing call cap across all connections
+/// (`crates/zerodeck-server/src/state.rs:111`).
+pub const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+/// Wire reply frame stored in the replay cache (independent of socket transport).
+@derive(Eq)
+pub enum ReplyFrame {
+    Reply { id: u64, result_json: str },
+    Error { id: u64, name: str, message: str },
+    Discard { id: u64 },
+}
+
+/// State of one entry in `ReplayCache`.
+@derive(Eq)
+pub enum CacheEntryState {
+    /// Call has been admitted and has not completed yet. Never expires; never evicted by capacity.
+    InFlight {
+        has_permit: bool,
+        leader_waiting: bool,
+        joined_waiters: u64,
+    },
+    /// Call completed at `stored_at_ns` with monotonic completion order `seq`.
+    Completed {
+        reply: ReplyFrame,
+        stored_at_ns: u64,
+        seq: u64,
+    },
+}
+
+/// One keyed cache entry `(scope, id, route, args_key) -> CacheEntryState`.
+@derive(Eq)
+pub struct CacheEntry {
+    pub key: DedupKey,
+    pub state: CacheEntryState,
+}
+
+/// Outcome returned when a leader publishes a completed reply.
+@derive(Copy, Eq)
+pub struct CompleteOutcome {
+    /// `true` if a `Completed` entry is now retained (`false` when `capacity == 0`).
+    pub retained: bool,
+    /// `true` if a matching `InFlight` entry was transitioned.
+    pub had_in_flight: bool,
+    /// Total waiters (leader if still waiting + joined waiters) to notify with the reply.
+    pub waiters_to_notify: u64,
+    /// `true` if the completed `InFlight` entry was holding an execution permit.
+    pub released_permit: bool,
+}
+
+/// Pure replay cache and quota state.
+@derive(Eq)
+pub struct ReplayCache {
+    pub capacity: u64,
+    pub ttl_ns: u64,
+    pub max_executing: u64,
+    pub max_waiting: u64,
+    pub max_global_executing: u64,
+    pub next_seq: u64,
+    pub conn_executing: u64,
+    pub conn_waiting: u64,
+    pub global_executing: u64,
+    pub entries: Vec<CacheEntry>,
+}
+
+/// Creates a `ReplayCache` with explicit capacity, TTL, and concurrency limits.
+pub fn ReplayCache.with_limits(
+    capacity: u64,
+    ttl_ns: u64,
+    max_executing: u64,
+    max_waiting: u64,
+    max_global_executing: u64,
+) -> ReplayCache {
+    ReplayCache {
+        capacity,
+        ttl_ns,
+        max_executing,
+        max_waiting,
+        max_global_executing,
+        next_seq: 0u64,
+        conn_executing: 0u64,
+        conn_waiting: 0u64,
+        global_executing: 0u64,
+        entries: Vec.new<CacheEntry>(),
+    }
+}
+
+/// Creates a `ReplayCache` with production defaults (`state.rs:107-111`).
+pub fn ReplayCache.default() -> ReplayCache {
+    ReplayCache.with_limits(
+        DEFAULT_CACHE_CAPACITY,
+        DEFAULT_CACHE_TTL_NS,
+        DEFAULT_MAX_EXECUTING,
+        DEFAULT_MAX_WAITING,
+        DEFAULT_MAX_GLOBAL_EXECUTING,
+    )
+}
+
+/// Maximum per-connection pending calls (`max_executing + max_waiting`, `ws/socket.rs:197-205`).
+pub fn ReplayCache.pending_limit(cache: ReplayCache) -> u64 {
+    sat_add(cache.max_executing, cache.max_waiting)
+}
+
+/// Current per-connection pending calls (`conn_executing + conn_waiting`).
+pub fn ReplayCache.pending_count(cache: ReplayCache) -> u64 {
+    sat_add(cache.conn_executing, cache.conn_waiting)
+}
+
+/// Number of `Completed` entries currently retained.
+pub fn ReplayCache.completed_count(cache: ReplayCache) -> u64 {
+    let count = 0u64
+    for entry in cache.entries {
+        if entry.state is .Completed { .. } {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Number of `InFlight` entries currently tracked.
+pub fn ReplayCache.in_flight_count(cache: ReplayCache) -> u64 {
+    let count = 0u64
+    for entry in cache.entries {
+        if entry.state is .InFlight { .. } {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Removes entry at `idx` from `entries`.
+priv fn remove_at(entries: Vec<CacheEntry>, idx: u64) -> Vec<CacheEntry> {
+    let n = entries.len()
+    let next = Vec.with_capacity<CacheEntry>(n - 1u64)
+    let j = 0u64
+    while j < n {
+        if j != idx {
+            next.push(entries[j].clone())
+        }
+        j = j + 1u64
+    }
+    next
+}
+
+/// Removes `Completed` entries whose age at `now_ns` is `>= ttl_ns`
+/// (`crates/zerodeck-server/src/ws_sync.rs:317-324`).
+/// `InFlight` entries never expire.
+pub fn ReplayCache.prune_expired(mut cache: ReplayCache, now_ns: u64) {
+    let kept = Vec.new<CacheEntry>()
+    for entry in cache.entries {
+        let keep = match entry.state {
+            .InFlight { .. } => true,
+            .Completed { stored_at_ns, .. } => sat_sub(now_ns, stored_at_ns) < cache.ttl_ns,
+        }
+        if keep {
+            kept.push(entry.clone())
+        }
+    }
+    cache.entries = kept
+}
+
+/// Finds the index of `key` in `cache.entries`, if present.
+pub fn ReplayCache.find_index(cache: ReplayCache, key: DedupKey) -> Option<u64> {
+    let n = cache.entries.len()
+    let i = 0u64
+    while i < n {
+        if cache.entries[i].key == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Looks up the current state of `key` without mutating or pruning.
+pub fn ReplayCache.get(cache: ReplayCache, key: DedupKey) -> Option<CacheEntryState> {
+    match cache.find_index(key) {
+        .Some(idx) => .Some(cache.entries[idx].state.clone()),
+        .None => .None,
+    }
+}
+
+/// Evicts the oldest `Completed` entries (smallest `seq`) until `completed_count <= capacity`.
+/// `InFlight` entries are never evicted (`crates/zerodeck-server/src/ws_sync.rs:326-347`).
+pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
+    loop {
+        let completed = 0u64
+        let found_oldest = false
+        let oldest_seq = U64_MAX
+        let oldest_idx = 0u64
+        let n = cache.entries.len()
+        let i = 0u64
+        while i < n {
+            match cache.entries[i].state {
+                .Completed { seq, .. } => {
+                    completed = completed + 1u64
+                    if !found_oldest || seq < oldest_seq {
+                        found_oldest = true
+                        oldest_seq = seq
+                        oldest_idx = i
+                    }
+                }
+                .InFlight { .. } => {}
+            }
+            i = i + 1u64
+        }
+        if completed <= cache.capacity || !found_oldest {
+            break
+        }
+        cache.entries = remove_at(cache.entries, oldest_idx)
+    }
+}
+
+/// Inserts a new `InFlight` entry for `key` with the leader attached as waiting for its permit.
+/// Caller must ensure `key` is not already present.
+pub fn ReplayCache.insert_in_flight(mut cache: ReplayCache, key: DedupKey) {
+    cache.entries.push(CacheEntry {
+        key: key.clone(),
+        state: .InFlight {
+            has_permit: false,
+            leader_waiting: true,
+            joined_waiters: 0u64,
+        },
+    })
+    cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+}
+
+/// Increments the joined-waiter count on an existing `InFlight` entry and reserves one pending
+/// slot. Returns `true` if `key` was `InFlight`.
+pub fn ReplayCache.add_waiter(mut cache: ReplayCache, key: DedupKey) -> bool {
+    let .Some(idx) = cache.find_index(key) else {
+        return false
+    }
+    match cache.entries[idx].state {
+        .InFlight { has_permit, leader_waiting, joined_waiters } => {
+            cache.entries[idx].state = .InFlight {
+                has_permit,
+                leader_waiting,
+                joined_waiters: sat_add(joined_waiters, 1u64),
+            }
+            cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+            true
+        }
+        .Completed { .. } => false,
+    }
+}
+
+/// Marks a waiter (leader or joined) as having stopped waiting (e.g. client deadline expired or
+/// disconnected) WITHOUT aborting the `InFlight` entry (`crates/zerodeck-server/src/ws/socket.rs:344-349`).
+/// Releases one pending waiting slot when a waiter was actually detached.
+pub fn ReplayCache.detach_waiter(
+    mut cache: ReplayCache,
+    key: DedupKey,
+    is_leader: bool,
+) -> bool {
+    let .Some(idx) = cache.find_index(key) else {
+        return false
+    }
+    match cache.entries[idx].state {
+        .InFlight { has_permit, leader_waiting, joined_waiters } => {
+            if is_leader && leader_waiting {
+                cache.entries[idx].state = .InFlight {
+                    has_permit,
+                    leader_waiting: false,
+                    joined_waiters,
+                }
+                cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
+                true
+            } else if !is_leader && joined_waiters > 0u64 {
+                cache.entries[idx].state = .InFlight {
+                    has_permit,
+                    leader_waiting,
+                    joined_waiters: joined_waiters - 1u64,
+                }
+                cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
+                true
+            } else {
+                false
+            }
+        }
+        .Completed { .. } => false,
+    }
+}
+
+/// Grants per-connection and global execution permits to an `InFlight` leader that does not yet
+/// hold a permit. Moves the leader's pending slot from `conn_waiting` to `conn_executing` (when
+/// the leader is still waiting). Does not mutate anything on refusal.
+pub fn ReplayCache.try_acquire_permit(mut cache: ReplayCache, key: DedupKey) -> bool {
+    if cache.conn_executing >= cache.max_executing
+        || cache.global_executing >= cache.max_global_executing
+    {
+        return false
+    }
+    let .Some(idx) = cache.find_index(key) else {
+        return false
+    }
+    match cache.entries[idx].state {
+        .InFlight { has_permit, leader_waiting, joined_waiters } => {
+            if has_permit {
+                return false
+            }
+            cache.entries[idx].state = .InFlight {
+                has_permit: true,
+                leader_waiting,
+                joined_waiters,
+            }
+            if leader_waiting {
+                cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
+            }
+            cache.conn_executing = sat_add(cache.conn_executing, 1u64)
+            cache.global_executing = sat_add(cache.global_executing, 1u64)
+            true
+        }
+        .Completed { .. } => false,
+    }
+}
+
+/// Undoes an `InFlight` reservation (e.g. permit exhaustion before execution, or leader abort).
+/// Never removes a `Completed` entry (`crates/zerodeck-server/src/ws_sync.rs:310-315`).
+/// Releases any permit and pending waiting slots held by that `InFlight` entry.
+pub fn ReplayCache.abort_in_flight(mut cache: ReplayCache, key: DedupKey) -> bool {
+    let .Some(idx) = cache.find_index(key) else {
+        return false
+    }
+    match cache.entries[idx].state {
+        .InFlight { has_permit, leader_waiting, joined_waiters } => {
+            if has_permit {
+                cache.conn_executing = sat_sub(cache.conn_executing, 1u64)
+                cache.global_executing = sat_sub(cache.global_executing, 1u64)
+            } else if leader_waiting {
+                cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
+            }
+            cache.conn_waiting = sat_sub(cache.conn_waiting, joined_waiters)
+            cache.entries = remove_at(cache.entries, idx)
+            true
+        }
+        .Completed { .. } => false,
+    }
+}
+
+/// Completes a call at `now_ns`: prunes expired entries, starts the TTL clock at `now_ns`
+/// (completion time), enforces `capacity` by evicting the oldest `Completed` entry, and releases
+/// the leader's permit and waiter slots (`crates/zerodeck-server/src/ws_sync.rs:280-308`).
+///
+/// When `capacity == 0`, removes the `InFlight` marker without storing a `Completed` reply.
+pub fn ReplayCache.complete(
+    mut cache: ReplayCache,
+    now_ns: u64,
+    key: DedupKey,
+    reply: ReplyFrame,
+) -> CompleteOutcome {
+    cache.prune_expired(now_ns)
+
+    let maybe_idx = cache.find_index(key.clone())
+    match maybe_idx {
+        .Some(idx) => match cache.entries[idx].state {
+            .InFlight { has_permit, leader_waiting, joined_waiters } => {
+                let waiters_to_notify = sat_add(
+                    if leader_waiting { 1u64 } else { 0u64 },
+                    joined_waiters,
+                )
+                if has_permit {
+                    cache.conn_executing = sat_sub(cache.conn_executing, 1u64)
+                    cache.global_executing = sat_sub(cache.global_executing, 1u64)
+                } else if leader_waiting {
+                    cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
+                }
+                cache.conn_waiting = sat_sub(cache.conn_waiting, joined_waiters)
+                if cache.capacity == 0u64 {
+                    cache.entries = remove_at(cache.entries, idx)
+                    return CompleteOutcome {
+                        retained: false,
+                        had_in_flight: true,
+                        waiters_to_notify,
+                        released_permit: has_permit,
+                    }
+                }
+                let seq = cache.next_seq
+                cache.next_seq = sat_add(cache.next_seq, 1u64)
+                cache.entries[idx].state = .Completed {
+                    reply: reply.clone(),
+                    stored_at_ns: now_ns,
+                    seq,
+                }
+                cache.enforce_capacity()
+                CompleteOutcome {
+                    retained: true,
+                    had_in_flight: true,
+                    waiters_to_notify,
+                    released_permit: has_permit,
+                }
+            }
+            .Completed { .. } => {
+                if cache.capacity == 0u64 {
+                    return CompleteOutcome {
+                        retained: false,
+                        had_in_flight: false,
+                        waiters_to_notify: 0u64,
+                        released_permit: false,
+                    }
+                }
+                let seq = cache.next_seq
+                cache.next_seq = sat_add(cache.next_seq, 1u64)
+                cache.entries[idx].state = .Completed {
+                    reply: reply.clone(),
+                    stored_at_ns: now_ns,
+                    seq,
+                }
+                cache.enforce_capacity()
+                CompleteOutcome {
+                    retained: true,
+                    had_in_flight: false,
+                    waiters_to_notify: 0u64,
+                    released_permit: false,
+                }
+            }
+        },
+        .None => {
+            if cache.capacity == 0u64 {
+                return CompleteOutcome {
+                    retained: false,
+                    had_in_flight: false,
+                    waiters_to_notify: 0u64,
+                    released_permit: false,
+                }
+            }
+            let seq = cache.next_seq
+            cache.next_seq = sat_add(cache.next_seq, 1u64)
+            cache.entries.push(CacheEntry {
+                key: key.clone(),
+                state: .Completed {
+                    reply: reply.clone(),
+                    stored_at_ns: now_ns,
+                    seq,
+                },
+            })
+            cache.enforce_capacity()
+            CompleteOutcome {
+                retained: true,
+                had_in_flight: false,
+                waiters_to_notify: 0u64,
+                released_permit: false,
+            }
+        }
+    }
+}
+
+/// Evicts ONLY `Completed` entries matching `(scope, id)` (across all routes and `args_key`s,
+/// including ids reused with different arguments) when the client sends `RECEIVED_RESPONSE`
+/// (`crates/zerodeck-server/src/ws_sync.rs:241-246`).
+/// Returns the count of evicted entries.
+pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -> u64 {
+    let kept = Vec.new<CacheEntry>()
+    let evicted = 0u64
+    for entry in cache.entries {
+        let should_evict = match entry.state {
+            .Completed { .. } => entry.key.scope == scope && entry.key.id == id,
+            .InFlight { .. } => false,
+        }
+        if should_evict {
+            evicted = evicted + 1u64
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    cache.entries = kept
+    evicted
+}
+
+/// Resets per-connection waiter counters on disconnect while keeping daemon-owned `InFlight`
+/// mutations and their global execution permits alive (`ws/socket.rs:344-349`).
+pub fn ReplayCache.disconnect_connection(mut cache: ReplayCache) {
+    let n = cache.entries.len()
+    let i = 0u64
+    while i < n {
+        match cache.entries[i].state {
+            .InFlight { has_permit, .. } => {
+                cache.entries[i].state = .InFlight {
+                    has_permit,
+                    leader_waiting: false,
+                    joined_waiters: 0u64,
+                }
+            }
+            .Completed { .. } => {}
+        }
+        i = i + 1u64
+    }
+    cache.conn_waiting = 0u64
+}

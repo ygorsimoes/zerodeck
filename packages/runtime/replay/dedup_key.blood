@@ -1,0 +1,233 @@
+/// Canonical deduplication key for WebSocket `CALL` / `FULL_SYNC` replay caching.
+///
+/// Implements Policy 2 of `docs/migration/zerodeck-blood-analysis.md` §6.1:
+/// - Parses `args` JSON via `std.json.Value.parse` (NO `std.crypto`, NO raw socket bytes).
+/// - Normalizes numbers using `std.json.Value`'s numeric views (matching `serde_json`
+///   byte-for-byte on integers and finite floats via `std.json.encode`):
+///   - `as_u64()` first -> exact unsigned integer (`"0"`, `"1"`, `"9007199254740993"`,
+///     `"18446744073709551615"`). No 53-bit float truncation.
+///   - `as_i64()` next -> exact signed integer (`"-0"` yields `Some(0)` -> `"0"`, matching
+///     Rust `serde_json`; `"-9223372036854775808"` stays exact).
+///   - `as_f64()` next -> finite IEEE-754 float encoded via `std.json.encode(f)`
+///     (`"1.0"`, `"1e0"`, `"1.00"`, `"10e-1"` -> `"1.0"`; `"0.0"` -> `"0.0"`;
+///     `"-0.0"` -> `"-0.0"`; `"1.2300"` -> `"1.23"`; `"1e2"` -> `"100.0"`;
+///     `"1e-5"` -> `"0.00001"`; `"1e20"` -> `"1e+20"`).
+///   - Out-of-range numbers where all three views return `None` (e.g. `"1e309"`) fail closed
+///     with `Err(.InvalidNumber)`.
+/// - Deduplicates object keys with **last wins** (after JSON string unescaping, so
+///   `{"\u0061":1,"a":2}` collapses to `{"a":2}`).
+/// - Sorts object keys lexicographically by UTF-8 byte order (matching Rust `BTreeMap<String, Value>`
+///   when `serde_json` is built without `preserve_order`, as in `crates/zerodeck-server/src/ws_sync.rs:351`).
+/// - Emits compact JSON with no insignificant whitespace and canonical string escapes via
+///   `std.json.encode` (`"\u0041\/a"` -> `"A/a"`, `"\u00e9"` -> `"é"`, `"\uD83D\uDE00"` -> `"😀"`).
+///
+/// Observed behavior of Blood 0.0.22 `std.json.Value.parse` (probed directly):
+/// - Preserves raw number text inside `Value.Number` (`"1.0"`, `"1e0"`, `"-0"` stay distinct
+///   if encoded directly without normalizing through `as_u64`/`as_i64`/`as_f64`).
+/// - Preserves object insertion order and keeps duplicate keys (`len=3` for `{"b":1,"a":2,"b":3}`).
+/// - Unescapes JSON strings and surrogate pairs during parse.
+/// - Strips insignificant whitespace on encode.
+///
+/// Dirty-case collision table (verified in `replay_tests.blood`):
+/// | Pair / input | Canonical | Collides? |
+/// |---|---|---|
+/// | `1` vs `1.0` | `1` vs `1.0` | NO (int vs float, matching `serde_json::Value`) |
+/// | `1.0` vs `1e0` vs `1.00` vs `10e-1` | `1.0` | YES |
+/// | `0` vs `-0` | `0` | YES (`as_i64("-0") == Some(0)`, matching `serde_json`) |
+/// | `0` vs `0.0` vs `-0.0` | `0` vs `0.0` vs `-0.0` | NO |
+/// | `{"b":1,"a":2}` vs `{"a":2,"b":1}` | `{"a":2,"b":1}` | YES |
+/// | `[ 1 , { "b" : 2 , "a" : 1 } ]` vs `[1,{"a":1,"b":2}]` | `[1,{"a":1,"b":2}]` | YES |
+/// | `"\u0041\/a"` vs `"A/a"` | `"A/a"` | YES |
+/// | `"\u00e9"` vs `"é"` | `"é"` | YES |
+/// | `"\uD83D\uDE00"` vs `"😀"` | `"😀"` | YES |
+/// | `{"a":1,"a":2}` vs `{"a":2}` | `{"a":2}` | YES (last wins) |
+/// | `{"b":1,"a":2,"b":3}` vs `{"a":2,"b":3}` | `{"a":2,"b":3}` | YES (last wins + sort) |
+/// | `{"\u0061":1,"a":2}` vs `{"a":2}` | `{"a":2}` | YES (unescape + last wins) |
+/// | `9007199254740992` vs `9007199254740993` | distinct | NO (exact `u64`, no 53-bit loss) |
+///
+/// Authority: `crates/zerodeck-server/src/ws_sync.rs:22-23,350-353`.
+/// Pure domain module (`caps: []`, no I/O, no `needs`, no `std.crypto`).
+namespace replay
+
+/// Maximum JSON nesting depth accepted during canonicalization (matches `serde_json` default).
+pub const MAX_JSON_DEPTH: u64 = 128u64
+
+/// Composite deduplication key `(scope, id, route, args_key)`
+/// (`crates/zerodeck-server/src/ws_sync.rs:23`).
+@derive(Eq)
+pub struct DedupKey {
+    pub scope: SyncScope,
+    pub id: u64,
+    pub route: str,
+    pub args_key: str,
+}
+
+/// Errors produced while canonicalizing WS call arguments.
+@derive(Copy, Eq)
+pub enum DedupError {
+    InvalidJson,
+    InvalidNumber,
+    MaxDepthExceeded,
+}
+
+priv struct CanonicalEntry {
+    key: str,
+    value: str,
+}
+
+/// Lexicographical comparison by UTF-8 byte order (matches Rust `String::cmp` / `BTreeMap`).
+priv fn str_byte_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_entries(entries: Vec<CanonicalEntry>) -> Vec<CanonicalEntry> {
+    let out = Vec.with_capacity<CanonicalEntry>(entries.len())
+    for e in entries {
+        out.push(CanonicalEntry { key: e.key.clone(), value: e.value.clone() })
+    }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if str_byte_less(out[j].key, out[i].key) {
+                let tmp = CanonicalEntry { key: out[i].key.clone(), value: out[i].value.clone() }
+                out[i] = CanonicalEntry { key: out[j].key.clone(), value: out[j].value.clone() }
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn upsert_entry(mut entries: Vec<CanonicalEntry>, key: str, value: str) {
+    let n = entries.len()
+    let i = 0u64
+    while i < n {
+        if entries[i].key == key {
+            entries[i] = CanonicalEntry { key: key.clone(), value: value.clone() }
+            return
+        }
+        i = i + 1u64
+    }
+    entries.push(CanonicalEntry { key: key.clone(), value: value.clone() })
+}
+
+priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupError> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err(.MaxDepthExceeded)
+    }
+    match v {
+        .Null => .Ok("null"),
+        .Bool(b) => if b { .Ok("true") } else { .Ok("false") },
+        .Number(_) => {
+            match v.as_u64() {
+                .Some(u) => .Ok(std.json.encode(u)),
+                .None => match v.as_i64() {
+                    .Some(i) => .Ok(std.json.encode(i)),
+                    .None => match v.as_f64() {
+                        .Some(f) => .Ok(std.json.encode(f)),
+                        .None => .Err(.InvalidNumber),
+                    },
+                },
+            }
+        }
+        .Str(s) => .Ok(std.json.encode(s)),
+        .List(items) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8) // '['
+            let n = items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(44u8) // ','
+                }
+                let elem = canonicalize_node(items[i].clone(), depth + 1u64)?
+                out.push_str(elem)
+            }
+            out.push_byte(93u8) // ']'
+            let text = try {
+                out.into_str()?
+            } catch {
+                std.Malformed { .. } => return .Err(.InvalidJson),
+            }
+            .Ok(text)
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err(.InvalidJson)
+            }
+            let deduped = Vec.new<CanonicalEntry>()
+            let n = keys.len()
+            for i in 0u64..n {
+                let canon_val = canonicalize_node(values[i].clone(), depth + 1u64)?
+                upsert_entry(mut deduped, keys[i].clone(), canon_val)
+            }
+            let sorted = sort_entries(deduped)
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8) // '{'
+            let m = sorted.len()
+            for i in 0u64..m {
+                if i > 0u64 {
+                    out.push_byte(44u8) // ','
+                }
+                out.push_str(std.json.encode(sorted[i].key))
+                out.push_byte(58u8) // ':'
+                out.push_str(sorted[i].value)
+            }
+            out.push_byte(125u8) // '}'
+            let text = try {
+                out.into_str()?
+            } catch {
+                std.Malformed { .. } => return .Err(.InvalidJson),
+            }
+            .Ok(text)
+        }
+    }
+}
+
+/// Canonicalizes a parsed `std.json.Value` according to Policy 2 of §6.1.
+pub fn canonicalize_value(v: std.json.Value) -> Result<str, DedupError> {
+    canonicalize_node(v, 0u64)
+}
+
+/// Parses and canonicalizes raw JSON text according to Policy 2 of §6.1.
+/// Never hashes or compares raw socket bytes.
+pub fn canonicalize_args_json(raw_json: str) -> Result<str, DedupError> {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            if expected == "at most 128 levels of nesting" {
+                return .Err(.MaxDepthExceeded)
+            }
+            return .Err(.InvalidJson)
+        }
+    }
+    canonicalize_value(parsed)
+}
+
+/// Constructs a canonical `DedupKey` from `(scope, id, route, raw_args_json)`.
+pub fn make_dedup_key(
+    scope: SyncScope,
+    id: u64,
+    route: str,
+    raw_args_json: str,
+) -> Result<DedupKey, DedupError> {
+    let args_key = canonicalize_args_json(raw_args_json)?
+    .Ok(DedupKey {
+        scope: scope.clone(),
+        id,
+        route: route.clone(),
+        args_key,
+    })
+}

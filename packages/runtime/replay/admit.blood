@@ -1,0 +1,198 @@
+/// Pure WebSocket call admission, deduplication, ACK, and `FULL_SYNC` decision machine.
+///
+/// Authority:
+/// - `crates/zerodeck-protocol/src/ws.rs:9-17` (`WsMessageType` integer wire codes)
+/// - `crates/zerodeck-server/src/ws/dispatch.rs:33-45` (`is_replay_safe` 8-route allowlist)
+/// - `crates/zerodeck-server/src/ws_sync.rs:26,184-279` (`INDETERMINATE_CALL_OUTCOME`, `begin`)
+/// - `crates/zerodeck-server/src/ws/socket.rs:197-270` (`CallLimiter`, `TooManyPendingCalls`, ACK)
+/// - `packages/contracts/routes.blood:100-109` (`REPLAY_SAFE_ROUTES`)
+/// - `packages/contracts/wire.blood:28-34` (`WS_CODE_*`)
+///
+/// Pure domain module (`caps: []`, no sockets, no threads, no real clock, no `needs`).
+namespace replay
+
+/// Wire discriminators matching `crates/zerodeck-protocol/src/ws.rs:9-17`
+/// and `packages/contracts/wire.blood:28-34`.
+pub const WS_CODE_ERROR: i16 = -1i16
+pub const WS_CODE_CALL: i16 = 0i16
+pub const WS_CODE_REPLY: i16 = 1i16
+pub const WS_CODE_DISCARD: i16 = 2i16
+pub const WS_CODE_RECEIVED_RESPONSE: i16 = 3i16
+pub const WS_CODE_FULL_SYNC: i16 = 4i16
+pub const WS_CODE_EVENT: i16 = 5i16
+
+/// Canonical wire error names (`ws_sync.rs:26`, `ws/socket.rs:251`, `packages/contracts/error.blood`).
+pub const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
+pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+pub const ERR_INVALID_SESSION: str = "InvalidSession"
+pub const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
+pub const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
+
+/// Exact 8 side-effect-free routes allowed to re-execute on an unrecorded `FULL_SYNC`
+/// (`crates/zerodeck-server/src/ws/dispatch.rs:33-45`, `packages/contracts/routes.blood:100-109`).
+/// Every other route — including unknown routes and arbitrary plugin methods — fails closed.
+pub const REPLAY_SAFE_ROUTES: [str; 8] = [
+    "utilities/ping",
+    "utilities/filepicker",
+    "loader/get_plugins",
+    "loader/get_settings",
+    "zerodeck/health",
+    "zerodeck/update_status",
+    "zerodeck/system/status",
+    "zerodeck/system/operation",
+]
+
+/// Returns `true` iff `route` is in the 8-route positive replay allowlist.
+pub fn is_replay_safe(route: str) -> bool {
+    for safe in REPLAY_SAFE_ROUTES {
+        if safe == route {
+            return true
+        }
+    }
+    false
+}
+
+/// Typed reason returned by `admit` when a call cannot be admitted as `Leader`, `Join`, or `Replay`.
+@derive(Copy, Eq)
+pub enum IndeterminateReason {
+    /// Unrecorded `FULL_SYNC` for a route not in `REPLAY_SAFE_ROUTES`.
+    IndeterminateCallOutcome,
+    /// Per-connection pending queue (`max_executing + max_waiting`) or global executing quota full.
+    TooManyPendingCalls,
+    /// Present `session` query parameter failed validation (`scope.blood`).
+    InvalidSession,
+    /// `args` JSON failed parsing, number normalization, or depth limit (`dedup_key.blood`).
+    InvalidArgsJson,
+    /// Wire code is not an inbound replay-machine message (`CALL=0`, `ACK=3`, `FULL_SYNC=4`).
+    UnexpectedMessageDirection { code: i16 },
+}
+
+/// Returns the wire error name for an `IndeterminateReason`.
+pub fn IndeterminateReason.error_name(reason: IndeterminateReason) -> str {
+    match reason {
+        .IndeterminateCallOutcome => ERR_INDETERMINATE_CALL_OUTCOME,
+        .TooManyPendingCalls => ERR_TOO_MANY_PENDING_CALLS,
+        .InvalidSession => ERR_INVALID_SESSION,
+        .InvalidArgsJson => ERR_INVALID_ARGS_JSON,
+        .UnexpectedMessageDirection { .. } => ERR_UNEXPECTED_MESSAGE_DIRECTION,
+    }
+}
+
+/// Outcome of the replay admission machine.
+@derive(Eq)
+pub enum AdmitOutcome {
+    /// Caller owns a newly inserted `InFlight` entry and must acquire permits, execute, and
+    /// call `complete` (or `abort_in_flight` on failure/permit exhaustion).
+    Leader { key: DedupKey, replay_safe: bool },
+    /// Call joined an already `InFlight` entry without spawning duplicate execution.
+    Join { key: DedupKey },
+    /// Cached `Completed` outcome returned immediately without re-executing.
+    Replay { reply: ReplyFrame },
+    /// `RECEIVED_RESPONSE` (code 3) evicted `evicted` matching `Completed` entries in `(scope, id)`.
+    Acked { evicted: u64 },
+    /// Call was refused or cannot be answered safely without execution.
+    Indeterminate { reason: IndeterminateReason },
+}
+
+/// Admits one inbound WebSocket frame into `cache` at injected monotonic time `now_ns`.
+///
+/// Admission table (aligned with `ws_sync.rs:241-279` and `ws/socket.rs:230-270`):
+/// 1. `code == 3` (`RECEIVED_RESPONSE` / ACK): evicts ONLY `Completed` entries matching
+///    `(scope, id)` (all routes/args) and returns `.Acked { evicted }`. Never touches `InFlight`.
+/// 2. `code` not in `{0, 4}`: returns `.Indeterminate { reason: .UnexpectedMessageDirection { code } }`.
+/// 3. Invalid `args` JSON (syntax, out-of-range float, depth > 128): returns
+///    `.Indeterminate { reason: .InvalidArgsJson }` without mutating cache or quotas.
+/// 4. Per-connection queue full (`conn_executing + conn_waiting >= max_executing + max_waiting`,
+///    default `64 + 1024 = 1088`): returns `.Indeterminate { reason: .TooManyPendingCalls }`
+///    WITHOUT creating a cache entry or success result (`ws/socket.rs:246-254`).
+/// 5. Existing `Completed` entry (unexpired at `now_ns`): returns `.Replay { reply }`.
+/// 6. Existing `InFlight` entry: increments `joined_waiters` and `conn_waiting`, returns `.Join { key }`.
+/// 7. Missing entry + `code == 0` (`CALL`): inserts `InFlight`, increments `conn_waiting`,
+///    returns `.Leader { key, replay_safe }`.
+/// 8. Missing entry + `code == 4` (`FULL_SYNC`) + `is_replay_safe(route)`: inserts `InFlight`,
+///    increments `conn_waiting`, returns `.Leader { key, replay_safe: true }`.
+/// 9. Missing entry + `code == 4` (`FULL_SYNC`) + non-safe route: returns
+///    `.Indeterminate { reason: .IndeterminateCallOutcome }` without inserting any cache entry.
+pub fn admit(
+    mut cache: ReplayCache,
+    now_ns: u64,
+    scope: SyncScope,
+    code: i16,
+    id: u64,
+    route: str,
+    args_json: str,
+) -> AdmitOutcome {
+    cache.prune_expired(now_ns)
+
+    // ACK (`RECEIVED_RESPONSE`, code 3): always processed even when call queue is full,
+    // matching `ws/socket.rs:258-261`.
+    if code == WS_CODE_RECEIVED_RESPONSE {
+        let evicted = cache.evict_id(scope, id)
+        return .Acked { evicted }
+    }
+
+    // Only `CALL` (0) and `FULL_SYNC` (4) are admitted into the replay machine.
+    if code != WS_CODE_CALL && code != WS_CODE_FULL_SYNC {
+        return .Indeterminate { reason: .UnexpectedMessageDirection { code } }
+    }
+
+    // Canonicalize args before reserving any slot or mutating cache state.
+    let .Ok(key) = make_dedup_key(scope, id, route.clone(), args_json) else {
+        return .Indeterminate { reason: .InvalidArgsJson }
+    }
+
+    // Per-connection queue bound (`ws/socket.rs:246-254`): fail fast with `TooManyPendingCalls`
+    // without creating any cache entry or success result.
+    if cache.pending_count() >= cache.pending_limit() {
+        return .Indeterminate { reason: .TooManyPendingCalls }
+    }
+
+    // Check existing entry for `(scope, id, route, args_key)`.
+    match cache.get(key.clone()) {
+        .Some(.Completed { reply, .. }) => {
+            return .Replay { reply }
+        }
+        .Some(.InFlight { .. }) => {
+            let _ = cache.add_waiter(key.clone())
+            return .Join { key }
+        }
+        .None => {}
+    }
+
+    let safe = is_replay_safe(route)
+    if code == WS_CODE_FULL_SYNC && !safe {
+        return .Indeterminate { reason: .IndeterminateCallOutcome }
+    }
+
+    cache.insert_in_flight(key.clone())
+    .Leader { key, replay_safe: safe }
+}
+
+/// Convenience wrapper that validates the optional raw `session` parameter before calling `admit`.
+pub fn admit_with_raw_session(
+    mut cache: ReplayCache,
+    now_ns: u64,
+    raw_session: Option<str>,
+    code: i16,
+    id: u64,
+    route: str,
+    args_json: str,
+) -> AdmitOutcome {
+    let .Ok(scope) = parse_session_param(raw_session) else {
+        return .Indeterminate { reason: .InvalidSession }
+    }
+    admit(mut cache, now_ns, scope, code, id, route, args_json)
+}
+
+/// Atomically acquires execution permits for an admitted `Leader`, or rolls back its `InFlight`
+/// reservation on exhaustion (so no dangling reservation or fake success result remains).
+pub fn acquire_or_rollback(
+    mut cache: ReplayCache,
+    key: DedupKey,
+) -> Result<(), IndeterminateReason> {
+    if cache.try_acquire_permit(key.clone()) {
+        return .Ok(())
+    }
+    let _ = cache.abort_in_flight(key)
+    .Err(.TooManyPendingCalls)
+}

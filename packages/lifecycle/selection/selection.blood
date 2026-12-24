@@ -876,7 +876,7 @@ pub fn select_preview(
             continue
         }
         let rev_key = trust.revocation_key(entry.pr, entry.digest.clone())
-        if str_contains(next_floor.preview_revocations.clone(), rev_key) {
+        if str_contains(next_floor.preview_revocations, rev_key) {
             continue
         }
         if !found || entry.release_id > best_rel {

@@ -125,7 +125,7 @@ priv fn set_find_index(entries: Vec<SettingEntry>, key: str) -> Option<u64> {
 
 /// Reads a top-level entry from an object's entry list.
 pub fn object_get(entries: Vec<SettingEntry>, key: str) -> Option<SettingValue> {
-    match set_find_index(entries.clone(), key) {
+    match set_find_index(entries, key) {
         .Some(i) => .Some(entries[i].value.clone()),
         .None => .None,
     }
@@ -361,7 +361,7 @@ pub fn validate_and_normalize(
 
     // Check unknown keys and validate present keys first.
     for entry in entries {
-        match set_find_spec(schema.fields.clone(), entry.key) {
+        match set_find_spec(schema.fields, entry.key) {
             .None => {
                 if !schema.allow_unknown {
                     return .Err(.UnknownKey { key: entry.key.clone() })
@@ -377,7 +377,7 @@ pub fn validate_and_normalize(
 
     // Fill defaults and reject missing required keys.
     for spec in schema.fields {
-        if object_get(normalized.clone(), spec.key).is_some() {
+        if set_find_index(normalized, spec.key).is_some() {
             continue
         }
         match spec.default_value {

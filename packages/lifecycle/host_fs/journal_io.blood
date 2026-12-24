@@ -189,6 +189,7 @@ pub fn begin_journal(
 
     let entries = Vec.with_capacity<journal.Entry>(paths.len())
     let backups = Vec.with_capacity<journal.BackupRef>(paths.len())
+    let seen_paths = std.Set.new<str>()
     let index = 0u64
     for raw in paths {
         let path = host.trim_trailing_slashes(raw)
@@ -198,16 +199,10 @@ pub fn begin_journal(
         if host.is_forbidden_host_path(path.clone()) {
             return .Err(.ForbiddenPath { path: path.clone() })
         }
-        let seen = false
-        for existing in entries {
-            if existing.path == path {
-                seen = true
-                break
-            }
-        }
-        if seen {
+        if seen_paths.contains_str(path) {
             continue
         }
+        let _ = seen_paths.insert_str_view(path)
         let backup = backup_path_for(root.clone(), id, index)
         let existed = false
         let directory = false

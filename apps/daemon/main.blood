@@ -46,10 +46,16 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
     }
 }
 
-priv fn scope_from_session(raw: Option<str>) -> replay.SyncScope {
-    match replay.parse_session_param(raw) {
-        .Ok(scope) => scope,
-        .Err(_) => .Legacy,
+priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
+    match move raw {
+        .Some(value) => {
+            if replay.is_valid_session(value) {
+                .Session(value)
+            } else {
+                .Legacy
+            }
+        }
+        .None => .Legacy,
     }
 }
 
@@ -139,7 +145,7 @@ priv fn process_ws_message(
                 } else {
                     "[]"
                 }
-                match coord.handle_call(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json) {
+                match coord.handle_call(now_ns, token.raw, scope, replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json) {
                     .SendNow { frame } => {
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
@@ -182,15 +188,18 @@ priv fn poll_workers(
     for i in 0u64..n {
         let was_dead = workers.items[i].dead
         let replies = workers.items[i].poll()
-        let pname = workers.items[i].info.name.clone()
-        for rep in replies {
-            let outs = coord.complete_ipc(now_ns, pname.clone(), rep)
-            for item in outs {
-                enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+        if !replies.is_empty() {
+            let pname = workers.items[i].info.name.clone()
+            for rep in replies {
+                let outs = coord.complete_ipc(now_ns, pname, rep)
+                for item in outs {
+                    enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                }
+                dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
             }
-            dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
         }
         if !was_dead && workers.items[i].dead {
+            let pname = workers.items[i].info.name.clone()
             let outs = coord.discard_plugin_calls(now_ns, pname)
             for item in outs {
                 enqueue_to_token(mut ws_loop, item.token_raw, item.text)

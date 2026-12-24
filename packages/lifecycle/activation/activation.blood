@@ -508,7 +508,7 @@ pub fn apply_recovery(
     }
     match action.quarantine {
         .Some(generation) => {
-            if !contains_str(next_journal.quarantined.clone(), generation.clone()) {
+            if !contains_str(next_journal.quarantined, generation) {
                 next_journal.quarantined.push(generation.clone())
             }
         }

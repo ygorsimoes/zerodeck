@@ -253,7 +253,7 @@ pub fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Re
             return .Err(.TotalTooLarge { size: next_total, max: limits.max_total_bytes })
         }
         entries.push(ZipEntry {
-            raw_name: raw_name.clone(),
+            raw_name,
             path,
             method,
             flags,

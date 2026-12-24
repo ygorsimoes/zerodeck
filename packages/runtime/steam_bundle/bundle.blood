@@ -177,12 +177,9 @@ priv fn parse_ipv4_loopback(host: [u8]) -> Option<LoopbackHostKind> {
 }
 
 priv fn has_ctl_bytes(s: str) -> bool {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    let view = b.view_of()
     let i: u64 = 0u64
-    while i < view.len() {
-        let ch = view[i]
+    while i < s.len() {
+        let ch = s.byte(i)
         if ch < 0x20u8 || ch == 0x7Fu8 {
             return true
         }
@@ -192,11 +189,8 @@ priv fn has_ctl_bytes(s: str) -> bool {
 }
 
 priv fn trim_trailing_slashes(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    let view = b.view_of()
-    let end = view.len()
-    while end > 0u64 && view[end - 1u64] == 0x2Fu8 {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0x2Fu8 {
         end = end - 1u64
     }
     s[0u64..end].clone()
@@ -353,13 +347,10 @@ priv fn hex_upper(n: u8) -> u8 {
 
 /// RFC 3986 percent-encoder for query parameter values (`cef_instance`, `cef_context`, `cef_attempt`).
 pub fn percent_encode_query_component(raw: str) -> str {
-    let src = std.bytes.Bytes.new()
-    src.push_str(raw)
-    let bytes = src.view_of()
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0u64
-    while i < bytes.len() {
-        let b = bytes[i]
+    while i < raw.len() {
+        let b = raw.byte(i)
         if is_unreserved_uri(b) {
             out.push_byte(b)
         } else {

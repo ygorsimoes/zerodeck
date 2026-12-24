@@ -23,13 +23,10 @@ pub const DEFAULT_QAM_GUARD_MAX_FAILURES: u64 = 2u64
 /// Truncates `text` to at most `max_chars` UTF-8 scalar values so a page cannot grow
 /// supervisor state or logs without bound (`crates/zerodeck-cef/src/state.rs:46-48`).
 pub fn bound_str(text: str, max_chars: u64) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(text)
-    let raw = buf.view_of()
     let chars: u64 = 0u64
     let i: u64 = 0u64
-    while i < raw.len() {
-        let b = raw[i]
+    while i < text.len() {
+        let b = text.byte(i)
         // UTF-8 continuation bytes match 10xxxxxx (0x80..=0xBF); all others start a scalar value.
         if (b & 0xC0u8) != 0x80u8 {
             if chars >= max_chars {

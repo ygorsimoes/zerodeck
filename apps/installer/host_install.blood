@@ -155,11 +155,10 @@ pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, ho
                         .Err(err) => return .Err(err.clone()),
                     }
                 }
-                let content = std.bytes.Bytes.new()
+                let content = Vec.new<u8>()
                 loop {
-                    let part = Vec.new<u8>()
                     let chunk_res: Result<Option<u64>, host_fs.HostFsError> = try {
-                        let n = reader.next_data(mut part, 65536u64)?
+                        let n = reader.next_data(mut content, 65536u64)?
                         .Ok(n)
                     } catch {
                         _ => .Err(.InvalidSource { path: archive.clone(), detail: "truncated archive entry" }),
@@ -169,7 +168,7 @@ pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, ho
                         .Err(err) => return .Err(err.clone()),
                     }
                     match chunk {
-                        .Some(_) => content.push_bytes(part.view_of()),
+                        .Some(_) => {}
                         .None => break,
                     }
                 }

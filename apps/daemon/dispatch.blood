@@ -159,7 +159,7 @@ pub fn parse_ws_inbound(text: str) -> ParsedInbound {
         let count = items.len()
         let i = 0u64
         while i < count {
-            match parse_call_object(items[i].clone()) {
+            match parse_call_object(items[i]) {
                 .Ok(c) => calls.push(c),
                 .Err(msg) => return .Invalid { id, code: 4i16, message: msg },
             }
@@ -281,7 +281,7 @@ priv fn wants_include_revision(args_json: str) -> bool {
     }
     if parsed is .List(items) {
         if items.len() > 0u64 {
-            if items[0u64].clone() is .Object { keys, values } {
+            if items.get(0u64) is .Object { keys, values } {
                 for i in 0u64..keys.len() {
                     if keys[i] == "include_revision" {
                         if values[i] is .Bool(b) {
@@ -307,13 +307,13 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
     if items.len() < 1u64 {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
-    let .Str(plugin_name) = items[0u64].clone() else {
+    let .Some(plugin_name) = items[0u64].as_str() else {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
     if items.len() < 2u64 {
         return .Err(("ValueError", "missing method_name argument"))
     }
-    let .Str(method_name) = items[1u64].clone() else {
+    let .Some(method_name) = items[1u64].as_str() else {
         return .Err(("ValueError", "missing method_name argument"))
     }
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
@@ -325,7 +325,7 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
         if i > 2u64 {
             rest.push_byte(44u8) // ','
         }
-        rest.push_str(std.json.encode(items[i].clone()))
+        rest.push_str(std.json.encode(items[i]))
     }
     rest.push_byte(93u8) // ']'
     let rest_json = try {
@@ -333,7 +333,7 @@ priv fn parse_plugin_call_args(args_json: str) -> Result<(str, str, str), (str, 
     } catch {
         std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
     }
-    .Ok((plugin_name.clone(), method_name.clone(), rest_json))
+    .Ok((plugin_name, method_name, rest_json))
 }
 
 /// Admits and dispatches one call (`code` is `0` for `CALL` or `4` for `FULL_SYNC`).
@@ -382,12 +382,12 @@ pub fn CallCoordinator.handle_call(
         .Leader { key, replay_safe: _ } => {
             if call.route == "utilities/ping" {
                 let frame = replay.ReplyFrame.Reply { id: call.id, result_json: "\"pong\"" }
-                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                let _ = coord.cache.complete(now_ns, key, frame)
                 return .SendNow { frame }
             }
             if call.route == "zerodeck/health" {
                 let frame = replay.ReplyFrame.Reply { id: call.id, result_json: health_json.clone() }
-                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                let _ = coord.cache.complete(now_ns, key, frame)
                 return .SendNow { frame }
             }
             if call.route == "loader/get_plugins" {
@@ -397,26 +397,26 @@ pub fn CallCoordinator.handle_call(
                     plugins_json.clone()
                 }
                 let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
-                let _ = coord.cache.complete(now_ns, key, frame.clone())
+                let _ = coord.cache.complete(now_ns, key, frame)
                 return .SendNow { frame }
             }
             if call.route == "loader/call_plugin_method" {
                 match parse_plugin_call_args(call.args_json) {
                     .Err((ename, emsg)) => {
                         let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
-                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
                     .Ok((plugin_name, method_name, forward_args)) => {
                         let subs = Vec.new<u64>()
                         subs.push(token_raw)
-                        if !coord.cache.try_acquire_permit(key.clone()) {
+                        if !coord.cache.try_acquire_permit(key) {
                             coord.pending.push(PendingCall {
                                 ipc_id: "",
-                                plugin_name: plugin_name.clone(),
-                                method_name: method_name.clone(),
-                                args_json: forward_args.clone(),
-                                key: key.clone(),
+                                plugin_name,
+                                method_name,
+                                args_json: forward_args,
+                                key,
                                 subscribers: subs,
                             })
                             return .Queued
@@ -455,7 +455,7 @@ pub fn CallCoordinator.handle_call(
                     message: "Route ${call.route} does not exist.",
                 },
             }
-            let _ = coord.cache.complete(now_ns, key, frame.clone())
+            let _ = coord.cache.complete(now_ns, key, frame)
             .SendNow { frame }
         }
     }
@@ -507,18 +507,10 @@ pub fn CallCoordinator.handle_ack(
 pub fn CallCoordinator.on_disconnect(mut coord: CallCoordinator, token_raw: u64) {
     let n = coord.pending.len()
     for i in 0u64..n {
-        let kept = Vec.new<u64>()
-        let removed = false
-        for s in coord.pending[i].subscribers {
-            if s == token_raw {
-                removed = true
-            } else {
-                kept.push(s)
-            }
-        }
-        if removed {
-            coord.pending[i].subscribers = kept
-            let _ = coord.cache.detach_waiter(coord.pending[i].key.clone(), false)
+        let before = coord.pending[i].subscribers.len()
+        coord.pending[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
+        if coord.pending[i].subscribers.len() < before {
+            let _ = coord.cache.detach_waiter(coord.pending[i].key, false)
         }
     }
 }
@@ -542,14 +534,9 @@ pub fn CallCoordinator.complete_ipc(
     let .Some(idx) = found_idx else {
         return out
     }
-    let call_entry = coord.pending[idx].clone()
-    let kept = Vec.new<PendingCall>()
-    for i in 0u64..n {
-        if i != idx {
-            kept.push(coord.pending[i].clone())
-        }
+    let .Some(call_entry) = coord.pending.try_remove(idx) else {
+        return out
     }
-    coord.pending = kept
 
     let frame = if reply.success {
         replay.ReplyFrame.Reply {
@@ -563,7 +550,7 @@ pub fn CallCoordinator.complete_ipc(
             message: reply.error_message.clone(),
         }
     }
-    let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame)
     coord.promote_waiting()
     let wire = encode_reply_frame(frame)
     for tok in call_entry.subscribers {
@@ -592,21 +579,16 @@ pub fn CallCoordinator.fail_ipc(
     let .Some(idx) = found_idx else {
         return out
     }
-    let call_entry = coord.pending[idx].clone()
-    let kept = Vec.new<PendingCall>()
-    for i in 0u64..n {
-        if i != idx {
-            kept.push(coord.pending[i].clone())
-        }
+    let .Some(call_entry) = coord.pending.try_remove(idx) else {
+        return out
     }
-    coord.pending = kept
 
     let frame = replay.ReplyFrame.Error {
         id: call_entry.key.id,
         name: error_name.clone(),
         message: error_message.clone(),
     }
-    let _ = coord.cache.complete(now_ns, call_entry.key, frame.clone())
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame)
     coord.promote_waiting()
     let wire = encode_reply_frame(frame)
     for tok in call_entry.subscribers {
@@ -627,7 +609,7 @@ pub fn CallCoordinator.discard_plugin_calls(
     for entry in move old {
         if entry.plugin_name == plugin_name {
             let frame = replay.ReplyFrame.Discard { id: entry.key.id }
-            let _ = coord.cache.complete(now_ns, entry.key.clone(), frame.clone())
+            let _ = coord.cache.complete(now_ns, entry.key, frame)
             let wire = encode_reply_frame(frame)
             for tok in entry.subscribers {
                 out.push(OutboundWs { token_raw: tok, text: wire.clone() })

@@ -319,28 +319,11 @@ pub fn accepts_entry(query: NormalizedQuery, entry: EntryFact) -> bool {
     true
 }
 
-priv fn fp_str_less(a: str, b: str) -> bool {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0u64..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb {
-            return ba < bb
-        }
-    }
-    a.len() < b.len()
-}
-
-priv fn fp_entry_before(a: EntryFact, b: EntryFact) -> bool {
-    if a.is_dir != b.is_dir {
-        return a.is_dir
-    }
-    let la = fp_to_ascii_lower(a.name)
-    let lb = fp_to_ascii_lower(b.name)
-    if la != lb {
-        return fp_str_less(la, lb)
-    }
-    fp_str_less(a.name, b.name)
+/// Workspace for the O(n log n) sort: the lowercase name is computed once per entry instead of
+/// allocating twice inside every comparison (the old nested-loop sort was O(n^2) with clones).
+priv struct SortableEntry {
+    priv entry: EntryFact,
+    priv lower: str,
 }
 
 /// Filters, sorts (dirs first, lowercase name, raw name), and truncates entries (`filepicker.rs:152-167`).
@@ -349,34 +332,35 @@ pub fn select_and_sort_entries(
     query: NormalizedQuery,
     candidates: Vec<EntryFact>,
 ) -> (Vec<EntryFact>, bool) {
-    let kept = Vec.with_capacity<EntryFact>(candidates.len())
+    let kept = Vec.with_capacity<SortableEntry>(candidates.len())
     for c in candidates {
-        if accepts_entry(query.clone(), c.clone()) {
-            kept.push(c.clone())
+        if accepts_entry(query, c) {
+            kept.push(SortableEntry { entry: c.clone(), lower: fp_to_ascii_lower(c.name) })
         }
     }
-    let n = kept.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if fp_entry_before(kept[j].clone(), kept[i].clone()) {
-                let tmp = kept[i].clone()
-                kept[i] = kept[j].clone()
-                kept[j] = tmp
+    kept.sort_by(|a: SortableEntry, b: SortableEntry| -> std.Ordering {
+        if a.entry.is_dir != b.entry.is_dir {
+            if a.entry.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            match std.text.cmp(a.lower, b.lower) {
+                std.Ordering.Equal => std.text.cmp(a.entry.name, b.entry.name),
+                ord => ord,
             }
-            j = j + 1u64
         }
-        i = i + 1u64
-    }
-    if kept.len() > query.max_entries {
-        let truncated_out = Vec.with_capacity<EntryFact>(query.max_entries)
-        let k = 0u64
-        while k < query.max_entries {
-            truncated_out.push(kept[k].clone())
-            k = k + 1u64
+    })
+    let truncated = kept.len() > query.max_entries
+    let limit = if truncated { query.max_entries } else { kept.len() }
+    let out = Vec.with_capacity<EntryFact>(limit)
+    // `kept` is in ascending order; pop from the end into a reversed output? Instead copy in
+    // order with zero extra sorts by iterating a reversed vector once.
+    kept.reverse()
+    let k = 0u64
+    while k < limit && !kept.is_empty() {
+        let .Some(item) = kept.try_pop() else {
+            break
         }
-        return (truncated_out, true)
+        out.push(item.entry)
+        k = k + 1u64
     }
-    (kept, false)
+    (out, truncated)
 }

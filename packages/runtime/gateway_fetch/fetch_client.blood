@@ -185,8 +185,8 @@ pub fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
             continue
         }
         if network_policy.is_hop_by_hop_header(h.name)
-            || network_policy.find_header([network_policy.HeaderPair { name: h.name.clone(), value: "" }], "host") is .Some(_)
-            || network_policy.find_header([network_policy.HeaderPair { name: h.name.clone(), value: "" }], "content-length") is .Some(_)
+            || gateway_http.eq_ascii_ci(h.name, "host")
+            || gateway_http.eq_ascii_ci(h.name, "content-length")
         {
             continue
         }
@@ -222,10 +222,7 @@ pub fn parse_header_lines(raw: str) -> Vec<network_policy.HeaderPair> {
                 let name = line[0u64..colon].trim()
                 let value = line[(colon + 1u64)..line.len()].trim()
                 if !name.is_empty() {
-                    out.push(network_policy.HeaderPair {
-                        name: name.clone(),
-                        value: value.clone(),
-                    })
+                    out.push(network_policy.HeaderPair { name, value })
                 }
             }
         }
@@ -339,11 +336,11 @@ priv fn read_some_with_deadline(
     if max_bytes == 0u64 {
         return 0u64
     }
-    let scratch = std.bytes.Bytes.with_capacity(max_bytes)
+    // `recv_upto` appends into `out`'s spare tail directly (capped at `max_bytes`) and leaves it
+    // unchanged on EAGAIN; the old temporary scratch buffer allocated and copied every read.
     loop {
-        scratch.clear()
         let step: Option<u64> = try {
-            .Some(std.sys.Net.recv_upto(fd, mut scratch, max_bytes)?)
+            .Some(std.sys.Net.recv_upto(fd, mut out, max_bytes)?)
         } catch {
             err => {
                 if is_retryable_io(err) {
@@ -355,9 +352,6 @@ priv fn read_some_with_deadline(
             }
         }
         if step is .Some(n) {
-            if n > 0u64 {
-                out.push_bytes(scratch.view_of())
-            }
             return n
         }
     }
@@ -532,9 +526,10 @@ pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Option<Vec<u8>>
                 s.leftover.clear()
                 s.leftover_pos = 0u64
             }
+            let decoded = std.bytes.Bytes.new()
             loop {
                 if s.wire_buf.len() > 0u64 {
-                    let decoded = std.bytes.Bytes.new()
+                    decoded.clear()
                     let consumed = try {
                         s.chunked.feed(s.wire_buf.view_of(), mut decoded)?
                     } catch {
@@ -582,7 +577,7 @@ pub fn open_upstream_pinned(
     init_method: network_policy.HttpMethod,
     raw_url: str,
     raw_headers: Vec<network_policy.HeaderPair>,
-    req_body: Vec<u8>,
+    move req_body: Vec<u8>,
 ) -> UpstreamStream
     needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { FetchError }
@@ -594,7 +589,7 @@ pub fn open_upstream_pinned(
         .Err(error) => fail FetchError.Policy { error },
     }
     let headers = network_policy.build_upstream_headers(raw_headers)
-    let body = req_body.clone()
+    let body = move req_body
     let max_hops = cfg.max_redirects
 
     let hop: u64 = 0u64

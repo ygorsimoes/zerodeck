@@ -240,7 +240,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
     let count = backups_view.len()
     let entries = Vec.with_capacity<Entry>(count)
     let backups = Vec.with_capacity<BackupRef>(count)
-    let seen = Vec.with_capacity<str>(count)
+    let seen = std.Set.new<str>()
 
     for i in 0u64..count {
         let item_opt = backups_view.at_view(i)
@@ -265,12 +265,10 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
         if forbidden_trust_path(path) {
             return .Err(.ForbiddenPath { path })
         }
-        for previous in seen {
-            if previous == path {
-                return .Err(.DuplicateEntry { path })
-            }
+        if seen.contains_str(path) {
+            return .Err(.DuplicateEntry { path })
         }
-        seen.push(path.clone())
+        let _ = seen.insert_str_view(path)
 
         let backup_view = match item.get_view("backup") {
             .Some(v) => v,

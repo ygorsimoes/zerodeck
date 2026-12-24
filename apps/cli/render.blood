@@ -1,0 +1,267 @@
+/// Pure rendering for help text, usage errors, version string and `--json` output objects.
+///
+/// No I/O, no `needs`, no hardcoded product version. JSON string fields are escaped through
+/// `std.json.push_str_with` (RFC 8259 compliant).
+namespace zerodeck_cli
+
+/// Formats the `--version` output from the caller-supplied `VERSION` string.
+pub fn version_text(version: str) -> str {
+    "zerodeck ${version.trim()}"
+}
+
+/// Formats an error line matching `zerodeck.rs` (`zerodeck: <message>`).
+pub fn usage_error(err: CliError) -> str {
+    "zerodeck: ${err.message}"
+}
+
+fn global_options_block() -> str {
+    "      --json                     Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)\n      --quiet                    Suppress human-oriented status lines; JSON output is preserved\n      --no-color                 Disable color in delegated output\n      --check                    Verify only (supported by `update`, `upgrade` and `repair`)\n      --yes                      Assume yes for confirmations\n      --offline                  Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)\n      --root <ROOT>              Root-owned update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]\n  -h, --help                     Print help"
+}
+
+/// Renders help text for the root command or any subcommand.
+pub fn help_text(target: HelpTarget) -> str {
+    let globals = global_options_block()
+    match target {
+        .Root => "ZeroDeck plugin loader\n\nUsage: zerodeck [OPTIONS] <COMMAND>\n\nCommands:\n  qam          Inspect or change the native QAM mode\n  status       Print the installed, staged and pending state\n  restart      Restart the installed daemon via systemd\n  reset-cef    Reset CEF safe mode using the local daemon\n  update       Check the signed catalog without staging an update (advisory/read-only)\n  upgrade      Activate the staged update\n  switch       Select stable, beta, back, an exact version or a preview\n  rollback     Restore the retained rollback generation\n  repair       Check the installation and report repair guidance\n  doctor       Print read-only diagnostics\n  dashboard    Open the interactive terminal dashboard [alias: tui]\n  logs         Show bounded service logs\n  backup       Export plugin settings and data to a new verified archive (mode 0600)\n  restore      Restore plugin settings and data\n  uninstall    Remove the managed installation and keep user data\n  completions  Print a shell completion script\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n${globals}\n  -V, --version                  Print version\n",
+        .Qam => "Inspect or change the native QAM mode\n\nUsage: zerodeck qam [OPTIONS] <ACTION>\n\nArguments:\n  <ACTION>  `status`, `off`, `auto` or `on` [possible values: status, off, auto, on]\n\nOptions:\n${globals}\n",
+        .Status => "Print the installed, staged and pending state\n\nUsage: zerodeck status [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Restart => "Restart the installed daemon via systemd\n\nUsage: zerodeck restart [OPTIONS]\n\nOptions:\n${globals}\n",
+        .ResetCef => "Reset CEF safe mode using the local daemon\n\nUsage: zerodeck reset-cef [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Update => "Check the signed catalog without staging an update (advisory/read-only)\n\nUsage: zerodeck update [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n      --check-only               Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory\n${globals}\n",
+        .Upgrade => "Activate the staged update\n\nUsage: zerodeck upgrade [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n${globals}\n",
+        .Switch => "Select stable, beta, back, an exact version or a preview\n\nUsage: zerodeck switch [OPTIONS] <TARGET>...\n\nArguments:\n  <TARGET>...\n\nOptions:\n      --full                     Require a PR preview to have full scope\n${globals}\n",
+        .Rollback => "Restore the retained rollback generation\n\nUsage: zerodeck rollback [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Repair => "Check the installation and report repair guidance\n\nUsage: zerodeck repair [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Doctor => "Print read-only diagnostics\n\nUsage: zerodeck doctor [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Dashboard => "Open the interactive terminal dashboard\n\nUsage: zerodeck dashboard [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Logs => "Show bounded service logs\n\nUsage: zerodeck logs [OPTIONS]\n\nOptions:\n      --install                  Show the last desktop installation report\n      --follow\n      --lines <LINES>            [default: 100]\n${globals}\n",
+        .Backup => "Export plugin settings and data to a new verified archive (mode 0600)\n\nUsage: zerodeck backup [OPTIONS] --output <OUTPUT>\n\nOptions:\n      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: /home/deck/homebrew]\n${globals}\n",
+        .Restore => "Restore plugin settings and data\n\nUsage: zerodeck restore [OPTIONS] --archive <ARCHIVE> --sha256 <SHA256>\n\nOptions:\n      --archive <ARCHIVE>\n      --sha256 <SHA256>\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: /home/deck/homebrew]\n${globals}\n",
+        .Uninstall => "Remove the managed installation and keep user data\n\nUsage: zerodeck uninstall [OPTIONS]\n\nOptions:\n${globals}\n",
+        .Completions => "Print a shell completion script\n\nUsage: zerodeck completions [OPTIONS] [SHELL]\n\nArguments:\n  [SHELL]  [default: bash] [possible values: bash, elvish, fish, powershell, zsh]\n\nOptions:\n${globals}\n",
+    }
+}
+
+/// Convenience wrapper rendering help for a parsed `Command`.
+pub fn help_for(cmd: Command) -> str {
+    help_text(cmd.help_target())
+}
+
+// --- JSON contract emitters (RFC 8259 escaped) ---
+
+fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opts)
+}
+
+fn push_json_opt_str(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+}
+
+fn bytes_to_json(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Public snapshot unavailable JSON emitted by `zerodeck status --json` (`main.rs:3303`).
+pub fn status_unavailable_json() -> str {
+    "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
+}
+
+/// Redacted `PublicStatus` summary JSON emitted by `zerodeck status --json`.
+pub fn status_public_json(
+    controller_version: str,
+    current: Option<str>,
+    last_confirmed: Option<str>,
+    rollback: Option<str>,
+    installed_version: Option<str>,
+    installed_build_id: Option<str>,
+    installed_digest: Option<str>,
+    selected_channel: Option<str>,
+    pinned: bool,
+    quarantined: u64,
+    updated_at: u64,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema\":1,\"controller_version\":")
+    push_json_str(mut b, controller_version)
+    b.push_str(",\"current\":")
+    push_json_opt_str(mut b, current)
+    b.push_str(",\"last_confirmed\":")
+    push_json_opt_str(mut b, last_confirmed)
+    b.push_str(",\"rollback\":")
+    push_json_opt_str(mut b, rollback)
+    b.push_str(",\"installed_version\":")
+    push_json_opt_str(mut b, installed_version)
+    b.push_str(",\"installed_build_id\":")
+    push_json_opt_str(mut b, installed_build_id)
+    b.push_str(",\"installed_digest\":")
+    push_json_opt_str(mut b, installed_digest)
+    b.push_str(",\"selected_channel\":")
+    push_json_opt_str(mut b, selected_channel)
+    b.push_str(",\"pinned\":")
+    if pinned { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"pending\":null,\"preview\":null,\"update\":null,\"quarantined\":")
+    b.push_u64(quarantined)
+    b.push_str(",\"updated_at\":")
+    b.push_u64(updated_at)
+    b.push_str("}")
+    bytes_to_json(b)
+}
+
+/// One diagnostic check entry for `doctor --json` (`doctor.rs:160`).
+@derive(Eq)
+pub struct DoctorCheckJson {
+    pub name: str,
+    pub status: str,
+    pub detail: str,
+    pub code: Option<str>,
+}
+
+/// JSON report emitted by `zerodeck doctor --json` (`doctor.rs:170`).
+pub fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"healthy\":")
+    if healthy { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"checks\":[")
+    let i: u64 = 0u64
+    while i < checks.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        let c = checks[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, c.name)
+        b.push_str(",\"status\":")
+        push_json_str(mut b, c.status)
+        b.push_str(",\"detail\":")
+        push_json_str(mut b, c.detail)
+        match c.code {
+            .Some(code) => {
+                b.push_str(",\"code\":")
+                push_json_str(mut b, code)
+            }
+            .None => {}
+        }
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    bytes_to_json(b)
+}
+
+/// Discriminated `UpdateCheckReport` JSON emitted by `update --json` / `upgrade --check --json`
+/// (`main.rs:5660-5705`).
+pub fn update_check_available_json(
+    channel: Channel,
+    version: str,
+    digest: str,
+    build_id: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":\"available\",\"channel\":")
+    push_json_str(mut b, channel.as_str())
+    b.push_str(",\"available\":{\"version\":")
+    push_json_str(mut b, version)
+    b.push_str(",\"digest\":")
+    push_json_str(mut b, digest)
+    b.push_str(",\"build_id\":")
+    push_json_str(mut b, build_id)
+    b.push_str("}}")
+    bytes_to_json(b)
+}
+
+pub fn update_check_unavailable_json(channel: Channel) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":\"unavailable\",\"channel\":")
+    push_json_str(mut b, channel.as_str())
+    b.push_str(",\"available\":null}")
+    bytes_to_json(b)
+}
+
+pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":\"pinned\",\"pinned\":")
+    push_json_str(mut b, pinned)
+    b.push_str(",\"build_id\":")
+    push_json_str(mut b, build_id)
+    b.push_str(",\"available\":null}")
+    bytes_to_json(b)
+}
+
+pub fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":\"error\",\"channel\":")
+    match channel {
+        .Some(ch) => push_json_str(mut b, ch.as_str()),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"available\":null,\"error\":")
+    push_json_str(mut b, error)
+    b.push_str("}")
+    bytes_to_json(b)
+}
+
+/// JSON emitted by `zerodeck qam status --json` (`main.rs:4220`).
+pub fn qam_status_json(
+    mode: QamAction,
+    source: str,
+    saved_mode: QamAction,
+    saved_source: str,
+    active_mode: Option<str>,
+    surface: Option<str>,
+    phase: Option<str>,
+    state: Option<str>,
+    reporting: bool,
+    pending: bool,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":")
+    push_json_str(mut b, mode.as_str())
+    b.push_str(",\"source\":")
+    push_json_str(mut b, source)
+    b.push_str(",\"saved\":{\"mode\":")
+    push_json_str(mut b, saved_mode.as_str())
+    b.push_str(",\"source\":")
+    push_json_str(mut b, saved_source)
+    b.push_str("},\"active\":")
+    if reporting {
+        b.push_str("{\"mode\":")
+        push_json_opt_str(mut b, active_mode)
+        b.push_str(",\"surface\":")
+        push_json_opt_str(mut b, surface)
+        b.push_str(",\"phase\":")
+        push_json_opt_str(mut b, phase)
+        b.push_str(",\"state\":")
+        push_json_opt_str(mut b, state)
+        b.push_str("}")
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"effective_surface\":")
+    push_json_opt_str(mut b, surface)
+    b.push_str(",\"pending\":")
+    if pending { b.push_str("true") } else { b.push_str("false") }
+    b.push_str("}")
+    bytes_to_json(b)
+}
+
+/// JSON emitted by `zerodeck qam off|auto|on --json` (`main.rs:4297`).
+pub fn qam_mode_json(mode: QamAction) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":")
+    push_json_str(mut b, mode.as_str())
+    b.push_str("}")
+    bytes_to_json(b)
+}
+
+/// JSON body expected from `POST /cef/reset` (`public_cli.rs:133`).
+pub fn reset_cef_json(reset: bool) -> str {
+    if reset { "{\"reset\":true}" } else { "{\"reset\":false}" }
+}

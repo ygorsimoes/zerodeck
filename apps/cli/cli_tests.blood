@@ -1,0 +1,545 @@
+/// Comprehensive contract tests for the public `zerodeck` CLI (`apps/cli/`).
+///
+/// Mirrors the argument, validation, privilege-elevation, exit-code, help-text and JSON
+/// contracts proven by `crates/zerodeck-updater/src/bin/zerodeck.rs`,
+/// `crates/zerodeck-updater/tests/public_cli.rs`, and `crates/zerodeck-updater/tests/cli.rs`.
+namespace zerodeck_cli
+
+fn parse_ok(args: [str]) -> Command needs { std.test.Asserts } {
+    match parse(args) {
+        .Ok(cmd) => cmd,
+        .Err(err) => {
+            std.test.fail_msg("expected parse ok, got: ${err.message}")
+            .Version { flags: GlobalFlags.from_defaults(EnvDefaults.default()) }
+        }
+    }
+}
+
+fn parse_err(args: [str]) -> CliError needs { std.test.Asserts } {
+    match parse(args) {
+        .Ok(cmd) => {
+            std.test.fail_msg("expected parse err, got command: ${cmd.name()}")
+            CliError.new(.UnknownCommand, "unexpected ok", .Usage)
+        }
+        .Err(err) => err,
+    }
+}
+
+fn read_repo_version() -> str needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.read_text("VERSION")?.trim()
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            try {
+                std.sys.Fs.read_text("../../VERSION")?.trim()
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.test.fail_msg("could not read VERSION file")
+                    ""
+                }
+            }
+        }
+    }
+}
+
+// --- 1. Subcommand contract tests ---
+
+test "qam accepts status off auto on with optional json and needs privilege" {
+    let cmd = parse_ok(["--json", "qam", "status"])
+    match cmd {
+        .Qam { flags, action } => {
+            assert flags.json
+            assert action == .Status
+        }
+        _ => assert false,
+    }
+    assert needs_privilege(cmd)
+    let .Some(inv) = invocation_for(cmd, 1000u32) else { assert false; return }
+    assert inv.program == "sudo"
+    assert inv.display() == "sudo /home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+
+    let cmd_off = parse_ok(["qam", "off"])
+    assert needs_privilege(cmd_off)
+    let .Some(args_off) = controller_args(cmd_off) else { assert false; return }
+    assert std.text.join(args_off, " ") == "qam off --root /home/.zerodeck"
+
+    assert parse(["qam", "auto"]) is .Ok(.Qam { action: .Auto, .. })
+    assert parse(["qam", "on"]) is .Ok(.Qam { action: .On, .. })
+
+    let bad = parse_err(["qam", "bogus"])
+    assert bad.kind == .InvalidValue
+    assert bad.exit_code == .Usage
+    assert bad.message.contains("possible values: status, off, auto, on")
+
+    let missing = parse_err(["qam"])
+    assert missing.kind == .MissingArgument
+    assert missing.exit_code == .Usage
+
+    assert parse_err(["--offline", "qam", "status"]).kind == .UnsupportedFlag
+    assert parse_err(["--check", "qam", "status"]).kind == .UnsupportedFlag
+}
+
+test "status accepts json offline and keeps stdout without privilege" {
+    let cmd = parse_ok(["--quiet", "--json", "status"])
+    assert cmd is .Status { .. }
+    assert cmd.flags().quiet
+    assert cmd.flags().json
+    assert !needs_privilege(cmd)
+    assert keeps_stdout(cmd)
+    let .Some(inv) = invocation_for(cmd, 1000u32) else { assert false; return }
+    assert inv.program == "/home/.zerodeck/bin/zerodeckctl"
+    assert inv.display() == "/home/.zerodeck/bin/zerodeckctl status --json --root /home/.zerodeck"
+
+    assert parse(["--offline", "status"]) is .Ok(.Status { .. })
+    assert parse_err(["--check", "status"]).kind == .UnsupportedFlag
+}
+
+test "restart rejects json check and offline and delegates outside controller" {
+    let cmd = parse_ok(["restart"])
+    assert cmd is .Restart { .. }
+    assert !needs_privilege(cmd)
+    assert controller_args(cmd) is .None
+    assert parse_err(["--json", "restart"]).kind == .UnsupportedFlag
+    assert parse_err(["--check", "restart"]).kind == .UnsupportedFlag
+    assert parse_err(["--offline", "restart"]).kind == .UnsupportedFlag
+    assert parse_err(["restart", "extra"]).kind == .UnexpectedArgument
+}
+
+test "reset-cef rejects json check and offline and handles direct daemon call" {
+    let cmd = parse_ok(["reset-cef"])
+    assert cmd is .ResetCef { .. }
+    assert !needs_privilege(cmd)
+    assert controller_args(cmd) is .None
+    assert parse_err(["--json", "reset-cef"]).kind == .UnsupportedFlag
+    assert parse_err(["--check", "reset-cef"]).kind == .UnsupportedFlag
+    assert parse_err(["--offline", "reset-cef"]).kind == .UnsupportedFlag
+}
+
+test "update is advisory privileged and forwards channel offline json quiet" {
+    let cmd = parse_ok(["--json", "update", "--channel", "beta"])
+    match cmd {
+        .Update { flags, channel, check_only } => {
+            assert flags.json
+            assert channel == .Some(.Beta)
+            assert !check_only
+        }
+        _ => assert false,
+    }
+    assert needs_privilege(cmd)
+    let .Some(inv) = invocation_for(cmd, 1000u32) else { assert false; return }
+    assert inv.program == "sudo"
+    assert inv.display() == "sudo /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --json --channel beta --root /home/.zerodeck"
+
+    let off = parse_ok(["--offline", "update", "--check-only"])
+    let .Some(off_args) = controller_args(off) else { assert false; return }
+    assert std.text.join(off_args, " ") == "update --check-only --read-only --offline --root /home/.zerodeck"
+
+    let quiet = parse_ok(["--quiet", "update"])
+    let .Some(q_args) = controller_args(quiet) else { assert false; return }
+    assert std.text.join(q_args, " ") == "update --check-only --read-only --quiet --root /home/.zerodeck"
+
+    assert parse_err(["update", "--channel", "nightly"]).kind == .InvalidValue
+    assert parse_err(["update", "--channel"]).kind == .MissingValue
+}
+
+test "upgrade applies once with start and requires check for json" {
+    let check_cmd = parse_ok(["--json", "--check", "upgrade"])
+    assert needs_privilege(check_cmd)
+    let .Some(check_inv) = invocation_for(check_cmd, 1000u32) else { assert false; return }
+    assert check_inv.program == "sudo"
+    assert check_inv.display() == "sudo /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --json --root /home/.zerodeck"
+
+    let apply_cmd = parse_ok(["upgrade", "--channel=testing"])
+    assert needs_privilege(apply_cmd)
+    let .Some(apply_args) = controller_args(apply_cmd) else { assert false; return }
+    assert std.text.join(apply_args, " ") == "update --apply --start --channel testing --root /home/.zerodeck"
+
+    let err = parse_err(["--json", "upgrade"])
+    assert err.kind == .UpgradeJsonRequiresCheck
+    assert err.message == "--json with `upgrade` requires --check"
+    assert parse_err(["--offline", "upgrade"]).kind == .UnsupportedFlag
+}
+
+test "switch validates target arity full flag and offline only for back" {
+    let pr = parse_ok(["switch", "pr", "7", "--full"])
+    assert needs_privilege(pr)
+    let .Some(pr_args) = controller_args(pr) else { assert false; return }
+    assert std.text.join(pr_args, " ") == "switch pr 7 --start --full --root /home/.zerodeck"
+
+    let back = parse_ok(["--offline", "switch", "back"])
+    assert supports_offline(back)
+    let .Some(back_args) = controller_args(back) else { assert false; return }
+    assert std.text.join(back_args, " ") == "switch back --start --root /home/.zerodeck"
+
+    assert parse_err(["--offline", "switch", "stable"]).kind == .UnsupportedFlag
+    let chk = parse_err(["--check", "switch", "stable"])
+    assert chk.kind == .UnsupportedFlag
+    assert chk.message.contains("--check is not supported")
+
+    let js = parse_err(["--json", "switch", "stable"])
+    assert js.kind == .UnsupportedFlag
+    assert js.message.contains("--json is not supported")
+
+    assert parse_err(["switch"]).kind == .MissingArgument
+    assert parse_err(["switch", "a", "b", "c"]).kind == .UnexpectedArgument
+}
+
+test "rollback supports offline needs privilege and forwards to controller" {
+    let cmd = parse_ok(["--offline", "rollback"])
+    assert cmd is .Rollback { .. }
+    assert needs_privilege(cmd)
+    let .Some(inv) = invocation_for(cmd, 0u32) else { assert false; return }
+    assert inv.program == "/home/.zerodeck/bin/zerodeckctl"
+    assert inv.display() == "/home/.zerodeck/bin/zerodeckctl rollback --root /home/.zerodeck"
+
+    assert parse_err(["--json", "rollback"]).kind == .UnsupportedFlag
+    assert parse_err(["--check", "rollback"]).kind == .UnsupportedFlag
+}
+
+test "repair accepts check and enforces yes for real reinstall" {
+    let check_cmd = parse_ok(["--check", "repair"])
+    assert check_cmd is .Repair { .. }
+    assert !needs_privilege(check_cmd)
+    assert controller_args(check_cmd) is .None
+    assert repair_allowed(check_cmd.flags().clone()) is .Ok(())
+
+    let no_yes = parse_ok(["repair"])
+    match repair_allowed(no_yes.flags().clone()) {
+        .Err(err) => {
+            assert err.kind == .RepairRequiresYes
+            assert err.message.contains("--yes")
+        }
+        .Ok(_) => assert false,
+    }
+
+    let yes_cmd = parse_ok(["--yes", "repair"])
+    assert repair_allowed(yes_cmd.flags().clone()) is .Ok(())
+
+    assert parse_err(["--json", "repair"]).kind == .UnsupportedFlag
+    assert parse_err(["--offline", "repair"]).kind == .UnsupportedFlag
+}
+
+test "doctor supports json and offline and keeps stdout" {
+    let cmd = parse_ok(["--json", "--offline", "doctor"])
+    assert cmd is .Doctor { .. }
+    assert !needs_privilege(cmd)
+    assert keeps_stdout(cmd)
+    let .Some(args) = controller_args(cmd) else { assert false; return }
+    assert std.text.join(args, " ") == "doctor --json --root /home/.zerodeck"
+    assert parse_err(["--check", "doctor"]).kind == .UnsupportedFlag
+}
+
+test "dashboard and alias tui map to Dashboard and reject json check offline" {
+    let d = parse_ok(["dashboard"])
+    let t = parse_ok(["tui"])
+    assert d is .Dashboard { .. }
+    assert t is .Dashboard { .. }
+    assert !needs_privilege(d)
+    assert controller_args(d) is .None
+    assert NOT_A_TERMINAL_MESSAGE.contains("dashboard requires an interactive terminal")
+    assert NOT_A_TERMINAL_MESSAGE.contains("zerodeck status --json")
+
+    let dj = parse_err(["--json", "dashboard"])
+    assert dj.kind == .UnsupportedFlag
+    assert dj.message.contains("--json is not supported")
+    assert parse_err(["--check", "tui"]).kind == .UnsupportedFlag
+    assert parse_err(["--offline", "dashboard"]).kind == .UnsupportedFlag
+}
+
+test "logs defaults lines to 100 supports follow and install with conflict check" {
+    let def_cmd = parse_ok(["logs"])
+    match def_cmd {
+        .Logs { install, follow, lines, .. } => {
+            assert !install
+            assert !follow
+            assert lines == 100u16
+        }
+        _ => assert false,
+    }
+    let .Some(def_args) = controller_args(def_cmd) else { assert false; return }
+    assert std.text.join(def_args, " ") == "logs --lines 100 --root /home/.zerodeck"
+
+    let fol = parse_ok(["--offline", "logs", "--follow", "--lines", "200"])
+    let .Some(fol_args) = controller_args(fol) else { assert false; return }
+    assert std.text.join(fol_args, " ") == "logs --lines 200 --follow --root /home/.zerodeck"
+
+    let inst = parse_ok(["logs", "--install"])
+    assert controller_args(inst) is .None
+
+    let conflict = parse_err(["logs", "--install", "--follow"])
+    assert conflict.kind == .Conflict
+    assert conflict.message.contains("cannot be used with")
+
+    assert parse_err(["logs", "--lines", "99999"]).kind == .InvalidValue
+    assert parse_err(["logs", "--lines", "abc"]).kind == .InvalidValue
+    assert parse_err(["--json", "logs"]).kind == .UnsupportedFlag
+}
+
+test "backup enforces output default homebrew and rejects yes check json" {
+    let cmd = parse_ok(["backup", "--output", "new-backup.tar.gz"])
+    match cmd {
+        .Backup { output, homebrew, .. } => {
+            assert output == "new-backup.tar.gz"
+            assert homebrew == DEFAULT_HOMEBREW
+        }
+        _ => assert false,
+    }
+    assert !needs_privilege(cmd)
+    assert keeps_stdout(cmd)
+    let .Some(args) = controller_args(cmd) else { assert false; return }
+    assert std.text.join(args, " ") == "backup --output new-backup.tar.gz --homebrew /home/deck/homebrew --root /home/.zerodeck"
+
+    let custom_env = EnvDefaults {
+        root: "/custom/root",
+        controller: "/custom/ctl",
+        homebrew: "/custom/homebrew",
+    }
+    let .Ok(.Backup { homebrew: hb, .. }) = parse_with_env(["backup", "--output", "a.tar.gz"], custom_env) else {
+        assert false
+        return
+    }
+    assert hb == "/custom/homebrew"
+
+    let no_yes = parse_err(["--yes", "backup", "--output", "new-backup.tar.gz"])
+    assert no_yes.kind == .UnsupportedFlag
+    assert no_yes.message.contains("--yes is not supported")
+
+    let no_check = parse_err(["--check", "backup", "--output", "new-backup.tar.gz"])
+    assert no_check.kind == .UnsupportedFlag
+    assert no_check.message.contains("--check is not supported by `backup`")
+
+    assert parse_err(["--json", "backup", "--output", "x"]).kind == .UnsupportedFlag
+    assert parse_err(["backup"]).kind == .MissingArgument
+}
+
+test "restore requires archive and sha256 and needs privilege" {
+    let cmd = parse_ok(["restore", "--archive", "bak.tar.gz", "--sha256", "deadbeef"])
+    match cmd {
+        .Restore { archive, sha256, homebrew, .. } => {
+            assert archive == "bak.tar.gz"
+            assert sha256 == "deadbeef"
+            assert homebrew == DEFAULT_HOMEBREW
+        }
+        _ => assert false,
+    }
+    assert needs_privilege(cmd)
+    let .Some(args) = controller_args(cmd) else { assert false; return }
+    assert std.text.join(args, " ") == "restore --archive bak.tar.gz --sha256 deadbeef --homebrew /home/deck/homebrew --root /home/.zerodeck"
+
+    assert parse_err(["restore", "--archive", "bak.tar.gz"]).kind == .MissingArgument
+    assert parse_err(["restore", "--sha256", "deadbeef"]).kind == .MissingArgument
+    assert parse_err(["--json", "restore", "--archive", "a", "--sha256", "b"]).kind == .UnsupportedFlag
+}
+
+test "uninstall forwards yes only when requested and maps missing confirmation to exit 2" {
+    let plain = parse_ok(["uninstall"])
+    assert needs_privilege(plain)
+    let .Some(plain_args) = controller_args(plain) else { assert false; return }
+    assert !std.text.join(plain_args, " ").contains("--yes")
+    match uninstall_confirmation(plain.flags().clone()) {
+        .Err(err) => {
+            assert err.kind == .UninstallRequiresConfirmation
+            assert err.exit_code == .Usage
+            assert err.exit_code.code() == 2u8
+        }
+        .Ok(_) => assert false,
+    }
+
+    let with_yes = parse_ok(["--yes", "uninstall"])
+    let .Some(yes_args) = controller_args(with_yes) else { assert false; return }
+    assert std.text.join(yes_args, " ") == "uninstall --yes --root /home/.zerodeck"
+    assert uninstall_confirmation(with_yes.flags().clone()) is .Ok(())
+}
+
+test "completions defaults to bash and supports all five shells and offline" {
+    assert parse_ok(["completions"]) is .Completions { shell: .Bash, .. }
+    assert parse_ok(["--offline", "completions", "zsh"]) is .Completions { shell: .Zsh, .. }
+    assert parse_ok(["completions", "fish"]) is .Completions { shell: .Fish, .. }
+    assert parse_ok(["completions", "elvish"]) is .Completions { shell: .Elvish, .. }
+    assert parse_ok(["completions", "powershell"]) is .Completions { shell: .PowerShell, .. }
+    assert parse_err(["completions", "tcsh"]).kind == .InvalidValue
+    assert parse_err(["--json", "completions"]).kind == .UnsupportedFlag
+}
+
+// --- 2. Global flags, errors, --json with and without value, elevation ---
+
+test "json with value is rejected and unknown commands and flags fail with exit 2" {
+    let eq_true = parse_err(["--json=true", "status"])
+    assert eq_true.kind == .UnexpectedValue
+    assert eq_true.exit_code.code() == 2u8
+
+    let eq_false = parse_err(["status", "--json=false"])
+    assert eq_false.kind == .UnexpectedValue
+    assert eq_false.exit_code.code() == 2u8
+
+    let sep_true = parse_err(["--json", "true", "status"])
+    assert sep_true.kind == .UnknownCommand
+    assert sep_true.exit_code.code() == 2u8
+
+    let unk_cmd = parse_err(["frobnicate"])
+    assert unk_cmd.kind == .UnknownCommand
+    assert unk_cmd.exit_code.code() == 2u8
+    assert usage_error(unk_cmd) == "zerodeck: unrecognized subcommand 'frobnicate'"
+
+    let unk_flag = parse_err(["--bogus", "status"])
+    assert unk_flag.kind == .UnknownFlag
+    assert unk_flag.exit_code.code() == 2u8
+
+    let no_sub = parse_err([])
+    assert no_sub.kind == .MissingSubcommand
+    assert no_sub.exit_code.code() == 2u8
+}
+
+test "no-color is preserved through sudo and euid 0 skips sudo" {
+    let cmd = parse_ok(["--no-color", "update"])
+    let .Some(inv) = invocation_for(cmd, 1000u32) else { assert false; return }
+    assert inv.program == "sudo"
+    assert inv.args[0u64] == "--preserve-env=NO_COLOR"
+    assert inv.args[1u64] == "/home/.zerodeck/bin/zerodeckctl"
+
+    let root_inv = invocation_for(cmd, 0u32)
+    let .Some(ri) = root_inv else { assert false; return }
+    assert ri.program == "/home/.zerodeck/bin/zerodeckctl"
+    assert ri.args[0u64] == "update"
+
+    let qam_inv = qam_status_invocation("/home/.zerodeck/bin/zerodeckctl", "/home/.zerodeck", 1000u32, true)
+    assert qam_inv.display() == "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+
+    let qam_root = qam_status_invocation("/home/.zerodeck/bin/zerodeckctl", "/home/.zerodeck", 0u32, false)
+    assert qam_root.display() == "/home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+}
+
+test "exit codes match StartRequired 75 and Usage or Confirmation 2" {
+    assert ExitCode.Success.code() == 0u8
+    assert ExitCode.Error.code() == 1u8
+    assert ExitCode.Usage.code() == 2u8
+    assert ExitCode.StartRequired.code() == 75u8
+
+    assert exit_code_for(.Ok) == .Success
+    assert exit_code_for(.RuntimeError) == .Error
+    assert exit_code_for(.UsageError) == .Usage
+    assert exit_code_for(.UninstallRequiresConfirmation) == .Usage
+    assert exit_code_for(.NotWiredYet) == .Usage
+    assert exit_code_for(.StartRequired) == .StartRequired
+}
+
+test "version flag matches VERSION file without hardcoding" {
+    let cmd = parse_ok(["--version"])
+    assert cmd is .Version { .. }
+    let short = parse_ok(["-V"])
+    assert short is .Version { .. }
+    let v = provide { std.sys.SystemFs } { read_repo_version() }
+    assert !v.is_empty()
+    assert version_text(v) == "zerodeck ${v}"
+}
+
+// --- 3. Help text snapshots for every command ---
+
+test "help text snapshots for root and all subcommands" {
+    assert parse_ok(["--help"]) is .Help { target: .Root, .. }
+    assert parse_ok(["-h"]) is .Help { target: .Root, .. }
+    assert parse_ok(["help", "tui"]) is .Help { target: .Dashboard, .. }
+
+    let root_help = help_text(.Root)
+    assert root_help.starts_with("ZeroDeck plugin loader\n\nUsage: zerodeck [OPTIONS] <COMMAND>\n\nCommands:\n")
+    assert root_help.contains("  dashboard    Open the interactive terminal dashboard [alias: tui]\n")
+    assert root_help.contains("  -V, --version                  Print version\n")
+
+    let backup_help = help_text(.Backup)
+    assert backup_help.contains("new verified archive")
+    assert backup_help.contains("must not already exist")
+    assert backup_help.contains("0600")
+
+    let targets: [HelpTarget] = [
+        .Qam, .Status, .Restart, .ResetCef, .Update, .Upgrade, .Switch,
+        .Rollback, .Repair, .Doctor, .Dashboard, .Logs, .Backup, .Restore,
+        .Uninstall, .Completions,
+    ]
+    let headers: [str] = [
+        "Usage: zerodeck qam [OPTIONS] <ACTION>",
+        "Usage: zerodeck status [OPTIONS]",
+        "Usage: zerodeck restart [OPTIONS]",
+        "Usage: zerodeck reset-cef [OPTIONS]",
+        "Usage: zerodeck update [OPTIONS]",
+        "Usage: zerodeck upgrade [OPTIONS]",
+        "Usage: zerodeck switch [OPTIONS] <TARGET>...",
+        "Usage: zerodeck rollback [OPTIONS]",
+        "Usage: zerodeck repair [OPTIONS]",
+        "Usage: zerodeck doctor [OPTIONS]",
+        "Usage: zerodeck dashboard [OPTIONS]",
+        "Usage: zerodeck logs [OPTIONS]",
+        "Usage: zerodeck backup [OPTIONS] --output <OUTPUT>",
+        "Usage: zerodeck restore [OPTIONS] --archive <ARCHIVE> --sha256 <SHA256>",
+        "Usage: zerodeck uninstall [OPTIONS]",
+        "Usage: zerodeck completions [OPTIONS] [SHELL]",
+    ]
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let text = help_text(targets[i])
+        assert text.contains(headers[i])
+        assert text.contains("-h, --help                     Print help")
+        i = i + 1u64
+    }
+
+    assert help_text(.Qam).contains("[possible values: status, off, auto, on]")
+    assert help_text(.Update).contains("--channel <CHANNEL>")
+    assert help_text(.Update).contains("--check-only")
+    assert help_text(.Upgrade).contains("--channel <CHANNEL>")
+    assert help_text(.Switch).contains("--full")
+    assert help_text(.Logs).contains("--install")
+    assert help_text(.Logs).contains("--follow")
+    assert help_text(.Logs).contains("--lines <LINES>")
+    assert help_text(.Logs).contains("[default: 100]")
+    assert help_text(.Restore).contains("--archive <ARCHIVE>")
+    assert help_text(.Restore).contains("--sha256 <SHA256>")
+    assert help_text(.Completions).contains("[default: bash] [possible values: bash, elvish, fish, powershell, zsh]")
+}
+
+// --- 4. JSON output contract emitters ---
+
+test "json renderers match controller schemas and escape strings" {
+    let unavail = status_unavailable_json()
+    assert unavail.contains("\"available\":false")
+    assert unavail.contains("\"schema\":1")
+
+    let status = status_public_json(
+        "0.1.7",
+        .Some("aaaa"),
+        .Some("aaaa"),
+        .None,
+        .Some("0.1.7"),
+        .Some("build-1"),
+        .Some("digest-1"),
+        .Some("stable"),
+        false,
+        0u64,
+        1u64,
+    )
+    assert status == "{\"schema\":1,\"controller_version\":\"0.1.7\",\"current\":\"aaaa\",\"last_confirmed\":\"aaaa\",\"rollback\":null,\"installed_version\":\"0.1.7\",\"installed_build_id\":\"build-1\",\"installed_digest\":\"digest-1\",\"selected_channel\":\"stable\",\"pinned\":false,\"pending\":null,\"preview\":null,\"update\":null,\"quarantined\":0,\"updated_at\":1}"
+
+    let checks: [DoctorCheckJson] = [
+        DoctorCheckJson { name: "active generation", status: "ok", detail: "gen\"1", code: .Some("OK") },
+    ]
+    assert doctor_json(true, checks) == "{\"healthy\":true,\"checks\":[{\"name\":\"active generation\",\"status\":\"ok\",\"detail\":\"gen\\\"1\",\"code\":\"OK\"}]}"
+
+    assert update_check_available_json(.Stable, "0.1.8", "dig", "bld") == "{\"kind\":\"available\",\"channel\":\"stable\",\"available\":{\"version\":\"0.1.8\",\"digest\":\"dig\",\"build_id\":\"bld\"}}"
+    assert update_check_unavailable_json(.Beta) == "{\"kind\":\"unavailable\",\"channel\":\"beta\",\"available\":null}"
+    assert update_check_pinned_json("0.1.7", "bld") == "{\"kind\":\"pinned\",\"pinned\":\"0.1.7\",\"build_id\":\"bld\",\"available\":null}"
+    assert update_check_error_json(.Some(.Stable), "boom") == "{\"kind\":\"error\",\"channel\":\"stable\",\"available\":null,\"error\":\"boom\"}"
+
+    assert qam_status_json(
+        .Auto,
+        "saved",
+        .Auto,
+        "saved",
+        .Some("auto"),
+        .Some("native"),
+        .Some("ready"),
+        .Some("active"),
+        true,
+        false,
+    ) == "{\"mode\":\"auto\",\"source\":\"saved\",\"saved\":{\"mode\":\"auto\",\"source\":\"saved\"},\"active\":{\"mode\":\"auto\",\"surface\":\"native\",\"phase\":\"ready\",\"state\":\"active\"},\"effective_surface\":\"native\",\"pending\":false}"
+    assert qam_mode_json(.Off) == "{\"mode\":\"off\"}"
+    assert reset_cef_json(true) == "{\"reset\":true}"
+    assert reset_cef_json(false) == "{\"reset\":false}"
+}

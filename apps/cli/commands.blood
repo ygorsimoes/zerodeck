@@ -1,0 +1,375 @@
+/// Pure command model, defaults, exit codes and error types for the public `zerodeck` CLI.
+///
+/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` and the controller exit-code contract in
+/// `crates/zerodeck-updater/src/main.rs`. No I/O, no `needs`, no hardcoded product version.
+namespace zerodeck_cli
+
+pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+pub const DEFAULT_LOG_LINES: u16 = 100u16
+pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+pub const NOT_A_TERMINAL_MESSAGE: str = "dashboard requires an interactive terminal; use `zerodeck status --json`"
+
+/// Process exit codes shared by `zerodeck` and `zerodeckctl`.
+///
+/// Matches `crates/zerodeck-updater/src/main.rs`:
+/// - `0` success
+/// - `1` runtime error
+/// - `2` usage error, `UninstallRequiresConfirmation`, or not-yet-wired CLI stub
+/// - `75` `UpdateError::StartRequired` (candidate staged while the managed service is stopped)
+@derive(Copy, Eq)
+pub enum ExitCode {
+    Success,
+    Error,
+    Usage,
+    StartRequired,
+}
+
+/// Returns the numeric POSIX exit status for an `ExitCode`.
+pub fn ExitCode.code(c: ExitCode) -> u8 {
+    match c {
+        .Success => 0u8,
+        .Error => 1u8,
+        .Usage => 2u8,
+        .StartRequired => 75u8,
+    }
+}
+
+/// High-level exit reason mapped onto `ExitCode` (including the 75/2 elevation contract).
+@derive(Copy, Eq)
+pub enum ExitReason {
+    Ok,
+    RuntimeError,
+    UsageError,
+    UninstallRequiresConfirmation,
+    StartRequired,
+    NotWiredYet,
+}
+
+/// Maps an exit reason onto the public exit code contract (`0`, `1`, `2`, `75`).
+pub fn exit_code_for(reason: ExitReason) -> ExitCode {
+    match reason {
+        .Ok => .Success,
+        .RuntimeError => .Error,
+        .UsageError | .UninstallRequiresConfirmation | .NotWiredYet => .Usage,
+        .StartRequired => .StartRequired,
+    }
+}
+
+/// Signed loader release channel accepted by `update` and `upgrade`.
+@derive(Copy, Eq)
+pub enum Channel {
+    Stable,
+    Beta,
+    Testing,
+}
+
+pub fn Channel.as_str(c: Channel) -> str {
+    match c {
+        .Stable => "stable",
+        .Beta => "beta",
+        .Testing => "testing",
+    }
+}
+
+pub fn Channel.parse(raw: str) -> Option<Channel> {
+    match raw {
+        "stable" => .Some(.Stable),
+        "beta" => .Some(.Beta),
+        "testing" => .Some(.Testing),
+        _ => .None,
+    }
+}
+
+/// Action accepted by `zerodeck qam <ACTION>`.
+@derive(Copy, Eq)
+pub enum QamAction {
+    Status,
+    Off,
+    Auto,
+    On,
+}
+
+pub fn QamAction.as_str(a: QamAction) -> str {
+    match a {
+        .Status => "status",
+        .Off => "off",
+        .Auto => "auto",
+        .On => "on",
+    }
+}
+
+pub fn QamAction.parse(raw: str) -> Option<QamAction> {
+    match raw {
+        "status" => .Some(.Status),
+        "off" => .Some(.Off),
+        "auto" => .Some(.Auto),
+        "on" => .Some(.On),
+        _ => .None,
+    }
+}
+
+/// Completion shells supported by `clap_complete::Shell`.
+@derive(Copy, Eq)
+pub enum Shell {
+    Bash,
+    Elvish,
+    Fish,
+    PowerShell,
+    Zsh,
+}
+
+pub fn Shell.as_str(s: Shell) -> str {
+    match s {
+        .Bash => "bash",
+        .Elvish => "elvish",
+        .Fish => "fish",
+        .PowerShell => "powershell",
+        .Zsh => "zsh",
+    }
+}
+
+pub fn Shell.parse(raw: str) -> Option<Shell> {
+    match raw {
+        "bash" => .Some(.Bash),
+        "elvish" => .Some(.Elvish),
+        "fish" => .Some(.Fish),
+        "powershell" => .Some(.PowerShell),
+        "zsh" => .Some(.Zsh),
+        _ => .None,
+    }
+}
+
+/// Target for `--help` / `help [SUBCOMMAND]`.
+@derive(Copy, Eq)
+pub enum HelpTarget {
+    Root,
+    Qam,
+    Status,
+    Restart,
+    ResetCef,
+    Update,
+    Upgrade,
+    Switch,
+    Rollback,
+    Repair,
+    Doctor,
+    Dashboard,
+    Logs,
+    Backup,
+    Restore,
+    Uninstall,
+    Completions,
+}
+
+pub fn HelpTarget.parse(raw: str) -> Option<HelpTarget> {
+    match raw {
+        "qam" => .Some(.Qam),
+        "status" => .Some(.Status),
+        "restart" => .Some(.Restart),
+        "reset-cef" => .Some(.ResetCef),
+        "update" => .Some(.Update),
+        "upgrade" => .Some(.Upgrade),
+        "switch" => .Some(.Switch),
+        "rollback" => .Some(.Rollback),
+        "repair" => .Some(.Repair),
+        "doctor" => .Some(.Doctor),
+        "dashboard" | "tui" => .Some(.Dashboard),
+        "logs" => .Some(.Logs),
+        "backup" => .Some(.Backup),
+        "restore" => .Some(.Restore),
+        "uninstall" => .Some(.Uninstall),
+        "completions" => .Some(.Completions),
+        _ => .None,
+    }
+}
+
+/// Environment-backed defaults supplied by the caller (`parse` uses the shipped constants).
+@derive(Eq)
+pub struct EnvDefaults {
+    pub root: str,
+    pub controller: str,
+    pub homebrew: str,
+}
+
+pub fn EnvDefaults.default() -> EnvDefaults {
+    EnvDefaults {
+        root: DEFAULT_ROOT,
+        controller: DEFAULT_CONTROLLER,
+        homebrew: DEFAULT_HOMEBREW,
+    }
+}
+
+/// Global flags accepted before or after any subcommand (`global = true` in `zerodeck.rs`).
+@derive(Eq)
+pub struct GlobalFlags {
+    pub json: bool,
+    pub quiet: bool,
+    pub no_color: bool,
+    pub check: bool,
+    pub yes: bool,
+    pub offline: bool,
+    pub root: str,
+    pub controller: str,
+}
+
+pub fn GlobalFlags.from_defaults(defaults: EnvDefaults) -> GlobalFlags {
+    GlobalFlags {
+        json: false,
+        quiet: false,
+        no_color: false,
+        check: false,
+        yes: false,
+        offline: false,
+        root: defaults.root.clone(),
+        controller: defaults.controller.clone(),
+    }
+}
+
+/// Parsed public `zerodeck` command with its global flags and subcommand fields.
+@derive(Eq)
+pub enum Command {
+    Qam { flags: GlobalFlags, action: QamAction },
+    Status { flags: GlobalFlags },
+    Restart { flags: GlobalFlags },
+    ResetCef { flags: GlobalFlags },
+    Update { flags: GlobalFlags, channel: Option<Channel>, check_only: bool },
+    Upgrade { flags: GlobalFlags, channel: Option<Channel> },
+    Switch { flags: GlobalFlags, target: Vec<str>, full: bool },
+    Rollback { flags: GlobalFlags },
+    Repair { flags: GlobalFlags },
+    Doctor { flags: GlobalFlags },
+    Dashboard { flags: GlobalFlags },
+    Logs { flags: GlobalFlags, install: bool, follow: bool, lines: u16 },
+    Backup { flags: GlobalFlags, output: str, homebrew: str },
+    Restore { flags: GlobalFlags, archive: str, sha256: str, homebrew: str },
+    Uninstall { flags: GlobalFlags },
+    Completions { flags: GlobalFlags, shell: Shell },
+    Help { flags: GlobalFlags, target: HelpTarget },
+    Version { flags: GlobalFlags },
+}
+
+/// Returns the subcommand name (or `"help"` / `"version"`).
+pub fn Command.name(cmd: Command) -> str {
+    match cmd {
+        .Qam { .. } => "qam",
+        .Status { .. } => "status",
+        .Restart { .. } => "restart",
+        .ResetCef { .. } => "reset-cef",
+        .Update { .. } => "update",
+        .Upgrade { .. } => "upgrade",
+        .Switch { .. } => "switch",
+        .Rollback { .. } => "rollback",
+        .Repair { .. } => "repair",
+        .Doctor { .. } => "doctor",
+        .Dashboard { .. } => "dashboard",
+        .Logs { .. } => "logs",
+        .Backup { .. } => "backup",
+        .Restore { .. } => "restore",
+        .Uninstall { .. } => "uninstall",
+        .Completions { .. } => "completions",
+        .Help { .. } => "help",
+        .Version { .. } => "version",
+    }
+}
+
+/// Returns a borrowed view of the parsed global flags for any command variant.
+pub fn Command.flags(cmd: Command) -> GlobalFlags {
+    match cmd {
+        .Qam { flags, .. } => flags.clone(),
+        .Status { flags } => flags.clone(),
+        .Restart { flags } => flags.clone(),
+        .ResetCef { flags } => flags.clone(),
+        .Update { flags, .. } => flags.clone(),
+        .Upgrade { flags, .. } => flags.clone(),
+        .Switch { flags, .. } => flags.clone(),
+        .Rollback { flags } => flags.clone(),
+        .Repair { flags } => flags.clone(),
+        .Doctor { flags } => flags.clone(),
+        .Dashboard { flags } => flags.clone(),
+        .Logs { flags, .. } => flags.clone(),
+        .Backup { flags, .. } => flags.clone(),
+        .Restore { flags, .. } => flags.clone(),
+        .Uninstall { flags } => flags.clone(),
+        .Completions { flags, .. } => flags.clone(),
+        .Help { flags, .. } => flags.clone(),
+        .Version { flags } => flags.clone(),
+    }
+}
+
+/// Returns the matching `HelpTarget` for a parsed command.
+pub fn Command.help_target(cmd: Command) -> HelpTarget {
+    match cmd {
+        .Qam { .. } => .Qam,
+        .Status { .. } => .Status,
+        .Restart { .. } => .Restart,
+        .ResetCef { .. } => .ResetCef,
+        .Update { .. } => .Update,
+        .Upgrade { .. } => .Upgrade,
+        .Switch { .. } => .Switch,
+        .Rollback { .. } => .Rollback,
+        .Repair { .. } => .Repair,
+        .Doctor { .. } => .Doctor,
+        .Dashboard { .. } => .Dashboard,
+        .Logs { .. } => .Logs,
+        .Backup { .. } => .Backup,
+        .Restore { .. } => .Restore,
+        .Uninstall { .. } => .Uninstall,
+        .Completions { .. } => .Completions,
+        .Help { target, .. } => target,
+        .Version { .. } => .Root,
+    }
+}
+
+/// Categories of CLI parsing and contract validation errors.
+@derive(Copy, Eq)
+pub enum CliErrorKind {
+    UnknownCommand,
+    UnknownFlag,
+    MissingSubcommand,
+    MissingArgument,
+    MissingValue,
+    InvalidValue,
+    UnexpectedValue,
+    UnexpectedArgument,
+    Conflict,
+    UnsupportedFlag,
+    UpgradeJsonRequiresCheck,
+    RepairRequiresYes,
+    UninstallRequiresConfirmation,
+    NotATerminal,
+    NotWiredYet,
+}
+
+/// Structured CLI error carrying its message and contract exit code.
+@derive(Eq)
+pub struct CliError {
+    pub kind: CliErrorKind,
+    pub message: str,
+    pub exit_code: ExitCode,
+}
+
+pub fn CliError.new(kind: CliErrorKind, message: str, exit_code: ExitCode) -> CliError {
+    CliError {
+        kind,
+        message: message.clone(),
+        exit_code,
+    }
+}
+
+/// Concrete program + argument vector described by the delegation contract (not executed here).
+@derive(Eq)
+pub struct Invocation {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+pub fn Invocation.display(inv: Invocation) -> str {
+    if inv.args.is_empty() {
+        inv.program.clone()
+    } else {
+        "${inv.program} ${std.text.join(inv.args, " ")}"
+    }
+}

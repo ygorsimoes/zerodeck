@@ -251,6 +251,78 @@ test "WsMessage full sync and error frames round-trip" {
     std.test.assert_eq("unknown type rejected", rejects_ws("{\"type\":6,\"id\":1}"), true)
 }
 
+test "WsMessage rejects missing type, non-integer type, and missing required fields" {
+    let negative = [
+        "{\"id\":1,\"route\":\"utilities/ping\"}"
+        "{\"type\":\"0\",\"id\":1,\"route\":\"utilities/ping\"}"
+        "{\"type\":null,\"id\":1,\"route\":\"utilities/ping\"}"
+        "{\"type\":1.5,\"id\":1,\"route\":\"utilities/ping\"}"
+        "{\"type\":true,\"id\":1,\"route\":\"utilities/ping\"}"
+        "{\"type\":0,\"route\":\"utilities/ping\"}"
+        "{\"type\":0,\"id\":1}"
+        "{\"type\":1,\"result\":1}"
+        "{\"type\":1,\"id\":\"bad\",\"result\":1}"
+        "{\"type\":2}"
+        "{\"type\":3}"
+        "{\"type\":4}"
+        "{\"type\":4,\"messages\":[{\"route\":\"utilities/ping\"}]}"
+        "{\"type\":5,\"args\":[]}"
+        "{\"type\":-1,\"id\":1}"
+        "{\"type\":-1,\"id\":1,\"error\":{\"name\":\"X\"}}"
+        "{\"type\":-1,\"error\":{\"name\":\"X\",\"error\":\"y\"}}"
+    ]
+    for text in negative {
+        std.test.assert_eq("rejects ${text}", rejects_ws(text), true)
+    }
+}
+
+test "parse_client_message matches Rust ProtocolError classification" {
+    let .Err(.InvalidJson(_)) = contracts.wire.parse_client_message("{bad") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.parse_client_message("[]") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.parse_client_message("null") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.parse_client_message("{\"id\":1,\"route\":\"r\"}") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.parse_client_message("{\"type\":\"0\",\"id\":1,\"route\":\"r\"}") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.parse_client_message("{\"type\":1.5,\"id\":1}") else { assert false }
+    let .Err(.UnknownMessageType(6i64)) = contracts.wire.parse_client_message("{\"type\":6,\"id\":1}") else { assert false }
+    let .Err(.UnknownMessageType(-2i64)) = contracts.wire.parse_client_message("{\"type\":-2,\"id\":1}") else { assert false }
+    let .Err(.UnexpectedMessageDirection(-1i64)) = contracts.wire.parse_client_message("{\"type\":-1,\"id\":1,\"error\":{\"name\":\"X\",\"error\":\"y\"}}") else { assert false }
+    let .Err(.UnexpectedMessageDirection(1i64)) = contracts.wire.parse_client_message("{\"type\":1,\"id\":1,\"result\":null}") else { assert false }
+    let .Err(.UnexpectedMessageDirection(2i64)) = contracts.wire.parse_client_message("{\"type\":2,\"id\":1}") else { assert false }
+    let .Err(.UnexpectedMessageDirection(5i64)) = contracts.wire.parse_client_message("{\"type\":5,\"event\":\"e\"}") else { assert false }
+    let .Err(.MissingField("id")) = contracts.wire.parse_client_message("{\"type\":3}") else { assert false }
+    let .Err(.MissingField("id")) = contracts.wire.parse_client_message("{\"type\":3,\"id\":\"bad\"}") else { assert false }
+    let .Err(.MissingField("id")) = contracts.wire.parse_client_message("{\"type\":3,\"id\":-1}") else { assert false }
+    let .Err(.MissingField("messages")) = contracts.wire.parse_client_message("{\"type\":4}") else { assert false }
+    let .Err(.InvalidJson(_)) = contracts.wire.parse_client_message("{\"type\":4,\"messages\":{}}") else { assert false }
+    let .Err(.InvalidJson(_)) = contracts.wire.parse_client_message("{\"type\":0,\"route\":\"r\"}") else { assert false }
+    let .Err(.InvalidJson(_)) = contracts.wire.parse_client_message("{\"type\":0,\"id\":1}") else { assert false }
+    let .Err(.InvalidJson(_)) = contracts.wire.parse_client_message("{\"type\":4,\"messages\":[{\"route\":\"r\"}]}") else { assert false }
+
+    let .Ok(ack) = contracts.wire.parse_client_message("{\"type\":3,\"id\":9}") else { assert false }
+    std.test.assert_eq("ack parsed", ack, contracts.wire.WsMessage.ReceivedResponse { id: 9 })
+    let .Ok(call) = contracts.wire.parse_client_message("{\"type\":0,\"id\":2,\"route\":\"utilities/ping\"}") else { assert false }
+    match call {
+        .Call { id, route, args } => {
+            std.test.assert_eq("call id", id, 2)
+            std.test.assert_eq("call route", route, "utilities/ping")
+            std.test.assert_eq("call default args", args.len(), 0)
+        }
+        _ => assert false
+    }
+}
+
+test "WsMessage.from_json_str enforces variant required fields and classifies errors" {
+    let .Err(.MissingField("id")) = contracts.wire.WsMessage.from_json_str("{\"type\":1,\"result\":null}") else { assert false }
+    let .Err(.MissingField("event")) = contracts.wire.WsMessage.from_json_str("{\"type\":5}") else { assert false }
+    let .Err(.MissingField("error")) = contracts.wire.WsMessage.from_json_str("{\"type\":-1,\"id\":1}") else { assert false }
+    let .Err(.MissingField("result")) = contracts.wire.WsMessage.from_json_str("{\"type\":1,\"id\":1}") else { assert false }
+    let .Err(.MissingMessageType) = contracts.wire.WsMessage.from_json_str("{\"id\":1}") else { assert false }
+    let .Err(.UnknownMessageType(99i64)) = contracts.wire.WsMessage.from_json_str("{\"type\":99,\"id\":1}") else { assert false }
+    let err = "{\"type\":-1,\"id\":3,\"error\":{\"name\":\"RouteNotFoundError\",\"error\":\"x\",\"traceback\":null}}"
+    let .Ok(msg) = contracts.wire.WsMessage.from_json_str(err) else { assert false }
+    std.test.assert_eq("from_json_str error frame", std.json.encode(msg), err)
+}
+
 // --- Byte-exact WsMessage serialization against real fixtures ------------------
 // Compact forms of `tests/compat/protocol/plugin_summary_static.json`,
 // `tests/compat/protocol/plugin_health_entries.json`, and
@@ -323,9 +395,72 @@ test "plugin and error DTOs match wire names" {
     std.test.assert_eq("ProtocolError", contracts.error.ProtocolError.message(err), "missing required field `id`")
     std.test.assert_eq("unknown route code", contracts.error.is_wire_error_code("RouteNotFoundError"), true)
     std.test.assert_eq("BackendError code", contracts.error.is_wire_error_code("BackendError"), true)
+    std.test.assert_eq("IndeterminateCallOutcome code", contracts.error.is_wire_error_code("IndeterminateCallOutcome"), true)
+    std.test.assert_eq("InvalidSession code", contracts.error.is_wire_error_code("InvalidSession"), true)
+    std.test.assert_eq("InvalidArgsJson code", contracts.error.is_wire_error_code("InvalidArgsJson"), true)
+    std.test.assert_eq("UnexpectedMessageDirection code", contracts.error.is_wire_error_code("UnexpectedMessageDirection"), true)
     std.test.assert_eq("unknown code", contracts.error.is_wire_error_code("NoSuchError"), false)
-    std.test.assert_eq("error code count", contracts.error.WIRE_ERROR_CODES.len(), 29)
     std.test.assert_eq("declared version placeholder", contracts.version.DECLARED_VERSION, "")
     std.test.assert_eq("declared python version placeholder", contracts.version.DECLARED_PYTHON_VERSION, "")
     std.test.assert_eq("declared build id placeholder", contracts.version.DECLARED_BUILD_ID, "")
+}
+
+test "WIRE_ERROR_CODES equals the full sorted Rust wire table" {
+    let rustTable: [str; 33] = [
+        "AdminAuthorizationRequired"
+        "AdminProtocolError"
+        "AdminRejected"
+        "AdminUnavailableError"
+        "ArchiveError"
+        "BackendError"
+        "CallTimeoutError"
+        "CefError"
+        "CefUnavailableError"
+        "ConfirmationRequiredError"
+        "DuplicatePluginNameError"
+        "HttpPolicyError"
+        "IndeterminateCallOutcome"
+        "InvalidArgsJson"
+        "InvalidSession"
+        "MissingSha256Error"
+        "OperationConflictError"
+        "PassivePluginError"
+        "PathEscapeError"
+        "PermissionError"
+        "PluginAdministrationRequiredError"
+        "PluginBlockedError"
+        "PluginDisabledError"
+        "PluginFailedError"
+        "PluginNotFoundError"
+        "RouteNotFoundError"
+        "SafeModeError"
+        "Sha256MismatchError"
+        "StaleCefConfirmation"
+        "TooManyPendingCalls"
+        "UnexpectedMessageDirection"
+        "ValueError"
+        "WorkerStopped"
+    ]
+    std.test.assert_eq("wire error table size", contracts.error.WIRE_ERROR_CODES.len(), 33)
+    for i in 0u64..33u64 {
+        let want = rustTable[i]
+        std.test.assert_eq("wire error code at ${i}", contracts.error.WIRE_ERROR_CODES[i], want)
+        std.test.assert_eq("is_wire_error_code for ${want}", contracts.error.is_wire_error_code(want), true)
+        if i > 0u64 {
+            // Every adjacent pair is strictly ascending (full sorted set, no count shortcut).
+            assert wire_code_less(contracts.error.WIRE_ERROR_CODES[i - 1u64], want)
+        }
+    }
+}
+
+priv fn wire_code_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
 }

@@ -613,7 +613,7 @@ test "injection issued over masked WS, confirmed strictly, and context change in
         srv.set_tabs(tab_json("ctx-1", srv.port))
         let cfg = make_cfg(srv.port)
         let now: u64 = 10_000u64 * NS_S
-        let m = steam.CefMachine.new("daemon-1", steam.CefTiming.default(), true, now)
+        let m = steam.CefMachine.new("daemon-1", steam.CefTiming.default(), true, .Auto, now)
 
         // 1. Discover ctx-1 via /json/list.
         let .Ok((_, tbody1)) = drive_http_get(mut srv, cfg, "/json/list") else {
@@ -715,7 +715,7 @@ test "incompatible client re-probes after 60 s without consuming failure budget"
         srv.set_tabs(tab_json("ctx-1", srv.port))
         let cfg = make_cfg(srv.port)
         let now: u64 = 20_000u64 * NS_S
-        let m = steam.CefMachine.new("daemon-2", steam.CefTiming.default(), true, now)
+        let m = steam.CefMachine.new("daemon-2", steam.CefTiming.default(), true, .Auto, now)
 
         // Discover and inject.
         let .Ok((_, tbody)) = drive_http_get(mut srv, cfg, "/json/list") else {
@@ -786,7 +786,7 @@ test "CDP exceptionDetails and JSON-RPC error preserve typed diagnostics" {
             }
             _ => assert false,
         }
-        let m = steam.CefMachine.new("daemon-3", steam.CefTiming.default(), true, now)
+        let m = steam.CefMachine.new("daemon-3", steam.CefTiming.default(), true, .Auto, now)
         let tabs_exc = Vec.new<steam.CdpTabDescriptor>()
         tabs_exc.push(steam.CdpTabDescriptor {
             id: "ctx-exc",

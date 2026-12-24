@@ -20,6 +20,8 @@
 ///   when `serde_json` is built without `preserve_order`, as in `crates/zerodeck-server/src/ws_sync.rs:351`).
 /// - Emits compact JSON with no insignificant whitespace and canonical string escapes via
 ///   `std.json.encode` (`"\u0041\/a"` -> `"A/a"`, `"\u00e9"` -> `"é"`, `"\uD83D\uDE00"` -> `"😀"`).
+/// - Object dedupe uses `std.Map` (O(1) average upsert) and key ordering uses the standard
+///   `Vec.sort` (O(n log n)), avoiding quadratic work on attacker-controlled large objects.
 ///
 /// Observed behavior of Blood 0.0.22 `std.json.Value.parse` (probed directly):
 /// - Preserves raw number text inside `Value.Number` (`"1.0"`, `"1e0"`, `"-0"` stay distinct
@@ -70,59 +72,6 @@ pub enum DedupError {
     MaxDepthExceeded,
 }
 
-priv struct CanonicalEntry {
-    key: str,
-    value: str,
-}
-
-/// Lexicographical comparison by UTF-8 byte order (matches Rust `String::cmp` / `BTreeMap`).
-priv fn str_byte_less(a: str, b: str) -> bool {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0u64..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb {
-            return ba < bb
-        }
-    }
-    a.len() < b.len()
-}
-
-priv fn sort_entries(entries: Vec<CanonicalEntry>) -> Vec<CanonicalEntry> {
-    let out = Vec.with_capacity<CanonicalEntry>(entries.len())
-    for e in entries {
-        out.push(CanonicalEntry { key: e.key.clone(), value: e.value.clone() })
-    }
-    let n = out.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if str_byte_less(out[j].key, out[i].key) {
-                let tmp = CanonicalEntry { key: out[i].key.clone(), value: out[i].value.clone() }
-                out[i] = CanonicalEntry { key: out[j].key.clone(), value: out[j].value.clone() }
-                out[j] = tmp
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
-    out
-}
-
-priv fn upsert_entry(mut entries: Vec<CanonicalEntry>, key: str, value: str) {
-    let n = entries.len()
-    let i = 0u64
-    while i < n {
-        if entries[i].key == key {
-            entries[i] = CanonicalEntry { key: key.clone(), value: value.clone() }
-            return
-        }
-        i = i + 1u64
-    }
-    entries.push(CanonicalEntry { key: key.clone(), value: value.clone() })
-}
-
 priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupError> {
     if depth > MAX_JSON_DEPTH {
         return .Err(.MaxDepthExceeded)
@@ -166,23 +115,28 @@ priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupErr
             if keys.len() != values.len() {
                 return .Err(.InvalidJson)
             }
-            let deduped = Vec.new<CanonicalEntry>()
+            // Hash map gives O(1) amortized dedupe with last-wins; keys are sorted once with
+            // the standard O(n log n) sort before emitting canonical UTF-8 byte order.
+            let deduped = std.Map.with_capacity<str, str>(keys.len())
             let n = keys.len()
             for i in 0u64..n {
                 let canon_val = canonicalize_node(values[i].clone(), depth + 1u64)?
-                upsert_entry(mut deduped, keys[i].clone(), canon_val)
+                deduped.insert(keys[i].clone(), canon_val)
             }
-            let sorted = sort_entries(deduped)
+            let sorted_keys = deduped.keys()
+            sorted_keys.sort()
             let out = std.bytes.Bytes.new()
             out.push_byte(123u8) // '{'
-            let m = sorted.len()
+            let m = sorted_keys.len()
             for i in 0u64..m {
                 if i > 0u64 {
                     out.push_byte(44u8) // ','
                 }
-                out.push_str(std.json.encode(sorted[i].key))
+                let key = sorted_keys[i].clone()
+                let value = deduped.get_str(key.clone()) ?? ""
+                out.push_str(std.json.encode(key))
                 out.push_byte(58u8) // ':'
-                out.push_str(sorted[i].value)
+                out.push_str(value)
             }
             out.push_byte(125u8) // '}'
             let text = try {

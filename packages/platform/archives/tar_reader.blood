@@ -121,6 +121,7 @@ pub struct TarReader {
     priv global_size: Option<u64>,
     priv global_sparse: bool,
     priv total_declared: u64,
+    priv decompressed_bytes: u64,
     priv current_remaining: u64,
     priv current_padding: u64,
     priv finished: bool,
@@ -287,6 +288,23 @@ priv fn fill_plain(mut r: TarReader, limit: u64) -> bool needs { std.sys.Fs } fa
     true
 }
 
+/// Charges decompressed gzip output against the archive's total byte budget before retaining it
+/// in `carry`. This also bounds the trailing drain after the TAR end blocks (gzip bomb defense).
+priv fn accept_decompressed(mut r: TarReader, data: [u8]) -> () fails { TarError } {
+    let made: u64 = data.len
+    let max: u64 = r.limits.max_total_bytes
+    let next: u64 = if made > std.u64.MAX - r.decompressed_bytes {
+        std.u64.MAX
+    } else {
+        r.decompressed_bytes + made
+    }
+    if next > max {
+        fail .TotalTooLarge { size: next, max }
+    }
+    r.decompressed_bytes = next
+    r.carry.push_bytes(data)
+}
+
 priv fn fill_gzip(mut r: TarReader, budget: u64)
     -> bool needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
     if r.gzip_done { return false }
@@ -294,10 +312,18 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
         r.gzip_done = true
         return false
     }
+    // Never ask the decoder for more output than the remaining decompressed-byte budget.
+    let remaining: u64 = if r.decompressed_bytes < r.limits.max_total_bytes {
+        r.limits.max_total_bytes - r.decompressed_bytes
+    } else {
+        0u64
+    }
+    let capped: u64 = if budget < remaining { budget } else { remaining }
+    let step_budget: u64 = if capped == 0u64 { 1u64 } else { capped }
     loop {
         let tmp: Vec<u8> = []
         let drain_res: Result<(u64, u64), std.compress.gzip.Error> = try {
-            .Ok(r.decoder.push_bounded(b"", budget, mut tmp)?)
+            .Ok(r.decoder.push_bounded(b"", step_budget, mut tmp)?)
         } catch {
             err => .Err(err),
         }
@@ -306,7 +332,7 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
             .Ok(pair) => {
                 let (_taken, made) = pair
                 if made > 0u64 {
-                    r.carry.push_bytes(tmp.view_of())
+                    accept_decompressed(mut r, tmp.view_of())?
                     return true
                 }
             },
@@ -323,7 +349,7 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
             r.file_pos += got
             let tmp2: Vec<u8> = []
             let feed_res: Result<(u64, u64), std.compress.gzip.Error> = try {
-                .Ok(r.decoder.push_bounded(r.in_buf.view_of(), budget, mut tmp2)?)
+                .Ok(r.decoder.push_bounded(r.in_buf.view_of(), step_budget, mut tmp2)?)
             } catch {
                 err => .Err(err),
             }
@@ -332,7 +358,7 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
                 .Ok(pair) => {
                     let (_taken, made) = pair
                     if made > 0u64 {
-                        r.carry.push_bytes(tmp2.view_of())
+                        accept_decompressed(mut r, tmp2.view_of())?
                         return true
                     }
                 },
@@ -341,7 +367,7 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
         }
         let tmp3: Vec<u8> = []
         let finish_res: Result<u64, std.compress.gzip.Error> = try {
-            .Ok(r.decoder.finish_bounded(budget, mut tmp3)?)
+            .Ok(r.decoder.finish_bounded(step_budget, mut tmp3)?)
         } catch {
             err => .Err(err),
         }
@@ -349,7 +375,7 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
             .Err(err) => fail map_gzip_error(err),
             .Ok(made) => {
                 if made > 0u64 {
-                    r.carry.push_bytes(tmp3.view_of())
+                    accept_decompressed(mut r, tmp3.view_of())?
                     return true
                 }
                 if r.decoder.is_finished() {
@@ -671,6 +697,7 @@ pub fn TarReader.open_with(path: str, limits: TarLimits)
         global_size: .None,
         global_sparse: false,
         total_declared: 0u64,
+        decompressed_bytes: 0u64,
         current_remaining: 0u64,
         current_padding: 0u64,
         finished: false,

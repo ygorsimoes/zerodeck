@@ -209,24 +209,26 @@ impl std.Json for WsMessage {
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let c = std.json.Cursor.new(bytes[at..])
         at = at + c.raw()?.len()
-        let code = c.i64_or("type", -1)?
+        // Require an integer discriminator: missing/non-integer `type` is never a valid frame
+        // (matches Rust `WsClientMessage::from_json_str` -> `MissingMessageType`).
+        let code = c.field("type")?.as_i64()?
         if code == WS_CODE_ERROR.to_i64() {
-            let id = c.u64_or("id", 0)?
+            let id = require_id(c)?
             let error = c.field("error")?.decode<WsErrorDetail>()?
             .Error { id, error }
         } else if code == WS_CODE_CALL.to_i64() {
-            let id = c.u64_or("id", 0)?
+            let id = require_id(c)?
             let route = c.field("route")?.as_str()?
             let args = decode_args_field(c)?
             .Call { id, route, args }
         } else if code == WS_CODE_REPLY.to_i64() {
-            let id = c.u64_or("id", 0)?
+            let id = require_id(c)?
             let result = c.field("result")?.decode<std.json.Value>()?
             .Reply { id, result }
         } else if code == WS_CODE_DISCARD.to_i64() {
-            .Discard { id: c.u64_or("id", 0)? }
+            .Discard { id: require_id(c)? }
         } else if code == WS_CODE_RECEIVED_RESPONSE.to_i64() {
-            .ReceivedResponse { id: c.u64_or("id", 0)? }
+            .ReceivedResponse { id: require_id(c)? }
         } else if code == WS_CODE_FULL_SYNC.to_i64() {
             let messages = c.field("messages")?.decode<Vec<WsCallPayload>>()?
             .FullSync { messages }
@@ -245,6 +247,10 @@ impl std.Json for WsMessage {
     }
 }
 
+priv fn require_id(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    c.field("id")?.as_u64()?
+}
+
 fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
     let .Some(ac) = c.get_field("args")? else { return Vec<std.json.Value>.new() }
     if ac.kind()? is .Null {
@@ -256,4 +262,230 @@ fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json
         }
     }
     ac.decode<Vec<std.json.Value>>()?
+}
+
+/// Client-to-daemon `/ws` frames with exact Rust `ProtocolError` classification
+/// (`crates/zerodeck-protocol/src/ws.rs:82-110`, `error.rs:5-25`).
+///
+/// - Raw JSON syntax/UTF-8/type errors -> `.InvalidJson(str)`.
+/// - Missing or non-integer `type` -> `.MissingMessageType` (also for values outside `i64`).
+/// - Integer `type` outside `-1..=5` -> `.UnknownMessageType(code)`.
+/// - Server-only types (`Error`, `Reply`, `Discard`, `Event`) -> `.UnexpectedMessageDirection(code)`.
+/// - `ReceivedResponse` missing/non-u64 `id` -> `.MissingField("id")`.
+/// - `FullSync` missing/non-object `messages` -> `.MissingField("messages")`.
+/// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)` (serde behavior).
+pub fn parse_client_message(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidJson("malformed JSON"))
+    }
+    let code: i64 = match value.get_view("type") {
+        .Some(tv) => match tv.as_i64() {
+            .Some(code) => code,
+            .None => return .Err(.MissingMessageType),
+        },
+        .None => return .Err(.MissingMessageType),
+    }
+    if code < WS_CODE_ERROR.to_i64() || code > WS_CODE_EVENT.to_i64() {
+        return .Err(.UnknownMessageType(code))
+    }
+    if code == WS_CODE_ERROR.to_i64()
+        || code == WS_CODE_REPLY.to_i64()
+        || code == WS_CODE_DISCARD.to_i64()
+        || code == WS_CODE_EVENT.to_i64()
+    {
+        return .Err(.UnexpectedMessageDirection(code))
+    }
+    if code == WS_CODE_CALL.to_i64() {
+        let payload = parse_call_payload_value(value)?
+        return .Ok(.Call { id: payload.id, route: payload.route, args: payload.args })
+    }
+    if code == WS_CODE_RECEIVED_RESPONSE.to_i64() {
+        let id: u64 = match value.get_view("id") {
+            .Some(iv) => match iv.as_u64() {
+                .Some(n) => n,
+                .None => return .Err(.MissingField("id")),
+            },
+            .None => return .Err(.MissingField("id")),
+        }
+        return .Ok(.ReceivedResponse { id })
+    }
+    let .Some(messages_value) = value.get_view("messages") else {
+        return .Err(.MissingField("messages"))
+    }
+    if !messages_value.is_array() {
+        return .Err(.InvalidJson("messages must be an array"))
+    }
+    let messages = parse_call_payload_list(messages_value)?
+    .Ok(.FullSync { messages })
+}
+
+/// Parses all-direction `WsMessage` frames with `ProtocolError` classification. Required fields
+/// per variant are enforced (missing -> `MissingField`, wrong type -> `InvalidJson`); server-only
+/// direction frames are accepted here while `parse_client_message` rejects them.
+pub fn WsMessage.from_json_str(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidJson("malformed JSON"))
+    }
+    let code: i64 = match value.get_view("type") {
+        .Some(tv) => match tv.as_i64() {
+            .Some(code) => code,
+            .None => return .Err(.MissingMessageType),
+        },
+        .None => return .Err(.MissingMessageType),
+    }
+    if code < WS_CODE_ERROR.to_i64() || code > WS_CODE_EVENT.to_i64() {
+        return .Err(.UnknownMessageType(code))
+    }
+    if code == WS_CODE_ERROR.to_i64() {
+        let id = require_u64_field(value, "id")?
+        let .Some(error_val) = value.get_view("error") else {
+            return .Err(.MissingField("error"))
+        }
+        if !error_val.is_object() {
+            return .Err(.InvalidJson("error must be a JSON object"))
+        }
+        let name = require_string_field(error_val, "name")?
+        let error_text = require_string_field(error_val, "error")?
+        let traceback: Option<str> = match optional_string_field(error_val, "traceback")? {
+            .Some(v) => .Some(v),
+            .None => .None,
+        }
+        return .Ok(.Error {
+            id,
+            error: WsErrorDetail { name, error: error_text, traceback },
+        })
+    }
+    if code == WS_CODE_CALL.to_i64() {
+        let payload = parse_call_payload_value(value)?
+        return .Ok(.Call { id: payload.id, route: payload.route, args: payload.args })
+    }
+    if code == WS_CODE_REPLY.to_i64() {
+        let id = require_u64_field(value, "id")?
+        let .Some(result_val) = value.get_view("result") else {
+            return .Err(.MissingField("result"))
+        }
+        return .Ok(.Reply { id, result: result_val.to_owned() })
+    }
+    if code == WS_CODE_DISCARD.to_i64() {
+        return .Ok(.Discard { id: require_u64_field(value, "id")? })
+    }
+    if code == WS_CODE_RECEIVED_RESPONSE.to_i64() {
+        return .Ok(.ReceivedResponse { id: require_u64_field(value, "id")? })
+    }
+    if code == WS_CODE_FULL_SYNC.to_i64() {
+        let .Some(messages_value) = value.get_view("messages") else {
+            return .Err(.MissingField("messages"))
+        }
+        if !messages_value.is_array() {
+            return .Err(.InvalidJson("messages must be an array"))
+        }
+        let messages = parse_call_payload_list(messages_value)?
+        return .Ok(.FullSync { messages })
+    }
+    let event = require_string_field(value, "event")?
+    let args = parse_optional_args_value(value)?
+    .Ok(.Event { event, args })
+}
+
+fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, contracts.error.ProtocolError> {
+    if !value.is_object() {
+        return .Err(.InvalidJson("call payload must be a JSON object"))
+    }
+    // Rust decodes `WsCallPayload` with serde_json::from_value, so any missing or wrong-typed
+    // field on a CALL or FULL_SYNC entry is `InvalidJson`, not `MissingField`.
+    let id: u64 = match value.get_view("id") {
+        .Some(iv) => match iv.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidJson("call id must be an unsigned integer")),
+        },
+        .None => return .Err(.InvalidJson("call payload missing id")),
+    }
+    let route: str = match value.get_view("route") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.InvalidJson("call route must be a string")),
+        },
+        .None => return .Err(.InvalidJson("call payload missing route")),
+    }
+    let args = parse_optional_args_value(value)?
+    .Ok(WsCallPayload { id, route, args })
+}
+
+fn parse_call_payload_list(root: std.json.Value) -> Result<Vec<WsCallPayload>, contracts.error.ProtocolError> {
+    let .List(items) = root.clone() else {
+        return .Err(.InvalidJson("messages must be an array"))
+    }
+    let out = Vec.with_capacity<WsCallPayload>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(parse_call_payload_value(items[i].clone())?)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+fn require_u64_field(value: std.json.Value, field: str) -> Result<u64, contracts.error.ProtocolError> {
+    let .Some(fv) = value.get_view(field) else {
+        return .Err(.MissingField(field.clone()))
+    }
+    match fv.as_u64() {
+        .Some(n) => .Ok(n),
+        .None => .Err(.InvalidJson("field `${field}` must be an unsigned integer")),
+    }
+}
+
+fn require_string_field(value: std.json.Value, field: str) -> Result<str, contracts.error.ProtocolError> {
+    let .Some(fv) = value.get_view(field) else {
+        return .Err(.MissingField(field.clone()))
+    }
+    match fv.as_str() {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err(.InvalidJson("field `${field}` must be a string")),
+    }
+}
+
+fn optional_string_field(
+    value: std.json.Value,
+    field: str,
+) -> Result<Option<str>, contracts.error.ProtocolError> {
+    match value.get_view(field) {
+        .None => .Ok(.None),
+        .Some(fv) => {
+            if fv.is_null() {
+                return .Ok(.None)
+            }
+            match fv.as_str() {
+                .Some(s) => .Ok(.Some(s.clone())),
+                .None => .Err(.InvalidJson("field `${field}` must be a string or null")),
+            }
+        }
+    }
+}
+
+fn parse_optional_args_value(
+    value: std.json.Value,
+) -> Result<Vec<std.json.Value>, contracts.error.ProtocolError> {
+    match value.get_view("args") {
+        .None => .Ok(Vec.new<std.json.Value>()),
+        .Some(av) => {
+            if av.is_null() {
+                return .Err(.InvalidJson("field `args` must be an array"))
+            }
+            let owned_args = av.to_owned()
+            let .List(items) = owned_args else {
+                return .Err(.InvalidJson("field `args` must be an array"))
+            }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            let i = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+    }
 }

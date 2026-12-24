@@ -121,7 +121,7 @@ test "only Runtime.evaluate is allowed and reply parser preserves typed errors" 
 
 test "confirmation distinguishes legacy vs structured and enforces exact attempt binding" {
     let now: u64 = 1_000_000_000_000u64
-    let m = steam.CefMachine.new("inst-1", steam.CefTiming.default(), true, now)
+    let m = steam.CefMachine.new("inst-1", steam.CefTiming.default(), true, .Auto, now)
     let tabs = Vec.new<steam.CdpTabDescriptor>()
     tabs.push(steam.CdpTabDescriptor {
         id: "ctx-1",
@@ -237,4 +237,36 @@ test "cdp version and tabs parsers decode DevTools loopback payloads" {
     assert tabs.len() == 2u64
     assert steam.is_gamepadui_tab(tabs[0u64])
     assert !steam.is_gamepadui_tab(tabs[1u64])
+}
+
+test "cdp version and tabs parsers reject missing or non-string required fields" {
+    // Tabs: id, title, and url are required serde strings; optional debugger WS URL is nullable.
+    let missing_title = r#"[{"id":"t1","url":"about:blank"}]"#
+    assert parse_cdp_tabs_json(missing_title) is .Err(.CdpResponse { .. })
+    let missing_url = r#"[{"id":"t1","title":"SharedJSContext"}]"#
+    assert parse_cdp_tabs_json(missing_url) is .Err(.CdpResponse { .. })
+    let missing_id = r#"[{"title":"SharedJSContext","url":"about:blank"}]"#
+    assert parse_cdp_tabs_json(missing_id) is .Err(.CdpResponse { .. })
+    let bad_title = r#"[{"id":"t1","title":7,"url":"about:blank"}]"#
+    assert parse_cdp_tabs_json(bad_title) is .Err(.CdpResponse { .. })
+    let bad_url = r#"[{"id":"t1","title":"SharedJSContext","url":null}]"#
+    assert parse_cdp_tabs_json(bad_url) is .Err(.CdpResponse { .. })
+    let bad_ws = r#"[{"id":"t1","title":"SharedJSContext","url":"about:blank","webSocketDebuggerUrl":9}]"#
+    assert parse_cdp_tabs_json(bad_ws) is .Err(.CdpResponse { .. })
+    let null_ws = r#"[{"id":"t1","title":"SharedJSContext","url":"about:blank","webSocketDebuggerUrl":null}]"#
+    let .Ok(tabs_null) = parse_cdp_tabs_json(null_ws) else { assert false; return }
+    assert tabs_null[0u64].websocket_debugger_url.is_none()
+
+    // Version: Browser and Protocol-Version are required strings.
+    assert parse_cdp_version_json(r#"{"Protocol-Version":"1.3"}"#) is .Err(.CdpResponse { .. })
+    assert parse_cdp_version_json(r#"{"Browser":"Chrome/126.0"}"#) is .Err(.CdpResponse { .. })
+    assert parse_cdp_version_json(r#"{"Browser":7,"Protocol-Version":"1.3"}"#) is .Err(.CdpResponse { .. })
+    assert parse_cdp_version_json(r#"{"Browser":"Chrome/126.0","Protocol-Version":false}"#) is .Err(.CdpResponse { .. })
+    assert parse_cdp_version_json(r#"{"Browser":"Chrome/126.0","Protocol-Version":"1.3","User-Agent":5}"#) is .Err(.CdpResponse { .. })
+    let .Ok(minimal) = parse_cdp_version_json(r#"{"Browser":"Chrome/126.0","Protocol-Version":"1.3"}"#) else {
+        assert false
+        return
+    }
+    assert minimal.user_agent.is_none()
+    assert minimal.websocket_debugger_url.is_none()
 }

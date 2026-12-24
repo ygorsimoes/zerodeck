@@ -25,9 +25,14 @@ pub fn ProtocolError.message(e: ProtocolError) -> str {
     }
 }
 
-/// Exact `name` strings emitted in `WsErrorDetail` by `ws_error` (sorted lexicographically).
-/// Unknown route names are always `RouteNotFoundError` (fail-closed).
-pub const WIRE_ERROR_CODES: [str; 29] = [
+/// Exact `name` strings emitted in `WsErrorDetail` by `ws_error` or produced by the replay
+/// admission machine (sorted lexicographically). Unknown route names are always
+/// `RouteNotFoundError` (fail-closed).
+///
+/// Authority: `crates/zerodeck-server/src/ws/{errors,dispatch,admin,socket}.rs`,
+/// `crates/zerodeck-server/src/ws_sync.rs:26,375-379`,
+/// `packages/runtime/replay/admit.blood:25-29`.
+pub const WIRE_ERROR_CODES: [str; 33] = [
     "AdminAuthorizationRequired"
     "AdminProtocolError"
     "AdminRejected"
@@ -40,6 +45,9 @@ pub const WIRE_ERROR_CODES: [str; 29] = [
     "ConfirmationRequiredError"
     "DuplicatePluginNameError"
     "HttpPolicyError"
+    "IndeterminateCallOutcome"
+    "InvalidArgsJson"
+    "InvalidSession"
     "MissingSha256Error"
     "OperationConflictError"
     "PassivePluginError"
@@ -55,6 +63,7 @@ pub const WIRE_ERROR_CODES: [str; 29] = [
     "Sha256MismatchError"
     "StaleCefConfirmation"
     "TooManyPendingCalls"
+    "UnexpectedMessageDirection"
     "ValueError"
     "WorkerStopped"
 ]

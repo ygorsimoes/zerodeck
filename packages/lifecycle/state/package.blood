@@ -4,7 +4,7 @@
 /// the raw state bytes and the externally read `current` generation for v1 migration.
 Package {
     name: "state"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: []
     test_caps: [.Fs]
 }

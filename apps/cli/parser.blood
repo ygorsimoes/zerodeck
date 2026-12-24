@@ -22,6 +22,24 @@ fn reject_bool_value(flag: str, value: Option<str>) -> Result<(), CliError> {
     }
 }
 
+fn subcommand_flag_takes_value(sub: str, flag: str) -> bool {
+    match sub {
+        "update" | "upgrade" => flag == "--channel",
+        "logs" => flag == "--lines",
+        "backup" => flag == "--output" || flag == "--homebrew",
+        "restore" => flag == "--archive" || flag == "--sha256" || flag == "--homebrew",
+        _ => false,
+    }
+}
+
+priv fn duplicate_arg(flag: str) -> CliError {
+    CliError.new(
+        .DuplicateArgument,
+        "the argument '${flag}' cannot be used multiple times",
+        .Usage,
+    )
+}
+
 fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), CliError> {
     match inline {
         .Some(v) => .Ok((v.clone(), i)),
@@ -34,6 +52,13 @@ fn take_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(st
                 ))
             }
             let val = args[i].clone()
+            if val.starts_with("-") && val.len() > 1u64 {
+                return .Err(CliError.new(
+                    .MissingValue,
+                    "a value is required for '${flag}' but none was supplied",
+                    .Usage,
+                ))
+            }
             .Ok((val, i + 1u64))
         }
     }
@@ -131,11 +156,34 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
     let sub_name: Option<str> = .None
     let sub_tokens = Vec.new<str>()
     let saw_double_dash = false
+    let pending_value = false
+    let seen_json = false
+    let seen_quiet = false
+    let seen_no_color = false
+    let seen_check = false
+    let seen_yes = false
+    let seen_offline = false
+    let seen_root = false
+    let seen_controller = false
 
     let i: u64 = 0u64
     while i < args.len() {
         let raw = args[i].clone()
         i = i + 1u64
+
+        if pending_value {
+            // The next token is the value position of a subcommand option. Clap does not let a
+            // separate token starting with '-' satisfy it, so keep it in the subcommand stream
+            // for the clap-compatible value check instead of consuming it as a global flag.
+            match sub_name {
+                .Some(_) => {
+                    sub_tokens.push(raw)
+                    pending_value = false
+                    continue
+                }
+                .None => {}
+            }
+        }
 
         if saw_double_dash {
             match sub_name {
@@ -179,51 +227,70 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
             let (name, inline) = split_long_flag(raw)
             match name {
                 "--json" => {
+                    if seen_json { return .Err(duplicate_arg("--json")) }
                     reject_bool_value("--json", inline)?
+                    seen_json = true
                     flags.json = true
                     continue
                 }
                 "--quiet" => {
+                    if seen_quiet { return .Err(duplicate_arg("--quiet")) }
                     reject_bool_value("--quiet", inline)?
+                    seen_quiet = true
                     flags.quiet = true
                     continue
                 }
                 "--no-color" => {
+                    if seen_no_color { return .Err(duplicate_arg("--no-color")) }
                     reject_bool_value("--no-color", inline)?
+                    seen_no_color = true
                     flags.no_color = true
                     continue
                 }
                 "--check" => {
+                    if seen_check { return .Err(duplicate_arg("--check")) }
                     reject_bool_value("--check", inline)?
+                    seen_check = true
                     flags.check = true
                     continue
                 }
                 "--yes" => {
+                    if seen_yes { return .Err(duplicate_arg("--yes")) }
                     reject_bool_value("--yes", inline)?
+                    seen_yes = true
                     flags.yes = true
                     continue
                 }
                 "--offline" => {
+                    if seen_offline { return .Err(duplicate_arg("--offline")) }
                     reject_bool_value("--offline", inline)?
+                    seen_offline = true
                     flags.offline = true
                     continue
                 }
                 "--root" => {
+                    if seen_root { return .Err(duplicate_arg("--root")) }
                     let (v, next_i) = take_value(args, i, "--root", inline)?
+                    seen_root = true
                     flags.root = v
                     i = next_i
                     continue
                 }
                 "--controller" => {
+                    if seen_controller { return .Err(duplicate_arg("--controller")) }
                     let (v, next_i) = take_value(args, i, "--controller", inline)?
+                    seen_controller = true
                     flags.controller = v
                     i = next_i
                     continue
                 }
                 _ => {
                     match sub_name {
-                        .Some(_) => {
+                        .Some(sub) => {
                             // Defer subcommand-specific flag parsing.
+                            if inline is .None && subcommand_flag_takes_value(sub, name) {
+                                pending_value = true
+                            }
                             sub_tokens.push(raw)
                             continue
                         }
@@ -275,9 +342,16 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
 }
 
 fn parse_no_args(name: str, tokens: [str]) -> Result<(), CliError> {
-    if !tokens.is_empty() {
-        let tok = tokens[0u64].clone()
-        let kind: CliErrorKind = if tok.starts_with("-") {
+    let saw_double_dash = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_double_dash && tok == "--" {
+            saw_double_dash = true
+            continue
+        }
+        let kind: CliErrorKind = if !saw_double_dash && tok.starts_with("-") && tok.len() > 1u64 {
             .UnknownFlag
         } else {
             .UnexpectedArgument

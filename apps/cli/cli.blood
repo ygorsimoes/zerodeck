@@ -89,15 +89,11 @@ pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
     .Ok(())
 }
 
-/// True if `zerodeck uninstall` satisfies the confirmation requirement.
+/// Public `uninstall` never demands a local confirmation flag: like Rust `zerodeck.rs`, it
+/// forwards the plain command to `zerodeckctl`, which owns the prompt/confirmation check and
+/// returns exit code 2 when the operator has not confirmed.
 pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
-    if !flags.yes {
-        return .Err(CliError.new(
-            .UninstallRequiresConfirmation,
-            "uninstall requires confirmation; rerun with --yes",
-            .Usage,
-        ))
-    }
+    let _ = flags.yes
     .Ok(())
 }
 

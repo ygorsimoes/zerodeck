@@ -85,6 +85,9 @@ priv fn expand_struct_fields(
         let .Some(idx) = find_dto_index(all, target_name) else {
             return .Err(.UnknownFlattenedType { path: dto.name.clone(), target: target_name.clone() })
         }
+        if all[idx].kind != "struct" {
+            return .Err(.UnknownFlattenedType { path: dto.name.clone(), target: target_name.clone() })
+        }
         expand_struct_fields(all[idx], all, depth + 1, mut out)?
     }
     .Ok(())

@@ -4,6 +4,8 @@ namespace zerodeck_cli
 fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let channel: Option<Channel> = .None
     let check_only = false
+    let seen_channel = false
+    let seen_check_only = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -19,8 +21,10 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--channel" => {
+                    if seen_channel { return .Err(duplicate_arg("--channel")) }
                     let (v, next_i) = take_value(tokens, i, "--channel", inline)?
                     i = next_i
+                    seen_channel = true
                     match Channel.parse(v) {
                         .Some(ch) => channel = .Some(ch),
                         .None => {
@@ -33,7 +37,9 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
                     }
                 }
                 "--check-only" => {
+                    if seen_check_only { return .Err(duplicate_arg("--check-only")) }
                     reject_bool_value("--check-only", inline)?
+                    seen_check_only = true
                     check_only = true
                 }
                 _ => {
@@ -54,6 +60,7 @@ fn parse_update(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> 
 
 fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
     let channel: Option<Channel> = .None
+    let seen_channel = false
     let i: u64 = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
@@ -69,8 +76,10 @@ fn parse_upgrade(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError>
             let (name, inline) = split_long_flag(tok)
             match name {
                 "--channel" => {
+                    if seen_channel { return .Err(duplicate_arg("--channel")) }
                     let (v, next_i) = take_value(tokens, i, "--channel", inline)?
                     i = next_i
+                    seen_channel = true
                     match Channel.parse(v) {
                         .Some(ch) => channel = .Some(ch),
                         .None => {

@@ -5,7 +5,7 @@
 /// `steam_bundle` injection assembly / CDP JSON codecs (`caps: []`).
 Package {
     name: "cef_cdp"
-    version: "0.1.0"
+    version: "0.1.7"
     caps: [.Net, .Clock, .Random]
     test_caps: [.Net, .Clock, .Random]
     deps: [

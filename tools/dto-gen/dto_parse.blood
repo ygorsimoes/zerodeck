@@ -1,6 +1,174 @@
 /// JSON parsing and validation of DTO specifications.
 namespace dto_gen
 
+// --- Serde metadata validation -------------------------------------------------
+
+priv fn ascii_is_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn ascii_is_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn ascii_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if ascii_is_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if ascii_is_lower(b) { b - 32u8 } else { b }
+}
+
+priv fn ident_words(raw: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let prev_lower_or_digit = false
+    while i < raw.len {
+        let b = raw.byte(i)
+        if b == 95u8 || b == 45u8 {
+            if i > start {
+                words.push(raw[start..i].clone())
+            }
+            start = i + 1u64
+            prev_lower_or_digit = false
+        } else if i > start && ascii_is_upper(b) && prev_lower_or_digit {
+            words.push(raw[start..i].clone())
+            start = i
+            prev_lower_or_digit = false
+        } else {
+            prev_lower_or_digit = ascii_is_lower(b) || ascii_is_digit(b)
+        }
+        i = i + 1u64
+    }
+    if raw.len > start {
+        words.push(raw[start..raw.len].clone())
+    }
+    words
+}
+
+priv fn append_word_case(mut out: std.bytes.Bytes, word: str, upper_first: bool) {
+    let i: u64 = 0u64
+    while i < word.len {
+        let lower: u8 = ascii_lower_byte(word.byte(i))
+        let c: u8 = if upper_first && i == 0u64 {
+            ascii_upper_byte(lower)
+        } else {
+            lower
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+}
+
+priv fn rename_ident(
+    raw: str,
+    rule: Option<str>,
+    path: str,
+    field: str,
+) -> Result<str, GenError> {
+    let .Some(rule_name) = rule else {
+        return .Ok(raw.clone())
+    }
+    if rule_name != "snake_case"
+        && rule_name != "kebab-case"
+        && rule_name != "PascalCase"
+        && rule_name != "camelCase" {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let words = ident_words(raw)
+    if words.len() == 0u64 {
+        return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < words.len() {
+        if i > 0u64 {
+            if rule_name == "snake_case" {
+                out.push_byte(95u8)
+            } else if rule_name == "kebab-case" {
+                out.push_byte(45u8)
+            }
+        }
+        let upper_first: bool = if rule_name == "PascalCase" {
+            true
+        } else if rule_name == "camelCase" {
+            i > 0u64
+        } else {
+            false
+        }
+        append_word_case(mut out, words[i], upper_first)
+        i = i + 1u64
+    }
+    let converted = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err(.InvalidField { path: path.clone(), field: field.clone() })
+        }
+    }
+    .Ok(converted)
+}
+
+priv fn validate_rename_rule(rule: Option<str>, path: str) -> Result<(), GenError> {
+    match rule {
+        .None => .Ok(()),
+        .Some(name) => {
+            if name == "snake_case"
+                || name == "kebab-case"
+                || name == "PascalCase"
+                || name == "camelCase" {
+                .Ok(())
+            } else {
+                .Err(.InvalidField { path: path.clone(), field: "rename_all" })
+            }
+        }
+    }
+}
+
+priv fn validate_field_metadata(
+    field: FieldSpec,
+    rename_rule: Option<str>,
+    optional_fields_nullable: bool,
+    path: str,
+) -> Result<FieldSpec, GenError> {
+    let name: str = field.name.clone()
+    if field.rust_name.len > 0u64 {
+        name = rename_ident(
+            field.rust_name,
+            rename_rule,
+            path.clone(),
+            "name",
+        )?
+        if name != field.name {
+            return .Err(.InvalidField { path: path.clone(), field: "name" })
+        }
+    } else if rename_rule is .Some(_) {
+        return .Err(.InvalidField { path: path.clone(), field: "rust_name" })
+    }
+    let expected_nullable: bool = field.optional && optional_fields_nullable
+    if field.nullable != expected_nullable {
+        return .Err(.InvalidField { path: path.clone(), field: "nullable" })
+    }
+    if field.skip_serializing_if_none && !field.optional {
+        return .Err(.InvalidField { path: path.clone(), field: "skip_serializing_if_none" })
+    }
+    .Ok(FieldSpec {
+        rust_name: field.rust_name.clone(),
+        name: name,
+        ty: field.ty.clone(),
+        optional: field.optional,
+        nullable: expected_nullable,
+        has_default: field.has_default,
+        skip_serializing_if_none: field.skip_serializing_if_none,
+        doc: clone_strings(field.doc.view_of()),
+    })
+}
+
 // --- JSON parsing --------------------------------------------------------------
 
 priv fn req_str(obj: std.json.Value, field: str, path: str) -> Result<str, GenError> {
@@ -84,7 +252,12 @@ priv fn parse_str_array(obj: std.json.Value, field: str, path: str) -> Result<Ve
     .Ok(out)
 }
 
-priv fn parse_field(item: std.json.Value, path: str) -> Result<FieldSpec, GenError> {
+priv fn parse_field(
+    item: std.json.Value,
+    path: str,
+    rename_rule: Option<str>,
+    optional_fields_nullable: bool,
+) -> Result<FieldSpec, GenError> {
     if !item.is_object() {
         return .Err(.InvalidField { path: path.clone(), field: "fields" })
     }
@@ -96,19 +269,30 @@ priv fn parse_field(item: std.json.Value, path: str) -> Result<FieldSpec, GenErr
     let has_default = opt_bool(item, "default", path)?
     let skip_none = opt_bool(item, "skip_serializing_if_none", path)?
     let doc = parse_str_array(item, "doc", path)?
-    .Ok(FieldSpec {
-        rust_name: rust_name,
-        name: name,
-        ty: ty,
-        optional: optional,
-        nullable: nullable,
-        has_default: has_default,
-        skip_serializing_if_none: skip_none,
-        doc: doc,
-    })
+    validate_field_metadata(
+        FieldSpec {
+            rust_name: rust_name,
+            name: name,
+            ty: ty,
+            optional: optional,
+            nullable: nullable,
+            has_default: has_default,
+            skip_serializing_if_none: skip_none,
+            doc: doc,
+        },
+        rename_rule,
+        optional_fields_nullable,
+        path,
+    )
 }
 
-priv fn parse_fields_array(obj: std.json.Value, field: str, path: str) -> Result<Vec<FieldSpec>, GenError> {
+priv fn parse_fields_array(
+    obj: std.json.Value,
+    field: str,
+    path: str,
+    rename_rule: Option<str>,
+    optional_fields_nullable: bool,
+) -> Result<Vec<FieldSpec>, GenError> {
     let .Some(arr) = obj.get_view(field) else {
         return .Ok(Vec.new<FieldSpec>())
     }
@@ -121,27 +305,52 @@ priv fn parse_fields_array(obj: std.json.Value, field: str, path: str) -> Result
         let .Some(item) = arr.at_view(i) else {
             return .Err(.InvalidField { path: path.clone(), field: field.clone() })
         }
-        out.push(parse_field(item, path)?)
+        out.push(parse_field(item, path, rename_rule.clone(), optional_fields_nullable)?)
     }
     .Ok(out)
 }
 
-priv fn parse_variant(item: std.json.Value, kind: str, path: str) -> Result<VariantSpec, GenError> {
+priv fn parse_variant(
+    item: std.json.Value,
+    kind: str,
+    path: str,
+    rename_rule: Option<str>,
+    optional_fields_nullable: bool,
+) -> Result<VariantSpec, GenError> {
     if !item.is_object() {
         return .Err(.InvalidField { path: path.clone(), field: "variants" })
     }
     let rust_name = opt_str_or_empty(item, "rust_name", path)?
     let doc = parse_str_array(item, "doc", path)?
     let is_default = opt_bool(item, "default", path)?
-    let name = if kind == "string_enum" || kind == "tagged_enum" {
+    let declares_name: bool = kind == "string_enum" || kind == "tagged_enum"
+    let name = if declares_name {
         req_str(item, "name", path)?
     } else {
         ""
+    }
+    if declares_name {
+        if rust_name.len > 0u64 {
+            let expected = rename_ident(
+                rust_name,
+                rename_rule,
+                path.clone(),
+                "name",
+            )?
+            if expected != name {
+                return .Err(.InvalidField { path: path.clone(), field: "name" })
+            }
+        } else if rename_rule is .Some(_) {
+            return .Err(.InvalidField { path: path.clone(), field: "rust_name" })
+        }
     }
     let value = if kind == "number_enum" {
         req_u64(item, "value", path)?
     } else {
         0u64
+    }
+    if is_default && kind != "string_enum" {
+        return .Err(.InvalidField { path: path.clone(), field: "default" })
     }
     let ty = if kind == "untagged_enum" {
         req_str(item, "type", path)?
@@ -149,7 +358,7 @@ priv fn parse_variant(item: std.json.Value, kind: str, path: str) -> Result<Vari
         ""
     }
     let fields = if kind == "tagged_enum" {
-        parse_fields_array(item, "fields", path)?
+        parse_fields_array(item, "fields", path, .None, optional_fields_nullable)?
     } else {
         Vec.new<FieldSpec>()
     }
@@ -164,7 +373,13 @@ priv fn parse_variant(item: std.json.Value, kind: str, path: str) -> Result<Vari
     })
 }
 
-priv fn parse_variants_array(obj: std.json.Value, kind: str, path: str) -> Result<Vec<VariantSpec>, GenError> {
+priv fn parse_variants_array(
+    obj: std.json.Value,
+    kind: str,
+    path: str,
+    rename_rule: Option<str>,
+    optional_fields_nullable: bool,
+) -> Result<Vec<VariantSpec>, GenError> {
     let .Some(arr) = obj.get_view("variants") else {
         return .Err(.InvalidField { path: path.clone(), field: "variants" })
     }
@@ -177,7 +392,7 @@ priv fn parse_variants_array(obj: std.json.Value, kind: str, path: str) -> Resul
         let .Some(item) = arr.at_view(i) else {
             return .Err(.InvalidField { path: path.clone(), field: "variants" })
         }
-        out.push(parse_variant(item, kind, path)?)
+        out.push(parse_variant(item, kind, path, rename_rule.clone(), optional_fields_nullable)?)
     }
     .Ok(out)
 }
@@ -205,13 +420,44 @@ pub fn parse_dto(text: str, path: str) -> Result<DtoSpec, GenError> {
     let deny_unknown = opt_bool(root, "deny_unknown_fields", path)?
     let opt_nullable = opt_bool(root, "optional_fields_nullable", path)?
     let flatten = parse_str_array(root, "flatten", path)?
+    validate_rename_rule(rename_all.clone(), path)?
+    if untagged && kind != "untagged_enum" {
+        return .Err(.InvalidField { path: path.clone(), field: "untagged" })
+    }
+    if kind == "untagged_enum" && !untagged {
+        return .Err(.InvalidField { path: path.clone(), field: "untagged" })
+    }
+    if kind == "tagged_enum" {
+        match tag {
+            .Some(t) => if t.len == 0u64 {
+                return .Err(.InvalidField { path: path.clone(), field: "tag" })
+            },
+            .None => return .Err(.InvalidField { path: path.clone(), field: "tag" }),
+        }
+    } else if tag is .Some(_) {
+        return .Err(.InvalidField { path: path.clone(), field: "tag" })
+    }
 
     let fields = Vec.new<FieldSpec>()
     let variants = Vec.new<VariantSpec>()
     if kind == "struct" {
-        fields = parse_fields_array(root, "fields", path)?
+        fields = parse_fields_array(root, "fields", path, rename_all.clone(), opt_nullable)?
     } else if kind == "string_enum" || kind == "tagged_enum" || kind == "untagged_enum" || kind == "number_enum" {
-        variants = parse_variants_array(root, kind, path)?
+        if !flatten.is_empty() {
+            return .Err(.InvalidField { path: path.clone(), field: "flatten" })
+        }
+        variants = parse_variants_array(root, kind, path, rename_all.clone(), opt_nullable)?
+        if kind == "string_enum" {
+            let defaults: u64 = 0u64
+            for i in 0u64..variants.len() {
+                if variants[i].is_default {
+                    defaults = defaults + 1u64
+                }
+            }
+            if defaults > 1u64 {
+                return .Err(.InvalidField { path: path.clone(), field: "default" })
+            }
+        }
     } else {
         return .Err(.UnsupportedKind { path: path.clone(), kind: kind })
     }

@@ -1494,6 +1494,8 @@ fn ops_restore_from_archive(
     let file_entries = Vec.new<backup.FileEntry>()
     let staged_roots = Vec.new<str>()
     let total = 0u64
+    let staged_settings = false
+    let staged_data = false
     loop {
         let next_entry: Result<Option<archives.TarEntry>, str> = try {
             .Ok(reader.next_entry()?)
@@ -1525,6 +1527,11 @@ fn ops_restore_from_archive(
         let top = backup.path_root(entry.path.clone())
         if top != "settings" && top != "data" {
             return .Err(op_fail("archive entry is outside settings/ or data/: ${entry.path}"))
+        }
+        if top == "settings" {
+            staged_settings = true
+        } else {
+            staged_data = true
         }
         let dest = host.path_join(staging.clone(), entry.path.clone())
         let mode = entry.mode & 0o777u32
@@ -1571,6 +1578,13 @@ fn ops_restore_from_archive(
     let manifest = match backup.parse(manifest_raw.view_of(), backup.MAX_MANIFEST_BYTES) {
         .Ok(m) => m,
         .Err(err) => return .Err(op_fail("invalid backup manifest (${backup.BackupError.code(err)})")),
+    }
+    let staged_roots = Vec.new<str>()
+    if staged_settings {
+        staged_roots.push("settings".clone())
+    }
+    if staged_data {
+        staged_roots.push("data".clone())
     }
     let plan = match backup.plan_restore(
         manifest.clone(),

@@ -140,13 +140,43 @@ pub fn write_all(dto_dir: str, out_dir: str) -> Result<u64, GenError> needs { st
     for i in 0u64..files.len() {
         let f = files[i]
         let path = "$out_dir/${f.name}"
+        let bytes = std.bytes.of_str(f.content)
         try {
-            std.sys.write_text(path, f.content)?
+            std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
         } catch {
             std.sys.IoError { .. } => return .Err(.Io { message: "failed to write $path" }),
         }
     }
+    let entries = try {
+        std.sys.Fs.list(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.Io { message: "failed to list $out_dir" }),
+    }
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if entry.kind == .Dir || !entry.name.ends_with(".ts") {
+            continue
+        }
+        if is_generated_name(files.view_of(), entry.name) {
+            continue
+        }
+        let stale = "$out_dir/${entry.name}"
+        try {
+            std.sys.Fs.remove(stale)?
+        } catch {
+            std.sys.IoError { .. } => return .Err(.Io { message: "failed to remove stale $stale" }),
+        }
+    }
     .Ok(files.len())
+}
+
+priv fn is_generated_name(files: [GeneratedFile], name: str) -> bool {
+    for i in 0u64..files.len() {
+        if files[i].name == name {
+            return true
+        }
+    }
+    false
 }
 
 pub fn main() needs { std.sys.Fs } {

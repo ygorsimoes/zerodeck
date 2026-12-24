@@ -1,0 +1,11 @@
+/// `journal_fs`: filesystem adapter for the pure v1 recovery-journal kernel (`journal`).
+///
+/// Uses `std.sys.Fs` directly (no `packages/platform/storage` on this branch).
+/// Keeps `caps: [.Fs]` as the smallest authority; `journal` itself remains pure (`caps: []`).
+Package {
+    name: "journal_fs"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [Dep { name: "journal" }]
+}

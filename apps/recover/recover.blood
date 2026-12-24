@@ -1,0 +1,567 @@
+/// Independent recovery execution engine for `zerodeck-recover` and `recover-boot`.
+///
+/// Deliberately depends ONLY on `recover_reader` (never on `journal`, `journal_fs`, `boot_fs`,
+/// `controller`, or `UpdateState`).
+///
+/// Size-limit divergence vs Rust `crates/zerodeck-recover/src/main.rs:88`:
+/// - The Rust recoverer called `fs::read(&journal_path)` with no upper bound, whereas the Rust
+///   controller (`crates/zerodeck-updater/src/journal.rs:24,93`) enforced `MAX_JOURNAL_BYTES = 1 MiB`.
+/// - This Blood recoverer reads via an open `O_NOFOLLOW` non-blocking descriptor and enforces
+///   `recover_reader.MAX_JOURNAL_BYTES` (1 MiB) by default (fail-closed against corrupt or hostile
+///   oversized journals), while allowing callers/tests to pass an explicit `max_journal_bytes`.
+///
+/// Marker divergence vs Rust `crates/zerodeck-recover/src/main.rs:116-120`:
+/// - `recover_reader.decide_recovery` treats non-canonical/malformed `last-committed` markers as
+///   `Ambiguous` and returns `.Nothing` (fail closed). This executor turns `.Nothing` into an
+///   error (`AmbiguousMarker`, exit `1`) without mutating any file or deleting the journal.
+///
+/// File mode note:
+/// - Blood 0.0.22 `std.sys.Fs` has no `chmod`/`fchmod` primitive (and `ffi` is restricted to
+///   `packages/platform/*`). File restores write through a sibling temp created with
+///   `open_mode_os(..., .ReadWriteCreateNew, entry.mode & 0o777)`, flushed with `SyncMode.Stable`,
+///   atomically renamed, and parent-directory synced.
+namespace recover
+
+pub const JOURNAL_FILE: str = "recovery-journal.json"
+pub const MARKER_FILE: str = "last-committed"
+pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+
+pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = recover_reader.MAX_JOURNAL_BYTES
+pub const MAX_MARKER_BYTES: u64 = 1024u64
+pub const MAX_BOOT_ID_BYTES: u64 = 256u64
+pub const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
+
+priv const READ_CHUNK_BYTES: u64 = 65536u64
+priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
+
+@derive(Eq)
+pub enum RecoverError {
+    Io { path: str, kind: std.sys.IoKind },
+    OverLimit { path: str, size: u64, max: u64 },
+    NotRegularFile { path: str },
+    InvalidJournal { code: str, detail: str },
+    InvalidPath { detail: str },
+    ForbiddenTrustTarget { path: str },
+    AmbiguousMarker { path: str },
+    BootIdUnavailable { path: str },
+    TempCollision { path: str },
+}
+
+pub fn RecoverError.format(err: RecoverError) -> str {
+    match err {
+        .Io { path, .. } => "filesystem error at '${path}'",
+        .OverLimit { path, size, max } => "recovery journal '${path}' exceeds limit (${size} > ${max} bytes)",
+        .NotRegularFile { path } => "expected regular file at '${path}'",
+        .InvalidJournal { code, detail } => "invalid recovery journal (${code}): ${detail}",
+        .InvalidPath { detail } => "invalid recovery journal: ${detail}",
+        .ForbiddenTrustTarget { path } => "refusing to touch monotonic trust state '${path}'",
+        .AmbiguousMarker { path } => "ambiguous commit marker at '${path}'; refusing to mutate files",
+        .BootIdUnavailable { path } => "kernel boot id unavailable at '${path}'",
+        .TempCollision { path } => "could not allocate temporary file near '${path}'",
+    }
+}
+
+priv fn map_io(err: std.sys.IoError) -> RecoverError {
+    .Io { path: err.path.clone(), kind: err.kind }
+}
+
+priv fn normalized_abs(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn path_under_root(candidate: str, canonical_root: str) -> bool {
+    if candidate == canonical_root {
+        return true
+    }
+    if canonical_root == "/" {
+        return candidate.starts_with("/")
+    }
+    let prefix: str = "${canonical_root}/"
+    candidate.starts_with(prefix)
+}
+
+priv fn is_trust_target(path: str) -> bool {
+    let after_state: bool = false
+    for part in path.split("/") {
+        if after_state && part == "trust.json" {
+            return true
+        }
+        after_state = part == "state"
+    }
+    false
+}
+
+priv fn read_file_limited(path: str, max_bytes: u64)
+    -> Result<Option<Vec<u8>>, RecoverError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if st.kind != .File {
+        return .Err(.NotRegularFile { path: path.clone() })
+    }
+    if st.len > max_bytes {
+        return .Err(.OverLimit { path: path.clone(), size: st.len, max: max_bytes })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let total: u64 = 0u64
+    loop {
+        let remaining: u64 = if total > max_bytes { 0u64 } else { max_bytes - total }
+        let want: u64 = if remaining < READ_CHUNK_BYTES {
+            if remaining == std.sys.MAX_FILE_LEN { remaining } else { remaining + 1u64 }
+        } else {
+            READ_CHUNK_BYTES
+        }
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut out, want)?
+        } catch {
+            err => return .Err(map_io(err)),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        if total > max_bytes {
+            return .Err(.OverLimit { path: path.clone(), size: total, max: max_bytes })
+        }
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn read_boot_id_from(path: str) -> Result<str, RecoverError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let total: u64 = 0u64
+    loop {
+        let want: u64 = if total > MAX_BOOT_ID_BYTES { 0u64 } else { (MAX_BOOT_ID_BYTES - total) + 1u64 }
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut out, want)?
+        } catch {
+            std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        if total > MAX_BOOT_ID_BYTES {
+            return .Err(.BootIdUnavailable { path: path.clone() })
+        }
+    }
+    let raw: str = try {
+        std.text.from_utf8(std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        std.Malformed { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+    }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        return .Err(.BootIdUnavailable { path: path.clone() })
+    }
+    .Ok(trimmed)
+}
+
+priv fn open_unique_temp(path: str, mode: u32)
+    -> Result<(str, std.os.Fd), RecoverError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed("recover")
+    let attempt: u64 = 0u64
+    let safe_mode: u32 = mode & 511u32
+    while attempt < MAX_TEMP_ATTEMPTS {
+        let candidate: str = "${path}.tmp-${pid}-${seed}-${attempt}"
+        let candidate_os: std.path.OsPath = std.path.OsPath.from_str(candidate)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(candidate_os, .ReadWriteCreateNew, safe_mode)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened {
+            .Ok(fd) => return .Ok((candidate, fd)),
+            .Err(err) => {
+                if err.kind == .Exists {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(map_io(err))
+                }
+            }
+        }
+    }
+    .Err(.TempCollision { path: path.clone() })
+}
+
+priv fn write_file_atomic_mode(path: str, bytes: [u8], mode: u32)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return .Err(.Io { path: path.clone(), kind: .Invalid }),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    let (tmp_path, fd) = open_unique_temp(path, mode)?
+    let tmp_os: std.path.OsPath = std.path.OsPath.from_str(tmp_path)
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    if close_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_os, target_os)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rename_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    let parent_os: std.path.OsPath = std.path.OsPath.from_str(parent)
+    try {
+        std.sys.Fs.sync_dir_os(parent_os)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    .Ok(())
+}
+
+priv fn sync_dir(dir: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let dir_os: std.path.OsPath = std.path.OsPath.from_str(dir)
+    try {
+        std.sys.Fs.sync_dir_os(dir_os)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    .Ok(())
+}
+
+priv fn copy_file_durable(from: str, to: str, mode: u32)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(from)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    write_file_atomic_mode(to, bytes.view_of(), mode)
+}
+
+priv fn copy_tree_durable(from: str, to: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(to)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(from)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if !listing.invalid.is_empty() {
+        return .Err(.InvalidPath { detail: "backup directory contains non-UTF-8 entry name" })
+    }
+    for entry in listing.entries {
+        let src: str = std.path.join(from, entry.name)
+        let dst: str = std.path.join(to, entry.name)
+        if entry.kind == .Dir {
+            copy_tree_durable(src, dst)?
+        } else if entry.kind == .File {
+            let st: std.sys.Stat = try {
+                std.sys.Fs.stat(src)?
+            } catch {
+                err => return .Err(map_io(err)),
+            }
+            copy_file_durable(src, dst, st.mode.to_u32())?
+        } else {
+            return .Err(.InvalidPath { detail: "links and special files cannot be restored" })
+        }
+    }
+    sync_dir(to)
+}
+
+priv fn remove_journal_and_retained(root: str, tx_id: str)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let state_dir: str = std.path.join(root, "state")
+    let journal_path: str = std.path.join(state_dir, JOURNAL_FILE)
+    let rm_j: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(journal_path)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rm_j is .Err(err) {
+        if err.kind != .NotFound {
+            return .Err(map_io(err))
+        }
+    }
+    let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+    let rm_b: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(retained)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rm_b is .Err(err) {
+        if err.kind != .NotFound {
+            return .Err(map_io(err))
+        }
+    }
+    sync_dir(state_dir)
+}
+
+priv fn record_boot_marker(root: str, boot_id_path: str)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let boot_id: str = read_boot_id_from(boot_id_path)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(BOOT_MARKER_SCHEMA.to_u64())
+    w.key("boot_id")
+    w.str(boot_id)
+    w.end_object()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    write_file_atomic_mode(std.path.join(root, BOOT_MARKER_FILE), bytes.view_of(), PRIVATE_FILE_MODE)
+}
+
+priv fn remove_target_if_exists(path: str, is_dir_hint: bool)
+    -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        err => .Err(err),
+    }
+    let remove_dir: bool = match st_res {
+        .Ok(st) => is_dir_hint || st.kind == .Dir,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .Ok(())
+            }
+            return .Err(map_io(err))
+        }
+    }
+    let rm_res: Result<(), std.sys.IoError> = if remove_dir {
+        try { std.sys.Fs.remove_tree(path)?; .Ok(()) } catch { err => .Err(err) }
+    } else {
+        try { std.sys.Fs.remove(path)?; .Ok(()) } catch { err => .Err(err) }
+    }
+    if rm_res is .Err(err) {
+        if err.kind != .NotFound {
+            return .Err(map_io(err))
+        }
+    }
+    .Ok(())
+}
+
+priv fn describe_journal_error(err: recover_reader.JournalError) -> str {
+    match err {
+        .MalformedJson => "malformed JSON",
+        .MissingField { field } => "missing field '${field}'",
+        .InvalidField { field } => "invalid field '${field}'",
+        .InvalidUuid { .. } => "journal transaction id is not a UUID",
+        .NonCanonicalUuid { .. } => "journal transaction id is not a canonical UUID",
+        .UnsupportedSchema { schema } => "unsupported journal schema ${schema}",
+        .OverLimit { size, max } => "journal size ${size} exceeds limit ${max}",
+        .InvalidPhase { phase } => "invalid phase '${phase}'",
+        .DuplicateEntry { path } => "duplicate target '${path}'",
+        .InvalidPath { path } => "invalid path '${path}'",
+        .ForbiddenPath { path } => "forbidden trust target '${path}'",
+    }
+}
+
+/// Runs recovery against `opts.root` with an explicit journal byte limit and boot-ID path.
+/// Returns stdout message lines on success so CLI output is directly testable.
+pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: str)
+    -> Result<Vec<str>, RecoverError> needs { std.sys.Fs } {
+    let lines: Vec<str> = Vec.new<str>()
+
+    // Canonicalize the update root so a symlinked root (e.g. TMPDIR symlink) still matches
+    // canonicalized backup paths recorded by the store, then verify it exists as a directory
+    // (matches Rust's `fs::canonicalize(&cli.root)` failing closed on a missing root).
+    let root: str = try {
+        std.sys.Fs.resolve(opts.root)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    let root_stat: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if root_stat.kind != .Dir {
+        return .Err(.Io { path: root, kind: .NotDir })
+    }
+
+    let state_dir: str = std.path.join(root, "state")
+    let journal_path: str = std.path.join(state_dir, JOURNAL_FILE)
+    let bytes_opt: Option<Vec<u8>> = read_file_limited(journal_path, max_journal_bytes)?
+    let .Some(bytes) = bytes_opt else {
+        if opts.mode == .RecoverBoot && !opts.check {
+            record_boot_marker(root, boot_id_path)?
+        }
+        lines.push("zerodeck-recover: no interrupted transaction")
+        return .Ok(lines)
+    }
+
+    let journal: recover_reader.Journal = match recover_reader.parse(bytes.view_of(), max_journal_bytes) {
+        .Ok(j) => j,
+        .Err(err) => {
+            return .Err(.InvalidJournal {
+                code: err.code(),
+                detail: describe_journal_error(err),
+            })
+        }
+    }
+    let tx_id: str = journal.id.text()
+
+    let marker_path: str = std.path.join(state_dir, MARKER_FILE)
+    let marker_bytes_opt: Option<Vec<u8>> = read_file_limited(marker_path, MAX_MARKER_BYTES)?
+    let marker: Option<str> = match marker_bytes_opt {
+        .None => .None,
+        .Some(raw) => {
+            let text: str = try {
+                std.text.from_utf8(raw)?
+            } catch {
+                std.Malformed { .. } => return .Err(.AmbiguousMarker { path: marker_path }),
+            }
+            if text.trim().is_empty() {
+                .None
+            } else {
+                .Some(text)
+            }
+        }
+    }
+
+    let action: recover_reader.RecoveryAction = recover_reader.decide_recovery(
+        recover_reader.RecoveryState {
+            journal: journal.clone(),
+            marker,
+            aborted: false,
+        },
+    )
+
+    match action {
+        .Nothing => {
+            return .Err(.AmbiguousMarker { path: marker_path })
+        }
+        .CleanupOnly => {
+            if !opts.check {
+                remove_journal_and_retained(root, tx_id)?
+                if opts.mode == .RecoverBoot {
+                    record_boot_marker(root, boot_id_path)?
+                }
+            }
+            lines.push("zerodeck-recover: transaction ${tx_id} is committed; nothing to restore")
+            return .Ok(lines)
+        }
+        .RestoreBackups { .. } => {}
+    }
+
+    // Validate every backup and target path before mutating any file.
+    for entry in journal.backups {
+        if is_trust_target(entry.path) {
+            return .Err(.ForbiddenTrustTarget { path: entry.path.clone() })
+        }
+        if !normalized_abs(entry.path) {
+            return .Err(.InvalidPath { detail: "journal target is not a normalized absolute path" })
+        }
+        if !normalized_abs(entry.backup) {
+            return .Err(.InvalidPath { detail: "journal backup is outside the update root" })
+        }
+        let canonical_backup: str = try {
+            std.sys.Fs.resolve(entry.backup)?
+        } catch {
+            err => return .Err(map_io(err)),
+        }
+        if !path_under_root(canonical_backup, root) {
+            return .Err(.InvalidPath { detail: "journal backup is outside the update root" })
+        }
+    }
+
+    if opts.check {
+        for entry in journal.backups {
+            lines.push("would restore ${entry.path}")
+        }
+        return .Ok(lines)
+    }
+
+    for entry in journal.backups {
+        if !entry.existed {
+            remove_target_if_exists(entry.path, entry.directory)?
+            continue
+        }
+        let parent: str = try {
+            std.path.parent(entry.path)?
+        } catch {
+            std.NotFound { .. } => return .Err(.InvalidPath { detail: "journal target has no parent directory" }),
+        }
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err(map_io(err)),
+        }
+        if entry.directory {
+            remove_target_if_exists(entry.path, true)?
+            copy_tree_durable(entry.backup, entry.path)?
+        } else {
+            copy_file_durable(entry.backup, entry.path, entry.mode)?
+        }
+        sync_dir(parent)?
+    }
+
+    remove_journal_and_retained(root, tx_id)?
+    if opts.mode == .RecoverBoot {
+        record_boot_marker(root, boot_id_path)?
+    }
+    let count: u64 = journal.backups.len()
+    lines.push("zerodeck-recover: restored ${count} file(s) from transaction ${tx_id}")
+    .Ok(lines)
+}

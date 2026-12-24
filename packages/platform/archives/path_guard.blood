@@ -1,11 +1,9 @@
-/// Local entry-path predicate shared by ZIP and TAR readers until `packages/platform/storage`
-/// lands on this branch.
+/// Local entry-path predicate shared by ZIP and TAR readers.
 ///
-/// TODO(storage): replace this with `SafePath` from `packages/platform/storage` once that package
-/// is merged; it is not present on the archives branch. Until then this mirrors its lexical rules
-/// plus the archive-specific limits: reject absolute paths, drive prefixes, `..`, backslashes,
-/// NUL, empty names, components over `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/`
-/// are normalized away, matching Rust `Path::components()` used by `zip::ZipFile::enclosed_name`
+/// Mirrors `SafePath` lexical rules from `packages/platform/storage` plus the archive-specific
+/// limits: reject absolute paths, drive prefixes, `..`, backslashes, NUL, empty names, components
+/// over `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/` are normalized away, matching
+/// Rust `Path::components()` used by `zip::ZipFile::enclosed_name`
 /// (`crates/zerodeck-core/src/archive.rs:204`) and `normalized()` in release staging
 /// (`crates/zerodeck-release/src/archive.rs:235-250`).
 namespace archives

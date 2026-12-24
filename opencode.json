@@ -1,4 +1,9 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["superpowers@git+https://github.com/obra/superpowers.git"]
+  "plugins": ["superpowers@git+https://github.com/obra/superpowers.git"],
+  "model": {
+    "providerID": "opencode-go",
+    "model": "deepseek-v4.1-flash",
+    "variant": "high"
+  }
 }

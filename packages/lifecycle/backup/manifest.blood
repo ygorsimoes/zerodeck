@@ -348,24 +348,17 @@ priv fn sat_add(a: u64, b: u64) -> u64 {
     if b > U64_MAX - a { U64_MAX } else { a + b }
 }
 
-priv fn str_contains(haystack: Vec<str>, needle: str) -> bool {
-    for item in haystack {
-        if item == needle {
-            return true
-        }
-    }
-    false
-}
-
 priv fn validate_root_list(roots: Vec<str>) -> Result<Vec<str>, BackupError> {
     let out = Vec.with_capacity<str>(roots.len())
+    let seen = std.Set.new<str>()
     for root in roots {
         if !is_known_root(root) {
             return .Err(.UnknownRoot { root: root.clone() })
         }
-        if str_contains(out.clone(), root) {
+        if seen.contains_str(root) {
             return .Err(.DuplicateRoot { root: root.clone() })
         }
+        let _ = seen.insert_str_view(root)
         out.push(root.clone())
     }
     .Ok(out)
@@ -393,20 +386,14 @@ priv fn validate_file_entry(entry: FileEntry, expected_root: Option<str>) -> Res
     .Ok(())
 }
 
-priv fn find_root_entry(entries: Vec<RootEntry>, root: str) -> Option<RootEntry> {
-    for entry in entries {
-        if entry.root == root {
-            return .Some(entry.clone())
+priv fn find_root_entry_index(entries: Vec<RootEntry>, root: str) -> Option<u64> {
+    let n = entries.len()
+    let i = 0u64
+    while i < n {
+        if entries[i].root == root {
+            return .Some(i)
         }
-    }
-    .None
-}
-
-priv fn find_file_entry(files: Vec<FileEntry>, path: str) -> Option<FileEntry> {
-    for file in files {
-        if file.path == path {
-            return .Some(file.clone())
-        }
+        i = i + 1u64
     }
     .None
 }
@@ -435,27 +422,32 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
 
     // Schema 2: exactly one state per covered root, no uncovered or repeated states
     // (`crates/zerodeck-updater/src/backup.rs:342-364`).
-    let seen_roots = Vec.with_capacity<str>(manifest.root_states.len())
+    let covered_set = std.Set.new<str>()
+    for root in covered {
+        let _ = covered_set.insert_str_view(root)
+    }
+    let seen_roots = std.Set.new<str>()
     let total_size = 0u64
     for entry in manifest.root_states {
-        if !str_contains(covered.clone(), entry.root) {
+        if !covered_set.contains_str(entry.root) {
             return .Err(.UncoveredRootState { root: entry.root.clone() })
         }
-        if str_contains(seen_roots.clone(), entry.root) {
+        if seen_roots.contains_str(entry.root) {
             return .Err(.DuplicateRootState { root: entry.root.clone() })
         }
-        seen_roots.push(entry.root.clone())
+        let _ = seen_roots.insert_str_view(entry.root)
 
         if entry.state != .Present && !entry.files.is_empty() {
             return .Err(.UnexpectedContents { root: entry.root.clone(), state: entry.state })
         }
-        let seen_paths = Vec.with_capacity<str>(entry.files.len())
+        let seen_paths = std.Set.new<str>()
+        let expected_root = Option<str>.Some(entry.root.clone())
         for f in entry.files {
-            validate_file_entry(f.clone(), .Some(entry.root.clone()))?
-            if str_contains(seen_paths.clone(), f.path) {
+            validate_file_entry(f, expected_root)?
+            if seen_paths.contains_str(f.path) {
                 return .Err(.DuplicatePath { path: f.path.clone() })
             }
-            seen_paths.push(f.path.clone())
+            let _ = seen_paths.insert_str_view(f.path)
             total_size = sat_add(total_size, f.size)
             if total_size > MAX_BACKUP_BYTES {
                 return .Err(.ArchiveTooLarge { size: total_size, max: MAX_BACKUP_BYTES })
@@ -463,7 +455,7 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
         }
     }
     for root in covered {
-        if !str_contains(seen_roots.clone(), root) {
+        if !seen_roots.contains_str(root) {
             return .Err(.MissingRootState { root: root.clone() })
         }
     }
@@ -649,43 +641,19 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Manifest, BackupError> {
         roots,
         root_states,
     }
-    validate_manifest(manifest.clone())?
+    validate_manifest(manifest)?
     .Ok(manifest)
 }
 
-/// Lexicographical byte comparison for deterministic sorting.
-priv fn str_less(a: str, b: str) -> bool {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0u64..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb {
-            return ba < bb
-        }
-    }
-    a.len() < b.len()
-}
-
-/// Returns a copy of `files` sorted deterministically by `path`.
-priv fn sort_files(files: Vec<FileEntry>) -> Vec<FileEntry> {
+/// Returns `files` sorted deterministically by `path`.
+priv fn sort_files(move files: Vec<FileEntry>) -> Vec<FileEntry> {
     let out = Vec.with_capacity<FileEntry>(files.len())
-    for item in files {
-        out.push(item.clone())
+    for item in move files {
+        out.push(item)
     }
-    let n = out.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if str_less(out[j].path, out[i].path) {
-                let tmp = out[i].clone()
-                out[i] = out[j].clone()
-                out[j] = tmp
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
+    out.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
+        std.text.cmp(a.path, b.path)
+    })
     out
 }
 
@@ -715,8 +683,9 @@ pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
         w.begin_array()
         // Emit root states following `manifest.roots` order for determinism.
         for root in manifest.roots {
-            match find_root_entry(manifest.root_states.clone(), root) {
-                .Some(entry) => {
+            match find_root_entry_index(manifest.root_states, root) {
+                .Some(idx) => {
+                    let entry = manifest.root_states[idx]
                     w.begin_object()
                     w.key("root")
                     w.str(entry.root)
@@ -725,7 +694,7 @@ pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
                     if !entry.files.is_empty() {
                         w.key("files")
                         w.begin_array()
-                        for f in sort_files(entry.files) {
+                        for f in sort_files(entry.files.clone()) {
                             w.begin_object()
                             w.key("path")
                             w.str(f.path)
@@ -761,7 +730,7 @@ priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
             out.push(e.clone())
         }
     }
-    sort_files(out)
+    sort_files(move out)
 }
 
 /// Builds a fully validated `RestorePlan` before touching any destination.
@@ -800,17 +769,17 @@ pub fn plan_restore(
     }
     let tx_id = parsed_tx.text()
 
-    validate_manifest(manifest.clone())?
+    validate_manifest(manifest)?
 
     // Validate every entry in the archive before planning any swap (`backup.rs:1375-1448`).
-    let seen_paths = Vec.with_capacity<str>(archive_entries.len())
+    let seen_paths = std.Set.new<str>()
     let total_entry_bytes = 0u64
     for entry in archive_entries {
-        validate_file_entry(entry.clone(), .None)?
-        if str_contains(seen_paths.clone(), entry.path) {
+        validate_file_entry(entry, .None)?
+        if seen_paths.contains_str(entry.path) {
             return .Err(.DuplicatePath { path: entry.path.clone() })
         }
-        seen_paths.push(entry.path.clone())
+        let _ = seen_paths.insert_str_view(entry.path)
         total_entry_bytes = sat_add(total_entry_bytes, entry.size)
         if total_entry_bytes > MAX_BACKUP_BYTES {
             return .Err(.ArchiveTooLarge { size: total_entry_bytes, max: MAX_BACKUP_BYTES })
@@ -822,9 +791,13 @@ pub fn plan_restore(
     }
 
     let covered = manifest.roots.clone()
+    let covered_set = std.Set.new<str>()
+    for root in covered {
+        let _ = covered_set.insert_str_view(root)
+    }
     let untouched_roots = Vec.new<str>()
     for known in all_known_roots() {
-        if !str_contains(covered.clone(), known) {
+        if !covered_set.contains_str(known) {
             untouched_roots.push(known.clone())
         }
     }
@@ -833,10 +806,11 @@ pub fn plan_restore(
     let warnings = Vec.new<str>()
     if manifest.schema == BACKUP_SCHEMA {
         for root in covered {
-            let .Some(root_entry) = find_root_entry(manifest.root_states.clone(), root) else {
+            let .Some(root_idx) = find_root_entry_index(manifest.root_states, root) else {
                 return .Err(.MissingRootState { root: root.clone() })
             }
-            let files = entries_for_root(archive_entries.clone(), root)
+            let root_entry = manifest.root_states[root_idx]
+            let files = entries_for_root(archive_entries, root)
             match root_entry.state {
                 .Absent => {
                     if !files.is_empty() {
@@ -855,12 +829,20 @@ pub fn plan_restore(
                         return .Err(.MissingContents { root: root.clone() })
                     }
                     // If the manifest declared a per-file inventory, enforce exact match on
-                    // paths, sizes, and SHA-256 digests.
+                    // paths, sizes, and SHA-256 digests. Index observed paths once instead of
+                    // repeatedly scanning and cloning `files` / `root_entry.files`.
                     if !root_entry.files.is_empty() {
+                        let observed_index = std.Map.new<str, u64>()
+                        for i in 0..files.len() {
+                            if !observed_index.contains_str(files[i].path) {
+                                observed_index.insert(files[i].path.clone(), i)
+                            }
+                        }
                         for declared in root_entry.files {
-                            let .Some(observed) = find_file_entry(files.clone(), declared.path) else {
+                            let .Some(oi) = observed_index.lookup_str(declared.path) else {
                                 return .Err(.MissingContents { root: root.clone() })
                             }
+                            let observed = files[oi]
                             if observed.sha256 != declared.sha256 {
                                 return .Err(.DigestMismatch {
                                     expected: declared.sha256.clone(),
@@ -871,8 +853,12 @@ pub fn plan_restore(
                                 return .Err(.InvalidField { field: "size" })
                             }
                         }
+                        let declared_paths = std.Set.new<str>()
+                        for declared in root_entry.files {
+                            let _ = declared_paths.insert_str_view(declared.path)
+                        }
                         for observed in files {
-                            if find_file_entry(root_entry.files.clone(), observed.path).is_none() {
+                            if !declared_paths.contains_str(observed.path) {
                                 return .Err(.UnexpectedContents { root: root.clone(), state: .Present })
                             }
                         }
@@ -886,7 +872,7 @@ pub fn plan_restore(
         // Missing entries are ambiguous (absent vs empty), so preserve the installed tree with a
         // warning instead of inferring deletion or emptying.
         for root in covered {
-            let files = entries_for_root(archive_entries.clone(), root)
+            let files = entries_for_root(archive_entries, root)
             if files.is_empty() {
                 let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
                 warnings.push(warning.clone())

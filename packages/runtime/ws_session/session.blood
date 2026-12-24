@@ -214,10 +214,10 @@ pub enum Action {
     ExpireAwaiting { ids: Vec<u64> },
 }
 
-/// Internal record for an executing or awaiting call.
+/// Internal record for an executing or awaiting call. The route is not needed by the pure
+/// session accounting (it was never read after admission), so it is not retained per call.
 struct CallEntry {
     id: u64,
-    route: str,
     args_bytes: u64,
     deadline_ns: u64,
 }
@@ -253,6 +253,8 @@ pub struct Session {
     executing: Vec<CallEntry>,
     awaiting: Vec<CallEntry>,
     retained_outputs: Vec<OutputEntry>,
+    // O(1) membership for duplicate-id joins (both queues hold at most 64 + 1024 entries).
+    active_ids: std.Set<u64>,
     // Exact retained byte accounting.
     executing_bytes: u64,
     awaiting_bytes: u64,
@@ -274,6 +276,7 @@ pub fn Session.new(config: Config) -> Session {
         executing: Vec.new<CallEntry>(),
         awaiting: Vec.new<CallEntry>(),
         retained_outputs: Vec.new<OutputEntry>(),
+        active_ids: std.Set.new<u64>(),
         executing_bytes: 0u64,
         awaiting_bytes: 0u64,
         output_bytes: 0u64,
@@ -338,7 +341,10 @@ fn Session.clear_buffers(mut s: Session) {
 
 /// Clears awaiting calls and drops their retained bytes.
 fn Session.clear_awaiting(mut s: Session) {
-    s.awaiting.clear()
+    let old = std.mem.take(mut s.awaiting)
+    for entry in move old {
+        let _ = s.active_ids.remove(entry.id)
+    }
     s.awaiting_bytes = 0u64
 }
 
@@ -350,20 +356,24 @@ pub fn Session.discard_all_outputs(mut s: Session) {
 
 /// Releases the retained output bytes for a single call after delivery or discard.
 pub fn Session.release_output(mut s: Session, id: u64) -> bool {
-    let kept = Vec.with_capacity<OutputEntry>(s.retained_outputs.len())
+    let n = s.retained_outputs.len()
+    let idx = 0u64
     let found = false
-    for entry in s.retained_outputs {
-        if entry.id == id && !found {
+    while idx < n {
+        if s.retained_outputs[idx].id == id {
             found = true
-            s.output_bytes = s.output_bytes - entry.bytes
-        } else {
-            kept.push(entry)
+            break
         }
+        idx = idx + 1u64
     }
-    if found {
-        s.retained_outputs = move kept
+    if !found {
+        return false
     }
-    found
+    let .Some(entry) = s.retained_outputs.try_remove(idx) else {
+        return false
+    }
+    s.output_bytes = s.output_bytes - entry.bytes
+    true
 }
 
 /// Marks a completed call's output as delivered/discarded (alias of `release_output`).
@@ -373,27 +383,37 @@ pub fn Session.mark_delivered(mut s: Session, id: u64) -> bool {
 
 /// Cancels a single call sitting in `awaiting` without touching any other awaiting call.
 pub fn Session.cancel_awaiting(mut s: Session, id: u64) -> bool {
-    let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
+    let n = s.awaiting.len()
+    let idx = 0u64
     let found = false
-    for entry in move std.mem.take(mut s.awaiting) {
-        if entry.id == id && !found {
+    while idx < n {
+        if s.awaiting[idx].id == id {
             found = true
-            s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
-        } else {
-            kept.push(move entry)
+            break
         }
+        idx = idx + 1u64
     }
-    s.awaiting = move kept
-    found
+    if !found {
+        return false
+    }
+    let .Some(entry) = s.awaiting.try_remove(idx) else {
+        return false
+    }
+    s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
+    let _ = s.active_ids.remove(id)
+    true
 }
 
-fn has_call_id(entries: [CallEntry], id: u64) -> bool {
-    for entry in entries {
-        if entry.id == id {
-            return true
+priv fn call_index(entries: [CallEntry], id: u64) -> Option<u64> {
+    let n = entries.len()
+    let i = 0u64
+    while i < n {
+        if entries[i].id == id {
+            return .Some(i)
         }
+        i = i + 1u64
     }
-    false
+    .None
 }
 
 /// Admits a call into `executing` (up to `max_executing`) or `awaiting` (up to `max_awaiting`).
@@ -406,11 +426,12 @@ pub fn Session.begin_call(
     route: str,
     args_bytes: u64,
 ) -> BeginResult {
+    let _ = route
     s.ensure_clock(now_ns)
     if s.state != .Open {
         return .Reject { reason: .Closed }
     }
-    if has_call_id(s.executing.view_of(), id) || has_call_id(s.awaiting.view_of(), id) {
+    if s.active_ids.contains(id) {
         return .Join
     }
     let current_queued = s.executing_bytes + s.awaiting_bytes
@@ -421,22 +442,14 @@ pub fn Session.begin_call(
     }
     let deadline_ns = sat_add(now_ns, s.config.awaiting_timeout_ns)
     if s.executing.len() < s.config.max_executing {
-        s.executing.push(CallEntry {
-            id,
-            route: route.clone(),
-            args_bytes,
-            deadline_ns,
-        })
+        s.executing.push(CallEntry { id, args_bytes, deadline_ns })
+        let _ = s.active_ids.insert(id)
         s.executing_bytes = s.executing_bytes + args_bytes
         return .Admit { leader: true }
     }
     if s.awaiting.len() < s.config.max_awaiting {
-        s.awaiting.push(CallEntry {
-            id,
-            route: route.clone(),
-            args_bytes,
-            deadline_ns,
-        })
+        s.awaiting.push(CallEntry { id, args_bytes, deadline_ns })
+        let _ = s.active_ids.insert(id)
         s.awaiting_bytes = s.awaiting_bytes + args_bytes
         return .Admit { leader: false }
     }
@@ -447,42 +460,29 @@ pub fn Session.begin_call(
 /// and promotes the oldest awaiting call (FIFO) if one exists.
 pub fn Session.finish(mut s: Session, now_ns: u64, id: u64, out_bytes: u64) -> FinishResult {
     s.ensure_clock(now_ns)
-    let kept_exec = Vec.with_capacity<CallEntry>(s.executing.len())
-    let found = false
-    for entry in move std.mem.take(mut s.executing) {
-        if entry.id == id && !found {
-            found = true
-            s.executing_bytes = s.executing_bytes - entry.args_bytes
-        } else {
-            kept_exec.push(move entry)
-        }
-    }
-    s.executing = move kept_exec
-    if !found {
+    let .Some(idx) = call_index(s.executing.view_of(), id) else {
         return FinishResult { found: false, promoted: .None }
     }
+    let .Some(entry) = s.executing.try_remove(idx) else {
+        return FinishResult { found: false, promoted: .None }
+    }
+    s.executing_bytes = s.executing_bytes - entry.args_bytes
+    let _ = s.active_ids.remove(id)
     if out_bytes > 0u64 {
         s.retained_outputs.push(OutputEntry { id, bytes: out_bytes })
         s.output_bytes = s.output_bytes + out_bytes
     }
     let promoted: Option<u64> = .None
     if s.state == .Open && s.executing.len() < s.config.max_executing && !s.awaiting.is_empty() {
-        let kept_wait = Vec.with_capacity<CallEntry>(s.awaiting.len())
-        let did_promote = false
-        for entry in move std.mem.take(mut s.awaiting) {
-            if !did_promote {
-                did_promote = true
-                let next_id = entry.id
-                let next_bytes = entry.args_bytes
-                s.awaiting_bytes = s.awaiting_bytes - next_bytes
-                s.executing_bytes = s.executing_bytes + next_bytes
-                s.executing.push(move entry)
-                promoted = .Some(next_id)
-            } else {
-                kept_wait.push(move entry)
-            }
+        let .Some(next) = s.awaiting.try_remove(0u64) else {
+            return FinishResult { found: true, promoted }
         }
-        s.awaiting = move kept_wait
+        let next_id = next.id
+        let next_bytes = next.args_bytes
+        s.awaiting_bytes = s.awaiting_bytes - next_bytes
+        s.executing_bytes = s.executing_bytes + next_bytes
+        s.executing.push(move next)
+        promoted = .Some(next_id)
     }
     FinishResult { found: true, promoted }
 }
@@ -549,18 +549,22 @@ pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
 
     // Expire awaiting calls that passed their deadline without disturbing other entries.
     if !s.awaiting.is_empty() {
-        let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
         let expired = Vec.new<u64>()
-        for entry in move std.mem.take(mut s.awaiting) {
+        let removed_bytes = 0u64
+        s.awaiting.retain(|entry: CallEntry| -> bool {
             if now_ns >= entry.deadline_ns {
-                s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
                 expired.push(entry.id)
+                removed_bytes = removed_bytes + entry.args_bytes
+                false
             } else {
-                kept.push(move entry)
+                true
             }
-        }
-        s.awaiting = move kept
-        if !expired.is_empty() {
+        })
+        if removed_bytes > 0u64 {
+            s.awaiting_bytes = s.awaiting_bytes - removed_bytes
+            for id in expired.view_of() {
+                let _ = s.active_ids.remove(id)
+            }
             actions.push(.ExpireAwaiting { ids: move expired })
         }
     }

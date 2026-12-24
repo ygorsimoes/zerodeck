@@ -200,16 +200,13 @@ pub fn mark_dirty(
 
 /// Removes pending debounce entries for directories no longer tracked (`watcher.rs:144-146`).
 pub fn retain_tracked(pending: Vec<PendingDirty>, tracked_dirs: Vec<str>) -> Vec<PendingDirty> {
+    let tracked = std.Set.new<str>()
+    for dir in tracked_dirs {
+        let _ = tracked.insert(dir.clone())
+    }
     let out = Vec.with_capacity<PendingDirty>(pending.len())
     for item in pending {
-        let keep = false
-        for dir in tracked_dirs.clone() {
-            if dir == item.directory {
-                keep = true
-                break
-            }
-        }
-        if keep {
+        if tracked.contains_str(item.directory) {
             out.push(item.clone())
         }
     }
@@ -253,13 +250,6 @@ priv fn w_scope_order(scope: DirtyScope) -> u8 {
     }
 }
 
-priv fn w_due_before(a: DueReload, b: DueReload) -> bool {
-    if a.directory != b.directory {
-        return w_str_less(a.directory, b.directory)
-    }
-    w_scope_order(a.scope) < w_scope_order(b.scope)
-}
-
 /// Extracts all due entries (`deadline_ms <= now_ms`), sorted by `(directory, Backend < Frontend)`
 /// so backend reloads settle before frontend notifications (`watcher.rs:212-233`).
 /// Returns `(due, remaining)`.
@@ -273,20 +263,16 @@ pub fn take_due(pending: Vec<PendingDirty>, now_ms: u64) -> (Vec<DueReload>, Vec
             remaining.push(item.clone())
         }
     }
-    let n = due.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if w_due_before(due[j].clone(), due[i].clone()) {
-                let tmp = due[i].clone()
-                due[i] = due[j].clone()
-                due[j] = tmp
+    due.sort_by(|a: DueReload, b: DueReload| -> std.Ordering {
+        match std.text.cmp(a.directory, b.directory) {
+            std.Ordering.Equal => {
+                let ao = w_scope_order(a.scope)
+                let bo = w_scope_order(b.scope)
+                if ao < bo { std.Ordering.Less } else if ao > bo { std.Ordering.Greater } else { std.Ordering.Equal }
             }
-            j = j + 1u64
+            ord => ord,
         }
-        i = i + 1u64
-    }
+    })
     (due, remaining)
 }
 
@@ -316,18 +302,19 @@ pub fn snapshot_changed(prev: Vec<FileStamp>, next: Vec<FileStamp>) -> bool {
     if prev.len() != next.len() {
         return true
     }
-    for p in prev {
-        let matched = false
-        for n in next.clone() {
-            if p.rel_path == n.rel_path {
-                if p.len != n.len || p.modified_ms != n.modified_ms {
-                    return true
-                }
-                matched = true
-                break
-            }
+    // Index by path once (first occurrence wins, matching the old nested loop); the old code
+    // cloned `next` for every `prev` entry and was O(n^2).
+    let by_path = std.Map.new<str, FileStamp>()
+    for n in next {
+        if !by_path.contains_str(n.rel_path) {
+            by_path.insert(n.rel_path.clone(), n.clone())
         }
-        if !matched {
+    }
+    for p in prev {
+        let .Some(stamp) = by_path.get_view_str(p.rel_path) else {
+            return true
+        }
+        if p.len != stamp.len || p.modified_ms != stamp.modified_ms {
             return true
         }
     }

@@ -958,15 +958,20 @@ pub fn plan_manifest_removal(
 ) -> ManifestRemovalPlan {
     let remove = Vec.new<str>()
     let preserved = Vec.new<str>()
-    for fact in facts {
-        let matched: Option<InstalledFileEntry> = .None
-        for entry in entries {
-            if entry.path == fact.path {
-                matched = .Some(entry.clone())
-                break
-            }
+    // Index manifest entries once by path (first match wins, matching the old linear scan).
+    let by_path = std.Map.new<str, u64>()
+    for i in 0..entries.len() {
+        let path = entries[i].path
+        if !by_path.contains_str(path) {
+            by_path.insert(path.clone(), i)
         }
-        match decide_file_removal(matched, fact.clone()) {
+    }
+    for fact in facts {
+        let matched: Option<InstalledFileEntry> = match by_path.lookup_str(fact.path) {
+            .Some(idx) => .Some(entries[idx].clone()),
+            .None => .None,
+        }
+        match decide_file_removal(matched, fact) {
             .Remove => remove.push(fact.path.clone()),
             .AlreadyAbsent => {}
             .PreserveForeign

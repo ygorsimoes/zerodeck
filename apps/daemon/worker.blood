@@ -64,6 +64,7 @@ pub linear struct PluginWorker {
     pub err_fd: std.os.Fd,
     pub rx_buf: std.bytes.Bytes,
     pub tx_buf: std.bytes.Bytes,
+    pub scratch: std.bytes.Bytes,
     pub tx_off: u64,
     pub dead: bool,
 }
@@ -197,12 +198,12 @@ priv fn send_all_nonblock(fd: std.os.Fd, mut tx_buf: std.bytes.Bytes, mut tx_off
 }
 
 priv fn find_newline(bytes: [u8]) -> Option<u64> {
-    for i in 0u64..bytes.len() {
-        if bytes[i] == 10u8 {
-            return .Some(i)
-        }
+    let at = std.bytes.find_byte(bytes, 0u64, bytes.len(), 10u8)
+    if at < bytes.len() {
+        .Some(at)
+    } else {
+        .None
     }
-    .None
 }
 
 priv fn pop_line(mut rx_buf: std.bytes.Bytes) -> Option<str> {
@@ -383,6 +384,7 @@ pub fn spawn_plugin_worker(
         err_fd,
         rx_buf: std.bytes.Bytes.new(),
         tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.with_capacity(4096u64),
         tx_off: 0u64,
         dead: false,
     }
@@ -466,11 +468,12 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
     if w.dead {
         return replies
     }
-    // Keep stdout/stderr pipes drained so the child never blocks on a full pipe.
-    let tmp = std.bytes.Bytes.new()
-    let _ = try std.sys.Net.recv_upto(w.out_fd, mut tmp, 4096u64)
-    tmp.clear()
-    let _ = try std.sys.Net.recv_upto(w.err_fd, mut tmp, 4096u64)
+    // Keep stdout/stderr pipes drained so the child never blocks on a full pipe. Reuse the
+    // per-worker scratch buffer instead of allocating 4 KiB on every poll tick.
+    w.scratch.clear()
+    let _ = try std.sys.Net.recv_upto(w.out_fd, mut w.scratch, 4096u64)
+    w.scratch.clear()
+    let _ = try std.sys.Net.recv_upto(w.err_fd, mut w.scratch, 4096u64)
 
     if w.tx_off < w.tx_buf.len() {
         let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
@@ -521,6 +524,7 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
         err_fd,
         rx_buf: _,
         tx_buf: _,
+        scratch: _,
         tx_off: _,
         dead: _,
     } = move w

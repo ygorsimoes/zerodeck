@@ -54,19 +54,36 @@ pub fn tokens_match(provided: str, expected: str) -> bool {
 }
 
 /// True when `raw` represents `..`, including `%2e`/`%2E` percent-encoded forms.
+/// Scans without allocating: anything longer than two normalized bytes cannot be a parent
+/// segment, so every normal path segment returns after its third byte.
 priv fn is_parent_segment(raw: [u8]) -> bool {
-    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    let norm_len: u64 = 0u64
+    let first: u8 = 0u8
+    let second: u8 = 0u8
     let i: u64 = 0u64
     while i < raw.len() {
-        if raw[i] == 37u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 50u8 && to_ascii_lower(raw[i + 2u64]) == 101u8 {
-            norm.push_byte(46u8)
+        let b: u8 = if raw[i] == 37u8
+            && i + 2u64 < raw.len()
+            && raw[i + 1u64] == 50u8
+            && to_ascii_lower(raw[i + 2u64]) == 101u8
+        {
             i = i + 3u64
+            46u8
         } else {
-            norm.push_byte(raw[i])
+            let c = raw[i]
             i = i + 1u64
+            c
         }
+        if norm_len == 0u64 {
+            first = b
+        } else if norm_len == 1u64 {
+            second = b
+        } else {
+            return false
+        }
+        norm_len = norm_len + 1u64
     }
-    norm.len() == 2u64 && norm.view_of()[0u64] == 46u8 && norm.view_of()[1u64] == 46u8
+    norm_len == 2u64 && first == 46u8 && second == 46u8
 }
 
 /// True when `path` contains traversal (`..` / `%2e%2e`), backslashes (`\` / `%5c`), or `%00`.

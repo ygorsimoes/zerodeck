@@ -70,89 +70,71 @@ pub enum DedupError {
     MaxDepthExceeded,
 }
 
-priv struct CanonicalEntry {
-    key: str,
-    value: str,
+priv fn dedup_decode_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.json.decode<u64>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
 }
 
-/// Lexicographical comparison by UTF-8 byte order (matches Rust `String::cmp` / `BTreeMap`).
-priv fn str_byte_less(a: str, b: str) -> bool {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0u64..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb {
-            return ba < bb
-        }
+priv fn dedup_decode_i64(text: str) -> Option<i64> {
+    try {
+        .Some(std.json.decode<i64>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
     }
-    a.len() < b.len()
 }
 
-priv fn sort_entries(entries: Vec<CanonicalEntry>) -> Vec<CanonicalEntry> {
-    let out = Vec.with_capacity<CanonicalEntry>(entries.len())
-    for e in entries {
-        out.push(CanonicalEntry { key: e.key.clone(), value: e.value.clone() })
+priv fn dedup_decode_f64(text: str) -> Option<f64> {
+    try {
+        .Some(std.json.decode<f64>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
     }
-    let n = out.len()
-    let i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n {
-            if str_byte_less(out[j].key, out[i].key) {
-                let tmp = CanonicalEntry { key: out[i].key.clone(), value: out[i].value.clone() }
-                out[i] = CanonicalEntry { key: out[j].key.clone(), value: out[j].value.clone() }
-                out[j] = tmp
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
-    out
 }
 
-priv fn upsert_entry(mut entries: Vec<CanonicalEntry>, key: str, value: str) {
-    let n = entries.len()
-    let i = 0u64
-    while i < n {
-        if entries[i].key == key {
-            entries[i] = CanonicalEntry { key: key.clone(), value: value.clone() }
-            return
-        }
-        i = i + 1u64
-    }
-    entries.push(CanonicalEntry { key: key.clone(), value: value.clone() })
-}
-
-priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupError> {
+priv fn canonicalize_node(move v: std.json.Value, depth: u64) -> Result<str, DedupError> {
     if depth > MAX_JSON_DEPTH {
         return .Err(.MaxDepthExceeded)
     }
-    match v {
+    match move v {
         .Null => .Ok("null"),
-        .Bool(b) => if b { .Ok("true") } else { .Ok("false") },
-        .Number(_) => {
-            match v.as_u64() {
+        .Bool { value: b } => if b { .Ok("true") } else { .Ok("false") },
+        .Number { value } => {
+            let text = value.text
+            match dedup_decode_u64(text) {
                 .Some(u) => .Ok(std.json.encode(u)),
-                .None => match v.as_i64() {
+                .None => match dedup_decode_i64(text) {
                     .Some(i) => .Ok(std.json.encode(i)),
-                    .None => match v.as_f64() {
+                    .None => match dedup_decode_f64(text) {
                         .Some(f) => .Ok(std.json.encode(f)),
                         .None => .Err(.InvalidNumber),
                     },
                 },
             }
         }
-        .Str(s) => .Ok(std.json.encode(s)),
-        .List(items) => {
+        .Str { value: s } => .Ok(std.json.encode(s)),
+        .List { items } => {
+            // `buf` has no in-place reverse; pop the moved values into a Vec, reverse once back
+            // to source order, then emit without cloning any `Value` subtree.
+            let ordered = Vec.with_capacity<std.json.Value>(items.len())
+            while items.len() > 0u64 {
+                ordered.push(items.pop())
+            }
             let out = std.bytes.Bytes.new()
             out.push_byte(91u8) // '['
-            let n = items.len()
-            for i in 0u64..n {
+            let i = 0u64
+            while ordered.len() > 0u64 {
                 if i > 0u64 {
                     out.push_byte(44u8) // ','
                 }
-                let elem = canonicalize_node(items[i].clone(), depth + 1u64)?
+                let .Some(item) = ordered.try_pop() else {
+                    break
+                }
+                let elem = canonicalize_node(move item, depth + 1u64)?
                 out.push_str(elem)
+                i = i + 1u64
             }
             out.push_byte(93u8) // ']'
             let text = try {
@@ -166,13 +148,26 @@ priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupErr
             if keys.len() != values.len() {
                 return .Err(.InvalidJson)
             }
-            let deduped = Vec.new<CanonicalEntry>()
-            let n = keys.len()
-            for i in 0u64..n {
-                let canon_val = canonicalize_node(values[i].clone(), depth + 1u64)?
-                upsert_entry(mut deduped, keys[i].clone(), canon_val)
+            let ordered = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            while keys.len() > 0u64 && values.len() > 0u64 {
+                let key = keys.pop()
+                let val = values.pop()
+                ordered.push((key, move val))
             }
-            let sorted = sort_entries(deduped)
+            // Hash map gives last-wins deduplication in O(1) per member instead of the old
+            // linear upsert scan; keys are moved out afterwards and sorted once with sort_by.
+            let deduped = std.Map.new<str, str>()
+            while ordered.len() > 0u64 {
+                let .Some(pair) = ordered.try_pop() else {
+                    break
+                }
+                let canon_val = canonicalize_node(move pair.1, depth + 1u64)?
+                deduped.insert(pair.0, canon_val)
+            }
+            let sorted = deduped.into_entries()
+            sorted.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+                std.text.cmp(a.0, b.0)
+            })
             let out = std.bytes.Bytes.new()
             out.push_byte(123u8) // '{'
             let m = sorted.len()
@@ -180,9 +175,10 @@ priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupErr
                 if i > 0u64 {
                     out.push_byte(44u8) // ','
                 }
-                out.push_str(std.json.encode(sorted[i].key))
+                let entry = sorted[i]
+                out.push_str(std.json.encode(entry.0))
                 out.push_byte(58u8) // ':'
-                out.push_str(sorted[i].value)
+                out.push_str(entry.1)
             }
             out.push_byte(125u8) // '}'
             let text = try {
@@ -196,8 +192,8 @@ priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupErr
 }
 
 /// Canonicalizes a parsed `std.json.Value` according to Policy 2 of §6.1.
-pub fn canonicalize_value(v: std.json.Value) -> Result<str, DedupError> {
-    canonicalize_node(v, 0u64)
+pub fn canonicalize_value(move v: std.json.Value) -> Result<str, DedupError> {
+    canonicalize_node(move v, 0u64)
 }
 
 /// Parses and canonicalizes raw JSON text according to Policy 2 of §6.1.
@@ -213,7 +209,7 @@ pub fn canonicalize_args_json(raw_json: str) -> Result<str, DedupError> {
             return .Err(.InvalidJson)
         }
     }
-    canonicalize_value(parsed)
+    canonicalize_value(move parsed)
 }
 
 /// Constructs a canonical `DedupKey` from `(scope, id, route, raw_args_json)`.

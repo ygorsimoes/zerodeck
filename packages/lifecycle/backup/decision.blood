@@ -164,7 +164,7 @@ priv fn contains_str(items: Vec<str>, target: str) -> bool {
 pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
     let resolutions = Vec.new<TxResolution>()
     for stale_tx in markers.stale {
-        let res = resolve_tx_markers(stale_tx.clone())
+        let res = resolve_tx_markers(stale_tx)
         if res != .Nothing {
             resolutions.push(TxResolution {
                 tx_id: stale_tx.tx_id.clone(),
@@ -182,16 +182,16 @@ pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
         }
     }
 
-    match validate_manifest(manifest.clone()) {
+    match validate_manifest(manifest) {
         .Err(err) => return .Reject { error: err },
         .Ok(_) => {}
     }
 
     let untouched_roots = Vec.new<str>()
-    if !contains_str(manifest.roots.clone(), ROOT_SETTINGS) {
+    if !contains_str(manifest.roots, ROOT_SETTINGS) {
         untouched_roots.push(ROOT_SETTINGS.clone())
     }
-    if !contains_str(manifest.roots.clone(), ROOT_DATA) {
+    if !contains_str(manifest.roots, ROOT_DATA) {
         untouched_roots.push(ROOT_DATA.clone())
     }
 
@@ -201,8 +201,8 @@ pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
 
     if manifest.schema == BACKUP_SCHEMA {
         for root in manifest.roots {
-            let rm = find_root_marker(markers.roots.clone(), root)
-            let mut_entry = match find_root_entry_pub(manifest.root_states.clone(), root) {
+            let rm = find_root_marker(markers.roots, root)
+            let mut_entry = match find_root_entry_pub(manifest.root_states, root) {
                 .Some(e) => e,
                 .None => return .Reject { error: .MissingRootState { root: root.clone() } },
             }
@@ -238,7 +238,7 @@ pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
     } else {
         // Schema 1: missing data for a covered root is ambiguous -> preserve + warning.
         for root in manifest.roots {
-            let rm = find_root_marker(markers.roots.clone(), root)
+            let rm = find_root_marker(markers.roots, root)
             if rm.has_entries {
                 decisions.push(RootDecision { root: root.clone(), kind: .Replace })
                 any_mutation = true

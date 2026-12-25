@@ -25,10 +25,26 @@ pub struct DnsError {
 /// naming the package-private extern service.
 pub bundle DnsHost = { DnsSys }
 
+/// Pending asynchronous system DNS lookup handle.
+pub struct DnsResolveJob {
+    pub host: str,
+    pub raw: u64,
+}
+
+/// Progress of one asynchronous DNS lookup poll.
+pub enum DnsResolvePoll {
+    Pending,
+    Ready { addrs: Vec<network_policy.IpAddr> },
+    Failed { host: str, detail: str },
+}
+
 /// Pure non-FFI DNS service port so runtime packages can propagate resolution needs without
 /// carrying `.Ffi`.
 pub shareable service DnsClient {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { DnsError };
+    fn resolve_start(host: str) -> DnsResolveJob fails { DnsError };
+    fn resolve_poll(job: DnsResolveJob) -> DnsResolvePoll;
+    fn resolve_cancel(job: DnsResolveJob);
 }
 
 /// Pure fail-closed `DnsClient` layer with zero FFI (for tests that must not touch system DNS).
@@ -39,12 +55,37 @@ pub layer DisabledDns: DnsClient {
             detail: "system DNS resolver is disabled in this context",
         }
     }
+
+    fn resolve_start(host: str) -> DnsResolveJob fails { DnsError } {
+        fail DnsError {
+            host: host.clone(),
+            detail: "system DNS resolver is disabled in this context",
+        }
+    }
+
+    fn resolve_poll(job: DnsResolveJob) -> DnsResolvePoll {
+        .Failed { host: job.host.clone(), detail: "system DNS resolver is disabled in this context".clone() }
+    }
+
+    fn resolve_cancel(_job: DnsResolveJob) {}
 }
 
 /// Live `DnsClient` layer backed by POSIX `getaddrinfo` via `DnsHost`.
 pub layer NativeDns: DnsClient needs { DnsSys } {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { DnsError } {
         resolve_system(host)?
+    }
+
+    fn resolve_start(host: str) -> DnsResolveJob fails { DnsError } {
+        resolve_system_start(host)?
+    }
+
+    fn resolve_poll(job: DnsResolveJob) -> DnsResolvePoll {
+        resolve_system_poll(job)
+    }
+
+    fn resolve_cancel(job: DnsResolveJob) {
+        DnsSys.resolve_cancel(job.raw)
     }
 }
 
@@ -57,6 +98,20 @@ priv shareable extern service DnsSys {
         mut err_buf: [u8],
         mut err_len_out: u64,
     ) -> i32 = "zc_dns_resolve";
+    fn resolve_start(
+        host: [u8],
+        mut handle_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_dns_resolve_start";
+    fn resolve_poll(
+        handle: u64,
+        mut out_recs: [u8],
+        mut out_count: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_dns_resolve_poll";
+    fn resolve_cancel(handle: u64) = "zc_dns_resolve_cancel";
 }
 
 priv fn zeroed_vec(n: u64) -> Vec<u8> {
@@ -140,4 +195,83 @@ pub fn resolve_system(host: str) -> Vec<network_policy.IpAddr> needs { DnsSys } 
         }
     }
     out
+}
+
+priv fn decode_dns_records(recs: [u8], count: u64) -> Vec<network_policy.IpAddr> {
+    let max_count = if count > ZC_DNS_MAX_RECS { ZC_DNS_MAX_RECS } else { count }
+    let out = Vec.with_capacity<network_policy.IpAddr>(max_count)
+    let i: u64 = 0u64
+    while i < max_count {
+        let base = i * ZC_DNS_REC_BYTES
+        let fam = recs[base]
+        if fam == 4u8 {
+            out.push(network_policy.IpAddr.V4 {
+                a: recs[base + 1u64],
+                b: recs[base + 2u64],
+                c: recs[base + 3u64],
+                d: recs[base + 4u64],
+            })
+        } else if fam == 6u8 {
+            let s0 = (recs[base + 1u64].to_u16() << 8u16) | recs[base + 2u64].to_u16()
+            let s1 = (recs[base + 3u64].to_u16() << 8u16) | recs[base + 4u64].to_u16()
+            let s2 = (recs[base + 5u64].to_u16() << 8u16) | recs[base + 6u64].to_u16()
+            let s3 = (recs[base + 7u64].to_u16() << 8u16) | recs[base + 8u64].to_u16()
+            let s4 = (recs[base + 9u64].to_u16() << 8u16) | recs[base + 10u64].to_u16()
+            let s5 = (recs[base + 11u64].to_u16() << 8u16) | recs[base + 12u64].to_u16()
+            let s6 = (recs[base + 13u64].to_u16() << 8u16) | recs[base + 14u64].to_u16()
+            let s7 = (recs[base + 15u64].to_u16() << 8u16) | recs[base + 16u64].to_u16()
+            out.push(network_policy.IpAddr.V6 { s0, s1, s2, s3, s4, s5, s6, s7 })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn resolve_system_start(host: str) -> DnsResolveJob needs { DnsSys } fails { DnsError } {
+    let norm = network_policy.normalize_host(host)
+    if norm.is_empty() {
+        fail DnsError { host: host.clone(), detail: "empty hostname".clone() }
+    }
+    if !(std.os.target() is .Linux) {
+        fail DnsError { host: host.clone(), detail: "dns_native is currently supported on Linux only".clone() }
+    }
+    let handle: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let host_bytes: [u8] = norm
+    let rc = DnsSys.resolve_start(host_bytes, mut handle, mut err_buf, mut err_len)
+    if rc != ZC_DNS_OK || handle == 0u64 {
+        let clamped = if err_len > err_buf.len() { err_buf.len() } else { err_len }
+        let detail = if clamped > 0u64 {
+            std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
+        } else {
+            "system DNS lookup failed".clone()
+        }
+        fail DnsError { host: host.clone(), detail }
+    }
+    DnsResolveJob { host: host.clone(), raw: handle }
+}
+
+priv fn resolve_system_poll(job: DnsResolveJob) -> DnsResolvePoll needs { DnsSys } {
+    let recs = zeroed_vec(ZC_DNS_MAX_RECS * ZC_DNS_REC_BYTES)
+    let count: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = DnsSys.resolve_poll(job.raw, mut recs, mut count, mut err_buf, mut err_len)
+    if rc == 4i32 {
+        return .Pending
+    }
+    if rc == ZC_DNS_OK && count > 0u64 {
+        let addrs = decode_dns_records(recs.view_of(), count)
+        if addrs.len() > 0u64 {
+            return .Ready { addrs }
+        }
+    }
+    let clamped = if err_len > err_buf.len() { err_buf.len() } else { err_len }
+    let detail = if clamped > 0u64 {
+        std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
+    } else {
+        "system DNS lookup failed".clone()
+    }
+    .Failed { host: job.host.clone(), detail }
 }

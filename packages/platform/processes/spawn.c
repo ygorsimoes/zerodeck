@@ -431,6 +431,28 @@ int32_t zc_wait_kill_timeout(int32_t pid, int32_t sig, uint64_t timeout_ms, int3
     }
 }
 
+int32_t zc_signal_group(int32_t pid, int32_t sig) {
+    if (pid <= 0 || sig <= 0) return EINVAL;
+    return signal_group_or_pid(pid, sig);
+}
+
+int32_t zc_wait_try(int32_t pid, int32_t *status_out) {
+    if (status_out == NULL || pid <= 0) return EINVAL;
+    *status_out = -1;
+    int status = 0;
+    for (;;) {
+        pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+        if (r == 0) return 0;
+        if (r == (pid_t)pid) {
+            *status_out = decode_wait_status(status);
+            return 0;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return errno ? errno : EIO;
+        return 0;
+    }
+}
+
 int32_t zc_exec(
     const uint8_t *path, size_t path_len,
     const uint8_t *argv_blob, size_t argv_blob_len,

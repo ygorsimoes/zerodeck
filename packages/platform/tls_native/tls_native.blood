@@ -35,6 +35,26 @@ pub bundle TlsHost = { TlsSys }
 
 /// Pure non-FFI client TLS service port so runtime packages can propagate TLS needs without
 /// carrying `.Ffi`. Roots bind either `NativeTls` (over `TlsHost`) or `DisabledTls` (pure).
+pub enum TlsHandshakeStep {
+    Done,
+    WantRead,
+    WantWrite,
+}
+
+pub enum TlsReadStep {
+    Data { bytes: Vec<u8> },
+    Eof,
+    WantRead,
+    WantWrite,
+}
+
+pub enum TlsWriteStep {
+    Wrote { n: u64 },
+    WantRead,
+    WantWrite,
+    Closed,
+}
+
 pub shareable service TlsClient {
     fn connect_fd_with_ca(
         move fd: std.os.Fd,
@@ -44,6 +64,16 @@ pub shareable service TlsClient {
         alpn: [str],
         ca_file: str,
     ) -> TlsStream fails { TlsError };
+    fn connect_fd_start(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        alpn: [str],
+        ca_file: str,
+    ) -> TlsStream fails { TlsError };
+    fn handshake_step(s: TlsStream) -> TlsHandshakeStep fails { TlsError };
+    fn read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep fails { TlsError };
+    fn write_step(s: TlsStream, data: [u8]) -> TlsWriteStep fails { TlsError };
     fn write(s: TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { TlsError };
     fn read(s: TlsStream, max_bytes: u64, timeout_ms: u64) -> ReadResult fails { TlsError };
     fn close(move s: TlsStream);
@@ -61,6 +91,29 @@ pub layer DisabledTls: TlsClient needs { std.sys.Net } {
     ) -> TlsStream fails { TlsError } {
         std.sys.Net.close_quiet(move fd)
         fail TlsError.ConnectFailed { detail: "TLS provider is disabled in this context" }
+    }
+
+    fn connect_fd_start(
+        move fd: std.os.Fd,
+        _server_name: str,
+        _verify_host: str,
+        _alpn: [str],
+        _ca_file: str,
+    ) -> TlsStream fails { TlsError } {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.ConnectFailed { detail: "TLS provider is disabled in this context" }
+    }
+
+    fn handshake_step(_s: TlsStream) -> TlsHandshakeStep fails { TlsError } {
+        fail TlsError.Closed
+    }
+
+    fn read_step(_s: TlsStream, _max_bytes: u64) -> TlsReadStep fails { TlsError } {
+        fail TlsError.Closed
+    }
+
+    fn write_step(_s: TlsStream, _data: [u8]) -> TlsWriteStep fails { TlsError } {
+        fail TlsError.Closed
     }
 
     fn write(_s: TlsStream, _data: [u8], _timeout_ms: u64) -> u64 fails { TlsError } {
@@ -90,6 +143,28 @@ pub layer NativeTls: TlsClient needs { TlsSys, std.sys.Net } {
         TlsStream.connect_fd_with_ca(move fd, server_name, verify_host, timeout_ms, alpn, ca_file)?
     }
 
+    fn connect_fd_start(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        alpn: [str],
+        ca_file: str,
+    ) -> TlsStream fails { TlsError } {
+        TlsStream.connect_fd_start(move fd, server_name, verify_host, alpn, ca_file)?
+    }
+
+    fn handshake_step(s: TlsStream) -> TlsHandshakeStep fails { TlsError } {
+        TlsStream.handshake_step(s)?
+    }
+
+    fn read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep fails { TlsError } {
+        TlsStream.read_step(s, max_bytes)?
+    }
+
+    fn write_step(s: TlsStream, data: [u8]) -> TlsWriteStep fails { TlsError } {
+        TlsStream.write_step(s, data)?
+    }
+
     fn write(s: TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { TlsError } {
         TlsStream.write(s, data, timeout_ms)?
     }
@@ -116,6 +191,25 @@ priv shareable extern service TlsSys {
         mut err_buf: [u8],
         mut err_len_out: u64,
     ) -> i32 = "zc_tls_connect_fd";
+    fn handshake_step(
+        handle: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_handshake_step";
+    fn read_step(
+        handle: u64,
+        mut out: [u8],
+        mut read_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_read_step";
+    fn write_step(
+        handle: u64,
+        data: [u8],
+        mut written_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_write_step";
     fn write_all(
         handle: u64,
         data: [u8],
@@ -369,6 +463,130 @@ pub fn TlsStream.connect_fd(
     alpn: [str],
 ) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
     TlsStream.connect_fd_with_ca(move fd, server_name, verify_host, timeout_ms, alpn, "")?
+}
+
+/// Configures a verified TLS stream over an already-connected descriptor without performing the
+/// handshake; drive it with `TlsStream.handshake_step`.
+pub fn TlsStream.connect_fd_start(
+    move fd: std.os.Fd,
+    server_name: str,
+    verify_host: str,
+    alpn: [str],
+    ca_file: str,
+) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
+    if !(std.os.target() is .Linux) {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.ConnectFailed { detail: "tls_native is currently supported on Linux only" }
+    }
+    if std.sys.Net.native_fd(fd) is .None {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.Invalid { detail: "socket descriptor is not a native host socket" }
+    }
+    let alpn_wire = match encode_alpn_wire(alpn) {
+        .Ok(w) => w,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    let handle: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let sni_bytes: [u8] = server_name
+    let verify_bytes: [u8] = verify_host
+    let ca_bytes: [u8] = ca_file
+    let rc = TlsSys.connect_fd(
+        raw_fd,
+        sni_bytes,
+        verify_bytes,
+        alpn_wire.view_of(),
+        ca_bytes,
+        u64.MAX,
+        mut handle,
+        mut err_buf,
+        mut err_len,
+    )
+    if rc != ZC_TLS_OK || handle == 0u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail decode_err(rc, err_buf.view_of(), err_len, "handshake")
+    }
+    TlsStream {
+        handle,
+        fd,
+        fingerprint: .None,
+        negotiated_alpn: .None,
+    }
+}
+
+/// Advances one non-blocking TLS handshake increment.
+pub fn TlsStream.handshake_step(s: TlsStream) -> TlsHandshakeStep needs { TlsSys } fails { TlsError } {
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = TlsSys.handshake_step(s.handle, mut err_buf, mut err_len)
+    if rc == ZC_TLS_OK {
+        return .Done
+    }
+    if rc == 9i32 {
+        return .WantRead
+    }
+    if rc == 10i32 {
+        return .WantWrite
+    }
+    fail decode_err(rc, err_buf.view_of(), err_len, "handshake")
+}
+
+/// Reads one non-blocking decrypted chunk.
+pub fn TlsStream.read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep needs { TlsSys } fails { TlsError } {
+    if max_bytes == 0u64 {
+        return .Data { bytes: Vec.new<u8>() }
+    }
+    let buf = zeroed_vec(max_bytes)
+    let got: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = TlsSys.read_step(s.handle, mut buf, mut got, mut err_buf, mut err_len)
+    if rc == ZC_TLS_OK {
+        let out = std.bytes.Bytes.with_capacity(got)
+        if got > 0u64 {
+            out.push_bytes(buf.view_of()[0u64..got])
+        }
+        return .Data { bytes: out.into_vec() }
+    }
+    if rc == ZC_TLS_EOF {
+        return .Eof
+    }
+    if rc == 9i32 {
+        return .WantRead
+    }
+    if rc == 10i32 {
+        return .WantWrite
+    }
+    fail decode_err(rc, err_buf.view_of(), err_len, "read")
+}
+
+/// Writes one non-blocking encrypted chunk.
+pub fn TlsStream.write_step(s: TlsStream, data: [u8]) -> TlsWriteStep needs { TlsSys } fails { TlsError } {
+    if data.len() == 0u64 {
+        return .Wrote { n: 0u64 }
+    }
+    let written: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = TlsSys.write_step(s.handle, data, mut written, mut err_buf, mut err_len)
+    if rc == ZC_TLS_OK {
+        return .Wrote { n: written }
+    }
+    if rc == 9i32 {
+        return .WantRead
+    }
+    if rc == 10i32 {
+        return .WantWrite
+    }
+    if rc == ZC_TLS_ERR_CLOSED {
+        return .Closed
+    }
+    fail decode_err(rc, err_buf.view_of(), err_len, "write")
 }
 
 /// Connects to an IPv4 literal host/port via `std.sys.Net.connect` and performs a verified TLS

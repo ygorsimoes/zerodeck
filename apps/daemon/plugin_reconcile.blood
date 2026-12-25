@@ -58,6 +58,7 @@ pub fn reconcile_plugin_workers(
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Fs,
+    std.sys.Process,
     storage.SafeFs,
 } {
     if !coord.plugin_mutation_dirty && coord.plugin_reload_pending.len() == 0u64 {

@@ -375,6 +375,18 @@ pub fn WsLoop.total_retained_bytes(l: WsLoop) -> u64 {
 /// Number of currently active connections managed by `l`.
 pub fn WsLoop.active_count(l: WsLoop) -> u64 { l.conns.len_linear() }
 
+/// Raw poller tokens of all currently active WebSocket connections.
+pub fn WsLoop.active_token_raws(l: WsLoop) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(l.conns.len_linear())
+    let n = l.conns.len_linear()
+    let i = 0u64
+    while i < n {
+        out.push(l.conns.items[i].token.raw)
+        i = i + 1u64
+    }
+    out
+}
+
 /// Returns the validated `?session=` identifier associated with `token`, if any.
 pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
     let n = l.conns.len_linear()
@@ -390,6 +402,55 @@ pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
 pub fn WsLoop.enqueue_text(mut l: WsLoop, token: std.sys.Token, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
     let frame = ws_session.encode_text(text)
     l.enqueue_frame(token, frame.view_of())
+}
+
+/// Broadcasts a plugin event to every active connection while bounding per-connection event
+/// backlog. Connections whose outbound buffer exceeds `max_pending_bytes` accumulate skipped
+/// counts instead of unbounded event bytes; the next fan-out returns `(token_raw, skipped)` for
+/// coalescing to a `zerodeck/resync` snapshot. That next event is withheld from lagged clients.
+pub fn WsLoop.broadcast_plugin_event(
+    mut l: WsLoop,
+    event_text: str,
+    max_pending_bytes: u64,
+) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Poll } {
+    let lagged = Vec.new<(u64, u64)>()
+    let frame = ws_session.encode_text(event_text)
+    let old = std.mem.replace<Vec<WsConn>>(mut l.conns, Vec.new_linear<WsConn>())
+    let kept = Vec.new_linear<WsConn>()
+    for conn in move old {
+        let pending = tx_pending_len(conn.tx_buf, conn.tx_off)
+        if pending > max_pending_bytes {
+            conn.plugin_event_skipped = conn.plugin_event_skipped + 1u64
+            kept.push_linear(move conn)
+        } else if conn.plugin_event_skipped > 0u64 {
+            let skipped = conn.plugin_event_skipped
+            conn.plugin_event_skipped = 0u64
+            lagged.push((conn.token.raw, skipped))
+            kept.push_linear(move conn)
+        } else {
+            conn.tx_buf.push_bytes(frame.view_of())
+            let want = desired_interest(true, conn.peer_eof, conn.session.state())
+            if want != conn.watched {
+                let fd = conn.duplex.fd()
+                match (try std.sys.Poll.modify(mut l.poller, fd, conn.token, want)) {
+                    .Ok(()) => {
+                        conn.watched = want
+                        kept.push_linear(move conn)
+                    }
+                    .Err(_) => {
+                        let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
+                        l.total_closed = l.total_closed + 1u64
+                    }
+                }
+            } else {
+                kept.push_linear(move conn)
+            }
+        }
+    }
+    for conn in move kept {
+        l.conns.push_linear(move conn)
+    }
+    lagged
 }
 
 /// Sends a close frame and closes `token` on the next flush turn.

@@ -1,0 +1,352 @@
+/// Steam CEF remote-debugging marker inspection and explicit user-owned provisioning.
+namespace controller
+
+const SP_CEF_MARKER: str = ".cef-enable-remote-debugging"
+const SP_PROVENANCE_SCHEMA: u64 = 1u64
+
+fn sp_now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+fn sp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        _ => return false,
+    }
+    match res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+fn sp_canonical(path: str) -> str needs { std.sys.Fs } {
+    let res: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.resolve(path.clone())?)
+    } catch {
+        _ => return path.clone(),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => path.clone(),
+    }
+}
+
+fn sp_steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let candidates = [
+        host.path_join(home.clone(), ".steam/steam"),
+        host.path_join(home.clone(), ".local/share/Steam"),
+        host.path_join(home.clone(), ".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ]
+    for candidate in candidates {
+        if sp_is_dir(candidate.clone()) {
+            let canonical = sp_canonical(candidate)
+            if !ops_str_vec_has(out.clone(), canonical.clone()) {
+                out.push(canonical)
+            }
+        }
+    }
+    out
+}
+
+fn sp_steam_running(home: str) -> bool needs { std.sys.Fs } {
+    let pids = [
+        host.path_join(home.clone(), ".steam/steam.pid"),
+        host.path_join(home.clone(), ".local/share/Steam/steam.pid"),
+        host.path_join(home.clone(), ".var/app/com.valvesoftware.Steam/.steam/steam.pid"),
+    ]
+    for path in pids {
+        let bytes = match host_fs.read_regular_bounded(path.clone(), 64u64, false) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let text = match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(t) => t.trim().clone(),
+            .Err(_) => continue,
+        }
+        let parsed: Result<u64, str> = try {
+            .Ok(std.num.parse_u64(text)?)
+        } catch {
+            _ => .Err("invalid".clone())
+        }
+        match parsed {
+            .Ok(pid) => if sp_is_dir("/proc/${pid}") {
+                return true
+            },
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
+fn sp_probe_debugger() -> bool needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(8080u16)
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }))?)
+    } catch {
+        _ => return false,
+    }
+    match res {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+fn sp_prerequisite(home: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let roots = sp_steam_roots(home.clone())
+    if roots.len() > 1u64 {
+        return "ambiguous".clone()
+    }
+    if roots.len() == 0u64 {
+        return "unknown".clone()
+    }
+    if sp_probe_debugger() {
+        return "debugger_reachable".clone()
+    }
+    let root = roots[0u64].clone()
+    let marker = host.path_join(root.clone(), SP_CEF_MARKER.clone())
+    match host_fs.lstat_optional(marker.clone()) {
+        .Ok(.Some(st)) => if st.kind is .File {
+            return "marker_present".clone()
+        } else {
+            return "marker_invalid".clone()
+        },
+        .Err(_) => return "marker_invalid".clone(),
+        .Ok(.None) => {}
+    }
+    if sp_steam_running(home) {
+        "marker_absent".clone()
+    } else {
+        "steam_not_running".clone()
+    }
+}
+
+fn sp_provenance_path(home: str) -> str {
+    host.path_join(home.clone(), ".local/state/zerodeck/steam-integration.json")
+}
+
+fn sp_provenance_content(marker: str, created_at: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(SP_PROVENANCE_SCHEMA)
+    w.key("path")
+    w.str(marker)
+    w.key("created_at")
+    w.u64(created_at)
+    w.key("created_by")
+    w.str("zerodeck".clone())
+    w.end_object()
+    w.finish().clone()
+}
+
+fn sp_write_provenance(home: str, marker: str) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = host.path_join(home.clone(), ".local/state/zerodeck")
+    match host_fs.create_dir_mode(dir, 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail("cannot prepare Steam integration state: ${host_fs.HostFsError.message(err)}")),
+    }
+    let path = sp_provenance_path(home)
+    let content = sp_provenance_content(marker, sp_now_secs())
+    match host_fs.write_secret(path.clone(), std.bytes.of_str(content).view_of()) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot record Steam marker provenance: ${host_fs.HostFsError.message(err)}")),
+    }
+}
+
+fn sp_enable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let roots = sp_steam_roots(home.clone())
+    if roots.len() > 1u64 {
+        return .Err(op_fail("more than one Steam root was found; refusing to guess where to enable CEF debugging"))
+    }
+    if roots.len() == 0u64 {
+        return .Err(op_fail("no native Steam root was found; start Steam once, then retry"))
+    }
+    let root = roots[0u64].clone()
+    let canonical_home = sp_canonical(home.clone())
+    let prefix = "${canonical_home}/"
+    if !std.text.starts_with(root.clone(), prefix.clone()) && root != canonical_home {
+        return .Err(op_fail("the detected Steam root resolves outside the user's home; refusing to write"))
+    }
+    if sp_probe_debugger() {
+        return .Ok(("unchanged".clone(), "the marker or a reachable debugger is already present".clone()))
+    }
+    let marker = host.path_join(root.clone(), SP_CEF_MARKER.clone())
+    match host_fs.lstat_optional(marker.clone()) {
+        .Ok(.Some(st)) => {
+            if st.kind is .File && !(st.kind is .Symlink) {
+                return .Ok(("unchanged".clone(), "the marker or a reachable debugger is already present".clone()))
+            }
+            return .Err(op_fail("the CEF marker exists but is not a regular file; refusing to replace it"))
+        }
+        .Ok(.None) => {}
+        .Err(err) => return .Err(op_fail("cannot inspect the CEF marker: ${host_fs.HostFsError.message(err)}")),
+    }
+    match sp_write_provenance(home, marker.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(marker.clone()),
+            .CreateNew,
+            0o600u32,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    match opened {
+        .Ok(fd) => {
+            let close_res: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Fs.close(move fd)?)
+            } catch {
+                err => .Err(err),
+            }
+            let _ = close_res
+        }
+        .Err(err) => {
+            let _ = try { std.sys.Fs.remove(sp_provenance_path(home))?; () } catch { _ => () };
+            return .Err(op_fail("cannot create the CEF marker: ${err.kind}"))
+        }
+    }
+    .Ok(("created".clone(), "${marker} (recorded in the user's state directory)".clone()))
+}
+
+fn sp_disable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs } {
+    let provenance = sp_provenance_path(home.clone())
+    let bytes = match read_optional_bytes(provenance.clone(), 64u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Ok(("retained".clone(), "no ZeroDeck marker ownership record exists".clone())),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let value = match (try std.json.Value.parse_bytes(bytes.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(("retained".clone(), "the marker ownership record is not recognized".clone())),
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let created_by = match value.get_view("created_by") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let marker_path = match value.get_view("path") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if schema != SP_PROVENANCE_SCHEMA || created_by != "zerodeck" || marker_path.len() == 0u64 {
+        return .Ok(("retained".clone(), "the marker ownership record is not recognized".clone()))
+    }
+    let canonical_home = sp_canonical(home.clone())
+    if !std.text.starts_with(marker_path.clone(), "${canonical_home}/") {
+        return .Ok(("retained".clone(), "the marker ownership record points outside the user's home".clone()))
+    }
+    let roots = sp_steam_roots(home)
+    if roots.len() != 1u64 || host.path_join(roots[0u64].clone(), SP_CEF_MARKER.clone()) != marker_path {
+        return .Ok(("retained".clone(), "the marker path no longer matches the detected Steam root".clone()))
+    }
+    match host_fs.lstat_optional(marker_path.clone()) {
+        .Err(err) => return .Err(op_fail("cannot inspect the CEF marker: ${host_fs.HostFsError.message(err)}")),
+        .Ok(.None) => {
+            let _ = try { std.sys.Fs.remove(provenance)?; () } catch { _ => () };
+            return .Ok(("removed".clone(), "ZeroDeck-created marker was already absent".clone()))
+        }
+        .Ok(.Some(st)) => {
+            if !(st.kind is .File) || st.kind is .Symlink || st.len != 0u64 {
+                return .Ok(("retained".clone(), "the marker changed after ZeroDeck created it; leaving it in place".clone()))
+            }
+        }
+    }
+    let removed: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove(marker_path.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match removed {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail("cannot remove the CEF marker: ${err.kind}")),
+    }
+    let removed_prov: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove(provenance.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = removed_prov
+    .Ok(("removed".clone(), "ZeroDeck-created marker removed".clone()))
+}
+
+pub fn op_steam_preflight(cli: Cli) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio
+} {
+    let result: Result<str, OpError> = {
+        match std.os.current_euid() {
+            .Some(0u32) => return op_from_result(.Err(op_fail("run `steam-preflight` as the desktop user, not root; root cannot create or own the user's CEF marker"))),
+            .None => return op_from_result(.Err(op_fail("cannot determine the desktop user for `steam-preflight`"))),
+            _ => {}
+        }
+        let home = match cli.steam_home.clone() {
+            .Some(v) => v,
+            .None => match ops_env_nonempty("HOME".clone()) {
+                .Some(v) => v,
+                .None => return op_from_result(.Err(op_fail("no Steam home was given and HOME is not set; pass --home"))),
+            },
+        }
+        let prerequisite = sp_prerequisite(home.clone())
+        let action = "observed".clone()
+        let detail = match prerequisite.clone() {
+            "debugger_reachable" => "the loopback debugger already answers; no marker is needed".clone(),
+            "marker_present" => "the marker exists; fully restart Steam if the debugger is unreachable".clone(),
+            "marker_invalid" => "the marker path exists but is not a regular file; inspect it before enabling CEF debugging".clone(),
+            "marker_absent" => "Steam is running and the marker is absent; enabling it requires a Steam restart".clone(),
+            "steam_not_running" => "the marker is absent; start Steam once before enabling it".clone(),
+            "ambiguous" => "more than one Steam root exists; refusing to guess".clone(),
+            _ => "no native Steam root was found".clone(),
+        }
+        if cli.enable_marker {
+            match sp_enable_marker(home) {
+                .Ok((a, d)) => {
+                    action = a
+                    detail = d
+                }
+                .Err(err) => return op_from_result(.Err(err)),
+            }
+        } else if cli.disable_marker {
+            match sp_disable_marker(home) {
+                .Ok((a, d)) => {
+                    action = a
+                    detail = d
+                }
+                .Err(err) => return op_from_result(.Err(err)),
+            }
+        } else {
+            detail
+        }
+        if cli.json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("schema")
+            w.u64(1u64)
+            w.key("action")
+            w.str(action)
+            w.key("prerequisite")
+            w.str(prerequisite)
+            w.key("detail")
+            w.str(detail)
+            w.end_object()
+            .Ok(ops_json_writer_text(move w))
+        } else {
+            let text = "steam debugging: ${prerequisite} · ${detail}\n".clone()
+            if action == "created" {
+                text = "${text}Quit Steam completely and start it again (or reboot) before reopening the panel.\n".clone()
+            }
+            .Ok(text)
+        }
+    }
+    op_from_result(result)
+}

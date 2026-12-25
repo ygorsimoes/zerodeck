@@ -175,8 +175,210 @@ fn install_fail(cli: InstallCli, operation: str, mapped: MappedError) -> Failed 
     command_failure(mapped, r, cli.report_to_stderr, !cli.check && current_euid() != 0u32, operation)
 }
 
+fn strip_v_prefix(raw: str) -> str {
+    let t = raw.trim().clone()
+    if std.text.starts_with(t.clone(), "v") {
+        t[1u64..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+fn install_is_local(cli: InstallCli) -> bool {
+    cli.package is .Some || cli.sha256 is .Some || cli.generation is .Some
+        || cli.generation_sha256 is .Some || cli.manifest is .Some || cli.signature is .Some
+        || cli.expected_version is .Some || cli.expected_build_id is .Some
+        || cli.start || cli.convert_existing_zerodeck
+}
+
+fn install_confirm(yes: bool) -> Result<(), MappedError> needs { std.sys.Stdio } {
+    if yes {
+        return .Ok(())
+    }
+    if !std.sys.Stdio.is_tty(0i32) {
+        return .Err(reject_normalized("rerun with --yes in a noninteractive environment"))
+    }
+    std.sys.Stdio.eprintln("Install this verified local plan? [y/N]")
+    let input = std.bytes.Bytes.with_capacity(64u64)
+    let read = try { std.sys.Stdio.read_in(mut input)? }
+    match read {
+        .Ok(_) => {}
+        .Err(_) => return .Err(reject_normalized("confirmation unavailable")),
+    }
+    let answer = match (try std.bytes.to_str(input.view_of())) {
+        .Ok(t) => t.trim().clone(),
+        .Err(_) => "".clone(),
+    }
+    if answer != "y" && answer != "Y" && answer != "yes" && answer != "YES" {
+        return .Err(reject_normalized("cancelled"))
+    }
+    .Ok(())
+}
+
+fn verified_manifest_from_install(
+    cli: InstallCli,
+    now_secs: u64,
+) -> Result<Option<VerifiedManifest>, MappedError> needs { std.sys.Fs } {
+    match (cli.manifest.clone(), cli.signature.clone()) {
+        (.Some(manifest_path), .Some(signature_path)) => {
+            let verified = verify_manifest_files(
+                manifest_path,
+                signature_path,
+                cli.keys.clone(),
+                cli.channel.clone(),
+                now_secs,
+                .None,
+            )?
+            if cli.package is .None || cli.generation is .None {
+                return .Err(reject_normalized("--package and --generation are required with --manifest"))
+            }
+            match cli.sha256.clone() {
+                .Some(raw) => if lower_case_copy(raw) != verified.manual_digest {
+                    return .Err(reject_normalized("--sha256 does not match the signed install manifest"))
+                },
+                .None => {}
+            }
+            match cli.generation_sha256.clone() {
+                .Some(raw) => if lower_case_copy(raw) != verified.managed_digest {
+                    return .Err(reject_normalized("--generation-sha256 does not match the signed install manifest"))
+                },
+                .None => {}
+            }
+            match cli.expected_version.clone() {
+                .Some(raw) => if strip_v_prefix(raw) != verified.version {
+                    return .Err(reject_normalized("--expected-version does not match the signed install manifest"))
+                },
+                .None => {}
+            }
+            match cli.expected_build_id.clone() {
+                .Some(raw) => if raw != verified.build_id {
+                    return .Err(reject_normalized("--expected-build-id does not match the signed install manifest"))
+                },
+                .None => {}
+            }
+            .Ok(.Some(verified))
+        }
+        (.Some(_), .None) => .Err(reject_normalized("--manifest requires --signature")),
+        (.None, .Some(_)) => .Err(reject_normalized("--signature requires --manifest")),
+        (.None, .None) => .Ok(.None),
+    }
+}
+
+fn run_install_local(
+    cli: InstallCli,
+    operation: str,
+    now_secs: u64,
+) -> Result<Done, Failed> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let manifest_opt = match verified_manifest_from_install(cli.clone(), now_secs) {
+        .Ok(v) => v,
+        .Err(mapped) => return .Err(install_fail(cli, operation, mapped)),
+    };
+    let .Some(package_path) = cli.package.clone() else {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--package is required for local installation")))
+    }
+    let .Some(generation_path) = cli.generation.clone() else {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--generation is required for local installation")))
+    }
+    let package_sha = match (cli.sha256.clone(), manifest_opt.clone()) {
+        (.Some(v), _) => v,
+        (.None, .Some(m)) => m.manual_digest.clone(),
+        (.None, .None) => return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--sha256 is required without a signed manifest"))),
+    };
+    let generation_sha = match (cli.generation_sha256.clone(), manifest_opt.clone()) {
+        (.Some(v), _) => v,
+        (.None, .Some(m)) => m.managed_digest.clone(),
+        (.None, .None) => return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--generation-sha256 is required without a signed manifest"))),
+    };
+    if !host.is_valid_sha256_any_case(package_sha.clone()) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid --sha256 value")))
+    }
+    if !host.is_valid_sha256_any_case(generation_sha.clone()) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid --generation-sha256 value")))
+    }
+    let expected_version: Option<str> = match (cli.expected_version.clone(), manifest_opt.clone(), cli.version.clone()) {
+        (.Some(v), _, _) => Option.Some(v),
+        (.None, .Some(m), _) => Option.Some(m.version.clone()),
+        (.None, .None, .Some(v)) => Option.Some(strip_v_prefix(v)),
+        (.None, .None, .None) => Option.None,
+    };
+    let expected_build: Option<str> = match (cli.expected_build_id.clone(), manifest_opt.clone()) {
+        (.Some(v), _) => Option.Some(v),
+        (.None, .Some(m)) => Option.Some(m.build_id.clone()),
+        (.None, .None) => Option.None,
+    };
+    match install_confirm(cli.yes) {
+        .Ok(()) => {}
+        .Err(mapped) => return .Err(install_fail(cli, operation, mapped)),
+    }
+    let host_cli = HostCli {
+        package: package_path,
+        sha256: package_sha,
+        generation: generation_path,
+        generation_sha256: generation_sha,
+        root: cli.root.clone(),
+        controller_root: cli.controller_root.clone(),
+        systemd_dir: cli.systemd_dir.clone(),
+        config_dir: cli.config_dir.clone(),
+        keep_list_dir: cli.keep_list_dir.clone(),
+        data_dir: cli.data_dir.clone(),
+        ready_url: cli.ready_url.clone(),
+        systemctl: cli.systemctl.clone(),
+        start: if cli.check { false } else { true },
+        convert_existing_zerodeck: cli.convert_existing_zerodeck || cli.force_reinstall,
+        expected_version,
+        expected_build_id: expected_build,
+        check: cli.check,
+        json: cli.json,
+        report_to_stderr: cli.report_to_stderr,
+    };
+    match run_host(host_cli.clone()) {
+        .Ok(outcome) => {
+            let report = Report.empty(if outcome.changed { .Success } else { .Noop })
+            report = report.with_stage("complete", .None)
+            report.version = .Some(outcome.version.clone())
+            report.build_id = .Some(outcome.build_id.clone())
+            report.generation = .Some(outcome.generation.clone())
+            report.warnings = outcome.warnings.clone()
+            let line = if cli.json {
+                json_host_outcome(outcome.clone())
+            } else {
+                "installed host transaction for ${outcome.generation} (changed=${outcome.changed})"
+            }
+            .Ok(Done {
+                report,
+                report_to_stderr: cli.report_to_stderr,
+                record_file: !cli.check && current_euid() != 0u32 && !cli.report_to_stderr,
+                operation: operation.clone(),
+                stdout_text: .Some(line),
+                quiet: cli.quiet,
+                exit_code: EXIT_OK,
+            })
+        }
+        .Err(mapped) => {
+            let report = Report.empty(.Failure)
+            report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+            report.version = host_cli.expected_version.clone()
+            report.build_id = host_cli.expected_build_id.clone()
+            if host.is_valid_sha256(host_cli.generation_sha256.clone()) {
+                report.generation = .Some(host_cli.generation_sha256.clone())
+            }
+            .Err(command_failure(
+                mapped,
+                report,
+                cli.report_to_stderr,
+                !cli.check && current_euid() != 0u32,
+                operation.clone(),
+            ))
+        }
+    }
+}
+
 fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let operation = if cli.pr is .Some(_) {
         "preview"
@@ -195,6 +397,13 @@ fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
     }
     if canonical_channel(cli.channel.clone()) is .None {
         return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid channel: ${cli.channel}".clone())))
+    }
+    let local = install_is_local(cli.clone())
+    if local && cli.pr is .Some(_) {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("preview installation is not supported with local archives")))
+    }
+    if local && cli.full {
+        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--full is not supported with local archives")))
     }
     if cli.pr is .Some(0u64) || (cli.pr is .Some(_) && cli.force_reinstall) {
         return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid preview request".clone())))
@@ -217,9 +426,13 @@ fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
             stage: "authorization".clone(),
             code: "AUTHORIZATION_FAILED".clone(),
             title: "Elevated installation did not complete.".clone(),
-            detail: "sudo elevation is unavailable in this offline block; rerun as root or pass --no-sudo".clone(),
+            detail: "sudo elevation is unavailable in this block; rerun as root or pass --no-sudo".clone(),
             next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.".clone(),
         }))
+    }
+
+    if local {
+        return run_install_local(cli, operation, host_fs.now_secs())
     }
 
     if !cli.yes {
@@ -229,13 +442,12 @@ fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
         return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("cancelled".clone())))
     }
 
-    // No network in this block: fail closed with a structured download-stage error.
     .Err(install_fail(cli.clone(), operation.clone(), MappedError {
-        stage: "download".clone(),
-        code: "DOWNLOAD_NETWORK".clone(),
-        title: "Could not download a signed file.".clone(),
-        detail: "network installation is disabled in this block; use `zerodeck-install host` with local verified archives".clone(),
-        next_step: "Provide local archives to `zerodeck-install host` or use a build with network support.".clone(),
+        stage: "plan".clone(),
+        code: "PLAN_REJECTED".clone(),
+        title: "Network installation is not supported by this build.".clone(),
+        detail: "local verified archives are required; pass --package, --sha256, --generation and --generation-sha256 (or --manifest and --signature) to `zerodeck-install install` or use `zerodeck-install host`".clone(),
+        next_step: "Download the signed release archives and run `zerodeck-install host --package ... --generation ...`; install.sh accepts the same local archives.".clone(),
     }))
 }
 
@@ -247,7 +459,8 @@ fn current_euid() -> u32 {
 }
 
 fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     match run_host(cli.clone()) {
         .Ok(outcome) => {
@@ -331,19 +544,190 @@ fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) 
     ))
 }
 
+fn manifest_identity_json(m: VerifiedManifest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(m.schema)
+    w.key("channel")
+    w.str(m.channel.clone())
+    w.key("sequence")
+    w.u64(m.sequence)
+    w.key("expires")
+    w.u64(m.expires)
+    w.key("version")
+    w.str(m.version.clone())
+    w.key("build_id")
+    w.str(m.build_id.clone())
+    w.key("tag")
+    w.str(m.tag.clone())
+    w.key("manual")
+    w.begin_object()
+    w.key("name")
+    w.str(m.manual_name.clone())
+    w.key("digest")
+    w.str(m.manual_digest.clone())
+    w.key("size")
+    w.u64(m.manual_size)
+    w.end_object()
+    w.key("managed")
+    w.begin_object()
+    w.key("name")
+    w.str(m.managed_name.clone())
+    w.key("digest")
+    w.str(m.managed_digest.clone())
+    w.key("size")
+    w.u64(m.managed_size)
+    w.end_object()
+    w.end_object()
+    ops_pretty_json(w.finish())
+}
+
+fn ops_pretty_json(compact: str) -> str {
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let text = match formatted {
+        .Ok(v) => v,
+        .Err(_) => compact.clone(),
+    }
+    "${text}\n"
+}
+
+fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let now = host_fs.now_secs()
+    match verify_manifest_files(
+        cli.manifest.clone(),
+        cli.signature.clone(),
+        cli.keys.clone(),
+        cli.channel.clone(),
+        now,
+        cli.min_sequence,
+    ) {
+        .Ok(m) => {
+            let text = if cli.json {
+                manifest_identity_json(m.clone())
+            } else {
+                "verified ${m.channel} install manifest for ${m.version} (${m.build_id}) sequence ${m.sequence}\n"
+            }
+            let report = Report.empty(.Success)
+            report = report.with_stage("complete", .None)
+            report.version = .Some(m.version.clone())
+            report.build_id = .Some(m.build_id.clone())
+            .Ok(Done {
+                report,
+                report_to_stderr: cli.report_to_stderr,
+                record_file: false,
+                operation: "verify".clone(),
+                stdout_text: .Some(text.trim_end().clone()),
+                quiet: false,
+                exit_code: EXIT_OK,
+            })
+        }
+        .Err(mapped) => {
+            let report = Report.empty(.Failure)
+            report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+            .Err(command_failure(mapped, report, cli.report_to_stderr, false, "verify".clone()))
+        }
+    }
+}
+
+fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let now = host_fs.now_secs()
+    match verify_manifest_files(
+        cli.manifest.clone(),
+        cli.signature.clone(),
+        cli.keys.clone(),
+        cli.channel.clone(),
+        now,
+        cli.min_sequence,
+    ) {
+        .Ok(m) => {
+            let computed = host.sat_add(m.manual_size, m.managed_size)
+            if cli.free_bytes < computed {
+                let mapped = reject_normalized("not enough free space: need ${computed} bytes, have ${cli.free_bytes}")
+                let report = Report.empty(.Failure)
+                report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+                return .Err(command_failure(mapped, report, cli.report_to_stderr, false, "plan".clone()))
+            }
+            let text = if cli.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("manifest")
+                w.begin_object()
+                w.key("channel")
+                w.str(m.channel.clone())
+                w.key("version")
+                w.str(m.version.clone())
+                w.key("build_id")
+                w.str(m.build_id.clone())
+                w.key("tag")
+                w.str(m.tag.clone())
+                w.end_object()
+                w.key("manual")
+                w.begin_object()
+                w.key("name")
+                w.str(m.manual_name.clone())
+                w.key("digest")
+                w.str(m.manual_digest.clone())
+                w.key("size")
+                w.u64(m.manual_size)
+                w.end_object()
+                w.key("managed")
+                w.begin_object()
+                w.key("name")
+                w.str(m.managed_name.clone())
+                w.key("digest")
+                w.str(m.managed_digest.clone())
+                w.key("size")
+                w.u64(m.managed_size)
+                w.end_object()
+                w.key("download_bytes")
+                w.u64(computed)
+                w.end_object()
+                ops_pretty_json(w.finish())
+            } else {
+                "plan: ${m.channel} ${m.version} -> ${m.tag} (${computed} bytes download)\nmanual: ${m.manual_name} (${m.manual_digest})\nmanaged: ${m.managed_name} (${m.managed_digest})\n"
+            }
+            let report = Report.empty(.Success)
+            report = report.with_stage("complete", .None)
+            report.version = .Some(m.version.clone())
+            report.build_id = .Some(m.build_id.clone())
+            .Ok(Done {
+                report,
+                report_to_stderr: cli.report_to_stderr,
+                record_file: false,
+                operation: "plan".clone(),
+                stdout_text: .Some(text.trim_end().clone()),
+                quiet: false,
+                exit_code: EXIT_OK,
+            })
+        }
+        .Err(mapped) => {
+            let report = Report.empty(.Failure)
+            report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+            .Err(command_failure(mapped, report, cli.report_to_stderr, false, "plan".clone()))
+        }
+    }
+}
+
 pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     match parsed {
         .Host(cli) => run_host_done(cli),
         .Install(cli) => run_install(cli),
-        .Verify(cli) => run_offline_unsupported("verify".clone(), cli.json, cli.report_to_stderr),
-        .Plan(cli) => run_offline_unsupported("plan".clone(), cli.json, cli.report_to_stderr),
+        .Verify(cli) => run_verify_compat(cli),
+        .Plan(cli) => run_plan_compat(cli),
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
+    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
     match parse(args) {
         .Err(err) => {
             match err.kind {
@@ -399,7 +783,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
             }
         }
     }
-}
+    }
+    }
 
 fn elapsed_ms_since(start_ns: i64) -> u64 needs { std.sys.Clock } {
     let now = std.time.wall_ns()

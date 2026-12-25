@@ -238,13 +238,17 @@ fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
 ///
 /// `total_timeout_ns == 0` disables the total deadline (used for streaming release archives
 /// where only the per-chunk idle timeout and size boundary apply).
-pub fn net_fetch_bounded(
+fn net_fetch_request_bounded_mode(
     url: str,
+    method: network_policy.HttpMethod,
+    headers: Vec<network_policy.HeaderPair>,
+    request_body: Vec<u8>,
     max_bytes: u64,
     idle_timeout_ms: u64,
     total_timeout_ns: u64,
     header_timeout_ms: u64,
     connect_timeout_ms: u64,
+    local_direct: bool,
 ) -> Result<Vec<u8>, OpError> needs {
     gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
@@ -259,7 +263,7 @@ pub fn net_fetch_bounded(
     let _ = validated
     let cfg = gateway_fetch.FetchConfig {
         policy,
-        max_request_body_bytes: 0u64,
+        max_request_body_bytes: request_body.len(),
         max_redirects: network_policy.DEFAULT_MAX_REDIRECTS,
         connect_timeout_ms,
         header_timeout_ms,
@@ -267,27 +271,28 @@ pub fn net_fetch_bounded(
         stream_chunk_bytes: 16_384u64,
         auth_token: "",
         enforce_auth: false,
+        local_direct,
     }
     let start_ns = std.sys.Clock.now()
     let deadline_ns = if total_timeout_ns > 0u64 { start_ns + total_timeout_ns } else { 0u64 }
     let upstream = match (try gateway_fetch.open_upstream_pinned(
         cfg,
-        .Get,
+        method,
         url.clone(),
-        Vec.new<network_policy.HeaderPair>(),
-        Vec.new<u8>(),
+        headers,
+        request_body.clone(),
     )) {
         .Ok(u) => u,
         .Err(err) => return .Err(net_map_fetch_error(err)),
     }
     let status = upstream.status
-    let headers = upstream.headers.clone()
+    let upstream_headers = upstream.headers.clone()
     let failed: Option<OpError> = .None
     if status < 200u16 || status >= 300u16 {
         failed = .Some(op_fail("network request returned HTTP status ${status}"))
     }
     if failed is .None {
-        match network_policy.find_header(headers.clone(), "content-length".clone()) {
+        match network_policy.find_header(upstream_headers, "content-length".clone()) {
             .Some(raw_len) => {
                 let parsed_len: Result<u64, str> = try {
                     .Ok(std.num.parse_u64(raw_len.trim().clone())?)
@@ -337,6 +342,83 @@ pub fn net_fetch_bounded(
             .Ok(body.into_vec())
         }
     }
+}
+
+pub fn net_fetch_request_bounded(
+    url: str,
+    method: network_policy.HttpMethod,
+    headers: Vec<network_policy.HeaderPair>,
+    request_body: Vec<u8>,
+    max_bytes: u64,
+    idle_timeout_ms: u64,
+    total_timeout_ns: u64,
+    header_timeout_ms: u64,
+    connect_timeout_ms: u64,
+) -> Result<Vec<u8>, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+} {
+    net_fetch_request_bounded_mode(
+        url,
+        method,
+        headers,
+        request_body,
+        max_bytes,
+        idle_timeout_ms,
+        total_timeout_ns,
+        header_timeout_ms,
+        connect_timeout_ms,
+        false,
+    )
+}
+
+pub fn net_fetch_loopback_auth_request(
+    url: str,
+    method: network_policy.HttpMethod,
+    headers: Vec<network_policy.HeaderPair>,
+    request_body: Vec<u8>,
+    max_bytes: u64,
+    idle_timeout_ms: u64,
+    total_timeout_ns: u64,
+    header_timeout_ms: u64,
+    connect_timeout_ms: u64,
+) -> Result<Vec<u8>, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+} {
+    net_fetch_request_bounded_mode(
+        url,
+        method,
+        headers,
+        request_body,
+        max_bytes,
+        idle_timeout_ms,
+        total_timeout_ns,
+        header_timeout_ms,
+        connect_timeout_ms,
+        true,
+    )
+}
+
+pub fn net_fetch_bounded(
+    url: str,
+    max_bytes: u64,
+    idle_timeout_ms: u64,
+    total_timeout_ns: u64,
+    header_timeout_ms: u64,
+    connect_timeout_ms: u64,
+) -> Result<Vec<u8>, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+} {
+    net_fetch_request_bounded(
+        url,
+        .Get,
+        Vec.new<network_policy.HeaderPair>(),
+        Vec.new<u8>(),
+        max_bytes,
+        idle_timeout_ms,
+        total_timeout_ns,
+        header_timeout_ms,
+        connect_timeout_ms,
+    )
 }
 
 /// Trusted public keys pinned in `trusted-root.json` / `preview-root.json`.

@@ -160,7 +160,7 @@ fn dt_status_of(report: DoctorReport, name: str) -> Option<Check> {
 }
 
 test "doctor healthy installation has no failures and reports every check" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -205,7 +205,7 @@ test "doctor healthy installation has no failures and reports every check" {
 }
 
 test "doctor detects a tampered generation digest" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -231,7 +231,7 @@ test "doctor detects a tampered generation digest" {
 }
 
 test "doctor detects a non-executable generation binary permission" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -255,7 +255,7 @@ test "doctor detects a non-executable generation binary permission" {
 }
 
 test "doctor flags a missing active generation reference and absent marker" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -292,7 +292,7 @@ test "doctor flags a missing active generation reference and absent marker" {
 }
 
 test "doctor CLI exit codes: healthy 0, failures 1, json flag" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {

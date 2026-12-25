@@ -2,6 +2,12 @@
 /// uninstall, rollback, switch, update and upgrade.
 namespace controller
 
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
 fn ot_sha(fill: str) -> state.GenerationId {
     let text = std.text.repeat(fill.clone(), 64u64)
     let .Some(id) = state.parse_generation_id(text) else {
@@ -49,6 +55,115 @@ fn ot_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } {
     let path = host.path_join(dir.clone(), name)
     ot_write(path.clone(), "#!/bin/sh\n${body}", 0o755u32)
     path
+}
+
+fn ot_http_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let done = false
+    let loops = 0u64
+    while loops < 64u64 && !done {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 1024u64)) {
+            .Ok(0u64) => break,
+            .Err(_) => break,
+            .Ok(_) => {
+                out.push_bytes(scratch.view_of())
+                let view = out.view_of()
+                if view.len >= 4u64 {
+                    let i = 3u64
+                    while i < view.len {
+                        if view[i - 3u64] == 13u8 && view[i - 2u64] == 10u8
+                            && view[i - 1u64] == 13u8 && view[i] == 10u8
+                        {
+                            done = true
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+        loops = loops + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ot_http_respond(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    resp.push_str(body)
+    let _ = try { std.sys.Net.send(fd, resp.view_of())?; () } catch { _ => () };
+}
+
+fn ot_serve_reset(listener: std.os.Fd, token: str, reset_body: str, token_body_override: Option<str>, expected: u64) needs { std.sys.Net } {
+    let served = 0u64
+    while served < expected {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = ot_http_read(conn)
+                let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
+                if std.text.contains(first.clone(), " /auth/token ") {
+                    let body = match token_body_override.clone() { .Some(v) => v, .None => token.clone() }
+                    ot_http_respond(conn, "200 OK".clone(), body)
+                } else if std.text.contains(first.clone(), "POST /cef/reset ") {
+                    let header = "X-Decky-Auth: ${token}"
+                    if std.text.contains(req.clone(), header) {
+                        ot_http_respond(conn, "200 OK".clone(), reset_body)
+                    } else {
+                        ot_http_respond(conn, "200 OK".clone(), "{\"reset\":false}".clone())
+                    }
+                } else {
+                    ot_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+        served = served + 1u64
+    }
+}
+
+fn ot_serve_readyz(
+    listener: std.os.Fd,
+    token: str,
+    version: str,
+    build_id: str,
+    invocation: str,
+    total_connections: u64,
+) needs { std.sys.Net } {
+    let served = 0u64
+    while served < total_connections {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = ot_http_read(conn)
+                let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
+                if std.text.contains(first.clone(), " /auth/token ") {
+                    ot_http_respond(conn, "200 OK".clone(), token.clone())
+                } else if std.text.contains(first.clone(), " /readyz ") {
+                    if std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
+                        let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
+                        ot_http_respond(conn, "200 OK".clone(), body)
+                    } else {
+                        ot_http_respond(conn, "403 Forbidden".clone(), "forbidden".clone())
+                    }
+                } else {
+                    ot_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+        served = served + 1u64
+    }
+}
+
+fn ot_stateful_systemctl(dir: str) -> str needs { std.sys.Fs } {
+    let log = host.path_join(dir.clone(), "systemctl.log")
+    let state_file = host.path_join(dir.clone(), "svc_state")
+    ot_write(state_file.clone(), "0\n", 0o644u32)
+    let body = "printf \'%s\\n\' \"$*\" >> \'${log}\'\nstate=\'${state_file}\'\ncase \"$1\" in\n  start) printf \'1\\n\' > \"$$state\"; exit 0 ;;\n  stop) printf \'0\\n\' > \"$$state\"; exit 0 ;;\n  is-active) if [ \"$(cat \"$$state\")\" = 1 ]; then exit 0; else exit 3; fi ;;\n  show)\n    active=\"$(cat \"$$state\")\"\n    case \"$2\" in\n      --property=MainPID) if [ \"$$active\" = 1 ]; then echo 4242; else echo 0; fi ;;\n      --property=InvocationID) if [ \"$$active\" = 1 ]; then echo inv-new; else echo inv-old; fi ;;\n      *) echo 0 ;;\n    esac\n    exit 0 ;;\n  *) exit 0 ;;\nesac\n"
+    ot_script(dir, "systemctl".clone(), body)
 }
 
 fn ot_generation(root: str, id: state.GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
@@ -115,7 +230,7 @@ fn ot_json_str(value: std.json.Value, key: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 test "qam defaults to auto, writes private state, reports runtime and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -181,7 +296,7 @@ test "qam defaults to auto, writes private state, reports runtime and is idempot
 }
 
 test "qam rejects malformed runtime snapshots and invalid actions" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -202,62 +317,118 @@ test "qam rejects malformed runtime snapshots and invalid actions" {
 // reset-cef
 // ---------------------------------------------------------------------------
 
-fn ot_fake_curl(dir: str, response: str, token: str) -> str needs { std.sys.Fs } {
-    let log = host.path_join(dir.clone(), "curl.log")
-    let body = "printf '%s\\n' \"$*\" >> '${log}'\ncase \"$*\" in\n *auth/token*) printf '%s' '${token}' ;;\n *cef/reset*) printf '%s' '${response}' ;;\n *) printf '' ;;\nesac\nexit 0\n"
-    ot_script(dir, "curl".clone(), body)
-}
-
-test "reset-cef uses the loopback token and reset endpoint with json and text output" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-    } {
+test "reset-cef uses the in-process loopback client without curl on PATH" {
+    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-reset")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
-        ot_mkdir(bin.clone())
-        let curl = ot_fake_curl(bin.clone(), "{\"reset\":true}", "tok-123")
-        let env_map = std.sys.EnvMap.from([("PATH", bin.clone())])?
-        provide { std.sys.Env.Fixed(move env_map) } {
-        let ok = op_reset_cef(false, false)
-        assert ok.exit_code == 0u8
+        let base = std.r#test.TempDir.path(td).clone()
+        let empty_bin = host.path_join(base.clone(), "empty-bin")
+        ot_mkdir(empty_bin.clone())
+
+        let (l1, p1) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l1)
+        let env1 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
+        ])?
+        let ok: OpOutcome = provide { std.sys.Env.Fixed(move env1) } {
+            scope {
+                let srv = fork { ot_serve_reset(l1, "tok-123".clone(), "{\"reset\":true}".clone(), .None, 2u64) }
+                let out = op_reset_cef(false, false)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
+        if ok.exit_code != 0u8 {
+            std.test.fail_msg("reset debug: ${ok.exit_code} stderr=${ok.stderr} stdout=${ok.stdout}")
+            return
+        }
         assert ok.stdout == "CEF safe mode reset: true\n"
-        let log = std.sys.Fs.read_text(host.path_join(bin.clone(), "curl.log"))?
-        assert std.text.contains(log.clone(), "/auth/token")
-        assert std.text.contains(log.clone(), "X-Decky-Auth: tok-123")
-        assert std.text.contains(log.clone(), "/cef/reset")
-        assert std.text.contains(log.clone(), "POST")
 
-        let fetched = std.sys.Fs.read_text(host.path_join(bin.clone(), "curl.log"))?
-        assert fetched == log
+        let (l2, p2) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l2)
+        let env2 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p2}".clone()),
+        ])?
+        let js: OpOutcome = provide { std.sys.Env.Fixed(move env2) } {
+            scope {
+                let srv = fork { ot_serve_reset(l2, "tok-123".clone(), "{\"reset\":true}".clone(), .None, 2u64) }
+                let out = op_reset_cef(false, true)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
+        assert js.exit_code == 0u8
+        assert js.stdout == "{\"reset\":true}\n"
 
-        let json = op_reset_cef(false, true)
-        assert json.exit_code == 0u8
-        assert json.stdout == "{\"reset\":true}\n"
-
-        let quiet = op_reset_cef(true, false)
+        let (l3, p3) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l3)
+        let env3 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p3}".clone()),
+        ])?
+        let quiet: OpOutcome = provide { std.sys.Env.Fixed(move env3) } {
+            scope {
+                let srv = fork { ot_serve_reset(l3, "tok-123".clone(), "{\"reset\":true}".clone(), .None, 2u64) }
+                let out = op_reset_cef(true, false)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
         assert quiet.exit_code == 0u8
         assert quiet.stdout == ""
 
-        let cli = run_cli(["--json".clone(), "reset-cef".clone()])
+        let (l4, p4) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l4)
+        let env4 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p4}".clone()),
+        ])?
+        let cli: OpOutcome = provide { std.sys.Env.Fixed(move env4) } {
+            scope {
+                let srv = fork { ot_serve_reset(l4, "tok-123".clone(), "{\"reset\":true}".clone(), .None, 2u64) }
+                let out = run_cli(["--json".clone(), "reset-cef".clone()])
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
         assert cli.exit_code == 0u8
         assert cli.stdout == "{\"reset\":true}\n"
-        let cli_plain = run_cli(["reset-cef".clone()])
-        assert cli_plain.exit_code == 0u8
-        assert std.text.contains(cli_plain.stdout.clone(), "CEF safe mode reset: true")
 
-        // Denied reset and empty token fail closed.
-        let _ = ot_fake_curl(bin.clone(), "{\"reset\":false}", "tok-123")
-        let denied = op_reset_cef(false, false)
+        let (l5, p5) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l5)
+        let env5 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p5}".clone()),
+        ])?
+        let denied: OpOutcome = provide { std.sys.Env.Fixed(move env5) } {
+            scope {
+                let srv = fork { ot_serve_reset(l5, "tok-123".clone(), "{\"reset\":false}".clone(), .None, 2u64) }
+                let out = op_reset_cef(false, false)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
         assert denied.exit_code == 1u8
         assert std.text.contains(denied.stderr.clone(), "not accepted")
-        let _ = ot_fake_curl(bin.clone(), "{\"reset\":true}", "")
-        let no_token = op_reset_cef(false, false)
+
+        let (l6, p6) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l6)
+        let env6 = std.sys.EnvMap.from([
+            ("PATH".clone(), empty_bin.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p6}".clone()),
+        ])?
+        let no_token: OpOutcome = provide { std.sys.Env.Fixed(move env6) } {
+            scope {
+                let srv = fork { ot_serve_reset(l6, "tok-123".clone(), "{\"reset\":true}".clone(), .Some("".clone()), 1u64) }
+                let out = op_reset_cef(false, false)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
         assert no_token.exit_code == 1u8
         assert std.text.contains(no_token.stderr.clone(), "did not return a token")
-        let _ = curl
-        }
     }
 }
 
@@ -288,8 +459,8 @@ fn ot_repair_fixture(base: str, exit_code: u8) -> (str, str, str) needs { std.sy
     (controller, config, root)
 }
 
-test "repair forwards installer args, metadata endpoints and exit code" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
+test "repair uses local signed archives through the host transaction and rejects network mode" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -298,12 +469,36 @@ test "repair forwards installer args, metadata endpoints and exit code" {
         let base = std.r#test.TempDir.path(td).clone()
         let (controller, config, root) = ot_repair_fixture(base.clone(), 0u8)
         let env_map = std.sys.EnvMap.from([("ZERODECK_CONFIG_DIR", config.clone())])?
+        let sha_a = std.text.repeat("a".clone(), 64u64)
+        let sha_b = std.text.repeat("b".clone(), 64u64)
+        let systemd = host.path_join(base.clone(), "systemd")
+        let keep = host.path_join(base.clone(), "keep")
+        let homebrew = host.path_join(base.clone(), "homebrew")
+        let systemctl = host.path_join(base.clone(), "systemctl")
         provide { std.sys.Env.Fixed(move env_map) } {
         let args = Vec.new<str>()
         args.push("--root")
         args.push(root.clone())
         args.push("--controller")
         args.push(controller.clone())
+        args.push("--systemd-dir")
+        args.push(systemd.clone())
+        args.push("--homebrew")
+        args.push(homebrew.clone())
+        args.push("--keep-list")
+        args.push(keep.clone())
+        args.push("--systemctl")
+        args.push(systemctl.clone())
+        args.push("--ready-url")
+        args.push("http://127.0.0.1:1337".clone())
+        args.push("--archive")
+        args.push("/tmp/manual.tar.gz".clone())
+        args.push("--sha256")
+        args.push(sha_a.clone())
+        args.push("--generation-archive")
+        args.push("/tmp/managed.tar.gz".clone())
+        args.push("--generation-sha256")
+        args.push(sha_b.clone())
         args.push("--no-color")
         args.push("--check")
         args.push("--yes")
@@ -313,36 +508,58 @@ test "repair forwards installer args, metadata endpoints and exit code" {
         assert out.stdout == "installed"
         assert out.stderr == ""
         let log = std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))?
-        assert std.text.contains(log.clone(), "install\n--force-reinstall\n")
+        assert std.text.contains(log.clone(), "host\n--package\n/tmp/manual.tar.gz\n--sha256\n${sha_a}\n")
+        assert std.text.contains(log.clone(), "--generation\n/tmp/managed.tar.gz\n--generation-sha256\n${sha_b}\n")
         assert std.text.contains(log.clone(), "--root\n${root}\n")
-        assert std.text.contains(log.clone(), "--keys\n${config}/trusted-root.json\n")
+        assert std.text.contains(log.clone(), "--systemd-dir\n${systemd}\n")
         assert std.text.contains(log.clone(), "--config-dir\n${config}\n")
+        assert std.text.contains(log.clone(), "--keep-list-dir\n${keep}\n")
+        assert std.text.contains(log.clone(), "--data-dir\n${homebrew}\n")
+        assert std.text.contains(log.clone(), "--ready-url\nhttp://127.0.0.1:1337\n")
         assert std.text.contains(log.clone(), "--check\n")
-        assert std.text.contains(log.clone(), "--yes\n")
-        assert std.text.contains(log.clone(), "--metadata-url\nhttps://example.test/channels\n")
-        assert std.text.contains(log.clone(), "--targets-url\nhttps://example.test/releases\n")
         assert std.sys.Fs.read_text(host.path_join(base.clone(), "installer.env"))? == "1"
 
-        // Real reinstall without --yes fails closed before invoking the installer.
+        // Missing local archives is an explicit unsupported-mode rejection.
         let _ = ot_write(host.path_join(base.clone(), "installer.log"), "", 0o644u32)
-        let refused = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "repair".clone()])
+        let unsupported = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "--yes".clone(), "repair".clone()])
+        assert unsupported.exit_code == 1u8
+        assert std.text.contains(unsupported.stderr.clone(), "requires local signed archives")
+        assert std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))? == ""
+
+        // Real local reinstall without --yes fails closed before invoking the installer.
+        let refused = run_cli([
+            "--root".clone(), root.clone(), "--controller".clone(), controller.clone(),
+            "--archive".clone(), "/tmp/manual.tar.gz".clone(), "--sha256".clone(), sha_a.clone(),
+            "--generation-archive".clone(), "/tmp/managed.tar.gz".clone(), "--generation-sha256".clone(), sha_b.clone(),
+            "repair".clone(),
+        ])
         assert refused.exit_code == 1u8
         assert std.text.contains(refused.stderr.clone(), "--yes")
         assert std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))? == ""
 
-        // Installer nonzero code propagates verbatim; --json emits one object.
+        // Non-check host invocation carries --start and conversion; exit code propagates.
         let _ = ot_repair_fixture(base.clone(), 9u8)
-        let failed = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "--yes".clone(), "repair".clone()])
+        let failed = run_cli([
+            "--root".clone(), root.clone(), "--controller".clone(), controller.clone(),
+            "--archive".clone(), "/tmp/manual.tar.gz".clone(), "--sha256".clone(), sha_a.clone(),
+            "--generation-archive".clone(), "/tmp/managed.tar.gz".clone(), "--generation-sha256".clone(), sha_b.clone(),
+            "--yes".clone(), "repair".clone(),
+        ])
         assert failed.exit_code == 9u8
+        let log_failed = std.sys.Fs.read_text(host.path_join(base.clone(), "installer.log"))?
+        assert std.text.contains(log_failed.clone(), "--start\n")
+        assert std.text.contains(log_failed.clone(), "--convert-existing-zerodeck\n")
+
         let _ = ot_repair_fixture(base.clone(), 0u8)
         let json_args = Vec.new<str>()
-        json_args.push("--root")
-        json_args.push(root.clone())
-        json_args.push("--controller")
-        json_args.push(controller.clone())
-        json_args.push("repair")
-        json_args.push("--check")
-        json_args.push("--json")
+        for a in [
+            "--root", root.clone(), "--controller", controller.clone(),
+            "--archive", "/tmp/manual.tar.gz", "--sha256", sha_a.clone(),
+            "--generation-archive", "/tmp/managed.tar.gz", "--generation-sha256", sha_b.clone(),
+            "repair", "--check", "--json",
+        ] {
+            json_args.push(a.clone())
+        }
         let js = run_cli(json_args.view_of())
         assert js.exit_code == 0u8
         assert std.text.contains(js.stdout.clone(), "\"ok\": true")
@@ -351,7 +568,12 @@ test "repair forwards installer args, metadata endpoints and exit code" {
         // Missing installer fails before any mutation.
         let rm_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(host.path_join(host.path_join(base.clone(), "bin"), "zerodeck-install"))?) } catch { e => .Err(e) }
         assert rm_res is .Ok(())
-        let missing = run_cli(["--root".clone(), root.clone(), "--controller".clone(), controller.clone(), "--check".clone(), "repair".clone()])
+        let missing = run_cli([
+            "--root".clone(), root.clone(), "--controller".clone(), controller.clone(),
+            "--archive".clone(), "/tmp/manual.tar.gz".clone(), "--sha256".clone(), sha_a.clone(),
+            "--generation-archive".clone(), "/tmp/managed.tar.gz".clone(), "--generation-sha256".clone(), sha_b.clone(),
+            "--check".clone(), "repair".clone(),
+        ])
         assert missing.exit_code == 1u8
         assert std.text.contains(missing.stderr.clone(), "repair requires the pinned installer")
         }
@@ -363,7 +585,7 @@ test "repair forwards installer args, metadata endpoints and exit code" {
 // ---------------------------------------------------------------------------
 
 test "logs redacts credentials and CDP endpoints while forwarding unit arguments" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -441,7 +663,7 @@ fn ot_inactive_systemctl(dir: str) -> str needs { std.sys.Fs } {
 }
 
 test "backup creates a private verified gzip tar archive and refuses overwrite" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -492,7 +714,7 @@ test "backup creates a private verified gzip tar archive and refuses overwrite" 
 }
 
 test "backup fails without partial output on symlink or special entries" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -521,7 +743,7 @@ test "backup fails without partial output on symlink or special entries" {
 }
 
 test "restore roundtrips backup, is idempotent, and fails closed on wrong digest or active service" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -650,7 +872,7 @@ fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> 
 }
 
 test "uninstall removes managed artifacts, retains root, preserves data and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -721,7 +943,7 @@ test "uninstall removes managed artifacts, retains root, preserves data and is i
 }
 
 test "uninstall requires --yes, refuses pending activation and active apply, and mutates nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -820,7 +1042,7 @@ fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
 }
 
 test "rollback swaps confirmed and retained generations and records last committed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -886,7 +1108,7 @@ test "rollback swaps confirmed and retained generations and records last committ
 }
 
 test "rollback refuses missing target, active preview and quarantined target without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -944,7 +1166,7 @@ test "rollback refuses missing target, active preview and quarantined target wit
 }
 
 test "switch channel is idempotent and uses persisted catalog authorization offline" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -993,7 +1215,7 @@ test "switch channel is idempotent and uses persisted catalog authorization offl
 }
 
 test "switch exact version, preview no-op and invalid targets" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1091,7 +1313,7 @@ fn ot_inactive_systemctl_bin(base: str) -> str needs { std.sys.Fs } {
 }
 
 test "update offline check reports available/unavailable/pinned/error with exit codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1137,7 +1359,8 @@ test "update offline check reports available/unavailable/pinned/error with exit 
 }
 
 test "update apply returns StartRequired 75 when stopped and activates with --start" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        std.tasks.PoolTasks,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1146,9 +1369,14 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
         let base = std.r#test.TempDir.path(td).clone()
         let f = ot_update_fixture(base.clone())
         ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
-        let systemctl = ot_inactive_systemctl_bin(base.clone())
-        let env_map = std.sys.EnvMap.from([("ZERODECK_SYSTEMCTL", systemctl.clone())])?
-        provide { std.sys.Env.Fixed(move env_map) } {
+        let systemctl = ot_stateful_systemctl(base.clone())
+        let (listener, port) = nt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_SYSTEMCTL".clone(), systemctl.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${port}".clone()),
+        ])?
+        let applied: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             let cli_need_start = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--apply".clone(), "--json".clone()])
             assert cli_need_start.exit_code == 75u8
             assert std.text.contains(cli_need_start.stderr.clone(), "staged")
@@ -1156,42 +1384,58 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
             assert need_start.exit_code == 75u8
             assert std.text.contains(need_start.stderr.clone(), "staged")
             assert read_current(f.root.clone()) == .Some(f.a.clone())
-
-            let applied = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
-            assert applied.exit_code == 0u8
-            assert std.text.contains(applied.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
-            assert std.text.contains(applied.stdout.clone(), "\"changed\": true")
-            assert read_current(f.root.clone()) == .Some(f.b.clone())
-            let st = match read_state(f.root.clone()) {
-                .Ok(.Some(s)) => s,
-                .Ok(.None) => {
-                    assert false
-                    return
-                }
-                .Err(_) => {
-                    assert false
-                    return
-                }
+            let out: OpOutcome = scope {
+                let srv = fork { ot_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "new".clone(), "inv-new".clone(), 2u64) }
+                let o = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                o
             }
-            assert st.confirmed == .Some(state.ConfirmedGeneration {
-                generation: f.b.clone(),
-                selection: .Follow { channel: .Stable },
-                data_schema: 1u32,
-            })
-            assert st.rollback_target == .Some(f.a.clone())
-
-            let again = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
-            assert again.exit_code == 0u8
-            assert std.text.contains(again.stdout.clone(), "\"changed\": false")
-            let cli_again = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--apply".clone(), "--start".clone(), "--json".clone()])
-            assert cli_again.exit_code == 0u8
-            assert std.text.contains(cli_again.stdout.clone(), "\"changed\": false")
+            out
         }
+        if applied.exit_code != 0u8 {
+            std.test.fail_msg("apply debug: ${applied.exit_code} stderr=${applied.stderr} stdout=${applied.stdout}")
+            return
+        }
+        assert std.text.contains(applied.stdout.clone(), "\"active\": \"${f.b.as_str()}\"")
+        assert std.text.contains(applied.stdout.clone(), "\"changed\": true")
+        assert read_current(f.root.clone()) == .Some(f.b.clone())
+        let st = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => {
+                assert false
+                return
+            }
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert st.confirmed == .Some(state.ConfirmedGeneration {
+            generation: f.b.clone(),
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        })
+        assert st.rollback_target == .Some(f.a.clone())
+        let marker = match read_last_committed(f.root.clone()) {
+            .Ok(.Some(m)) => m,
+            .Ok(.None) => "".clone(),
+            .Err(_) => "".clone(),
+        }
+        assert st.last_committed_transaction is .Some(_)
+        assert marker.len() == 36u64
+
+        let again = op_update(f.root.clone(), .None, false, false, false, true, false, true, true)
+        assert again.exit_code == 0u8
+        assert std.text.contains(again.stdout.clone(), "\"changed\": false")
+        let cli_again = run_cli(["--root".clone(), f.root.clone(), "update".clone(), "--apply".clone(), "--start".clone(), "--json".clone()])
+        assert cli_again.exit_code == 0u8
+        assert std.text.contains(cli_again.stdout.clone(), "\"changed\": false")
     }
 }
 
 test "upgrade requires --start when stopped and refuses pinned selections" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
+        std.tasks.PoolTasks,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1200,13 +1444,23 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
         let base = std.r#test.TempDir.path(td).clone()
         let f = ot_update_fixture(base.clone())
         ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
-        let systemctl = ot_inactive_systemctl_bin(base.clone())
-        let env_map = std.sys.EnvMap.from([("ZERODECK_SYSTEMCTL", systemctl.clone())])?
+        let systemctl = ot_stateful_systemctl(base.clone())
+        let (listener, port) = nt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_SYSTEMCTL".clone(), systemctl.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${port}".clone()),
+        ])?
         provide { std.sys.Env.Fixed(move env_map) } {
             let need_start = op_upgrade(f.root.clone(), false, .None, false)
             assert need_start.exit_code == 75u8
             assert read_current(f.root.clone()) == .Some(f.a.clone())
-            let started = op_upgrade(f.root.clone(), true, .None, true)
+            let started: OpOutcome = scope {
+                let srv = fork { ot_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "new".clone(), "inv-new".clone(), 2u64) }
+                let o = op_upgrade(f.root.clone(), true, .None, true)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                o
+            }
             assert started.exit_code == 0u8
             assert read_current(f.root.clone()) == .Some(f.b.clone())
             assert std.text.contains(started.stdout.clone(), "\"changed\": true")
@@ -1225,8 +1479,82 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
     }
 }
 
+test "activation rolls back current and state when readiness reports the wrong build" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        std.tasks.PoolTasks,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-activation-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_switch_fixture(base.clone())
+        let systemctl = ot_stateful_systemctl(base.clone())
+        let (listener, port) = nt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_SYSTEMCTL".clone(), systemctl.clone()),
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${port}".clone()),
+        ])?
+        let outcome: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let srv = fork { ot_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "wrong-build".clone(), "inv-new".clone(), 2u64) }
+                let out = op_switch(f.root.clone(), "v0.1.7".clone(), true, false, true)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                out
+            }
+        }
+        assert outcome.exit_code == 1u8
+        assert std.text.contains(outcome.stderr.clone(), "readiness")
+        assert read_current(f.root.clone()) == .Some(f.a.clone())
+        let after = match read_state(f.root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => state.empty(),
+            .Err(_) => state.empty(),
+        }
+        assert after.confirmed == .Some(state.ConfirmedGeneration {
+            generation: f.a.clone(),
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        })
+        let log = std.sys.Fs.read_text(host.path_join(base.clone(), "systemctl.log"))?
+        assert std.text.contains(log.clone(), "start --no-block zerodeck.service")
+        assert std.text.contains(log.clone(), "stop zerodeck.service")
+    }
+}
+
+test "transaction ids are random v4 UUIDs and fail closed when RNG is unavailable" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test } {
+        let first = match ops_new_uuid() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let second = match ops_new_uuid() {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert first != second
+        let text = first.text()
+        assert text.len() == 36u64
+        assert text.byte(14u64) == 52u8
+        assert text.byte(19u64) == 56u8 || text.byte(19u64) == 57u8 || text.byte(19u64) == 97u8 || text.byte(19u64) == 98u8
+    }
+    provide { FailRandom, std.sys.Clock.Test } {
+        match ops_new_uuid() {
+            .Err(err) => assert std.text.contains(err.message.clone(), "random"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
 test "update apply without a verified catalog fails without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1237,5 +1565,35 @@ test "update apply without a verified catalog fails without mutation" {
         assert res.exit_code == 1u8
         assert std.text.contains(res.stderr.clone(), "no verified release")
         assert read_current(f.root.clone()) == .Some(f.a.clone())
+    }
+}
+
+test "admin plan authorize and cancel operate on the single plan slot" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-admin-plan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let f = ot_switch_fixture(base.clone())
+        ot_write_catalog(f.root.clone(), "stable", "0.1.7", f.b.clone(), "new")
+        let planned = run_cli(["--root".clone(), f.root.clone(), "admin".clone(), "plan".clone(), "switch".clone(), "stable".clone(), "--json".clone()])
+        assert planned.exit_code == 0u8
+        let plan_path = host.path_join(host.path_join(f.root.clone(), "state"), "admin-plan.json")
+        let plan_json = ot_read_json(f.root.clone(), "state/admin-plan.json".clone())
+        let plan_id = ot_json_str(plan_json, "id".clone()) ?? ""
+        assert plan_id.len() == 36u64
+        assert std.text.contains(planned.stdout.clone(), "\"loaded\": false") || std.text.contains(planned.stdout.clone(), "\"consumed\": false")
+        let authorized = run_cli(["--root".clone(), f.root.clone(), "admin".clone(), "authorize".clone(), "--plan".clone(), plan_id.clone(), "--yes".clone(), "--json".clone()])
+        assert authorized.exit_code == 0u8
+        let after_auth = ot_read_json(f.root.clone(), "state/admin-plan.json".clone())
+        assert after_auth.get_view("authorized_at") is .Some(_)
+        let verified = run_cli(["--root".clone(), f.root.clone(), "admin".clone(), "verify".clone(), "--plan".clone(), plan_id.clone(), "--require-authorization".clone()])
+        assert verified.exit_code == 0u8
+        let cancelled = run_cli(["--root".clone(), f.root.clone(), "admin".clone(), "cancel".clone(), "--plan".clone(), plan_id.clone(), "--json".clone()])
+        assert cancelled.exit_code == 0u8
+        assert std.text.contains(cancelled.stdout.clone(), "\"cancelled\": true")
+        assert !std.sys.Fs.exists(plan_path)?
     }
 }

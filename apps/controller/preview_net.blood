@@ -459,7 +459,7 @@ fn net_verify_preview_archive_download(
     digest: str,
     timeout_ns: u64,
 ) -> Result<net_downloaded_path, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, tls_native.TlsClient
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tls_native.TlsClient
 } {
     match net_download_verified(root, url, size, digest, timeout_ns) {
         .Ok(d) => .Ok(net_downloaded_path { path: d.path }),
@@ -477,7 +477,7 @@ fn net_download_and_extract_preview(
     descriptor: NetPreviewDescriptor,
     timeout_ns: u64,
 ) -> Result<state.GenerationId, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, tls_native.TlsClient
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tls_native.TlsClient
 } {
     let downloaded = match net_download_verified(root.clone(), url, descriptor.size, descriptor.digest.clone(), timeout_ns) {
         .Ok(d) => d,
@@ -503,8 +503,8 @@ fn net_download_and_extract_preview(
 
 /// Fetches and verifies a signed preview index, descriptor and archive, then enters the preview
 /// while retaining the pre-preview anchor for offline `switch back`.
-pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, start: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let result: Result<str, OpError> = {
@@ -746,6 +746,7 @@ pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool) -> O
             false,
             "entered preview PR #${pr} (${descriptor.version} ${descriptor.build_id})".clone(),
             json,
+            start,
         ) {
             .Ok(text) => .Ok(text),
             .Err(err) => .Err(err),

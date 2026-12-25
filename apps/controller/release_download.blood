@@ -95,7 +95,7 @@ pub fn net_download_verified(
     expected_digest: str,
     total_timeout_ns: u64,
 ) -> Result<NetDownloaded, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, tls_native.TlsClient
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tls_native.TlsClient
 } {
     if !net_valid_sha256(expected_digest.clone()) {
         return .Err(op_fail("authorized release digest is invalid"))
@@ -162,7 +162,7 @@ pub fn net_download_verified(
     if status < 200u16 || status >= 300u16 {
         failed = .Some(op_fail("release download returned HTTP status ${status}"))
     }
-    let tx = match ops_new_uuid(41u64) {
+    let tx = match ops_new_uuid() {
         .Ok(id) => id.text(),
         .Err(err) => {
             upstream.close()
@@ -270,7 +270,7 @@ pub fn net_extract_release_archive(
     digest: str,
     expected_version: str,
     expected_build_id: str,
-) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let generation = match ops_parse_generation_id(digest.clone()) {
         .Some(id) => id,
         .None => return .Err(op_fail("authorized release digest is invalid")),
@@ -284,7 +284,7 @@ pub fn net_extract_release_archive(
     if doc_dir_exists(final_dir.clone()) {
         return .Ok(())
     }
-    let tx = match ops_new_uuid(43u64) {
+    let tx = match ops_new_uuid() {
         .Ok(id) => id.text(),
         .Err(err) => return .Err(err),
     }

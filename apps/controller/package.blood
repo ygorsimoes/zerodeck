@@ -29,5 +29,7 @@ Package {
         Dep { name: "trust", caps: [] }
         Dep { name: "trust_crypto", caps: [] }
         Dep { name: "terminal", caps: [] }
+        Dep { name: "admin", caps: [] }
+        Dep { name: "processes", caps: [], allow_ffi: true }
     ]
 }

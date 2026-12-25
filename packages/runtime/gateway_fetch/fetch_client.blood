@@ -39,6 +39,9 @@ pub struct FetchConfig {
     /// Optional CA PEM file for `https://` verification (empty uses system default CA store).
     /// There is no option to disable certificate or hostname verification.
     pub tls_ca_file: str = "",
+    /// Loopback-only authenticated probe mode: keep the caller's exact headers instead of the
+    /// `/fetch` proxy's incoming-header stripping/translation rules.
+    pub local_direct: bool = false,
 }
 
 /// Default production `/fetch` configuration (`16 MiB` request body, `5` redirects,
@@ -908,7 +911,11 @@ pub fn open_upstream_pinned(
         .Ok(u) => u,
         .Err(error) => fail FetchError.Policy { error },
     }
-    let headers = network_policy.build_upstream_headers(raw_headers)
+    let headers = if cfg.local_direct {
+        raw_headers
+    } else {
+        network_policy.build_upstream_headers(raw_headers)
+    }
     let body = move req_body
     let max_hops = cfg.max_redirects
 

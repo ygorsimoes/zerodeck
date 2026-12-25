@@ -1,0 +1,1130 @@
+/// Typed QAM administration commands backed by `state/admin-plan.json` and
+/// `state/admin-operation.json`, using the pure `admin` domain package for validation.
+namespace controller
+
+fn adm_state_path(root: str, file: str) -> str {
+    host.path_join(host.path_join(root, "state"), file)
+}
+
+fn adm_uuid(raw: str, label: str) -> Result<std.Uuid, OpError> {
+    let parsed: Result<std.Uuid, std.Malformed> = try {
+        .Ok(std.Uuid.parse(raw.trim().clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match parsed {
+        .Ok(id) => .Ok(id),
+        .Err(_) => .Err(op_usage("invalid ${label}: `${raw}` is not a UUID")),
+    }
+}
+
+fn adm_uuid_text(raw: str, label: str) -> Result<str, OpError> {
+    match adm_uuid(raw.clone(), label) {
+        .Ok(id) => .Ok(id.text()),
+        .Err(err) => .Err(err),
+    }
+}
+
+fn adm_json_str_opt(value: std.json.Value, field: str) -> Result<Option<str>, OpError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => if v.is_null() {
+            .Ok(.None)
+        } else {
+            match v.as_str() {
+                .Some(s) => .Ok(.Some(s.clone())),
+                .None => .Err(op_fail("admin plan field `${field}` is not a string")),
+            }
+        },
+    }
+}
+
+fn adm_json_u64_req(value: std.json.Value, field: str) -> Result<u64, OpError> {
+    match value.get_view(field.clone()) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Ok(n),
+            .None => .Err(op_fail("admin plan field `${field}` is not an integer")),
+        },
+        .None => .Err(op_fail("admin plan field `${field}` is missing")),
+    }
+}
+
+fn adm_json_bool(value: std.json.Value, field: str, default_value: bool) -> bool {
+    match value.get_view(field) {
+        .Some(v) => v.as_bool() ?? default_value,
+        .None => default_value,
+    }
+}
+
+fn adm_secs_to_ns(secs: u64) -> u64 {
+    if secs > 18_446_744_073u64 {
+        18_446_744_073_709_551_615u64
+    } else {
+        secs * 1_000_000_000u64
+    }
+}
+
+fn adm_ns_to_secs(ns: u64) -> u64 {
+    ns / 1_000_000_000u64
+}
+
+fn adm_parse_authorization(raw: str) -> Result<admin.Authorization, OpError> {
+    match raw {
+        "polkit" => .Ok(.Polkit),
+        "cli-only" => .Ok(.CliOnly),
+        "unavailable" => .Ok(.Unavailable),
+        _ => .Err(op_fail("admin plan has an invalid authorization value `${raw}`")),
+    }
+}
+
+fn adm_authorization_str(auth: admin.Authorization) -> str {
+    match auth {
+        .Polkit => "polkit",
+        .CliOnly => "cli-only",
+        .Unavailable => "unavailable",
+    }
+}
+
+fn adm_parse_preview_scope(raw: str) -> Result<admin.PreviewScope, OpError> {
+    match raw {
+        "managed" => .Ok(.Managed),
+        "full" => .Ok(.Full),
+        _ => .Err(op_fail("admin plan preview scope is invalid")),
+    }
+}
+
+fn adm_preview_scope_str(scope: admin.PreviewScope) -> str {
+    match scope {
+        .Managed => "managed",
+        .Full => "full",
+    }
+}
+
+fn adm_parse_action(value: std.json.Value) -> Result<admin.Action, OpError> {
+    if !value.is_object() {
+        return .Err(op_fail("admin plan action is not an object"))
+    }
+    let .Some(kind_v) = value.get_view("kind") else {
+        return .Err(op_fail("admin plan action has no kind"))
+    }
+    let .Some(kind) = kind_v.as_str() else {
+        return .Err(op_fail("admin plan action kind is not a string"))
+    }
+    match kind {
+        "check_updates" => {
+            let channel = adm_json_str_opt(value, "channel".clone())?
+            .Ok(.CheckUpdates { channel })
+        }
+        "upgrade" => {
+            let channel = adm_json_str_opt(value, "channel".clone())?
+            .Ok(.Upgrade { channel })
+        }
+        "rollback" => .Ok(.Rollback),
+        "uninstall" => .Ok(.Uninstall),
+        "switch" => {
+            let .Some(target_v) = value.get_view("target") else {
+                return .Err(op_fail("admin switch action has no target"))
+            }
+            if !target_v.is_object() {
+                return .Err(op_fail("admin switch target is not an object"))
+            }
+            let .Some(tk_v) = target_v.get_view("kind") else {
+                return .Err(op_fail("admin switch target has no kind"))
+            }
+            let .Some(tk) = tk_v.as_str() else {
+                return .Err(op_fail("admin switch target kind is not a string"))
+            }
+            match tk {
+                "stable" => .Ok(.Switch { target: .Stable }),
+                "beta" => .Ok(.Switch { target: .Beta }),
+                "exact_version" => {
+                    let .Some(ver_v) = target_v.get_view("version") else {
+                        return .Err(op_fail("admin exact_version target has no version"))
+                    }
+                    let .Some(version) = ver_v.as_str() else {
+                        return .Err(op_fail("admin exact_version version is not a string"))
+                    }
+                    .Ok(.Switch { target: .ExactVersion { version: version.clone() } })
+                }
+                "preview" => {
+                    let pr = adm_json_u64_req(target_v.clone(), "pr".clone())?
+                    let full = adm_json_bool(target_v.clone(), "full".clone(), false)
+                    .Ok(.Switch { target: .Preview { pr, full } })
+                }
+                _ => .Err(op_fail("admin switch target kind is invalid")),
+            }
+        }
+        _ => .Err(op_fail("admin plan action kind is invalid")),
+    }
+}
+
+fn adm_parse_target(value: std.json.Value) -> Result<admin.Target, OpError> {
+    if !value.is_object() {
+        return .Err(op_fail("admin plan target is not an object"))
+    }
+    let version = match adm_json_str_opt(value.clone(), "version".clone())? {
+        .Some(v) => v,
+        .None => return .Err(op_fail("admin plan target has no version")),
+    }
+    let channel = adm_json_str_opt(value.clone(), "channel".clone())?
+    let digest = adm_json_str_opt(value.clone(), "digest".clone())?
+    let host_digest = adm_json_str_opt(value.clone(), "host_digest".clone())?
+    let preview: Option<admin.PreviewRef> = match value.get_view("preview") {
+        .Some(pv) => if pv.is_null() {
+            .None
+        } else {
+            if !pv.is_object() {
+                return .Err(op_fail("admin plan target preview is not an object"))
+            }
+            let pr = adm_json_u64_req(pv.clone(), "pr".clone())?
+            let commit = match adm_json_str_opt(pv.clone(), "commit".clone())? {
+                .Some(v) => v,
+                .None => return .Err(op_fail("admin plan target preview has no commit")),
+            }
+            let scope_raw = match adm_json_str_opt(pv.clone(), "scope".clone())? {
+                .Some(v) => v,
+                .None => return .Err(op_fail("admin plan target preview has no scope")),
+            }
+            let scope = adm_parse_preview_scope(scope_raw)?
+            .Some(admin.PreviewRef { pr, commit, scope })
+        },
+        .None => .None,
+    }
+    .Ok(admin.Target { version, channel, digest, host_digest, preview })
+}
+
+fn adm_parse_plan(bytes: [u8]) -> Result<admin.Plan, OpError> {
+    let value = match (try std.json.Value.parse_bytes(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(op_fail("admin plan is not valid JSON")),
+    }
+    if !value.is_object() {
+        return .Err(op_fail("admin plan is not an object"))
+    }
+    let schema_u64 = adm_json_u64_req(value.clone(), "schema".clone())?
+    if schema_u64 > 4294967295u64 {
+        return .Err(op_fail("admin plan schema is out of range"))
+    }
+    let schema = schema_u64.to_u32()
+    let id_raw = match adm_json_str_opt(value.clone(), "id".clone())? {
+        .Some(v) => v,
+        .None => return .Err(op_fail("admin plan has no id")),
+    }
+    let id = adm_uuid_text(id_raw, "plan id".clone())?
+    let op_raw = match adm_json_str_opt(value.clone(), "operation_id".clone())? {
+        .Some(v) => v,
+        .None => return .Err(op_fail("admin plan has no operation_id")),
+    }
+    let operation_id = adm_uuid_text(op_raw, "operation id".clone())?
+    let .Some(action_v) = value.get_view("action") else {
+        return .Err(op_fail("admin plan has no action"))
+    };
+    let action = adm_parse_action(action_v)?
+    let confirmed: Option<admin.InstalledRef> = match value.get_view("from") {
+        .Some(fv) => if fv.is_null() {
+            .None
+        } else {
+            if !fv.is_object() {
+                return .Err(op_fail("admin plan from is not an object"))
+            }
+            let version = match adm_json_str_opt(fv.clone(), "version".clone())? {
+                .Some(v) => v,
+                .None => return .Err(op_fail("admin plan from has no version")),
+            }
+            let build_id = match adm_json_str_opt(fv.clone(), "build_id".clone())? {
+                .Some(v) => v,
+                .None => return .Err(op_fail("admin plan from has no build_id")),
+            }
+            let channel = adm_json_str_opt(fv.clone(), "channel".clone())?
+            let digest = match adm_json_str_opt(fv.clone(), "digest".clone())? {
+                .Some(v) => v,
+                .None => return .Err(op_fail("admin plan from has no digest")),
+            }
+            .Some(admin.InstalledRef { version, build_id, channel, digest })
+        },
+        .None => .None,
+    }
+    let target: Option<admin.Target> = match value.get_view("target") {
+        .Some(tv) => if tv.is_null() {
+            .None
+        } else {
+            .Some(adm_parse_target(tv)?)
+        },
+        .None => .None,
+    }
+    let source_generation = adm_json_str_opt(value.clone(), "source_generation".clone())?
+    let source_anchor = adm_json_str_opt(value.clone(), "source_anchor".clone())?
+    let auth_raw = match adm_json_str_opt(value.clone(), "authorization".clone())? {
+        .Some(v) => v,
+        .None => return .Err(op_fail("admin plan has no authorization")),
+    }
+    let authorization = adm_parse_authorization(auth_raw)?
+    let created_secs = adm_json_u64_req(value.clone(), "created_at".clone())?
+    let expires_secs = adm_json_u64_req(value.clone(), "expires_at".clone())?
+    let consumed = adm_json_bool(value.clone(), "consumed".clone(), false)
+    let authorized_at_ns: Option<u64> = match value.get_view("authorized_at") {
+        .Some(av) => if av.is_null() {
+            .None
+        } else {
+            .Some(adm_secs_to_ns(adm_json_u64_req(value.clone(), "authorized_at".clone())?))
+        },
+        .None => .None,
+    }
+    .Ok(admin.Plan {
+        schema,
+        id,
+        operation_id,
+        action,
+        confirmed,
+        target,
+        source_generation,
+        source_anchor,
+        authorization,
+        created_at_ns: adm_secs_to_ns(created_secs),
+        expires_at_ns: adm_secs_to_ns(expires_secs),
+        authorized_at_ns,
+        consumed,
+    })
+}
+
+fn adm_write_action(mut w: std.json.Writer, action: admin.Action) {
+    w.begin_object()
+    w.key("kind")
+    match action.clone() {
+        .CheckUpdates { channel } => {
+            w.str("check_updates")
+            w.key("channel")
+            match channel {
+                .Some(c) => w.str(c),
+                .None => w.null(),
+            }
+        }
+        .Upgrade { channel } => {
+            w.str("upgrade")
+            w.key("channel")
+            match channel {
+                .Some(c) => w.str(c),
+                .None => w.null(),
+            }
+        }
+        .Rollback => w.str("rollback"),
+        .Uninstall => w.str("uninstall"),
+        .Switch { target } => {
+            w.str("switch")
+            w.key("target")
+            w.begin_object()
+            w.key("kind")
+            match target.clone() {
+                .Stable => w.str("stable"),
+                .Beta => w.str("beta"),
+                .ExactVersion { version } => {
+                    w.str("exact_version")
+                    w.key("version")
+                    w.str(version)
+                }
+                .Preview { pr, full } => {
+                    w.str("preview")
+                    w.key("pr")
+                    w.u64(pr)
+                    w.key("full")
+                    w.bool(full)
+                }
+            }
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+fn adm_plan_json(plan: admin.Plan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(plan.schema.to_u64())
+    w.key("id")
+    w.str(plan.id)
+    w.key("operation_id")
+    w.str(plan.operation_id)
+    w.key("action")
+    adm_write_action(mut w, plan.action.clone())
+    w.key("from")
+    match plan.confirmed.clone() {
+        .Some(f) => {
+            w.begin_object()
+            w.key("version")
+            w.str(f.version)
+            w.key("build_id")
+            w.str(f.build_id)
+            w.key("channel")
+            match f.channel {
+                .Some(c) => w.str(c),
+                .None => w.null(),
+            }
+            w.key("digest")
+            w.str(f.digest)
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    w.key("target")
+    match plan.target.clone() {
+        .Some(t) => {
+            w.begin_object()
+            w.key("version")
+            w.str(t.version)
+            w.key("channel")
+            match t.channel {
+                .Some(c) => w.str(c),
+                .None => w.null(),
+            }
+            w.key("digest")
+            match t.digest {
+                .Some(d) => w.str(d),
+                .None => w.null(),
+            }
+            w.key("host_digest")
+            match t.host_digest {
+                .Some(d) => w.str(d),
+                .None => w.null(),
+            }
+            w.key("preview")
+            match t.preview {
+                .Some(p) => {
+                    w.begin_object()
+                    w.key("pr")
+                    w.u64(p.pr)
+                    w.key("commit")
+                    w.str(p.commit)
+                    w.key("scope")
+                    w.str(adm_preview_scope_str(p.scope))
+                    w.end_object()
+                }
+                .None => w.null(),
+            }
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    w.key("source_generation")
+    match plan.source_generation {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+    w.key("source_anchor")
+    match plan.source_anchor {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+    w.key("authorization")
+    w.str(adm_authorization_str(plan.authorization))
+    w.key("created_at")
+    w.u64(adm_ns_to_secs(plan.created_at_ns))
+    w.key("expires_at")
+    w.u64(adm_ns_to_secs(plan.expires_at_ns))
+    w.key("authorized_at")
+    match plan.authorized_at_ns {
+        .Some(v) => w.u64(adm_ns_to_secs(v)),
+        .None => w.null(),
+    }
+    w.key("consumed")
+    w.bool(plan.consumed)
+    w.end_object()
+    w.finish().clone()
+}
+
+fn adm_read_plan_opt(root: str) -> Result<Option<admin.Plan>, OpError> needs { std.sys.Fs } {
+    let path = adm_state_path(root, "admin-plan.json".clone())
+    let bytes = match read_optional_bytes(path.clone(), 1024u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Ok(.None),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    match adm_parse_plan(bytes.view_of()) {
+        .Ok(p) => .Ok(.Some(p)),
+        .Err(err) => .Err(err),
+    }
+}
+
+fn adm_write_plan(root: str, plan: admin.Plan) -> Result<(), OpError> needs { std.sys.Fs } {
+    let json = adm_plan_json(plan)
+    let bytes = std.bytes.of_str(json)
+    match host_fs.write_file_durable(adm_state_path(root, "admin-plan.json".clone()), bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot write admin plan: ${host_fs.HostFsError.message(err)}")),
+    }
+}
+
+fn adm_current_state(root: str) -> admin.CurrentState needs { std.sys.Fs } {
+    let st = match read_state(root.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => state.empty(),
+        .Err(_) => state.empty(),
+    }
+    let confirmed: Option<str> = match st.confirmed.clone() {
+        .Some(c) => Option.Some(c.generation.as_str()),
+        .None => Option.None,
+    }
+    let installed_version: Option<str> = .None
+    let installed_build_id: Option<str> = .None
+    match st.confirmed.clone() {
+        .Some(c) => match read_generation_release(root.clone(), c.generation.clone()) {
+            .Some(info) => {
+                installed_version = .Some(info.version)
+                installed_build_id = .Some(info.build_id)
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    let installed_digest: Option<str> = match st.confirmed.clone() {
+        .Some(c) => Option.Some(c.generation.as_str()),
+        .None => Option.None,
+    }
+    let available_version: Option<str> = .None
+    let available_digest: Option<str> = .None
+    match read_catalog_candidate(root.clone()) {
+        .Ok(.Some(rel)) => {
+            available_version = .Some(rel.version)
+            available_digest = .Some(rel.digest)
+        }
+        _ => {}
+    }
+    let rollback_source: Option<str> = match st.preview.clone() {
+        .Some(session) => Option.Some(session.digest.as_str()),
+        .None => match st.rollback_target.clone() {
+            .Some(g) => Option.Some(g.as_str()),
+            .None => Option.None,
+        },
+    }
+    let preview_anchor: Option<str> = match st.preview.clone() {
+        .Some(session) => match session.anchor.clone() {
+            .Some(a) => Option.Some(a.generation.as_str()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    admin.CurrentState {
+        confirmed_generation: confirmed,
+        installed_version,
+        installed_build_id,
+        installed_digest,
+        available_version,
+        available_digest,
+        rollback_source,
+        preview_anchor,
+    }
+}
+
+fn adm_now_ns() -> u64 needs { std.sys.Clock } {
+    host_fs.now_ns()
+}
+
+fn adm_validate(root: str, plan: admin.Plan, require_auth: bool) -> Result<(), OpError> needs { std.sys.Clock, std.sys.Fs } {
+    match admin.valid_plan_for_apply(plan, adm_now_ns(), adm_current_state(root), require_auth) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(op_fail("admin plan rejected: ${admin.PlanRejection.code(reason)}")),
+    }
+}
+
+fn adm_load_plan_by_id(root: str, plan_raw: str) -> Result<admin.Plan, OpError> needs { std.sys.Fs } {
+    let wanted = adm_uuid_text(plan_raw, "plan id".clone())?
+    let .Some(plan) = adm_read_plan_opt(root)? else {
+        return .Err(op_fail("no admin plan is stored"))
+    }
+    if plan.id != wanted {
+        return .Err(op_fail("the stored admin plan does not match plan ${wanted}"))
+    }
+    .Ok(plan)
+}
+
+fn adm_operation_json(
+    plan: admin.Plan,
+    phase: str,
+    started_at: u64,
+    finished_at_opt: Option<u64>,
+    error: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("id")
+    w.str(plan.operation_id)
+    w.key("plan_id")
+    w.str(plan.id)
+    w.key("action")
+    adm_write_action(mut w, plan.action)
+    w.key("phase")
+    w.str(phase)
+    w.key("progress")
+    w.null()
+    w.key("message")
+    w.null()
+    w.key("started_at")
+    w.u64(started_at)
+    w.key("finished_at")
+    match finished_at_opt {
+        .Some(v) => w.u64(v),
+        .None => w.null(),
+    }
+    w.key("error")
+    match error {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+    w.end_object()
+    w.finish().clone()
+}
+
+fn adm_write_operation(root: str, json: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(json)
+    match host_fs.write_file_durable(adm_state_path(root, "admin-operation.json".clone()), bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot write admin operation: ${host_fs.HostFsError.message(err)}")),
+    }
+}
+
+fn adm_read_operation_text(root: str) -> Result<Option<str>, OpError> needs { std.sys.Fs } {
+    let path = adm_state_path(root, "admin-operation.json".clone())
+    let bytes = match read_optional_bytes(path, 1024u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Ok(.None),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    match (try std.bytes.to_str(bytes.view_of())) {
+        .Ok(t) => .Ok(.Some(t)),
+        .Err(_) => .Err(op_fail("stored admin operation is not UTF-8")),
+    }
+}
+
+fn adm_now_secs() -> u64 needs { std.sys.Clock } {
+    host_fs.now_secs()
+}
+
+fn adm_execute_plan(root: str, plan: admin.Plan) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    match plan.action.clone() {
+        .CheckUpdates { .. } => op_from_result(.Err(op_fail("check_updates is not an apply action"))),
+        .Upgrade { channel } => op_update_with_urls(
+            root,
+            channel,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            .None,
+            .None,
+        ),
+        .Switch { target } => match target {
+            .Stable => op_switch(root, "stable".clone(), true, false, false),
+            .Beta => op_switch(root, "beta".clone(), true, false, false),
+            .ExactVersion { version } => op_switch(root, version, true, false, false),
+            .Preview { pr, full } => op_switch(root, "pr ${pr}".clone(), true, full, false),
+        },
+        .Rollback => op_rollback(root, false),
+        .Uninstall => {
+            let home = ops_env_nonempty("DECKY_USER_HOME".clone()) ?? "/home/deck".clone()
+            let homebrew = ops_env_nonempty("UNPRIVILEGED_PATH".clone()) ?? host.path_join(home.clone(), "homebrew")
+            let systemd_dir = ops_env_nonempty("ZERODECK_SYSTEMD_DIR".clone()) ?? DEFAULT_SYSTEMD_DIR.clone()
+            let config_dir = ops_config_dir()
+            let systemctl = ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) ?? ops_resolve_program("systemctl".clone())
+            op_uninstall(
+                root,
+                true,
+                .None,
+                systemd_dir,
+                config_dir,
+                DEFAULT_KEEP_LIST.clone(),
+                homebrew,
+                systemctl,
+                false,
+                false,
+            )
+        }
+    }
+}
+
+fn adm_apply_plan_result(root: str, plan_raw: str, json: bool, require_auth: bool) -> Result<str, OpError> needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let plan = adm_load_plan_by_id(root.clone(), plan_raw)?
+    let current = adm_current_state(root.clone())
+    let now_ns = adm_now_ns()
+    let consumed_plan = match admin.consume(plan.clone(), now_ns, current, require_auth) {
+        .Ok(p) => p,
+        .Err(reason) => return .Err(op_fail("admin plan rejected: ${admin.PlanRejection.code(reason)}")),
+    };
+    match adm_write_plan(root.clone(), consumed_plan.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let started = adm_now_secs()
+    let applying = adm_operation_json(consumed_plan.clone(), "applying".clone(), started, .None, .None)
+    match adm_write_operation(root.clone(), applying) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let outcome = adm_execute_plan(root.clone(), consumed_plan.clone())
+    let finished = adm_now_secs()
+    let succeeded = outcome.exit_code == 0u8
+    let error_message: Option<str> = if succeeded {
+        .None
+    } else {
+        let msg = if outcome.stderr.trim().len() > 0u64 {
+            outcome.stderr.trim().clone()
+        } else if outcome.stdout.trim().len() > 0u64 {
+            outcome.stdout.trim().clone()
+        } else {
+            "admin operation failed".clone()
+        }
+        .Some(msg)
+    }
+    let phase = if succeeded { "succeeded".clone() } else { "failed".clone() }
+    let terminal = adm_operation_json(consumed_plan.clone(), phase, started, .Some(finished), error_message.clone())
+    let _ = adm_write_operation(root.clone(), terminal.clone())
+    let text = if json {
+        ops_pretty_planned_json(terminal.clone())
+    } else if succeeded {
+        "admin operation ${consumed_plan.operation_id} succeeded\n".clone()
+    } else {
+        "admin operation ${consumed_plan.operation_id} failed\n".clone()
+    }
+    if succeeded {
+        .Ok(text)
+    } else {
+        .Err(OpError {
+            message: error_message ?? "admin operation failed".clone(),
+            exit_code: 1u8,
+            stdout: text,
+        })
+    }
+}
+
+fn adm_apply_plan(root: str, plan_raw: str, json: bool, require_auth: bool) -> OpOutcome needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    op_from_result(adm_apply_plan_result(root, plan_raw, json, require_auth))
+}
+
+fn adm_plan_build(root: str, cli: Cli) -> Result<admin.Plan, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let kind = cli.positionals[1u64].clone()
+    let st = match read_state(root.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => state.empty(),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    };
+    let action: admin.Action = match kind.clone() {
+        "upgrade" => .Upgrade { channel: cli.channel.clone() },
+        "check" | "check_updates" => .CheckUpdates { channel: cli.channel.clone() },
+        "rollback" => .Rollback,
+        "uninstall" => .Uninstall,
+        "switch" => {
+            if cli.positionals.len() < 3u64 {
+                return .Err(main_usage("admin plan switch requires a target: stable, beta, v<X.Y.Z> or pr <N>"))
+            }
+            let target = cli.positionals[2u64].clone()
+            match target.clone() {
+                "stable" => .Switch { target: .Stable },
+                "beta" => .Switch { target: .Beta },
+                "pr" => {
+                    if cli.positionals.len() < 4u64 {
+                        return .Err(main_usage("admin plan switch pr requires a pull request number"))
+                    }
+                    let pr_res: Result<u64, str> = try {
+                        .Ok(std.num.parse_u64(cli.positionals[3u64].clone())?)
+                    } catch {
+                        _ => .Err("invalid".clone()),
+                    }
+                    match pr_res {
+                        .Ok(pr) => if pr == 0u64 {
+                            return .Err(op_fail("preview number must be positive"))
+                        } else {
+                            .Switch { target: .Preview { pr, full: cli.full } }
+                        },
+                        .Err(_) => return .Err(op_fail("preview number must be an integer")),
+                    }
+                }
+                other => if std.text.starts_with(other.clone(), "v") || host.parse_semver(other.clone()) is .Some(_) {
+                    .Switch { target: .ExactVersion { version: other.clone() } }
+                } else {
+                    return .Err(op_fail("unsupported switch target: ${other}"))
+                },
+            }
+        }
+        _ => return .Err(op_fail("unsupported admin plan action: ${kind}")),
+    };
+    let confirmed_ref: Option<admin.InstalledRef> = match st.confirmed.clone() {
+        .Some(c) => match read_generation_release(root.clone(), c.generation.clone()) {
+            .Some(info) => .Some(admin.InstalledRef {
+                version: info.version,
+                build_id: info.build_id,
+                channel: match c.selection {
+                    .Follow { channel } => Option.Some(state.Channel.as_str(channel)),
+                    _ => Option.None,
+                },
+                digest: c.generation.as_str(),
+            }),
+            .None => .None,
+        },
+        .None => .None,
+    };
+    let target: Option<admin.Target> = match action.clone() {
+        .Upgrade { channel } => {
+            let wanted: Option<str> = match channel {
+                .Some(v) => Option.Some(v),
+                .None => match st.confirmed.clone() {
+                    .Some(c) => match c.selection {
+                        .Follow { channel: selected } => Option.Some(state.Channel.as_str(selected)),
+                        _ => Option.None,
+                    },
+                    .None => Option.None,
+                },
+            }
+            let channel_name = wanted ?? "stable".clone()
+            let catalog_opt: Option<PublicRelease> = match read_catalog_candidate(root.clone()) {
+                .Ok(v) => v,
+                .Err(_) => Option.None,
+            };
+            let .Some(rel) = catalog_opt else {
+                return .Err(op_fail("no verified release authorization for channel `${channel_name}`"))
+            };
+            if rel.channel != channel_name {
+                return .Err(op_fail("no verified release authorization for channel `${channel_name}`"))
+            }
+            .Some(admin.Target {
+                version: rel.version,
+                channel: .Some(channel_name),
+                digest: .Some(rel.digest),
+                host_digest: .None,
+                preview: .None,
+            })
+        }
+        .Switch { target: .Stable } => {
+            let catalog_opt: Option<PublicRelease> = match read_catalog_candidate(root.clone()) {
+                .Ok(v) => v,
+                .Err(_) => Option.None,
+            };
+            let .Some(rel) = catalog_opt else {
+                return .Err(op_fail("no verified release authorization for channel `stable`"))
+            };
+            if rel.channel != "stable" {
+                return .Err(op_fail("no verified release authorization for channel `stable`"))
+            }
+            .Some(admin.Target {
+                version: rel.version,
+                channel: .Some("stable".clone()),
+                digest: .Some(rel.digest),
+                host_digest: .None,
+                preview: .None,
+            })
+        }
+        .Switch { target: .Beta } => {
+            let catalog_opt: Option<PublicRelease> = match read_catalog_candidate(root.clone()) {
+                .Ok(v) => v,
+                .Err(_) => Option.None,
+            };
+            let .Some(rel) = catalog_opt else {
+                return .Err(op_fail("no verified release authorization for channel `beta`"))
+            };
+            if rel.channel != "beta" {
+                return .Err(op_fail("no verified release authorization for channel `beta`"))
+            }
+            .Some(admin.Target {
+                version: rel.version,
+                channel: .Some("beta".clone()),
+                digest: .Some(rel.digest),
+                host_digest: .None,
+                preview: .None,
+            })
+        }
+        .Switch { target: .ExactVersion { version } } => {
+            let stripped = if std.text.starts_with(version.clone(), "v") { version[1u64..version.len()].clone() } else { version.clone() }
+            let .Some(info) = ops_find_generation_by_version(root.clone(), stripped) else {
+                return .Err(op_fail("exact version ${version} is not installed"))
+            };
+            .Some(admin.Target {
+                version: info.version,
+                channel: .None,
+                digest: .Some(info.generation.as_str()),
+                host_digest: .None,
+                preview: .None,
+            })
+        }
+        .Switch { target: .Preview { .. } } => {
+            return .Err(op_fail("preview planning requires signed preview metadata; use `zerodeckctl switch pr N`"))
+        }
+        .CheckUpdates { .. } | .Rollback | .Uninstall => .None,
+    };
+    let source_generation: Option<str> = match action.clone() {
+        .Rollback => match st.preview.clone() {
+            .Some(session) => Option.Some(session.digest.as_str()),
+            .None => match st.rollback_target.clone() {
+                .Some(g) => Option.Some(g.as_str()),
+                .None => Option.None,
+            },
+        },
+        _ => Option.None,
+    };
+    let source_anchor: Option<str> = match st.preview.clone() {
+        .Some(session) => match session.anchor.clone() {
+            .Some(a) => Option.Some(a.generation.as_str()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    };
+    let authorization: admin.Authorization = match cli.authorization.clone() {
+        .Some("polkit") => admin.Authorization.Polkit,
+        .Some("unavailable") => admin.Authorization.Unavailable,
+        _ => admin.Authorization.CliOnly,
+    };
+    let id = match ops_new_uuid() {
+        .Ok(v) => v.text(),
+        .Err(err) => return .Err(err),
+    }
+    let operation_id = match ops_new_uuid() {
+        .Ok(v) => v.text(),
+        .Err(err) => return .Err(err),
+    }
+    let now_s = adm_now_secs()
+    let plan = admin.Plan {
+        schema: admin.PLAN_SCHEMA,
+        id,
+        operation_id,
+        action,
+        confirmed: confirmed_ref,
+        target,
+        source_generation,
+        source_anchor,
+        authorization,
+        created_at_ns: adm_secs_to_ns(now_s),
+        expires_at_ns: adm_secs_to_ns(now_s + 300u64),
+        authorized_at_ns: .None,
+        consumed: false,
+    };
+    match adm_validate(root, plan.clone(), false) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    .Ok(plan)
+}
+
+pub fn op_admin(cli: Cli) -> OpOutcome needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let action = cli.positionals[0u64].clone()
+    if action == "check" {
+        return op_update_with_urls(
+            cli.root.clone(),
+            cli.channel.clone(),
+            true,
+            true,
+            false,
+            cli.json,
+            false,
+            false,
+            false,
+            .None,
+            .None,
+        )
+    }
+    if action == "apply" {
+        return adm_apply_plan(cli.root.clone(), cli.plan.clone() ?? "".clone(), cli.json, false)
+    }
+    if action == "apply-env" {
+        let plan_id = match ops_env_nonempty("ZERODECK_ADMIN_PLAN".clone()) {
+            .Some(v) => v,
+            .None => return op_from_result(.Err(op_fail("ZERODECK_ADMIN_PLAN is not set; the root service has no exact plan"))),
+        };
+        let valid_id = match adm_uuid_text(plan_id.clone(), "ZERODECK_ADMIN_PLAN".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return op_from_result(.Err(op_fail("ZERODECK_ADMIN_PLAN is not a UUID"))),
+        };
+        return adm_apply_plan(cli.root.clone(), valid_id, cli.json, true)
+    }
+    op_from_result(adm_admin_result(cli))
+}
+
+fn adm_admin_result(cli: Cli) -> Result<str, OpError> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let action = cli.positionals[0u64].clone()
+    if action == "capabilities" {
+        if cli.json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("schema")
+            w.u64(1u64)
+            w.key("admin")
+            w.bool(true)
+            w.key("version")
+            w.str(VERSION_TEXT.clone())
+            w.key("commands")
+            w.begin_array()
+            for cmd in ["plan", "authorize", "apply", "apply-env", "verify", "operation", "cancel", "status", "check"] {
+                w.str(cmd.clone())
+            }
+            w.end_array()
+            w.end_object()
+            return .Ok(ops_json_writer_text(move w))
+        }
+        return .Ok("admin capabilities: [plan, authorize, apply, apply-env, verify, operation, cancel, status, check]\n".clone())
+    }
+    if action == "status" {
+        let plan_text: str = match adm_read_plan_opt(cli.root.clone()) {
+            .Ok(.Some(p)) => adm_plan_json(p),
+            .Ok(.None) => "null".clone(),
+            .Err(err) => return .Err(err),
+        }
+        let operation_text: str = match adm_read_operation_text(cli.root.clone()) {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => "null".clone(),
+            .Err(err) => return .Err(err),
+        }
+        if cli.json {
+            return .Ok("{\n  \"plan\": ${plan_text},\n  \"operation\": ${operation_text}\n}\n".clone())
+        }
+        let plan_id = match adm_read_plan_opt(cli.root.clone()) {
+            .Ok(.Some(p)) => p.id,
+            _ => "none".clone(),
+        }
+        let op_label = if operation_text == "null" { "none".clone() } else { "recorded".clone() }
+        return .Ok("plan: ${plan_id}\noperation: ${op_label}\n".clone())
+    }
+    if action == "verify" {
+        let plan = adm_load_plan_by_id(cli.root.clone(), cli.plan.clone() ?? "".clone())?
+        match adm_validate(cli.root.clone(), plan.clone(), cli.require_authorization) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        if cli.json {
+            return .Ok(ops_pretty_planned_json(adm_plan_json(plan)))
+        }
+        return .Ok("plan ${plan.id} is valid\n".clone())
+    }
+    if action == "authorize" {
+        let plan = adm_load_plan_by_id(cli.root.clone(), cli.plan.clone() ?? "".clone())?
+        if !cli.yes {
+            if !std.sys.Stdio.is_tty(0i32) {
+                return .Err(op_fail("authorization requires an interactive confirmation after reviewing the plan; run the command in a terminal or pass --yes explicitly"))
+            }
+            std.sys.Stdio.eprintln(adm_plan_json(plan.clone()))
+            std.sys.Stdio.eprintln("Type 'yes' to authorize this exact plan:")
+            let input = std.bytes.Bytes.with_capacity(64u64)
+            let read = try { std.sys.Stdio.read_in(mut input)? }
+            match read {
+                .Ok(_) => {}
+                .Err(_) => return .Err(op_fail("authorization cancelled")),
+            }
+            let answer = match (try std.bytes.to_str(input.view_of())) {
+                .Ok(t) => t.trim().clone(),
+                .Err(_) => "".clone(),
+            }
+            if answer != "yes" {
+                return .Err(op_fail("authorization cancelled"))
+            }
+        }
+        let current = adm_current_state(cli.root.clone())
+        let now_ns = adm_now_ns()
+        let authorized = match admin.authorize(plan, now_ns, current) {
+            .Ok(p) => p,
+            .Err(reason) => return .Err(op_fail("admin plan rejected: ${admin.PlanRejection.code(reason)}")),
+        };
+        match adm_write_plan(cli.root.clone(), authorized.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        if cli.json {
+            return .Ok(ops_pretty_planned_json(adm_plan_json(authorized)))
+        }
+        return .Ok("plan ${authorized.id} authorized\n".clone())
+    }
+    if action == "cancel" {
+        let wanted = adm_uuid_text(cli.plan.clone() ?? "".clone(), "plan id".clone())?
+        let cancelled = match adm_read_plan_opt(cli.root.clone()) {
+            .Ok(.Some(plan)) => if plan.id == wanted && !plan.consumed {
+                let removed: Result<(), std.sys.IoError> = try {
+                    .Ok(std.sys.Fs.remove(adm_state_path(cli.root.clone(), "admin-plan.json".clone()))?)
+                } catch {
+                    err => .Err(err),
+                }
+                match removed {
+                    .Ok(()) => true,
+                    .Err(err) => if err.kind is .NotFound { false } else { return .Err(op_fail("cannot cancel admin plan: ${err.kind}")) },
+                }
+            } else {
+                false
+            },
+            .Ok(.None) => false,
+            .Err(err) => return .Err(err),
+        }
+        if cli.json {
+            let flag = if cancelled { "true" } else { "false" }
+            return .Ok("{\n  \"cancelled\": ${flag},\n  \"plan\": \"${wanted}\"\n}\n".clone())
+        }
+        if cancelled {
+            return .Ok("plan ${wanted} cancelled\n".clone())
+        }
+        return .Ok("plan ${wanted} was not cancellable\n".clone())
+    }
+    if action == "operation" {
+        let wanted = adm_uuid_text(cli.positionals[1u64].clone(), "operation id".clone())?
+        let op_opt = adm_read_operation_text(cli.root.clone())?
+        let .Some(text) = op_opt else {
+            if cli.json { return .Ok("null\n".clone()) }
+            return .Ok("operation: none\n".clone())
+        };
+        let value = match (try std.json.Value.parse_bytes(std.bytes.of_str(text.clone()).view_of())) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(op_fail("stored admin operation is not valid JSON")),
+        }
+        let id = match value.get_view("id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if id != wanted {
+            if cli.json { return .Ok("null\n".clone()) }
+            return .Ok("operation: none\n".clone())
+        }
+        if cli.json {
+            return .Ok(ops_pretty_planned_json(text))
+        }
+        let phase = match value.get_view("phase") {
+            .Some(v) => v.as_str() ?? "unknown",
+            .None => "unknown",
+        }
+        return .Ok("operation: ${phase}\n".clone())
+    }
+    if action == "plan" {
+        let plan = adm_plan_build(cli.root.clone(), cli.clone())?
+        match adm_write_plan(cli.root.clone(), plan.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        if cli.json {
+            return .Ok(ops_pretty_planned_json(adm_plan_json(plan)))
+        }
+        return .Ok("plan ${plan.id} created; expires at ${adm_ns_to_secs(plan.expires_at_ns)}\n".clone())
+    }
+    .Err(op_fail("unsupported admin action `${action}`"))
+}
+
+fn ops_pretty_planned_json(compact: str) -> str {
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match formatted {
+        .Ok(v) => "${v}\n".clone(),
+        .Err(_) => "${compact}\n".clone(),
+    }
+}

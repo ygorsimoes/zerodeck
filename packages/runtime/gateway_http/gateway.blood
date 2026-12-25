@@ -93,6 +93,50 @@ pub layer NoPluginAssets: PluginAssetLoader {
     fn plugin_names() -> Vec<str> { Vec.new<str>() }
 }
 
+/// HTTP-visible result of a legacy `call_plugin_method` dispatch.
+@derive(Eq)
+pub struct PluginCallHttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Runtime services injected into the HTTP gateway by the daemon (CEF supervisor and legacy
+/// plugin RPC dispatch). Keeping this boundary as a service preserves the gateway package's
+/// dependency direction: `daemon` implements the layer over its `CallCoordinator`/workers.
+pub service GatewayBackend {
+    fn cef_status() -> Option<str>;
+    fn cef_bootstrap(body: str) -> Result<str, (u16, str)>;
+    fn cef_reset() -> Result<str, (u16, str)>;
+    fn call_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallHttpReply;
+}
+
+/// Fail-closed backend used by route tests and servers without a live daemon supervisor.
+pub layer NoGatewayBackend: GatewayBackend {
+    fn cef_status() -> Option<str> { .None }
+    fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
+        .Err((503u16, "CEF supervisor is not running".clone()))
+    }
+    fn cef_reset() -> Result<str, (u16, str)> {
+        .Err((503u16, "CEF supervisor is not running".clone()))
+    }
+    fn call_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> PluginCallHttpReply {
+        PluginCallHttpReply {
+            status: 503u16,
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+        }
+    }
+}
+
 /// Runtime configuration injected into the HTTP gateway.
 ///
 /// `auth_token` is supplied by the caller; this adapter never generates or logs it.
@@ -440,7 +484,7 @@ priv fn legacy_get_plugins_response() -> http.Response needs { PluginAssetLoader
     json_response(200u16, text)
 }
 
-priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { PluginAssetLoader } {
+priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
     let raw_body = req.body_bytes()
     let text_opt: Option<str> = try {
         .Some(std.bytes.to_str(raw_body)?)
@@ -459,6 +503,8 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
     }
     let plugin_name = ""
     let method_name = ""
+    let args_json: Option<str> = .None
+    let legacy: Option<bool> = .None
     let got_plugin = false
     let got_method = false
     let bad_types = false
@@ -480,8 +526,18 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
                 } else {
                     bad_types = true
                 }
+            } else if k == "args" {
+                if v is .Null {
+                    args_json = .None
+                } else {
+                    args_json = .Some(std.json.encode(v))
+                }
             } else if k == "legacy" {
-                if !(v is .Bool(_)) && !(v is .Null) {
+                if v is .Null {
+                    legacy = .None
+                } else if v is .Bool(b) {
+                    legacy = .Some(b)
+                } else {
                     bad_types = true
                 }
             }
@@ -505,10 +561,11 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
         let msg = "{\"success\":false,\"result\":${std.json.encode("plugin `${plugin_name}` not found")}}"
         return json_response(404u16, msg)
     }
-    json_response(503u16, "{\"success\":false,\"result\":\"plugin manager is not initialized\"}")
+    let result = GatewayBackend.call_plugin_method(plugin_name.clone(), method_name, args_json, legacy)
+    json_response(result.status, result.body)
 }
 
-priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { PluginAssetLoader } {
+priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
     let raw_name = req.param(0u64) ?? ""
     let method_name = match decode_safe_segment(raw_name) {
         .Ok(n) => n,
@@ -529,7 +586,7 @@ priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { Plu
 
 /// Handles one routed HTTP request against the ZeroDeck route table, serving
 /// static/plugin files via the ambient `PluginAssetLoader`.
-pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader } {
+pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
     let cors = steam_cors_config()
     let allow_q = is_query_auth_path(req.path())
     if authorize_request(req, cfg.auth_token, allow_q) != .Allow {
@@ -549,9 +606,28 @@ pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request
         ROUTE_HEALTHZ => healthz_response(),
         ROUTE_AUTH_TOKEN => auth_token_response(cfg),
         ROUTE_READYZ => readyz_response(cfg),
-        ROUTE_CEF_STATUS | ROUTE_CEF_BOOTSTRAP | ROUTE_CEF_RESET => {
-            http.Response.text(503u16, "CEF supervisor is not running")
+        ROUTE_CEF_STATUS => match GatewayBackend.cef_status() {
+            .Some(json) => json_response(200u16, json),
+            .None => http.Response.text(503u16, "CEF supervisor is not running"),
+        },
+        ROUTE_CEF_BOOTSTRAP => {
+            let body_opt: Option<str> = try {
+                .Some(std.bytes.to_str(req.body_bytes())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match body_opt {
+                .None => err_response(400u16, "invalid CEF bootstrap report"),
+                .Some(body) => match GatewayBackend.cef_bootstrap(body) {
+                    .Ok(json) => json_response(200u16, json),
+                    .Err((code, msg)) => err_response(code, msg),
+                },
+            }
         }
+        ROUTE_CEF_RESET => match GatewayBackend.cef_reset() {
+            .Ok(json) => json_response(200u16, json),
+            .Err((code, msg)) => err_response(code, msg),
+        },
         ROUTE_LEGACY_METHOD => handle_legacy_method(mut req),
         ROUTE_FRONTEND
         | ROUTE_STATIC
@@ -575,7 +651,7 @@ pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request
 pub fn handle_http_request_full(
     cfg: GatewayConfig,
     mut req: http.Request,
-) -> http.Response needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> http.Response needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if is_fetch_route_id(req.route_id) {
         return handle_fetch_request(cfg, mut req)
     }
@@ -584,7 +660,7 @@ pub fn handle_http_request_full(
 
 /// `http.App` test adapter over the full 18-route daemon surface (used by route tests).
 /// Live daemon serving uses `GatewayServer` which streams `/fetch` responses incrementally.
-pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }
@@ -596,7 +672,7 @@ pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader
 
 /// Handles one routed HTTP request against the minimal ZeroDeck route table.
 pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
-    provide { NoPluginAssets } {
+    provide { NoPluginAssets, NoGatewayBackend } {
         handle_http_request_with_assets(cfg, mut req)
     }
 }

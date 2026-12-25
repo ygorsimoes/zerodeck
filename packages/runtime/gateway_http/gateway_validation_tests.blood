@@ -34,6 +34,7 @@ priv fn gv_fetch_exchange(
     body_len: u64,
 ) -> str needs {
     PluginAssetLoader,
+    GatewayBackend,
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
     std.sys.Net,
@@ -96,7 +97,7 @@ priv fn gv_fetch_exchange(
 }
 
 test "fetch route accepts a 2 MiB request body (route cap 16 MiB overrides reactor 1 MiB default)" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
         let queue = WsDetachQueue.new()
         defer queue.release()
         let server_opt: Option<GatewayServer> = try {
@@ -122,7 +123,7 @@ test "fetch route accepts a 2 MiB request body (route cap 16 MiB overrides react
 }
 
 test "fetch route still rejects 16 MiB + 1 before reading the body" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
         let queue = WsDetachQueue.new()
         defer queue.release()
         let server_opt: Option<GatewayServer> = try {

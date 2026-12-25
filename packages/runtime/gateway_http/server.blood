@@ -421,7 +421,7 @@ pub fn handle_daemon_stream_request(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) -> http.StreamAction needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> http.StreamAction needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
         let .Some((session_opt, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
@@ -450,7 +450,7 @@ priv fn handle_daemon_stream_request_live(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) -> http.StreamAction needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> http.StreamAction needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
         let .Some((session_opt, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
@@ -469,7 +469,7 @@ priv fn handle_daemon_stream_request_live(
 }
 
 /// `http.StreamApp` layer serving all vertical-slice daemon HTTP routes plus `GET /ws`.
-pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }
@@ -499,7 +499,7 @@ priv layer GatewayDaemonStreamAppLive(
     cfg: GatewayConfig,
     queue: WsDetachQueue,
     fetch_queue: FetchStreamQueue,
-): http.StreamApp needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+): http.StreamApp needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }
@@ -550,7 +550,7 @@ pub fn GatewayServer.open(
     srv_cfg: GatewayServerConfig,
     gw_cfg: GatewayConfig,
     queue: WsDetachQueue,
-) -> GatewayServer needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+) -> GatewayServer needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let bind_ip = match parse_bind_ipv4(srv_cfg.host) {
         .Some(ip) => ip,
         .None => fail std.sys.io(std.sys.IoKind.Invalid, srv_cfg.host),
@@ -751,7 +751,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
 /// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
 /// dispatches stream I/O, pumps active streaming `/fetch` responses, and returns `false`
 /// once draining has finished.
-pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let now_ns = std.sys.Clock.now()
     let now_ms = now_ns / 1_000_000u64
     let sec = now_ms / 1_000u64

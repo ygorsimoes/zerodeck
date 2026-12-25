@@ -858,7 +858,7 @@ priv fn mutex_read_bool(m: std.sync.Mutex<bool>) -> bool {
 }
 
 test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
         let up_l = http.listen_on(http.LOOPBACK, 0u16)?
         defer { std.sys.Net.close_quiet(move up_l) }
         let up_port = std.sys.Net.local_port(up_l)?

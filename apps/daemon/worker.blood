@@ -20,6 +20,18 @@ pub struct DiscoveredPlugin {
     pub api_version: i64,
     pub passive: bool,
     pub root_flag: bool,
+    /// Directory entry name under `plugins_dir` (not the full path).
+    pub directory: str = "",
+    /// Frontend module loading mode: `0` legacy eval IIFE, `1` ES module v1.
+    pub load_type: u8 = 1u8,
+    /// Optional `.zerodeck-revision` marker (artifact identity recorded at install time).
+    pub revision: Option<str> = Option<str>.None,
+    /// True when `plugin.json` declares a native backend path.
+    pub has_native_backend: bool = false,
+    /// Manifest author (`plugin.json` `author`).
+    pub author: str = "",
+    /// Normalized native backend relative path, when declared.
+    pub backend: Option<str> = Option<str>.None,
 }
 
 /// Serialized outcome received from a Python worker for one IPC call.
@@ -72,73 +84,209 @@ pub linear struct PluginWorker {
     pub dead: bool,
 }
 
-priv fn parse_plugin_json(dir_name: str, plugin_dir: str, entrypoint: str) -> DiscoveredPlugin needs { std.sys.Fs } {
-    let manifest_path = "${plugin_dir}/plugin.json"
-    let fallback = DiscoveredPlugin {
-        name: dir_name.clone(),
-        dir: plugin_dir.clone(),
-        entrypoint: entrypoint.clone(),
-        version: .None,
-        api_version: 1i64,
-        passive: false,
-        root_flag: false,
-    }
-    let text = try {
-        std.sys.Fs.read_text(manifest_path)?
+pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
+pub const MAX_PLUGIN_REVISION_BYTES: u64 = 256u64
+
+/// Reads a bounded regular file without following symlinks, returning UTF-8 text.
+pub fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
     } catch {
-        std.sys.IoError { .. } => return fallback,
-        std.Malformed { .. } => return fallback,
+        e => .Err(e)
     }
-    let parsed = match (try std.json.Value.parse(text)) {
-        .Ok(v) => v,
-        .Err(_) => return fallback,
+    match move raw {
+        .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(text) => .Ok(text.clone()),
+            .Err(_) => .Err("manifest is not valid UTF-8".clone()),
+        },
+        .Err(e) => .Err("cannot read `${path}`: ${storage.io_error_detail(e)}"),
     }
-    let name = dir_name.clone()
-    let version: Option<str> = .None
+}
+
+priv fn parse_manifest_fields(parsed: std.json.Value) -> Result<(str, str, Vec<str>, i64, Option<str>), str> {
+    if !(parsed is .Object { .. }) {
+        return .Err("plugin.json must be a JSON object".clone())
+    }
+    let name: Option<str> = .None
+    let author: Option<str> = .None
+    let flags = Vec.new<str>()
     let api_version: i64 = 1i64
-    let root_flag = false
+    let backend: Option<str> = .None
     if parsed is .Object { keys, values } {
         for i in 0u64..keys.len() {
             let k = keys[i]
             let v = values[i]
             if k == "name" {
-                if v is .Str(s) && s.len() > 0u64 {
-                    name = s.clone()
+                match v.as_str() {
+                    .Some(s) => if s.trim().len() > 0u64 { name = .Some(s.clone()) },
+                    .None => {}
                 }
-            } else if k == "version" {
-                if v is .Str(s) && s.len() > 0u64 {
-                    version = .Some(s.clone())
+            } else if k == "author" {
+                match v.as_str() {
+                    .Some(s) => author = .Some(s.clone()),
+                    .None => {}
                 }
             } else if k == "api_version" {
-                if v.as_i64() is .Some(n) {
-                    api_version = n
+                match v.as_i64() {
+                    .Some(n) => if n >= 0i64 && n <= 4294967295i64 { api_version = n },
+                    .None => {}
+                }
+            } else if k == "backend" {
+                if v.is_null() {
+                    backend = .None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => backend = .Some(s.clone()),
+                        .None => return .Err("plugin.json `backend` must be a string or null".clone()),
+                    }
                 }
             } else if k == "flags" {
                 if v is .List(items) {
-                    let mc = items.len()
-                    let mi = 0u64
-                    while mi < mc {
-                        if items[mi].clone() is .Str(flag) && flag == "root" {
-                            root_flag = true
+                    for i in 0u64..items.len() {
+                        let item = items[i].clone()
+                        match item.as_str() {
+                            .Some(s) => flags.push(s.clone()),
+                            .None => return .Err("plugin.json `flags` elements must be strings".clone()),
                         }
-                        mi = mi + 1u64
                     }
+                } else if !v.is_null() {
+                    return .Err("plugin.json `flags` must be an array of strings".clone())
                 }
             }
         }
     }
-    DiscoveredPlugin {
-        name,
-        dir: plugin_dir.clone(),
-        entrypoint: entrypoint.clone(),
-        version,
-        api_version,
-        passive: false,
-        root_flag,
+    let .Some(plugin_name) = name else {
+        return .Err("plugin.json has no non-empty `name`".clone())
     }
+    .Ok((plugin_name, author ?? "".clone(), flags, api_version, backend))
 }
 
-/// Discovers runnable plugins under `plugins_dir` (directories containing `main.py`).
+priv fn parse_package_fields(parsed: std.json.Value) -> Result<(Option<str>, u8, u64), str> {
+    if !(parsed is .Object { .. }) {
+        return .Err("package.json must be a JSON object".clone())
+    }
+    let version: Option<str> = .None
+    let load_type: u8 = 0u8
+    let remote_binaries: u64 = 0u64
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "version" {
+                if v.is_null() {
+                    version = .None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => if s.len() > 0u64 { version = .Some(s.clone()) },
+                        .None => return .Err("package.json `version` must be a string or null".clone()),
+                    }
+                }
+            } else if k == "type" {
+                match v.as_str() {
+                    .Some(s) => load_type = if s == "module" { 1u8 } else { 0u8 },
+                    .None => if v.is_null() { load_type = 0u8 } else { return .Err("package.json `type` must be a string or null".clone()) },
+                }
+            } else if k == "remote_binary" {
+                if v is .List(items) {
+                    remote_binaries = items.len()
+                } else if !v.is_null() {
+                    return .Err("package.json `remote_binary` must be an array".clone())
+                }
+            }
+        }
+    }
+    .Ok((version, load_type, remote_binaries))
+}
+
+/// Discovers and validates one plugin directory (`plugin.json` + optional `package.json`).
+pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
+    let manifest_path = "${dir_path}/plugin.json"
+    let raw = read_manifest_text(manifest_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+    let parsed = match (try std.json.Value.parse(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("plugin.json is not valid JSON".clone()),
+    }
+    let (name, author, flags, api_version, backend) = parse_manifest_fields(parsed)?
+    let root_flag = false
+    for flag in flags {
+        if flag == "root" {
+            root_flag = true
+        }
+    }
+    if backend.clone() is .Some(raw_backend) {
+        if root_flag {
+            return .Err("`root` plugins cannot declare a native backend".clone())
+        }
+        match plugins.validate_manifest_backend_syntax(raw_backend.clone()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("invalid native backend path `${raw_backend}`".clone()),
+        }
+    }
+
+    let package_path = "${dir_path}/package.json"
+    let version: Option<str> = .None
+    let load_type: u8 = 0u8
+    let remote_binaries: u64 = 0u64
+    let has_package = false
+    let pkg_exists = match (try std.sys.Fs.lstat(package_path.clone())) {
+        .Ok(st) => if st.kind is .File { true } else if st.kind is .Dir { return .Err("package.json is a directory".clone()) } else { return .Err("package.json is not a regular file".clone()) },
+        .Err(e) => if e.kind is .NotFound { false } else { return .Err("cannot inspect package.json".clone()) },
+    }
+    if pkg_exists {
+        has_package = true
+        let pkg_raw = read_manifest_text(package_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+        let pkg_parsed = match (try std.json.Value.parse(pkg_raw)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("package.json is not valid JSON".clone()),
+        }
+        let (v, lt, remotes) = parse_package_fields(pkg_parsed)?
+        version = v
+        load_type = lt
+        remote_binaries = remotes
+    }
+    let main_py = "${dir_path}/main.py"
+    let main_exists = match (try std.sys.Fs.lstat(main_py.clone())) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    let has_backend = backend is .Some(_)
+    let passive = !(main_exists || has_backend)
+    let revision: Option<str> = .None
+    let rev_path = "${dir_path}/${plugins.PLUGIN_REVISION_FILE}"
+    let rev_exists = match (try std.sys.Fs.lstat(rev_path.clone())) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if rev_exists {
+        match read_manifest_text(rev_path, MAX_PLUGIN_REVISION_BYTES) {
+            .Ok(raw_rev) => {
+                let trimmed = raw_rev.trim().clone()
+                if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_REVISION_CHARS {
+                    revision = .Some(trimmed)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Ok(DiscoveredPlugin {
+        name,
+        dir: dir_path.clone(),
+        entrypoint: main_py,
+        version,
+        api_version,
+        passive,
+        root_flag,
+        directory: directory.clone(),
+        load_type,
+        revision,
+        has_native_backend: has_backend,
+        author,
+        backend,
+    })
+}
+
+/// Discovers runnable plugins under `plugins_dir` (non-hidden directories with a valid
+/// `plugin.json`), sorted by directory and deduplicated by manifest name.
 pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs } {
     let out = Vec.new<DiscoveredPlugin>()
     let entries = match (try std.sys.Fs.list(plugins_dir)) {
@@ -147,16 +295,28 @@ pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.s
     }
     for entry in entries {
         let entry_name = entry.name.clone()
-        if entry_name.len() == 0u64 || entry_name.byte(0u64) == 46u8 {
+        if entry_name.len() == 0u64 || entry_name.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
             continue
         }
         let dir = "${plugins_dir}/${entry_name}"
-        let main_py = "${dir}/main.py"
-        if (try std.sys.Fs.exists(main_py)) is .Ok(true) {
-            out.push(parse_plugin_json(entry_name, dir, main_py))
+        match discover_single_plugin(dir, entry_name) {
+            .Ok(p) => out.push(p),
+            .Err(_) => {}
         }
     }
-    out
+    out.sort_by(|a: DiscoveredPlugin, b: DiscoveredPlugin| -> std.Ordering {
+        std.text.cmp(a.directory, b.directory)
+    })
+    let seen = std.Set.new<str>()
+    let unique = Vec.new<DiscoveredPlugin>()
+    for i in 0u64..out.len() {
+        let p = out[i].clone()
+        if !seen.contains_str(p.name.clone()) {
+            let _ = seen.insert_str_view(p.name.clone())
+            unique.push(p)
+        }
+    }
+    unique
 }
 
 /// Outcome of running `python_bin -c "import zerodeck_py_host"` with a bounded timeout.
@@ -732,9 +892,22 @@ pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.F
         .None
     }
     let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
+    let state = if w.state == "running" {
+        "Running".clone()
+    } else if w.state == "starting" {
+        "Starting".clone()
+    } else if w.state == "backing_off" {
+        "BackingOff".clone()
+    } else if w.state == "failed" {
+        "Failed".clone()
+    } else if w.state == "stopping" {
+        "Stopping".clone()
+    } else {
+        "Stopped".clone()
+    }
     PluginHealthDto {
         name: w.info.name.clone(),
-        state: w.state.clone(),
+        state,
         pid: pid_opt,
         rss_bytes: rss_opt,
         cpu_seconds: .None,

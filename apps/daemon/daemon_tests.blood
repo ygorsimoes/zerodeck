@@ -26,7 +26,7 @@ test "healthcheck maps wildcard binds to loopback probe hosts and headers" {
 }
 
 test "generate_auth_token produces distinct 64-char hex tokens" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
         let t1 = generate_auth_token()?
         let t2 = generate_auth_token()?
         assert t1.len() == 64u64
@@ -36,7 +36,7 @@ test "generate_auth_token produces distinct 64-char hex tokens" {
 }
 
 test "load_plugin_asset serves files inside jail and blocks traversal" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
         defer std.r#test.TempDir.close_quiet(move td)
         let plugins_dir = td.path()
@@ -60,7 +60,7 @@ test "load_plugin_asset serves files inside jail and blocks traversal" {
 }
 
 test "load_plugin_scope_file blocks symlinked dist, assets, and data subroots and absolute rel paths" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-jail")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -137,6 +137,8 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
 }
 
 test "all 25 WS routes dispatch cleanly without panic" {
+    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("route-table-test")
     let id: u64 = 1u64
@@ -175,9 +177,13 @@ test "all 25 WS routes dispatch cleanly without panic" {
         "[]",
     )
     assert unknown is .SendNow { frame: .Error { name: "RouteNotFoundError", .. } }
+
+    }
 }
 
 test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
+    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+
     let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
     let scope = replay.SyncScope.Session("id41-session")
 
@@ -294,6 +300,8 @@ test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts
         "[]",
     )
     assert sync2 is .SendNow { frame: .Error { id: 41u64, name: "IndeterminateCallOutcome", .. } }
+
+    }
 }
 
 test "parse_ws_inbound rejects missing, non-u64, and duplicate ids via contracts.wire" {

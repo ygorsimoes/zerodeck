@@ -28,6 +28,20 @@ priv fn build_plugins_json(workers: Vec<PluginWorker>) -> str {
     }
 }
 
+priv fn live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
+    if coord.plugin_manager_ready {
+        return build_live_plugins_json(coord, workers)
+    }
+    build_plugins_json(workers)
+}
+
+priv fn live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    if coord.plugin_manager_ready {
+        return build_live_health_json(coord, workers)
+    }
+    build_health_json(workers)
+}
+
 priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_byte(91u8) // '['
@@ -75,6 +89,29 @@ priv fn dispatch_invoke_plugin(
     args_json: str,
     legacy: bool = false,
 ) -> Vec<OutboundWs> needs { std.sys.Net } {
+    if coord.safe_mode {
+        return coord.fail_ipc(now_ns, ipc_id, "SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")
+    }
+    for d in coord.disabled_plugins.clone() {
+        if d == plugin_name {
+            return coord.fail_ipc(now_ns, ipc_id, "PluginDisabledError", "plugin `${plugin_name}` is disabled")
+        }
+    }
+    for idx in 0u64..coord.plugins.len() {
+        let p = coord.plugins[idx].clone()
+        if p.name == plugin_name {
+            if p.passive {
+                return coord.fail_ipc(now_ns, ipc_id, "PassivePluginError", "plugin `${plugin_name}` has no backend worker")
+            }
+            break
+        }
+    }
+    match plugin_failure_reason(coord.clone(), plugin_name.clone()) {
+        .Some(reason) => {
+            return coord.fail_ipc(now_ns, ipc_id, "PluginBlockedError", "plugin `${plugin_name}` cannot start: ${reason}")
+        }
+        .None => {}
+    }
     let found = false
     let n = workers.len_linear()
     for i in 0u64..n {
@@ -102,7 +139,7 @@ priv fn process_ws_message(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, gateway_fetch.FetchTls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
         .Invalid { id, code: _, message } => {
@@ -113,12 +150,12 @@ priv fn process_ws_message(
         }
         .Call { call } => {
             let plugins_json = if call.route == "loader/get_plugins" {
-                build_plugins_json(workers)
+                live_plugins_json(coord, workers)
             } else {
                 "[]"
             }
             let health_json = if call.route == "zerodeck/health" {
-                build_health_json(workers)
+                live_health_json(coord, workers)
             } else {
                 "[]"
             }
@@ -140,12 +177,12 @@ priv fn process_ws_message(
         .FullSync { calls } => {
             for call in calls {
                 let plugins_json = if call.route == "loader/get_plugins" {
-                    build_plugins_json(workers)
+                    live_plugins_json(coord, workers)
                 } else {
                     "[]"
                 }
                 let health_json = if call.route == "zerodeck/health" {
-                    build_health_json(workers)
+                    live_health_json(coord, workers)
                 } else {
                     "[]"
                 }
@@ -348,10 +385,12 @@ priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str)
 
 priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Stdio,
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Signals,
     std.sys.Unix,
@@ -368,10 +407,12 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
 /// SIGTERM only after the signal watcher and listener are live, instead of racing a startup sleep.
 priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs {
     std.sys.Stdio,
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Signals,
     std.sys.Unix,
@@ -388,7 +429,17 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
     let python_probe = probe_python_host_detail(cfg.python_bin, cfg.python_host_dir)
     let python_host_ready = python_probe.is_ready()
-    let discovered = discover_plugins(cfg.plugins_dir)
+    let discovered = if cfg.check_config {
+        discover_plugins(cfg.plugins_dir.clone())
+    } else {
+        match reconcile_plugin_installations(cfg.plugins_dir.clone()) {
+            .Ok(()) => discover_plugins(cfg.plugins_dir.clone()),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd plugin installation reconciliation failed: ${err}")
+                return 1i32
+            }
+        }
+    }
     std.sys.Stdio.eprintln(
         "zerodeckd starting version=${cfg.version} plugins_dir=${cfg.plugins_dir} discovered=${discovered.len()} python_host_ready=${python_host_ready}",
     )
@@ -408,6 +459,36 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             return 1i32
         }
     }
+
+    let coord = CallCoordinator.new()
+    coord.version = cfg.version.clone()
+    coord.build_id = cfg.build_id.clone()
+    coord.safe_mode = cfg.safe_mode
+    coord.python_host_ready = python_host_ready
+    coord.invocation_id = cfg.invocation_id.clone()
+    coord.settings_json = load_settings_json(cfg.settings_dir.clone())
+    coord.update_status_raw = load_update_status_raw(cfg.update_status_path.clone())
+    coord.filepicker_home = cfg.user_home.clone()
+    coord.filepicker_roots = filepicker_roots_for(cfg.clone())
+    coord.plugins = discovered.clone()
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = cfg.plugins_dir.clone()
+    coord.settings_dir = cfg.settings_dir.clone()
+    coord.data_dir = cfg.runtime_dir.clone()
+    coord.log_dir = cfg.log_dir.clone()
+    coord.python_bin = cfg.python_bin.clone()
+    coord.python_host_dir = cfg.python_host_dir.clone()
+    coord.user_home = cfg.user_home.clone()
+    coord.update_root = cfg.update_root.clone()
+    coord.controller_path = cfg.controller_path.clone()
+    match std.sys.Env.var("ZERODECK_SYSTEMCTL") {
+        .Some(v) => if v.len() > 0u64 {
+            coord.systemctl_path = v
+        }
+        .None => {}
+    }
+    apply_loader_settings(mut coord)
+    init_admin(mut coord)
 
     let workers = Vec.new_linear<PluginWorker>()
     let eff_cfg = cfg.clone()
@@ -430,19 +511,31 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
     if !eff_cfg.safe_mode && python_host_ready {
         let gen_seq: u64 = 1u64
-        for p in discovered {
+        for idx in 0u64..coord.plugins.len() {
+            let p = coord.plugins[idx].clone()
             let pname = p.name.clone()
-            match spawn_plugin_worker(eff_cfg, p, gen_seq) {
+            let disabled = false
+            for d in coord.disabled_plugins.clone() {
+                if d == pname {
+                    disabled = true
+                }
+            }
+            if p.passive || disabled {
+                continue
+            }
+            match spawn_plugin_worker(eff_cfg.clone(), p, gen_seq) {
                 .Ok(w) => {
                     std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${pname} pid=${w.pid}")
                     workers.push_linear(move w)
                 }
                 .Err(err) => {
+                    plugin_failure_set(mut coord, pname.clone(), err.clone())
                     std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
                 }
             }
             gen_seq = gen_seq + 1u64
         }
+        coord.plugin_generation = gen_seq
     }
 
     let queue = gateway_http.WsDetachQueue.new()
@@ -497,6 +590,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let bound_port = server.port()
+    init_cef(mut coord, cfg.clone(), bound_port)
     std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
     let _ = notify.ready()
     if ready_raw >= 0i32 {
@@ -512,16 +606,6 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         std.sys.Net.close_quiet(move fd)
     }
 
-    let coord = CallCoordinator.new()
-    coord.version = cfg.version.clone()
-    coord.build_id = cfg.build_id.clone()
-    coord.safe_mode = cfg.safe_mode
-    coord.python_host_ready = python_host_ready
-    coord.invocation_id = cfg.invocation_id.clone()
-    coord.settings_json = load_settings_json(cfg.settings_dir)
-    coord.update_status_raw = load_update_status_raw(cfg.update_status_path)
-    coord.filepicker_home = cfg.user_home.clone()
-    coord.filepicker_roots = filepicker_roots_for(cfg)
     let notified_stopping = false
     let shutdown_deadline_ns: u64 = 0u64
 
@@ -532,6 +616,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 .Err(_) => false,
             }
             let now_ns = std.sys.Clock.now()
+            step_cef(mut coord, now_ns)
 
             if server.is_draining() && !notified_stopping {
                 notified_stopping = true
@@ -566,6 +651,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
 
             // Poll Python workers for completed IPC replies and route them to attached WS clients.
             poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+            reconcile_plugin_workers(mut coord, mut workers, eff_cfg.clone())
             persist_settings_if_dirty(mut coord, cfg.settings_dir)
 
             // Exit promptly once draining finishes or the 12 s budget elapses.

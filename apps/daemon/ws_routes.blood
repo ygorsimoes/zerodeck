@@ -83,6 +83,45 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
     .Ok(ob.finish())
 }
 
+pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
+    let .Ok(segments) = inventory.parse_dotted_segments(key) else {
+        return .Err("invalid setting: `${key}`")
+    }
+    let value = match (try std.json.Value.parse(value_json)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid JSON value for setting `${key}`"),
+    }
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.object().finish(),
+    }
+    let obj_root = if root is .Object { .. } {
+        root
+    } else {
+        std.json.object().finish()
+    }
+    let updated = json_set_path(obj_root, segments, 0u64, value, key.clone())?
+    .Ok(std.json.encode(updated))
+}
+
+/// Removes a top-level key from the settings object (used to retire legacy managed keys).
+pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => return "{}".clone(),
+    }
+    if root is .Object { keys, values } {
+        let ob = std.json.object()
+        for i in 0u64..keys.len() {
+            if keys[i] != key {
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+        }
+        return std.json.encode(ob.finish())
+    }
+    "{}".clone()
+}
+
 priv fn settings_set(settings_json: str, key: str, value: std.json.Value) -> Result<str, str> {
     if inventory.is_managed_loader_key(key) {
         return .Err("setting `${key}` is managed by loader lifecycle methods; use set_plugin_order / enable_plugin / disable_plugin")
@@ -188,7 +227,17 @@ pub fn dispatch_route(
     plugins_json: str,
     filepicker_json: Option<str>,
     filepicker_error: Option<(str, str)>,
-) -> Result<str, (str, str)> {
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.FetchTls,
+} {
     if route == "utilities/filepicker" {
         if filepicker_error is .Some(err) {
             return .Err((err.0.clone(), err.1.clone()))
@@ -212,21 +261,40 @@ pub fn dispatch_route(
             .Ok(n) => n,
             .Err(msg) => return .Err(("ValueError", msg)),
         }
+        if coord.plugin_manager_ready {
+            match reload_plugin_managed(mut coord, name) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
         if !plugin_loaded(plugins_json, name.clone()) {
             return .Err(("PluginNotFoundError", "plugin `${name}` is not loaded"))
         }
         return .Ok("true")
     }
     if route == "loader/install_plugin" || route == "utilities/install_plugin" {
-        match parse_install_request(args_json) {
-            .Ok(_) => return .Err(("BackendError", "plugin manager is not initialized")),
+        let req = match parse_install_request(args_json) {
+            .Ok(r) => r,
             .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if !coord.plugin_manager_ready {
+            return .Err(("BackendError", "plugin manager is not initialized"))
+        }
+        match install_plugin_managed(mut coord, req) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
         }
     }
     if route == "loader/uninstall_plugin" {
         let parsed = match parse_uninstall_args(args_json) {
             .Ok(v) => v,
             .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if coord.plugin_manager_ready {
+            match uninstall_plugin_managed(mut coord, parsed.0, parsed.1) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
         }
         if !plugin_loaded(plugins_json, parsed.0.clone()) {
             return .Err(("PluginNotFoundError", "plugin `${parsed.0}` is not loaded"))
@@ -238,10 +306,16 @@ pub fn dispatch_route(
             .Ok(n) => n,
             .Err(msg) => return .Err(("ValueError", msg)),
         }
+        let disabling = route == "loader/disable_plugin"
+        if coord.plugin_manager_ready {
+            match set_plugin_disabled(mut coord, name, disabling) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
         if !plugin_loaded(plugins_json, name.clone()) {
             return .Err(("PluginNotFoundError", "plugin `${name}` is not loaded"))
         }
-        let disabling = route == "loader/disable_plugin"
         let next = Vec.new<str>()
         let already = false
         for p in coord.disabled_plugins {
@@ -275,6 +349,12 @@ pub fn dispatch_route(
             .Ok(o) => o,
             .Err(msg) => return .Err(("ValueError", msg)),
         }
+        if coord.plugin_manager_ready {
+            match set_plugin_order_managed(mut coord, order) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
         coord.plugin_order = order
         return .Ok("true")
     }
@@ -294,6 +374,12 @@ pub fn dispatch_route(
             .Ok(next_json) => {
                 coord.settings_json = next_json
                 coord.settings_dirty = true
+                if coord.plugin_manager_ready {
+                    match persist_loader_settings(mut coord) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err),
+                    }
+                }
                 return .Ok("true")
             }
             .Err(msg) => return .Err(("ValueError", msg)),
@@ -302,84 +388,59 @@ pub fn dispatch_route(
     if route == "zerodeck/update_status" {
         return .Ok(update_status_reply_json(coord))
     }
-    if route == "zerodeck/system/status"
-        || route == "zerodeck/system/check"
-        || route == "zerodeck/system/plan"
-        || route == "zerodeck/system/authorize"
-        || route == "zerodeck/system/apply"
-        || route == "zerodeck/system/operation"
-        || route == "zerodeck/system/cancel"
-    {
-        if !coord.admin_available {
-            return .Err(("AdminUnavailableError", "QAM administration is unavailable"))
-        }
-        if route == "zerodeck/system/status" {
-            return .Ok("{\"schema\":1,\"installed\":{\"version\":${std.json.encode(coord.version)},\"build_id\":${std.json.encode(coord.build_id)},\"channel\":null,\"digest\":null},\"selected_channel\":null,\"available\":null,\"rollback_available\":false,\"pinned\":false,\"preview\":null,\"operation\":null,\"pending_plan\":null,\"qam\":{\"surface\":\"none\",\"phase\":\"waiting\",\"registered\":false,\"mounted\":false,\"visible\":false,\"reason\":null},\"admin_authorization\":\"cli-only\",\"capabilities\":[\"qam-status-v2\"]}")
-        }
-        if route == "zerodeck/system/operation" {
-            let _ = parse_plan_id_arg(args_json)?
-            return .Ok("null")
-        }
-        if route == "zerodeck/system/cancel" {
-            let _ = parse_plan_id_arg(args_json)?
-            return .Ok("{\"cancelled\":true}")
-        }
-        if route == "zerodeck/system/authorize" || route == "zerodeck/system/apply" {
-            let _ = parse_plan_id_arg(args_json)?
-            return .Err(("AdminAuthorizationRequired", "administrative authorization is required: pkexec zerodeck-authorize"))
-        }
-        if route == "zerodeck/system/plan" {
-            let args = match parse_args_array(args_json) {
-                .Ok(a) => a,
-                .Err(msg) => return .Err(("ValueError", msg)),
-            }
-            if args.len() == 0u64 || args[0u64] is .Null {
-                return .Err(("ValueError", "missing admin action"))
-            }
-            if !(args[0u64] is .Object { .. }) {
-                return .Err(("ValueError", "invalid admin action"))
-            }
-            return .Err(("AdminRejected", "QAM administration plan backend is not connected"))
-        }
-        return .Err(("AdminRejected", "QAM administration check backend is not connected"))
+    if route == "zerodeck/system/status" {
+        return .Ok(admin_status_json(coord, now_ns))
     }
-    if route == "zerodeck/cef/confirm" || route == "zerodeck/cef/heartbeat" {
-        if !coord.cef_available {
-            return .Err(("CefUnavailableError", "the CEF supervisor is not running"))
+    if route == "zerodeck/system/check" {
+        match admin_check_json(coord) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
         }
-        let confirm = route == "zerodeck/cef/confirm"
-        let label = if confirm { "confirmation" } else { "heartbeat" }
+    }
+    if route == "zerodeck/system/plan" {
         let args = match parse_args_array(args_json) {
             .Ok(a) => a,
             .Err(msg) => return .Err(("ValueError", msg)),
         }
-        if args.len() == 0u64 || !(args[0u64] is .Object { .. }) {
-            return .Err(("ValueError", "missing ${label} object"))
+        if args.len() == 0u64 || args[0u64] is .Null {
+            return .Err(("ValueError", "missing admin action"))
         }
-        let obj = args[0u64].clone()
-        let has_instance = false
-        let has_context = false
-        let has_attempt = false
-        if obj is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                if keys[i] == "instance" && values[i] is .Str(_) {
-                    has_instance = true
-                } else if keys[i] == "context" && values[i] is .Str(_) {
-                    has_context = true
-                } else if keys[i] == "attempt" && values[i] is .Str(_) {
-                    has_attempt = true
-                }
-            }
+        if !(args[0u64] is .Object { .. }) {
+            return .Err(("ValueError", "invalid admin action"))
         }
-        if !has_instance || !has_context || !has_attempt {
-            return .Err(("ValueError", "invalid CEF ${label}: missing bound fields"))
+        match admin_plan_json(mut coord, args[0u64].clone(), now_ns) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
         }
-        let reason = if confirm {
-            "confirmation does not match the current daemon instance, context and attempt"
-        } else {
-            "heartbeat does not match the current daemon instance, context and attempt"
+    }
+    if route == "zerodeck/system/authorize" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_authorize_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
         }
-        return .Err(("StaleCefConfirmation", reason))
+    }
+    if route == "zerodeck/system/apply" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_apply_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/operation" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        return .Ok(admin_operation_json(coord, plan_id))
+    }
+    if route == "zerodeck/system/cancel" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_cancel_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/cef/confirm" || route == "zerodeck/cef/heartbeat" {
+        let confirm = route == "zerodeck/cef/confirm"
+        return cef_confirmation_route(mut coord, args_json, confirm, now_ns)
     }
     if !is_known_ws_route(route) {
         return .Err(("RouteNotFoundError", "Route `${route}` does not exist."))

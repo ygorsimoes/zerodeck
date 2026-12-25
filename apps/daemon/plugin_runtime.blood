@@ -1,0 +1,1452 @@
+/// Live plugin manager adapter for `zerodeckd`: discovery, settings persistence, transactional
+/// install/uninstall, enable/disable/order and reload over `std.sys.Fs`, `archives`, `hash` and
+/// the pure `plugins` decision package.
+namespace daemon
+
+pub const MAX_PLUGIN_ARCHIVE_BYTES: u64 = archives.DEFAULT_MAX_ARCHIVE_BYTES
+pub const MAX_PLUGIN_EXTRACT_BYTES: u64 = archives.DEFAULT_MAX_TOTAL_BYTES
+priv const HASH_CHUNK_BYTES: u64 = 65_536u64
+
+priv fn opt_str_json(value: Option<str>) -> str {
+    match value {
+        .Some(s) => std.json.encode(s),
+        .None => "null".clone(),
+    }
+}
+
+/// Serializes a JSON array of strings.
+pub fn string_array_json(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 8u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(std.json.encode(items[i].clone()))
+    }
+    out.push_byte(93u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]".clone(),
+    }
+}
+
+priv fn parse_string_array(value: std.json.Value) -> Option<Vec<str>> {
+    let .List(items) = value else {
+        return .None
+    }
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        let item = items[i].clone()
+        let .Some(s) = item.as_str() else {
+            return .None
+        }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+fn field_of(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                found = .Some(values[i].clone())
+            }
+        }
+    }
+    found
+}
+
+/// Parses `loader.json` into coordinator state (disabled plugins, plugin order).
+pub fn apply_loader_settings(mut coord: CallCoordinator) {
+    let root = match (try std.json.Value.parse(coord.settings_json.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if !(root is .Object { .. }) {
+        return
+    }
+    let primary: Option<Vec<str>> = match field_of(root.clone(), plugins.DISABLED_PLUGINS_KEY.clone()) {
+        .Some(v) => parse_string_array(v),
+        .None => .None,
+    }
+    let legacy: Option<Vec<str>> = match field_of(root.clone(), plugins.LEGACY_DISABLED_PLUGINS_KEY.clone()) {
+        .Some(v) => parse_string_array(v),
+        .None => .None,
+    }
+    coord.disabled_plugins = plugins.resolve_disabled_list(primary, legacy)
+    let order = Vec.new<str>()
+    match field_of(root.clone(), plugins.PLUGIN_ORDER_KEY.clone()) {
+        .Some(v) => match parse_string_array(v) {
+            .Some(list) => order = list,
+            .None => {}
+        }
+        .None => {}
+    }
+    coord.plugin_order = order.clone()
+}
+
+priv fn allow_unverified_installs(settings_json: str) -> bool {
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match field_of(root.clone(), "developer".clone()) {
+        .Some(dev) => match field_of(dev, "allow_unverified_installs".clone()) {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Persists `coord.settings_json` atomically to `<settings_dir>/loader.json`.
+pub fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    if coord.settings_dir.len() == 0u64 {
+        coord.settings_dirty = false
+        return .Ok(())
+    }
+    let dir = coord.settings_dir.clone()
+    match storage.create_dir_mode(dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create settings directory: ${storage.platform_error_message(err)}")),
+    }
+    let path = "${dir}/loader.json"
+    let bytes = std.bytes.of_str(coord.settings_json.clone())
+    match storage.write_durable_mode(path, bytes.view_of(), 0o644u32, .Stable) {
+        .Ok(()) => {
+            coord.settings_dirty = false
+            .Ok(())
+        }
+        .Err(err) => .Err(("BackendError", "cannot write loader.json: ${storage.platform_error_message(err)}")),
+    }
+}
+
+fn update_disabled_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let json = string_array_json(coord.disabled_plugins.clone())
+    let updated = match settings_set_json(coord.settings_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), json) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    coord.settings_json = settings_remove_top_key(updated, plugins.LEGACY_DISABLED_PLUGINS_KEY.clone())
+    coord.settings_dirty = true
+    persist_loader_settings(mut coord)
+}
+
+fn update_order_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let json = string_array_json(coord.plugin_order.clone())
+    let updated = match settings_set_json(coord.settings_json.clone(), plugins.PLUGIN_ORDER_KEY.clone(), json) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    coord.settings_json = updated
+    coord.settings_dirty = true
+    persist_loader_settings(mut coord)
+}
+
+/// Strips a removed plugin name from `pluginOrder` and disabled lists and persists.
+fn strip_plugin_from_settings(mut coord: CallCoordinator, name: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let next_disabled = Vec.new<str>()
+    for p in coord.disabled_plugins.clone() {
+        if p != name {
+            next_disabled.push(p.clone())
+        }
+    }
+    coord.disabled_plugins = next_disabled
+    let next_order = Vec.new<str>()
+    for p in coord.plugin_order.clone() {
+        if p != name {
+            next_order.push(p.clone())
+        }
+    }
+    coord.plugin_order = next_order
+    let root = match (try std.json.Value.parse(coord.settings_json.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(()),
+    }
+    if root is .Object { keys, values } {
+        let ob = std.json.object()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == plugins.DISABLED_PLUGINS_KEY || k == plugins.LEGACY_DISABLED_PLUGINS_KEY || k == plugins.PLUGIN_ORDER_KEY {
+                continue
+            }
+            ob.push(k.clone(), values[i].clone())
+        }
+        coord.settings_json = std.json.encode(ob.finish())
+    }
+    let disabled_json = string_array_json(coord.disabled_plugins.clone())
+    if settings_set_json(coord.settings_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), disabled_json) is .Ok(with_disabled) {
+        coord.settings_json = with_disabled
+    }
+    let order_json = string_array_json(coord.plugin_order.clone())
+    if settings_set_json(coord.settings_json.clone(), plugins.PLUGIN_ORDER_KEY.clone(), order_json) is .Ok(with_order) {
+        coord.settings_json = with_order
+    }
+    coord.settings_dirty = true
+    persist_loader_settings(mut coord)
+}
+
+/// Finds a plugin by manifest name or directory entry name.
+pub fn find_known_plugin(coord: CallCoordinator, id: str) -> Option<DiscoveredPlugin> {
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if p.name == id || (!p.directory.is_empty() && p.directory == id) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
+    let next = Vec.new<DiscoveredPlugin>()
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if p.directory != plugin.directory && p.name != plugin.name {
+            next.push(p.clone())
+        }
+    }
+    next.push(plugin.clone())
+    next.sort_by(|a: DiscoveredPlugin, b: DiscoveredPlugin| -> std.Ordering {
+        std.text.cmp(a.directory, b.directory)
+    })
+    coord.plugins = next
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    coord.plugin_mutation_dirty = true
+}
+
+fn remove_plugin_entry(mut coord: CallCoordinator, directory: str) {
+    let next = Vec.new<DiscoveredPlugin>()
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if p.directory != directory {
+            next.push(p.clone())
+        }
+    }
+    coord.plugins = next
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    coord.plugin_mutation_dirty = true
+}
+
+fn lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if lstat_optional(path.clone()) is .Some(_) {
+        let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+    }
+}
+
+fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    match lstat_optional(path.clone()) {
+        .Some(st) => {
+            if st.kind is .Dir {
+                let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+            } else {
+                let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?; () } catch { _ => () }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    try {
+        let p = std.path.parent_in(.Posix, path)?
+        if p.len() == 0u64 { ".".clone() } else { p }
+    } catch {
+        _ => ".".clone(),
+    }
+}
+
+fn ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    if parent == "." {
+        return .Ok(())
+    }
+    match storage.create_dir_mode(parent.clone(), 0o755u32) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err("cannot create directory `${parent}`: ${storage.platform_error_message(err)}"),
+    }
+}
+
+fn write_extracted_file(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    match ensure_parent_dir(path.clone()) {
+        .Ok(()) => {}
+        .Err(msg) => return .Err(msg),
+    }
+    let safe_mode = mode & 0o777u32
+    let file_mode = if safe_mode == 0u32 {
+        0o644u32
+    } else if (safe_mode & 0o111u32) != 0u32 {
+        0o755u32
+    } else {
+        0o644u32
+    }
+    match storage.write_durable_mode(path, bytes, file_mode, .Stable) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err("cannot extract archive file: ${storage.platform_error_message(err)}"),
+    }
+}
+
+fn new_uuid_text() -> Result<str, (str, str)> needs { std.sys.Random } {
+    let res: Result<std.Uuid, std.os.Errno> = try {
+        .Ok(std.Uuid.v4()?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(u) => .Ok(u.text()),
+        .Err(_) => .Err(("BackendError", "could not allocate a random plan or install id".clone())),
+    }
+}
+
+priv fn hash_fd(fd: std.os.Fd, size: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let hasher = hash.Sha256.new()
+    let off = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    while off < size {
+        chunk.clear()
+        let rem = size - off
+        let want = if rem < HASH_CHUNK_BYTES { rem } else { HASH_CHUNK_BYTES }
+        let n: u64 = match (try std.sys.Fs.read_at(fd, off, want, mut chunk)) {
+            .Ok(got) => got,
+            .Err(err) => {
+                return .Err(("BackendError", "cannot hash archive: ${storage.io_error_detail(err)}"))
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher = hasher.update(chunk.view_of())
+        off = off + n
+    }
+    .Ok(std.enc.hex_str(hasher.finish()))
+}
+
+pub fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(st) => st,
+        .Err(err) => return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
+    }
+    if st.kind is .Symlink {
+        return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+    }
+    if !(st.kind is .File) {
+        return .Err(("ValueError", "install source must be a regular file".clone()))
+    }
+    if st.len > max_bytes {
+        return .Err(("BackendError", "archive exceeds the maximum size of ${max_bytes} bytes".clone()))
+    }
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}")),
+    }
+    let result = hash_fd(fd, st.len)
+    std.sys.Fs.close_quiet(move fd)
+    result
+}
+
+priv fn normalize_zip_mode(entry: archives.ZipEntry) -> u32 {
+    let mode = entry.unix_mode ?? 0u32
+    if (mode & 0o111u32) != 0u32 { 0o755u32 } else { 0o644u32 }
+}
+
+priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let limits = archives.ZipLimits.default()
+    let opened: Result<archives.ZipReader, (str, str)> = try {
+        let r = archives.ZipReader.from_fd(move fd, limits)?
+        .Ok(r)
+    } catch {
+        _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive".clone())),
+    }
+    let reader = match move opened {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(err),
+    }
+    defer archives.ZipReader.close(move reader)
+    let entries = archives.ZipReader.entries(reader)
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        let dest = "${raw_dir}/${entry.path}"
+        if entry.is_dir {
+            match storage.create_dir_mode(dest.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(("ArchiveError", "cannot create archive directory: ${storage.platform_error_message(err)}")),
+            }
+            continue
+        }
+        let content = Vec.new<u8>()
+        let stream = match (try archives.ZipReader.open_entry(reader, i)) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("ArchiveError", "invalid ZIP entry".clone())),
+        }
+        loop {
+            let part: Vec<u8> = []
+            let step_res: Result<Option<u64>, (str, str)> = try {
+                let n = stream.next(mut part, 65_536u64)?
+                .Ok(n)
+            } catch {
+                _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification".clone())),
+            }
+            match move step_res {
+                .Ok(.Some(_)) => content.push_bytes(part.view_of()),
+                .Ok(.None) => break,
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+        total = total + content.len()
+        if total > MAX_PLUGIN_EXTRACT_BYTES {
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+        }
+        let mode = normalize_zip_mode(entry.clone())
+        match write_extracted_file(dest, content.view_of(), mode) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(("ArchiveError", msg)),
+        }
+    }
+    .Ok(())
+}
+
+priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let limits = archives.TarLimits.default()
+    let opened: Result<archives.TarReader, (str, str)> = try {
+        let r = archives.TarReader.from_fd(move fd, limits)?
+        .Ok(r)
+    } catch {
+        _ => .Err(("ArchiveError", "invalid or unsafe TAR archive".clone())),
+    }
+    let reader = match move opened {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(err),
+    }
+    defer archives.TarReader.close(move reader)
+    let total: u64 = 0u64
+    loop {
+        let next_res: Result<Option<archives.TarEntry>, (str, str)> = try {
+            let n = reader.next_entry()?
+            .Ok(n)
+        } catch {
+            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry".clone())),
+        }
+        let next = match move next_res {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let .Some(entry) = next else {
+            break
+        }
+        match plugins.validate_safe_install_mode(entry.mode & 0o777u32) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone())),
+        }
+        let dest = "${raw_dir}/${entry.path}"
+        if entry.kind is .Directory {
+            match storage.create_dir_mode(dest.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(("ArchiveError", "cannot create archive directory: ${storage.platform_error_message(err)}")),
+            }
+            continue
+        }
+        let content = Vec.new<u8>()
+        loop {
+            let part: Vec<u8> = []
+            let step_res: Result<Option<u64>, (str, str)> = try {
+                let n = reader.next_data(mut part, 65_536u64)?
+                .Ok(n)
+            } catch {
+                _ => .Err(("ArchiveError", "truncated TAR entry".clone())),
+            }
+            match move step_res {
+                .Ok(.Some(_)) => content.push_bytes(part.view_of()),
+                .Ok(.None) => break,
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+        total = total + content.len()
+        if total > MAX_PLUGIN_EXTRACT_BYTES {
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+        }
+        match write_extracted_file(dest, content.view_of(), entry.mode) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(("ArchiveError", msg)),
+        }
+    }
+    .Ok(())
+}
+
+priv fn extract_archive_to(path: str, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(st) => st,
+        .Err(err) => return .Err(("ValueError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
+    }
+    if st.kind is .Symlink {
+        return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+    }
+    if !(st.kind is .File) {
+        return .Err(("ValueError", "install source must be a regular file".clone()))
+    }
+    if st.len > MAX_PLUGIN_ARCHIVE_BYTES {
+        return .Err(("BackendError", "archive exceeds the maximum size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+    }
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    let magic = std.bytes.Bytes.with_capacity(4u64)
+    let got: u64 = match (try std.sys.Fs.read_at(fd, 0u64, 4u64, mut magic)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let is_zip = got >= 2u64 && magic.byte(0u64) == 0x50u8 && magic.byte(1u64) == 0x4bu8
+    if is_zip {
+        return extract_zip_archive(move fd, raw_dir)
+    }
+    extract_tar_archive(move fd, raw_dir)
+}
+
+struct ExtractedStaging {
+    staging_root: str,
+    staged_dir: str,
+    wrapper_dir: Option<str>,
+}
+
+priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<ExtractedStaging, (str, str)> needs { std.sys.Fs } {
+    let root_manifest = "${raw_dir}/plugin.json"
+    match lstat_optional(root_manifest) {
+        .Some(st) => {
+            if !(st.kind is .File) {
+                return .Err(("ArchiveError", "archive root plugin.json is not a regular file".clone()))
+            }
+            return .Ok(ExtractedStaging { staging_root, staged_dir: raw_dir.clone(), wrapper_dir: .None })
+        }
+        .None => {}
+    }
+    let entries = match (try std.sys.Fs.list(raw_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .Err(("ArchiveError", "cannot list extracted archive".clone())),
+    }
+    let kept = Vec.new<std.sys.DirEntry>()
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        if entry.name == "__MACOSX" || entry.name == ".DS_Store" {
+            continue
+        }
+        kept.push(entry)
+    }
+    if kept.len() != 1u64 {
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+    }
+    let wrapper = kept[0u64].clone()
+    if !(wrapper.kind is .Dir) || wrapper.name.starts_with(".") {
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+    }
+    let wrapper_path = "${raw_dir}/${wrapper.name}"
+    match lstat_optional("${wrapper_path}/plugin.json") {
+        .Some(st) => {
+            if !(st.kind is .File) {
+                return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+            }
+        }
+        .None => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone())),
+    }
+    .Ok(ExtractedStaging {
+        staging_root,
+        staged_dir: wrapper_path,
+        wrapper_dir: .Some(wrapper.name.clone()),
+    })
+}
+
+priv fn occupied_directories(coord: CallCoordinator) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for p in coord.plugins.clone() {
+        out.push(p.directory.clone())
+    }
+    if coord.plugins_dir.len() > 0u64 {
+        if (try std.sys.Fs.list(coord.plugins_dir.clone())) is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                let name = entries[i].clone().name
+                let exists = false
+                for existing in out.clone() {
+                    if existing == name {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    out.push(name)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let bytes = plugins.journal_to_bytes(journal)
+    match storage.write_durable_mode(path, bytes.view_of(), 0o600u32, .Stable) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(("BackendError", "cannot write installation journal: ${storage.platform_error_message(err)}")),
+    }
+}
+
+fn install_error_code(err: plugins.InstallError) -> (str, str) {
+    match err {
+        .MissingSha256 => ("MissingSha256Error", "missing required SHA-256 digest for remote installation".clone()),
+        .ConfirmationRequired => ("ConfirmationRequiredError", "local archive without SHA-256 requires explicit user confirmation".clone()),
+        .ManifestMismatch { field, expected, actual } => (
+            "ArchiveError",
+            "plugin manifest ${field} mismatch: expected `${expected}`, got `${actual}`".clone(),
+        ),
+        .InvalidDirectoryHint { hint } => ("ValueError", "invalid directory_hint `${hint}`".clone()),
+        other => ("BackendError", "invalid plugin install request: ${plugins.InstallError.code(other)}".clone()),
+    }
+}
+
+fn decode_file_uri(raw: str) -> Result<str, (str, str)> {
+    if !raw.starts_with("file://") {
+        return .Ok(raw.clone())
+    }
+    let rest = raw[7u64..raw.len()].clone()
+    if rest.starts_with("/") {
+        return .Ok(rest)
+    }
+    .Err(("ValueError", "invalid file:// URI `${raw}`".clone()))
+}
+
+/// Installs a plugin from a local or remote ZIP/TAR archive using the transactional journal layout.
+pub fn install_plugin_managed(
+    mut coord: CallCoordinator,
+    req: InstallRequest,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.FetchTls,
+} {
+    if coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+    }
+    let plugins_dir = if coord.plugins_dir.len() > 0u64 {
+        coord.plugins_dir.clone()
+    } else {
+        return .Err(("BackendError", "plugin manager is not initialized".clone()))
+    }
+    match storage.create_dir_mode(plugins_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create plugins directory: ${storage.platform_error_message(err)}")),
+    }
+    let allow_unverified = allow_unverified_installs(coord.settings_json.clone())
+    let temp_download = ""
+    defer {
+        if temp_download.len() > 0u64 {
+            remove_path_quiet(temp_download.clone())
+        }
+    }
+    let source_path: str = ""
+    let actual_sha: str = ""
+    if req.is_remote {
+        match plugins.validate_source_policy(.RemoteZip, req.sha256.clone(), false, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let fetch_cfg = match coord.fetch_config_override {
+            .Some(c) => c.clone(),
+            .None => gateway_fetch.FetchConfig.default(),
+        }
+        let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = provide { gateway_fetch.LiteralResolver } {
+            try {
+                .Ok(gateway_fetch.open_upstream_pinned(
+                    fetch_cfg.clone(),
+                    .Get,
+                    req.url_or_path.clone(),
+                    Vec.new<network_policy.HeaderPair>(),
+                    Vec.new<u8>(),
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+        }
+        let upstream = match move opened {
+            .Ok(u) => move u,
+            .Err(err) => {
+                let msg = gateway_fetch.fetch_error_message(err.clone())
+                let status = gateway_fetch.fetch_error_status(err.clone())
+                if status == 403u16 || status == 400u16 {
+                    return .Err(("HttpPolicyError", msg))
+                }
+                return .Err(("BackendError", msg))
+            }
+        }
+        if upstream.status != 200u16 {
+            let status = upstream.status
+            upstream.close()
+            return .Err(("BackendError", "plugin archive download returned HTTP ${status}".clone()))
+        }
+        let content = Vec.new<u8>()
+        loop {
+            let chunk_res: Result<Option<Vec<u8>>, gateway_fetch.FetchError> = try {
+                let chunk = upstream.read_chunk()?
+                .Ok(chunk)
+            } catch {
+                err => .Err(err),
+            }
+            match move chunk_res {
+                .Ok(.Some(chunk)) => {
+                    if content.len() + chunk.len() > MAX_PLUGIN_ARCHIVE_BYTES {
+                        upstream.close()
+                        return .Err(("BackendError", "download exceeded maximum allowed size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+                    }
+                    content.push_bytes(chunk.view_of())
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    upstream.close()
+                    return .Err(("BackendError", gateway_fetch.fetch_error_message(err)))
+                }
+            }
+        }
+        upstream.close()
+        let token_dl = new_uuid_text()?
+        let temp = "${plugins_dir}/.download-${token_dl}.zip"
+        let raw_content = std.bytes.Bytes.with_capacity(content.len())
+        raw_content.push_bytes(content.view_of())
+        match storage.write_durable_mode(temp.clone(), raw_content.view_of(), 0o600u32, .Stable) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(("BackendError", "cannot store downloaded plugin archive: ${storage.platform_error_message(err)}")),
+        }
+        temp_download = temp.clone()
+        source_path = temp
+        actual_sha = match sha256_file_hex(source_path.clone(), MAX_PLUGIN_ARCHIVE_BYTES) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(err),
+        }
+    } else {
+        let decoded = decode_file_uri(req.url_or_path.clone())?
+        let roots = coord.filepicker_roots.clone()
+        let safe_set = match storage.SafePathSet.from_existing(roots) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable".clone())),
+        }
+        let canonical = match safe_set.resolve(decoded.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots".clone())),
+        }
+        match plugins.validate_source_policy(.LocalZip, req.sha256.clone(), req.user_confirmed, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let st = match (try std.sys.Fs.lstat(canonical.clone())) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
+        }
+        if st.kind is .Symlink {
+            return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+        }
+        if !(st.kind is .File) {
+            return .Err(("ValueError", "install source must be a regular file".clone()))
+        }
+        if st.len > MAX_PLUGIN_ARCHIVE_BYTES {
+            return .Err(("BackendError", "archive exceeds the maximum size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+        }
+        source_path = canonical
+        actual_sha = match sha256_file_hex(source_path.clone(), MAX_PLUGIN_ARCHIVE_BYTES) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(err),
+        }
+    }
+    let expected_hash: Option<str> = match req.sha256.clone() {
+        .Some(raw) => {
+            let trimmed = std.text.lower(raw.trim().clone())
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+    if expected_hash is .Some(expected) {
+        if expected != actual_sha {
+            return .Err(("Sha256MismatchError", "SHA-256 mismatch: expected ${expected}, got ${actual_sha}".clone()))
+        }
+    }
+    let token = new_uuid_text()?
+    let staging_root = "${plugins_dir}/.zerodeck-install-${token}.extract-staging"
+    match storage.create_dir_mode(staging_root.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create staging directory: ${storage.platform_error_message(err)}")),
+    }
+    let raw_dir = "${staging_root}/raw"
+    match storage.create_dir_mode(raw_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot create extraction directory: ${storage.platform_error_message(err)}"))
+        }
+    }
+    match extract_archive_to(source_path.clone(), raw_dir.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let extracted = match find_staged_plugin(move raw_dir, move staging_root.clone()) {
+        .Ok(e) => e,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let staged_dir = extracted.staged_dir.clone()
+    let staged_plugin = match discover_single_plugin(staged_dir.clone(), "staged".clone()) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("ArchiveError", msg))
+        }
+    }
+    match plugins.validate_expected_manifest(
+        req.expected_name.clone(),
+        staged_plugin.name.clone(),
+        req.expected_version.clone(),
+        staged_plugin.version.clone(),
+    ) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    if coord.safe_mode {
+        remove_tree_quiet(staging_root)
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+    }
+    let daemon_is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => true,
+    }
+    let existing = find_known_plugin(coord.clone(), staged_plugin.name.clone())
+    let existing_root = match existing.clone() {
+        .Some(p) => p.root_flag,
+        .None => false,
+    }
+    match plugins.check_privileged_admin(daemon_is_root, existing_root, staged_plugin.root_flag, staged_plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("PluginAdministrationRequiredError", "plugin `${staged_plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone()))
+        }
+    }
+    let hint = match plugins.normalize_directory_hint(req.directory_hint.clone()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    let target_dir_name = match existing.clone() {
+        .Some(p) => p.directory.clone(),
+        .None => {
+            let base = match hint.clone() {
+                .Some(h) => h,
+                .None => match extracted.wrapper_dir.clone() {
+                    .Some(w) => plugins.sanitize_directory_name(w),
+                    .None => plugins.sanitize_directory_name(staged_plugin.name.clone()),
+                },
+            }
+            plugins.disambiguate_directory(base, occupied_directories(coord.clone()))
+        }
+    }
+    let target_path = "${plugins_dir}/${target_dir_name}"
+    let journal_path = "${plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
+    if lstat_optional(journal_path.clone()) is .Some(_) {
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone()))
+    }
+    let install_id = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let previous_token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let backup_name = plugins.parked_dir_name(target_dir_name.clone(), previous_token.clone())
+    let replaced = existing.is_some()
+    let journal = match plugins.begin(
+        target_dir_name.clone(),
+        actual_sha.clone(),
+        install_id.clone(),
+        if replaced { .Some(backup_name.clone()) } else { .None },
+        replaced,
+    ) {
+        .Ok(j) => j,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    let rev_bytes = std.bytes.of_str("${actual_sha}\n")
+    let id_bytes = std.bytes.of_str("${install_id}\n")
+    if storage.write_durable_mode("${staged_dir}/${plugins.PLUGIN_REVISION_FILE}", rev_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "cannot record plugin revision".clone()))
+    }
+    if storage.write_durable_mode("${staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "cannot record plugin install identity".clone()))
+    }
+    match write_journal(journal_path.clone(), journal.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let backup_path = "${plugins_dir}/${backup_name}"
+    if replaced {
+        if lstat_optional(target_path.clone()) is .Some(_) {
+            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+                remove_path_quiet(journal_path)
+                remove_tree_quiet(staging_root)
+                return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+            }
+        }
+    }
+    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(staged_dir.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+        .Ok(()) => {}
+        .Err(_) => {
+            if replaced {
+                let _ = try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))
+            }
+            let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(journal_path.clone()))
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot move the installed plugin into place".clone()))
+        }
+    }
+    let published = match plugins.on_published(journal.clone()) {
+        .Ok(j) => j,
+        .Err(_) => journal.clone(),
+    }
+    if write_journal(journal_path.clone(), published.clone()) is .Err(_) {
+        let _ = try std.sys.Fs.remove_tree(target_path.clone())
+        if replaced && lstat_optional(backup_path.clone()) is .Some(_) {
+            let _ = try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))
+        }
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(journal_path.clone()))
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "cannot record plugin install publication".clone()))
+    }
+    let confirmed = match plugins.on_confirmed(published.clone()) {
+        .Ok(j) => j,
+        .Err(_) => published.clone(),
+    }
+    let _ = write_journal(journal_path.clone(), confirmed.clone())
+    if replaced {
+        remove_path_quiet(backup_path)
+    }
+    remove_path_quiet(journal_path)
+    remove_tree_quiet(staging_root)
+
+    let discovered = match discover_single_plugin(target_path.clone(), target_dir_name.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(("BackendError", msg)),
+    }
+    replace_plugin_entry(mut coord, discovered.clone())
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(replaced)}}"
+    .Ok(outcome)
+}
+
+/// Enables or disables an installed plugin by manifest name and persists `loader.json`.
+pub fn set_plugin_disabled(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    disable: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if !disable && coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+    }
+    let name = plugin.name.clone()
+    let next = Vec.new<str>()
+    let present = false
+    for p in coord.disabled_plugins.clone() {
+        if p == name {
+            present = true
+            if !disable {
+                continue
+            }
+        }
+        next.push(p.clone())
+    }
+    if disable && !present {
+        next.push(name.clone())
+    }
+    coord.disabled_plugins = next
+    match update_disabled_settings(mut coord) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    coord.plugin_mutation_dirty = true
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    .Ok("true".clone())
+}
+
+/// Updates `pluginOrder` and persists `loader.json`.
+pub fn set_plugin_order_managed(
+    mut coord: CallCoordinator,
+    order: Vec<str>,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    coord.plugin_order = order.clone()
+    match update_order_settings(mut coord) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    coord.plugin_mutation_dirty = true
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    .Ok("true".clone())
+}
+
+/// Reloads metadata for an installed plugin from disk and schedules its worker replacement.
+pub fn reload_plugin_managed(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+    }
+    let .Some(existing) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    let disabled = false
+    for p in coord.disabled_plugins.clone() {
+        if p == existing.name {
+            disabled = true
+        }
+    }
+    if disabled {
+        return .Err(("PluginDisabledError", "plugin `${existing.name}` is disabled".clone()))
+    }
+    let dir_path = "${coord.plugins_dir}/${existing.directory}"
+    if lstat_optional(dir_path.clone()) is .None {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    let refreshed = match discover_single_plugin(dir_path, existing.directory.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(("BackendError", msg)),
+    }
+    for p in coord.plugins.clone() {
+        if p.directory != existing.directory && p.name == refreshed.name {
+            return .Err(("DuplicatePluginNameError", "plugin name `${refreshed.name}` is already used by directory `${p.directory}`".clone()))
+        }
+    }
+    if refreshed.name != existing.name {
+        coord.plugin_reload_pending.push(existing.name.clone())
+    } else if lstat_optional("${dir_path}/main.py") is .Some(_) || refreshed.has_native_backend {
+        let exists = false
+        for r in coord.plugin_reload_pending.clone() {
+            if r == refreshed.name {
+                exists = true
+            }
+        }
+        if !exists {
+            coord.plugin_reload_pending.push(refreshed.name.clone())
+        }
+    }
+    replace_plugin_entry(mut coord, refreshed)
+    .Ok("true".clone())
+}
+
+/// Removes an installed plugin tree, its install journal/parked backups and optionally its data.
+pub fn uninstall_plugin_managed(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    purge_data: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    let daemon_is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => true,
+    }
+    match plugins.check_privileged_admin(daemon_is_root, plugin.root_flag, plugin.root_flag, plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
+    }
+    let plugins_dir = coord.plugins_dir.clone()
+    let dir_name = plugin.directory.clone()
+    let journal_path = "${plugins_dir}/${plugins.journal_file_name(dir_name.clone())}"
+    remove_path_quiet(journal_path)
+    let prefix = ".${dir_name}.previous-"
+    match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let name = entries[i].clone().name
+                if name.starts_with(prefix.clone()) {
+                    remove_path_quiet("${plugins_dir}/${name}")
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    remove_path_quiet("${plugins_dir}/${dir_name}")
+    if purge_data {
+        if coord.settings_dir.len() > 0u64 {
+            remove_path_quiet("${coord.settings_dir}/${dir_name}")
+        }
+        if coord.data_dir.len() > 0u64 {
+            remove_path_quiet("${coord.data_dir}/${dir_name}")
+        }
+    }
+    remove_plugin_entry(mut coord, dir_name.clone())
+    let remove_failure = false
+    match strip_plugin_from_settings(mut coord, plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(_) => remove_failure = true,
+    }
+    if remove_failure {
+        return .Err(("BackendError", "plugin was removed but loader.json could not be updated".clone()))
+    }
+    .Ok("true".clone())
+}
+
+pub fn wire_plugin_state(raw: str) -> str {
+    if raw == "starting" || raw == "Starting" {
+        "Starting".clone()
+    } else if raw == "running" || raw == "Running" {
+        "Running".clone()
+    } else if raw == "backing_off" || raw == "BackingOff" {
+        "BackingOff".clone()
+    } else if raw == "failed" || raw == "Failed" {
+        "Failed".clone()
+    } else if raw == "stopping" || raw == "Stopping" {
+        "Stopping".clone()
+    } else {
+        "Stopped".clone()
+    }
+}
+
+pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
+    let next = Vec.new<(str, str)>()
+    for i in 0u64..coord.plugin_failures.len() {
+        let pair = coord.plugin_failures[i].clone()
+        if pair.0 != name {
+            next.push(pair)
+        }
+    }
+    next.push((name.clone(), reason.clone()))
+    coord.plugin_failures = next
+}
+
+pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
+    let next = Vec.new<(str, str)>()
+    for i in 0u64..coord.plugin_failures.len() {
+        let pair = coord.plugin_failures[i].clone()
+        if pair.0 != name {
+            next.push(pair)
+        }
+    }
+    coord.plugin_failures = next
+}
+
+pub fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
+    for i in 0u64..coord.plugin_failures.len() {
+        let pair = coord.plugin_failures[i].clone()
+        if pair.0 == name {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn worker_state_for(workers: Vec<PluginWorker>, name: str) -> Option<str> {
+    for i in 0u64..workers.len_linear() {
+        if workers.items[i].info.name == name {
+            if workers.items[i].dead {
+                return .Some("Stopped".clone())
+            }
+            return .Some(wire_plugin_state(workers.items[i].state.clone()))
+        }
+    }
+    .None
+}
+
+/// Builds the live `loader/get_plugins` summary array from the catalog, persisted settings and
+/// worker table. Matches the Rust order (pluginOrder then directory) and wire state casing.
+pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
+    let entries = Vec.with_capacity<plugins.PluginEntry>(coord.plugins.len())
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        entries.push(plugins.PluginEntry {
+            name: p.name.clone(),
+            directory: p.directory.clone(),
+            version: p.version.clone(),
+            load_type: if p.load_type == 1u8 { .EsModuleV1 } else { .LegacyEvalIife },
+            passive: p.passive,
+            has_native_backend: p.has_native_backend,
+            requires_root: p.root_flag,
+            is_debug: false,
+            revision: p.revision.clone(),
+        })
+    }
+    let ordered = plugins.order_plugins(entries, coord.plugin_order.clone())
+    let out = std.bytes.Bytes.with_capacity(ordered.len() * 128u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..ordered.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let entry = ordered[i].clone()
+        let disabled = false
+        for d in coord.disabled_plugins.clone() {
+            if d == entry.name {
+                disabled = true
+            }
+        }
+        let loadable = !disabled && !coord.safe_mode
+        let failure = plugin_failure_reason(coord.clone(), entry.name.clone())
+        let state = match failure.clone() {
+            .Some(_) => "Failed".clone(),
+            .None => match worker_state_for(workers, entry.name.clone()) {
+                .Some(s) => s,
+                .None => "Stopped".clone(),
+            },
+        }
+        let summary = PluginSummaryDto {
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            load_type: if entry.load_type == .EsModuleV1 { 1u8 } else { 0u8 },
+            disabled,
+            loadable,
+            passive: entry.passive,
+            state,
+            failure_reason: failure,
+            revision: entry.revision.clone(),
+        }
+        out.push_str(std.json.encode(summary))
+    }
+    out.push_byte(93u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]".clone(),
+    }
+}
+
+fn install_state_exists(path: str) -> bool needs { std.sys.Fs } {
+    lstat_optional(path) is .Some(_)
+}
+
+fn read_install_identity(target: str) -> Option<str> needs { std.sys.Fs } {
+    let path = "${target}/${plugins.INSTALL_ID_FILE}"
+    if lstat_optional(path.clone()) is .None {
+        return .None
+    }
+    match (try std.sys.Fs.read_regular_bounded_nofollow(path, 256u64)) {
+        .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(text) => {
+                let trimmed = text.trim().clone()
+                if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_INSTALL_ID_LEN {
+                    .Some(trimmed)
+                } else {
+                    .None
+                }
+            }
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Reconciles interrupted install journals under `plugins_dir` using the pure `plugins.recover`
+/// state machine before discovery. Confirmed journals finish cleanup; unconfirmed candidates roll
+/// back only when their `.zerodeck-install-id` matches; ambiguous state fails closed.
+pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if lstat_optional(plugins_dir.clone()) is .None {
+        return .Ok(())
+    }
+    let entries = match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(list) => list,
+        .Err(err) => return .Err("cannot list plugins directory: ${storage.io_error_detail(err)}"),
+    }
+    let prefix = plugins.INSTALL_JOURNAL_PREFIX
+    let suffix = plugins.INSTALL_JOURNAL_SUFFIX
+    for i in 0u64..entries.len() {
+        let name = entries[i].clone().name
+        if !name.starts_with(prefix.clone()) || !name.ends_with(suffix.clone()) {
+            continue
+        }
+        let journal_path = "${plugins_dir}/${name}"
+        let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_regular_bounded_nofollow(journal_path.clone(), plugins.MAX_INSTALL_JOURNAL_BYTES)?)
+        } catch {
+            err => .Err(err)
+        }
+        let bytes = match move bytes_res {
+            .Ok(b) => b,
+            .Err(err) => return .Err("cannot read install journal `${name}`: ${storage.io_error_detail(err)}"),
+        }
+        let journal = match plugins.parse_journal(bytes.view_of(), plugins.MAX_INSTALL_JOURNAL_BYTES) {
+            .Ok(j) => j,
+            .Err(err) => return .Err("invalid install journal `${name}`: ${plugins.InstallError.code(err)}"),
+        }
+        let target = "${plugins_dir}/${journal.directory}"
+        let previous: Option<str> = match journal.previous.clone() {
+            .Some(p) => .Some("${plugins_dir}/${p}"),
+            .None => .None,
+        }
+        let target_exists = install_state_exists(target.clone())
+        let target_install_id: Option<str> = if target_exists { read_install_identity(target.clone()) } else { .None }
+        let previous_exists = match previous.clone() {
+            .Some(p) => install_state_exists(p),
+            .None => false,
+        }
+        let disk = plugins.DiskState {
+            target_exists,
+            target_install_id,
+            previous_exists,
+        }
+        match plugins.recover(journal.clone(), disk) {
+            .CleanupConfirmed { remove_previous, remove_journal } => {
+                if remove_previous {
+                    if previous is .Some(p) {
+                        remove_path_quiet(p)
+                    }
+                }
+                if remove_journal {
+                    remove_path_quiet(journal_path.clone())
+                }
+            }
+            .RemoveTargetAndRestorePrevious => {
+                remove_path_quiet(target.clone())
+                if previous is .Some(p) {
+                    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(p), std.path.OsPath.from_str(target.clone()))) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err("cannot restore parked plugin tree: ${storage.io_error_detail(err)}"),
+                    }
+                }
+                remove_path_quiet(journal_path.clone())
+            }
+            .RestorePreviousAndRemoveJournal => {
+                if previous is .Some(p) {
+                    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(p), std.path.OsPath.from_str(target.clone()))) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err("cannot restore parked plugin tree: ${storage.io_error_detail(err)}"),
+                    }
+                }
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveCandidateAndJournal => {
+                remove_path_quiet(target.clone())
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveJournalKeepTarget => {
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveJournal => {
+                remove_path_quiet(journal_path.clone())
+            }
+            .FailAmbiguous { reason } => {
+                return .Err("ambiguous plugin install state for `${journal.directory}`: ${reason}")
+            }
+        }
+    }
+    // Interrupted hidden extraction/download leftovers are never loadable plugins.
+    let again = match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(l) => l,
+        .Err(_) => return .Ok(()),
+    }
+    for i in 0u64..again.len() {
+        let name = again[i].clone().name
+        if name.starts_with(".zerodeck-install-") && name.ends_with(".extract-staging") {
+            remove_path_quiet("${plugins_dir}/${name}")
+        }
+    }
+    .Ok(())
+}
+
+
+/// Builds `zerodeck/health` entries for every installed plugin, including stopped ones.
+pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    let entries = Vec.with_capacity<plugins.PluginEntry>(coord.plugins.len())
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        entries.push(plugins.PluginEntry {
+            name: p.name.clone(),
+            directory: p.directory.clone(),
+            version: p.version.clone(),
+            load_type: if p.load_type == 1u8 { .EsModuleV1 } else { .LegacyEvalIife },
+            passive: p.passive,
+            has_native_backend: p.has_native_backend,
+            requires_root: p.root_flag,
+            is_debug: false,
+            revision: p.revision.clone(),
+        })
+    }
+    let ordered = plugins.order_plugins(entries, coord.plugin_order.clone())
+    let out = std.bytes.Bytes.with_capacity(ordered.len() * 96u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..ordered.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let name = ordered[i].name.clone()
+        let dto: Option<PluginHealthDto> = .None
+        for j in 0u64..workers.len_linear() {
+            if workers.items[j].info.name == name {
+                if !workers.items[j].dead {
+                    let live = workers.items[j].health()
+                    dto = .Some(PluginHealthDto {
+                        name: name.clone(),
+                        state: live.state,
+                        pid: live.pid,
+                        rss_bytes: live.rss_bytes,
+                        cpu_seconds: live.cpu_seconds,
+                    })
+                }
+                break
+            }
+        }
+        let row = match dto {
+            .Some(v) => v,
+            .None => {
+                let failure = plugin_failure_reason(coord.clone(), name.clone())
+                let state = match failure {
+                    .Some(_) => "Failed".clone(),
+                    .None => "Stopped".clone(),
+                }
+                PluginHealthDto {
+                    name: name.clone(),
+                    state,
+                    pid: .None,
+                    rss_bytes: .None,
+                    cpu_seconds: .None,
+                }
+            }
+        }
+        out.push_str(std.json.encode(row))
+    }
+    out.push_byte(93u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]".clone(),
+    }
+}

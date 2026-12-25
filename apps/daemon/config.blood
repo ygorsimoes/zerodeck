@@ -32,6 +32,16 @@ pub struct DaemonConfig {
     pub host_uid: Option<u32> = Option<u32>.None,
     pub host_gid: Option<u32> = Option<u32>.None,
     pub host_groups: Vec<u32> = Vec.new<u32>(),
+    /// Root-owned update state directory used by `admin/*` and `/cef/status`.
+    pub update_root: str = "/home/.zerodeck",
+    /// Installed controller invoked with fixed typed admin subcommands.
+    pub controller_path: str = "",
+    /// Loopback DevTools base URL for the Steam CEF supervisor.
+    pub cef_debugger_base_url: str = "http://127.0.0.1:8080",
+    /// FFI-free frontend base URL embedded in CEF injection attempts (empty uses listener address).
+    pub cef_frontend_base_url: str = "",
+    /// Operator switch that keeps the CEF supervisor in the `disabled` phase.
+    pub disable_cef: bool = false,
 }
 
 /// Parses a decimal `u16` port (`0`..=`65535`).
@@ -232,6 +242,14 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let python_host_dir = resolve_python_host_dir(py_host_opt)
     let frontend_dir = resolve_frontend_dir()
     let update_status_path = resolve_update_status_path()
+    let update_root = env_nonempty("ZERODECK_UPDATE_ROOT") ?? "/home/.zerodeck"
+    let controller_path = env_nonempty("ZERODECK_CONTROLLER") ?? join_path(update_root.clone(), "bin/zerodeckctl")
+    let cef_debugger_base_url = env_nonempty("ZERODECK_CDP_URL") ?? "http://127.0.0.1:8080"
+    let cef_frontend_base_url = env_nonempty("ZERODECK_FRONTEND_BASE_URL") ?? ""
+    let disable_cef = match env_nonempty("ZERODECK_DISABLE_CEF") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
 
     .Ok(DaemonConfig {
         host,
@@ -254,6 +272,11 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
         frontend_dir,
         update_status_path,
         host_user,
+        update_root,
+        controller_path,
+        cef_debugger_base_url,
+        cef_frontend_base_url,
+        disable_cef,
     })
 }
 

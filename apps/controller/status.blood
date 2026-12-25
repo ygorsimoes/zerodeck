@@ -598,7 +598,7 @@ pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus 
     let quarantined = state.quarantined.len()
     let result = PublicStatus {
         schema: PUBLIC_STATUS_SCHEMA,
-        controller_version: "0.1.7".clone(),
+        controller_version: contracts.version.DECLARED_VERSION.clone(),
         current,
         last_confirmed,
         rollback,

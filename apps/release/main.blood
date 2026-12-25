@@ -4,7 +4,6 @@
 /// `attest`, `verify`, `doctor`.
 namespace release
 
-pub const VERSION_TEXT: str = "0.1.7"
 pub const DEFAULT_REPO: str = "ygorsimoes/zerodeck"
 
 pub struct GlobalOpts {
@@ -275,7 +274,7 @@ priv fn main_run() needs {
         return
     }
     if show_version {
-        write_stdout("zerodeck-release ${VERSION_TEXT}")
+        write_stdout("zerodeck-release ${contracts.version.DECLARED_VERSION}")
         return
     }
     if rest.len() == 0u64 {

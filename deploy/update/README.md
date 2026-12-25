@@ -21,17 +21,20 @@ This directory contains templates and pinned inputs for the Blood release train 
 ## Quick commands
 
 ```bash
-just dist v0.1.7                 # build both archives, installer assets and SHA256SUMS
+just dist v0.1.7                 # gated TODO(#17): archive packaging awaits apps/release package
 just test-release-package dist/<archive>
 just check-release                     # Blood release tests, version markers and documentation links
 just test-lifecycle                    # packaged fixture with the real daemon and controller
 just test-recovery                     # recovery journal and independent binary
-just test-qualification                # exact archives; linux/x86_64 only
+just test-qualification                # gated TODO(#17): packaged qualification harness
 ```
 
-`just dist`, channel signing, publishing, candidate verification, version bumps and qualification
-predicates all run through `just release -- …` (`apps/release`). There are no Python or Bash release
-scripts left to maintain.
+`just release -- …` already dispatches the Blood `apps/release` subcommands that exist
+(`versions`, `archive`, `assets`, `manifest`, `candidate`, `tag`, `publish`, `attest`, `verify`,
+`doctor`). Release/qualification/preview/channel jobs that depend on the not-yet-ported `package`,
+`body`, `cut`, `verify-channel`, `provenance`, `qualify`, `update-channels`, `preview-prepare`,
+`preview-publish` and `promote-image-aliases` subcommands are gated with `if: ${{ false }}` and
+`TODO(#17)` comments in the workflows.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable

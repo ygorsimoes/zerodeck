@@ -10,13 +10,13 @@
 
 ### `.github/workflows/ci.yml`
 
-The old Rust-only jobs (`rust`, `deny`, `coverage`, `fuzz`) are replaced by one required
-`blood` job. The non-Rust jobs are kept: `python-tests` / `python`, `frontend`, `website`,
-`docker`, `lifecycle` and `privileged`. `.github/workflows/pr-lint.yml`,
-`preview.yml` and `channels.yml` are intentionally untouched in this block; release/qualify
-workflows migrate in block 14b.
+The required job ids `rust`, `deny`, `python`, `frontend` and `docker` stay stable for branch
+protection: `rust` runs the Blood verification and `deny` runs the package graph, version markers
+and lock license/source policy. The remaining jobs are `python-tests` / `python`, `website`,
+`lifecycle` and `privileged`. Release/preview/channel/qualification jobs whose Blood subcommands
+are not yet ported are gated with `if: ${{ false }}` and `TODO(#17)` comments in their workflows.
 
-The `blood` job:
+The `rust` job:
 
 1. checks out the repository with `persist-credentials: false`;
 2. installs `just@1.59.0`;
@@ -32,6 +32,7 @@ or directly when already inside the dev container / with `ZERODECK_NATIVE=1`):
 blood pkg fetch
 blood check
 ./tools/check-graph.sh
+./tools/check-license.sh
 ./tools/check-version.sh
 blood pkg fetch
 blood test --engine native

@@ -74,9 +74,9 @@ When bumping `toolchain` in `workspace.blood`:
 1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` in `tools/blood/Dockerfile` and the tag
    examples in this README.
 2. Rebuild `zerodeck-blood-dev:<version>` and verify `blood --version`.
-3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared) and review the
-   diff across the 43/44 TS files and any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`,
-   `pkg/verify`), following the checkpoint policy in
-   `docs/migration/zerodeck-blood-analysis.md`.
+3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared), update the
+   reviewed license/source metadata in `package-licenses.json`, and review the diff across the
+   43/44 TS files and any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`), following the
+   checkpoint policy in `docs/migration/zerodeck-blood-analysis.md`.
 4. Re-verify `blood check`, `blood test --engine native`, `blood build`, `ldd`, and the
    `GLIBC_` symbol floor.

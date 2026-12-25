@@ -153,21 +153,31 @@ Blood verification.
 | Job | Recipe | Required |
 |---|---|:---:|
 | `rust` | Blood check/lint and native tests | ✅ |
-| `deny` | `just deny` — package graph, license and source policy | ✅ |
+| `deny` | `just deny` — package graph, version markers and lock license/source policy | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
-| `qualify` | `just test-qualification` + `just qualify-release` on exact release archives (release pipeline) | |
+| `qualify` | gated TODO(#17): `just test-qualification` + `just qualify-release` await the Blood qualification subcommand | |
 | `privileged` | `just test-privileged` | |
 | `fuzz` | `blood test --fuzz 30s packages/runtime/ws_session` | |
 
 `just check-runtime` starts the packaged image with a disposable home owned by the image's own
 unprivileged user, checks the authenticated `/readyz` build identity and frontend, calls a Python
 worker over the same WebSocket route the frontend uses, then repeats with a fixture whose handler
-must fail with its own exception. It also packages and validates both release archives. Daemon logs
-are printed when it fails.
+must fail with its own exception. Daemon logs are printed when it fails. Archive packaging and
+qualification (`just dist`, `just test-qualification`, `just qualify-release` and the release /
+preview / channel publishing jobs that depend on missing `apps/release` subcommands) stay gated
+behind TODO(#17) in the workflows until those subcommands land.
+
+The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
+Because `package.lock` (Blood 0.0.22) has no license field, `package-licenses.json` is the reviewed
+metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
+entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,
+`BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`), an unknown
+source URL, a non-40-hex commit, a non-`blake3` 64-hex hash, a mutable/wildcard ref, or metadata
+that disagrees with the lock.
 
 ### Updating tools and dependencies
 

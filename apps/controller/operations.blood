@@ -3111,7 +3111,7 @@ fn ops_online_select(
         expires_ns: doc.expires * 1_000_000_000u64,
         version: doc.version.clone(),
         min_updater: doc.min_updater.clone(),
-        updater_version: VERSION_TEXT.clone(),
+        updater_version: contracts.version.DECLARED_VERSION.clone(),
         trusted_root: keys.digest.clone(),
         installed_version: installed_version.clone(),
         allow_downgrade,

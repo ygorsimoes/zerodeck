@@ -45,7 +45,10 @@ jobs:
   publish:
     # Secrets are available to this environment. A manual dispatch from a PR branch must never see
     # them; only the protected main branch may publish a preview.
-    if: github.ref == 'refs/heads/main'
+    # TODO(#17): `just preview-prepare`/`preview-publish` are not wired in apps/release/apps/signer
+    # yet, so publication is gated.
+    # Original condition: if: github.ref == 'refs/heads/main'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release-preview
@@ -137,7 +140,7 @@ jobs:
             exit 1
           }
           jobs="$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")"
-          for job in blood python frontend docker lifecycle; do
+          for job in rust deny python frontend docker lifecycle; do
             jq -e --arg name "${job}" \
               '.jobs[] | select(.name == $name and .conclusion == "success")' \
               <<<"${jobs}" >/dev/null || {

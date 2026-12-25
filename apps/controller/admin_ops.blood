@@ -966,7 +966,7 @@ fn adm_admin_result(cli: Cli) -> Result<str, OpError> needs {
             w.key("admin")
             w.bool(true)
             w.key("version")
-            w.str(VERSION_TEXT.clone())
+            w.str(contracts.version.DECLARED_VERSION.clone())
             w.key("commands")
             w.begin_array()
             for cmd in ["plan", "authorize", "apply", "apply-env", "verify", "operation", "cancel", "status", "check"] {

@@ -30,16 +30,30 @@ if ! bash "$script_dir/gen-version.sh" --check "$ROOT"; then
   say "Blood gerado/declarado diverge de VERSION ($v)"
 fi
 
-# CLI and recover must consume the generated constants, never cwd VERSION or literals.
-if grep -RInE 'VERSION_TEXT|read_text\("(\.\./\.\./)?VERSION"\)' \
-    apps/cli apps/recover --include='*.blood' >/dev/null 2>&1; then
-  say "apps/cli ou apps/recover leem VERSION do cwd ou mantem constante literal"
+# Every app must consume a generated constant and never read VERSION or keep a literal/constant.
+if grep -RInE 'VERSION_TEXT|DEFAULT_VERSION|INSTALLER_VERSION|read_text\("(\.\./\.\./)?VERSION"\)' \
+    apps --include='*.blood' --exclude='*_tests.blood' >/dev/null 2>&1; then
+  say "um app le VERSION do cwd ou mantem constante/versao propria"
 fi
-if ! grep -q 'contracts.version.DECLARED_VERSION' apps/cli/main.blood 2>/dev/null; then
-  say "apps/cli/main.blood nao usa contracts.version.DECLARED_VERSION"
-fi
-if ! grep -q 'DECLARED_VERSION' apps/recover/cli.blood 2>/dev/null; then
-  say "apps/recover/cli.blood nao usa a constante gerada DECLARED_VERSION"
+apps_checked=0
+for app_dir in apps/*; do
+  [ -d "$app_dir" ] || continue
+  app="$(basename "$app_dir")"
+  apps_checked=$((apps_checked + 1))
+  if [ "$app" = "recover" ]; then
+    if [ ! -f "$app_dir/version.blood" ] || ! grep -q 'DECLARED_VERSION' "$app_dir/version.blood"; then
+      say "apps/recover/version.blood nao declara a constante gerada DECLARED_VERSION"
+    fi
+    if ! grep -q 'DECLARED_VERSION' "$app_dir/cli.blood" 2>/dev/null; then
+      say "apps/recover/cli.blood nao usa a constante gerada DECLARED_VERSION"
+    fi
+  elif ! grep -RIn 'contracts\.version\.DECLARED_VERSION' "$app_dir" \
+      --include='*.blood' --exclude='*_tests.blood' >/dev/null 2>&1; then
+    say "apps/$app nao consome contracts.version.DECLARED_VERSION"
+  fi
+done
+if [ "$apps_checked" -eq 0 ]; then
+  say "nenhum app encontrado em apps/"
 fi
 
 # Python host

@@ -3,7 +3,6 @@
 /// Exit codes: `0` success/help/version, `1` runtime or verification failure, `2` usage error.
 namespace signer
 
-pub const VERSION_TEXT: str = "0.1.7"
 
 @derive(Eq)
 pub struct SignCli {
@@ -34,7 +33,7 @@ pub fn help_text() -> str {
 }
 
 pub fn version_text() -> str {
-    "zerodeck-sign ${VERSION_TEXT}"
+    "zerodeck-sign ${contracts.version.DECLARED_VERSION}"
 }
 
 priv fn usage(msg: str) -> CliError {

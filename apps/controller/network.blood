@@ -750,7 +750,7 @@ pub fn net_evaluate_channel(
         .None => "".clone(),
     }
     let backend = selection.BackendContext {
-        updater_version: VERSION_TEXT.clone(),
+        updater_version: contracts.version.DECLARED_VERSION.clone(),
         installed_digest: installed_digest.clone(),
         quarantined,
         allow_prerelease: match doc.channel {
@@ -850,7 +850,7 @@ fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Re
     w.key("channel")
     w.str(candidate.channel.as_str())
     w.key("updater_version")
-    w.str(VERSION_TEXT.clone())
+    w.str(contracts.version.DECLARED_VERSION.clone())
     w.key("installed_version")
     match candidate.installed_version.clone() {
         .Some(v) => w.str(v),

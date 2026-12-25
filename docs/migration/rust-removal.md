@@ -56,7 +56,7 @@ migration.
 | `Cargo.lock` | Removed | `package.lock` (Blood lockfile) |
 | `rust-toolchain.toml` | Removed | `toolchain: "0.0.22"` in `workspace.blood` and `tools/blood/Dockerfile` |
 | `rustfmt.toml` | Removed | `.editorconfig` (4-space indent for `.blood`/`.py`/`.toml`/`justfile`) |
-| `deny.toml` | Removed | `tools/check-graph.sh` (package graph, caps, crypto, FFI policy) + `package.lock` license policy |
+| `deny.toml` | Removed | `tools/check-graph.sh` (package graph, caps, crypto, FFI policy) + `tools/check-license.sh` with the `package-licenses.json` metadata sidecar (SPDX allowlist and pinned source/commit/hash policy) |
 | `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `fuzz/.gitignore` | Removed | Replaced by [`fuzz/README.md`](../../fuzz/README.md) pointing to `blood test --fuzz` |
 | `fuzz/fuzz_targets/ws_client_message.rs` | Removed | `packages/runtime/ws_session` (`properties_tests.blood` seeded fuzz) + `packages/contracts` |
 | `fuzz/fuzz_targets/ipc_from_worker.rs` | Removed | `packages/contracts` (`contracts_property_tests.blood`) |

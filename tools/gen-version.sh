@@ -88,6 +88,35 @@ for path in package_files:
         continue
     desired[path] = updated
 
+# Application sources must consume the generated constants, never declare a version of their
+# own. `apps/recover/version.blood` is the single generated exception (recover is independent of
+# contracts) and `*_tests.blood` fixtures may carry literal versions.
+version_const = re.compile(
+    r'(?m)^\s*(?:pub\s+)?const\s+[A-Za-z0-9_]*VERSION[A-Za-z0-9_]*\s*:\s*str\s*='
+)
+version_literal = re.compile(r'"' + re.escape(version) + r'"')
+app_sources: list[Path] = []
+apps_root = root / "apps"
+if apps_root.exists():
+    for path in sorted(apps_root.rglob("*.blood")):
+        if path.name == "package.blood" or path.name.endswith("_tests.blood"):
+            continue
+        if path.relative_to(root).as_posix() == "apps/recover/version.blood":
+            continue
+        app_sources.append(path)
+for path in app_sources:
+    text = path.read_text(encoding="utf-8")
+    code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    rel = path.relative_to(root).as_posix()
+    if version_const.search(code):
+        errors.append(
+            f"{rel}: declares its own version constant; import contracts.version.DECLARED_VERSION"
+        )
+    if version_literal.search(code):
+        errors.append(
+            f"{rel}: hardcodes version '{version}'; import contracts.version.DECLARED_VERSION"
+        )
+
 contracts_version = root / "packages/contracts/version.blood"
 recover_version = root / "apps/recover/version.blood"
 blood_present = bool(package_files) or contracts_version.exists() or recover_version.exists()

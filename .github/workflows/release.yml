@@ -43,6 +43,8 @@ defaults:
 
 jobs:
   cut:
+    # TODO(#17): `just release cut` / `zerodeck-release cut` is not wired in apps/release yet.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

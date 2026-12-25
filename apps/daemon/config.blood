@@ -3,7 +3,6 @@ namespace daemon
 
 pub const DEFAULT_HOST: str = "127.0.0.1"
 pub const DEFAULT_PORT: u16 = 1337u16
-pub const DEFAULT_VERSION: str = "0.1.7"
 pub const DEFAULT_BUILD_ID: str = "blood-vertical-slice"
 pub const SHUTDOWN_BUDGET_MS: u64 = 12000u64
 
@@ -163,7 +162,7 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     }
     let check_config = false
     let healthcheck = false
-    let version = env_nonempty("ZERODECK_VERSION") ?? DEFAULT_VERSION
+    let version = env_nonempty("ZERODECK_VERSION") ?? contracts.version.DECLARED_VERSION
     let build_id = env_nonempty("ZERODECK_BUILD_ID") ?? DEFAULT_BUILD_ID
     let invocation_id = env_nonempty("INVOCATION_ID") ?? ""
     let py_bin_opt = env_nonempty("ZERODECK_PYTHON_BIN")

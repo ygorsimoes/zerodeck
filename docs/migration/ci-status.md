@@ -84,8 +84,8 @@ Blood verification recipes are `check-blood` (with `check-rust` kept as an alias
   store instead of Cargo `target/` / `.cargo`; the `daemon` service runs `blood run daemon.main`;
   the `privileged-test` service keeps its separate root-owned Blood volumes and capabilities.
 
-`rust-toolchain.toml`, `rustfmt.toml` and `deny.toml` are intentionally kept for block 15 and are
-not referenced by the new CI workflow or Blood recipes.
+`rust-toolchain.toml`, `rustfmt.toml` and `deny.toml` were removed in block 15 (see
+[`rust-removal.md`](rust-removal.md)).
 
 ## Image Toolchain
 
@@ -208,7 +208,7 @@ Dockerfile and CI build commands use the exact declared entry names.
   `apps/cli` contract-only `unwired_export` entries and upstream `http`/`tls` advice items.
 - **`apps/controller` and `apps/signer`:** still bootstrap shells with zero tests.
 - **`rust-toolchain.toml`, `rustfmt.toml`, `deny.toml`, `crates/`, `Cargo.toml`, `Cargo.lock`:**
-  retained until block 15; the new CI/Build recipes do not reference them.
+  removed in block 15 — see [`rust-removal.md`](rust-removal.md).
 - **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
   CI caches/restores it and `blood pkg fetch` seeds it when missing (requires `git`, included in the
   image).

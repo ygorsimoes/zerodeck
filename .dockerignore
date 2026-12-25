@@ -2,9 +2,7 @@
 .gitignore
 .superpowers
 .worktrees
-target
-coverage
-**/*.profraw
+.blood
 **/node_modules
 frontend/dist
 frontend/dist-e2e
@@ -21,9 +19,5 @@ docs
 *.log
 .DS_Store
 dist
-fuzz/target
-fuzz/corpus
-fuzz/artifacts
-fuzz/coverage
 .ci-cache
 .pnpm-store

@@ -1,0 +1,341 @@
+/// TAR writer helpers, backup manifest and verified backup operation.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// TAR writer helpers for verified backup archives
+// ---------------------------------------------------------------------------
+
+fn ops_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i = 0u64
+    while i < src.len {
+        if at + i < dst.len {
+            dst[at + i] = src[i]
+        }
+        i = i + 1u64
+    }
+}
+
+fn ops_tar_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i = i + 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits = width - 1u64
+    let pos = digits - 1u64
+    let v = value
+    let d = 0u64
+    while d < digits {
+        let idx = pos - d
+        dst[at + idx] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d = d + 1u64
+    }
+}
+
+fn ops_tar_set_checksum(mut hb: [u8]) {
+    let i = 148u64
+    while i < 156u64 {
+        hb[i] = 32u8
+        i = i + 1u64
+    }
+    let sum = 0u64
+    let j = 0u64
+    while j < 512u64 {
+        sum = sum + hb[j].to_u64()
+        j = j + 1u64
+    }
+    let k = 6u64
+    let v = sum
+    while k > 0u64 {
+        k = k - 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Result<Vec<u8>, OpError> {
+    if name.len() == 0u64 || name.len() > 100u64 {
+        return .Err(op_fail("archive entry name is too long: ${name}"))
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err(op_fail("archive entry name contains NUL"))
+        }
+    }
+    let hdr = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    ops_put_bytes_at(mut hb, 0u64, nb)
+    ops_tar_octal(mut hb, 100u64, 8u64, (mode & 0o777u32).to_u64())
+    ops_tar_octal(mut hb, 108u64, 8u64, 0u64)
+    ops_tar_octal(mut hb, 116u64, 8u64, 0u64)
+    ops_tar_octal(mut hb, 124u64, 12u64, size)
+    ops_tar_octal(mut hb, 136u64, 12u64, mtime)
+    hb[156u64] = flag
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    ops_put_bytes_at(mut hb, 257u64, magic)
+    ops_tar_set_checksum(mut hb)
+    .Ok(std.bytes.Bytes.into_vec(move hdr))
+}
+
+fn ops_tar_append(
+    mut out: std.bytes.Bytes,
+    path: str,
+    mode: u32,
+    flag: u8,
+    mtime: u64,
+    data: [u8],
+) -> Result<(), OpError> {
+    let header = ops_tar_header(path.clone(), data.len, mode, flag, mtime)?
+    out.push_bytes(header.view_of())
+    if flag == 48u8 {
+        out.push_bytes(data)
+        let rem = data.len % 512u64
+        if rem > 0u64 {
+            let pad = 512u64 - rem
+            let i = 0u64
+            while i < pad {
+                out.push_byte(0u8)
+                i = i + 1u64
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn ops_tar_zero_tail(mut out: std.bytes.Bytes) {
+    let i = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i = i + 1u64
+    }
+}
+
+fn ops_read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
+    } catch {
+        err => .Err(err)
+    }
+    match raw {
+        .Ok(bytes) => .Ok(std.bytes.Bytes.into_vec(move bytes)),
+        .Err(err) => .Err(op_fail("cannot read '${path}': ${err.kind}")),
+    }
+}
+
+fn ops_tar_append_tree(
+    mut out: std.bytes.Bytes,
+    root_dir: str,
+    relative: str,
+    budget: u64,
+) -> Result<u64, OpError> needs { std.sys.Fs } {
+    let remaining = budget
+    let dir = if relative.len() == 0u64 { root_dir.clone() } else { host.path_join(root_dir.clone(), relative.clone()) }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return .Err(op_fail("cannot read backup tree '${dir}'")),
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let rel = if relative.len() == 0u64 { name.clone() } else { "${relative}/${name}" }
+        let path = host.path_join(root_dir.clone(), rel.clone())
+        let .Some(st) = doc_lstat_opt(path.clone()) else {
+            return .Err(op_fail("cannot inspect '${path}'"))
+        }
+        if st.kind is .Symlink {
+            return .Err(op_fail("refusing to archive the symlink ${path}"))
+        }
+        if st.kind is .Dir {
+            ops_tar_append(mut out, rel.clone(), st.mode.to_u32() & 0o777u32, 53u8, 0u64, b"")?
+            let next = ops_tar_append_tree(mut out, root_dir.clone(), rel, remaining)?
+            remaining = next
+        } else if st.kind is .File {
+            if st.len > remaining {
+                return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+            }
+            let data = ops_read_file_bytes(path.clone(), backup.MAX_BACKUP_BYTES)?
+            if data.len() > remaining {
+                return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+            }
+            remaining = remaining - data.len()
+            ops_tar_append(mut out, rel.clone(), st.mode.to_u32() & 0o777u32, 48u8, 0u64, data.view_of())?
+        } else {
+            return .Err(op_fail("refusing to archive the special file ${path}"))
+        }
+    }
+    .Ok(remaining)
+}
+
+fn ops_classify_root(homebrew: str, root: str) -> Result<str, OpError> needs { std.sys.Fs } {
+    let dir = host.path_join(homebrew, root)
+    let .Some(st) = doc_lstat_opt(dir.clone()) else {
+        return .Ok("absent".clone())
+    }
+    if !(st.kind is .Dir) {
+        return .Err(op_fail("${dir} is not a directory"))
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match listed {
+        .Ok(entries) => if entries.len() == 0u64 { .Ok("empty".clone()) } else { .Ok("present".clone()) },
+        .Err(_) => .Err(op_fail("cannot read directory '${dir}'")),
+    }
+}
+
+fn ops_backup_manifest(homebrew: str, created_unix: u64) -> Result<backup.Manifest, OpError> needs { std.sys.Fs } {
+    let roots = Vec.new<str>()
+    roots.push("settings".clone())
+    roots.push("data".clone())
+    let states = Vec.new<backup.RootEntry>()
+    for root in ["settings", "data"] {
+        let state_str = ops_classify_root(homebrew.clone(), root.clone())?
+        let state: backup.RootState = if state_str == "present" {
+            .Present
+        } else if state_str == "empty" {
+            .Empty
+        } else {
+            .Absent
+        }
+        states.push(backup.RootEntry {
+            root: root.clone(),
+            state,
+        })
+    }
+    let manifest = backup.Manifest {
+        schema: backup.BACKUP_SCHEMA,
+        created_unix,
+        source: homebrew.clone(),
+        roots,
+        root_states: states,
+    }
+    match backup.validate_manifest(manifest.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail("invalid backup manifest: ${backup.BackupError.code(err)}")),
+    }
+    .Ok(manifest)
+}
+
+fn ops_backup_manifest_bytes(manifest: backup.Manifest) -> Result<Vec<u8>, OpError> {
+    let bytes = backup.to_bytes(manifest)
+    let raw = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(op_fail("manifest encoding is not UTF-8")),
+    }
+    let trimmed = raw.trim()
+    let pretty: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(trimmed.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match pretty {
+        .Ok(text) => .Ok(std.bytes.of_str(text)),
+        .Err(_) => .Ok(std.bytes.of_str(trimmed.clone())),
+    }
+}
+
+@derive(Eq)
+pub struct BackupInfo {
+    pub path: str,
+    pub sha256: str,
+    pub bytes: u64,
+}
+
+pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock
+} {
+    let result: Result<str, OpError> = {
+        let resolved_hb = match ops_resolve_path(homebrew.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let parent_raw = host.path_parent(output.clone())
+        let resolved_parent = match ops_resolve_path(parent_raw.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let name = host.path_basename(output.clone())
+        if name.len() == 0u64 || name == "." || name == ".." || name == "/" {
+            return op_from_result(.Err(op_fail("the backup output has no file name")))
+        }
+        let target = host.path_join(resolved_parent.clone(), name)
+        for root in ["settings", "data"] {
+            let archived = host.path_join(resolved_hb.clone(), root)
+            if target == archived || std.text.starts_with(target.clone(), "${archived}/") {
+                return op_from_result(.Err(op_fail("the backup output ${output} must be outside the archived ${root} tree")))
+            }
+        }
+        if doc_lstat_opt(target.clone()) is .Some(_) {
+            return op_from_result(.Err(op_fail("the backup output ${output} already exists; choose a new path or remove the existing file first")))
+        }
+        let created_unix = host_fs.now_secs()
+        let manifest = match ops_backup_manifest(resolved_hb.clone(), created_unix.clone()) {
+            .Ok(m) => m,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let manifest_bytes = match ops_backup_manifest_bytes(manifest.clone()) {
+            .Ok(b) => b,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let out = std.bytes.Bytes.new()
+        match ops_tar_append(mut out, "manifest.json".clone(), 0o644u32, 48u8, created_unix.clone(), manifest_bytes.view_of()) {
+            .Ok(()) => {}
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let budget = backup.MAX_BACKUP_BYTES
+        for entry in manifest.root_states.clone() {
+            if entry.state is .Present {
+                match ops_tar_append_tree(mut out, resolved_hb.clone(), entry.root.clone(), budget) {
+                    .Ok(next) => budget = next,
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+            }
+        }
+        ops_tar_zero_tail(mut out)
+        let tar_bytes = std.bytes.Bytes.into_vec(move out)
+        if tar_bytes.len() > backup.MAX_BACKUP_BYTES {
+            return op_from_result(.Err(op_fail("the backup exceeds the 268435456-byte limit")))
+        }
+        let compressed = std.compress.gzip.compress(tar_bytes.view_of())
+        if compressed.len() > backup.MAX_BACKUP_BYTES {
+            return op_from_result(.Err(op_fail("the backup exceeds the 268435456-byte limit")))
+        }
+        let sha256 = hash.sha256_hex(compressed.view_of())
+        let bytes_len = compressed.len()
+        match storage.write_new_exclusive(target.clone(), compressed.view_of(), 0o600u32, .Stable) {
+            .Ok(()) => {}
+            .Err(err) => return op_from_result(.Err(op_fail("could not publish backup archive: ${storage.platform_error_message(err)}"))),
+        }
+        if json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("path")
+            w.str(output.clone())
+            w.key("sha256")
+            w.str(sha256.clone())
+            w.key("bytes")
+            w.u64(bytes_len)
+            w.end_object()
+            .Ok(ops_json_writer_text(move w))
+        } else {
+            .Ok("backup: path=${output} sha256=${sha256} bytes=${bytes_len}\n".clone())
+        }
+    }
+    op_from_result(result)
+}

@@ -1,0 +1,336 @@
+/// Update/upgrade reporting and online selection helpers.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// update / upgrade — offline authorization, check reports and StartRequired (75)
+// ---------------------------------------------------------------------------
+
+fn ops_parse_channel(raw: str) -> Option<state.Channel> {
+    match raw {
+        "stable" => .Some(.Stable),
+        "beta" => .Some(.Beta),
+        "testing" => .Some(.Testing),
+        _ => .None,
+    }
+}
+
+fn ops_channel_name(channel: state.Channel) -> str {
+    match channel {
+        .Stable => "stable".clone(),
+        .Beta => "beta".clone(),
+        .Testing => "testing".clone(),
+    }
+}
+
+fn ops_compact_json_line(move w: std.json.Writer) -> str {
+    let compact = w.finish()
+    let out = std.bytes.Bytes.with_capacity(compact.len() + 1u64)
+    out.push_str(compact)
+    out.push_byte(10u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn ops_update_report_available(channel: str, rel: PublicRelease) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("available".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("available")
+    w.begin_object()
+    w.key("version")
+    w.str(rel.version.clone())
+    w.key("digest")
+    w.str(rel.digest.clone())
+    w.key("build_id")
+    w.str(rel.build_id.clone())
+    w.end_object()
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_update_report_unavailable(channel: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("unavailable".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("available")
+    w.null()
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_update_report_pinned(version: str, build_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("pinned".clone())
+    w.key("pinned")
+    w.str(version.clone())
+    w.key("build_id")
+    w.str(build_id.clone())
+    w.key("available")
+    w.null()
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_update_report_error(channel: Option<str>, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("error".clone())
+    match channel {
+        .Some(ch) => {
+            w.key("channel")
+            w.str(ch)
+        }
+        .None => {}
+    }
+    w.key("available")
+    w.null()
+    w.key("error")
+    w.str(message.clone())
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_write_preview_fields(mut w: std.json.Writer, session: state.PreviewSession) {
+    w.begin_object()
+    w.key("pr")
+    w.u64(session.pr)
+    w.key("version")
+    w.str(session.version.clone())
+    w.key("build_id")
+    w.str(session.build_id.clone())
+    w.key("digest")
+    w.str(session.digest.as_str())
+    w.key("scope")
+    w.str(match session.scope {
+        .Managed => "managed".clone(),
+        .Full => "full".clone(),
+    })
+    w.key("expires")
+    w.u64(session.expires)
+    w.end_object()
+}
+
+fn ops_update_report_preview(session: state.PreviewSession, available: Option<PublicRelease>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("preview".clone())
+    w.key("preview")
+    ops_write_preview_fields(mut w, session)
+    w.key("available")
+    match available {
+        .Some(rel) => {
+            w.begin_object()
+            w.key("version")
+            w.str(rel.version.clone())
+            w.key("digest")
+            w.str(rel.digest.clone())
+            w.key("build_id")
+            w.str(rel.build_id.clone())
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_resolve_channel(requested: Option<str>, state: state.UpdateState) -> Result<state.Channel, OpError> {
+    match requested {
+        .Some(raw) => match ops_parse_channel(raw.clone()) {
+            .Some(ch) => .Ok(ch),
+            .None => .Err(op_fail("invalid channel: ${raw}")),
+        },
+        .None => match state.confirmed.clone() {
+            .Some(c) => match c.selection {
+                .Follow { channel } => .Ok(channel),
+                .Pinned { .. } => .Ok(.Stable),
+                .Unknown => .Ok(.Stable),
+            },
+            .None => .Ok(.Stable),
+        },
+    }
+}
+
+fn ops_print_release(label: str, rel: PublicRelease) -> str {
+    "${label}: ${rel.version} ${rel.digest} ${rel.build_id} (${rel.channel})\n".clone()
+}
+
+fn ops_update_url_opt(
+    override_opt: Option<str>,
+    env_name: str,
+    config_dir: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if override_opt.clone() is .Some(raw) {
+        let trimmed = raw.trim().clone()
+        if trimmed.len() > 0u64 {
+            return .Some(trimmed)
+        }
+    }
+    match ops_env_nonempty(env_name.clone()) {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    ops_read_update_env(config_dir, env_name)
+}
+
+fn ops_update_trusted_root_path(config_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match ops_env_nonempty("ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    std.path.join_in(.Posix, config_dir, "trusted-root.json")
+}
+
+fn ops_installed_release(root: str) -> Option<(str, state.GenerationId)> needs { std.sys.Fs } {
+    let generation = read_current(root.clone())?;
+    let info = read_generation_release(root, generation.clone())?;
+    .Some((info.version, generation))
+}
+
+@derive(Eq)
+struct OpsNetSelection {
+    candidate: Option<NetCandidate>,
+    floor: trust.TrustState,
+}
+
+fn ops_online_select(
+    root: str,
+    channel: state.Channel,
+    updater_state: state.UpdateState,
+    allow_downgrade: bool,
+    metadata_url: str,
+    deadline_ns: u64,
+    now_ns: u64,
+    config_dir: str,
+) -> Result<OpsNetSelection, OpError> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let trusted_root_path = ops_update_trusted_root_path(config_dir)
+    let keys = net_load_trusted_keys(trusted_root_path)?;
+    let doc = net_fetch_channel(metadata_url, channel.clone(), keys.clone(), deadline_ns)?;
+    let trust_state = match read_trust(root.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let installed = ops_installed_release(root.clone())
+    let installed_version: Option<str> = match installed.clone() {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+    let installed_digest: Option<str> = match installed {
+        .Some(pair) => .Some(pair.1.as_str()),
+        .None => .None,
+    }
+    let cand = trust.TrustCandidate.ChannelUpdate {
+        channel: to_trust_channel(channel.clone()),
+        sequence: doc.sequence,
+        expires_ns: doc.expires * 1_000_000_000u64,
+        version: doc.version.clone(),
+        min_updater: doc.min_updater.clone(),
+        updater_version: contracts.version.DECLARED_VERSION.clone(),
+        trusted_root: keys.digest.clone(),
+        installed_version: installed_version.clone(),
+        allow_downgrade,
+    }
+    let floor = match trust.accept(trust_state.clone(), cand, now_ns) {
+        .Accept(next) => next,
+        .Reject(reason) => return .Err(op_fail("release authorization rejected: ${reason.code()}")),
+    }
+    let choice = net_evaluate_channel(
+        doc.clone(),
+        keys.digest.clone(),
+        floor.clone(),
+        updater_state,
+        installed_version.clone(),
+        installed_digest.clone(),
+        allow_downgrade,
+        now_ns,
+    )?;
+    let candidate = net_candidate_from_choice(
+        choice,
+        doc,
+        keys.digest,
+        installed_version,
+        installed_digest,
+    )?;
+    .Ok(OpsNetSelection { candidate, floor })
+}
+
+fn ops_check_failure_code(message: str) -> str {
+    let lower = ops_lower_ascii(message)
+    if std.text.contains(lower.clone(), "timed out")
+        || std.text.contains(lower.clone(), "network request")
+        || std.text.contains(lower.clone(), "http status")
+        || std.text.contains(lower.clone(), "failed")
+    {
+        return "unreachable".clone()
+    }
+    if std.text.contains(lower.clone(), "expired")
+        || std.text.contains(lower.clone(), "clock_rollback")
+        || std.text.contains(lower.clone(), "sequence_not_advancing")
+    {
+        return "expired".clone()
+    }
+    if std.text.contains(lower.clone(), "signature")
+        || std.text.contains(lower.clone(), "digest")
+        || std.text.contains(lower.clone(), "rejected")
+        || std.text.contains(lower.clone(), "downgrade")
+        || std.text.contains(lower.clone(), "quarantined")
+        || std.text.contains(lower.clone(), "root_changed")
+    {
+        return "rejected".clone()
+    }
+    "invalid".clone()
+}
+
+fn ops_public_release_of(candidate: NetCandidate) -> PublicRelease {
+    PublicRelease {
+        version: candidate.version.clone(),
+        build_id: candidate.build_id.clone(),
+        digest: candidate.digest.clone(),
+        channel: candidate.channel.as_str(),
+        size: candidate.size,
+    }
+}
+
+fn ops_update_report_available_public(channel: str, rel: PublicRelease) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("available".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("available")
+    w.begin_object()
+    w.key("version")
+    w.str(rel.version.clone())
+    w.key("digest")
+    w.str(rel.digest.clone())
+    w.key("build_id")
+    w.str(rel.build_id.clone())
+    w.end_object()
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_update_report_error_with_message(channel: str, message: str) -> str {
+    ops_update_report_error(.Some(channel.clone()), message)
+}

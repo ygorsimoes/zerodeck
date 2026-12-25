@@ -1,0 +1,269 @@
+/// Channel, exact-version and PR preview switch operations.
+namespace controller
+
+fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
+    if json {
+        let active: Option<str> = if target.len() == 0u64 { Option.None } else { Option.Some(target.clone()) }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("active")
+        match active {
+            .Some(t) => w.str(t),
+            .None => w.null(),
+        }
+        w.key("changed")
+        w.bool(false)
+        w.end_object()
+        ops_json_writer_text(move w)
+    } else {
+        "${detail}\n".clone()
+    }
+}
+
+fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let state = match read_state(root.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => state.empty(),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    if state.preview is .Some(_) {
+        return .Err(op_fail("a development preview is active; use `preview leave` before changing channels"))
+    }
+    if state.pending is .Some(_) {
+        return .Err(op_fail("another activation transaction is pending"))
+    }
+    let channel_name = channel.as_str()
+    let wanted_channel: state.Channel = ops_from_trust_channel(channel)
+    match state.confirmed.clone() {
+        .Some(confirmed) => match confirmed.selection.clone() {
+            .Follow { channel: active } => {
+                if active == wanted_channel {
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    return .Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: already following ${channel_name}".clone()))
+                }
+            }
+            .Pinned { .. } => {}
+            .Unknown => {}
+        },
+        .None => {}
+    }
+    let candidate = match read_catalog_candidate(root.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let target_opt: Option<(state.GenerationId, GenerationReleaseInfo, state.Selection)> = match candidate {
+        .Some(rel) => {
+            if rel.channel != channel_name {
+                .None
+            } else {
+                let .Some(gen) = ops_parse_generation_id(rel.digest.clone()) else { return .Err(op_fail("catalog candidate digest is invalid")) }
+                match read_generation_release(root.clone(), gen.clone()) {
+                    .Some(info) => .Some((gen, info, state.Selection.Follow { channel: ops_from_trust_channel(channel) })),
+                    .None => return .Err(op_fail("staged generation ${gen.as_str()} is not installed")),
+                }
+            }
+        }
+        .None => .None,
+    }
+    let .Some((target, info, selection)) = target_opt else {
+        // Offline fallback: a rollback target already following the requested channel.
+        let fallback: Option<(state.GenerationId, GenerationReleaseInfo)> = match state.rollback_target.clone() {
+            .Some(rt) => match state.rollback_selection.clone() {
+                .Some(sel) => match sel {
+                    .Follow { channel: c } => {
+                        if c == wanted_channel {
+                            match read_generation_release(root.clone(), rt.clone()) {
+                                .Some(info) => .Some((rt, info)),
+                                .None => .None,
+                            }
+                        } else { .None }
+                    }
+                    .Pinned { .. } => .None,
+                    .Unknown => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        match fallback {
+            .Some((gen, info)) => {
+                let ds = match state.confirmed.clone() {
+                    .Some(c) => c.data_schema,
+                    .None => info.data_schema,
+                }
+                return ops_activate_generation(
+                    root,
+                    state,
+                    gen,
+                    info,
+                    state.Selection.Follow { channel: ops_from_trust_channel(channel) },
+                    ds,
+                    false,
+                    "switched channel to ${channel_name}".clone(),
+                    json,
+                    start,
+                )
+            }
+            .None => return .Err(op_fail("no verified release authorization for channel `${channel_name}`; run `zerodeckctl update --channel ${channel_name}`")),
+        }
+    }
+    let current = read_current(root.clone())
+    if current == .Some(target.clone()) {
+        match state.confirmed.clone() {
+            .Some(c) => if c.generation == target {
+                return .Ok(ops_switch_emit_noop(target.as_str(), json, "zerodeckctl: generation ${target.as_str()} is already active".clone()))
+            },
+            .None => {}
+        }
+    }
+    let data_schema = info.data_schema
+    ops_activate_generation(
+        root,
+        state,
+        target,
+        info,
+        selection,
+        data_schema,
+        false,
+        "switched channel to ${channel_name}".clone(),
+        json,
+        start,
+    )
+}
+
+fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
+    match channel {
+        .Stable => .Stable,
+        .Beta => .Beta,
+        .Testing => .Testing,
+    }
+}
+
+pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let result: Result<str, OpError> = {
+        let target_trim = target.trim().clone()
+        let is_pr = std.text.starts_with(target_trim.clone(), "pr ")
+        if full && !is_pr {
+            return op_from_result(.Err(op_fail("--full requires a pr preview")))
+        }
+        if target_trim == "back" {
+            let state = match read_state(root.clone()) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => state.empty(),
+                .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+            }
+            if state.pending is .Some(_) {
+                return op_from_result(.Err(op_fail("another activation transaction is pending")))
+            }
+            match state.preview.clone() {
+                .Some(session) => {
+                    match session.anchor.clone() {
+                        .Some(anchor) => {
+                            let .Some(info) = read_generation_release(root.clone(), anchor.generation.clone()) else {
+                                return op_from_result(.Err(op_fail("preview anchor generation is not installed")))
+                            }
+                            let cleared = state.clone()
+                            return op_from_result(ops_activate_generation(
+                                root.clone(),
+                                cleared,
+                                anchor.generation.clone(),
+                                info,
+                                anchor.selection.clone(),
+                                anchor.data_schema,
+                                true,
+                                "returned from preview".clone(),
+                                json,
+                                start,
+                            ))
+                        }
+                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview".clone(), start)),
+                    }
+                }
+                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back".clone(), start)),
+            }
+        }
+        if target_trim == "stable" || target_trim == "beta" || target_trim == "testing" {
+            let channel: trust.Channel = match target_trim.clone() {
+                "stable" => .Stable,
+                "beta" => .Beta,
+                "testing" => .Testing,
+                _ => .Stable,
+            }
+            return op_from_result(ops_switch_channel(root.clone(), channel, json, start))
+        }
+        if is_pr {
+            let pr_text = target_trim[3u64..target_trim.len()].trim().clone()
+            let pr = try {
+                std.num.parse_u64(pr_text.clone())?
+            } catch {
+                _ => return op_from_result(.Err(op_fail("pr target must be a number")))
+            }
+            if pr == 0u64 {
+                return op_from_result(.Err(op_fail("pr target must be a number")))
+            }
+            let state = match read_state(root.clone()) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => state.empty(),
+                .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+            }
+            if state.preview.clone() is .Some(session) {
+                if session.pr == pr {
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
+                }
+            }
+            return op_switch_preview_online(root.clone(), pr, full, json, start)
+        }
+        let version = if std.text.starts_with(target_trim.clone(), "v") { target_trim[1u64..target_trim.len()].clone() } else { target_trim.clone() }
+        let .Some(info) = ops_find_generation_by_version(root.clone(), version.clone()) else {
+            return op_from_result(.Err(op_fail("invalid target `${target_trim}` or generation not installed")))
+        }
+        let state = match read_state(root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => state.empty(),
+            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        }
+        if state.preview is .Some(_) {
+            return op_from_result(.Err(op_fail("a development preview is active; use `preview leave` before changing channels")))
+        }
+        if state.pending is .Some(_) {
+            return op_from_result(.Err(op_fail("another activation transaction is pending")))
+        }
+        let current = read_current(root.clone())
+        if current == .Some(info.generation.clone()) {
+            match state.confirmed.clone() {
+                .Some(c) => if c.generation == info.generation {
+                    return op_from_result(.Ok(ops_switch_emit_noop(info.generation.as_str(), json, "zerodeckctl: generation ${info.generation.as_str()} is already active".clone())))
+                },
+                .None => {}
+            }
+        }
+        let selection = state.Selection.Pinned {
+            identity: state.ReleaseIdentity {
+                version: info.version.clone(),
+                build_id: info.build_id.clone(),
+            },
+        }
+        let data_schema = info.data_schema
+        let target_gen = info.generation.clone()
+        ops_activate_generation(
+            root,
+            state,
+            target_gen,
+            info,
+            selection,
+            data_schema,
+            false,
+            "switched to ${version}".clone(),
+            json,
+            start,
+        )
+    }
+    op_from_result(result)
+}

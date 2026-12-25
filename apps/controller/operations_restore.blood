@@ -1,0 +1,273 @@
+/// Verified restore archive extraction and homebrew replacement.
+namespace controller
+
+fn ops_tar_read_entry_data(mut reader: archives.TarReader) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        let part = Vec.new<u8>()
+        let next: Result<Option<u64>, str> = try {
+            .Ok(reader.next_data(mut part, 65536u64)?)
+        } catch {
+            _ => .Err("backup archive entry is truncated".clone())
+        }
+        match next {
+            .Ok(.Some(_)) => data.push_bytes(part.view_of()),
+            .Ok(.None) => break,
+            .Err(msg) => return .Err(op_fail(msg)),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move data))
+}
+
+@derive(Eq)
+struct OpsRestoreOutcome {
+    replaced: Vec<str>,
+}
+
+fn ops_restore_from_archive(
+    homebrew: str,
+    staging: str,
+    tx_id: str,
+    archive: str,
+    expected_sha: str,
+    archive_bytes: u64,
+    actual_sha: str,
+) -> Result<OpsRestoreOutcome, OpError> needs { std.sys.Fs } {
+    let reader_open: Result<archives.TarReader, str> = try {
+        .Ok(archives.TarReader.open(archive.clone())?)
+    } catch {
+        _ => .Err("the backup archive is not a valid TAR/gzip archive".clone())
+    }
+    let reader = match reader_open {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(op_fail(msg)),
+    }
+    defer archives.TarReader.close(move reader)
+    let manifest_bytes: Option<Vec<u8>> = .None
+    let file_entries = Vec.new<backup.FileEntry>()
+    let staged_roots = Vec.new<str>()
+    let total = 0u64
+    let staged_settings = false
+    let staged_data = false
+    loop {
+        let next_entry: Result<Option<archives.TarEntry>, str> = try {
+            .Ok(reader.next_entry()?)
+        } catch {
+            _ => .Err("the backup archive is corrupt or unsafe".clone())
+        }
+        let entry = match next_entry {
+            .Ok(.Some(e)) => e,
+            .Ok(.None) => break,
+            .Err(msg) => return .Err(op_fail(msg)),
+        }
+        if entry.path == "manifest.json" {
+            if !(entry.kind is .File) {
+                return .Err(op_fail("the manifest must be a regular file"))
+            }
+            if manifest_bytes is .Some(_) {
+                return .Err(op_fail("the archive has more than one manifest.json"))
+            }
+            let data = ops_tar_read_entry_data(mut reader)?
+            if data.len() > backup.MAX_MANIFEST_BYTES {
+                return .Err(op_fail("the backup manifest is too large"))
+            }
+            manifest_bytes = .Some(data)
+            continue
+        }
+        if !backup.is_valid_relative_path(entry.path.clone()) || backup.is_forbidden_path(entry.path.clone()) {
+            return .Err(op_fail("archive contains an unsafe path: ${entry.path}"))
+        }
+        let top = backup.path_root(entry.path.clone())
+        if top != "settings" && top != "data" {
+            return .Err(op_fail("archive entry is outside settings/ or data/: ${entry.path}"))
+        }
+        if top == "settings" {
+            staged_settings = true
+        } else {
+            staged_data = true
+        }
+        let dest = host.path_join(staging.clone(), entry.path.clone())
+        let mode = entry.mode & 0o777u32
+        if entry.kind is .Directory {
+            if !ops_str_vec_has(staged_roots.clone(), top.clone()) {
+                staged_roots.push(top.clone())
+            }
+            let created = host_fs.create_dir_mode(dest.clone(), if mode == 0u32 { 0o755u32 } else { mode })
+            match created {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+            continue
+        }
+        let data = ops_tar_read_entry_data(mut reader)?
+        let size = data.len()
+        total = total + size
+        if total > backup.MAX_BACKUP_BYTES {
+            return .Err(op_fail("the archive exceeds the 268435456-byte limit"))
+        }
+        let parent = host.path_parent(dest.clone())
+        if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
+            match host_fs.create_dir_mode(parent.clone(), 0o700u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+        }
+        let file_mode = if mode == 0u32 { 0o644u32 } else { mode }
+        match host_fs.write_file_durable(dest.clone(), data.view_of(), file_mode, false) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+        }
+        let sha256 = hash.sha256_hex(data.view_of())
+        file_entries.push(backup.FileEntry {
+            path: entry.path.clone(),
+            sha256,
+            size,
+            mode: file_mode,
+        })
+    }
+    let .Some(manifest_raw) = manifest_bytes else {
+        return .Err(op_fail("the archive has no manifest.json"))
+    }
+    let manifest = match backup.parse(manifest_raw.view_of(), backup.MAX_MANIFEST_BYTES) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(op_fail("invalid backup manifest (${backup.BackupError.code(err)})")),
+    }
+    let staged_roots: Vec<str> = []
+    for root in ["settings", "data"] {
+        let staged_path: str = host.path_join(staging.clone(), root.clone())
+        let exists: bool = try { std.sys.Fs.exists(staged_path)? } catch { _ => false }
+        if exists {
+            staged_roots.push(root.clone())
+        }
+    }
+    let plan = match backup.plan_restore(
+        manifest.clone(),
+        file_entries,
+        staged_roots,
+        expected_sha.clone(),
+        actual_sha.clone(),
+        archive_bytes,
+        tx_id.clone(),
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(op_fail("restore plan rejected (${backup.BackupError.code(err)})")),
+    }
+    if !backup.RestorePlan.validates_before_mutating(plan.clone()) {
+        return .Err(op_fail("restore plan violates validation-before-mutation ordering"))
+    }
+    // Preflight every target and previous-artifact path before touching any destination.
+    let apply_roots = Vec.new<str>()
+    for rp in plan.root_plans.clone() {
+        match rp.action {
+            .Replace { .. } => apply_roots.push(rp.root.clone()),
+            .RecreateEmpty => apply_roots.push(rp.root.clone()),
+            .Remove => apply_roots.push(rp.root.clone()),
+            .PreserveWithWarning { .. } => {}
+        }
+    }
+    let tx = tx_id.clone()
+    for root in apply_roots.clone() {
+        let target = host.path_join(homebrew.clone(), root.clone())
+        match doc_lstat_opt(target.clone()) {
+            .Some(st) => {
+                if st.kind is .Symlink || !(st.kind is .Dir) {
+                    return .Err(op_fail("restore target '${target}' is not a directory"))
+                }
+            }
+            .None => {}
+        }
+        let previous_rel = backup.previous_artifact_name(root.clone(), tx.clone())
+        let previous = host.path_join(homebrew.clone(), previous_rel)
+        if doc_lstat_opt(previous.clone()) is .Some(_) {
+            return .Err(op_fail("stale restore artifact exists at '${previous}'"))
+        }
+    }
+    let applied = Vec.new<OpsRestoreApplied>()
+    let replaced = Vec.new<str>()
+    for rp in plan.root_plans.clone() {
+        let root = rp.root.clone()
+        if rp.action is .PreserveWithWarning { .. } {
+            continue
+        }
+        let target = host.path_join(homebrew.clone(), root.clone())
+        let previous_rel = backup.previous_artifact_name(root.clone(), tx.clone())
+        let previous = host.path_join(homebrew.clone(), previous_rel)
+        let had_previous = doc_lstat_opt(target.clone()) is .Some(_)
+        if had_previous {
+            match ops_rename_quiet(target.clone(), previous.clone()) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    ops_restore_rollback(homebrew.clone(), applied.clone())
+                    return .Err(err)
+                }
+            }
+        }
+        let installed = false
+        match rp.action {
+            .Remove => {}
+            .Replace { .. } => {
+                let staged_root = host.path_join(staging.clone(), root.clone())
+                match ops_rename_quiet(staged_root, target.clone()) {
+                    .Ok(()) => installed = true,
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(err)
+                    }
+                }
+            }
+            .RecreateEmpty => {
+                let staged_root = host.path_join(staging.clone(), root.clone())
+                match host_fs.create_dir_mode(staged_root.clone(), 0o755u32) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(op_fail(host_fs.HostFsError.message(err)))
+                    }
+                }
+                match ops_rename_quiet(staged_root, target.clone()) {
+                    .Ok(()) => installed = true,
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(err)
+                    }
+                }
+            }
+            .PreserveWithWarning { .. } => {}
+        }
+        applied.push(OpsRestoreApplied {
+            root: root.clone(),
+            target,
+            previous,
+            had_previous,
+            installed,
+        })
+        replaced.push(root)
+    }
+    let confirm_path = host.path_join(homebrew.clone(), plan.confirm_marker.clone())
+    let marker_bytes = std.bytes.of_str(tx_id.clone())
+    match host_fs.write_file_durable(confirm_path.clone(), marker_bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => {}
+        .Err(err) => {
+            ops_restore_rollback(homebrew.clone(), applied.clone())
+            return .Err(op_fail("could not write restore confirmation marker: ${host_fs.HostFsError.message(err)}"))
+        }
+    }
+    for item in applied.clone() {
+        if item.had_previous {
+            let _ = ops_remove_tree_quiet(item.previous.clone())
+        }
+    }
+    let _ = ops_remove_path_if_exists(confirm_path)
+    ops_sync_dir_quiet(homebrew.clone())
+    replaced.sort()
+    .Ok(OpsRestoreOutcome { replaced })
+}

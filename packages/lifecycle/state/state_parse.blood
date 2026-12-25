@@ -1,0 +1,323 @@
+/// v2 UpdateState object decoders for selection, host and pending transactions.
+namespace state
+
+priv fn parse_channel_value(raw: str) -> Option<Channel> {
+    if raw == "stable" {
+        .Some(.Stable)
+    } else if raw == "beta" {
+        .Some(.Beta)
+    } else if raw == "testing" {
+        .Some(.Testing)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_selection_value(value: std.json.Value) -> Result<Selection, StateError> {
+    match value.clone() {
+        .Str { value } => {
+            if value == "unknown" {
+                .Ok(.Unknown)
+            } else {
+                .Err(.InvalidField { field: "selection" })
+            }
+        }
+        .Object { keys, values } => {
+            reject_duplicate_keys(value.clone())?
+            let has_follow = false
+            let has_pinned = false
+            for i in 0u64..keys.len() {
+                if keys[i] == "follow" {
+                    has_follow = true
+                } else if keys[i] == "pinned" {
+                    has_pinned = true
+                }
+            }
+            if has_follow && has_pinned {
+                return .Err(.InvalidField { field: "selection" })
+            }
+            if has_follow {
+                let .Some(v) = value.get_view("follow") else {
+                    return .Err(.InvalidField { field: "selection" })
+                }
+                let .Some(name) = v.as_str() else {
+                    return .Err(.InvalidField { field: "follow" })
+                }
+                let .Some(channel) = parse_channel_value(name.clone()) else {
+                    return .Err(.InvalidField { field: "follow" })
+                }
+                return .Ok(.Follow { channel })
+            }
+            if has_pinned {
+                let .Some(v) = value.get_view("pinned") else {
+                    return .Err(.InvalidField { field: "selection" })
+                }
+                if !v.is_object() {
+                    return .Err(.InvalidField { field: "pinned" })
+                }
+                reject_duplicate_keys(v.clone())?
+                let version = req_str(v.clone(), "version")?
+                validate_version_field(version.clone(), "version")?
+                let build_id = req_str(v, "build_id")?
+                return .Ok(.Pinned {
+                    identity: ReleaseIdentity { version, build_id },
+                })
+            }
+            .Err(.InvalidField { field: "selection" })
+        }
+        _ => .Err(.InvalidField { field: "selection" }),
+    }
+}
+
+priv fn parse_confirmed_value(value: std.json.Value) -> Result<ConfirmedGeneration, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "confirmed" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let generation = req_generation(value.clone(), "generation")?
+    let .Some(sel_v) = value.get_view("selection") else {
+        return .Err(.MissingField { field: "selection" })
+    }
+    let selection = parse_selection_value(sel_v)?
+    let data_schema = default_u32_field(value.clone(), "data_schema", CURRENT_DATA_SCHEMA)?
+    .Ok(ConfirmedGeneration { generation, selection, data_schema })
+}
+
+priv fn parse_opt_confirmed(value: std.json.Value, field: str) -> Result<Option<ConfirmedGeneration>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_confirmed_value(v)?))
+        }
+    }
+}
+
+priv fn parse_host_identity_value(value: std.json.Value) -> Result<HostIdentity, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "host" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let version = req_str(value.clone(), "version")?
+    validate_version_field(version.clone(), "version")?
+    let digest = req_generation(value.clone(), "digest")?
+    let units_digest = req_str(value.clone(), "units_digest")?
+    let min_controller = req_str(value.clone(), "min_controller")?
+    validate_version_field(min_controller.clone(), "min_controller")?
+    .Ok(HostIdentity { version, digest, units_digest, min_controller })
+}
+
+priv fn parse_opt_host(value: std.json.Value, field: str) -> Result<Option<HostIdentity>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_host_identity_value(v)?))
+        }
+    }
+}
+
+priv fn parse_phase(raw: str) -> Option<TransactionPhase> {
+    if raw == "prepared" {
+        .Some(.Prepared)
+    } else if raw == "journaled" {
+        .Some(.Journaled)
+    } else if raw == "stopped" {
+        .Some(.Stopped)
+    } else if raw == "switched" {
+        .Some(.Switched)
+    } else if raw == "verifying" {
+        .Some(.Verifying)
+    } else if raw == "committing" {
+        .Some(.Committing)
+    } else if raw == "confirmed" {
+        .Some(.Confirmed)
+    } else if raw == "reverting" {
+        .Some(.Reverting)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_pending_operation_value(value: std.json.Value) -> Result<PendingOperation, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "operation" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let has_runtime = value.get_view("runtime").is_some()
+    let has_host = value.get_view("host").is_some()
+    let has_both = value.get_view("host_and_runtime").is_some()
+    let kinds: u64 = (if has_runtime { 1u64 } else { 0u64 })
+        + (if has_host { 1u64 } else { 0u64 })
+        + (if has_both { 1u64 } else { 0u64 })
+    if kinds != 1u64 {
+        return .Err(.InvalidField { field: "operation" })
+    }
+    if has_runtime {
+        let .Some(v) = value.get_view("runtime") else {
+            return .Err(.InvalidField { field: "operation" })
+        }
+        if !v.is_object() {
+            return .Err(.InvalidField { field: "runtime" })
+        }
+        reject_duplicate_keys(v.clone())?
+        let previous = opt_generation(v.clone(), "previous")?
+        let candidate = req_generation(v, "candidate")?
+        return .Ok(.Runtime { previous, candidate })
+    }
+    if has_host {
+        let .Some(v) = value.get_view("host") else {
+            return .Err(.InvalidField { field: "operation" })
+        }
+        if !v.is_object() {
+            return .Err(.InvalidField { field: "host" })
+        }
+        reject_duplicate_keys(v.clone())?
+        let previous = parse_opt_host(v.clone(), "previous")?
+        let .Some(candidate_v) = v.get_view("candidate") else {
+            return .Err(.MissingField { field: "candidate" })
+        }
+        let candidate = parse_host_identity_value(candidate_v)?
+        return .Ok(.Host { previous, candidate })
+    }
+    let .Some(v) = value.get_view("host_and_runtime") else {
+        return .Err(.InvalidField { field: "operation" })
+    }
+    if !v.is_object() {
+        return .Err(.InvalidField { field: "host_and_runtime" })
+    }
+    reject_duplicate_keys(v.clone())?
+    let previous = opt_generation(v.clone(), "previous")?
+    let candidate = req_generation(v.clone(), "candidate")?
+    let previous_host = parse_opt_host(v.clone(), "previous_host")?
+    let .Some(candidate_host_v) = v.get_view("candidate_host") else {
+        return .Err(.MissingField { field: "candidate_host" })
+    }
+    let candidate_host = parse_host_identity_value(candidate_host_v)?
+    .Ok(.HostAndRuntime { previous, candidate, previous_host, candidate_host })
+}
+
+priv fn parse_pending_value(value: std.json.Value) -> Result<PendingTransaction, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "pending" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let id = req_uuid(value.clone(), "id")?
+    let .Some(op_v) = value.get_view("operation") else {
+        return .Err(.MissingField { field: "operation" })
+    }
+    let operation = parse_pending_operation_value(op_v)?
+    let phase_raw = req_str(value.clone(), "phase")?
+    let .Some(phase) = parse_phase(phase_raw.clone()) else {
+        return .Err(.InvalidField { field: "phase" })
+    }
+    let was_running = opt_bool_field(value.clone(), "was_running", false)?
+    let start_attempted = opt_bool_field(value.clone(), "start_attempted", false)?
+    let rollback_target = opt_generation(value.clone(), "rollback_target")?
+    let selection = match value.get_view("selection") {
+        .None => Selection.Unknown,
+        .Some(v) => parse_selection_value(v)?,
+    }
+    let data_schema = default_u32_field(value.clone(), "data_schema", CURRENT_DATA_SCHEMA)?
+    let preview = parse_opt_preview(value.clone(), "preview")?
+    let preview_exit = opt_bool_field(value.clone(), "preview_exit", false)?
+    .Ok(PendingTransaction {
+        id,
+        operation,
+        phase,
+        was_running,
+        start_attempted,
+        rollback_target,
+        selection,
+        data_schema,
+        preview,
+        preview_exit,
+    })
+}
+
+priv fn parse_opt_pending(value: std.json.Value, field: str) -> Result<Option<PendingTransaction>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_pending_value(v)?))
+        }
+    }
+}
+
+priv fn parse_quarantined(value: std.json.Value) -> Result<Vec<GenerationId>, StateError> {
+    let out = Vec.new<GenerationId>()
+    let .Some(arr) = value.get_view("quarantined") else {
+        return .Ok(out)
+    }
+    if !arr.is_array() {
+        return .Err(.InvalidField { field: "quarantined" })
+    }
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else {
+            return .Err(.MalformedJson)
+        }
+        let .Some(raw) = item.as_str() else {
+            return .Err(.InvalidField { field: "quarantined" })
+        }
+        let .Some(id) = parse_generation_id(raw.clone()) else {
+            return .Err(.InvalidGenerationId {
+                field: "quarantined",
+                value: raw,
+            })
+        }
+        out.push(id)
+    }
+    .Ok(out)
+}
+
+priv fn parse_update_v2_value(value: std.json.Value) -> Result<UpdateState, StateError> {
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    reject_duplicate_keys(value.clone())?
+    let schema = default_u32_field(value.clone(), "schema", 0u32)?
+    if schema != UPDATE_STATE_SCHEMA {
+        return .Err(.UnsupportedSchema { schema: schema.to_u64() })
+    }
+    let confirmed = parse_opt_confirmed(value.clone(), "confirmed")?
+    let rollback_target = opt_generation(value.clone(), "rollback_target")?
+    let rollback_selection: Option<Selection> = match value.get_view("rollback_selection") {
+        .None => Option.None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(parse_selection_value(v)?)
+            }
+        }
+    }
+    let rollback_data_schema = default_u32_field(value.clone(), "rollback_data_schema", CURRENT_DATA_SCHEMA)?
+    let quarantined = parse_quarantined(value.clone())?
+    let pending = parse_opt_pending(value.clone(), "pending")?
+    let host = parse_opt_host(value.clone(), "host")?
+    let preview = parse_opt_preview(value.clone(), "preview")?
+    let last_committed_transaction = opt_uuid(value.clone(), "last_committed_transaction")?
+    let last_result = opt_str_value(value.clone(), "last_result")?
+    let last_error = opt_str_value(value.clone(), "last_error")?
+    .Ok(UpdateState {
+        schema,
+        confirmed,
+        rollback_target,
+        rollback_selection,
+        rollback_data_schema,
+        quarantined,
+        pending,
+        host,
+        preview,
+        last_committed_transaction,
+        last_result,
+        last_error,
+    })
+}

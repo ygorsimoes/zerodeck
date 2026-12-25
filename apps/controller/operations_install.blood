@@ -1,0 +1,327 @@
+/// Repair delegation and uninstall intent/target helpers.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// repair — delegate to the pinned installer
+// ---------------------------------------------------------------------------
+
+fn ops_installer_path(root: str, controller_path: str) -> str {
+    if controller_path.len() > 0u64 {
+        match ops_parent_in(controller_path.clone()) {
+            .Some(parent) => if parent.len() > 0u64 {
+                return std.path.join_in(.Posix, parent, "zerodeck-install")
+            },
+            .None => {}
+        }
+    }
+    std.path.join_in(.Posix, std.path.join_in(.Posix, root, "bin"), "zerodeck-install")
+}
+
+fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
+    let entries = Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        let key = pair.0.clone()
+        let value = pair.1.clone()
+        if key.len > 0u64 && key != "NO_COLOR" {
+            entries.push("${key}=${value}")
+        }
+    }
+    entries.push("NO_COLOR=1".clone())
+    entries
+}
+
+pub fn op_repair(
+    root: str,
+    controller_path: str,
+    check: bool,
+    yes: bool,
+    json: bool,
+    quiet: bool,
+    no_color: bool,
+    manual_archive: Option<str>,
+    manual_sha: Option<str>,
+    generation_archive: Option<str>,
+    generation_sha: Option<str>,
+    systemd_dir: str,
+    config_dir: str,
+    keep_list: str,
+    data_dir: str,
+    systemctl: str,
+    ready_url: Option<str>,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock
+} {
+    let result: Result<str, OpError> = {
+        let installer = ops_installer_path(root.clone(), controller_path.clone())
+        match doc_lstat_opt(installer.clone()) {
+            .Some(st) => {
+                if !(st.kind is .File) {
+                    return op_from_result(.Err(op_fail("repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)")))
+                }
+            }
+            .None => {
+                return op_from_result(.Err(op_fail("repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)")))
+            }
+        }
+        if !check && !yes {
+            return op_from_result(.Err(op_fail(
+                "repair reinstalls the currently installed build; rerun with --yes after reviewing `zerodeck repair --check`",
+            )))
+        }
+        let .Some(manual_path) = manual_archive else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: pass --archive <manual.tar.gz> --sha256 <sha256> --generation-archive <managed.tar.gz> --generation-sha256 <sha256>",
+            )))
+        }
+        let .Some(manual_digest) = manual_sha else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --sha256 <manual-sha256>",
+            )))
+        }
+        let .Some(generation_path) = generation_archive else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --generation-archive <managed.tar.gz>",
+            )))
+        }
+        let .Some(generation_digest) = generation_sha else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --generation-sha256 <managed-sha256>",
+            )))
+        }
+        let args = Vec.with_capacity<str>(28u64)
+        args.push("host".clone())
+        args.push("--package".clone())
+        args.push(manual_path.clone())
+        args.push("--sha256".clone())
+        args.push(manual_digest.clone())
+        args.push("--generation".clone())
+        args.push(generation_path.clone())
+        args.push("--generation-sha256".clone())
+        args.push(generation_digest.clone())
+        args.push("--root".clone())
+        args.push(root.clone())
+        args.push("--controller-root".clone())
+        args.push(root.clone())
+        args.push("--systemd-dir".clone())
+        args.push(systemd_dir.clone())
+        args.push("--config-dir".clone())
+        args.push(config_dir.clone())
+        args.push("--keep-list-dir".clone())
+        args.push(keep_list.clone())
+        args.push("--data-dir".clone())
+        args.push(data_dir.clone())
+        args.push("--systemctl".clone())
+        args.push(systemctl.clone())
+        match ready_url {
+            .Some(url) => {
+                args.push("--ready-url".clone())
+                args.push(url.clone())
+            }
+            .None => {}
+        }
+        if check {
+            args.push("--check".clone())
+        } else {
+            args.push("--start".clone())
+            args.push("--convert-existing-zerodeck".clone())
+        }
+        let euid = ops_euid()
+        let use_sudo = euid != 0u32
+        let cmd = std.sys.command(if use_sudo { "sudo".clone() } else { installer.clone() })
+        if use_sudo {
+            if no_color {
+                std.sys.arg(mut cmd, "--preserve-env=NO_COLOR".clone())
+            }
+            std.sys.arg(mut cmd, installer.clone())
+        }
+        for arg in args {
+            std.sys.arg(mut cmd, arg)
+        }
+        if no_color {
+            cmd.env = std.Option.Some(ops_env_with_no_color())
+        }
+        match ops_run_status(cmd) {
+            .Err(err) => .Err(op_fail("cannot run ${installer}: ${err.path}")),
+            .Ok(out) => {
+                let code: u8 = match out.status {
+                    .Code { code } => code,
+                    .Signal { .. } => 1u8,
+                    .Unknown => 1u8,
+                }
+                if json {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("ok")
+                    w.bool(code == 0u8)
+                    w.key("exit_code")
+                    w.u64(code.to_u64())
+                    w.end_object()
+                    let text = ops_json_writer_text(move w)
+                    if code == 0u8 {
+                        .Ok(text)
+                    } else {
+                        .Err(OpError {
+                            message: "installer exited with code ${code}".clone(),
+                            exit_code: code,
+                            stdout: text,
+                        })
+                    }
+                } else {
+                    let stdout = if quiet { "" } else { out.stdout.clone() }
+                    let stderr_text = out.stderr.clone()
+                    if code == 0u8 {
+                        .Ok(stdout)
+                    } else {
+                        .Err(OpError {
+                            message: if stderr_text.len() > 0u64 { stderr_text.trim().clone() } else { "installer failed".clone() },
+                            exit_code: code,
+                            stdout: stdout.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    op_from_result(result)
+}
+
+// ---------------------------------------------------------------------------
+// uninstall — remove managed host artifacts and retain plugin data
+// ---------------------------------------------------------------------------
+
+fn ops_canonical_or_raw(path: str) -> str needs { std.sys.Fs } {
+    match ops_resolve_path(path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => host.trim_trailing_slashes(path.clone()),
+    }
+}
+
+fn ops_read_uninstall_intent(path: str) -> Result<Option<host.UninstallIntent>, OpError> needs { std.sys.Fs } {
+    let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Ok(.None),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+    }
+    if !value.is_object() {
+        return .Err(op_fail("the uninstall intent at ${path} is unreadable"))
+    }
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n.to_u32(),
+            .None => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+        },
+        .None => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+    }
+    if schema != host.UNINSTALL_INTENT_SCHEMA {
+        return .Err(op_fail("unsupported uninstall intent schema ${schema}"))
+    }
+    let root = match status_parse_opt_str_value(value.clone(), "root") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+        .Err(_) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+    }
+    let retain = match status_parse_opt_str_value(value.clone(), "retain") {
+        .Ok(v) => v,
+        .Err(_) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+    }
+    let created_at = match value.get_view("created_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+        },
+        .None => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
+    }
+    .Ok(.Some(host.UninstallIntent { schema, root, retain, created_at }))
+}
+
+fn ops_write_uninstall_intent(plan: host.UninstallPlan, now: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(host.UNINSTALL_INTENT_SCHEMA.to_u64())
+    w.key("root")
+    w.str(plan.root.clone())
+    w.key("retain")
+    match plan.retain.clone() {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+    w.key("created_at")
+    w.u64(now)
+    w.end_object()
+    let text = ops_json_writer_text(move w)
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(plan.sidecar.clone(), bytes.view_of(), 0o644u32, false) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+}
+
+fn ops_remove_managed_file(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
+    let .Some(st) = doc_lstat_opt(path.clone()) else {
+        return .Ok(false)
+    }
+    if st.kind is .Dir {
+        return .Err(op_fail("refusing to remove a directory at ${path}"))
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(true),
+        .Err(err) => if err.kind is .NotFound { .Ok(false) } else { .Err(op_fail("cannot remove '${path}': ${err.kind}")) },
+    }
+}
+
+fn ops_remove_managed_tree(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
+    let .Some(st) = doc_lstat_opt(path.clone()) else {
+        return .Ok(false)
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Err(op_fail("refusing to recursively remove a non-directory at ${path}"))
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove_tree(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(true),
+        .Err(err) => if err.kind is .NotFound { .Ok(false) } else { .Err(op_fail("cannot remove '${path}': ${err.kind}")) },
+    }
+}
+
+fn ops_systemctl_run(systemctl: str, args: Vec<str>, required: bool) -> Result<(), OpError> needs { std.sys.Process } {
+    let cmd = std.sys.command(systemctl.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    match ops_run_status(cmd) {
+        .Ok(out) => {
+            let code = match out.status {
+                .Code { code } => code,
+                .Signal { .. } => 1u8,
+                .Unknown => 1u8,
+            }
+            if code == 0u8 || !required {
+                .Ok(())
+            } else {
+                let detail = out.stderr.trim().clone()
+                let suffix = if detail.len() > 0u64 { ": ${detail}" } else { "" }
+                .Err(op_fail("`${systemctl}` failed${suffix}"))
+            }
+        }
+        .Err(err) => if required {
+            .Err(op_fail("cannot run ${systemctl}: ${err.path}"))
+        } else {
+            .Ok(())
+        },
+    }
+}

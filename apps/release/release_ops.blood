@@ -64,6 +64,15 @@ pub struct CutOutcome {
     pub dispatch: std.json.Value,
 }
 
+/// Current Unix wall-clock seconds (not the monotonic scheduler clock).
+pub fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
 // --- Small helpers ---
 
 priv fn ops_find_char(text: str, needle: u8) -> Option<u64> {
@@ -429,7 +438,7 @@ pub fn verify_channel_remote(
     if target != "${install_tag}/${managed_name}" {
         return .Err("the ${name} document target does not match the install manifest")
     }
-    let now_secs: u64 = std.sys.Clock.now() / 1_000_000_000u64
+    let now_secs: u64 = wall_secs()
     if expires <= now_secs {
         return .Err("the ${name} document is expired")
     }

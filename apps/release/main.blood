@@ -11,6 +11,7 @@ pub struct GlobalOpts {
     pub root: str,
     pub api_base: str,
     pub upload_base: Option<str>,
+    pub gh_bin: str,
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -35,7 +36,7 @@ priv fn fail_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn help_text() -> str {
-    "ZeroDeck release, candidate and signing tooling\n\nUsage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\nCommands:\n  versions <check|sync|bump> [root] [version]\n  archive <validate|identity|mutate|pack> ...\n  assets --dist <DIR> --tag <TAG> --output <PATH>\n  body --input <PATH> [--assets <PATH>] --output <PATH>\n  package --mode <manual|managed|all> --tag <TAG> --image <IMAGE> [--outdir <DIR>]\n  manifest --tag <TAG> --version <V> --channel <CH> --release-id <ID> \\\n           --source-sha <SHA> --release-sha <SHA> --build-id <ID> \\\n           --image-digest <DIGEST> --profile <pr|full> --dist <DIR> --output <PATH>\n  plan --channel <stable|beta> [--sha <SHA>] [--version <V>] [--output <PATH>]\n  cut --channel <stable|beta> --operation <release|prepare|publish> [--sha <SHA>] [--version <V>] [--tag <TAG>] [--offline]\n  candidate [--verify] ...\n  tag --tag <TAG> [--target-commitish <SHA>] [--channel <stable|beta>] [--body <PATH>] [--body-text <TEXT>]\n  publish --release-id <ID> --tag <TAG> --dist <DIR> [--publish] [--prerelease] [--from-draft] [--body <PATH>] [--profile <pr|full>] [--source-sha <SHA>]\n  attest --dist <DIR> --tag <TAG> --version <V> --build-id <ID> --source-sha <SHA> \\\n         --sequence <N> --expires <UNIX> --key <PATH> [--output <PATH>]\n  verify --channel <CH> --operation <OP> --tag <TAG> --release-id <ID>\n  verify-descriptor --descriptor <PATH> --signature <PATH> --keys <PATH> [--tag <TAG>] [--now <UNIX>] [--sequence-floor <N>]\n  promote-image-aliases --tag <TAG> --digest <sha256:...> --image-version <V>\n  docs-links check <ROOT> [--require <PATH>]...\n  doctor --dist <DIR> --tag <TAG> [--descriptor <PATH> --signature <PATH> --trusted-root <PATH>] [--json]\n\nGlobal options:\n      --repo <OWNER/REPO>   GitHub repository [env: GITHUB_REPOSITORY] [default: ygorsimoes/zerodeck]\n      --root <PATH>         Repository root [default: .]\n      --api-base <URL>      GitHub API base [env: ZERODECK_API_BASE/GITHUB_API_URL] [default: https://api.github.com]\n      --upload-base <URL>   Upload base override for local servers\n  -h, --help                Print help\n  -V, --version             Print version"
+    "ZeroDeck release, candidate and signing tooling\n\nUsage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\nCommands:\n  versions <check|sync|bump> [root] [version]\n  archive <validate|identity|mutate|pack> ...\n  assets --dist <DIR> --tag <TAG> --output <PATH>\n  body --input <PATH> [--assets <PATH>] --output <PATH>\n  package --mode <manual|managed|all> --tag <TAG> --image <IMAGE> [--outdir <DIR>]\n  manifest --tag <TAG> --version <V> --channel <CH> --release-id <ID> \\\n           --source-sha <SHA> --release-sha <SHA> --build-id <ID> \\\n           --image-digest <DIGEST> --profile <pr|full> --dist <DIR> --output <PATH>\n  plan --channel <stable|beta> [--sha <SHA>] [--version <V>] [--output <PATH>]\n  cut --channel <stable|beta> --operation <release|prepare|publish> [--sha <SHA>] [--version <V>] [--tag <TAG>] [--offline]\n  candidate [--verify] ...\n  tag --tag <TAG> [--target-commitish <SHA>] [--channel <stable|beta>] [--body <PATH>] [--body-text <TEXT>]\n  publish --release-id <ID> --tag <TAG> --dist <DIR> [--publish] [--prerelease] [--from-draft] [--body <PATH>] [--profile <pr|full>] [--source-sha <SHA>]\n  attest --dist <DIR> --tag <TAG> --version <V> --build-id <ID> --source-sha <SHA> \\\n         --sequence <N> --expires <UNIX> --key <PATH> [--output <PATH>]\n  verify --channel <CH> --operation <OP> --tag <TAG> --release-id <ID>\n  verify-descriptor --descriptor <PATH> --signature <PATH> --keys <PATH> [--tag <TAG>] [--now <UNIX>] [--sequence-floor <N>]\n  qualify --dist <DIR> --tag <TAG> --profile <pr|full> --source-sha <SHA> --source-ref <REF> \\\n          --release-id <ID> --run-id <N> [--run-attempt <N>] --harness-sha <SHA> \\\n          --expected-manual-sha256 <HEX> --expected-managed-sha256 <HEX> \\\n          [--scenarios-file <PATH>] [--scenario <NAME>]... --output <PATH>\n  verify-predicate --input <PATH>\n  provenance verify-build --file <PATH> --tag <TAG> --source-sha <SHA> --source-ref <REF>\n  provenance verify-qualification --file <PATH> --tag <TAG> --source-sha <SHA> --source-ref <REF> --profile <pr|full>\n  verify-channel --channel <CH> --directory <DIR> [--trusted-root <PATH>] [--expected-tag <TAG>] [--remote]\n  sign-channel --archive <PATH> --manual <PATH> --tag <TAG> --channel <stable|beta|testing> \\\n               --repository <OWNER/REPO> --source-sha <SHA> --sequence <N> --key <PATH> --out <DIR> \\\n               [--min-updater <V>] [--expires-days <N>]\n  update-channels --directory <DIR> --key <PATH> [--allowlist <PATH>] [--trusted-root <PATH>]\n  preview-prepare --pr <N> --head-sha <SHA> --tested-sha <SHA> --base-sha <SHA> \\\n                  --run-id <N> [--run-attempt <N>] --artifact-id <N> --scope <managed|full> \\\n                  --version <V> --build-id <ID> --managed <PATH> [--manual <PATH>] \\\n                  [--installer <PATH>] [--recover <PATH>] [--qualification <PATH>] \\\n                  [--expires-days <N>] --key <PATH> --output <PATH>\n  preview-publish --tag <TAG> [--release-id <ID>] --descriptor <PATH> --signature <PATH> \\\n                  --asset <PATH>... [--index <PATH>] --key <PATH> --output-index <PATH> \\\n                  --sequence <N> --expires <UNIX>\n  preview-revoke --pr <N> --digest <HEX> --index <PATH> --key <PATH> --output-index <PATH> --sequence <N>\n  sign-preview-index --input <PATH> --key <PATH> --output <PATH>\n  verify-preview-index --input <PATH> --signature <PATH> --keys <PATH> [--sequence-floor <N>]\n  promote-image-aliases --tag <TAG> --digest <sha256:...> --image-version <V>\n  docs-links check <ROOT> [--require <PATH>]...\n  doctor --dist <DIR> --tag <TAG> [--descriptor <PATH> --signature <PATH> --trusted-root <PATH>] [--json]\n\nGlobal options:\n      --repo <OWNER/REPO>   GitHub repository [env: GITHUB_REPOSITORY] [default: ygorsimoes/zerodeck]\n      --root <PATH>         Repository root [default: .]\n      --api-base <URL>      GitHub API base [env: ZERODECK_API_BASE/GITHUB_API_URL] [default: https://api.github.com]\n      --upload-base <URL>   Upload base override for local servers\n      --gh <PATH>           gh executable [env: GH_BIN] [default: gh]\n  -h, --help                Print help\n  -V, --version             Print version"
 }
 
 priv fn env_token() -> str needs { std.sys.Env } {
@@ -116,6 +117,56 @@ priv fn optional_arg(args: [str], name: str) -> Option<str> needs { std.sys.Stdi
         .Err(err) => {
             usage_and_exit(err)
             .None
+        }
+    }
+}
+
+
+priv fn collect_arg_values(args: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix: str = "${name}="
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == name {
+            if i + 1u64 < args.len() {
+                out.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+        }
+        if a.starts_with(prefix.clone()) {
+            let v: str = a[prefix.len..a.len].clone()
+            if v.len > 0u64 {
+                out.push(v)
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn format_option(value: Option<str>) -> str {
+    match value {
+        .Some(v) => "Some(\"${v}\")",
+        .None => "None".clone(),
+    }
+}
+
+priv fn read_text_file_or_fail(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("${path} is not UTF-8"),
+    }
+    match res {
+        .Ok(t) => t,
+        .Err(msg) => {
+            fail_and_exit(msg)
+            "".clone()
         }
     }
 }
@@ -215,11 +266,13 @@ priv fn main_run() needs {
         .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
+    let gh_default: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], "gh".clone())
     let globals = GlobalOpts {
         repo: repo_default,
         root: ".".clone(),
         api_base: api_default,
         upload_base: upload_default,
+        gh_bin: gh_default,
     }
     let rest: Vec<str> = []
     let show_help: bool = false
@@ -232,12 +285,12 @@ priv fn main_run() needs {
             i = i + 1u64
             continue
         }
-        if arg == "--version" || arg == "-V" {
+        if (arg == "--version" || arg == "-V") && rest.len() == 0u64 {
             show_version = true
             i = i + 1u64
             continue
         }
-        if arg == "--repo" || arg == "--root" || arg == "--api-base" || arg == "--upload-base" {
+        if arg == "--repo" || arg == "--root" || arg == "--api-base" || arg == "--upload-base" || arg == "--gh" {
             if i + 1u64 >= raw.len() {
                 usage_and_exit("a value is required for '${arg}'")
             }
@@ -245,6 +298,7 @@ priv fn main_run() needs {
             if arg == "--repo" { globals.repo = val }
             else if arg == "--root" { globals.root = val }
             else if arg == "--api-base" { globals.api_base = val }
+            else if arg == "--gh" { globals.gh_bin = val }
             else { globals.upload_base = .Some(val.clone()) }
             i = i + 2u64
             continue
@@ -269,6 +323,11 @@ priv fn main_run() needs {
             i = i + 1u64
             continue
         }
+        if arg.starts_with("--gh=") {
+            globals.gh_bin = arg[5u64..arg.len()].clone()
+            i = i + 1u64
+            continue
+        }
         rest.push(arg.clone())
         i = i + 1u64
     }
@@ -281,7 +340,7 @@ priv fn main_run() needs {
         return
     }
     if rest.len() == 0u64 {
-        write_stdout("usage: zerodeck-release <versions|archive|assets|body|package|manifest|plan|cut|candidate|tag|publish|attest|verify|verify-descriptor|promote-image-aliases|docs-links|doctor> ...")
+        write_stdout("usage: zerodeck-release <versions|archive|assets|body|package|manifest|plan|cut|candidate|tag|publish|attest|verify|verify-descriptor|verify-channel|sign-channel|update-channels|provenance|qualify|verify-predicate|preview-prepare|preview-publish|preview-revoke|sign-preview-index|verify-preview-index|promote-image-aliases|docs-links|doctor> ...")
         std.sys.Process.exit(2u8)
     }
     let cmd: str = rest[0]
@@ -570,7 +629,7 @@ priv fn main_run() needs {
         let expected_tag: Option<str> = optional_arg(args.view_of(), "--tag".clone())
         let now_secs: u64 = match parse_optional_u64_flag(args.view_of(), "--now".clone()) {
             .Some(n) => n,
-            .None => std.sys.Clock.now() / 1_000_000_000u64,
+            .None => wall_secs(),
         }
         let sequence_floor: Option<u64> = parse_optional_u64_flag(args.view_of(), "--sequence-floor".clone())
         match verify_release_descriptor(descriptor, signature, keys, expected_tag, now_secs, sequence_floor) {
@@ -765,6 +824,333 @@ priv fn main_run() needs {
             }
             .Err(err) => fail_and_exit("docs-links failed: ${err}"),
         }
+    } else if cmd == "qualify" {
+        let dist: str = require_arg(args.view_of(), "--dist".clone())
+        let tag: str = require_arg(args.view_of(), "--tag".clone())
+        let profile: str = require_arg(args.view_of(), "--profile".clone())
+        if !qualification_profile_valid(profile.clone()) {
+            fail_and_exit("qualify failed: unknown profile: ${profile}")
+        }
+        let source_sha: str = require_arg(args.view_of(), "--source-sha".clone())
+        let source_ref: str = require_arg(args.view_of(), "--source-ref".clone())
+        let release_id: str = optional_arg(args.view_of(), "--release-id".clone()).unwrap_or("".clone())
+        let run_id: u64 = parse_u64_flag(args.view_of(), "--run-id".clone())
+        let run_attempt: u64 = match parse_optional_u64_flag(args.view_of(), "--run-attempt".clone()) {
+            .Some(n) => n,
+            .None => 1u64,
+        }
+        let harness_sha: str = require_arg(args.view_of(), "--harness-sha".clone())
+        let expected_manual: str = require_arg(args.view_of(), "--expected-manual-sha256".clone())
+        let expected_managed: str = require_arg(args.view_of(), "--expected-managed-sha256".clone())
+        let scenarios_file: Option<str> = optional_arg(args.view_of(), "--scenarios-file".clone())
+        let scenarios: Vec<str> = match scenarios_file.clone() {
+            .Some(path) => {
+                let text: str = read_text_file_or_fail(path.clone())
+                match parse_lifecycle_result(text) {
+                    .Ok(result) => {
+                        if result.suite != QUALIFICATION_SUITE {
+                            fail_and_exit("qualify failed: unsupported qualification suite: ${result.suite}")
+                        }
+                        if result.profile != profile {
+                            fail_and_exit("qualify failed: lifecycle result profile ${result.profile} does not match --profile ${profile}")
+                        }
+                        result.scenarios
+                    }
+                    .Err(err) => {
+                        fail_and_exit("qualify failed: ${err}")
+                        Vec.new<str>()
+                    }
+                }
+            }
+            .None => {
+                let listed: Vec<str> = collect_arg_values(args.view_of(), "--scenario".clone())
+                if listed.len() == 0u64 {
+                    fail_and_exit("qualify failed: qualification needs at least one scenario")
+                }
+                listed
+            }
+        }
+        let completed_at: u64 = match parse_optional_u64_flag(args.view_of(), "--completed-at".clone()) {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        let output: str = require_arg(args.view_of(), "--output".clone())
+        let input = PredicateInput {
+            dist,
+            tag,
+            profile,
+            source_sha,
+            source_ref,
+            release_id,
+            run_id,
+            run_attempt,
+            harness_sha,
+            scenarios,
+            completed_at,
+            expected_manual_sha256: expected_manual,
+            expected_managed_sha256: expected_managed,
+        }
+        match build_predicate(input) {
+            .Ok(predicate) => match write_predicate_file(output.clone(), predicate) {
+                .Ok(()) => write_stdout("wrote ${output}"),
+                .Err(err) => fail_and_exit("qualify failed: ${err}"),
+            },
+            .Err(err) => fail_and_exit("qualify failed: ${err}"),
+        }
+    } else if cmd == "verify-predicate" {
+        let input: str = require_arg(args.view_of(), "--input".clone())
+        match read_and_verify_predicate(input.clone()) {
+            .Ok(_) => write_stdout("predicate ${input} is valid"),
+            .Err(err) => fail_and_exit("verify-predicate failed: ${err}"),
+        }
+    } else if cmd == "provenance" {
+        if args.len() < 1u64 {
+            usage_and_exit("usage: zerodeck-release provenance <verify-build|verify-qualification> ...")
+        }
+        let sub: str = args[0]
+        let file: str = require_arg(args.view_of(), "--file".clone())
+        let tag: str = require_arg(args.view_of(), "--tag".clone())
+        let source_sha: str = require_arg(args.view_of(), "--source-sha".clone())
+        let source_ref: str = require_arg(args.view_of(), "--source-ref".clone())
+        let gh_bin: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], globals.gh_bin.clone())
+        if sub == "verify-build" {
+            match verify_build_provenance(gh_bin, globals.repo.clone(), file.clone(), tag, source_sha, source_ref) {
+                .Ok(()) => write_stdout("build provenance verified for ${file}"),
+                .Err(err) => fail_and_exit("provenance verify-build failed: ${ProvenanceError.message(err)}"),
+            }
+        } else if sub == "verify-qualification" {
+            let profile: str = require_arg(args.view_of(), "--profile".clone())
+            let expected = QualificationExpectation {
+                source_sha,
+                source_ref,
+                release_id: .None,
+                release: .None,
+            }
+            match verify_qualification_provenance(gh_bin, globals.repo.clone(), file.clone(), tag, profile, expected) {
+                .Ok(predicate) => write_stdout("qualification provenance verified for ${file} (${predicate.profile})"),
+                .Err(err) => {
+                    if err.is_missing() {
+                        std.sys.Stdio.eprintln("provenance verify-qualification: ${ProvenanceError.message(err)}")
+                        std.sys.Process.exit(33u8)
+                    }
+                    fail_and_exit("provenance verify-qualification failed: ${ProvenanceError.message(err)}")
+                }
+            }
+        } else {
+            usage_and_exit("unknown provenance subcommand: ${sub}")
+        }
+    } else if cmd == "verify-channel" {
+        let channel: str = require_arg(args.view_of(), "--channel".clone())
+        let directory: str = require_arg(args.view_of(), "--directory".clone())
+        let trusted_root: str = optional_arg(args.view_of(), "--trusted-root".clone()).unwrap_or("deploy/update/trusted-root.json".clone())
+        let expected_tag: Option<str> = optional_arg(args.view_of(), "--expected-tag".clone())
+        let remote: bool = arg_present(args.view_of(), "--remote".clone())
+        if remote {
+            let cfg = make_api_config(globals.clone(), token)
+            require_api_token(cfg.clone(), "channel verification")
+            match verify_channel_remote_checked(cfg, channel.clone(), trusted_root, expected_tag) {
+                .Ok(.Some(document)) => write_stdout("zerodeck-release: verified ${channel} channel ${document.version} (sequence ${document.sequence}, expires ${document.expires})"),
+                .Ok(.None) => fail_and_exit("verify-channel failed: ${channel} channel is missing"),
+                .Err(err) => fail_and_exit("verify-channel failed: ${err}"),
+            }
+        } else {
+            match verify_channel_directory(directory, channel.clone(), trusted_root, expected_tag) {
+                .Ok(document) => write_stdout("zerodeck-release: verified ${channel} channel ${document.version} (sequence ${document.sequence}, expires ${document.expires})"),
+                .Err(err) => fail_and_exit("verify-channel failed: ${ProvenanceError.message(err)}"),
+            }
+        }
+    } else if cmd == "sign-channel" {
+        let min_updater: str = optional_arg(args.view_of(), "--min-updater".clone()).unwrap_or("0.1.0".clone())
+        if !is_valid_semver(min_updater.clone()) {
+            fail_and_exit("sign-channel failed: --min-updater must be a SemVer")
+        }
+        let expires_days: u64 = match parse_optional_u64_flag(args.view_of(), "--expires-days".clone()) {
+            .Some(n) => n,
+            .None => 90u64,
+        }
+        let gh_bin: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], globals.gh_bin.clone())
+        let opts = SignChannelOptions {
+            archive: require_arg(args.view_of(), "--archive".clone()),
+            manual: require_arg(args.view_of(), "--manual".clone()),
+            tag: require_arg(args.view_of(), "--tag".clone()),
+            channel: require_arg(args.view_of(), "--channel".clone()),
+            repository: require_arg(args.view_of(), "--repository".clone()),
+            source_sha: require_arg(args.view_of(), "--source-sha".clone()),
+            sequence: parse_u64_flag(args.view_of(), "--sequence".clone()),
+            key: require_arg(args.view_of(), "--key".clone()),
+            out: require_arg(args.view_of(), "--out".clone()),
+            min_updater,
+            expires_days,
+        }
+        match sign_release_channel(gh_bin, opts, .None, false) {
+            .Ok(outcome) => write_stdout("zerodeck-release: signed ${outcome.document} and ${outcome.install}"),
+            .Err(err) => fail_and_exit("sign-channel failed: ${ProvenanceError.message(err)}"),
+        }
+    } else if cmd == "update-channels" {
+        let cfg = make_api_config(globals.clone(), token)
+        require_api_token(cfg.clone(), "channel update")
+        let gh_bin: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], globals.gh_bin.clone())
+        let opts = UpdateChannelsOptions {
+            repository: globals.repo.clone(),
+            directory: require_arg(args.view_of(), "--directory".clone()),
+            key: require_arg(args.view_of(), "--key".clone()),
+            allowlist: optional_arg(args.view_of(), "--allowlist".clone()).unwrap_or("deploy/update/qualification-allowlist.json".clone()),
+            trusted_root: optional_arg(args.view_of(), "--trusted-root".clone()).unwrap_or("deploy/update/trusted-root.json".clone()),
+        }
+        match update_channels(cfg, gh_bin, opts) {
+            .Ok(outcome) => write_stdout("update-channels: stable=${format_option(outcome.stable)} beta=${format_option(outcome.beta)} testing=${format_option(outcome.testing)} changed=${outcome.changed}"),
+            .Err(err) => fail_and_exit("update-channels failed: ${ProvenanceError.message(err)}"),
+        }
+    } else if cmd == "preview-prepare" {
+        let pr: u64 = parse_u64_flag(args.view_of(), "--pr".clone())
+        let head_sha: str = require_arg(args.view_of(), "--head-sha".clone())
+        let tested_sha: str = require_arg(args.view_of(), "--tested-sha".clone())
+        let base_sha: str = require_arg(args.view_of(), "--base-sha".clone())
+        let run_id: u64 = parse_u64_flag(args.view_of(), "--run-id".clone())
+        let run_attempt: u64 = match parse_optional_u64_flag(args.view_of(), "--run-attempt".clone()) {
+            .Some(n) => n,
+            .None => 1u64,
+        }
+        let artifact_id: u64 = parse_u64_flag(args.view_of(), "--artifact-id".clone())
+        let scope: str = require_arg(args.view_of(), "--scope".clone())
+        let managed_path: str = require_arg(args.view_of(), "--managed".clone())
+        let managed: PreviewAsset = match preview_asset_from_path(managed_path) {
+            .Ok(a) => a,
+            .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); PreviewAsset { name: "".clone(), digest: "".clone(), size: 0u64 } },
+        }
+        let manual_path: Option<str> = optional_arg(args.view_of(), "--manual".clone())
+        let manual: Option<PreviewAsset> = match manual_path.clone() {
+            .Some(p) => match preview_asset_from_path(p.clone()) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let units: Option<str> = match manual_path.clone() {
+            .Some(p) => match preview_units_digest(p) {
+                .Ok(u) => .Some(u),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let installer: Option<PreviewAsset> = match optional_arg(args.view_of(), "--installer".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let recover: Option<PreviewAsset> = match optional_arg(args.view_of(), "--recover".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let qualification: Option<PreviewAsset> = match optional_arg(args.view_of(), "--qualification".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let expires_days: u64 = match parse_optional_u64_flag(args.view_of(), "--expires-days".clone()) {
+            .Some(n) => n,
+            .None => 14u64,
+        }
+        let now: u64 = wall_secs()
+        let key: str = require_arg(args.view_of(), "--key".clone())
+        let output: str = require_arg(args.view_of(), "--output".clone())
+        let input = DescriptorInput {
+            pr,
+            head_sha,
+            tested_sha,
+            base_sha,
+            run_id,
+            run_attempt,
+            artifact_id,
+            scope,
+            version: require_arg(args.view_of(), "--version".clone()),
+            build_id: require_arg(args.view_of(), "--build-id".clone()),
+            managed,
+            manual,
+            installer,
+            recover,
+            units,
+            qualification,
+            expires: now + expires_days * 86_400u64,
+        }
+        let input_path: str = preview_input_path(output.clone())
+        match write_descriptor_input_file(input_path.clone(), input) {
+            .Ok(()) => {}
+            .Err(err) => fail_and_exit("preview-prepare failed: ${err}"),
+        }
+        match prepare_preview(input_path, key, output.clone()) {
+            .Ok(outcome) => write_stdout("zerodeck-release: prepared ${outcome.descriptor} and ${outcome.signature} for ${outcome.tag}"),
+            .Err(err) => fail_and_exit("preview-prepare failed: ${err}"),
+        }
+    } else if cmd == "preview-publish" {
+        let cfg = make_api_config(globals.clone(), token)
+        require_api_token(cfg.clone(), "preview publication")
+        let assets: Vec<str> = collect_arg_values(args.view_of(), "--asset".clone())
+        if assets.len() == 0u64 {
+            usage_and_exit("preview-publish requires at least one --asset <PATH>")
+        }
+        let opts = PreviewPublishOptions {
+            tag: require_arg(args.view_of(), "--tag".clone()),
+            release_id: parse_optional_u64_flag(args.view_of(), "--release-id".clone()),
+            descriptor: require_arg(args.view_of(), "--descriptor".clone()),
+            signature: require_arg(args.view_of(), "--signature".clone()),
+            assets,
+            index: optional_arg(args.view_of(), "--index".clone()),
+            key: require_arg(args.view_of(), "--key".clone()),
+            output_index: require_arg(args.view_of(), "--output-index".clone()),
+            sequence: parse_u64_flag(args.view_of(), "--sequence".clone()),
+            expires: parse_u64_flag(args.view_of(), "--expires".clone()),
+        }
+        match publish_preview(cfg, opts) {
+            .Ok(outcome) => write_stdout("zerodeck-release: published ${outcome.tag} (release ${outcome.release_id}, index changed ${outcome.index_changed})"),
+            .Err(err) => fail_and_exit("preview-publish failed: ${err}"),
+        }
+    } else if cmd == "preview-revoke" {
+        let pr: u64 = parse_u64_flag(args.view_of(), "--pr".clone())
+        let digest: str = require_arg(args.view_of(), "--digest".clone())
+        let index: str = require_arg(args.view_of(), "--index".clone())
+        let key: str = require_arg(args.view_of(), "--key".clone())
+        let output_index: str = require_arg(args.view_of(), "--output-index".clone())
+        let sequence: u64 = parse_u64_flag(args.view_of(), "--sequence".clone())
+        match revoke_preview(index, pr, digest, key, output_index, sequence) {
+            .Ok(changed) => write_stdout("zerodeck-release: preview revocation changed=${changed}"),
+            .Err(err) => fail_and_exit("preview-revoke failed: ${err}"),
+        }
+    } else if cmd == "sign-preview-index" {
+        let input: str = require_arg(args.view_of(), "--input".clone())
+        let key: str = require_arg(args.view_of(), "--key".clone())
+        let output: str = require_arg(args.view_of(), "--output".clone())
+        let text: str = read_text_file_or_fail(input.clone())
+        match parse_preview_index_text(text) {
+            .Ok(index) => match write_signed_index(index, key, output.clone()) {
+                .Ok(()) => write_stdout("zerodeck-release: signed preview index ${output}"),
+                .Err(err) => fail_and_exit("sign-preview-index failed: ${err}"),
+            },
+            .Err(err) => fail_and_exit("sign-preview-index failed: ${err}"),
+        }
+    } else if cmd == "verify-preview-index" {
+        let input: str = require_arg(args.view_of(), "--input".clone())
+        let signature: str = require_arg(args.view_of(), "--signature".clone())
+        let keys: str = require_arg(args.view_of(), "--keys".clone())
+        let sequence_floor: u64 = match parse_optional_u64_flag(args.view_of(), "--sequence-floor".clone()) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let now_secs: u64 = match parse_optional_u64_flag(args.view_of(), "--now".clone()) {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        match verify_signed_index(input, signature, keys, sequence_floor, now_secs) {
+            .Ok(_) => write_stdout("zerodeck-release: preview index is valid"),
+            .Err(err) => fail_and_exit("verify-preview-index failed: ${err}"),
+        }
     } else if cmd == "doctor" {
         let dist: Option<str> = optional_arg(args.view_of(), "--dist".clone())
         let tag: Option<str> = optional_arg(args.view_of(), "--tag".clone())
@@ -779,7 +1165,7 @@ priv fn main_run() needs {
         }
         let now_secs: u64 = match parse_optional_u64_flag(args.view_of(), "--now".clone()) {
             .Some(n) => n,
-            .None => std.sys.Clock.now() / 1_000_000_000u64,
+            .None => wall_secs(),
         }
         let opts = ReleaseDoctorOptions { dist, tag, descriptor, signature, trusted_root, now_secs }
         match run_release_doctor(opts) {

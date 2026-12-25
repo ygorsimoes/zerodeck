@@ -1,0 +1,685 @@
+/// Release qualification predicate (`release-qualification/v2`) build and verification.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/lib.rs` (`Predicate`,
+/// `LifecycleResult`, scenario/profile validation) used by `qualify`, `verify-predicate`,
+/// `provenance verify-qualification`, candidate verification and channel signing.
+namespace release
+
+pub const PREDICATE_SCHEMA: u32 = 2u32
+pub const QUALIFICATION_SUITE: str = "lifecycle-v2"
+pub const QUALIFICATION_PLATFORM: str = "linux-x86_64"
+pub const PR_SCENARIOS: [str; 4] = ["install", "confirm", "recovery", "negative-identity"]
+pub const FULL_SCENARIOS: [str; 7] = [
+    "install",
+    "confirm",
+    "baseline",
+    "upgrade",
+    "rollback",
+    "recovery",
+    "negative-identity",
+]
+
+pub struct Predicate {
+    pub schema: u32,
+    pub tag: str,
+    pub source_sha: str,
+    pub source_ref: str,
+    pub release_id: str,
+    pub run_id: u64,
+    pub run_attempt: u64,
+    pub harness_sha: str,
+    pub platform: str,
+    pub suite: str,
+    pub profile: str,
+    pub scenarios: Vec<str>,
+    pub completed_at: u64,
+    pub manual_sha256: str,
+    pub managed_sha256: str,
+    pub installer_sha256: str,
+    pub launcher_sha256: str,
+    pub install_sha256: str,
+    pub host_sha256: str,
+    pub units_sha256: str,
+    pub recover_sha256: Option<str>,
+}
+
+pub struct PredicateInput {
+    pub dist: str,
+    pub tag: str,
+    pub profile: str,
+    pub source_sha: str,
+    pub source_ref: str,
+    pub release_id: str,
+    pub run_id: u64,
+    pub run_attempt: u64,
+    pub harness_sha: str,
+    pub scenarios: Vec<str>,
+    pub completed_at: u64,
+    pub expected_manual_sha256: str,
+    pub expected_managed_sha256: str,
+}
+
+pub struct LifecycleResult {
+    pub suite: str,
+    pub profile: str,
+    pub scenarios: Vec<str>,
+}
+
+/// Validates a qualification profile name. Matches Rust `Profile::parse`.
+pub fn qualification_profile_valid(profile: str) -> bool {
+    profile == "pr" || profile == "full"
+}
+
+/// Checks a 64-character lowercase hex digest that is not all zeroes.
+pub fn q_validate_sha(value: str) -> Result<(), str> {
+    if value.len != 64u64 || !is_lower_hex_sha256(value.clone()) {
+        return .Err("invalid sha256: ${value}")
+    }
+    let nonzero: bool = false
+    for i in 0u64..64u64 {
+        if value.byte(i) != 48u8 {
+            nonzero = true
+        }
+    }
+    if !nonzero {
+        return .Err("invalid sha256: ${value}")
+    }
+    .Ok(())
+}
+
+/// Validates a `v<SemVer>` release tag, rejecting the `v0.0.0` sentinel.
+pub fn q_validate_tag(tag: str) -> Result<(), str> {
+    if !tag.starts_with("v") {
+        return .Err("invalid tag: ${tag}")
+    }
+    let version: str = tag[1u64..tag.len].clone()
+    let .Some(parsed) = parse_semver(version) else {
+        return .Err("invalid tag: ${tag}")
+    }
+    if parsed.major == 0u64 && parsed.minor == 0u64 && parsed.patch == 0u64 {
+        return .Err("invalid tag: ${tag}")
+    }
+    .Ok(())
+}
+
+/// Validates a 40-character lowercase commit SHA that is not all zeroes.
+pub fn q_validate_source_sha(sha: str) -> Result<(), str> {
+    if !is_valid_source_sha(sha.clone()) {
+        return .Err("invalid source SHA: ${sha}")
+    }
+    .Ok(())
+}
+
+/// Validates the release id is a non-empty decimal number.
+pub fn q_validate_release_id(value: str) -> Result<(), str> {
+    if value.len == 0u64 {
+        return .Err("invalid release id: \"${value}\"")
+    }
+    for i in 0u64..value.len {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err("invalid release id: \"${value}\"")
+        }
+    }
+    .Ok(())
+}
+
+priv fn q_scenario_allowed(profile: str, scenario: str) -> bool {
+    if profile == "pr" {
+        for allowed in PR_SCENARIOS {
+            if allowed == scenario {
+                return true
+            }
+        }
+        return false
+    }
+    for allowed in FULL_SCENARIOS {
+        if allowed == scenario {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates scenarios for a profile: no duplicates, only known names and every required one.
+pub fn q_validate_scenarios(profile: str, scenarios: [str]) -> Result<(), str> {
+    if scenarios.len == 0u64 {
+        return .Err("qualification needs at least one scenario")
+    }
+    let seen: Vec<str> = []
+    for scenario in scenarios {
+        for prior in seen {
+            if prior == scenario {
+                return .Err("duplicate qualification scenario: ${scenario}")
+            }
+        }
+        if !q_scenario_allowed(profile.clone(), scenario.clone()) {
+            return .Err("unknown qualification scenario: ${scenario}")
+        }
+        seen.push(scenario.clone())
+    }
+    if profile == "pr" {
+        for required in PR_SCENARIOS {
+            let found: bool = false
+            for value in seen {
+                if value == required {
+                    found = true
+                }
+            }
+            if !found {
+                return .Err("missing qualification scenario: ${required}")
+            }
+        }
+    } else {
+        for required in FULL_SCENARIOS {
+            let found: bool = false
+            for value in seen {
+                if value == required {
+                    found = true
+                }
+            }
+            if !found {
+                return .Err("missing qualification scenario: ${required}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn q_hash_optional(dist: str, name: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let path: str = path_join(dist.clone(), name.clone())
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { _ => return .Ok(.None) }) {
+        st => {
+            if !(st.kind is .File) {
+                return .Err("cannot read asset ${path}: not a regular file")
+            }
+        }
+    }
+    match sha256_file(path) {
+        .Ok(actual) => .Ok(.Some(actual)),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn q_hash_required(dist: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    match q_hash_optional(dist.clone(), name.clone())? {
+        .Some(digest) => .Ok(digest),
+        .None => .Err("missing required asset ${name}: missing required asset"),
+    }
+}
+
+priv fn q_candidate_asset_sha(document: std.json.Value, name: str) -> Option<str> {
+    match document.get_view("assets") {
+        .Some(assets) => match assets.get_view(name) {
+            .Some(record) => match record.get_view("sha256") {
+                .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+                _ => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn q_verify_candidate_assets(
+    dist: str,
+    names: [str],
+    digests: [str],
+    recover: Option<(str, str)>,
+    units: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let candidate_path: str = path_join(dist.clone(), CANDIDATE.clone())
+    let text: str = try {
+        std.sys.Fs.read_text(candidate_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("invalid candidate manifest: cannot read ${candidate_path} while checking self-hashes: ${kind}")
+        }
+        std.Malformed { .. } => {
+            return .Err("invalid candidate manifest: ${candidate_path} is not UTF-8")
+        }
+    }
+    let document: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Err("invalid candidate manifest: ${candidate_path} is not valid JSON")
+        }
+    }
+    if document.get_view("assets") is .None {
+        return .Err("invalid candidate manifest: ${candidate_path} has no asset table")
+    }
+    for i in 0u64..names.len {
+        let name: str = names[i]
+        let actual: str = digests[i]
+        let expected: str = match q_candidate_asset_sha(document.clone(), name.clone()) {
+            .Some(v) => v,
+            .None => return .Err("invalid candidate manifest: candidate.json does not list ${name}"),
+        }
+        if expected != actual {
+            return .Err("digest mismatch for ${name}: expected ${expected}, got ${actual}")
+        }
+    }
+    match recover {
+        .Some(pair) => {
+            let name: str = pair.0
+            let actual: str = pair.1
+            let expected: str = match q_candidate_asset_sha(document.clone(), name.clone()) {
+                .Some(v) => v,
+                .None => return .Err("invalid candidate manifest: candidate.json does not list ${name}"),
+            }
+            if expected != actual {
+                return .Err("digest mismatch for ${name}: expected ${expected}, got ${actual}")
+            }
+        }
+        .None => {}
+    }
+    match document.get_view("unitsSha256") {
+        .Some(std.json.Value.Str { value }) => {
+            if value != units {
+                return .Err("digest mismatch for systemd units: expected ${value}, got ${units}")
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+/// Builds a complete qualification predicate from exact bytes in `input.dist`.
+pub fn build_predicate(move input: PredicateInput) -> Result<Predicate, str> needs { std.sys.Fs } {
+    let _ = q_validate_tag(input.tag.clone())?
+    let _ = q_validate_source_sha(input.source_sha.clone())?
+    let _ = q_validate_source_sha(input.harness_sha.clone())?
+    let _ = q_validate_release_id(input.release_id.clone())?
+    if input.run_id == 0u64 || input.run_attempt == 0u64 {
+        return .Err("qualification requires a positive run id and attempt")
+    }
+    if !qualification_profile_valid(input.profile.clone()) {
+        return .Err("unknown profile: ${input.profile}")
+    }
+    let expected_ref: str = "refs/tags/${input.tag}"
+    if input.source_ref != expected_ref {
+        return .Err("source ref ${input.source_ref} does not match refs/tags/${input.tag}")
+    }
+    let _ = q_validate_scenarios(input.profile.clone(), input.scenarios.view_of())?
+    let _ = q_validate_sha(input.expected_manual_sha256.clone())?
+    let _ = q_validate_sha(input.expected_managed_sha256.clone())?
+
+    let manual: str = manual_asset_name(input.tag.clone(), "x86_64".clone())
+    let managed: str = managed_asset_name(input.tag.clone(), "x86_64".clone())
+    let installer: str = installer_asset_name("x86_64".clone())
+    let launcher: str = LAUNCHER.clone()
+    let install: str = INSTALL.clone()
+    let host_bin: str = installer.clone()
+    let recover: str = recover_asset_name("x86_64".clone())
+
+    let manual_sha256: str = q_hash_required(input.dist.clone(), manual.clone())?
+    let managed_sha256: str = q_hash_required(input.dist.clone(), managed.clone())?
+    if manual_sha256 != input.expected_manual_sha256 {
+        return .Err("digest mismatch for ${manual}: expected ${input.expected_manual_sha256}, got ${manual_sha256}")
+    }
+    if managed_sha256 != input.expected_managed_sha256 {
+        return .Err("digest mismatch for ${managed}: expected ${input.expected_managed_sha256}, got ${managed_sha256}")
+    }
+    let installer_sha256: str = q_hash_required(input.dist.clone(), installer.clone())?
+    let launcher_sha256: str = q_hash_required(input.dist.clone(), launcher.clone())?
+    let install_sha256: str = q_hash_required(input.dist.clone(), install.clone())?
+    let host_sha256: str = q_hash_required(input.dist.clone(), host_bin.clone())?
+    let units_sha256: str = match units_digest_from_archive(path_join(input.dist.clone(), manual.clone())) {
+        .Ok(v) => v,
+        .Err(err) => return .Err("missing required asset systemd units in the manual archive: ${err}"),
+    }
+    let recover_sha256: Option<str> = q_hash_optional(input.dist.clone(), recover.clone())?
+
+    let names: Vec<str> = [
+        manual.clone(),
+        managed.clone(),
+        installer.clone(),
+        launcher.clone(),
+        install.clone(),
+        host_bin.clone(),
+    ]
+    let digests: Vec<str> = [
+        manual_sha256.clone(),
+        managed_sha256.clone(),
+        installer_sha256.clone(),
+        launcher_sha256.clone(),
+        install_sha256.clone(),
+        host_sha256.clone(),
+    ]
+    let recover_pair: Option<(str, str)> = match recover_sha256.clone() {
+        .Some(digest) => .Some((recover.clone(), digest)),
+        .None => .None,
+    }
+    q_verify_candidate_assets(
+        input.dist.clone(),
+        names.view_of(),
+        digests.view_of(),
+        recover_pair,
+        units_sha256.clone(),
+    )?
+
+    .Ok(Predicate {
+        schema: PREDICATE_SCHEMA,
+        tag: input.tag,
+        source_sha: input.source_sha,
+        source_ref: input.source_ref,
+        release_id: input.release_id,
+        run_id: input.run_id,
+        run_attempt: input.run_attempt,
+        harness_sha: input.harness_sha,
+        platform: QUALIFICATION_PLATFORM.clone(),
+        suite: QUALIFICATION_SUITE.clone(),
+        profile: input.profile,
+        scenarios: input.scenarios.clone(),
+        completed_at: input.completed_at,
+        manual_sha256,
+        managed_sha256,
+        installer_sha256,
+        launcher_sha256,
+        install_sha256,
+        host_sha256,
+        units_sha256,
+        recover_sha256,
+    })
+}
+
+/// Revalidates a predicate read from disk or an attestation.
+pub fn verify_predicate(p: Predicate) -> Result<(), str> {
+    if p.schema != PREDICATE_SCHEMA {
+        return .Err("unsupported qualification predicate schema: ${p.schema}")
+    }
+    if p.suite != QUALIFICATION_SUITE {
+        return .Err("unsupported qualification suite: ${p.suite}")
+    }
+    if p.platform != QUALIFICATION_PLATFORM {
+        return .Err("unsupported qualification platform: ${p.platform}")
+    }
+    let _ = q_validate_tag(p.tag.clone())?
+    let _ = q_validate_source_sha(p.source_sha.clone())?
+    let _ = q_validate_source_sha(p.harness_sha.clone())?
+    let _ = q_validate_release_id(p.release_id.clone())?
+    if p.run_id == 0u64 || p.run_attempt == 0u64 {
+        return .Err("qualification requires a positive run id and attempt")
+    }
+    if p.source_ref != "refs/tags/${p.tag}" {
+        return .Err("source ref ${p.source_ref} does not match refs/tags/${p.tag}")
+    }
+    if !qualification_profile_valid(p.profile.clone()) {
+        return .Err("unknown profile: ${p.profile}")
+    }
+    let _ = q_validate_scenarios(p.profile.clone(), p.scenarios.view_of())?
+    let checks: [[str; 2]; 7] = [
+        ["manualSha256", p.manual_sha256.clone()],
+        ["managedSha256", p.managed_sha256.clone()],
+        ["installerSha256", p.installer_sha256.clone()],
+        ["launcherSha256", p.launcher_sha256.clone()],
+        ["installSha256", p.install_sha256.clone()],
+        ["hostSha256", p.host_sha256.clone()],
+        ["unitsSha256", p.units_sha256.clone()],
+    ]
+    for pair in checks {
+        match q_validate_sha(pair[1].clone()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err("invalid ${pair[0]}: \"${pair[1]}\""),
+        }
+    }
+    match p.recover_sha256.clone() {
+        .Some(digest) => {
+            let _ = q_validate_sha(digest)?
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn q_write_predicate_value(mut w: std.json.Writer, p: Predicate) {
+    w.begin_object()
+    w.key("schema")
+    w.u64(p.schema.to_u64())
+    w.key("tag")
+    w.str(p.tag)
+    w.key("sourceSha")
+    w.str(p.source_sha)
+    w.key("sourceRef")
+    w.str(p.source_ref)
+    w.key("releaseId")
+    w.str(p.release_id)
+    w.key("runId")
+    w.u64(p.run_id)
+    w.key("runAttempt")
+    w.u64(p.run_attempt)
+    w.key("harnessSha")
+    w.str(p.harness_sha)
+    w.key("platform")
+    w.str(p.platform)
+    w.key("suite")
+    w.str(p.suite)
+    w.key("profile")
+    w.str(p.profile)
+    w.key("scenarios")
+    w.begin_array()
+    for scenario in p.scenarios {
+        w.str(scenario)
+    }
+    w.end_array()
+    w.key("completedAt")
+    w.u64(p.completed_at)
+    w.key("manualSha256")
+    w.str(p.manual_sha256)
+    w.key("managedSha256")
+    w.str(p.managed_sha256)
+    w.key("installerSha256")
+    w.str(p.installer_sha256)
+    w.key("launcherSha256")
+    w.str(p.launcher_sha256)
+    w.key("installSha256")
+    w.str(p.install_sha256)
+    w.key("hostSha256")
+    w.str(p.host_sha256)
+    w.key("unitsSha256")
+    w.str(p.units_sha256)
+    match p.recover_sha256 {
+        .Some(digest) => {
+            w.key("recoverSha256")
+            w.str(digest)
+        }
+        .None => {}
+    }
+    w.end_object()
+}
+
+/// Serializes a predicate as compact JSON with a trailing newline.
+pub fn predicate_to_json(p: Predicate) -> str {
+    let w = std.json.Writer.new()
+    q_write_predicate_value(mut w, p)
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Writes the predicate atomically (temp + sync + rename) with a trailing newline.
+pub fn write_predicate_file(path: str, p: Predicate) -> Result<(), str> needs { std.sys.Fs } {
+    let text: str = predicate_to_json(p)
+    let parent: str = parent_dir(path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            err => return .Err("cannot write predicate ${path}: ${err.kind}"),
+        }
+    }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write predicate ${path}: ${err.kind}"),
+    }
+    .Ok(())
+}
+
+priv fn q_json_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Str { value }) => .Ok(value.clone()),
+        _ => .Err("predicate is missing string field ${key}"),
+    }
+}
+
+priv fn q_json_u64(v: std.json.Value, key: str) -> Result<u64, str> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text.clone())?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => .Ok(n),
+                .None => .Err("predicate is missing numeric field ${key}"),
+            }
+        }
+        _ => .Err("predicate is missing numeric field ${key}"),
+    }
+}
+
+priv fn q_string_array(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let array_val: std.json.Value = match v.get_view(key) {
+        .Some(a) => a.to_owned(),
+        .None => return .Err("predicate is missing array field ${key}"),
+    }
+    if !array_val.is_array() {
+        return .Err("predicate field ${key} is not an array")
+    }
+    let out: Vec<str> = []
+    for i in 0u64..array_val.len() {
+        let .Some(item) = array_val.at_view(i) else {
+            return .Err("predicate field ${key} is malformed")
+        }
+        let .Some(s) = item.as_str() else {
+            return .Err("predicate field ${key} contains a non-string value")
+        }
+        out.push(s.clone())
+    }
+    .Ok(out)
+}
+
+/// Parses a predicate JSON document (camelCase fields).
+pub fn parse_predicate_text(text: str) -> Result<Predicate, str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("predicate is not valid JSON")
+    }
+    if !v.is_object() {
+        return .Err("predicate is not a JSON object")
+    }
+    let schema_u64: u64 = q_json_u64(v.clone(), "schema".clone())?
+    if schema_u64 > std.u32.MAX.to_u64() {
+        return .Err("unsupported qualification predicate schema: ${schema_u64}")
+    }
+    let profile: str = q_json_str(v.clone(), "profile".clone())?
+    if !qualification_profile_valid(profile.clone()) {
+        return .Err("unknown profile: ${profile}")
+    }
+    let recover_sha256: Option<str> = match v.get_view("recoverSha256") {
+        .None => .None,
+        .Some(std.json.Value.Null) => .None,
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => return .Err("predicate recoverSha256 is not a string"),
+    }
+    .Ok(Predicate {
+        schema: schema_u64.to_u32(),
+        tag: q_json_str(v.clone(), "tag".clone())?,
+        source_sha: q_json_str(v.clone(), "sourceSha".clone())?,
+        source_ref: q_json_str(v.clone(), "sourceRef".clone())?,
+        release_id: q_json_str(v.clone(), "releaseId".clone())?,
+        run_id: q_json_u64(v.clone(), "runId".clone())?,
+        run_attempt: q_json_u64(v.clone(), "runAttempt".clone())?,
+        harness_sha: q_json_str(v.clone(), "harnessSha".clone())?,
+        platform: q_json_str(v.clone(), "platform".clone())?,
+        suite: q_json_str(v.clone(), "suite".clone())?,
+        profile,
+        scenarios: q_string_array(v.clone(), "scenarios".clone())?,
+        completed_at: q_json_u64(v.clone(), "completedAt".clone())?,
+        manual_sha256: q_json_str(v.clone(), "manualSha256".clone())?,
+        managed_sha256: q_json_str(v.clone(), "managedSha256".clone())?,
+        installer_sha256: q_json_str(v.clone(), "installerSha256".clone())?,
+        launcher_sha256: q_json_str(v.clone(), "launcherSha256".clone())?,
+        install_sha256: q_json_str(v.clone(), "installSha256".clone())?,
+        host_sha256: q_json_str(v.clone(), "hostSha256".clone())?,
+        units_sha256: q_json_str(v, "unitsSha256".clone())?,
+        recover_sha256,
+    })
+}
+
+/// Reads and verifies a predicate file from disk.
+pub fn read_and_verify_predicate(path: str) -> Result<Predicate, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read predicate ${path}: ${kind}"),
+        std.Malformed { .. } => return .Err("cannot read predicate ${path}: malformed UTF-8"),
+    }
+    let p: Predicate = parse_predicate_text(text)?
+    let _ = verify_predicate(p.clone())?
+    .Ok(p)
+}
+
+/// Parses a `lifecycle-result.json` document emitted by the packaged harness.
+pub fn parse_lifecycle_result(text: str) -> Result<LifecycleResult, str> {
+    let v: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("lifecycle result is not valid JSON")
+    }
+    if !v.is_object() {
+        return .Err("lifecycle result is not a JSON object")
+    }
+    let profile: str = q_json_str(v.clone(), "profile".clone())?
+    if !qualification_profile_valid(profile.clone()) {
+        return .Err("unknown profile: ${profile}")
+    }
+    .Ok(LifecycleResult {
+        suite: q_json_str(v.clone(), "suite".clone())?,
+        profile,
+        scenarios: q_string_array(v, "scenarios".clone())?,
+    })
+}
+
+/// Recursively finds the first key in a JSON value (attestation payload nesting).
+pub fn find_json_key(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.is_object() {
+        match value.get_view(key.clone()) {
+            .Some(found) => return .Some(found.to_owned()),
+            .None => {}
+        }
+        match value.clone() {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    match find_json_key(values[i].clone(), key.clone()) {
+                        .Some(found) => return .Some(found),
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => {}
+        }
+        return .None
+    }
+    if value.is_array() {
+        let i: u64 = 0u64
+        while i < value.len() {
+            let .Some(item) = value.at_view(i) else {
+                break
+            }
+            match find_json_key(item.to_owned(), key.clone()) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}

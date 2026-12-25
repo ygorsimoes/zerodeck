@@ -219,12 +219,40 @@ priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.Spaw
     }
 }
 
-priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
-    let addr = "${host}:${port}"
-    let target: std.sys.SocketAddr = if host == "localhost" {
+/// Maps a wildcard bind host to the matching loopback host for the `--healthcheck` probe.
+///
+/// The server's `Host` guard only accepts loopback names, so a runtime that binds `0.0.0.0`
+/// must still be probed through `127.0.0.1` (and `::` through `::1`).
+pub fn healthcheck_probe_host(host: str) -> str {
+    if host == "0.0.0.0" {
+        return "127.0.0.1"
+    }
+    if host == "::" || host == "[::]" {
+        return "::1"
+    }
+    if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        return host[1u64..host.len() - 1u64].clone()
+    }
+    host.clone()
+}
+
+/// Formats the loopback-safe HTTP `Host` header for the healthcheck probe.
+pub fn healthcheck_host_header(host: str, port: u16) -> str {
+    let probe_host = healthcheck_probe_host(host)
+    if probe_host.contains(":") {
+        return "[${probe_host}]:${port}"
+    }
+    "${probe_host}:${port}"
+}
+
+pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
+    let probe_host = healthcheck_probe_host(host)
+    let host_header = healthcheck_host_header(host, port)
+    let addr = "${probe_host}:${port}"
+    let target: std.sys.SocketAddr = if probe_host == "localhost" {
         std.sys.SocketAddr.localhost(port)
     } else {
-        match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        match (try std.sys.SocketAddr.parse_ip(probe_host, port)) {
             .Ok(a) => a,
             .Err(_) => {
                 std.sys.Stdio.eprintln("healthcheck failed: invalid address ${addr}")
@@ -240,7 +268,7 @@ priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sy
         }
     }
     defer { std.sys.Net.close_quiet(move fd) }
-    let req = "GET /healthz HTTP/1.1\r\nHost: ${addr}\r\nConnection: close\r\n\r\n"
+    let req = "GET /healthz HTTP/1.1\r\nHost: ${host_header}\r\nConnection: close\r\n\r\n"
     let buf = std.bytes.Bytes.new()
     buf.push_str(req)
     let _ = try std.sys.Net.send_from(fd, buf, 0u64)

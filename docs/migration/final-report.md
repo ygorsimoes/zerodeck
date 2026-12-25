@@ -94,20 +94,28 @@ for `cargo` / `crates/`.
 
 ## 4. Out of Scope, Accepted Risks, and Pending Items
 
-### (a) Gated CI / release workflows (`if: ${{ false }}` + `TODO(#17)`)
+### (a) Release workflows active; remaining CI artifact gap
 
-These jobs stay explicitly disabled until the remaining `apps/release` subcommands (`cut`, `body`,
-`verify-channel`, `provenance`, `package`, `qualify`, `preview-prepare`, `preview-publish`,
-`promote-image-aliases`) are wired:
+All `if: false` gates were removed after D1 (packaging, body, plan/cut, postcondition verify,
+image aliases, docs-links) and D2 (provenance, qualification predicate, signed channels, previews
+and the Blood packaged lifecycle harness):
 
-- `.github/workflows/preview.yml:48-51` — `preview-prepare` / `preview-publish`
-- `.github/workflows/qualify-release.yml:92-95` — `release provenance verify-build` and `just test-qualification`
-- `.github/workflows/release.yml:46-47` — `just release cut`
-- `.github/workflows/release-pipeline.yml:150-155` — `just dist`, `release body`, `provenance verify-build`
-- `.github/workflows/release-pipeline.yml:502-505` — `just promote-image-aliases`
-- `.github/workflows/channels.yml:47-50` — `just update-channels`, `release verify-channel`
-- `.github/workflows/ci.yml:193,210` — `TODO(#16/#17)`: `ci-package` archive artifact and packaged `test-qualification`
-- `justfile:736-740` (`_test-qualification`) and `justfile:766-770` (`_docs-links`) — exit 1 with `TODO(13b)` / `TODO(#17)`
+- `.github/workflows/preview.yml` — `preview-prepare` / `preview-publish` /
+  `preview-revoke` / `sign-preview-index` / `verify-preview-index`
+- `.github/workflows/qualify-release.yml` — `release provenance verify-build`,
+  `just test-qualification` (Blood harness over `ZERODECK_LIFECYCLE_MANUAL/MANAGED` only) and
+  `just qualify-release`
+- `.github/workflows/release.yml` — `just release cut`
+- `.github/workflows/release-pipeline.yml` — `prepare`, `build` (`just dist`, `release
+  provenance verify-build`), `qualify`, `publish`, `channels`, `aliases`, `verify`
+- `.github/workflows/channels.yml` — `just update-channels`, `release verify-channel` local and
+  `--remote`
+- `justfile` — `_test-qualification` and `_docs-links` are wired
+
+The remaining CI gap is the `docker` job in `.github/workflows/ci.yml`: it does not export a
+`ci-package` artifact or run `just test-qualification` on it. Packaged qualification runs in
+`qualify-release.yml` on exact candidate archives instead of every PR. No workflow job is gated by
+`if: false`.
 
 ### (b) Online `install.sh` mode explicitly rejected
 

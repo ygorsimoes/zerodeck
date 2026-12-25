@@ -21,20 +21,21 @@ This directory contains templates and pinned inputs for the Blood release train 
 ## Quick commands
 
 ```bash
-just dist v0.1.7                 # gated TODO(#17): archive packaging awaits apps/release package
+just dist v0.1.7                 # package both release archives into dist/
 just test-release-package dist/<archive>
 just check-release                     # Blood release tests, version markers and documentation links
 just test-lifecycle                    # packaged fixture with the real daemon and controller
 just test-recovery                     # recovery journal and independent binary
-just test-qualification                # gated TODO(#17): packaged qualification harness
+just test-qualification                # packaged qualification harness on exact archives
 ```
 
-`just release -- …` already dispatches the Blood `apps/release` subcommands that exist
-(`versions`, `archive`, `assets`, `manifest`, `candidate`, `tag`, `publish`, `attest`, `verify`,
-`doctor`). Release/qualification/preview/channel jobs that depend on the not-yet-ported `package`,
-`body`, `cut`, `verify-channel`, `provenance`, `qualify`, `update-channels`, `preview-prepare`,
-`preview-publish` and `promote-image-aliases` subcommands are gated with `if: ${{ false }}` and
-`TODO(#17)` comments in the workflows.
+`just release -- …` dispatches the Blood `apps/release` subcommands (`versions`, `archive`,
+`assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`, `attest`,
+`verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`, `provenance`,
+`qualify`, `verify-predicate`, `preview-prepare`, `preview-publish`, `preview-revoke`,
+`sign-preview-index`, `verify-preview-index`, `promote-image-aliases`, `docs-links`, `doctor`).
+The release, qualification, channel and preview workflows are active; online `install.sh` channel
+selection remains the next release-tooling step.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable

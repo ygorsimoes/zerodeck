@@ -38,9 +38,9 @@ just check-blood               # full CI Blood gate (check, graph, license, vers
 ## Install on a Steam Deck
 
 > [!WARNING]
-> Online `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) and
-> automated release publishing are pending (`TODO(#17)`) and explicitly rejected in this Blood
-> build. Use local verified archives or `./scripts/dev-run.sh` today.
+> Online `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) are
+> explicitly rejected in this Blood build. Automated release publishing, channels, previews and
+> qualification are active. Use local verified archives or `./scripts/dev-run.sh` today.
 
 From Konsole in Desktop Mode, with Decky Loader stopped, pass a verified local archive pair:
 
@@ -60,7 +60,7 @@ Preview the local install plan without changing the host by adding `--check`:
 ```
 
 `./deploy/update/install.sh --help` shows the options from a checkout; release packaging fills in
-the tag, helper digest and signing keys (`TODO(#17)`). Uninstall with `uninstall.sh` or
+the tag, helper digest and signing keys. Uninstall with `uninstall.sh` or
 `zerodeck uninstall` (plugins, settings and data are preserved).
 
 ## Troubleshooting

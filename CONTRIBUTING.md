@@ -117,8 +117,7 @@ The shipped runtime image and release archive:
 just up / just down / just logs   # hardened container on 127.0.0.1:1337
 just smoke                        # build, wait until healthy, probe /healthz, stop
 just check-runtime v0.1.7   # packaged smoke (WebSocket RPC) + both release archives
-# Gated TODO(#17): awaits remaining apps/release subcommands
-# just dist v0.1.7          # release tarballs + SHA256SUMS into dist/
+just dist v0.1.7          # release tarballs + SHA256SUMS into dist/
 ```
 
 ### Dev Containers
@@ -160,17 +159,18 @@ Blood verification.
 | `website` | `just check-website` | ✅ |
 | `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
-| `qualify` | gated TODO(#17): `just test-qualification` + `just qualify-release` await the Blood qualification subcommand | |
+| `qualify` | `just test-qualification` + `just qualify-release` on exact archives (release train) | |
 | `privileged` | `just test-privileged` | |
 | `fuzz` | `blood test --fuzz 30s packages/runtime/ws_session` | |
 
 `just check-runtime` starts the packaged image with a disposable home owned by the image's own
 unprivileged user, checks the authenticated `/readyz` build identity and frontend, calls a Python
 worker over the same WebSocket route the frontend uses, then repeats with a fixture whose handler
-must fail with its own exception. Daemon logs are printed when it fails. Archive packaging and
-qualification (`just dist`, `just test-qualification`, `just qualify-release` and the release /
-preview / channel publishing jobs that depend on missing `apps/release` subcommands) stay gated
-behind TODO(#17) in the workflows until those subcommands land.
+must fail with its own exception. Daemon logs are printed when it fails. Archive packaging,
+qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
+The CI `docker` job still does not export a `ci-package` artifact or invoke
+`just test-qualification`; packaged qualification runs in `qualify-release.yml` on the candidate
+archives. Online `install.sh` channel selection remains disabled.
 
 The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
 Because `package.lock` (Blood 0.0.22) has no license field, `package-licenses.json` is the reviewed

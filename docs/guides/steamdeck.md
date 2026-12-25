@@ -39,11 +39,11 @@ path.
 ## Install
 
 > [!WARNING]
-> **Pending (`TODO(#17)`):** online `install.sh` channel selection (`--channel`, `--version`,
-> `--pr`, `--beta`, `--full`) and automated release publishing are disabled in this Blood build.
-> Both `deploy/update/install.sh` and `apps/installer` reject online selector flags without
-> mutating the host. Use a **local verified archive pair** (below) or `./scripts/dev-run.sh` for
-> source runs today.
+> **Online channel selection is not yet enabled:** online `install.sh` selectors (`--channel`,
+> `--version`, `--pr`, `--beta`, `--full`) are disabled in this Blood build. Both
+> `deploy/update/install.sh` and `apps/installer` reject them without mutating the host. Automated
+> release publishing and qualification are active. Use a **local verified archive pair** (below)
+> or `./scripts/dev-run.sh` for source runs today.
 
 ### Local verified archive install (Konsole)
 
@@ -61,9 +61,8 @@ before installation.
 
 ### With the desktop launcher
 
-Once automated releases are re-enabled (`TODO(#17)`), `ZeroDeck-Install.desktop` from the
-[latest release](https://github.com/ygorsimoes/zerodeck/releases/latest) will provide a graphical
-entry point from **Dolphin**.
+The release train publishes `ZeroDeck-Install.desktop` with each release. Until online channel
+selection is enabled, use the local verified archive install above.
 
 ### What the installer verifies
 

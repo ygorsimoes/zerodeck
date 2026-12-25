@@ -3,7 +3,7 @@
 - **Date:** 2026-12-25
 - **Branch:** `refactor/zerodeck-blood` (PR #127, post-chip-review)
 - **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
-- **Tests:** **683** native tests (`executed=683 passed=683 failed=0 skipped=0 refused=0`)
+- **Tests:** **742** native tests (`executed=742 passed=742 failed=0 skipped=0 refused=0`)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
   (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
   SHA-256 for its `blood` / `dev` / `blood-builder` stages.
@@ -16,8 +16,11 @@ The required job ids `rust`, `deny`, `python`, `frontend` and `docker` stay stab
 protection: `rust` runs the Blood verification and `deny` runs the package graph, version markers
 and lock license/source policy (`tools/check-graph.sh`, `tools/check-version.sh`,
 `tools/check-license.sh`). The remaining jobs are `python-tests`, `website`, `lifecycle` and
-`privileged`. Release/preview/channel/qualification jobs whose `apps/release` subcommands are not
-yet wired are gated with `if: ${{ false }}` and `TODO(#17)` comments in their workflows.
+`privileged`. The release, qualification, channel and preview workflows are active: all
+`if: false` gates were removed after `apps/release` gained `cut`/`plan`/`body`/`package`/
+`assets`/`manifest`/`publish`/`promote-image-aliases` (D1) and `provenance`/`qualify`/
+`verify-predicate`/`verify-channel`/`sign-channel`/`update-channels`/`preview-*` plus the Blood
+packaged lifecycle harness (D2).
 
 The `rust` job:
 
@@ -99,27 +102,27 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 | --- | --- | --- |
 | `blood --version` | pass | `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` |
 | `blood check` | pass | `ok: check` |
-| `BLOOD_OFFLINE=1 blood test --engine native` | pass | `ok listed=0 picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0` |
-| `BLOOD_OFFLINE=1 blood test --engine vm` | pass | `listed=0 picked=683 executed=368 passed=368 failed=0 skipped=0 refused=315` (host-effect refusals expected) |
+| `BLOOD_OFFLINE=1 blood test --engine native` | pass | `ok listed=0 picked=742 executed=742 passed=742 failed=0 skipped=0 refused=0` |
+| `BLOOD_OFFLINE=1 blood test --engine vm` | pass | `listed=0 picked=742 executed=372 passed=372 failed=0 skipped=0 refused=370` (host-effect refusals expected) |
 | `./tools/check-graph.sh` | pass | `check-graph: ok (43 pacotes)` |
 | `./tools/check-version.sh` | pass | `check-version: ok (0.1.7)` |
 | `./tools/check-license.sh` | pass | `check-license: ok (5 dependencias travadas, licencas e origens verificadas)` |
 | `python3 tools/test-check-graph.py` | pass | `test-check-graph: ok (6/6)` |
 | `blood build dto_gen.main` + byte comparison | pass | `golden=44 generated=44` — `dto-parity: ok (44/44 identical)` |
 
-## Package and test inventory (683 tests / 43 packages)
+## Package and test inventory (742 tests / 43 packages)
 
 Static count of `test "..."` declarations across all 43 workspace packages (matches the native
-workspace run total of **683**):
+workspace run total of **742**):
 
 | Package | Tests | Notes |
 | --- | ---: | --- |
 | `apps/cli` (`zerodeck_cli`) | 44 | CLI parser, completions, command execution |
-| `apps/controller` | 53 | `zerodeckctl` state, status, doctor, admin, network & split `operations_*` |
-| `apps/daemon` | 38 | `zerodeckd` unit + wiring + vertical-slice loopback HTTP/WS/worker tests |
-| `apps/installer` | 10 | Host transaction CLI parser/plan/install/host (local archive mode, `statvfs`) |
+| `apps/controller` | 56 | `zerodeckctl` state, status, doctor, admin, network & split `operations_*` |
+| `apps/daemon` | 68 | `zerodeckd` unit + wiring + vertical-slice loopback HTTP/WS/worker tests |
+| `apps/installer` | 13 | Host transaction CLI parser/plan/install/host (local archive mode, `statvfs`, packaged lifecycle harness) |
 | `apps/recover` | 20 | Independent recovery binary, reader integration, strict `.modes` & `normalized_abs` |
-| `apps/release` | 34 | Version/archive/parity/doctor/release/signing/attestation tests |
+| `apps/release` | 52 | Version/archive/parity/doctor/release/signing/attestation, channels, previews and qualification tests |
 | `apps/signer` | 4 | Offline Ed25519 signer (`zerodeck-sign`) backed by `trust_crypto` |
 | `packages/contracts` | 26 | DTO contracts, wire codecs, parity properties |
 | `packages/lifecycle/activation` | 18 | Ten activation checkpoints and rollback |
@@ -147,7 +150,7 @@ workspace run total of **683**):
 | `packages/platform/tls_native` | 4 | OpenSSL 3 client TLS boundary (`tls_native.c`, TLS 1.2+, `BIO_NOCLOSE`) |
 | `packages/runtime/cef_cdp` | 9 | CDP transport/codec |
 | `packages/runtime/gateway_fetch` | 6 | Streaming `/fetch`, SSRF/limits, `FetchTls` port over `tls_native` |
-| `packages/runtime/gateway_http` | 25 | HTTP/1.1 + WS reactor, auth, CORS, limits |
+| `packages/runtime/gateway_http` | 30 | HTTP/1.1 + WS reactor, auth, CORS, limits |
 | `packages/runtime/http_policy` | 0 | Policy helpers exercised via gateway suites |
 | `packages/runtime/inventory` | 5 | Settings/plugin inventory |
 | `packages/runtime/plugins` | 20 | Preflight, jail, lifecycle, rollback |
@@ -157,7 +160,7 @@ workspace run total of **683**):
 | `packages/runtime/ws_session` | 20 | RFC 6455 codec/state machine/seeded fuzz |
 | `packages/terminal` | 21 | Pure dashboard state machine, input parser, renderer & theme |
 | `tools/dto-gen` | 11 | Golden 44-file parity, determinism, property tests |
-| **Total** | **683** | `picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0` |
+| **Total** | **742** | `picked=742 executed=742 passed=742 failed=0 skipped=0 refused=0` |
 
 ## Build Entry Points
 
@@ -173,23 +176,26 @@ workspace run total of **683**):
 
 ## Known Issues & Open Gaps
 
-- **Gated workflows (`if: ${{ false }}`, `TODO(#17)`):** `.github/workflows/preview.yml:51`,
-  `qualify-release.yml:95`, `release.yml:47`, `release-pipeline.yml:155,505` and
-  `channels.yml:50` stay disabled until the remaining `apps/release` subcommands (`cut`, `body`,
-  `verify-channel`, `provenance`, `package`, `qualify`, `preview-prepare`, `preview-publish`,
-  `promote-image-aliases`) are wired.
-- **`ci.yml` / `justfile` placeholders (`TODO(#16/#17)`):** `.github/workflows/ci.yml:193,210`
-  (`_dist` / `ci-package` artifact and `test-qualification`) and `justfile:736,767`
-  (`_test-qualification` and `_docs-links` still exit 1 with `TODO(13b)`).
-- **Online `install.sh` mode:** explicitly rejected by `deploy/update/install.sh:73,135,139` and
-  `apps/installer/main.blood:405,408,450`; local signed archive installs work.
+- **Release workflows:** no `if: false` gates remain. `release.yml:cut`,
+  `release-pipeline.yml:prepare/build/qualify/publish/channels/aliases/verify`,
+  `qualify-release.yml:qualify`, `channels.yml:sign` and `preview.yml:publish` are wired to
+  `apps/release`. The `ci.yml` `docker` job still does not upload a `ci-package` artifact or call
+  `just test-qualification`; packaged qualification consumes the candidate archives in
+  `qualify-release.yml` via the Blood harness (`apps/installer/qualification_tests.blood`) and
+  writes `dist/lifecycle-result.json`.
+- **`justfile` placeholders:** `_test-qualification` now runs the Blood packaged lifecycle
+  harness instead of exiting 1, and `_docs-links` is wired to `release docs-links`.
+- **Online `install.sh` mode:** explicitly rejected by `deploy/update/install.sh` and
+  `apps/installer`; local signed archive installs and the local host transaction work. Online
+  channel selection, DNS resolution and verified remote downloads remain the next release-tooling
+  block.
 - **Residual `TODO(tls_native)` references (see [`final-report.md`](final-report.md)):**
   `apps/controller/network.blood:6,211,223` still rejects `.Https`, asserted by
   `apps/controller/network_tests.blood:689,696`; stale comments/error strings also remain in
   `apps/release/http_api.blood:6,190` and `packages/runtime/gateway_fetch/fetch_client.blood:68,88`.
 - **Other Blood TODOs:** `TODO(verify)` in `packages/lifecycle/admin/window_tests.blood:5`,
   `packages/lifecycle/activation/package.blood:6` and `activation_tests.blood:6` (`pkg/verify` not
-  cached in the offline image); `TODO(13b/13c)` in `apps/release/archive.blood:12`.
+  cached in the offline image).
 - **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
   CI caches/restores it and `blood pkg fetch` populates it (requires `git`).
 - **No Steam Deck / Game Mode hardware run** has been performed yet.

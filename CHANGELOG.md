@@ -35,9 +35,8 @@ All 11 former Rust crates, `fuzz/` targets, and Cargo manifests/configs were rem
   `package-licenses.json`; `tools/check_licenses.sh` compat wrapper), `tools/check-version.sh`,
   `tools/gen-version.sh`, pinned `tools/blood/Dockerfile` (`zerodeck-blood-dev:0.0.22`), and
   `scripts/dev-run.sh`. What works today: verified local signed archive installs, `scripts/dev-run.sh`,
-  and `just check-blood`. Pending (`TODO(#17)`): online `install.sh` selector mode and the gated
-  release/preview/channel/qualification workflow jobs (`if: ${{ false }}`, including
-  `release-pipeline.yml:prepare`).
+  and `just check-blood`. Release/preview/channel/qualification workflows are active; online
+  `install.sh` selector mode remains the next release-tooling step.
 - **Full report:** see [`docs/migration/final-report.md`](docs/migration/final-report.md).
 
 ## [0.1.7](https://github.com/ygorsimoes/zerodeck/compare/v0.1.6...v0.1.7) (2026-12-04)

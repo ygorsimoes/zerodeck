@@ -727,3 +727,36 @@ test "next_deadline_ns reports earliest keepalive, pong, or awaiting deadline" {
     assert s.state() == .Closed
     assert s.next_deadline_ns() is .None
 }
+
+test "header-only 16 MiB frame reserves bounded memory and counts capacity in bytes_retained" {
+    let s = Session.new(Config.default())
+    let ext = std.bytes.Bytes.new()
+    ext.push_u64_be(DEFAULT_MAX_MESSAGE_BYTES)
+    ext.push_bytes(client_mask())
+    let hdr = raw_header(0x82u8, 0xFFu8, ext.view_of())
+    assert hdr.len() == MAX_HEADER_BYTES
+
+    let out = s.feed(0u64, hdr.view_of())
+    assert out.events.is_empty()
+    assert out.outbound.is_empty()
+    // Reservation must be bounded (<= MAX_INITIAL_PAYLOAD_RESERVE), never 16 MiB from header alone.
+    let reserved = s.decoder.reserved_payload_bytes()
+    assert reserved > 0u64
+    assert reserved <= MAX_INITIAL_PAYLOAD_RESERVE
+    assert s.bytes_retained() == reserved
+    assert s.bytes_retained() < 16u64 * 1024u64
+
+    // Closing releases the reserved buffer back to 0 bytes.
+    let _ = s.close(1u64, CLOSE_NORMAL, "done")
+    assert s.decoder.reserved_payload_bytes() == 0u64
+    assert s.bytes_retained() == 0u64
+
+    // When queued bytes already consume max_queued_bytes, a new header reserves 0 bytes.
+    let cfg = Config.default()
+    cfg.max_queued_bytes = 512u64
+    let sb = Session.new(cfg)
+    assert sb.begin_call(0u64, 1u64, "r", 512u64) == .Admit { leader: true }
+    let _ = sb.feed(1u64, hdr.view_of())
+    assert sb.decoder.reserved_payload_bytes() == 0u64
+    assert sb.bytes_retained() == 512u64
+}

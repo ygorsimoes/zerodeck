@@ -582,7 +582,8 @@ pub fn handle_http_request_full(
     handle_http_request_with_assets(cfg, mut req)
 }
 
-/// `http.App` layer over the full 18-route daemon surface (used by route tests).
+/// `http.App` test adapter over the full 18-route daemon surface (used by route tests).
+/// Live daemon serving uses `GatewayServer` which streams `/fetch` responses incrementally.
 pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?

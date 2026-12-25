@@ -110,10 +110,16 @@ pub fn WsCdpClient.open(
     let command_json = steam_bundle.build_runtime_evaluate_command(command_id, method, expression)?
     let ep = steam_bundle.parse_loopback_ws_endpoint(ws_url)?
     let addr = socket_addr_for_loopback(ep)
+    let timeout = timeout_ns_to_timespec(cfg.command_timeout_ns)
     let fd = try {
-        std.sys.Net.connect(addr, .None)?
+        std.sys.Net.connect(addr, timeout)?
     } catch {
-        err => return .Err(.CdpResponse { detail: "CDP WS connect failed: ${io_error_desc(err)}" }),
+        err => {
+            if err.kind is .TimedOut {
+                return .Err(.CdpTimeout)
+            }
+            return .Err(.CdpResponse { detail: "CDP WS connect failed: ${io_error_desc(err)}" })
+        }
     }
     let nb_ok: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?

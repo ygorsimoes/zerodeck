@@ -17,7 +17,7 @@ pub const MAX_SESSION_LEN: u64 = 64u64
 ///
 /// The frontend restarts call ids at 1 on every page load, so each session receives its own
 /// namespace; clients that omit `session` share `Legacy`.
-@derive(Eq)
+@derive(Eq, Hash)
 pub enum SyncScope {
     Legacy,
     Session(str),

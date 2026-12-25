@@ -281,3 +281,31 @@ test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts
     )
     assert sync2 is .SendNow { frame: .Error { id: 41u64, name: "IndeterminateCallOutcome", .. } }
 }
+
+test "parse_ws_inbound rejects missing, non-u64, and duplicate ids via contracts.wire" {
+    // Explicit id 0 is accepted on CALL and RECEIVED_RESPONSE.
+    assert parse_ws_inbound("{\"type\":0,\"id\":0,\"route\":\"utilities/ping\"}")
+        is .Call { call: ParsedCall { id: 0u64, route: "utilities/ping", .. } }
+    assert parse_ws_inbound("{\"type\":3,\"id\":0}") is .Ack { id: 0u64 }
+
+    // Negative fixtures: CALL missing id or with non-u64 id must fail closed.
+    assert parse_ws_inbound("{\"type\":0,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":\"1\",\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":-1,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":1.5,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":true,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":null,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":1,\"id\":2,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+
+    // Negative fixtures: RECEIVED_RESPONSE missing id or with non-u64 id must fail closed.
+    assert parse_ws_inbound("{\"type\":3}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":\"1\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":-5}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":1.2}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":false}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":null}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":1,\"id\":2}") is .Invalid { .. }
+
+    // Negative fixture: duplicate key inside FULL_SYNC call payload.
+    assert parse_ws_inbound("{\"type\":4,\"messages\":[{\"id\":1,\"id\":2,\"route\":\"utilities/ping\"}]}") is .Invalid { .. }
+}

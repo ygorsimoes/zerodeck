@@ -982,3 +982,89 @@ test "WS client enforces RFC 6455 security checks, allowlist, and handshake time
         assert discovery_result_to_event(.Err(.CdpTimeout)) is .DiscoveryTimeout { .. }
     }
 }
+
+test "HTTP parser rejects decimal, hex, Content-Length, and chunk-size overflows without trapping" {
+    assert parse_u64_dec("18446744073709551615") == .Some(18446744073709551615u64)
+    assert parse_u64_dec("18446744073709551616") is .None
+    assert parse_u64_dec("99999999999999999999999999999999999999999") is .None
+
+    assert parse_hex_u64("ffffffffffffffff") == .Some(18446744073709551615u64)
+    assert parse_hex_u64("10000000000000000") is .None
+    assert parse_hex_u64("ffffffffffffffffffffffffffffffff") is .None
+    assert parse_hex_u64("0000000000000000000a") == .Some(10u64)
+
+    let bad_cl = "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n"
+    assert parse_http_head(bad_cl) is .Err(.CdpResponse { .. })
+
+    let bad_chunk1 = "ffffffffffffffff\r\n"
+    assert try_decode_chunked(bad_chunk1, 1024u64) is .Err(.CdpResponse { .. })
+    let bad_chunk2 = "10000000000000000\r\n"
+    assert try_decode_chunked(bad_chunk2, 1024u64) is .Err(.CdpResponse { .. })
+    let bad_chunk3 = "7fffffffffffffff\r\n"
+    assert try_decode_chunked(bad_chunk3, 1024u64) is .Err(.CdpResponse { .. })
+    let max_chunk_ok = "3\r\nabc\r\n0\r\n\r\n"
+    match try_decode_chunked(max_chunk_ok, 3u64) {
+        .Ok(.Some(bytes)) => assert std.bytes.eq(bytes.view_of(), b"abc"),
+        _ => assert false,
+    }
+}
+
+test "HTTP loopback GET times out cleanly with backoff and connect uses deadline" {
+    assert timeout_ns_to_timespec(0u64) is .None
+    match timeout_ns_to_timespec(1_250_000_000u64) {
+        .Some(ts) => {
+            assert ts.sec == 1i64
+            assert ts.nsec == 250_000_000i64
+        }
+        .None => assert false,
+    }
+
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Stalled HTTP response: peer accepts TCP and sends nothing.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let start = std.sys.Clock.now()
+        let res = http_get_loopback(
+            "http://127.0.0.1:${port}",
+            "/json/version",
+            60u64 * NS_MS,
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        let elapsed = std.sys.Clock.now() - start
+        assert res is .Err(.CdpTimeout)
+        assert elapsed >= 50u64 * NS_MS
+        assert elapsed < 2u64 * NS_S
+
+        // Closed/unreachable loopback port fails fast instead of hanging.
+        let closed_l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 1 },
+        )?
+        let closed_port = match (try std.sys.Net.local_port(closed_l)) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move closed_l)
+                fail err
+            }
+        }
+        std.sys.Net.close_quiet(move closed_l)
+        let c_res = HttpGetClient.open(
+            "http://127.0.0.1:${closed_port}",
+            "/json/version",
+            100u64 * NS_MS,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            std.sys.Clock.now(),
+        )
+        match c_res {
+            .Err(_) => {}
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ pub fn cdp_evaluate(
     command_id: u64,
 ) -> Result<(), steam.CefError> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let start = std.sys.Clock.now()
+    let deadline_ns = start + cfg.command_timeout_ns
     let client = WsCdpClient.open(
         cfg,
         ws_url,
@@ -17,9 +18,11 @@ pub fn cdp_evaluate(
         expression,
         start,
     )?
+    let backoff_ns: u64 = INITIAL_POLL_BACKOFF_NS
     loop {
-        match client.step(std.sys.Clock.now()) {
-            .Pending => {}
+        let now = std.sys.Clock.now()
+        match client.step(now) {
+            .Pending => sleep_pending_backoff(now, deadline_ns, mut backoff_ns),
             .Done => {
                 client.close()
                 return .Ok(())

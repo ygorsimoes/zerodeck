@@ -36,10 +36,16 @@ pub fn HttpGetClient.open(
 ) -> Result<HttpGetClient, steam.CefError> needs { std.sys.Net } {
     let ep = steam_bundle.parse_loopback_http_endpoint(base_url)?
     let addr = socket_addr_for_loopback(ep)
+    let timeout = timeout_ns_to_timespec(timeout_ns)
     let fd = try {
-        std.sys.Net.connect(addr, .None)?
+        std.sys.Net.connect(addr, timeout)?
     } catch {
-        err => return .Err(.CdpResponse { detail: "CDP connect failed: ${io_error_desc(err)}" }),
+        err => {
+            if err.kind is .TimedOut {
+                return .Err(.CdpTimeout)
+            }
+            return .Err(.CdpResponse { detail: "CDP connect failed: ${io_error_desc(err)}" })
+        }
     }
     let nb_ok: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -223,7 +229,8 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
     }
 }
 
-/// Runs a loopback HTTP GET to completion until `timeout_ns` expires.
+/// Runs a loopback HTTP GET to completion until `timeout_ns` expires, backing off between
+/// pending polls instead of busy-spinning.
 pub fn http_get_loopback(
     base_url: str,
     path: str,
@@ -231,10 +238,13 @@ pub fn http_get_loopback(
     max_body_bytes: u64,
 ) -> Result<(u16, Vec<u8>), steam.CefError> needs { std.sys.Net, std.sys.Clock } {
     let start = std.sys.Clock.now()
+    let deadline_ns = start + timeout_ns
     let client = HttpGetClient.open(base_url, path, timeout_ns, max_body_bytes, start)?
+    let backoff_ns: u64 = INITIAL_POLL_BACKOFF_NS
     loop {
-        match client.step(std.sys.Clock.now()) {
-            .Pending => {}
+        let now = std.sys.Clock.now()
+        match client.step(now) {
+            .Pending => sleep_pending_backoff(now, deadline_ns, mut backoff_ns),
             .Done { status, body } => {
                 client.close()
                 return .Ok((status, body))

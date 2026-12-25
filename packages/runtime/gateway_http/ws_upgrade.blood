@@ -203,10 +203,63 @@ pub fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
 }
 
-/// Shared request handler for `StreamApp` layers serving plain HTTP routes plus `GET /ws`.
-///
-/// Validates auth (`X-Decky-Auth` or `?auth=` on `/ws` only) and RFC 6455 headers before
-/// returning `StreamAction.UpgradeDetach` with a `101 Switching Protocols` response.
+/// Validates a `GET /ws` upgrade request (auth, optional `?session=`, and RFC 6455 headers).
+/// On success returns `Some((session_opt, accept_key))`; on failure writes the HTTP error response
+/// into `tx` and returns `None`.
+pub fn validate_ws_upgrade_request(
+    cfg: GatewayConfig,
+    req: http.Request,
+    date: [u8],
+    mode: http.BodyMode,
+    mut tx: std.bytes.Bytes,
+) -> Option<(Option<str>, str)> {
+    if authorize_request(req, cfg.auth_token, true) != .Allow {
+        http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
+        return .None
+    }
+    let raw_session: Option<str> = query_param(req.query(), "session")
+    let session_opt: Option<str> = match parse_ws_session(raw_session) {
+        .Ok(value) => value,
+        .Err(_) => {
+            http.write_response(mut tx, http.Response.text(400u16, "InvalidSession"), date, true, mode)
+            return .None
+        }
+    }
+    match validate_ws_upgrade_headers(req) {
+        .Err(reason) => {
+            http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
+            .None
+        }
+        .Ok(accept) => .Some((session_opt, accept)),
+    }
+}
+
+/// Shared request handler for `StreamApp` layers serving plain HTTP routes plus `GET /ws`,
+/// recording the validated `?session=` into `queue` before detaching.
+pub fn handle_stream_request_with_queue(
+    cfg: GatewayConfig,
+    queue: WsDetachQueue,
+    conn_id: http.ConnId,
+    mut req: http.Request,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction {
+    let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
+    if req.route_id == ROUTE_WS {
+        let .Some((session_opt, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
+            return .Respond
+        }
+        queue.record_session(conn_id, session_opt)
+        write_ws_101_response(mut tx, accept)
+        return .UpgradeDetach
+    }
+    let resp = handle_http_request(cfg, mut req)
+    http.write_response(mut tx, move resp, date, close, mode)
+    .Respond
+}
+
+/// Shared request handler for `StreamApp` layers without a detach queue.
 pub fn handle_stream_request(
     cfg: GatewayConfig,
     mut req: http.Request,
@@ -216,25 +269,11 @@ pub fn handle_stream_request(
 ) -> http.StreamAction {
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
-        if authorize_request(req, cfg.auth_token, true) != .Allow {
-            http.write_response(mut tx, http.Response.text(403u16, "Forbidden"), date, true, mode)
+        let .Some((_, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
             return .Respond
         }
-        let session_opt: Option<str> = query_param(req.query(), "session")
-        let .Ok(_) = parse_ws_session(session_opt) else {
-            http.write_response(mut tx, http.Response.text(400u16, "InvalidSession"), date, true, mode)
-            return .Respond
-        }
-        match validate_ws_upgrade_headers(req) {
-            .Err(reason) => {
-                http.write_response(mut tx, http.Response.text(400u16, reason), date, true, mode)
-                return .Respond
-            }
-            .Ok(accept) => {
-                write_ws_101_response(mut tx, accept)
-                return .UpgradeDetach
-            }
-        }
+        write_ws_101_response(mut tx, accept)
+        return .UpgradeDetach
     }
     let resp = handle_http_request(cfg, mut req)
     http.write_response(mut tx, move resp, date, close, mode)

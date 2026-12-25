@@ -96,6 +96,24 @@ pub fn fetch_error_message(err: FetchError) -> str {
     }
 }
 
+/// Re-exported framing/body header predicate so `gateway_http` keeps its existing dep graph.
+pub fn is_body_header(name: str) -> bool {
+    network_policy.is_body_header(name)
+}
+
+/// Converts upstream response headers into `(name, value)` pairs for `gateway_http`,
+/// dropping framing headers other than `content-type`.
+pub fn response_header_tuples(headers: Vec<network_policy.HeaderPair>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for h in headers {
+        if network_policy.is_body_header(h.name) && h.name != "content-type" {
+            continue
+        }
+        out.push((h.name.clone(), h.value.clone()))
+    }
+    out
+}
+
 /// Converts a `network_policy.HttpMethod` to `http.Method`.
 pub fn to_http_method(m: network_policy.HttpMethod) -> http.Method {
     match m {
@@ -469,6 +487,13 @@ priv fn open_pinned_socket(
     fail FetchError.Upstream { detail: last_detail }
 }
 
+/// Outcome of one non-blocking `UpstreamStream.try_read_chunk` call.
+pub enum StreamRead {
+    Chunk { bytes: Vec<u8> },
+    Pending,
+    Eof,
+}
+
 /// Linear handle to an open, pinned, streaming HTTP/1.1 upstream response.
 ///
 /// Must be consumed via `UpstreamStream.close(move s)`. Reads never buffer the full body.
@@ -487,6 +512,7 @@ pub linear struct UpstreamStream {
     priv leftover_pos: u64,
     priv wire_buf: std.bytes.Bytes,
     priv idle_timeout_ms: u64,
+    priv last_activity_ns: u64,
     priv stream_chunk_bytes: u64,
     priv finished: bool,
 }
@@ -508,6 +534,7 @@ pub fn UpstreamStream.close(move s: UpstreamStream) needs { FetchTls, std.sys.Ne
         leftover_pos: _,
         wire_buf: _,
         idle_timeout_ms: _,
+        last_activity_ns: _,
         stream_chunk_bytes: _,
         finished: _,
     } = move s
@@ -548,6 +575,175 @@ priv fn take_leftover_upto(mut s: UpstreamStream, max_bytes: u64, mut out: std.b
         s.leftover_pos = 0u64
     }
     take
+}
+
+priv fn try_read_tcp_some(
+    fd: std.os.Fd,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Option<u64> needs { std.sys.Net } fails { FetchError } {
+    if max_bytes == 0u64 {
+        return .Some(0u64)
+    }
+    try {
+        .Some(std.sys.Net.recv_upto(fd, mut out, max_bytes)?)
+    } catch {
+        err => {
+            if is_retryable_io(err) {
+                .None
+            } else {
+                fail FetchError.Upstream { detail: "socket read failed" }
+            }
+        }
+    }
+}
+
+priv fn check_idle_timeout(last_activity_ns: u64, idle_timeout_ms: u64, now_ns: u64) fails { FetchError } {
+    if idle_timeout_ms == 0u64 {
+        return
+    }
+    if now_ns >= last_activity_ns && now_ns - last_activity_ns >= idle_timeout_ms * 1_000_000u64 {
+        fail FetchError.Timeout { phase: "body read" }
+    }
+}
+
+/// Non-blocking single-chunk pull for reactor-driven streaming proxies.
+///
+/// On plain TCP sockets, returns `StreamRead.Pending` when no bytes are ready yet instead of
+/// blocking other reactor connections, while still enforcing `idle_timeout_ms` via
+/// `last_activity_ns`. For TLS streams (whose `TlsClient.read` API is timeout-bounded rather
+/// than non-blocking), falls back to a bounded `read_chunk()`.
+pub fn UpstreamStream.try_read_chunk(mut s: UpstreamStream, now_ns: u64) -> StreamRead
+    needs { FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FetchError }
+{
+    if s.finished {
+        return .Eof
+    }
+    if s.tls is .Some(_) {
+        return match s.read_chunk()? {
+            .Some(bytes) => {
+                s.last_activity_ns = now_ns
+                .Chunk { bytes }
+            }
+            .None => .Eof,
+        }
+    }
+    let chunk_cap = if s.stream_chunk_bytes == 0u64 { DEFAULT_STREAM_CHUNK_BYTES } else { s.stream_chunk_bytes }
+    match s.framing {
+        .Empty => {
+            s.finished = true
+            .Eof
+        }
+        .Sized { .. } => {
+            if s.remaining == 0u64 {
+                s.finished = true
+                return .Eof
+            }
+            let want = if s.remaining < chunk_cap { s.remaining } else { chunk_cap }
+            let out = std.bytes.Bytes.with_capacity(want)
+            let got = take_leftover_upto(mut s, want, mut out)
+            if got == 0u64 {
+                let .Some(f) = s.fd else {
+                    fail FetchError.Upstream { detail: "upstream transport is closed" }
+                }
+                match try_read_tcp_some(f, mut out, want)? {
+                    .Some(0u64) => fail FetchError.Upstream { detail: "upstream truncated Content-Length body" },
+                    .Some(n) => {
+                        got = n
+                        s.last_activity_ns = now_ns
+                    }
+                    .None => {
+                        check_idle_timeout(s.last_activity_ns, s.idle_timeout_ms, now_ns)?
+                        return .Pending
+                    }
+                }
+            } else {
+                s.last_activity_ns = now_ns
+            }
+            s.remaining = s.remaining - got
+            if s.remaining == 0u64 {
+                s.finished = true
+            }
+            .Chunk { bytes: out.into_vec() }
+        }
+        .UntilClose => {
+            let out = std.bytes.Bytes.with_capacity(chunk_cap)
+            let got = take_leftover_upto(mut s, chunk_cap, mut out)
+            if got == 0u64 {
+                let .Some(f) = s.fd else {
+                    fail FetchError.Upstream { detail: "upstream transport is closed" }
+                }
+                match try_read_tcp_some(f, mut out, chunk_cap)? {
+                    .Some(0u64) => {
+                        s.finished = true
+                        return .Eof
+                    }
+                    .Some(_) => s.last_activity_ns = now_ns,
+                    .None => {
+                        check_idle_timeout(s.last_activity_ns, s.idle_timeout_ms, now_ns)?
+                        return .Pending
+                    }
+                }
+            } else {
+                s.last_activity_ns = now_ns
+            }
+            .Chunk { bytes: out.into_vec() }
+        }
+        .Chunked => {
+            if s.leftover_pos < s.leftover.len() {
+                s.wire_buf.push_bytes(s.leftover.view_range(s.leftover_pos, s.leftover.len()))
+                s.leftover.clear()
+                s.leftover_pos = 0u64
+            }
+            let decoded = std.bytes.Bytes.new()
+            let read_once = false
+            loop {
+                if s.wire_buf.len() > 0u64 {
+                    decoded.clear()
+                    let consumed = try {
+                        s.chunked.feed(s.wire_buf.view_of(), mut decoded)?
+                    } catch {
+                        http.BadReply { .. } => fail FetchError.Upstream { detail: "malformed chunked upstream response" },
+                    }
+                    if consumed > 0u64 {
+                        s.wire_buf.consume(consumed)
+                    }
+                    if s.chunked.is_done() {
+                        s.finished = true
+                        if decoded.len() > 0u64 {
+                            return .Chunk { bytes: decoded.into_vec() }
+                        }
+                        return .Eof
+                    }
+                    if decoded.len() > 0u64 {
+                        return .Chunk { bytes: decoded.into_vec() }
+                    }
+                }
+                if read_once {
+                    return .Pending
+                }
+                let .Some(f) = s.fd else {
+                    fail FetchError.Upstream { detail: "upstream transport is closed" }
+                }
+                read_once = true
+                match try_read_tcp_some(f, mut s.wire_buf, chunk_cap)? {
+                    .Some(0u64) => {
+                        if !s.chunked.is_done() {
+                            fail FetchError.Upstream { detail: "upstream truncated chunked body" }
+                        }
+                        s.finished = true
+                        return .Eof
+                    }
+                    .Some(_) => s.last_activity_ns = now_ns,
+                    .None => {
+                        check_idle_timeout(s.last_activity_ns, s.idle_timeout_ms, now_ns)?
+                        return .Pending
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Pulls the next decoded response-body chunk (up to `stream_chunk_bytes`), or `None` at clean EOF.
@@ -1051,6 +1247,7 @@ pub fn open_upstream_pinned(
             leftover_pos: 0u64,
             wire_buf: std.bytes.Bytes.new(),
             idle_timeout_ms: cfg.idle_timeout_ms,
+            last_activity_ns: std.sys.Clock.now(),
             stream_chunk_bytes: cfg.stream_chunk_bytes,
             finished: reply_head.framing is .Empty,
         }

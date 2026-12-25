@@ -10,6 +10,13 @@ pub const MAX_CONTROL_PAYLOAD: u64 = 125
 // RFC 6455 §5.2: maximum wire frame header size (2 base + 8 ext len + 4 mask key).
 pub const MAX_HEADER_BYTES: u64 = 14
 
+// Upper bound on initial payload buffer reservation when only a frame header has arrived.
+// Prevents a 14-byte header advertising 16 MiB from reserving 16 MiB before payload bytes arrive.
+pub const MAX_INITIAL_PAYLOAD_RESERVE: u64 = 4096
+
+// Upper bound on incremental growth step during payload decoding.
+pub const MAX_PAYLOAD_GROW_CHUNK: u64 = 65536
+
 // RFC 6455 §7.4.1 status codes used by ZeroDeck.
 pub const CLOSE_NORMAL: u16 = 1000
 pub const CLOSE_GOING_AWAY: u16 = 1001
@@ -165,15 +172,22 @@ pub fn FrameDecoder.new(max_frame_payload: u64, require_mask: bool) -> FrameDeco
     }
 }
 
-/// Number of raw/unmasked bytes currently retained inside the decoder.
+/// Number of raw/unmasked bytes currently retained inside the decoder, including any
+/// capacity currently reserved in `payload_buf`.
 pub fn FrameDecoder.bytes_retained(d: FrameDecoder) -> u64 {
-    d.header_buf.len() + d.payload_buf.len()
+    let payload_mem = std.num.max(d.payload_buf.len(), d.payload_buf.cap())
+    d.header_buf.len() + payload_mem
 }
 
-/// Clears all buffered state inside the decoder.
+/// Bytes currently reserved in the decoder's in-flight payload buffer.
+pub fn FrameDecoder.reserved_payload_bytes(d: FrameDecoder) -> u64 {
+    d.payload_buf.cap()
+}
+
+/// Clears all buffered state inside the decoder and releases any payload buffer allocation.
 pub fn FrameDecoder.reset(mut d: FrameDecoder) {
     d.header_buf.clear()
-    d.payload_buf.clear()
+    d.payload_buf = std.bytes.Bytes.new()
     d.phase = .ReadHeader
 }
 
@@ -295,11 +309,17 @@ priv fn read_u64_be(buf: [u8], at: u64) -> u64 {
         | buf[at + 7u64].to_u64()
 }
 
-/// Reserves exact capacity for the upcoming frame payload (called only after the session
-/// accepts the frame header against its message-size limit).
+/// Reserves bounded initial capacity for the upcoming frame payload (called only after the
+/// session accepts the frame header against its message-size and byte-budget limits).
+/// Never pre-allocates more than `MAX_INITIAL_PAYLOAD_RESERVE` from a header alone; the buffer
+/// grows incrementally as payload bytes actually arrive.
 pub fn FrameDecoder.reserve_payload(mut d: FrameDecoder, len: u64) {
-    if len > 0u64 {
-        d.payload_buf.reserve(len)
+    if len == 0u64 {
+        return
+    }
+    let target = std.num.min(len, MAX_INITIAL_PAYLOAD_RESERVE)
+    if target > d.payload_buf.cap() {
+        d.payload_buf.reserve(target - d.payload_buf.len())
     }
 }
 
@@ -375,6 +395,16 @@ pub fn FrameDecoder.step(mut d: FrameDecoder, input: [u8]) -> DecodeStep {
                 return .NeedMore { consumed: 0u64 }
             }
             let take = std.num.min(remaining, input.len())
+            // Grow payload_buf incrementally only for bytes that have actually arrived, capped so
+            // reserved capacity never exceeds the remaining declared frame size.
+            let needed_len = d.payload_buf.len() + take
+            if needed_len > d.payload_buf.cap() {
+                let frame_total = d.payload_buf.len() + remaining
+                let target_cap = std.num.min(frame_total, std.num.max(needed_len, d.payload_buf.len() + std.num.min(remaining, MAX_PAYLOAD_GROW_CHUNK)))
+                if target_cap > d.payload_buf.cap() {
+                    d.payload_buf.reserve(target_cap - d.payload_buf.len())
+                }
+            }
             if masked {
                 for i in 0u64..take {
                     let mask_byte = mask_key[(offset + i) & 3u64]

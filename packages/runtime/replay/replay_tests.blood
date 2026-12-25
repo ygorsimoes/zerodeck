@@ -723,3 +723,61 @@ test "ID 41 scenario: CALL -> admit -> waiter timeout -> disconnect -> FULL_SYNC
     assert cache.completed_count() == 0u64
     assert cache.in_flight_count() == 0u64
 }
+
+test "large multi-MiB replies evict in O(1) order, expire lazily, and ACK via index" {
+    let one_mib: u64 = 1024u64 * 1024u64
+    // Build a single 1 MiB JSON string once.
+    let buf = std.bytes.Bytes.with_capacity(one_mib)
+    buf.push_byte(34u8) // '"'
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 64 bytes
+    let n_chunks = (one_mib - 2u64) / 64u64
+    for _ in 0u64..n_chunks {
+        buf.push_str(chunk)
+    }
+    let rem = (one_mib - 2u64) - n_chunks * 64u64
+    for _ in 0u64..rem {
+        buf.push_byte(97u8)
+    }
+    buf.push_byte(34u8) // '"'
+    let big_json = try { buf.into_str()? } catch { _ => "" }
+    assert big_json.len() == one_mib
+
+    // 256 completed × 1 MiB replies under a 64 MiB budget: at most 64 stay live at once.
+    let cache = ReplayCache.with_budgets(256u64, sec(300u64), 64u64, 1024u64, 256u64, 64u64 * one_mib, 16u64 * one_mib)
+    let scope = SyncScope.Session("big-cache")
+    let i: u64 = 1u64
+    while i <= 256u64 {
+        let adm = admit(mut cache, sec(i), scope.clone(), WS_CODE_CALL, i, "utilities/ping", "[]")
+        match adm {
+            .Leader { key, .. } => {
+                let done = cache.complete(sec(i), key, ReplyFrame.Reply { id: i, result_json: big_json.clone() })
+                assert done.retained
+            }
+            _ => assert false,
+        }
+        i = i + 1u64
+    }
+    assert cache.completed_count() == 64u64
+    assert cache.retained_bytes() == 64u64 * one_mib
+
+    // Oldest entries (1..=192) were evicted; newest (193..=256) remain live.
+    let .Ok(k1) = make_dedup_key(scope.clone(), 1u64, "utilities/ping", "[]") else { assert false; return }
+    let .Ok(k193) = make_dedup_key(scope.clone(), 193u64, "utilities/ping", "[]") else { assert false; return }
+    let .Ok(k256) = make_dedup_key(scope.clone(), 256u64, "utilities/ping", "[]") else { assert false; return }
+    assert cache.get(k1) is .None
+    assert cache.get(k193) is .Some(.Completed { .. })
+    assert cache.get(k256) is .Some(.Completed { .. })
+
+    // ACK on a live entry evicts via completed_by_id in O(1).
+    let ack = admit(mut cache, sec(260u64), scope.clone(), WS_CODE_RECEIVED_RESPONSE, 256u64, "", "[]")
+    assert ack == .Acked { evicted: 1u64 }
+    assert cache.completed_count() == 63u64
+    assert cache.retained_bytes() == 63u64 * one_mib
+    assert cache.get(k256) is .None
+
+    // Lazy expiry: admitting at t = 193 + 300 removes k193 on lookup without scanning live k255.
+    let re = admit(mut cache, sec(493u64), scope.clone(), WS_CODE_FULL_SYNC, 193u64, "utilities/ping", "[]")
+    assert re is .Leader { .. }
+    assert cache.in_flight_count() == 1u64
+    assert cache.retained_bytes() == 62u64 * one_mib
+}

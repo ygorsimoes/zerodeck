@@ -56,7 +56,7 @@ pub const MAX_JSON_DEPTH: u64 = 128u64
 
 /// Composite deduplication key `(scope, id, route, args_key)`
 /// (`crates/zerodeck-server/src/ws_sync.rs:23`).
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct DedupKey {
     pub scope: SyncScope,
     pub id: u64,

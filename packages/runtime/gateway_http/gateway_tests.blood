@@ -761,3 +761,220 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         assert ws_loop.total_bytes_out() > 0u64
     }
 }
+
+test "GatewayStreamAppWithQueue records validated query session into WsLoop.session_of" {
+    let gw_cfg = GatewayConfig {
+        version: "0.1.7",
+        build_id: "test",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "inv-q",
+        auth_token: "super-secret-token-xyz",
+    }
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    provide { std.sys.Host } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+
+        let queue = WsDetachQueue.new()
+        let queue_for_app = queue.share()
+        defer queue.release()
+        defer queue_for_app.release()
+
+        let ws_loop = WsLoop.open(ws_session.Config.default(), DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let reactor = http.Reactor.open(http.Config {}, lraw, 8u64)?
+        let transport = http.SocketTransport { listener: lraw }
+        defer reactor.close_sockets(transport)
+
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c) }
+        std.sys.Net.set_nonblocking(c, true)?
+
+        let req = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz&session=sess-queue-1", key)
+        assert send_all_nb(c, req.view_of())
+
+        provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
+            let router = http.compile_stream_app()?
+            let deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while ws_loop.active_count() < 1u64 && std.sys.Clock.now() < deadline {
+                let now_ns = std.sys.Clock.now()
+                let now_ms = now_ns / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+            }
+        }
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.session_of(std.sys.Token { raw: 1u64 }) == .Some("sess-queue-1")
+    }
+}
+
+priv fn decode_chunked_total_bytes(wire: [u8]) -> Option<u64> {
+    let decoder = http.ChunkedDecoder.new()
+    let scratch = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        scratch.clear()
+        let consumed = match (try decoder.feed(wire[pos..wire.len()], mut scratch)) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        total = total + scratch.len()
+        if decoder.is_done() {
+            return .Some(total)
+        }
+        if consumed == 0u64 {
+            return .None
+        }
+        pos = pos + consumed
+    }
+    if decoder.is_done() { .Some(total) } else { .None }
+}
+
+priv fn set_done_flag(flag: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with<std.sync.Mutex<bool>, ()>(flag, |m: std.sync.Mutex<bool>| {
+        mutex_set_true(m)
+    })
+}
+
+priv fn mutex_set_true(m: std.sync.Mutex<bool>) {
+    std.sync.Mutex.with<bool, ()>(m, |mut d: bool| { d = true })
+}
+
+priv fn read_done_flag(flag: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<bool>, bool>(flag, |m: std.sync.Mutex<bool>| -> bool {
+        mutex_read_bool(m)
+    })
+}
+
+priv fn mutex_read_bool(m: std.sync.Mutex<bool>) -> bool {
+    std.sync.Mutex.with<bool, bool>(m, |mut d: bool| -> bool { d })
+}
+
+test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
+        let up_l = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move up_l) }
+        let up_port = std.sys.Net.local_port(up_l)?
+
+        let total_size: u64 = 17u64 * 1024u64 * 1024u64 // 17 MiB > old 16 MiB cap
+        let block_size: u64 = 64u64 * 1024u64
+        let block_buf = std.bytes.Bytes.with_capacity(block_size)
+        block_buf.resize(block_size, 0x7Au8) // 'z'
+        let block = block_buf.into_vec()
+
+        let gw_cfg = GatewayConfig {
+            version: "0.1.7",
+            build_id: "test-stream",
+            python_host_ready: true,
+            safe_mode: false,
+            invocation_id: "inv-stream",
+            auth_token: "stream-tok",
+            fetch_config: .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])),
+        }
+        let srv_cfg = GatewayServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            max_conns: 16u64,
+            drain_ms: 2000u64,
+            tick_ms: 5u64,
+        }
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server_opt: Option<GatewayServer> = try {
+            let s = GatewayServer.open(srv_cfg, gw_cfg, queue)?
+            .Some(move s)
+        } catch {
+            _ => .None
+        }
+        let .Some(server) = move server_opt else {
+            assert false
+            return
+        }
+        let srv_port = server.port()
+
+        let done_flag = std.sync.Shared.new<std.sync.Mutex<bool>>(std.sync.Mutex.new<bool>(false))
+        defer std.sync.Shared.release_mutex<bool>(move done_flag)
+
+        scope {
+            let up_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let req_buf = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${total_size}\r\nConnection: close\r\n\r\n"
+                    let _ = try std.sys.Net.send(conn, head)
+                    let sent: u64 = 0u64
+                    while sent < total_size {
+                        let _ = try std.sys.Net.send(conn, block.view_of())
+                        sent = sent + block_size
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let client_task = fork {
+                let df = std.sync.Shared.share<std.sync.Mutex<bool>>(done_flag)
+                let res: (bool, u64, std.bytes.Bytes) = (false, 0u64, std.bytes.Bytes.new())
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_port), .None)) is .Ok(c) {
+                    let req = "GET /fetch?auth=stream-tok&fetch_url=http%3A%2F%2F127.0.0.1%3A${up_port}%2Fbig HTTP/1.1\r\nHost: 127.0.0.1:${srv_port}\r\nConnection: close\r\n\r\n"
+                    let _ = try std.sys.Net.send(c, req)
+                    let rx = std.bytes.Bytes.new()
+                    let head_end: u64 = 0u64
+                    let got_head = false
+                    let paused_once = false
+                    let scratch = std.bytes.Bytes.with_capacity(16384u64)
+                    loop {
+                        scratch.clear()
+                        match (try std.sys.Net.recv_upto(c, mut scratch, 16384u64)) {
+                            .Ok(0u64) | .Err(_) => break,
+                            .Ok(_) => {
+                                rx.push_bytes(scratch.view_of())
+                                if !got_head {
+                                    if find_header_end(rx.view_of()) is .Some(end) {
+                                        head_end = end
+                                        got_head = true
+                                    }
+                                } else if !paused_once && rx.len() > head_end + 256u64 * 1024u64 {
+                                    // Simulate a slow client pausing mid-stream to exercise backpressure.
+                                    paused_once = true
+                                    std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000i64 })
+                                }
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move c)
+                    res = (got_head, head_end, rx)
+                }
+                set_done_flag(df)
+                std.sync.Shared.release_mutex<bool>(move df)
+                res
+            }
+
+            let deadline = std.sys.Clock.now() + 20_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                if (try server.step()) is .Err(_) {
+                    break
+                }
+                if read_done_flag(done_flag) {
+                    break
+                }
+            }
+            let (got_head, head_end, rx) = std.tasks.Task.join_ok<(bool, u64, std.bytes.Bytes)>(move client_task)
+            let _ = std.tasks.Task.join_ok<()>(move up_task)
+            server.close()
+
+            assert got_head
+            let head_str = std.bytes.to_str(rx.view_range(0u64, head_end)) ?? ""
+            assert head_str.starts_with("HTTP/1.1 200 OK\r\n")
+            assert std.text.lower(head_str).contains("transfer-encoding: chunked")
+            let decoded_total = decode_chunked_total_bytes(rx.view_range(head_end, rx.len()))
+            assert decoded_total == .Some(total_size)
+        }
+    }
+}

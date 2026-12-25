@@ -97,7 +97,8 @@ pub fn extract_fetch_url(query: [u8]) -> Option<str> {
     .None
 }
 
-priv fn parse_request_headers(rx: [u8], head: http.RequestHead) -> Vec<network_policy.HeaderPair> {
+/// Parses raw request headers from an `http.Request` RX buffer and head span.
+pub fn parse_request_headers(rx: [u8], head: http.RequestHead) -> Vec<network_policy.HeaderPair> {
     let hstart = head.headers.off.to_u64()
     let hend = hstart + head.headers.len.to_u64()
     if hend > rx.len() || hstart >= hend {

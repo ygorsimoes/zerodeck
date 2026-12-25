@@ -46,6 +46,8 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
     }
 }
 
+priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
 priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     match move raw {
         .Some(value) => {
@@ -415,7 +417,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let queue = gateway_http.WsDetachQueue.new()
-    let ws_loop = match (try gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)) {
+    let ws_cfg = ws_session.Config.default()
+    let ws_loop = match (try gateway_http.WsLoop.open(ws_cfg, gateway_http.DEFAULT_WS_READ_BYTES)) {
         .Ok(l) => l,
         .Err(_) => {
             stop_all_workers(move workers)
@@ -509,8 +512,11 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
             }
 
-            // Adopt any newly upgraded WebSocket sockets from the HTTP reactor.
-            let _ = queue.drain_into(mut ws_loop, now_ns)
+            // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
+            // global retained-byte budget across all WS sessions).
+            if ws_loop.total_retained_bytes() < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+            }
 
             // Drive WebSocket I/O (short wait so worker replies and HTTP stay responsive).
             let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || coord.pending.len() > 0u64 {

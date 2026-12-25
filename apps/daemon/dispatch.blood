@@ -49,122 +49,70 @@ pub enum ParsedInbound {
     Invalid { id: u64, code: i16, message: str },
 }
 
-priv fn parse_call_object(obj: std.json.Value) -> Result<ParsedCall, str> {
-    let has_id = false
-    let has_route = false
-    let id: u64 = 0u64
-    let route = ""
-    let args_json = "[]"
-    if !(obj is .Object { .. }) {
-        return .Err("call payload must be a JSON object")
-    }
-    if obj is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let k = keys[i]
-            let v = values[i]
-            if k == "id" {
-                match v.as_u64() {
-                    .Some(n) => {
-                        id = n
-                        has_id = true
-                    }
-                    .None => return .Err("call id must be an unsigned integer"),
-                }
-            } else if k == "route" {
-                if v is .Str(s) {
-                    route = s.clone()
-                    has_route = true
-                } else {
-                    return .Err("call route must be a string")
-                }
-            } else if k == "args" {
-                if !(v is .List(_)) {
-                    return .Err("call args must be a JSON array")
-                }
-                args_json = std.json.encode(v)
-            }
-        }
-    }
-    if !has_id || !has_route {
-        return .Err("call payload missing id or route")
-    }
-    .Ok(ParsedCall { id, route, args_json })
-}
-
-/// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message.
+/// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message using
+/// `contracts.wire.parse_client_message` as the single wire-contract authority.
 pub fn parse_ws_inbound(text: str) -> ParsedInbound {
-    let parsed = match (try std.json.Value.parse(text)) {
-        .Ok(v) => v,
-        .Err(_) => return .Invalid { id: 0u64, code: -1i16, message: "invalid JSON payload" },
-    }
-    if !(parsed is .Object { .. }) {
-        return .Invalid { id: 0u64, code: -1i16, message: "message must be a JSON object" }
-    }
-    let has_type = false
-    let code: i64 = -999i64
-    let id: u64 = 0u64
-    let route = ""
-    let args_json = "[]"
-    let messages_val: Option<std.json.Value> = .None
-    if parsed is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let k = keys[i]
-            let v = values[i]
-            if k == "type" {
-                match v.as_i64() {
-                    .Some(t) => {
-                        code = t
-                        has_type = true
-                    }
-                    .None => return .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
-                }
-            } else if k == "id" {
-                if v.as_u64() is .Some(n) {
-                    id = n
-                }
-            } else if k == "route" {
-                if v is .Str(s) {
-                    route = s.clone()
-                }
-            } else if k == "args" {
-                if !(v is .List(_)) {
-                    return .Invalid { id, code: 0i16, message: "args must be a JSON array" }
-                }
-                args_json = std.json.encode(v)
-            } else if k == "messages" {
-                messages_val = .Some(v.clone())
+    match contracts.wire.parse_client_message(text) {
+        .Ok(.Call { id, route, args }) => {
+            if route.len() == 0u64 {
+                return .Invalid { id, code: 0i16, message: "CALL missing route" }
             }
+            let args_json = std.json.encode(args)
+            .Call { call: ParsedCall { id, route, args_json } }
         }
-    }
-    if !has_type {
-        return .Invalid { id, code: -1i16, message: "missing message type discriminator" }
-    }
-    if code == replay.WS_CODE_CALL.to_i64() {
-        if route.len() == 0u64 {
-            return .Invalid { id, code: 0i16, message: "CALL missing route" }
-        }
-        return .Call { call: ParsedCall { id, route, args_json } }
-    }
-    if code == replay.WS_CODE_RECEIVED_RESPONSE.to_i64() {
-        return .Ack { id }
-    }
-    if code == replay.WS_CODE_FULL_SYNC.to_i64() {
-        let .Some(.List(items)) = messages_val else {
-            return .Invalid { id, code: 4i16, message: "FULL_SYNC missing messages array" }
-        }
-        let calls = Vec.new<ParsedCall>()
-        let count = items.len()
-        let i = 0u64
-        while i < count {
-            match parse_call_object(items[i]) {
-                .Ok(c) => calls.push(c),
-                .Err(msg) => return .Invalid { id, code: 4i16, message: msg },
+        .Ok(.ReceivedResponse { id }) => .Ack { id },
+        .Ok(.FullSync { messages }) => {
+            let calls = Vec.with_capacity<ParsedCall>(messages.len())
+            for item in messages {
+                if item.route.len() == 0u64 {
+                    return .Invalid { id: item.id, code: 4i16, message: "call payload missing route" }
+                }
+                calls.push(ParsedCall {
+                    id: item.id,
+                    route: item.route.clone(),
+                    args_json: std.json.encode(item.args),
+                })
             }
-            i = i + 1u64
+            .FullSync { calls }
         }
-        return .FullSync { calls }
+        .Ok(.Error { id, .. }) => .Invalid {
+            id,
+            code: replay.WS_CODE_ERROR,
+            message: "unexpected message direction for type code: -1",
+        },
+        .Ok(.Reply { id, .. }) => .Invalid {
+            id,
+            code: replay.WS_CODE_REPLY,
+            message: "unexpected message direction for type code: 1",
+        },
+        .Ok(.Discard { id }) => .Invalid {
+            id,
+            code: replay.WS_CODE_DISCARD,
+            message: "unexpected message direction for type code: 2",
+        },
+        .Ok(.Event { .. }) => .Invalid {
+            id: 0u64,
+            code: replay.WS_CODE_EVENT,
+            message: "unexpected message direction for type code: 5",
+        },
+        .Err(.InvalidJson(detail)) => .Invalid { id: 0u64, code: -1i16, message: detail },
+        .Err(.MissingMessageType) => .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
+        .Err(.UnknownMessageType(code)) => .Invalid {
+            id: 0u64,
+            code: code.to_i16(),
+            message: "unknown message type code: ${code}",
+        },
+        .Err(.UnexpectedMessageDirection(code)) => .Invalid {
+            id: 0u64,
+            code: code.to_i16(),
+            message: "unexpected message direction for type code: ${code}",
+        },
+        .Err(.MissingField(field)) => .Invalid {
+            id: 0u64,
+            code: -1i16,
+            message: "missing or invalid required field: ${field}",
+        },
     }
-    .Invalid { id, code: code.to_i16(), message: "unexpected message direction for type code: ${code}" }
 }
 
 /// Outbound frame targeted at one connected WebSocket poller token.

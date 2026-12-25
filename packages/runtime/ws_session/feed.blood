@@ -77,9 +77,22 @@ pub fn Session.feed(mut s: Session, now_ns: u64, bytes: [u8]) -> Outcome {
                         s.fail_protocol(kind, mut events, mut outbound)
                         return Outcome { events: move events, outbound: move outbound }
                     }
-                    // Reserve exact payload capacity only after both frame and message limits pass.
+                    // Reserve only a bounded initial chunk after frame and message limits pass,
+                    // respecting the session's retained-byte budget (header-only DoS guard).
                     if !header.opcode.is_control() {
-                        s.decoder.reserve_payload(header.payload_len)
+                        let used = s.bytes_retained()
+                        let avail = if used >= s.config.max_queued_bytes {
+                            0u64
+                        } else {
+                            s.config.max_queued_bytes - used
+                        }
+                        let initial = std.num.min(
+                            std.num.min(header.payload_len, MAX_INITIAL_PAYLOAD_RESERVE),
+                            avail,
+                        )
+                        if initial > 0u64 {
+                            s.decoder.reserve_payload(initial)
+                        }
                     }
                 }
                 // Continue loop immediately: zero-length frames finish on the next step without

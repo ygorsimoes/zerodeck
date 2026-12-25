@@ -361,6 +361,17 @@ pub fn WsLoop.enqueue_frame(mut l: WsLoop, token: std.sys.Token, frame: [u8]) ->
     found
 }
 
+/// Total bytes currently retained across all active WebSocket sessions (including decoder
+/// payload reservations).
+pub fn WsLoop.total_retained_bytes(l: WsLoop) -> u64 {
+    let total: u64 = 0u64
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        total = total + l.conns.items[i].session.bytes_retained()
+    }
+    total
+}
+
 /// Number of currently active connections managed by `l`.
 pub fn WsLoop.active_count(l: WsLoop) -> u64 { l.conns.len_linear() }
 

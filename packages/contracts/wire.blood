@@ -274,11 +274,30 @@ fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json
 /// - `ReceivedResponse` missing/non-u64 `id` -> `.MissingField("id")`.
 /// - `FullSync` missing/non-object `messages` -> `.MissingField("messages")`.
 /// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)` (serde behavior).
+priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
+    if value is .Object { keys, values: _ } {
+        let seen = std.Set.new<str>()
+        let n = keys.len()
+        let i = 0u64
+        while i < n {
+            if seen.contains(keys[i]) {
+                return true
+            }
+            let _ = seen.insert(keys[i].clone())
+            i = i + 1u64
+        }
+    }
+    false
+}
+
 pub fn parse_client_message(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
     let value = try {
         std.json.Value.parse(text)?
     } catch {
         std.json.Bad { .. } => return .Err(.InvalidJson("malformed JSON"))
+    }
+    if has_duplicate_object_key(value) {
+        return .Err(.InvalidJson("duplicate field in message object"))
     }
     let code: i64 = match value.get_view("type") {
         .Some(tv) => match tv.as_i64() {
@@ -394,6 +413,9 @@ pub fn WsMessage.from_json_str(text: str) -> Result<WsMessage, contracts.error.P
 fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, contracts.error.ProtocolError> {
     if !value.is_object() {
         return .Err(.InvalidJson("call payload must be a JSON object"))
+    }
+    if has_duplicate_object_key(value) {
+        return .Err(.InvalidJson("duplicate field in call payload"))
     }
     // Rust decodes `WsCallPayload` with serde_json::from_value, so any missing or wrong-typed
     // field on a CALL or FULL_SYNC entry is `InvalidJson`, not `MissingField`.

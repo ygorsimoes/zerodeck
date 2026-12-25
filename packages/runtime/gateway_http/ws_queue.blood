@@ -209,13 +209,13 @@ pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): h
     }
 
     fn handle(
-        _id: http.ConnId,
+        id: http.ConnId,
         mut req: http.Request,
         date: [u8],
         close: bool,
         mut tx: std.bytes.Bytes,
     ) -> http.StreamAction {
-        handle_stream_request(cfg, mut req, date, close, mut tx)
+        handle_stream_request_with_queue(cfg, queue, id, mut req, date, close, mut tx)
     }
 
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}

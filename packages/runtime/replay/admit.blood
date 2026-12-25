@@ -126,10 +126,8 @@ pub fn admit(
     route: str,
     args_json: str,
 ) -> AdmitOutcome {
-    cache.prune_expired(now_ns)
-
     // ACK (`RECEIVED_RESPONSE`, code 3): always processed even when call queue is full,
-    // matching `ws/socket.rs:258-261`.
+    // matching `ws/socket.rs:258-261`. O(matches) via `completed_by_id`; no full-cache prune.
     if code == WS_CODE_RECEIVED_RESPONSE {
         let evicted = cache.evict_id(scope, id)
         return .Acked { evicted }
@@ -151,21 +149,14 @@ pub fn admit(
         return .Indeterminate { reason: .TooManyPendingCalls }
     }
 
-    // Check existing entry for `(scope, id, route, args_key)` without cloning the key for a
-    // lookup; only a Replay hit clones its reply frame.
-    match cache.find_index(key) {
-        .Some(idx) => {
-            match cache.entries[idx].state {
-                .Completed { reply, .. } => {
-                    return .Replay { reply: reply.clone() }
-                }
-                .InFlight { .. } => {
-                    let _ = cache.add_waiter(key)
-                    return .Join { key }
-                }
-            }
-        }
-        .None => {}
+    // Check existing entry for `(scope, id, route, args_key)` in O(1) with lazy TTL expiry;
+    // only a live Replay hit clones its reply frame.
+    if cache.is_in_flight(key) {
+        let _ = cache.add_waiter(key)
+        return .Join { key }
+    }
+    if cache.get_completed_replay(key, now_ns) is .Some(reply) {
+        return .Replay { reply }
     }
 
     let safe = is_replay_safe(route)

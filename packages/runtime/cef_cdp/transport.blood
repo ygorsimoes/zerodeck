@@ -131,6 +131,38 @@ priv enum ReadTry {
     Error { detail: str },
 }
 
+priv const INITIAL_POLL_BACKOFF_NS: u64 = 250_000u64
+priv const MAX_POLL_BACKOFF_NS: u64 = 10_000_000u64
+
+/// Converts a nanosecond timeout into a `Timespec` for `std.sys.Net.connect`.
+/// Returns `None` only when `timeout_ns == 0`.
+pub fn timeout_ns_to_timespec(timeout_ns: u64) -> Option<std.os.Timespec> {
+    if timeout_ns == 0u64 {
+        return .None
+    }
+    let sec = (timeout_ns / 1_000_000_000u64).to_i64()
+    let nsec = (timeout_ns % 1_000_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Sleeps for a bounded exponential backoff step without overshooting `deadline_ns`.
+priv fn sleep_pending_backoff(now_ns: u64, deadline_ns: u64, mut backoff_ns: u64) needs { std.sys.Clock } {
+    if now_ns >= deadline_ns {
+        return
+    }
+    let rem = deadline_ns - now_ns
+    let step = if backoff_ns < rem { backoff_ns } else { rem }
+    if step > 0u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+    }
+    let next = if backoff_ns > MAX_POLL_BACKOFF_NS / 2u64 {
+        MAX_POLL_BACKOFF_NS
+    } else {
+        backoff_ns * 2u64
+    }
+    backoff_ns = next
+}
+
 priv fn io_error_desc(err: std.sys.IoError) -> str {
     match err.kind {
         .WouldBlock => "would block",

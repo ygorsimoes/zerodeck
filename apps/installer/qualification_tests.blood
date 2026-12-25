@@ -1,0 +1,666 @@
+/// Packaged lifecycle qualification harness for release-qualification/v2.
+///
+/// Consumes only the exact candidate archives named by `ZERODECK_LIFECYCLE_MANUAL` and
+/// `ZERODECK_LIFECYCLE_MANAGED`; when those variables are absent this test is a no-op for the
+/// regular suite. Run through `just test-qualification`, which sets the signed evidence digests
+/// and profile and expects `dist/lifecycle-result.json`.
+namespace installer
+
+struct QtProc {
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn qt_ok(p: QtProc) -> bool {
+    p.code == 0i32
+}
+
+fn qt_write_file(path: str, text: str, mode: u32) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
+    host_fs.write_file_durable(path, std.bytes.of_str(text).view_of(), mode, false)
+}
+
+fn qt_run(program: str, args: Vec<str>, envs: Vec<str>) -> QtProc needs { std.sys.Process } {
+    let cmd = std.sys.command("env".clone())
+    for e in envs {
+        std.sys.arg(mut cmd, e.clone())
+    }
+    std.sys.arg(mut cmd, program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(out) => {
+            let code: i32 = match out.status {
+                .Code { code } => code.to_i32(),
+                _ => -1i32,
+            }
+            QtProc { code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+        }
+        .Err(err) => QtProc { code: -1i32, stdout: "".clone(), stderr: "cannot run ${program}: ${err.kind}" }
+    }
+}
+
+fn qt_free_port() -> u16 needs { std.sys.Net } {
+    let l_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?)
+    } catch {
+        err => .None,
+    }
+    let .Some(l) = l_opt else { return 0u16 }
+    let p_res = try std.sys.Net.local_port(l)
+    let port: u16 = match p_res {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    std.sys.Net.close_quiet(move l)
+    port
+}
+
+fn qt_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+}
+
+fn qt_file_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+}
+
+fn qt_json_get_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(std.json.Value.Str { value }) => value.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn qt_parse_json_file(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text: str = qt_file_text(path)
+    try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn qt_sha256_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>(),
+    }
+    sha256_hex(bytes.view_of())
+}
+
+// --- Minimal raw TAR writer for cloning the candidate archives in negative/upgrade scenarios ---
+
+fn qt_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len && at + i < dst.len {
+        dst[at + i] = src[i]
+        i = i + 1u64
+    }
+}
+
+fn qt_put_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i: u64 = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i = i + 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits: u64 = width - 1u64
+    let v: u64 = value
+    let d: u64 = 0u64
+    while d < digits {
+        dst[at + (digits - 1u64 - d)] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d = d + 1u64
+    }
+}
+
+fn qt_finalize_checksum(mut hb: [u8]) {
+    let i: u64 = 148u64
+    while i < 156u64 {
+        hb[i] = 32u8
+        i = i + 1u64
+    }
+    let sum: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 512u64 {
+        sum = sum + hb[j].to_u64()
+        j = j + 1u64
+    }
+    let k: u64 = 6u64
+    let v: u64 = sum
+    while k > 0u64 {
+        k = k - 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+fn qt_append_tar_entry(mut out: std.bytes.Bytes, name: str, is_dir: bool, mode: u32, data: Vec<u8>) {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    qt_put_bytes_at(mut hb, 0u64, nb)
+    qt_put_octal(mut hb, 100u64, 8u64, (mode & 0o777u32).to_u64())
+    qt_put_octal(mut hb, 108u64, 8u64, 0u64)
+    qt_put_octal(mut hb, 116u64, 8u64, 0u64)
+    qt_put_octal(mut hb, 124u64, 12u64, data.len())
+    qt_put_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = if is_dir { 53u8 } else { 48u8 }
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    qt_put_bytes_at(mut hb, 257u64, magic)
+    qt_finalize_checksum(mut hb)
+    out.push_bytes(hdr.view_of())
+    if data.len() > 0u64 {
+        out.push_bytes(data.view_of())
+        let rem: u64 = data.len() % 512u64
+        if rem > 0u64 {
+            let pad: u64 = 512u64 - rem
+            let i: u64 = 0u64
+            while i < pad {
+                out.push_byte(0u8)
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+fn qt_repack_walk(mut out: std.bytes.Bytes, base: str, rel: str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir_path: str = if rel.len == 0u64 { base.clone() } else { host.path_join(base.clone(), rel.clone()) }
+    let entries = try {
+        std.sys.Fs.list(dir_path.clone())?
+    } catch {
+        err => { std.test.fail_msg("list ${dir_path}: ${err.kind}"); return }
+    }
+    for entry in entries {
+        let child_rel: str = if rel.len == 0u64 { entry.name.clone() } else { "${rel}/${entry.name}" }
+        let full: str = host.path_join(base.clone(), child_rel.clone())
+        let st = try {
+            std.sys.Fs.lstat(full.clone())?
+        } catch {
+            err => { std.test.fail_msg("stat ${full}: ${err.kind}"); return }
+        }
+        if st.kind is .Dir {
+            qt_append_tar_entry(mut out, "${child_rel}/".clone(), true, 0o755u32, Vec.new<u8>())
+            qt_repack_walk(mut out, base.clone(), child_rel)
+        } else if st.kind is .File {
+            let data: Vec<u8> = try {
+                std.sys.Fs.read(full.clone())?
+            } catch {
+                err => { std.test.fail_msg("read ${full}: ${err.kind}"); return }
+            }
+            let mode: u32 = st.mode.to_u32() & 0o777u32
+            qt_append_tar_entry(mut out, child_rel, false, if mode == 0u32 { 0o644u32 } else { mode }, data)
+        }
+    }
+}
+
+fn qt_repack_dir(root_dir: str, dest: str) needs { std.sys.Fs, std.test.Asserts } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    qt_repack_walk(mut out, root_dir, "".clone())
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i = i + 1u64
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.sys.Fs.write_durable(dest.clone(), bytes.view_of(), .Stable)?
+    } catch {
+        err => std.test.fail_msg("write ${dest}: ${err.kind}"),
+    }
+}
+
+fn qt_extract(archive: str, dest: str) needs { std.sys.Fs, std.test.Asserts } {
+    match extract_archive(archive, dest) {
+        .Ok(_) => {}
+        .Err(err) => std.test.fail_msg("extract ${archive}: ${host_fs.HostFsError.message(err)}"),
+    }
+}
+
+fn qt_wrapper_dir(extracted: str) -> str needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(extracted.clone())?
+    } catch {
+        std.sys.IoError { .. } => return extracted.clone(),
+    }
+    for entry in entries {
+        if entry.kind is .Dir {
+            return host.path_join(extracted.clone(), entry.name.clone())
+        }
+    }
+    extracted.clone()
+}
+
+fn qt_release_identity(dir: str) -> (str, str) needs { std.sys.Fs } {
+    let doc = qt_parse_json_file(host.path_join(dir.clone(), "release.json".clone()))
+    (qt_json_get_str(doc.clone(), "version".clone()), qt_json_get_str(doc, "build_id".clone()))
+}
+
+fn qt_make_systemctl(
+    case_base: str,
+    root: str,
+    home: str,
+    port: u16,
+    version: str,
+    build_id: str,
+) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let state: str = host.path_join(case_base.clone(), "systemctl-state".clone())
+    match host_fs.create_dir_mode(state.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    let hook: str = host.path_join(case_base.clone(), "start-hook".clone())
+    let log: str = host.path_join(case_base.clone(), "daemon-hook.log".clone())
+    let hook_script: str = "#!/usr/bin/env bash\nset -euo pipefail\ninvocation=\"$1\"\nstate='${state}'\nroot='${root}'\nhome='${home}'\nport='${port}'\nlog='${log}'\nif [ -f \"$$state/daemon.pid\" ]; then\n  pid=\"$(cat \"$$state/daemon.pid\")\"\n  kill \"$$pid\" 2>/dev/null || true\n  for _ in $(seq 1 50); do kill -0 \"$$pid\" 2>/dev/null || break; sleep 0.1; done\n  rm -f \"$$state/daemon.pid\"\nfi\ngeneration=\"$$root/generations/$(cat \"$$root/current\")\"\nUNPRIVILEGED_PATH=\"$$home\" PRIVILEGED_PATH=\"$$home\" DECKY_USER_HOME=\"$$home\" INVOCATION_ID=\"$$invocation\" PYTHONDONTWRITEBYTECODE=1 ZERODECK_VERSION='${version}' ZERODECK_BUILD_ID='${build_id}' ZERODECK_PYTHON_HOST=\"$$generation/python\" ZERODECK_FRONTEND_DIR=\"$$generation/frontend\" ZERODECK_UPDATE_ROOT=\"$$root\" ZERODECK_SYSTEMCTL='${state}/../fake-systemctl' nohup \"$$generation/bin/zerodeckd\" --host 127.0.0.1 --port \"$$port\" >>\"$$log\" 2>&1 &\necho $! > \"$$state/daemon.pid\"\n"
+    match qt_write_file(hook.clone(), hook_script, 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("hook: ${host_fs.HostFsError.message(err)}"),
+    }
+    let slog: str = host.path_join(case_base.clone(), "systemctl.log".clone())
+    let script: str = "#!/usr/bin/env bash\nset -euo pipefail\nstate='${state}'\nroot='${root}'\nmkdir -p \"$$state\"\nprintf '%s\\n' \"$*\" >> '${slog}'\nif [ \"$1\" = \"show\" ]; then\n  prop=\"$2\"\n  case \"$$prop\" in\n    --property=MainPID) if [ -f \"$$state/active\" ]; then echo 1234; else echo 0; fi ;;\n    --property=InvocationID) if [ -f \"$$state/active\" ]; then cat \"$$state/invocation\"; fi ;;\n    *) echo \"\" ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"is-active\" ]; then\n  if [ -f \"$$state/active\" ]; then exit 0; else exit 3; fi\nfi\nif [ \"$1\" = \"is-enabled\" ]; then\n  if [ -f \"$$state/enabled\" ] && grep -qx \"$2\" \"$$state/enabled\" 2>/dev/null; then echo enabled; exit 0; fi\n  echo disabled\n  exit 1\nfi\nif [ \"$1\" = \"enable\" ]; then\n  shift\n  for unit in \"$@\"; do grep -qx \"$$unit\" \"$$state/enabled\" 2>/dev/null || echo \"$$unit\" >> \"$$state/enabled\"; done\n  exit 0\nfi\nif [ \"$1\" = \"disable\" ]; then\n  shift\n  for unit in \"$@\"; do if [ -f \"$$state/enabled\" ]; then grep -vx \"$$unit\" \"$$state/enabled\" > \"$$state/enabled.tmp\" || true; mv \"$$state/enabled.tmp\" \"$$state/enabled\" 2>/dev/null || true; fi; done\n  exit 0\nfi\nif [ \"$1\" = \"stop\" ]; then\n  rm -f \"$$state/active\"\n  if [ -f \"$$state/daemon.pid\" ]; then kill \"$(cat \"$$state/daemon.pid\")\" 2>/dev/null || true; rm -f \"$$state/daemon.pid\"; fi\n  exit 0\nfi\nif [ \"$1\" = \"start\" ]; then\n  if [ \"$$FAKE_SYSTEMCTL_KILL_PARENT_ON_START\" = \"1\" ]; then\n    kill -9 \"$$PPID\" 2>/dev/null || true\n    exit 1\n  fi\n  if [ -f \"$$state/daemon.pid\" ]; then kill \"$(cat \"$$state/daemon.pid\")\" 2>/dev/null || true; rm -f \"$$state/daemon.pid\"; fi\n  next=1\n  if [ -f \"$$state/invocation_num\" ]; then next=$(( $(cat \"$$state/invocation_num\") + 1 )); fi\n  echo \"$$next\" > \"$$state/invocation_num\"\n  value=\"invocation-$$next\"\n  echo \"$$value\" > \"$$state/invocation\"\n  touch \"$$state/active\"\n  '${hook}' \"$$value\"\n  exit 0\nfi\nif [ \"$1\" = \"reset-failed\" ]; then exit 0; fi\nexit 0\n"
+    let path: str = host.path_join(case_base.clone(), "fake-systemctl".clone())
+    match qt_write_file(path.clone(), script, 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("systemctl: ${host_fs.HostFsError.message(err)}"),
+    }
+    path
+}
+
+fn qt_run_host(
+    installer_bin: str,
+    manual: str,
+    manual_sha: str,
+    managed: str,
+    managed_sha: str,
+    case_base: str,
+    systemctl: str,
+    port: u16,
+    start: bool,
+    convert: bool,
+    kill_parent: bool,
+) -> QtProc needs { std.sys.Process } {
+    let root: str = host.path_join(host.path_join(case_base.clone(), "install/var/lib".clone()), "zerodeck".clone())
+    let controller: str = host.path_join(host.path_join(case_base.clone(), "install/usr/local/lib".clone()), "zerodeck".clone())
+    let systemd_dir: str = host.path_join(host.path_join(case_base.clone(), "install/etc".clone()), "systemd/system".clone())
+    let config_dir: str = host.path_join(host.path_join(case_base.clone(), "install/etc".clone()), "zerodeck".clone())
+    let keep_dir: str = host.path_join(host.path_join(case_base.clone(), "install/etc".clone()), "atomic-update.conf.d".clone())
+    let data_dir: str = host.path_join(host.path_join(case_base.clone(), "install/home/deck".clone()), "homebrew".clone())
+    let args: Vec<str> = []
+    args.push("host".clone())
+    args.push("--package".clone()); args.push(manual.clone())
+    args.push("--sha256".clone()); args.push(manual_sha.clone())
+    args.push("--generation".clone()); args.push(managed.clone())
+    args.push("--generation-sha256".clone()); args.push(managed_sha.clone())
+    args.push("--root".clone()); args.push(root)
+    args.push("--controller-root".clone()); args.push(controller)
+    args.push("--systemd-dir".clone()); args.push(systemd_dir)
+    args.push("--config-dir".clone()); args.push(config_dir)
+    args.push("--keep-list-dir".clone()); args.push(keep_dir)
+    args.push("--data-dir".clone()); args.push(data_dir)
+    args.push("--ready-url".clone()); args.push("http://127.0.0.1:${port}".clone())
+    args.push("--systemctl".clone()); args.push(systemctl.clone())
+    if start { args.push("--start".clone()) }
+    if convert { args.push("--convert-existing-zerodeck".clone()) }
+    let envs: Vec<str> = [
+        "FAKE_SYSTEMCTL_KILL_PARENT_ON_START=${if kill_parent { "1".clone() } else { "0".clone() }}".clone(),
+        "ZERODECK_BIN_DIR=${host.path_join(case_base.clone(), "install/bin".clone())}".clone(),
+        "ZERODECK_ACTIVATION_TIMEOUT_SECS=5".clone(),
+    ]
+    qt_run(installer_bin, args, envs)
+}
+
+fn qt_daemon_identity(port: u16, expected_version: str, expected_build_id: str) -> bool needs { std.sys.Process } {
+    let token_proc = qt_run("curl".clone(), ["-fsS".clone(), "http://127.0.0.1:${port}/auth/token".clone()], Vec.new<str>())
+    if !qt_ok(token_proc.clone()) {
+        return false
+    }
+    let token: str = token_proc.stdout.trim().clone()
+    if token.len == 0u64 {
+        return false
+    }
+    let ready_proc = qt_run(
+        "curl".clone(),
+        ["-fsS".clone(), "-H".clone(), "X-Decky-Auth: ${token}".clone(), "http://127.0.0.1:${port}/readyz".clone()],
+        Vec.new<str>(),
+    )
+    if !qt_ok(ready_proc.clone()) {
+        return false
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(ready_proc.stdout)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let version: str = qt_json_get_str(doc.clone(), "version".clone())
+    let build: str = qt_json_get_str(doc.clone(), "build_id".clone())
+    let invocation: str = qt_json_get_str(doc.clone(), "invocation_id".clone())
+    let python_ready: bool = match doc.get_view("python_host_ready") {
+        .Some(std.json.Value.Bool { value }) => value,
+        _ => false,
+    }
+    version == expected_version && build == expected_build_id && python_ready && invocation.len > 0u64
+}
+
+fn qt_stop_service(systemctl: str) needs { std.sys.Process } {
+    let _ = qt_run(systemctl, ["stop".clone(), "zerodeck.service".clone()], Vec.new<str>())
+}
+
+fn qt_clone_managed(
+    base: str,
+    original_managed: str,
+    label: str,
+    version: str,
+    build_id: str,
+) -> (str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = host.path_join(base.clone(), "clone-managed-${label}".clone())
+    qt_extract(original_managed, dir.clone())
+    match qt_write_file(
+        host.path_join(dir.clone(), "release.json".clone()),
+        "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}\n".clone(),
+        0o644u32,
+    ) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("write release: ${host_fs.HostFsError.message(err)}"),
+    }
+    match qt_write_file(host.path_join(dir.clone(), "upgrade-fixture".clone()), label.clone(), 0o644u32) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("write marker: ${host_fs.HostFsError.message(err)}"),
+    }
+    let path: str = host.path_join(base.clone(), "zerodeck-v${version}-${label}-linux-x86_64.managed.tar.gz".clone())
+    qt_repack_dir(dir, path.clone())
+    (path.clone(), qt_sha256_file(path))
+}
+
+fn qt_clone_manual(
+    base: str,
+    original_manual: str,
+    label: str,
+    version: str,
+    build_id: str,
+) -> (str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = host.path_join(base.clone(), "clone-manual-${label}".clone())
+    qt_extract(original_manual, dir.clone())
+    let wrapper: str = qt_wrapper_dir(dir.clone())
+    match qt_write_file(
+        host.path_join(wrapper, "release.json".clone()),
+        "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}\n".clone(),
+        0o644u32,
+    ) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("write release: ${host_fs.HostFsError.message(err)}"),
+    }
+    let path: str = host.path_join(base.clone(), "zerodeck-v${version}-${label}-linux-x86_64.tar.gz".clone())
+    qt_repack_dir(dir, path.clone())
+    (path.clone(), qt_sha256_file(path))
+}
+
+test "qualification packaged lifecycle scenarios consume candidate archives" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+        trust_crypto.SodiumHost,
+    } {
+        let manual_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL")
+        let managed_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANAGED")
+        let .Some(manual_archive) = manual_opt else { return }
+        let .Some(managed_archive) = managed_opt else { return }
+        let .Some(expected_manual) = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL_SHA256") else {
+            std.test.fail_msg("set ZERODECK_LIFECYCLE_MANUAL_SHA256")
+            return
+        }
+        let .Some(expected_managed) = std.sys.Env.var("ZERODECK_LIFECYCLE_MANAGED_SHA256") else {
+            std.test.fail_msg("set ZERODECK_LIFECYCLE_MANAGED_SHA256")
+            return
+        }
+        let profile: str = match std.sys.Env.var("ZERODECK_LIFECYCLE_PROFILE") {
+            .Some(v) => if v.len > 0u64 { v } else { "full".clone() },
+            .None => "full".clone(),
+        }
+        let tag: str = match std.sys.Env.var("ZERODECK_LIFECYCLE_TAG") {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        if !host_fs.is_root() {
+            std.test.fail_msg("qualification harness requires root")
+            return
+        }
+        if qt_sha256_file(manual_archive.clone()) != expected_manual {
+            std.test.fail_msg("manual archive digest differs from signed evidence")
+            return
+        }
+        if qt_sha256_file(managed_archive.clone()) != expected_managed {
+            std.test.fail_msg("managed archive digest differs from signed evidence")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-qualification")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let manual_extract: str = host.path_join(base.clone(), "manual-extract".clone())
+        qt_extract(manual_archive.clone(), manual_extract.clone())
+        let wrapper: str = qt_wrapper_dir(manual_extract.clone())
+        let installer_bin: str = host.path_join(wrapper.clone(), "bin/zerodeck-install".clone())
+        let recover_bin: str = host.path_join(wrapper.clone(), "bin/zerodeck-recover".clone())
+        let controller_bin: str = host.path_join(wrapper.clone(), "bin/zerodeckctl".clone())
+        let managed_extract: str = host.path_join(base.clone(), "managed-extract".clone())
+        qt_extract(managed_archive.clone(), managed_extract.clone())
+        let (version, build_id) = qt_release_identity(managed_extract.clone())
+        let (manual_version, manual_build) = qt_release_identity(wrapper.clone())
+        if version != manual_version || build_id != manual_build || version.len == 0u64 || build_id.len == 0u64 {
+            std.test.fail_msg("manual/managed identities differ or are empty")
+            return
+        }
+        if tag.len > 0u64 && "v${version}" != tag {
+            std.test.fail_msg("archive version ${version} does not match tag ${tag}")
+            return
+        }
+        let scenarios: Vec<str> = []
+
+        // Scenario 1: install + confirm.
+        let install_case: str = host.path_join(base.clone(), "case-install".clone())
+        let port: u16 = qt_free_port()
+        let install_systemctl: str = qt_make_systemctl(install_case.clone(), host.path_join(host.path_join(install_case.clone(), "install/var/lib".clone()), "zerodeck".clone()), host.path_join(host.path_join(install_case.clone(), "install/home/deck".clone()), "homebrew".clone()), port, version.clone(), build_id.clone())
+        let install_run = qt_run_host(installer_bin.clone(), manual_archive.clone(), expected_manual.clone(), managed_archive.clone(), expected_managed.clone(), install_case.clone(), install_systemctl.clone(), port, true, false, false)
+        if !qt_ok(install_run.clone()) {
+            std.test.fail_msg("packaged install failed: ${install_run.stderr}")
+            return
+        }
+        let install_root: str = host.path_join(host.path_join(install_case.clone(), "install/var/lib".clone()), "zerodeck".clone())
+        let current_text: str = qt_file_text(host.path_join(install_root.clone(), "current".clone()))
+        if current_text.trim() != expected_managed {
+            std.test.fail_msg("current generation is not the managed archive digest")
+            return
+        }
+        let state_doc: std.json.Value = qt_parse_json_file(host.path_join(install_root.clone(), "state/update.json".clone()))
+        let confirmed_gen: str = match state_doc.get_view("confirmed") {
+            .Some(c) => qt_json_get_str(c.clone(), "generation".clone()),
+            .None => "".clone(),
+        }
+        if confirmed_gen != expected_managed {
+            std.test.fail_msg("confirmed generation differs from managed archive digest")
+            return
+        }
+        if !qt_daemon_identity(port, version.clone(), build_id.clone()) {
+            std.test.fail_msg("packaged daemon readiness identity check failed")
+            return
+        }
+        let install_log: str = qt_file_text(host.path_join(install_case.clone(), "systemctl.log".clone()))
+        for expected_call in ["daemon-reload".clone(), "enable".clone(), "start".clone()] {
+            if !install_log.contains(expected_call) {
+                std.test.fail_msg("systemctl log is missing ${expected_call}")
+                return
+            }
+        }
+        scenarios.push("install".clone())
+        scenarios.push("confirm".clone())
+        qt_stop_service(install_systemctl.clone())
+
+        // Scenario 2: negative identity (forged release.json cannot match the packaged daemon).
+        let (neg_manual, neg_manual_sha) = qt_clone_manual(base.clone(), manual_archive.clone(), "wrong".clone(), "0.0.1-test".clone(), "wrong-build".clone())
+        let (neg_managed, neg_managed_sha) = qt_clone_managed(base.clone(), managed_archive.clone(), "wrong".clone(), "0.0.1-test".clone(), "wrong-build".clone())
+        let neg_case: str = host.path_join(base.clone(), "case-negative".clone())
+        let neg_port: u16 = qt_free_port()
+        let neg_systemctl: str = qt_make_systemctl(neg_case.clone(), host.path_join(host.path_join(neg_case.clone(), "install/var/lib".clone()), "zerodeck".clone()), host.path_join(host.path_join(neg_case.clone(), "install/home/deck".clone()), "homebrew".clone()), neg_port, version.clone(), build_id.clone())
+        let neg_run = qt_run_host(installer_bin.clone(), neg_manual, neg_manual_sha, neg_managed, neg_managed_sha, neg_case.clone(), neg_systemctl.clone(), neg_port, true, false, false)
+        if qt_ok(neg_run) {
+            std.test.fail_msg("packaged installer accepted a forged readiness identity")
+            return
+        }
+        let neg_root: str = host.path_join(host.path_join(neg_case.clone(), "install/var/lib".clone()), "zerodeck".clone())
+        if qt_exists(host.path_join(neg_root.clone(), "current".clone())) {
+            std.test.fail_msg("negative-identity left current switched")
+            return
+        }
+        scenarios.push("negative-identity".clone())
+        qt_stop_service(neg_systemctl.clone())
+
+        // Scenario 3: baseline, upgrade and rollback with packaged bytes on both sides.
+        let up_case: str = host.path_join(base.clone(), "case-upgrade".clone())
+        let up_port: u16 = qt_free_port()
+        let up_systemctl: str = qt_make_systemctl(up_case.clone(), host.path_join(host.path_join(up_case.clone(), "install/var/lib".clone()), "zerodeck".clone()), host.path_join(host.path_join(up_case.clone(), "install/home/deck".clone()), "homebrew".clone()), up_port, version.clone(), build_id.clone())
+        let up_run = qt_run_host(installer_bin.clone(), manual_archive.clone(), expected_manual.clone(), managed_archive.clone(), expected_managed.clone(), up_case.clone(), up_systemctl.clone(), up_port, true, false, false)
+        if !qt_ok(up_run.clone()) {
+            std.test.fail_msg("baseline install failed: ${up_run.stderr}")
+            return
+        }
+        scenarios.push("baseline".clone())
+        qt_stop_service(up_systemctl.clone())
+        let (up_manual, up_manual_sha) = qt_clone_manual(base.clone(), manual_archive.clone(), "b".clone(), version.clone(), build_id.clone())
+        let (up_managed, up_managed_sha) = qt_clone_managed(base.clone(), managed_archive.clone(), "b".clone(), version.clone(), build_id.clone())
+        let upgrade_run = qt_run_host(installer_bin.clone(), up_manual, up_manual_sha, up_managed, up_managed_sha.clone(), up_case.clone(), up_systemctl.clone(), up_port, true, true, false)
+        if !qt_ok(upgrade_run.clone()) {
+            std.test.fail_msg("upgrade failed: ${upgrade_run.stderr}")
+            return
+        }
+        scenarios.push("upgrade".clone())
+        qt_stop_service(up_systemctl.clone())
+        let up_root: str = host.path_join(host.path_join(up_case.clone(), "install/var/lib".clone()), "zerodeck".clone())
+        let up_controller: str = host.path_join(host.path_join(up_case.clone(), "install/usr/local/lib".clone()), "zerodeck/bin/zerodeckctl".clone())
+        let rollback_envs: Vec<str> = [
+            "ZERODECK_SYSTEMCTL=${up_systemctl}".clone(),
+            "ZERODECK_READY_URL=http://127.0.0.1:${up_port}".clone(),
+        ]
+        let rollback_proc = qt_run(controller_bin.clone(), ["--root".clone(), up_root.clone(), "rollback".clone()], rollback_envs)
+        if !qt_ok(rollback_proc.clone()) {
+            std.test.fail_msg("rollback failed: ${rollback_proc.stderr}")
+            return
+        }
+        let rolled_current: str = qt_file_text(host.path_join(up_root.clone(), "current".clone()))
+        if rolled_current.trim() != expected_managed {
+            std.test.fail_msg("rollback did not restore the baseline generation")
+            return
+        }
+        let rolled_state: std.json.Value = qt_parse_json_file(host.path_join(up_root.clone(), "state/update.json".clone()))
+        let rolled_confirmed: str = match rolled_state.get_view("confirmed") {
+            .Some(c) => qt_json_get_str(c.clone(), "generation".clone()),
+            .None => "".clone(),
+        }
+        if rolled_confirmed != expected_managed {
+            std.test.fail_msg("rollback left confirmed generation at ${rolled_confirmed}")
+            return
+        }
+        scenarios.push("rollback".clone())
+        qt_stop_service(up_systemctl.clone())
+        let _ = up_controller
+
+        // Scenario 4: interrupted host transaction recovered by the packaged recover binary.
+        let rec_case: str = host.path_join(base.clone(), "case-recovery".clone())
+        let rec_port: u16 = qt_free_port()
+        let rec_systemctl: str = qt_make_systemctl(rec_case.clone(), host.path_join(host.path_join(rec_case.clone(), "install/var/lib".clone()), "zerodeck".clone()), host.path_join(host.path_join(rec_case.clone(), "install/home/deck".clone()), "homebrew".clone()), rec_port, version.clone(), build_id.clone())
+        let rec_run = qt_run_host(installer_bin.clone(), manual_archive.clone(), expected_manual.clone(), managed_archive.clone(), expected_managed.clone(), rec_case.clone(), rec_systemctl.clone(), rec_port, true, false, true)
+        if qt_ok(rec_run) {
+            std.test.fail_msg("interrupted host install unexpectedly succeeded")
+            return
+        }
+        let rec_root: str = host.path_join(host.path_join(rec_case.clone(), "install/var/lib".clone()), "zerodeck".clone())
+        let journal_path: str = host.path_join(host.path_join(rec_root.clone(), "state".clone()), "recovery-journal.json".clone())
+        if !qt_exists(journal_path.clone()) {
+            std.test.fail_msg("interrupted transaction left no recovery journal")
+            return
+        }
+        let recover_proc = qt_run(recover_bin, ["--root".clone(), rec_root.clone()], Vec.new<str>())
+        if !qt_ok(recover_proc.clone()) {
+            std.test.fail_msg("packaged recovery failed: ${recover_proc.stderr}")
+            return
+        }
+        if qt_exists(host.path_join(rec_root.clone(), "current".clone())) {
+            std.test.fail_msg("recovery left current set")
+            return
+        }
+        if qt_exists(host.path_join(rec_root.clone(), "state/update.json".clone())) {
+            std.test.fail_msg("recovery left a confirmed state")
+            return
+        }
+        if qt_exists(journal_path) {
+            std.test.fail_msg("recovery left the journal behind")
+            return
+        }
+        scenarios.push("recovery".clone())
+
+        // Filter scenarios by profile: PR runs install/confirm/recovery/negative-identity.
+        let selected: Vec<str> = []
+        for requirement in scenarios {
+            if profile == "full" || requirement != "baseline".clone() && requirement != "upgrade".clone() && requirement != "rollback".clone() {
+                selected.push(requirement.clone())
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("suite")
+        w.str("lifecycle-v2")
+        w.key("profile")
+        w.str(profile.clone())
+        w.key("scenarios")
+        w.begin_array()
+        for scenario in selected.clone() {
+            w.str(scenario)
+        }
+        w.end_array()
+        w.end_object()
+        let result_text: str = "${w.finish()}\n"
+        let result_dir: str = match std.sys.Env.var("ZERODECK_LIFECYCLE_RESULT_DIR") {
+            .Some(v) => v,
+            .None => "dist".clone(),
+        }
+        match host_fs.create_dir_mode(result_dir.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        let result_path: str = host.path_join(result_dir, "lifecycle-result.json".clone())
+        match qt_write_file(result_path.clone(), result_text, 0o644u32) {
+            .Ok(()) => {}
+            .Err(err) => std.test.fail_msg("cannot write ${result_path}: ${host_fs.HostFsError.message(err)}"),
+        }
+        assert selected.len() > 0u64
+    }
+}

@@ -160,6 +160,84 @@ priv fn FetchStreamQueue.release(move q: FetchStreamQueue) needs { gateway_fetch
     )
 }
 
+/// One validated `/fetch` request waiting for its non-blocking upstream open to be scheduled.
+priv struct PendingFetchRequest {
+    priv conn_id: http.ConnId,
+    priv params: gateway_fetch.PendingOpenParams,
+    priv allow_cors: bool,
+    priv mode: http.BodyMode,
+}
+
+priv struct PendingFetchState {
+    priv items: Vec<PendingFetchRequest>,
+}
+
+/// Shareable hand-off queue from `GatewayDaemonStreamAppLive.handle` to `GatewayServer.step`.
+priv struct PendingFetchQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<PendingFetchState>>,
+}
+
+priv fn PendingFetchQueue.new() -> PendingFetchQueue {
+    PendingFetchQueue {
+        inner: std.sync.Shared.new<std.sync.Mutex<PendingFetchState>>(
+            std.sync.Mutex.new<PendingFetchState>(PendingFetchState {
+                items: Vec.new<PendingFetchRequest>(),
+            }),
+        ),
+    }
+}
+
+priv fn mutex_push_pending(m: std.sync.Mutex<PendingFetchState>, mut slot: Option<PendingFetchRequest>) {
+    std.sync.Mutex.with<PendingFetchState, ()>(m, |mut st: PendingFetchState| {
+        let taken = std.mem.replace<Option<PendingFetchRequest>>(mut slot, .None)
+        if move taken is .Some(entry) {
+            st.items.push(move entry)
+        }
+    })
+}
+
+priv fn PendingFetchQueue.push(q: PendingFetchQueue, move item: PendingFetchRequest) {
+    let slot: Option<PendingFetchRequest> = .Some(move item)
+    std.sync.Shared.with<std.sync.Mutex<PendingFetchState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<PendingFetchState>| {
+            mutex_push_pending(m, mut slot)
+        },
+    )
+}
+
+priv fn PendingFetchQueue.take_all(q: PendingFetchQueue) -> Vec<PendingFetchRequest> {
+    std.sync.Shared.with<std.sync.Mutex<PendingFetchState>, Vec<PendingFetchRequest>>(
+        q.inner,
+        |m: std.sync.Mutex<PendingFetchState>| -> Vec<PendingFetchRequest> {
+            std.sync.Mutex.with<PendingFetchState, Vec<PendingFetchRequest>>(
+                m,
+                |mut st: PendingFetchState| -> Vec<PendingFetchRequest> {
+                    std.mem.replace<Vec<PendingFetchRequest>>(mut st.items, Vec.new<PendingFetchRequest>())
+                },
+            )
+        },
+    )
+}
+
+priv fn PendingFetchQueue.release(move q: PendingFetchQueue) {
+    let PendingFetchQueue { inner } = move q
+    std.sync.Shared.release_with<std.sync.Mutex<PendingFetchState>>(
+        move inner,
+        |move m: std.sync.Mutex<PendingFetchState>| {
+            let _st = std.sync.Mutex.into_inner<PendingFetchState>(move m)
+        },
+    )
+}
+
+/// Active non-blocking upstream open owned by `GatewayServer`.
+priv linear struct ActiveFetchOpen {
+    priv conn_id: http.ConnId,
+    priv open: gateway_fetch.UpstreamOpen,
+    priv allow_cors: bool,
+    priv mode: http.BodyMode,
+}
+
 priv fn fetch_loopback_config(cfg: GatewayConfig) -> gateway_fetch.FetchConfig {
     match cfg.fetch_config {
         .Some(c) => c.clone(),
@@ -343,9 +421,33 @@ pub fn handle_fetch_request(cfg: GatewayConfig, mut req: http.Request) -> http.R
     resp
 }
 
+priv fn write_fetch_error_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    msg: str,
+    date: [u8],
+    allow_cors: bool,
+    mode: http.BodyMode,
+) {
+    let out = std.bytes.Bytes.new()
+    let rw = http.begin_response(mut out, status, date)
+    let _ = http.push_header(mut out, rw, "Content-Type", "text/plain; charset=utf-8")
+    let _ = http.push_header(mut out, rw, "Connection", "close")
+    if allow_cors {
+        let _ = http.push_header(mut out, rw, "Access-Control-Allow-Origin", STEAM_ORIGIN)
+        let _ = http.push_header(mut out, rw, "Access-Control-Allow-Credentials", "true")
+        let _ = http.push_header(mut out, rw, "Vary", "Origin")
+    }
+    let body = http.begin_body_sized(mut out, move rw, msg.len())
+    out.push_str(msg)
+    http.end_response(mut out, move body)
+    let _ = mode
+    tx.push_bytes(out.view_of())
+}
+
 priv fn handle_fetch_stream(
     cfg: GatewayConfig,
-    fetch_queue: FetchStreamQueue,
+    pending_queue: PendingFetchQueue,
     conn_id: http.ConnId,
     mut req: http.Request,
     date: [u8],
@@ -364,47 +466,60 @@ priv fn handle_fetch_stream(
         http.write_response(mut tx, move preflight, date, close, mode)
         return .Respond
     }
-    let fetch_cfg = fetch_loopback_config(cfg)
-    let upstream = match open_fetch_upstream(cfg, fetch_cfg, req) {
-        .Ok(u) => move u,
-        .Err(resp) => {
-            http.write_response(mut tx, move resp, date, close, mode)
-            return .Respond
-        }
-    }
-    let status = upstream.status
-    let upstream_headers = gateway_fetch.response_header_tuples(upstream.headers.clone())
-    let has_body = upstream.has_body() && !(req.method() is .Head)
-    if !has_body {
-        upstream.close()
-        let content_type = "application/octet-stream"
-        let out_headers = Vec.new<(str, str)>()
-        for pair in upstream_headers {
-            if pair.0 == "content-type" {
-                content_type = pair.1.clone()
-            } else {
-                out_headers.push((pair.0.clone(), pair.1.clone()))
-            }
-        }
-        let resp = http.Response.empty(status)
-        if status != 204u16 && status != 304u16 {
-            resp = resp.with_content_type(content_type)
-        }
-        for pair in out_headers {
-            resp = resp.with_added_header(pair.0, pair.1)
-        }
+    let fetch_cfg = fetch_loopback_config(cfg.clone())
+    let fetch_url_opt = gateway_fetch.extract_fetch_url(req.query())
+    let .Some(fetch_url_raw) = fetch_url_opt else {
+        let resp = http.Response.text(400u16, "missing fetch_url query parameter")
         req.apply_cors(mut resp, cors)
-        http.write_response(mut tx, move resp, date, true, mode)
+        http.write_response(mut tx, move resp, date, close, mode)
         return .Respond
     }
+    let fetch_url = fetch_url_raw.trim().clone()
+    if fetch_url.len() == 0u64 {
+        let resp = http.Response.text(400u16, "missing fetch_url query parameter")
+        req.apply_cors(mut resp, cors)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
+    let .Some(policy_method) = gateway_fetch.to_policy_method(req.method()) else {
+        let resp = http.Response.text(400u16, "unsupported HTTP method")
+        req.apply_cors(mut resp, cors)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
+    let body_bytes_view = req.body_bytes()
+    if body_bytes_view.len() > fetch_cfg.max_request_body_bytes {
+        let resp = http.Response.text(413u16, "request body too large")
+        req.apply_cors(mut resp, cors)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
+    let req_headers = gateway_fetch.parse_request_headers(req.rx.view_of(), req.head)
+    let body_buf = std.bytes.Bytes.with_capacity(body_bytes_view.len())
+    body_buf.push_bytes(body_bytes_view)
+    let body = body_buf.into_vec()
     let allow_cors = is_steam_cors_origin(req)
-    write_fetch_stream_head(mut tx, status, upstream_headers, date, allow_cors)
-    fetch_queue.push(ActiveFetchStream { id: conn_id, upstream: move upstream })
+    let idle_timeout_ms = fetch_cfg.idle_timeout_ms
+    pending_queue.push(PendingFetchRequest {
+        conn_id,
+        params: gateway_fetch.PendingOpenParams {
+            cfg: fetch_cfg,
+            method: policy_method,
+            raw_url: fetch_url,
+            headers: req_headers,
+            body,
+        },
+        allow_cors,
+        mode,
+    })
+    // Reserve the standard response prefix; the final status line, headers and body are pushed as
+    // raw SSE stream bytes once the non-blocking upstream open completes.
+    tx.push_str("HTTP/1.1 ")
     http.StreamAction.StartSse {
         config: http.SseConfig {
             max_queue_bytes: FETCH_STREAM_MAX_QUEUE_BYTES,
             heartbeat_ms: 0u64,
-            write_timeout_ms: fetch_cfg.idle_timeout_ms,
+            write_timeout_ms: idle_timeout_ms,
         },
     }
 }
@@ -445,6 +560,7 @@ priv fn handle_daemon_stream_request_live(
     cfg: GatewayConfig,
     queue: WsDetachQueue,
     fetch_queue: FetchStreamQueue,
+    pending_queue: PendingFetchQueue,
     conn_id: http.ConnId,
     mut req: http.Request,
     date: [u8],
@@ -461,7 +577,7 @@ priv fn handle_daemon_stream_request_live(
         return .UpgradeDetach
     }
     if is_fetch_route_id(req.route_id) {
-        return handle_fetch_stream(cfg, fetch_queue, conn_id, mut req, date, close, mode, mut tx)
+        return handle_fetch_stream(cfg, pending_queue, conn_id, mut req, date, close, mode, mut tx)
     }
     let resp = handle_http_request_with_assets(cfg, mut req)
     http.write_response(mut tx, move resp, date, close, mode)
@@ -499,6 +615,7 @@ priv layer GatewayDaemonStreamAppLive(
     cfg: GatewayConfig,
     queue: WsDetachQueue,
     fetch_queue: FetchStreamQueue,
+    pending_queue: PendingFetchQueue,
 ): http.StreamApp needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
@@ -515,7 +632,7 @@ priv layer GatewayDaemonStreamAppLive(
         close: bool,
         mut tx: std.bytes.Bytes,
     ) -> http.StreamAction {
-        handle_daemon_stream_request_live(cfg, queue, fetch_queue, id, mut req, date, close, mut tx)
+        handle_daemon_stream_request_live(cfg, queue, fetch_queue, pending_queue, id, mut req, date, close, mut tx)
     }
 
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
@@ -536,6 +653,8 @@ pub linear struct GatewayServer {
     priv gw_cfg: GatewayConfig,
     priv queue: WsDetachQueue,
     priv fetch_queue: FetchStreamQueue,
+    priv pending_queue: PendingFetchQueue,
+    priv pending_fetches: Vec<ActiveFetchOpen>,
     priv fetch_streams: Vec<ActiveFetchStream>,
     priv finishing_fetches: Vec<http.ConnId>,
     priv drain_ms: u64,
@@ -556,12 +675,14 @@ pub fn GatewayServer.open(
         .None => fail std.sys.io(std.sys.IoKind.Invalid, srv_cfg.host),
     }
     let fetch_queue = FetchStreamQueue.new()
+    let pending_queue = PendingFetchQueue.new()
     let router = try {
-        provide { GatewayDaemonStreamAppLive(gw_cfg, queue, fetch_queue) } {
+        provide { GatewayDaemonStreamAppLive(gw_cfg, queue, fetch_queue, pending_queue) } {
             http.compile_stream_app()?
         }
     } catch {
         err => {
+            pending_queue.release()
             fetch_queue.release()
             fail err
         }
@@ -569,6 +690,7 @@ pub fn GatewayServer.open(
     let listener = match (try http.listen_on(bind_ip, srv_cfg.port)) {
         .Ok(l) => move l,
         .Err(err) => {
+            pending_queue.release()
             fetch_queue.release()
             fail err
         }
@@ -577,6 +699,7 @@ pub fn GatewayServer.open(
         std.sys.Net.local_port(listener)?
     } catch {
         err => {
+            pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
             fail err
@@ -586,6 +709,7 @@ pub fn GatewayServer.open(
         std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
     } catch {
         err => {
+            pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
             fail err
@@ -611,6 +735,8 @@ pub fn GatewayServer.open(
             gw_cfg: gw_cfg.clone(),
             queue: queue.share(),
             fetch_queue,
+            pending_queue,
+            pending_fetches: Vec.new_linear<ActiveFetchOpen>(),
             fetch_streams: Vec.new_linear<ActiveFetchStream>(),
             finishing_fetches: Vec.new<http.ConnId>(),
             drain_ms: srv_cfg.drain_ms,
@@ -625,6 +751,7 @@ pub fn GatewayServer.open(
             } catch {
                 std.sys.IoError { .. } => ()
             }
+            pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
             fail err
@@ -654,6 +781,134 @@ pub fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { st
     }
     let now_ms = std.sys.Clock.now() / 1_000_000u64
     s.reactor.begin_drain_sockets(s.transport, now_ms, drain_ms)
+}
+
+priv fn push_raw_finish(
+    mut s: GatewayServer,
+    conn_id: http.ConnId,
+    bytes: [u8],
+    now_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if bytes.len() == 0u64 {
+        let _ = s.reactor.close_stream_sockets(s.transport, conn_id)
+        return false
+    }
+    match s.reactor.push_sse_raw_sockets(s.transport, conn_id, bytes, now_ms) {
+        .Sent => {
+            let _ = s.reactor.close_stream_sockets(s.transport, conn_id)
+            false
+        }
+        .Queued => {
+            s.finishing_fetches.push(conn_id)
+            true
+        }
+        .Overflow | .Stale | .Closed => false,
+    }
+}
+
+priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs {
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let incoming = s.pending_queue.take_all()
+    for item in move incoming {
+        let PendingFetchRequest { conn_id, params, allow_cors, mode } = move item
+        let started = params.start()
+        match started {
+            .Ok(open) => {
+                s.pending_fetches.push_linear(ActiveFetchOpen { conn_id, open, allow_cors, mode })
+            }
+            .Err(err) => {
+                let st = gateway_fetch.fetch_error_status(err.clone())
+                let msg = gateway_fetch.fetch_error_message(err)
+                let out = std.bytes.Bytes.new()
+                write_fetch_error_response(mut out, st, msg, s.date_buf, allow_cors, mode)
+                let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+            }
+        }
+    }
+
+    let old = std.mem.replace<Vec<ActiveFetchOpen>>(mut s.pending_fetches, Vec.new_linear<ActiveFetchOpen>())
+    let kept = Vec.new_linear<ActiveFetchOpen>()
+    for entry in move old {
+        let ActiveFetchOpen { conn_id, open, allow_cors, mode } = move entry
+        let step = open.step(now_ns)
+        match step {
+            .Pending => {
+                kept.push_linear(ActiveFetchOpen { conn_id, open, allow_cors, mode })
+            }
+            .Failed => {
+                let err = match open.finish() {
+                    .Ok(stream) => {
+                        stream.close()
+                        gateway_fetch.FetchError.Upstream { detail: "failed open produced stream".clone() }
+                    }
+                    .Err(e) => e,
+                }
+                let st = gateway_fetch.fetch_error_status(err.clone())
+                let msg = gateway_fetch.fetch_error_message(err)
+                let out = std.bytes.Bytes.new()
+                write_fetch_error_response(mut out, st, msg, s.date_buf, allow_cors, mode)
+                let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+            }
+            .Ready => {
+                let upstream_res = open.finish()
+                match upstream_res {
+                    .Err(err) => {
+                        let st = gateway_fetch.fetch_error_status(err.clone())
+                        let msg = gateway_fetch.fetch_error_message(err)
+                        let out = std.bytes.Bytes.new()
+                        write_fetch_error_response(mut out, st, msg, s.date_buf, allow_cors, mode)
+                        let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+                    }
+                    .Ok(upstream) => {
+                        let status = upstream.status
+                        let upstream_headers = gateway_fetch.response_header_tuples(upstream.headers.clone())
+                        let has_body = upstream.has_body() && !(mode is .HeadOnly)
+                        if !has_body {
+                            upstream.close()
+                            let content_type = "application/octet-stream"
+                            let out_headers = Vec.new<(str, str)>()
+                            for pair in upstream_headers {
+                                if pair.0 == "content-type" {
+                                    content_type = pair.1.clone()
+                                } else {
+                                    out_headers.push((pair.0.clone(), pair.1.clone()))
+                                }
+                            }
+                            let resp = http.Response.empty(status)
+                            if status != 204u16 && status != 304u16 {
+                                resp = resp.with_content_type(content_type)
+                            }
+                            for pair in out_headers {
+                                resp = resp.with_added_header(pair.0, pair.1)
+                            }
+                            let out = std.bytes.Bytes.new()
+                            http.write_response(mut out, move resp, s.date_buf, true, mode)
+                            let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+                        } else {
+                            let head = std.bytes.Bytes.new()
+                            write_fetch_stream_head(mut head, status, upstream_headers, s.date_buf, allow_cors)
+                            match s.reactor.push_sse_raw_sockets(s.transport, conn_id, head.view_of()[9u64..head.len()], now_ms) {
+                                .Sent | .Queued => {
+                                    s.fetch_streams.push_linear(ActiveFetchStream { id: conn_id, upstream: move upstream })
+                                }
+                                .Overflow | .Stale | .Closed => {
+                                    upstream.close()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for entry in move kept {
+        s.pending_fetches.push_linear(move entry)
+    }
 }
 
 priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -754,10 +1009,12 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
 pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let now_ns = std.sys.Clock.now()
     let now_ms = now_ns / 1_000_000u64
-    let sec = now_ms / 1_000u64
+    let wall_ns = std.time.wall_ns()
+    let wall_sec_i = if wall_ns > 0i64 { wall_ns / 1_000_000_000i64 } else { 0i64 }
+    let sec = wall_sec_i.to_u64()
     if sec != s.date_sec {
         s.date_sec = sec
-        s.date_buf = http.date_header(std.time.Timestamp { ns: sec.to_i64() * 1_000_000_000i64 })
+        s.date_buf = http.date_header(std.time.Timestamp { ns: wall_sec_i * 1_000_000_000i64 })
     }
     let now = http.Now { ms: now_ms, date: s.date_buf }
     let sig: Option<std.sys.Signal> = match (try std.sys.Signals.try_recv(s.signals)) {
@@ -767,14 +1024,18 @@ pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoade
     if sig is .Some(_) && !s.reactor.is_draining() {
         s.reactor.begin_drain_sockets(s.transport, now_ms, s.drain_ms)
     }
-    let has_active_fetch = s.fetch_streams.len_linear() > 0u64 || s.finishing_fetches.len() > 0u64
+    let has_active_fetch = s.fetch_streams.len_linear() > 0u64
+        || s.finishing_fetches.len() > 0u64
+        || s.pending_fetches.len_linear() > 0u64
     let wait_ms = if has_active_fetch { 1u64 } else { s.tick_ms }
     s.reactor.wait_capped(now_ms, wait_ms)?
-    provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue) } {
+    provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue, s.pending_queue) } {
         http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
     }
     let after_ns = std.sys.Clock.now()
-    pump_fetch_streams(mut s, after_ns, after_ns / 1_000_000u64)
+    let after_ms = after_ns / 1_000_000u64
+    pump_pending_fetches(mut s, after_ns, after_ms)
+    pump_fetch_streams(mut s, after_ns, after_ms)
     if s.reactor.is_draining() {
         return !s.reactor.is_drained()
     }
@@ -782,7 +1043,7 @@ pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoade
 }
 
 /// Releases the signal watcher, active `/fetch` streams, reactor, listener socket, and queues.
-pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let GatewayServer {
         listener,
         bound_port: _,
@@ -793,6 +1054,8 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.FetchTls
         gw_cfg: _,
         queue,
         fetch_queue,
+        pending_queue,
+        pending_fetches,
         fetch_streams,
         finishing_fetches: _,
         drain_ms: _,
@@ -800,10 +1063,15 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.FetchTls
         date_sec: _,
         date_buf: _,
     } = move s
+    for entry in move pending_fetches {
+        let ActiveFetchOpen { conn_id: _, open, allow_cors: _, mode: _ } = move entry
+        open.close()
+    }
     for entry in move fetch_streams {
         let ActiveFetchStream { id: _, upstream } = move entry
         upstream.close()
     }
+    pending_queue.release()
     fetch_queue.release()
     reactor.close_sockets(transport)
     try {

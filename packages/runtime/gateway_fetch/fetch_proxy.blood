@@ -161,7 +161,11 @@ priv fn write_client_all(
     data: [u8],
     timeout_ms: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let dl = if timeout_ms == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ms * 1_000_000u64 }
+    let dl = if timeout_ms == 0u64 { 0u64 } else {
+        let delta = if timeout_ms > u64.MAX / 1_000_000u64 { u64.MAX } else { timeout_ms * 1_000_000u64 }
+        let now0 = std.sys.Clock.now()
+        if delta >= u64.MAX || now0 > u64.MAX - delta { u64.MAX } else { now0 + delta }
+    }
     let off: u64 = 0u64
     let raw_fd = fd.borrow().raw_fd()
     let tok = std.sys.Token { raw: CLIENT_POLL_TOKEN }
@@ -211,7 +215,11 @@ priv fn read_client_some(
     max_bytes: u64,
     timeout_ms: u64,
 ) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let dl = if timeout_ms == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ms * 1_000_000u64 }
+    let dl = if timeout_ms == 0u64 { 0u64 } else {
+        let delta = if timeout_ms > u64.MAX / 1_000_000u64 { u64.MAX } else { timeout_ms * 1_000_000u64 }
+        let now0 = std.sys.Clock.now()
+        if delta >= u64.MAX || now0 > u64.MAX - delta { u64.MAX } else { now0 + delta }
+    }
     let raw_fd = fd.borrow().raw_fd()
     let tok = std.sys.Token { raw: CLIENT_POLL_TOKEN }
     loop {

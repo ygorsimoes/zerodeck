@@ -24,6 +24,36 @@ pub layer DisabledFetchTls: tls_native.TlsClient needs { std.sys.Net } {
         }
     }
 
+    fn connect_fd_start(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        alpn: [str],
+        ca_file: str,
+    ) -> tls_native.TlsStream fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.connect_fd_start(move fd, server_name, verify_host, alpn, ca_file)?
+        }
+    }
+
+    fn handshake_step(s: tls_native.TlsStream) -> tls_native.TlsHandshakeStep fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.handshake_step(s)?
+        }
+    }
+
+    fn read_step(s: tls_native.TlsStream, max_bytes: u64) -> tls_native.TlsReadStep fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.read_step(s, max_bytes)?
+        }
+    }
+
+    fn write_step(s: tls_native.TlsStream, data: [u8]) -> tls_native.TlsWriteStep fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.write_step(s, data)?
+        }
+    }
+
     fn write(s: tls_native.TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { tls_native.TlsError } {
         provide { tls_native.DisabledTls } {
             tls_native.TlsClient.write(s, data, timeout_ms)?

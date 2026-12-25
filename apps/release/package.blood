@@ -18,6 +18,7 @@ Package {
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
         Dep { name: "network_policy", caps: [] }
+        Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
         Dep { name: "trust_crypto", caps: [] }
     ]
 }

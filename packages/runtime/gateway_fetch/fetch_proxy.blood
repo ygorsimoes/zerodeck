@@ -354,7 +354,7 @@ pub fn handle_fetch_fd(
     move client_fd: std.os.Fd,
     cfg: FetchConfig,
     date: [u8],
-) -> FetchOutcome needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> FetchOutcome needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let _ = try std.sys.Net.set_nonblocking(client_fd, true)
     let .Ok(poller) = (try std.sys.Poll.open()) else {
         std.sys.Net.close_quiet(move client_fd)
@@ -570,7 +570,7 @@ pub fn serve_fetch_once(
     listener: std.os.Fd,
     cfg: FetchConfig,
     date: [u8],
-) -> FetchOutcome needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) -> FetchOutcome needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let client_fd = std.sys.Net.accept(listener)?
     handle_fetch_fd(move client_fd, cfg, date)
 }

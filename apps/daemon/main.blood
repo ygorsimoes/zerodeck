@@ -328,6 +328,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
+    tls_native.TlsClient,
 } {
     run_daemon_with_ready(cfg, -1i32)
 }
@@ -347,6 +348,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
+    tls_native.TlsClient,
 } {
     let ready_raw = ready_raw_in
     defer {
@@ -569,7 +571,7 @@ pub fn main() needs {
         std.sys.Process.exit(code.to_u8())
         return
     }
-    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost } {
+    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, tls_native.TlsHost, tls_native.NativeTls } {
         run_daemon(cfg)
     }
     if exit_code != 0i32 {

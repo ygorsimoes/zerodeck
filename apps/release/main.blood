@@ -204,6 +204,7 @@ priv fn main_run() needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    tls_native.TlsClient,
 } {
     let raw = std.os.args()
     let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
@@ -618,5 +619,7 @@ pub fn main() needs {
     std.sys.Poll,
     std.sys.Clock,
 } {
-    main_run()
+    provide { tls_native.TlsHost, tls_native.NativeTls } {
+        main_run()
+    }
 }

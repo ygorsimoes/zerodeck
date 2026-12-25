@@ -13,6 +13,7 @@ Package {
         Dep { name: "processes", caps: [], allow_ffi: true }
         Dep { name: "replay", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
+        Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
         Dep { name: "ws_session", caps: [] }
     ]
 }

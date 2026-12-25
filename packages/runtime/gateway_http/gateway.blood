@@ -575,7 +575,7 @@ pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request
 pub fn handle_http_request_full(
     cfg: GatewayConfig,
     mut req: http.Request,
-) -> http.Response needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> http.Response needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if is_fetch_route_id(req.route_id) {
         return handle_fetch_request(cfg, mut req)
     }
@@ -583,7 +583,7 @@ pub fn handle_http_request_full(
 }
 
 /// `http.App` layer over the full 18-route daemon surface (used by route tests).
-pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }

@@ -1,0 +1,487 @@
+/// Narrow native OpenSSL 3 client TLS boundary over caller-owned OS sockets.
+///
+/// Ownership decision: `std.sys.Net` already exposes `connect(SocketAddr, timeout) -> Fd`,
+/// `native_fd(fd) -> Option<NativeSocketFd>`, and `borrow().raw_fd() -> i32`. We therefore open
+/// and pin TCP connections in Blood via `std.sys.Net.connect` and hand the verified host socket
+/// descriptor to `tls_native.c`, which wraps it with `BIO_NOCLOSE` + `MSG_NOSIGNAL`. Blood keeps
+/// exclusive ownership of `std.os.Fd` and closes it via `std.sys.Net.close_quiet` after `SSL_free`.
+///
+/// Security invariants:
+/// - TLS 1.2 minimum, mandatory `SSL_VERIFY_PEER`, strict hostname/IP verification.
+/// - SNI is sent for DNS hostnames and omitted for IP literals (RFC 6066 §3).
+/// - No option to skip certificate or hostname verification exists anywhere in this package.
+/// - No hidden DNS resolution in C: `TlsStream.connect` dials IP literals only; domain callers
+///   resolve and pin via `network_policy` and call `TlsStream.connect_fd`.
+namespace tls_native
+
+priv const ZC_TLS_OK: i32 = 0i32
+priv const ZC_TLS_EOF: i32 = 1i32
+priv const ZC_TLS_ERR_INVALID: i32 = 2i32
+priv const ZC_TLS_ERR_CONNECT: i32 = 3i32
+priv const ZC_TLS_ERR_VERIFY: i32 = 4i32
+priv const ZC_TLS_ERR_HANDSHAKE: i32 = 5i32
+priv const ZC_TLS_ERR_TIMEOUT: i32 = 6i32
+priv const ZC_TLS_ERR_IO: i32 = 7i32
+priv const ZC_TLS_ERR_CLOSED: i32 = 8i32
+
+priv const ERR_BUF_LEN: u64 = 512u64
+priv const FP_LEN: u64 = 32u64
+priv const ALPN_BUF_LEN: u64 = 256u64
+priv const SHUTDOWN_TIMEOUT_MS: u64 = 500u64
+
+/// Public bundle for root wiring; consumers write `provide { tls_native.TlsHost }` without
+/// naming the package-private extern service.
+pub bundle TlsHost = { TlsSys }
+
+/// Pure non-FFI client TLS service port so runtime packages can propagate TLS needs without
+/// carrying `.Ffi`. Roots bind either `NativeTls` (over `TlsHost`) or `DisabledTls` (pure).
+pub shareable service TlsClient {
+    fn connect_fd_with_ca(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        timeout_ms: u64,
+        alpn: [str],
+        ca_file: str,
+    ) -> TlsStream fails { TlsError };
+    fn write(s: TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { TlsError };
+    fn read(s: TlsStream, max_bytes: u64, timeout_ms: u64) -> ReadResult fails { TlsError };
+    fn close(move s: TlsStream);
+}
+
+/// Pure fail-closed `TlsClient` layer with zero FFI (for cleartext unit/route tests).
+pub layer DisabledTls: TlsClient needs { std.sys.Net } {
+    fn connect_fd_with_ca(
+        move fd: std.os.Fd,
+        _server_name: str,
+        _verify_host: str,
+        _timeout_ms: u64,
+        _alpn: [str],
+        _ca_file: str,
+    ) -> TlsStream fails { TlsError } {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.ConnectFailed { detail: "TLS provider is disabled in this context" }
+    }
+
+    fn write(_s: TlsStream, _data: [u8], _timeout_ms: u64) -> u64 fails { TlsError } {
+        fail TlsError.Closed
+    }
+
+    fn read(_s: TlsStream, _max_bytes: u64, _timeout_ms: u64) -> ReadResult fails { TlsError } {
+        fail TlsError.Closed
+    }
+
+    fn close(move s: TlsStream) {
+        let TlsStream { handle: _, fd, fingerprint: _, negotiated_alpn: _ } = move s
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Live `TlsClient` layer backed by OpenSSL 3 via `TlsHost`.
+pub layer NativeTls: TlsClient needs { TlsSys, std.sys.Net } {
+    fn connect_fd_with_ca(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        timeout_ms: u64,
+        alpn: [str],
+        ca_file: str,
+    ) -> TlsStream fails { TlsError } {
+        TlsStream.connect_fd_with_ca(move fd, server_name, verify_host, timeout_ms, alpn, ca_file)?
+    }
+
+    fn write(s: TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { TlsError } {
+        TlsStream.write(s, data, timeout_ms)?
+    }
+
+    fn read(s: TlsStream, max_bytes: u64, timeout_ms: u64) -> ReadResult fails { TlsError } {
+        TlsStream.read(s, max_bytes, timeout_ms)?
+    }
+
+    fn close(move s: TlsStream) {
+        TlsStream.close(move s)
+    }
+}
+
+@target(os = "linux")
+priv shareable extern service TlsSys {
+    fn connect_fd(
+        fd: i32,
+        sni: [u8],
+        verify_host: [u8],
+        alpn_wire: [u8],
+        ca_file: [u8],
+        timeout_ms: u64,
+        mut handle_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_connect_fd";
+    fn write_all(
+        handle: u64,
+        data: [u8],
+        timeout_ms: u64,
+        mut written_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_write";
+    fn read_some(
+        handle: u64,
+        mut out: [u8],
+        timeout_ms: u64,
+        mut read_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_tls_read";
+    fn shutdown(handle: u64, timeout_ms: u64) -> i32 = "zc_tls_shutdown";
+    fn close_handle(handle: u64) = "zc_tls_close";
+    fn peer_fingerprint(
+        handle: u64,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "zc_tls_peer_fingerprint";
+    fn alpn(
+        handle: u64,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "zc_tls_alpn";
+}
+
+/// Typed failure returned by `TlsStream` operations.
+@derive(Eq)
+pub enum TlsError {
+    Invalid { detail: str },
+    ConnectFailed { detail: str },
+    VerifyFailed { detail: str },
+    HandshakeFailed { detail: str },
+    Timeout { phase: str },
+    Io { detail: str },
+    Closed,
+}
+
+/// Result of one `TlsStream.read` call.
+@derive(Eq)
+pub enum ReadResult {
+    Data { bytes: Vec<u8> },
+    Eof,
+}
+
+/// Human-readable message for a `TlsError`.
+pub fn tls_error_message(err: TlsError) -> str {
+    match err {
+        .Invalid { detail } => "invalid TLS parameter: ${detail}",
+        .ConnectFailed { detail } => "TLS connect failed: ${detail}",
+        .VerifyFailed { detail } => "TLS certificate verification failed: ${detail}",
+        .HandshakeFailed { detail } => "TLS handshake failed: ${detail}",
+        .Timeout { phase } => "TLS timed out during ${phase}",
+        .Io { detail } => "TLS I/O failed: ${detail}",
+        .Closed => "TLS stream is closed",
+    }
+}
+
+priv fn zeroed_vec(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(0u8)
+        i = i + 1u64
+    }
+    b.into_vec()
+}
+
+priv fn decode_err(code: i32, buf: [u8], len: u64, phase: str) -> TlsError {
+    let clamped = if len > buf.len() { buf.len() } else { len }
+    let detail = if clamped > 0u64 {
+        std.text.from_utf8_lossy(buf[0u64..clamped])
+    } else {
+        "unknown TLS error".clone()
+    }
+    if code == ZC_TLS_ERR_INVALID {
+        .Invalid { detail }
+    } else if code == ZC_TLS_ERR_CONNECT {
+        .ConnectFailed { detail }
+    } else if code == ZC_TLS_ERR_VERIFY {
+        .VerifyFailed { detail }
+    } else if code == ZC_TLS_ERR_HANDSHAKE {
+        .HandshakeFailed { detail }
+    } else if code == ZC_TLS_ERR_TIMEOUT {
+        .Timeout { phase: phase.clone() }
+    } else if code == ZC_TLS_ERR_CLOSED {
+        .Closed
+    } else {
+        .Io { detail }
+    }
+}
+
+priv fn encode_alpn_wire(protocols: [str]) -> Result<Vec<u8>, TlsError> {
+    let out = std.bytes.Bytes.new()
+    for proto in protocols {
+        if proto.len() == 0u64 || proto.len() > 255u64 {
+            return .Err(.Invalid { detail: "ALPN protocol length must be 1..=255 bytes" })
+        }
+        out.push_byte(proto.len().to_u8())
+        out.push_str(proto)
+    }
+    .Ok(out.into_vec())
+}
+
+priv fn parse_ipv4_literal(s: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = Vec.new<u32>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == 46u8 {
+            if i == start {
+                return .None
+            }
+            let val: u32 = 0u32
+            for j in start..i {
+                let b = s.byte(j)
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                val = val * 10u32 + (b - 48u8).to_u32()
+                if val > 255u32 {
+                    return .None
+                }
+            }
+            if i - start > 1u64 && s.byte(start) == 48u8 {
+                return .None
+            }
+            parts.push(val)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let word = (parts[0] << 24u32) | (parts[1] << 16u32) | (parts[2] << 8u32) | parts[3]
+    .Some(std.sys.Ipv4Addr { addr: word })
+}
+
+priv fn ms_to_timespec(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0u64 {
+        return .None
+    }
+    let sec = (ms / 1000u64).to_i64()
+    let nsec = ((ms % 1000u64) * 1_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Linear handle to an established, verified client TLS connection.
+///
+/// Must be consumed via `TlsStream.close(move s)`. Owns the underlying `std.os.Fd`; the C layer
+/// attaches it with `BIO_NOCLOSE` and never closes it.
+pub linear struct TlsStream {
+    priv handle: u64,
+    priv fd: std.os.Fd,
+    priv fingerprint: Option<Vec<u8>>,
+    priv negotiated_alpn: Option<str>,
+}
+
+/// Performs a verified TLS handshake over an already-connected host socket descriptor `fd`.
+///
+/// Rejects virtual/simulated `std.sys.Net` descriptors via `std.sys.Net.native_fd(fd)`.
+/// Always takes ownership of `fd` and closes it if the handshake fails.
+/// When `ca_file` is empty, OpenSSL loads the system default CA store.
+pub fn TlsStream.connect_fd_with_ca(
+    move fd: std.os.Fd,
+    server_name: str,
+    verify_host: str,
+    timeout_ms: u64,
+    alpn: [str],
+    ca_file: str,
+) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
+    if !(std.os.target() is .Linux) {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.ConnectFailed { detail: "tls_native is currently supported on Linux only" }
+    }
+    if std.sys.Net.native_fd(fd) is .None {
+        std.sys.Net.close_quiet(move fd)
+        fail TlsError.Invalid { detail: "socket descriptor is not a native host socket" }
+    }
+    let alpn_wire = match encode_alpn_wire(alpn) {
+        .Ok(w) => w,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    let handle: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let sni_bytes: [u8] = server_name
+    let verify_bytes: [u8] = verify_host
+    let ca_bytes: [u8] = ca_file
+    let rc = TlsSys.connect_fd(
+        raw_fd,
+        sni_bytes,
+        verify_bytes,
+        alpn_wire.view_of(),
+        ca_bytes,
+        timeout_ms,
+        mut handle,
+        mut err_buf,
+        mut err_len,
+    )
+    if rc != ZC_TLS_OK || handle == 0u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail decode_err(rc, err_buf.view_of(), err_len, "handshake")
+    }
+
+    let fp_buf = zeroed_vec(FP_LEN)
+    let fp_len: u64 = 0u64
+    let fingerprint: Option<Vec<u8>> = if TlsSys.peer_fingerprint(handle, mut fp_buf, mut fp_len) == ZC_TLS_OK
+        && fp_len == FP_LEN
+    {
+        .Some(fp_buf)
+    } else {
+        .None
+    }
+
+    let alpn_buf = zeroed_vec(ALPN_BUF_LEN)
+    let alpn_len: u64 = 0u64
+    let negotiated_alpn: Option<str> = if TlsSys.alpn(handle, mut alpn_buf, mut alpn_len) == ZC_TLS_OK
+        && alpn_len > 0u64
+        && alpn_len <= ALPN_BUF_LEN
+    {
+        .Some(std.text.from_utf8_lossy(alpn_buf.view_of()[0u64..alpn_len]))
+    } else {
+        .None
+    }
+
+    TlsStream {
+        handle,
+        fd,
+        fingerprint,
+        negotiated_alpn,
+    }
+}
+
+/// Performs a verified TLS handshake over an already-connected host socket using the system CA
+/// trust store.
+pub fn TlsStream.connect_fd(
+    move fd: std.os.Fd,
+    server_name: str,
+    verify_host: str,
+    timeout_ms: u64,
+    alpn: [str],
+) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
+    TlsStream.connect_fd_with_ca(move fd, server_name, verify_host, timeout_ms, alpn, "")?
+}
+
+/// Connects to an IPv4 literal host/port via `std.sys.Net.connect` and performs a verified TLS
+/// handshake with `ca_file` (empty uses system CAs). Refuses DNS hostnames so callers cannot
+/// accidentally bypass `network_policy` resolution and IP pinning.
+pub fn TlsStream.connect_with_ca(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+    alpn: [str],
+    ca_file: str,
+) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
+    let .Some(ipv4) = parse_ipv4_literal(host) else {
+        fail TlsError.Invalid {
+            detail: "connect accepts IPv4 literals only; resolve and pin domains then use connect_fd",
+        }
+    }
+    let addr = std.sys.SocketAddr.v4(ipv4, port)
+    let fd = try {
+        std.sys.Net.connect(addr, ms_to_timespec(timeout_ms))?
+    } catch {
+        err => {
+            if err.kind is .TimedOut {
+                fail TlsError.Timeout { phase: "connect" }
+            }
+            fail TlsError.ConnectFailed { detail: "TCP connect failed" }
+        }
+    }
+    TlsStream.connect_fd_with_ca(move fd, "", host, timeout_ms, alpn, ca_file)?
+}
+
+/// Connects to an IPv4 literal host/port using the system CA trust store.
+pub fn TlsStream.connect(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+    alpn: [str],
+) -> TlsStream needs { TlsSys, std.sys.Net } fails { TlsError } {
+    TlsStream.connect_with_ca(host, port, timeout_ms, alpn, "")?
+}
+
+/// Writes all bytes of `data` over the TLS stream, retrying `SSL_ERROR_WANT_READ/WRITE` until
+/// completion or `timeout_ms`.
+pub fn TlsStream.write(
+    s: TlsStream,
+    data: [u8],
+    timeout_ms: u64,
+) -> u64 needs { TlsSys } fails { TlsError } {
+    let written: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = TlsSys.write_all(s.handle, data, timeout_ms, mut written, mut err_buf, mut err_len)
+    if rc != ZC_TLS_OK {
+        fail decode_err(rc, err_buf.view_of(), err_len, "write")
+    }
+    written
+}
+
+/// Reads up to `max_bytes` of decrypted plaintext, returning `ReadResult.Eof` on clean peer
+/// `close_notify`.
+pub fn TlsStream.read(
+    s: TlsStream,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> ReadResult needs { TlsSys } fails { TlsError } {
+    if max_bytes == 0u64 {
+        return .Data { bytes: Vec.new<u8>() }
+    }
+    let buf = zeroed_vec(max_bytes)
+    let got: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let rc = TlsSys.read_some(s.handle, mut buf, timeout_ms, mut got, mut err_buf, mut err_len)
+    if rc == ZC_TLS_EOF {
+        return .Eof
+    }
+    if rc != ZC_TLS_OK {
+        fail decode_err(rc, err_buf.view_of(), err_len, "read")
+    }
+    let out = std.bytes.Bytes.with_capacity(got)
+    if got > 0u64 {
+        out.push_bytes(buf.view_of()[0u64..got])
+    }
+    .Data { bytes: out.into_vec() }
+}
+
+/// Returns the SHA-256 fingerprint (32 bytes) of the verified peer leaf certificate.
+pub fn TlsStream.peer_fingerprint(s: TlsStream) -> Option<Vec<u8>> {
+    match s.fingerprint {
+        .Some(fp) => .Some(fp.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns the ALPN protocol negotiated during the handshake, if any.
+pub fn TlsStream.alpn(s: TlsStream) -> Option<str> {
+    match s.negotiated_alpn {
+        .Some(proto) => .Some(proto.clone()),
+        .None => .None,
+    }
+}
+
+/// Sends a best-effort TLS `close_notify`, frees OpenSSL state, and closes the underlying socket.
+pub fn TlsStream.close(move s: TlsStream) needs { TlsSys, std.sys.Net } {
+    let TlsStream {
+        handle,
+        fd,
+        fingerprint: _,
+        negotiated_alpn: _,
+    } = move s
+    if handle != 0u64 {
+        let _ = TlsSys.shutdown(handle, SHUTDOWN_TIMEOUT_MS)
+        TlsSys.close_handle(handle)
+    }
+    std.sys.Net.close_quiet(move fd)
+}

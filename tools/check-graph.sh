@@ -18,9 +18,9 @@
 #   7. `std.crypto` so pode aparecer no arquivo unico
 #      `packages/lifecycle/trust_crypto/trust_crypto.blood` (excecao unica, sem excecoes
 #      adicionais).
-#   8. `ffi` so em packages/platform/*; `allow_ffi: true` apenas em apps/* ou
-#      packages/platform/* apontando para um provedor ffi de packages/platform/*; os unicos
-#      shims C sao `spawn.c` e `safe_open.c`.
+#   8. `ffi` so em packages/platform/*; `allow_ffi: true` apenas em apps/*,
+#      packages/platform/* ou gateway_fetch->tls_native apontando para um provedor ffi de
+#      packages/platform/*; os unicos shims C sao `spawn.c`, `safe_open.c` e `tls_native.c`.
 #   9. O grafo e aciclico (DFS local + `blood map` quando disponivel).
 #
 # A tabela cobre as sete apps (daemon, cli, controller, installer, recover, release, signer),
@@ -413,6 +413,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "storage",
         "notify",
         "processes",
+        "tls_native",
     },
     "apps/cli": {"contracts", "terminal"},
     "apps/controller": {
@@ -449,7 +450,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "hash",
     },
     "apps/recover": {"recover_reader"},
-    "apps/release": {"archives", "contracts", "hash", "gateway_fetch", "host", "network_policy", "trust_crypto"},
+    "apps/release": {"archives", "contracts", "hash", "gateway_fetch", "host", "network_policy", "tls_native", "trust_crypto"},
     "apps/signer": {"contracts", "trust_crypto"},
     # ferramenta de geracao
     "tools/dto-gen": set(),
@@ -477,6 +478,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "packages/platform/processes": set(),
     "packages/platform/storage": {"storage_pure"},
     "packages/platform/storage/pure": set(),
+    "packages/platform/tls_native": set(),
     # runtime
     "packages/runtime/cef_cdp": {"steam", "steam_bundle", "ws_session", "hash", "contracts"},
     "packages/runtime/gateway_fetch": {
@@ -487,6 +489,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "ws_session",
         "contracts",
         "replay",
+        "tls_native",
     },
     "packages/runtime/gateway_http": {
         "http",
@@ -525,6 +528,7 @@ CAP_CEILING: dict[str, set[str]] = {
     "packages/lifecycle/host_fs": {"Fs", "Process", "Clock"},
     "packages/platform/archives": {"Fs"},
     "packages/platform/storage": {"Fs", "Clock", "Env"},
+    "packages/platform/tls_native": {"Net", "Clock"},
     "packages/runtime/cef_cdp": {"Net", "Clock", "Random"},
     "packages/runtime/gateway_fetch": {"Clock", "Fs", "Net", "Process", "Random", "Scheduler"},
     "packages/runtime/gateway_http": {"Clock", "Fs", "Net", "Process", "Random", "Scheduler"},
@@ -532,7 +536,7 @@ CAP_CEILING: dict[str, set[str]] = {
 
 KNOWN_CAPS = {"Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty", "Db"}
 CRYPTO_PACKAGES = {"tls", "tls.io", "jwt", "bls", "secp256k1"}
-ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c"}
+ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c", "tls_native.c"}
 STD_CRYPTO_EXCEPTION = "packages/lifecycle/trust_crypto/trust_crypto.blood"
 
 # --- Load package manifests and package.lock ---------------------------------
@@ -684,7 +688,8 @@ for name, pkg in sorted(packages.items()):
                         f"{sorted(lock_caps)}"
                     )
             if dep.get("allow_ffi") is True:
-                if not (rel.startswith("apps/") or rel.startswith("packages/platform/")):
+                gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name == "tls_native"
+                if not (rel.startswith("apps/") or rel.startswith("packages/platform/") or gateway_tls_exception):
                     fail(f"{display} usa allow_ffi em '{dep_name}' fora de apps/platform")
                 if target is None or target.get("ffi") is None:
                     fail(

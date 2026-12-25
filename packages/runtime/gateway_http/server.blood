@@ -83,7 +83,7 @@ priv fn fetch_loopback_config(cfg: GatewayConfig) -> gateway_fetch.FetchConfig {
 }
 
 /// Handles a routed `/fetch` request through the pinned `gateway_fetch` client.
-pub fn handle_fetch_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn handle_fetch_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let cors = steam_cors_config()
     if authorize_request(req, cfg.auth_token, true) != .Allow {
         let resp = http.Response.text(403u16, "Forbidden")
@@ -139,7 +139,7 @@ pub fn handle_daemon_stream_request(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) -> http.StreamAction needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> http.StreamAction needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
         if authorize_request(req, cfg.auth_token, true) != .Allow {
@@ -177,7 +177,7 @@ pub fn handle_daemon_stream_request(
 }
 
 /// `http.StreamApp` layer serving all vertical-slice daemon HTTP routes plus `GET /ws`.
-pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
     }
@@ -225,7 +225,7 @@ pub fn GatewayServer.open(
     srv_cfg: GatewayServerConfig,
     gw_cfg: GatewayConfig,
     queue: WsDetachQueue,
-) -> GatewayServer needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+) -> GatewayServer needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let bind_ip = match parse_bind_ipv4(srv_cfg.host) {
         .Some(ip) => ip,
         .None => fail std.sys.io(std.sys.IoKind.Invalid, srv_cfg.host),
@@ -313,7 +313,7 @@ pub fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { st
 
 /// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
 /// dispatches stream I/O, and returns `false` once draining has finished.
-pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoader, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let now_ms = std.sys.Clock.now() / 1_000_000u64
     let sec = now_ms / 1_000u64
     if sec != s.date_sec {

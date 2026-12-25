@@ -1,4 +1,4 @@
-/// Local loopback integration tests for `gateway_fetch` (no internet, no TLS).
+/// Local loopback integration tests for `gateway_fetch` (offline, no internet).
 ///
 /// Covers:
 /// - approved pinned address via injected `StaticResolver`
@@ -6,7 +6,8 @@
 /// - redirect hop rules (relative OK, loopback port refused 403, metadata refused 403,
 ///   loop > 5 refused 403, DNS rebinding refused 403, cross-origin credential stripping,
 ///   307 preserves POST+body, 302 converts POST->GET)
-/// - HTTPS refusal after policy check (`403` for loopback, `501` `TODO(tls_native)` for public)
+/// - HTTPS via `tls_native`: `403` for loopback under default policy, `GET`/`HEAD` over pinned IP
+///   with original hostname SNI, and fail-closed rejection on wrong hostname / untrusted CA
 /// - true zero-buffering streaming (client receives chunk 1 before upstream sends chunk 2)
 /// - early `413` before reading request body (`Content-Length > 16 MiB` and chunked cap)
 /// - `504 Gateway Timeout` on slow response headers and mid-body idle stall truncation
@@ -102,7 +103,7 @@ fn roundtrip_local(port: u16, req: str) -> str needs { std.sys.Net } {
     }
 }
 
-fn serve_once_infallible(listener: std.os.Fd, cfg: FetchConfig, date: [u8]) -> FetchOutcome needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn serve_once_infallible(listener: std.os.Fd, cfg: FetchConfig, date: [u8]) -> FetchOutcome needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match (try serve_fetch_once(listener, cfg, date)) {
         .Ok(o) => o,
         .Err(_) => FetchOutcome { status: 0u16, bytes_streamed: 0u64, completed: false },
@@ -110,7 +111,7 @@ fn serve_once_infallible(listener: std.os.Fd, cfg: FetchConfig, date: [u8]) -> F
 }
 
 fn run_proxy_case(px_l: std.os.Fd, px_port: u16, cfg: FetchConfig, req: str) -> (FetchOutcome, str)
-    needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 {
     scope {
         let px = fork { serve_once_infallible(px_l, cfg, test_date()) }
@@ -139,7 +140,7 @@ test "query percent_decode and extract_fetch_url handle encoded URLs" {
 }
 
 test "proxy approves pinned host, translates headers, strips hop-by-hop and response CORS" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
         let (up_l, up_port) = listen_local()?
         defer { std.sys.Net.close_quiet(move up_l) }
         let (px_l, px_port) = listen_local()?
@@ -206,7 +207,7 @@ test "proxy approves pinned host, translates headers, strips hop-by-hop and resp
 }
 
 test "proxy enforces redirect limit, SSRF blocks, DNS rebinding, and cross-origin stripping" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
         let (orig_l, orig_port) = listen_local()?
         defer { std.sys.Net.close_quiet(move orig_l) }
         let (tgt_l, tgt_port) = listen_local()?
@@ -353,7 +354,7 @@ test "proxy enforces redirect limit, SSRF blocks, DNS rebinding, and cross-origi
 }
 
 test "proxy streams response chunks immediately without buffering whole body" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
         let (up_l, up_port) = listen_local()?
         defer { std.sys.Net.close_quiet(move up_l) }
         let (px_l, px_port) = listen_local()?
@@ -435,7 +436,7 @@ test "proxy streams response chunks immediately without buffering whole body" {
 }
 
 test "proxy returns 413 before reading oversized body and enforces chunked cap" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
         let (px_l, px_port) = listen_local()?
         defer { std.sys.Net.close_quiet(move px_l) }
 
@@ -473,7 +474,7 @@ test "proxy returns 413 before reading oversized body and enforces chunked cap" 
 }
 
 test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
         let (up_l, up_port) = listen_local()?
         defer { std.sys.Net.close_quiet(move up_l) }
         let (px_l, px_port) = listen_local()?
@@ -517,7 +518,7 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
         assert r1.starts_with("HTTP/1.1 504 ")
 
         provide { LiteralResolver } {
-            // 2. HTTPS to loopback -> 403 (policy runs before TLS unavailability).
+            // 2. HTTPS to loopback -> 403 (policy runs before dialing/TLS).
             let (o2, r2) = run_proxy_case(
                 px_l,
                 px_port,
@@ -526,16 +527,6 @@ test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
             )
             assert o2.status == 403u16
             assert r2.starts_with("HTTP/1.1 403 ")
-
-            // 3. HTTPS to allowed public IP -> 501 TODO(tls_native).
-            let (o3, r3) = run_proxy_case(
-                px_l,
-                px_port,
-                FetchConfig.default(),
-                "GET /fetch?fetch_url=https://93.184.216.34/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            )
-            assert o3.status == 501u16
-            assert r3.contains("TODO(tls_native)")
         }
 
         // 4. Mid-body idle stall aborts stream without emitting terminating `0\r\n\r\n`. The

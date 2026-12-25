@@ -449,7 +449,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
 }
 
 test "release API surfaces HTTP 422 validation errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -476,7 +476,7 @@ test "release API surfaces HTTP 422 validation errors" {
 }
 
 test "release API follows release-list pagination" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -504,7 +504,7 @@ test "release API follows release-list pagination" {
 }
 
 test "publish uploads, verifies and publishes a release against a fake loopback server" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-publish")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -563,7 +563,7 @@ priv fn r13h_serve_created(listener: std.os.Fd) needs { std.sys.Net } {
 }
 
 test "tag creates a GitHub release through the loopback API" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -589,8 +589,8 @@ test "tag creates a GitHub release through the loopback API" {
     }
 }
 
-test "production https API origin fails closed behind the tls_native provider" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+test "production https API origin fails closed without a DNS resolver" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
         let cfg = match ApiConfig.new("o/r", "token".clone(), DEFAULT_API_BASE.clone(), .None) {
             .Ok(c) => c,
             .Err(err) => {
@@ -599,7 +599,7 @@ test "production https API origin fails closed behind the tls_native provider" {
             },
         }
         match tag_release(cfg, "v1.2.3".clone(), "".clone(), "v1.2.3".clone(), "notes".clone(), true, false) {
-            .Err(msg) => assert msg.contains("tls_native"),
+            .Err(msg) => assert msg.contains("api.github.com"),
             .Ok(_) => assert false,
         }
     }

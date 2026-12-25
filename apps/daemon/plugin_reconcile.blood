@@ -313,6 +313,8 @@ pub fn reconcile_plugin_workers_at(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Clock,
+    std.sys.Fs,
+    storage.SafeFs,
 } {
     if !reconcile_needed(coord.clone(), workers, now_ns) {
         return

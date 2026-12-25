@@ -260,6 +260,15 @@ pub struct CallCoordinator {
     pub cef_machine: Option<steam.CefMachine>,
     pub cef_cfg: cef_cdp.CdpConfig,
     pub cef_next_cmd_id: u64,
+    /// Monotonic synthetic call id allocator for legacy HTTP plugin RPCs.
+    pub http_call_seq: u64,
+    /// Filesystem path of `state/update-check.json`, when configured.
+    pub update_status_path: Option<str>,
+    /// Cached stat fingerprint/length for the update status snapshot.
+    pub update_status_loaded: bool,
+    pub update_status_mtime_ns: i64,
+    pub update_status_len: u64,
+    pub update_status_last_check_ns: u64,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -314,6 +323,12 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         cef_machine: .None,
         cef_cfg: cef_cdp.CdpConfig.default(),
         cef_next_cmd_id: 1u64,
+        http_call_seq: 0u64,
+        update_status_path: Option<str>.None,
+        update_status_loaded: false,
+        update_status_mtime_ns: 0i64,
+        update_status_len: 0u64,
+        update_status_last_check_ns: 0u64,
     }
 }
 
@@ -375,6 +390,12 @@ pub fn CallCoordinator.with_limits(
         cef_machine: .None,
         cef_cfg: cef_cdp.CdpConfig.default(),
         cef_next_cmd_id: 1u64,
+        http_call_seq: 0u64,
+        update_status_path: Option<str>.None,
+        update_status_loaded: false,
+        update_status_mtime_ns: 0i64,
+        update_status_len: 0u64,
+        update_status_last_check_ns: 0u64,
     }
 }
 
@@ -499,6 +520,148 @@ pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, 
         std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
     }
     .Ok((plugin_name.clone(), method_name.clone(), rest_json, false))
+}
+
+/// Shared plugin-RPC admission for a replay-cache leader. Used by both WebSocket calls and the
+/// legacy HTTP endpoint so permissions, IPC limits, call deadlines and queue accounting match.
+priv fn admit_plugin_rpc_leader(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    call_id: u64,
+    route: str,
+    args_json: str,
+    key: replay.DedupKey,
+) -> DispatchAction {
+    let legacy_call = route == "loader/call_legacy_plugin_method"
+    match parse_plugin_rpc_args(legacy_call, args_json) {
+        .Err((ename, emsg)) => {
+            let frame = replay.ReplyFrame.Error { id: call_id, name: ename, message: emsg }
+            let _ = coord.cache.complete(now_ns, key, frame)
+            return .SendNow { frame }
+        }
+        .Ok((plugin_name, method_name, forward_args, legacy_flag)) => {
+            let call_bytes = estimate_ipc_line_bytes(method_name.clone(), forward_args.clone())
+            if call_bytes > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+                let frame = replay.ReplyFrame.Error {
+                    id: call_id,
+                    name: "ValueError",
+                    message: "plugin call payload exceeds IPC line limit",
+                }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            if dispatch_sat_add(plugin_queued_bytes(coord.clone(), plugin_name.clone()), call_bytes)
+                > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES
+            {
+                let frame = replay.ReplyFrame.Error {
+                    id: call_id,
+                    name: "TooManyPendingCalls",
+                    message: "plugin queued call byte budget exceeded",
+                }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            let deadline_ns = dispatch_sat_add(now_ns, call_timeout_ns_for_route(route.clone()))
+            let subs = Vec.new<u64>()
+            subs.push(token_raw)
+            let plugin_saturated = plugin_active_calls(coord.clone(), plugin_name.clone())
+                >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS
+            if plugin_saturated || !coord.cache.try_acquire_permit(key) {
+                coord.pending.push(PendingCall {
+                    ipc_id: "",
+                    plugin_name,
+                    method_name,
+                    args_json: forward_args,
+                    key: key.clone(),
+                    subscribers: subs,
+                    legacy: legacy_flag,
+                    admitted_at_ns: now_ns,
+                    deadline_ns,
+                    encoded_bytes: call_bytes,
+                })
+                return .Queued
+            }
+            let ipc_id = "${coord.next_ipc_id}"
+            coord.next_ipc_id = coord.next_ipc_id + 1u64
+            coord.pending.push(PendingCall {
+                ipc_id: ipc_id.clone(),
+                plugin_name: plugin_name.clone(),
+                method_name: method_name.clone(),
+                args_json: forward_args.clone(),
+                key: key.clone(),
+                subscribers: subs,
+                legacy: legacy_flag,
+                admitted_at_ns: now_ns,
+                deadline_ns,
+                encoded_bytes: call_bytes,
+            })
+            .InvokePlugin {
+                ipc_id,
+                plugin_name,
+                method_name,
+                args_json: forward_args,
+                key: key.clone(),
+                legacy: legacy_flag,
+            }
+        }
+    }
+}
+
+/// Admits one legacy HTTP plugin RPC through the same replay cache, permissions, queue limits and
+/// deadline machinery as a WebSocket `CALL`, using a synthetic per-request call id.
+pub fn CallCoordinator.handle_http_plugin_rpc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    call_id: u64,
+    route: str,
+    args_json: str,
+) -> DispatchAction {
+    if coord.shutting_down {
+        return .SendNow {
+            frame: .Error {
+                id: call_id,
+                name: "WorkerStopped",
+                message: "daemon is shutting down",
+            },
+        }
+    }
+    let outcome = replay.admit(
+        mut coord.cache,
+        now_ns,
+        replay.SyncScope.Session("legacy-http-session".clone()),
+        replay.WS_CODE_CALL,
+        call_id,
+        route.clone(),
+        args_json.clone(),
+    )
+    match outcome {
+        .Replay { reply } => .SendNow { frame: reply },
+        .Join { key: _ } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: "IndeterminateCallOutcome",
+                message: "legacy HTTP call collided with an in-flight call".clone(),
+            },
+        },
+        .Acked { .. } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: "IndeterminateCallOutcome",
+                message: "legacy HTTP call was already acknowledged".clone(),
+            },
+        },
+        .Indeterminate { reason } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: reason.error_name(),
+                message: "call cannot be replayed safely: ${reason.error_name()}",
+            },
+        },
+        .Leader { key, replay_safe: _ } => {
+            admit_plugin_rpc_leader(mut coord, now_ns, 0u64, call_id, route, args_json, key)
+        }
+    }
 }
 
 /// Admits and dispatches one call (`code` is `0` for `CALL` or `4` for `FULL_SYNC`).
@@ -628,79 +791,7 @@ pub fn CallCoordinator.handle_call_with(
                 return .InstallPlugin { id: call.id, req, key }
             }
             if call.route == "loader/call_plugin_method" || call.route == "loader/call_legacy_plugin_method" {
-                let legacy_call = call.route == "loader/call_legacy_plugin_method"
-                match parse_plugin_rpc_args(legacy_call, call.args_json) {
-                    .Err((ename, emsg)) => {
-                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
-                        let _ = coord.cache.complete(now_ns, key, frame)
-                        return .SendNow { frame }
-                    }
-                    .Ok((plugin_name, method_name, forward_args, legacy_flag)) => {
-                        let call_bytes = estimate_ipc_line_bytes(method_name.clone(), forward_args.clone())
-                        if call_bytes > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
-                            let frame = replay.ReplyFrame.Error {
-                                id: call.id,
-                                name: "ValueError",
-                                message: "plugin call payload exceeds IPC line limit",
-                            }
-                            let _ = coord.cache.complete(now_ns, key, frame)
-                            return .SendNow { frame }
-                        }
-                        if dispatch_sat_add(plugin_queued_bytes(coord.clone(), plugin_name.clone()), call_bytes)
-                            > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES
-                        {
-                            let frame = replay.ReplyFrame.Error {
-                                id: call.id,
-                                name: "TooManyPendingCalls",
-                                message: "plugin queued call byte budget exceeded",
-                            }
-                            let _ = coord.cache.complete(now_ns, key, frame)
-                            return .SendNow { frame }
-                        }
-                        let deadline_ns = dispatch_sat_add(now_ns, call_timeout_ns_for_route(call.route.clone()))
-                        let subs = Vec.new<u64>()
-                        subs.push(token_raw)
-                        let plugin_saturated = plugin_active_calls(coord.clone(), plugin_name.clone())
-                            >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS
-                        if plugin_saturated || !coord.cache.try_acquire_permit(key) {
-                            coord.pending.push(PendingCall {
-                                ipc_id: "",
-                                plugin_name,
-                                method_name,
-                                args_json: forward_args,
-                                key,
-                                subscribers: subs,
-                                legacy: legacy_flag,
-                                admitted_at_ns: now_ns,
-                                deadline_ns,
-                                encoded_bytes: call_bytes,
-                            })
-                            return .Queued
-                        }
-                        let ipc_id = "${coord.next_ipc_id}"
-                        coord.next_ipc_id = coord.next_ipc_id + 1u64
-                        coord.pending.push(PendingCall {
-                            ipc_id: ipc_id.clone(),
-                            plugin_name: plugin_name.clone(),
-                            method_name: method_name.clone(),
-                            args_json: forward_args.clone(),
-                            key: key.clone(),
-                            subscribers: subs,
-                            legacy: legacy_flag,
-                            admitted_at_ns: now_ns,
-                            deadline_ns,
-                            encoded_bytes: call_bytes,
-                        })
-                        return .InvokePlugin {
-                            ipc_id,
-                            plugin_name,
-                            method_name,
-                            args_json: forward_args,
-                            key,
-                            legacy: legacy_flag,
-                        }
-                    }
-                }
+                return admit_plugin_rpc_leader(mut coord, now_ns, token_raw, call.id, call.route, call.args_json, key)
             }
             let route_result = dispatch_route(
                 mut coord,

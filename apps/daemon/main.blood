@@ -287,6 +287,14 @@ priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.Spaw
     }
 }
 
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+    stop_all_workers(move workers)
+}
+
 /// Maps a wildcard bind host to the matching loopback host for the `--healthcheck` probe.
 ///
 /// The server's `Host` guard only accepts loopback names, so a runtime that binds `0.0.0.0`
@@ -385,18 +393,6 @@ priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
         .Ok(v) => if v is .Object { .. } { std.json.encode(v) } else { "{}" },
         .Err(_) => "{}",
     }
-}
-
-priv fn load_update_status_raw(path_opt: Option<str>) -> Option<str> needs { std.sys.Fs } {
-    let .Some(path) = path_opt else {
-        return .None
-    }
-    let text: str = try {
-        std.sys.Fs.read_text(path)?.clone()
-    } catch {
-        _ => return .None
-    }
-    .Some(text)
 }
 
 priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str) needs { std.sys.Fs } {
@@ -500,7 +496,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.python_host_ready = python_host_ready
     coord.invocation_id = cfg.invocation_id.clone()
     coord.settings_json = load_settings_json(cfg.settings_dir.clone())
-    coord.update_status_raw = load_update_status_raw(cfg.update_status_path.clone())
+    init_update_status(mut coord, cfg.update_status_path.clone(), std.sys.Clock.now())
     coord.filepicker_home = cfg.user_home.clone()
     coord.filepicker_roots = filepicker_roots_for(cfg.clone())
     coord.plugins = discovered.clone()
@@ -579,12 +575,14 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         coord.plugin_generation = gen_seq
     }
 
+    let runtime = DaemonRuntime.new(move coord, move workers)
     let queue = gateway_http.WsDetachQueue.new()
     let ws_cfg = ws_session.Config.default()
     let ws_loop = match (try gateway_http.WsLoop.open(ws_cfg, gateway_http.DEFAULT_WS_READ_BYTES)) {
         .Ok(l) => l,
         .Err(_) => {
-            stop_all_workers(move workers)
+            stop_runtime_leftover(runtime.take())
+            runtime.release()
             queue.release()
             std.sys.Stdio.eprintln("zerodeckd failed to open WsLoop poller")
             return 1i32
@@ -609,7 +607,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let plugin_cache = PluginDirCache.new(cfg.plugins_dir.clone())
-    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir) } {
+    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
         try {
             let s = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
             .Some(move s)
@@ -627,13 +625,22 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let .Some(server) = move server_opt else {
         plugin_cache.release()
         ws_loop.close()
-        stop_all_workers(move workers)
+        stop_runtime_leftover(runtime.take())
+        runtime.release()
         queue.release()
         return 1i32
     }
 
     let bound_port = server.port()
-    init_cef(mut coord, cfg.clone(), bound_port)
+    let .Some(rt_state) = runtime.take() else {
+        plugin_cache.release()
+        ws_loop.close()
+        server.close()
+        runtime.release()
+        queue.release()
+        return 1i32
+    }
+    init_cef(mut rt_state.coord, cfg.clone(), bound_port)
     std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
     let _ = notify.ready()
     if ready_raw >= 0i32 {
@@ -651,19 +658,23 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
 
     let notified_stopping = false
     let shutdown_deadline_ns: u64 = 0u64
+    runtime.put(rt_state)
 
-    provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir) } {
+    provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
                 .Err(_) => false,
             }
+            let .Some(rt_state) = runtime.take() else {
+                break
+            }
             let now_ns = std.sys.Clock.now()
-            step_cef(mut coord, now_ns)
+            step_cef(mut rt_state.coord, now_ns)
 
             if server.is_draining() && !notified_stopping {
                 notified_stopping = true
-                coord.shutting_down = true
+                rt_state.coord.shutting_down = true
                 let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
                 shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
                 let _ = try notify.notify("STOPPING=1")
@@ -677,37 +688,50 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
 
             // Drive WebSocket I/O (short wait so worker replies and HTTP stay responsive).
-            let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || coord.pending.len() > 0u64 {
+            let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || rt_state.coord.pending.len() > 0u64 {
                 .Some(1_000_000u64)
             } else {
                 .Some(0u64)
             }
             if (try ws_loop.step_at(now_ns, ws_wait_ns)) is .Ok(report) {
                 for closed in report.closed {
-                    coord.on_disconnect(closed.token.raw)
+                    rt_state.coord.on_disconnect(closed.token.raw)
                 }
                 for ev in report.events {
                     if ev.event is .Message { text } {
-                        process_ws_message(mut ws_loop, mut workers, mut coord, now_ns, ev.token, text)
+                        process_ws_message(mut ws_loop, mut rt_state.workers, mut rt_state.coord, now_ns, ev.token, text)
                     }
                 }
             }
 
-            // Poll Python workers for completed IPC replies and route them to attached WS clients.
-            poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
-            reconcile_plugin_workers_at(mut coord, mut workers, eff_cfg.clone(), now_ns)
-            persist_settings_if_dirty(mut coord, cfg.settings_dir)
+            // Poll Python workers, reconcile plugins, persist settings, refresh update status and
+            // advance the debug hot-reload watcher.
+            poll_workers(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+            reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
+            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir)
+            refresh_update_status_at(mut rt_state.coord, now_ns, false)
+            let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
+            for wev in watch_events {
+                let text = encode_ws_event(wev.event, wev.plugin, wev.directory)
+                let toks = ws_loop.tokens()
+                for tok in toks {
+                    let _ = ws_loop.enqueue_text(tok, text.clone())
+                }
+            }
 
             // Exit promptly once draining finishes or the 12 s budget elapses.
-            if notified_stopping {
+            let stop_loop = if notified_stopping {
                 if !keep_http || now_ns >= shutdown_deadline_ns {
-                    break
+                    true
+                } else {
+                    // If no HTTP connections remain and no WS replies are in flight, finish right away.
+                    server.is_drained() && rt_state.coord.pending.len() == 0u64
                 }
-                // If no HTTP connections remain and no WS replies are in flight, finish right away.
-                if server.is_drained() && coord.pending.len() == 0u64 {
-                    break
-                }
-            } else if !keep_http {
+            } else {
+                !keep_http
+            }
+            runtime.put(rt_state)
+            if stop_loop {
                 break
             }
         }
@@ -717,7 +741,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     server.close()
     plugin_cache.release()
     queue.release()
-    stop_all_workers(move workers)
+    stop_runtime_leftover(runtime.take())
+    runtime.release()
     std.sys.Stdio.eprintln("zerodeckd stopped")
     0i32
 }

@@ -270,6 +270,7 @@ priv fn w_pump(
 ) needs {
     gateway_fetch.HostResolver,
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -282,7 +283,6 @@ priv fn w_pump(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let t = 0u64
     while t < turns {
@@ -329,6 +329,7 @@ priv fn w_upgrade(
 ) -> str needs {
     gateway_fetch.HostResolver,
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -341,7 +342,6 @@ priv fn w_upgrade(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let req = "GET /ws?auth=${W_AUTH}&session=wiring-session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let data = std.bytes.of_str(req)
@@ -376,6 +376,7 @@ priv fn w_roundtrip(
 ) -> Vec<str> needs {
     gateway_fetch.HostResolver,
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -388,7 +389,6 @@ priv fn w_roundtrip(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let _ = w_send_ws_text(mut client, text)
     let received = Vec.new<str>()
@@ -406,6 +406,7 @@ priv fn w_roundtrip(
 
 priv fn w_open_server(queue: gateway_http.WsDetachQueue) -> Option<gateway_http.GatewayServer> needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
     std.sys.Net,
@@ -488,6 +489,7 @@ priv fn w_ws_call(
 ) -> str needs {
     gateway_fetch.HostResolver,
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -500,7 +502,6 @@ priv fn w_ws_call(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let text = "{\"type\":0,\"id\":${id},\"route\":${std.json.encode(route)},\"args\":${args_json}}"
     let replies = w_roundtrip(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, mut client, text)
@@ -528,7 +529,7 @@ test "live daemon WS plugin install/list/disable/enable/uninstall with fixture z
         let zip_sha = w_sha256(zip_dest.clone())?
         let tar_sha = w_sha256(tar_dest.clone())?
 
-        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -652,7 +653,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
         let systemctl = "${root}/bin/fake-systemctl"
         let _ = w_copy_script("tests/fixtures/plugins/fake_systemctl.py", systemctl.clone(), .Some(root.clone()))?
 
-        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -851,7 +852,7 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
         let cfg = w_make_config(root.clone(), "http://127.0.0.1:${cdp_port}", false)
         w_prepare_dirs(root.clone(), cfg.clone())
 
-        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -1018,7 +1019,7 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
         }
         let url = "http://127.0.0.1:${http_port}/fixture-plugin.zip"
 
-        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -1102,7 +1103,7 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
         }
         let url = "http://localhost:${http_port}/fixture-plugin.zip"
 
-        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?

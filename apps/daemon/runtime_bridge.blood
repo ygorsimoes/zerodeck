@@ -1,0 +1,139 @@
+/// Shared daemon runtime state bridging the main loop and the HTTP gateway backend.
+///
+/// The HTTP reactor runs handlers synchronously inside `GatewayServer.step`. The main loop parks
+/// the coordinator, worker table and watcher state in this slot before each reactor turn and
+/// takes them back afterwards, so handlers can service CEF/legacy RPC requests without any
+/// background locking or concurrent access.
+namespace daemon
+
+/// Coordinator + live worker table + watcher state owned by the daemon runtime.
+pub struct DaemonRuntimeState {
+    pub coord: CallCoordinator,
+    pub workers: Vec<PluginWorker>,
+    pub watch: WatchRuntimeState,
+}
+
+priv struct DaemonRuntimeSlot {
+    priv states: Vec<DaemonRuntimeState>,
+}
+
+/// Shareable handle to the daemon runtime slot.
+pub struct DaemonRuntime {
+    pub inner: std.sync.Shared<std.sync.Mutex<DaemonRuntimeSlot>>,
+}
+
+/// Creates a new shared runtime handle from an initialized coordinator and worker table.
+pub fn DaemonRuntime.new(move coord: CallCoordinator, move workers: Vec<PluginWorker>) -> DaemonRuntime {
+    let slot = DaemonRuntimeSlot { states: Vec.new_linear<DaemonRuntimeState>() }
+    slot.states.push_linear(DaemonRuntimeState {
+        coord,
+        workers,
+        watch: WatchRuntimeState.new(),
+    })
+    DaemonRuntime {
+        inner: std.sync.Shared.new<std.sync.Mutex<DaemonRuntimeSlot>>(
+            std.sync.Mutex.new<DaemonRuntimeSlot>(slot),
+        ),
+    }
+}
+
+/// Returns another reference to the same shared runtime.
+pub fn DaemonRuntime.share(rt: DaemonRuntime) -> DaemonRuntime {
+    DaemonRuntime {
+        inner: std.sync.Shared.share<std.sync.Mutex<DaemonRuntimeSlot>>(rt.inner),
+    }
+}
+
+priv fn mutex_take_runtime(m: std.sync.Mutex<DaemonRuntimeSlot>) -> Option<DaemonRuntimeState> {
+    std.sync.Mutex.with<DaemonRuntimeSlot, Option<DaemonRuntimeState>>(
+        m,
+        |mut slot: DaemonRuntimeSlot| -> Option<DaemonRuntimeState> {
+            let popped: Result<DaemonRuntimeState, std.NotFound> = try {
+                .Ok(slot.states.pop_linear()?)
+            } catch {
+                err => .Err(err)
+            }
+            match move popped {
+                .Ok(state) => .Some(state),
+                .Err(_) => .None,
+            }
+        },
+    )
+}
+
+priv fn mutex_put_runtime(m: std.sync.Mutex<DaemonRuntimeSlot>, mut pending: Option<DaemonRuntimeState>) {
+    std.sync.Mutex.with<DaemonRuntimeSlot, ()>(
+        m,
+        |mut slot: DaemonRuntimeSlot| {
+            let taken = std.mem.replace<Option<DaemonRuntimeState>>(mut pending, .None)
+            if move taken is .Some(state) {
+                slot.states.push_linear(move state)
+            }
+        },
+    )
+}
+
+/// Takes the runtime state out of the slot for exclusive main-loop work.
+pub fn DaemonRuntime.take(rt: DaemonRuntime) -> Option<DaemonRuntimeState> {
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, Option<DaemonRuntimeState>>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| -> Option<DaemonRuntimeState> {
+            mutex_take_runtime(m)
+        },
+    )
+}
+
+priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
+    if move pending is .Some(st) {
+        let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+        for w in move workers {
+            let PluginWorker {
+                info: _,
+                pid: _,
+                generation: _,
+                state: _,
+                sock,
+                out_fd,
+                err_fd,
+                rx_buf: _,
+                tx_buf: _,
+                scratch: _,
+                tx_off: _,
+                dead: _,
+                crash_recorded: _,
+            } = move w
+            let _ = std.os.into_raw(move sock)
+            let _ = std.os.into_raw(move out_fd)
+            let _ = std.os.into_raw(move err_fd)
+        }
+    }
+}
+
+/// Parks the runtime state in the slot so HTTP handlers can access it during `server.step()`.
+pub fn DaemonRuntime.put(rt: DaemonRuntime, move state: DaemonRuntimeState) {
+    let pending: Option<DaemonRuntimeState> = .Some(move state)
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, ()>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| {
+            mutex_put_runtime(m, mut pending)
+        },
+    )
+    consume_pending_state(move pending)
+}
+
+/// Releases one runtime reference. Any leftover workers are stopped when the last reference drops.
+pub fn DaemonRuntime.release(move rt: DaemonRuntime) needs { processes.SpawnHost, std.sys.Net } {
+    let DaemonRuntime { inner } = move rt
+    std.sync.Shared.release_with<std.sync.Mutex<DaemonRuntimeSlot>>(
+        move inner,
+        |move m: std.sync.Mutex<DaemonRuntimeSlot>| {
+            let slot = std.sync.Mutex.into_inner<DaemonRuntimeSlot>(move m)
+            let DaemonRuntimeSlot { states } = move slot
+            for st in move states {
+                for w in move st.workers {
+                    let _ = w.stop()
+                }
+            }
+        },
+    )
+}

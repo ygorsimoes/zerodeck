@@ -161,6 +161,7 @@ priv fn wv_upgrade(
     drain_workers: bool,
 ) -> str needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -171,6 +172,9 @@ priv fn wv_upgrade(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
 } {
     let req = wv_make_upgrade_request(path_and_query, extra_headers)
     let _ = wv_client_send_nb(mut client, req.view_of())
@@ -239,7 +243,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
 }
 
 test "W3-2.1 decky.emit type 2 events reach WebSocket clients as loader/plugin_event" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, gateway_http.NoGatewayBackend } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-events")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -253,7 +257,7 @@ test "W3-2.1 decky.emit type 2 events reach WebSocket clients as loader/plugin_e
         chmod_path(plugin_dir, 0o755u32)
         chmod_path("${plugin_dir}/main.py", 0o644u32)
         let cfg = integration_config(root)
-        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        provide { FsPluginAssetLoader(cfg.plugins_dir), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -345,7 +349,7 @@ test "W3-2.1 decky.emit type 2 events reach WebSocket clients as loader/plugin_e
 }
 
 test "W3-2.3 manifest backend executes native binary over DECKY_PLUGIN_SOCKET without main.py" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, gateway_http.NoGatewayBackend } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-native")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

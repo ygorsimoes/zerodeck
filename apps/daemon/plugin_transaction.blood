@@ -153,6 +153,7 @@ pub fn rollback_replacement(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Clock,
+    storage.SafeFs,
 } {
     if candidate_name is .Some(cname) {
         let _ = stop_worker_by_name(mut workers, cname)
@@ -217,6 +218,7 @@ pub fn finalize_swapped_install(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Clock,
+    storage.SafeFs,
 } {
     let published = match plugins.on_published(pending.journal.clone()) {
         .Ok(j) => j,

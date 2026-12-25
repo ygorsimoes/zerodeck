@@ -1259,7 +1259,7 @@ pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker
             passive: p.passive,
             has_native_backend: p.has_native_backend,
             requires_root: p.root_flag,
-            is_debug: false,
+            is_debug: p.is_debug,
             revision: p.revision.clone(),
         })
     }
@@ -1474,7 +1474,7 @@ pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>
             passive: p.passive,
             has_native_backend: p.has_native_backend,
             requires_root: p.root_flag,
-            is_debug: false,
+            is_debug: p.is_debug,
             revision: p.revision.clone(),
         })
     }

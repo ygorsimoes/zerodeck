@@ -282,6 +282,7 @@ priv fn pump_daemon(
     drain_workers: bool,
 ) needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -343,6 +344,7 @@ priv fn roundtrip_ws(
     wait_for_reply: bool,
 ) -> Vec<str> needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -398,6 +400,7 @@ priv fn upgrade_ws(
     drain_workers: bool,
 ) -> str needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -439,6 +442,7 @@ priv fn open_test_server(
     queue: gateway_http.WsDetachQueue,
 ) -> Option<gateway_http.GatewayServer> needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
     std.sys.Net,
@@ -463,7 +467,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
         let root = td.path()
         let _ = write_ci_echo(root)?
         let cfg = integration_config(root)
-        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        provide { FsPluginAssetLoader(cfg.plugins_dir), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -591,7 +595,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
         let root = td.path()
         let plugin_dir = write_ci_echo(root)?
         let cfg = integration_config(root)
-        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        provide { FsPluginAssetLoader(cfg.plugins_dir), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -726,7 +730,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
         let root = td.path()
         let plugin_dir = write_ci_echo(root)?
         let cfg = integration_config(root)
-        provide { FsPluginAssetLoader(cfg.plugins_dir) } {
+        provide { FsPluginAssetLoader(cfg.plugins_dir), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -940,6 +944,7 @@ priv fn http_once_test(
     req: str,
 ) -> str needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -973,6 +978,29 @@ priv fn http_once_test(
     text
 }
 
+priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
+    fn cef_status() -> Option<str> {
+        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}".clone())
+    }
+    fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
+        .Err((400u16, "invalid CEF bootstrap report".clone()))
+    }
+    fn cef_reset() -> Result<str, (u16, str)> {
+        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}".clone())
+    }
+    fn call_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> gateway_http.PluginCallHttpReply {
+        gateway_http.PluginCallHttpReply {
+            status: 503u16,
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+        }
+    }
+}
+
 test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {
     provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http-full")?
@@ -995,7 +1023,7 @@ test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods 
         std.sys.Fs.write("${root}/secret.txt", std.bytes.of_str("TOPSECRET"))?
         let cfg = integration_config(root)
         cfg.frontend_dir = .Some(fe)
-        provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
+        provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir), TestActiveCefBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -1049,8 +1077,9 @@ test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods 
             let cef_denied = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /cef/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assert cef_denied.contains("403")
             let cef = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /cef/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Decky-Auth: ${IT_AUTH}\r\nConnection: close\r\n\r\n")
-            assert cef.contains("503")
-            assert cef.contains("CEF supervisor is not running")
+            assert cef.contains("200 OK")
+            assert cef.contains("\"state\":\"ready\"")
+            assert cef.contains("\"qam\"")
 
             let trav = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /frontend/%2e%2e/secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assert trav.contains("403")
@@ -1356,7 +1385,7 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
             }
             assert gw_cfg.fetch_resolver_entries.len() == 0u64
 
-            provide { FsGatewayAssets(empty_dir, .Some(empty_dir.clone()), empty_dir) } {
+            provide { FsGatewayAssets(empty_dir, .Some(empty_dir.clone()), empty_dir), gateway_http.NoGatewayBackend } {
                 let queue = gateway_http.WsDetachQueue.new()
                 let ws_res = try gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)
                 match move ws_res {
@@ -1500,7 +1529,7 @@ test "HTTP GET /plugins/<n>/dist/passwd returns 403/404 when dist symlinks to /e
         std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str("{\"name\":\"evil\"}"))?
         std.sys.Fs.symlink("/etc", "${plugin_dir}/dist")?
         let cfg = integration_config(root)
-        provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
+        provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
             defer queue.release()
             let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?

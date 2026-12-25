@@ -404,6 +404,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "dns_native",
         "gateway_http",
         "gateway_fetch",
+        "hash",
         "replay",
         "ws_session",
         "inventory",
@@ -415,6 +416,8 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "notify",
         "processes",
         "tls_native",
+        "admin",
+        "archives",
     },
     "apps/cli": {"contracts", "terminal"},
     "apps/controller": {

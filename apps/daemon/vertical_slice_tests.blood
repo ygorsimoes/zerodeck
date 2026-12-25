@@ -289,6 +289,9 @@ priv fn pump_daemon(
     std.sys.Fs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
 } {
     let t = 0u64
     while t < turns {
@@ -297,6 +300,7 @@ priv fn pump_daemon(
             .Err(_) => false,
         }
         let now_ns = std.sys.Clock.now()
+        step_cef(mut coord, now_ns)
         let _ = queue.drain_into(mut ws_loop, now_ns)
         let ws_wait: Option<u64> = if ws_loop.active_count() > 0u64 || coord.pending.len() > 0u64 {
             .Some(1_000_000u64)
@@ -343,6 +347,9 @@ priv fn roundtrip_ws(
     std.sys.Fs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
 } {
     let _ = client.send_ws_text(text)
     let received = Vec.new<str>()
@@ -392,6 +399,9 @@ priv fn upgrade_ws(
     std.sys.Fs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
 } {
     let req = make_upgrade_request(path_and_query, extra_headers)
     let _ = client.send_nb(req.view_of())
@@ -661,7 +671,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
             let health_v = parse_json_or_null(health[0u64])
             assert json_i64(health_v.clone(), "type") == 1i64
             assert health[0u64].contains("ci-echo")
-            assert health[0u64].contains("\"state\":\"running\"")
+            assert health[0u64].contains("\"state\":\"Running\"")
 
             // 6) loader/get_plugins lists the worker.
             let plugins = roundtrip_ws(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "{\"type\":0,\"id\":3,\"route\":\"loader/get_plugins\",\"args\":[]}", 25u64, true)
@@ -928,6 +938,9 @@ priv fn http_once_test(
     std.sys.Fs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
 } {
     let client = match (try open_client(port)) {
         .Ok(c) => c,

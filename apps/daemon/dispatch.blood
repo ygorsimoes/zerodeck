@@ -169,6 +169,43 @@ pub struct CallCoordinator {
     /// Allowed roots for `utilities/filepicker` (`user_home`, `/run/media`, unprivileged root).
     pub filepicker_roots: Vec<str>,
     pub filepicker_home: str,
+    /// Live discovered plugin catalog under `plugins_dir` (same layout/rules as the Rust manager).
+    pub plugins: Vec<DiscoveredPlugin>,
+    /// Set once the daemon initializes the live plugin manager layout (`plugins_dir` non-empty).
+    pub plugin_manager_ready: bool,
+    pub plugins_dir: str,
+    pub settings_dir: str,
+    pub data_dir: str,
+    pub log_dir: str,
+    pub python_bin: str,
+    pub python_host_dir: str,
+    pub user_home: str,
+    /// True after an install/uninstall/enable/disable/reload changed plugin visibility or workers.
+    pub plugin_mutation_dirty: bool,
+    /// Plugin names whose worker must be stopped and respawned on the next reconcile turn.
+    pub plugin_reload_pending: Vec<str>,
+    /// Spawn/preflight refusals by plugin name (reported as `Failed` in inventory summaries).
+    pub plugin_failures: Vec<(str, str)>,
+    pub plugin_generation: u64,
+    /// Root-owned update state directory used by the QAM administration backend.
+    pub update_root: str,
+    /// Controller binary invoked with fixed typed admin subcommands.
+    pub controller_path: str,
+    /// Effective authorization mechanism advertised in `SystemStatus`.
+    pub admin_authorization: str,
+    /// Capabilities advertised when the controller probe passes.
+    pub admin_capabilities: Vec<str>,
+    /// Last plan-creation timestamp (nanoseconds) for the 1 s controller rate limit.
+    pub admin_last_plan_ns: u64,
+    /// Program used to start `zerodeck-admin.service` (overridable for tests).
+    pub systemctl_path: str,
+    /// Optional `/fetch` configuration override (tests use a loopback policy).
+    pub fetch_config_override: Option<gateway_fetch.FetchConfig>,
+    /// True while the daemon owns an active CEF supervisor/machine.
+    pub cef_instance: str,
+    pub cef_machine: Option<steam.CefMachine>,
+    pub cef_cfg: cef_cdp.CdpConfig,
+    pub cef_next_cmd_id: u64,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -194,6 +231,30 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         admin_available: false,
         filepicker_roots: Vec.new<str>(),
         filepicker_home: "",
+        plugins: Vec.new<DiscoveredPlugin>(),
+        plugin_manager_ready: false,
+        plugins_dir: "",
+        settings_dir: "",
+        data_dir: "",
+        log_dir: "",
+        python_bin: "",
+        python_host_dir: "",
+        user_home: "",
+        plugin_mutation_dirty: false,
+        plugin_reload_pending: Vec.new<str>(),
+        plugin_failures: Vec.new<(str, str)>(),
+        plugin_generation: 0u64,
+        update_root: "",
+        controller_path: "",
+        admin_authorization: "cli-only",
+        admin_capabilities: Vec.new<str>(),
+        admin_last_plan_ns: 0u64,
+        systemctl_path: "systemctl".clone(),
+        fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
+        cef_instance: "",
+        cef_machine: .None,
+        cef_cfg: cef_cdp.CdpConfig.default(),
+        cef_next_cmd_id: 1u64,
     }
 }
 
@@ -226,6 +287,30 @@ pub fn CallCoordinator.with_limits(
         admin_available: false,
         filepicker_roots: Vec.new<str>(),
         filepicker_home: "",
+        plugins: Vec.new<DiscoveredPlugin>(),
+        plugin_manager_ready: false,
+        plugins_dir: "",
+        settings_dir: "",
+        data_dir: "",
+        log_dir: "",
+        python_bin: "",
+        python_host_dir: "",
+        user_home: "",
+        plugin_mutation_dirty: false,
+        plugin_reload_pending: Vec.new<str>(),
+        plugin_failures: Vec.new<(str, str)>(),
+        plugin_generation: 0u64,
+        update_root: "",
+        controller_path: "",
+        admin_authorization: "cli-only",
+        admin_capabilities: Vec.new<str>(),
+        admin_last_plan_ns: 0u64,
+        systemctl_path: "systemctl".clone(),
+        fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
+        cef_instance: "",
+        cef_machine: .None,
+        cef_cfg: cef_cdp.CdpConfig.default(),
+        cef_next_cmd_id: 1u64,
     }
 }
 
@@ -356,7 +441,16 @@ pub fn CallCoordinator.handle_call(
     call: ParsedCall,
     plugins_json: str,
     health_json: str,
-) -> DispatchAction {
+) -> DispatchAction needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.FetchTls,
+} {
     coord.handle_call_with(
         now_ns,
         token_raw,
@@ -382,7 +476,16 @@ pub fn CallCoordinator.handle_call_with(
     health_json: str,
     filepicker_json: Option<str>,
     filepicker_error: Option<(str, str)>,
-) -> DispatchAction {
+) -> DispatchAction needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.FetchTls,
+} {
     if coord.shutting_down {
         return .SendNow {
             frame: .Error {
@@ -489,6 +592,7 @@ pub fn CallCoordinator.handle_call_with(
                 plugins_json,
                 filepicker_json,
                 filepicker_error,
+                now_ns,
             )
             let frame = match route_result {
                 .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }

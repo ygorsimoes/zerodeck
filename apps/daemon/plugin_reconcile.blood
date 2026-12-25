@@ -1,0 +1,106 @@
+/// Reconciles live Python plugin workers with the daemon plugin catalog and persisted disabled
+/// list, stopping removed/disabled/reloaded workers and spawning enabled non-passive plugins.
+namespace daemon
+
+priv fn coord_plugin_by_name(coord: CallCoordinator, name: str) -> Option<DiscoveredPlugin> {
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if p.name == name {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn coord_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
+    for i in 0u64..coord.disabled_plugins.len() {
+        if coord.disabled_plugins[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn coord_reload_wanted(coord: CallCoordinator, name: str) -> bool {
+    for i in 0u64..coord.plugin_reload_pending.len() {
+        if coord.plugin_reload_pending[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn worker_present(workers: Vec<PluginWorker>, name: str) -> bool {
+    for i in 0u64..workers.len_linear() {
+        if !workers.items[i].dead && workers.items[i].info.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_should_run(coord: CallCoordinator, p: DiscoveredPlugin) -> bool {
+    if coord.safe_mode || p.passive || coord_plugin_disabled(coord.clone(), p.name.clone()) {
+        return false
+    }
+    // Python-host workers need a ready host; native backends bypass this check.
+    coord.python_host_ready || p.has_native_backend
+}
+
+/// Brings worker processes in line with the catalog after a plugin mutation or reload.
+pub fn reconcile_plugin_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    cfg: DaemonConfig,
+) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+} {
+    if !coord.plugin_mutation_dirty && coord.plugin_reload_pending.len() == 0u64 {
+        return
+    }
+    let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
+    for w in move old {
+        let name = w.info.name.clone()
+        let directory = w.info.directory.clone()
+        let dead = w.dead
+        let stop = dead
+            || coord_reload_wanted(coord.clone(), name.clone())
+            || match coord_plugin_by_name(coord.clone(), name.clone()) {
+                .None => true,
+                .Some(p) => {
+                    p.directory != directory
+                        || !plugin_should_run(coord.clone(), p)
+                }
+            }
+        if stop {
+            let _ = w.stop()
+        } else {
+            workers.push_linear(move w)
+        }
+    }
+    coord.plugin_reload_pending = Vec.new<str>()
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if !plugin_should_run(coord.clone(), p.clone()) {
+            plugin_failure_clear(mut coord, p.name.clone())
+            continue
+        }
+        if worker_present(workers, p.name.clone()) {
+            continue
+        }
+        coord.plugin_generation = coord.plugin_generation + 1u64
+        match spawn_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation) {
+            .Ok(w) => {
+                plugin_failure_clear(mut coord, p.name.clone())
+                workers.push_linear(move w)
+            }
+            .Err(err) => {
+                plugin_failure_set(mut coord, p.name.clone(), err)
+            }
+        }
+    }
+    coord.plugin_mutation_dirty = false
+}

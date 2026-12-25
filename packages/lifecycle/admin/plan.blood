@@ -403,17 +403,15 @@ priv fn option_equals(value: Option<str>, expected: str) -> bool {
     }
 }
 
-/// Validates a plan against injected time and current root-owned state.
+/// Validates schema, lifetime/expiry, closed action/target shape and authorization availability.
 ///
-/// This is the pure equivalent of `validate_admin_plan` plus `validate_plan_target`: schema,
-/// lifetime/expiry, closed action/target shape, confirmed-generation identity, source/anchor
-/// binding, exact signed target and authorization availability. It deliberately rejects any
-/// backwards clock (`now_ns < created_at_ns`) as fail-closed; Rust only checks
-/// `created_at > now + 300` (`zerodeck-protocol/src/admin.rs:364`).
-pub fn valid_plan(
+/// This is the daemon-side projection of `validate_admin_plan` from
+/// `crates/zerodeck-protocol/src/admin.rs:360-402`: it deliberately rejects any backwards clock
+/// (`now_ns < created_at_ns`) as fail-closed. It does not bind the plan to mutable installed state,
+/// so read-only routes (status/pending plan and daemon authorize) can use it before an apply.
+pub fn valid_plan_shape(
     plan: Plan,
     now_ns: u64,
-    current: CurrentState,
 ) -> Result<bool, PlanRejection> {
     if plan.schema != PLAN_SCHEMA {
         return .Err(.Schema { schema: plan.schema })
@@ -437,6 +435,22 @@ pub fn valid_plan(
     if plan.authorization == .Unavailable {
         return .Err(.AuthorizationUnavailable)
     }
+    .Ok(true)
+}
+
+/// Validates a plan against injected time and current root-owned state.
+///
+/// This is the pure equivalent of `validate_admin_plan` plus `validate_plan_target`: schema,
+/// lifetime/expiry, closed action/target shape, confirmed-generation identity, source/anchor
+/// binding, exact signed target and authorization availability. It deliberately rejects any
+/// backwards clock (`now_ns < created_at_ns`) as fail-closed; Rust only checks
+/// `created_at > now + 300` (`zerodeck-protocol/src/admin.rs:364`).
+pub fn valid_plan(
+    plan: Plan,
+    now_ns: u64,
+    current: CurrentState,
+) -> Result<bool, PlanRejection> {
+    valid_plan_shape(plan.clone(), now_ns)?
 
     // `apply.rs:69-83`: the confirmed generation must still be the one observed at plan time.
     match plan.confirmed {

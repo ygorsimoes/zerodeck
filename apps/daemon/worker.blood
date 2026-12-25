@@ -590,13 +590,265 @@ priv fn is_startup_ready(line: str, generation: str) -> Result<bool, str> {
     .Ok(false)
 }
 
+priv fn plugin_join_child(base: str, name: str) -> str {
+    if base.len() > 0u64 && base.byte(base.len() - 1u64) == 47u8 {
+        "${base}${name}"
+    } else {
+        "${base}/${name}"
+    }
+}
+
+priv fn collect_path_facts(path: str) -> Vec<storage.PathFact> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = Vec.new<storage.PathFact>()
+    let absolute = if path.len() > 0u64 && path.byte(0u64) == 47u8 {
+        path.clone()
+    } else {
+        "/${path}"
+    }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    let cur = "/".clone()
+    if absolute != "/" {
+        for raw in std.text.split(absolute, "/") {
+            if raw.len() == 0u64 || raw == "." {
+                continue
+            }
+            cur = std.path.join_in(.Posix, cur, raw)
+            prefixes.push(cur.clone())
+        }
+    }
+    for prefix in prefixes {
+        let owned_prefix = prefix.clone()
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(owned_prefix.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        let st = match st_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                facts.push(.Unreadable { path: owned_prefix.clone(), detail: storage.io_error_detail(err) })
+                continue
+            }
+        }
+        match storage.lstat_owner(owned_prefix.clone()) {
+            .Ok(.Some(owner)) => {
+                facts.push(.Present {
+                    path: owned_prefix.clone(),
+                    meta: storage.entry_meta_from_stat(owner.uid, st),
+                })
+            }
+            .Ok(.None) => facts.push(.Unreadable {
+                path: owned_prefix.clone(),
+                detail: "file owner uid unavailable".clone(),
+            }),
+            .Err(err) => facts.push(.Unreadable {
+                path: owned_prefix.clone(),
+                detail: storage.platform_error_message(err),
+            }),
+        }
+    }
+    facts
+}
+
+priv fn collect_tree_facts(root: str) -> Vec<storage.TreeFact> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = Vec.new<storage.TreeFact>()
+    let pending = Vec.new<str>()
+    pending.push(root.clone())
+    let idx = 0u64
+    while idx < pending.len() {
+        let path = pending[idx].clone()
+        idx = idx + 1u64
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(path.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        let st = match st_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                facts.push(.Unreadable { path: path.clone(), detail: storage.io_error_detail(err) })
+                continue
+            }
+        }
+        let owner = match storage.lstat_owner(path.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => {
+                facts.push(.Unreadable { path: path.clone(), detail: "file owner uid unavailable".clone() })
+                continue
+            }
+            .Err(err) => {
+                facts.push(.Unreadable { path: path.clone(), detail: storage.platform_error_message(err) })
+                continue
+            }
+        }
+        let meta = storage.entry_meta_from_stat(owner.uid, st)
+        if st.kind is .Dir {
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.list(path.clone())?)
+            } catch {
+                err => .Err(err)
+            }
+            match list_res {
+                .Ok(entries) => {
+                    let children = Vec.new<str>()
+                    for entry in entries {
+                        let child = plugin_join_child(path.clone(), entry.name.clone())
+                        children.push(child.clone())
+                        pending.push(child.clone())
+                    }
+                    facts.push(.Present {
+                        path: path.clone(),
+                        meta,
+                        is_dir: true,
+                        readable: true,
+                        children,
+                    })
+                }
+                .Err(_) => facts.push(.Present {
+                    path: path.clone(),
+                    meta,
+                    is_dir: true,
+                    readable: false,
+                    children: Vec.new<str>(),
+                }),
+            }
+        } else {
+            facts.push(.Present {
+                path: path.clone(),
+                meta,
+                is_dir: false,
+                readable: true,
+                children: Vec.new<str>(),
+            })
+        }
+    }
+    facts
+}
+
+priv fn split_python_path(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in std.text.split(raw, ":") {
+        if part.len() > 0u64 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn check_root_plugin_tree(root: str, plugin_name: str) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let tree = collect_tree_facts(root.clone())
+    match storage.check_root_only_tree(root, tree) {
+        .Ok(()) => .Ok(()),
+        .Err(violation) => .Err("refusing to spawn root plugin ${plugin_name}: ${storage.ownership_violation_message(violation.path, violation.kind)}"),
+    }
+}
+
+priv fn check_root_plugin_ancestors(path: str, plugin_name: str) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = collect_path_facts(path.clone())
+    match storage.check_secure_ancestors(path, facts) {
+        .Ok(()) => .Ok(()),
+        .Err(violation) => .Err("refusing to spawn root plugin ${plugin_name}: ${storage.ownership_violation_message(violation.path, violation.kind)}"),
+    }
+}
+
+priv fn validate_root_plugin_trust(cfg: DaemonConfig, plugin: DiscoveredPlugin) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    match check_root_plugin_ancestors(plugin.entrypoint.clone(), plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    match check_root_plugin_tree(plugin.dir.clone(), plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let entry_parent = try {
+        std.path.parent_in(.Posix, plugin.entrypoint.clone())?
+    } catch {
+        _ => "",
+    }
+    if entry_parent.len() > 0u64 && entry_parent != plugin.dir && entry_parent != "/" {
+        match check_root_plugin_tree(entry_parent, plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    for entry in split_python_path(cfg.python_host_dir.clone()) {
+        match check_root_plugin_ancestors(entry.clone(), plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        match check_root_plugin_tree(entry, plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok(())
+}
+
+priv fn preflight_refusal(name: str, error: plugins.LifecycleError) -> str {
+    match error {
+        .SafeMode => "refusing to spawn plugin ${name}: ZeroDeck is in safe mode".clone(),
+        .NativeRootPlugin { .. } => "refusing to spawn root plugin ${name}: root plugins cannot declare a native backend".clone(),
+        .RootPluginRequiresPrivileges { .. } => "refusing to spawn root plugin ${name}: daemon is not running as root".clone(),
+        .PluginBlocked { reason, .. } => "refusing to spawn plugin ${name}: ${reason}",
+        _ => "refusing to spawn plugin ${name}: preflight refused".clone(),
+    }
+}
+
+priv fn root_launch_refusal(name: str, violation: plugins.PolicyViolation) -> str {
+    match violation {
+        .NativeRootPlugin => "refusing to spawn root plugin ${name}: root plugins cannot declare a native backend".clone(),
+        .RootPluginRequiresPrivileges => "refusing to spawn root plugin ${name}: daemon is not running as root".clone(),
+        _ => "refusing to spawn root plugin ${name}: root launch is not permitted".clone(),
+    }
+}
+
 /// Spawns a real Python worker via `processes.spawn_c`, inheriting one end of a Unix socketpair
 /// via `--fd`, and completes the `type: 3` startup readiness probe.
 pub fn spawn_plugin_worker(
     cfg: DaemonConfig,
     plugin: DiscoveredPlugin,
     gen_seq: u64,
-) -> Result<PluginWorker, str> needs { processes.SpawnHost, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    storage.SafeFs,
+} {
+    let euid = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => return .Err("refusing to spawn plugin ${plugin.name}: unable to determine effective uid"),
+    }
+    let is_root = euid == 0u32
+    let preflight = plugins.check_preflight(plugins.PreflightInput {
+        name: plugin.name.clone(),
+        safe_mode: cfg.safe_mode,
+        disabled: false,
+        passive: plugin.passive,
+        has_native_backend: plugin.has_native_backend,
+        requires_root: plugin.root_flag,
+        daemon_is_root: is_root,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    })
+    let require_ownership = match preflight {
+        .Allow { require_root_ownership_check } => require_root_ownership_check,
+        .SkipPassive => return .Err("refusing to spawn passive plugin ${plugin.name}".clone()),
+        .SkipDisabled => return .Err("refusing to spawn disabled plugin ${plugin.name}".clone()),
+        .Refuse { error } => return .Err(preflight_refusal(plugin.name.clone(), error)),
+    }
+    match plugins.validate_root_launch(plugin.root_flag, plugin.has_native_backend, euid) {
+        .Ok(()) => {}
+        .Err(violation) => return .Err(root_launch_refusal(plugin.name.clone(), violation)),
+    }
+    if require_ownership {
+        match validate_root_plugin_trust(cfg.clone(), plugin.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
     let pair = match (try std.sys.Unix.pair_nonblocking()) {
         .Ok(p) => move p,
         .Err(e) => return .Err("socketpair failed: ${e.path}"),
@@ -636,14 +888,6 @@ pub fn spawn_plugin_worker(
     req.pdeathsig(SIGTERM)
     req.inherit_fd(child_raw)
 
-    let is_root = match std.os.current_euid() {
-        .Some(uid) => uid == 0u32,
-        .None => {
-            std.sys.Net.close_quiet(move child_fd)
-            std.sys.Net.close_quiet(move parent_fd)
-            return .Err("refusing to spawn plugin ${plugin.name}: unable to determine effective uid")
-        }
-    }
     if is_root && !plugin.root_flag {
         match (cfg.host_uid, cfg.host_gid) {
             (.Some(uid), .Some(gid)) => {

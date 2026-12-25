@@ -322,35 +322,81 @@ priv fn hash_fd(fd: std.os.Fd, size: u64) -> Result<str, (str, str)> needs { std
             }
         }
         if n == 0u64 {
-            break
+            return .Err(("BackendError", "archive changed while hashing".clone()))
         }
         hasher = hasher.update(chunk.view_of())
         off = off + n
     }
+    chunk.clear()
+    match (try std.sys.Fs.read_at(fd, size, 1u64, mut chunk)) {
+        .Ok(got) => if got > 0u64 {
+            return .Err(("BackendError", "archive changed while hashing".clone()))
+        },
+        .Err(err) => return .Err(("BackendError", "cannot hash archive: ${storage.io_error_detail(err)}")),
+    }
     .Ok(std.enc.hex_str(hasher.finish()))
 }
 
-pub fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
-    let st = match (try std.sys.Fs.lstat(path.clone())) {
+/// One verified archive descriptor: hashing and extraction both use this same open file, so a
+/// path replacement after verification cannot change the bytes that are extracted.
+priv linear struct VerifiedArchive {
+    fd: std.os.Fd,
+    sha256: str,
+}
+
+priv fn VerifiedArchive.close(move archive: VerifiedArchive) needs { std.sys.Fs } {
+    let VerifiedArchive { fd, sha256: _ } = move archive
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Opens `path` once without following symlinks, validates it through `fstat`, and hashes the
+/// exact descriptor that will later be handed to the archive reader.
+priv fn open_verified_archive(path: str, max_bytes: u64) -> Result<VerifiedArchive, (str, str)> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            if err.kind is .Other { code } && code == std.os.ELOOP {
+                return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+            }
+            return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
         .Ok(st) => st,
-        .Err(err) => return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}"))
+        }
     }
     if st.kind is .Symlink {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(("ValueError", "install source must not be a symbolic link".clone()))
     }
     if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(("ValueError", "install source must be a regular file".clone()))
     }
     if st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(("BackendError", "archive exceeds the maximum size of ${max_bytes} bytes".clone()))
     }
-    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
-        .Ok(f) => move f,
-        .Err(err) => return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}")),
+    match hash_fd(fd, st.len) {
+        .Ok(sha) => .Ok(VerifiedArchive { fd, sha256: sha }),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(err)
+        }
     }
-    let result = hash_fd(fd, st.len)
+}
+
+pub fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let verified = match open_verified_archive(path, max_bytes) {
+        .Ok(v) => move v,
+        .Err(err) => return .Err(err),
+    }
+    let VerifiedArchive { fd, sha256 } = move verified
     std.sys.Fs.close_quiet(move fd)
-    result
+    .Ok(sha256)
 }
 
 priv fn normalize_zip_mode(entry: archives.ZipEntry) -> u32 {
@@ -375,6 +421,10 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
     let total: u64 = 0u64
     for i in 0u64..entries.len() {
         let entry = entries[i].clone()
+        match plugins.validate_safe_install_mode(entry.unix_mode ?? 0u32) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone())),
+        }
         let dest = "${raw_dir}/${entry.path}"
         if entry.is_dir {
             match storage.create_dir_mode(dest.clone(), 0o755u32) {
@@ -482,26 +532,8 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
     .Ok(())
 }
 
-priv fn extract_archive_to(path: str, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
-    let st = match (try std.sys.Fs.lstat(path.clone())) {
-        .Ok(st) => st,
-        .Err(err) => return .Err(("ValueError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
-    }
-    if st.kind is .Symlink {
-        return .Err(("ValueError", "install source must not be a symbolic link".clone()))
-    }
-    if !(st.kind is .File) {
-        return .Err(("ValueError", "install source must be a regular file".clone()))
-    }
-    if st.len > MAX_PLUGIN_ARCHIVE_BYTES {
-        return .Err(("BackendError", "archive exceeds the maximum size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
-    }
-    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
-        .Ok(f) => move f,
-        .Err(err) => {
-            return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}"))
-        }
-    }
+priv fn extract_verified_archive(move archive: VerifiedArchive, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let VerifiedArchive { fd, sha256: _ } = move archive
     let magic = std.bytes.Bytes.with_capacity(4u64)
     let got: u64 = match (try std.sys.Fs.read_at(fd, 0u64, 4u64, mut magic)) {
         .Ok(n) => n,
@@ -655,7 +687,6 @@ pub fn install_plugin_managed(
         }
     }
     let source_path: str = ""
-    let actual_sha: str = ""
     if req.is_remote {
         match plugins.validate_source_policy(.RemoteZip, req.sha256.clone(), false, allow_unverified) {
             .Ok(()) => {}
@@ -726,10 +757,6 @@ pub fn install_plugin_managed(
         }
         temp_download = temp.clone()
         source_path = temp
-        actual_sha = match sha256_file_hex(source_path.clone(), MAX_PLUGIN_ARCHIVE_BYTES) {
-            .Ok(s) => s,
-            .Err(err) => return .Err(err),
-        }
     } else {
         let decoded = decode_file_uri(req.url_or_path.clone())?
         let roots = coord.filepicker_roots.clone()
@@ -745,25 +772,13 @@ pub fn install_plugin_managed(
             .Ok(()) => {}
             .Err(err) => return .Err(install_error_code(err)),
         }
-        let st = match (try std.sys.Fs.lstat(canonical.clone())) {
-            .Ok(st) => st,
-            .Err(err) => return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}")),
-        }
-        if st.kind is .Symlink {
-            return .Err(("ValueError", "install source must not be a symbolic link".clone()))
-        }
-        if !(st.kind is .File) {
-            return .Err(("ValueError", "install source must be a regular file".clone()))
-        }
-        if st.len > MAX_PLUGIN_ARCHIVE_BYTES {
-            return .Err(("BackendError", "archive exceeds the maximum size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
-        }
         source_path = canonical
-        actual_sha = match sha256_file_hex(source_path.clone(), MAX_PLUGIN_ARCHIVE_BYTES) {
-            .Ok(s) => s,
-            .Err(err) => return .Err(err),
-        }
     }
+    let verified = match open_verified_archive(source_path.clone(), MAX_PLUGIN_ARCHIVE_BYTES) {
+        .Ok(v) => move v,
+        .Err(err) => return .Err(err),
+    }
+    let actual_sha = verified.sha256.clone()
     let expected_hash: Option<str> = match req.sha256.clone() {
         .Some(raw) => {
             let trimmed = std.text.lower(raw.trim().clone())
@@ -773,24 +788,35 @@ pub fn install_plugin_managed(
     }
     if expected_hash is .Some(expected) {
         if expected != actual_sha {
+            verified.close()
             return .Err(("Sha256MismatchError", "SHA-256 mismatch: expected ${expected}, got ${actual_sha}".clone()))
         }
     }
-    let token = new_uuid_text()?
+    let token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => {
+            verified.close()
+            return .Err(err)
+        }
+    }
     let staging_root = "${plugins_dir}/.zerodeck-install-${token}.extract-staging"
     match storage.create_dir_mode(staging_root.clone(), 0o700u32) {
         .Ok(()) => {}
-        .Err(err) => return .Err(("BackendError", "cannot create staging directory: ${storage.platform_error_message(err)}")),
+        .Err(err) => {
+            verified.close()
+            return .Err(("BackendError", "cannot create staging directory: ${storage.platform_error_message(err)}"))
+        }
     }
     let raw_dir = "${staging_root}/raw"
     match storage.create_dir_mode(raw_dir.clone(), 0o755u32) {
         .Ok(()) => {}
         .Err(err) => {
+            verified.close()
             remove_tree_quiet(staging_root)
             return .Err(("BackendError", "cannot create extraction directory: ${storage.platform_error_message(err)}"))
         }
     }
-    match extract_archive_to(source_path.clone(), raw_dir.clone()) {
+    match extract_verified_archive(move verified, raw_dir.clone()) {
         .Ok(()) => {}
         .Err(err) => {
             remove_tree_quiet(staging_root)

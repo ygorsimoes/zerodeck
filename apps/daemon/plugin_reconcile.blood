@@ -57,6 +57,8 @@ pub fn reconcile_plugin_workers(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Clock,
+    std.sys.Fs,
+    storage.SafeFs,
 } {
     if !coord.plugin_mutation_dirty && coord.plugin_reload_pending.len() == 0u64 {
         return

@@ -35,7 +35,7 @@ priv fn fail_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn help_text() -> str {
-    "ZeroDeck release, candidate and signing tooling\n\nUsage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\nCommands:\n  versions <check|sync|bump> [root] [version]\n  archive <validate|identity|mutate|pack> ...\n  assets --dist <DIR> --tag <TAG> --output <PATH>\n  manifest --tag <TAG> --version <V> --channel <CH> --release-id <ID> \\\n           --source-sha <SHA> --release-sha <SHA> --build-id <ID> \\\n           --image-digest <DIGEST> --profile <pr|full> --dist <DIR> --output <PATH>\n  candidate [--verify] ...\n  tag --tag <TAG> [--target-commitish <SHA>] [--channel <stable|beta>] [--body <PATH>] [--body-text <TEXT>]\n  publish --release-id <ID> --tag <TAG> --dist <DIR> [--publish] [--prerelease] [--from-draft] [--body <PATH>]\n  attest --dist <DIR> --tag <TAG> --version <V> --build-id <ID> --source-sha <SHA> \\\n         --sequence <N> --expires <UNIX> --key <PATH> [--output <PATH>]\n  verify --descriptor <PATH> --signature <PATH> --keys <PATH> [--tag <TAG>] [--now <UNIX>] [--sequence-floor <N>]\n  doctor --dist <DIR> --tag <TAG> [--descriptor <PATH> --signature <PATH> --trusted-root <PATH>] [--json]\n\nGlobal options:\n      --repo <OWNER/REPO>   GitHub repository [env: GITHUB_REPOSITORY] [default: ygorsimoes/zerodeck]\n      --root <PATH>         Repository root [default: .]\n      --api-base <URL>      GitHub API base [env: ZERODECK_API_BASE/GITHUB_API_URL] [default: https://api.github.com]\n      --upload-base <URL>   Upload base override for local servers\n  -h, --help                Print help\n  -V, --version             Print version"
+    "ZeroDeck release, candidate and signing tooling\n\nUsage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\nCommands:\n  versions <check|sync|bump> [root] [version]\n  archive <validate|identity|mutate|pack> ...\n  assets --dist <DIR> --tag <TAG> --output <PATH>\n  body --input <PATH> [--assets <PATH>] --output <PATH>\n  package --mode <manual|managed|all> --tag <TAG> --image <IMAGE> [--outdir <DIR>]\n  manifest --tag <TAG> --version <V> --channel <CH> --release-id <ID> \\\n           --source-sha <SHA> --release-sha <SHA> --build-id <ID> \\\n           --image-digest <DIGEST> --profile <pr|full> --dist <DIR> --output <PATH>\n  plan --channel <stable|beta> [--sha <SHA>] [--version <V>] [--output <PATH>]\n  cut --channel <stable|beta> --operation <release|prepare|publish> [--sha <SHA>] [--version <V>] [--tag <TAG>] [--offline]\n  candidate [--verify] ...\n  tag --tag <TAG> [--target-commitish <SHA>] [--channel <stable|beta>] [--body <PATH>] [--body-text <TEXT>]\n  publish --release-id <ID> --tag <TAG> --dist <DIR> [--publish] [--prerelease] [--from-draft] [--body <PATH>] [--profile <pr|full>] [--source-sha <SHA>]\n  attest --dist <DIR> --tag <TAG> --version <V> --build-id <ID> --source-sha <SHA> \\\n         --sequence <N> --expires <UNIX> --key <PATH> [--output <PATH>]\n  verify --channel <CH> --operation <OP> --tag <TAG> --release-id <ID>\n  verify-descriptor --descriptor <PATH> --signature <PATH> --keys <PATH> [--tag <TAG>] [--now <UNIX>] [--sequence-floor <N>]\n  promote-image-aliases --tag <TAG> --digest <sha256:...> --image-version <V>\n  docs-links check <ROOT> [--require <PATH>]...\n  doctor --dist <DIR> --tag <TAG> [--descriptor <PATH> --signature <PATH> --trusted-root <PATH>] [--json]\n\nGlobal options:\n      --repo <OWNER/REPO>   GitHub repository [env: GITHUB_REPOSITORY] [default: ygorsimoes/zerodeck]\n      --root <PATH>         Repository root [default: .]\n      --api-base <URL>      GitHub API base [env: ZERODECK_API_BASE/GITHUB_API_URL] [default: https://api.github.com]\n      --upload-base <URL>   Upload base override for local servers\n  -h, --help                Print help\n  -V, --version             Print version"
 }
 
 priv fn env_token() -> str needs { std.sys.Env } {
@@ -206,6 +206,7 @@ priv fn main_run() needs {
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
     trust_crypto.SodiumHost,
+    std.sys.Random,
 } {
     let raw = std.os.args()
     let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
@@ -280,7 +281,7 @@ priv fn main_run() needs {
         return
     }
     if rest.len() == 0u64 {
-        write_stdout("usage: zerodeck-release <versions|archive|assets|manifest|candidate|tag|publish|attest|verify|doctor> ...")
+        write_stdout("usage: zerodeck-release <versions|archive|assets|body|package|manifest|plan|cut|candidate|tag|publish|attest|verify|verify-descriptor|promote-image-aliases|docs-links|doctor> ...")
         std.sys.Process.exit(2u8)
     }
     let cmd: str = rest[0]
@@ -510,8 +511,8 @@ priv fn main_run() needs {
             .Some(v) => v == "1",
             .None => false,
         }
-        let _ = optional_arg(args.view_of(), "--profile".clone())
-        let _ = optional_arg(args.view_of(), "--source-sha".clone())
+        let profile: Option<str> = optional_arg(args.view_of(), "--profile".clone())
+        let source_sha: Option<str> = optional_arg(args.view_of(), "--source-sha".clone())
         let opts = PublishOptions {
             release_id,
             tag,
@@ -521,8 +522,8 @@ priv fn main_run() needs {
             from_draft,
             body_text,
             immutable_confirmed: confirmed,
-            profile: .None,
-            source_sha: .None,
+            profile,
+            source_sha,
         }
         match publish_release(cfg, opts) {
             .Ok(outcome) => write_stdout("publish: published=${outcome.published} changed=${outcome.changed}"),
@@ -546,6 +547,17 @@ priv fn main_run() needs {
             .Err(err) => fail_and_exit("attest failed: ${err}"),
         }
     } else if cmd == "verify" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "release verification")
+        let channel: str = require_arg(args.view_of(), "--channel".clone())
+        let operation: str = require_arg(args.view_of(), "--operation".clone())
+        let tag: str = require_arg(args.view_of(), "--tag".clone())
+        let release_id: u64 = parse_u64_flag(args.view_of(), "--release-id".clone())
+        match verify_postconditions(cfg, operation.clone(), tag.clone(), release_id, channel, globals.root.clone()) {
+            .Ok(release) => write_stdout("release: ${tag} satisfies ${operation} postconditions (draft=${release.draft}, immutable=${release.immutable})"),
+            .Err(err) => fail_and_exit("verify failed: ${err}"),
+        }
+    } else if cmd == "verify-descriptor" {
         let descriptor: str = match optional_arg(args.view_of(), "--descriptor".clone()) {
             .Some(p) => p,
             .None => require_arg(args.view_of(), "--input".clone()),
@@ -563,7 +575,195 @@ priv fn main_run() needs {
         let sequence_floor: Option<u64> = parse_optional_u64_flag(args.view_of(), "--sequence-floor".clone())
         match verify_release_descriptor(descriptor, signature, keys, expected_tag, now_secs, sequence_floor) {
             .Ok(d) => write_stdout("zerodeck-release: verified ${d.tag} descriptor (sequence ${d.sequence}, expires ${d.expires})"),
-            .Err(err) => fail_and_exit("verify failed: ${err}"),
+            .Err(err) => fail_and_exit("verify-descriptor failed: ${err}"),
+        }
+    } else if cmd == "body" {
+        let input: str = require_arg(args.view_of(), "--input".clone())
+        let assets: Option<str> = optional_arg(args.view_of(), "--assets".clone())
+        let output: str = require_arg(args.view_of(), "--output".clone())
+        match render_release_body(input, assets, output.clone()) {
+            .Ok(()) => write_stdout("wrote ${output}"),
+            .Err(err) => fail_and_exit("body failed: ${err}"),
+        }
+    } else if cmd == "package" {
+        let mode_raw: str = require_arg(args.view_of(), "--mode".clone())
+        let mode = match PackageMode.parse(mode_raw.clone()) {
+            .Some(m) => m,
+            .None => {
+                usage_and_exit("unknown packaging mode: ${mode_raw}")
+                PackageMode.Manual
+            }
+        }
+        let tag: str = require_arg(args.view_of(), "--tag".clone())
+        let image: str = require_arg(args.view_of(), "--image".clone())
+        let outdir: str = optional_arg(args.view_of(), "--outdir".clone()).unwrap_or("dist".clone())
+        let opts = default_image_package_options(mode, tag, image, outdir.clone(), globals.root.clone())
+        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN".clone()], "docker".clone())
+        let node_bin: str = env_first(["ZERODECK_NODE_BIN".clone()], "node".clone())
+        let opts = ImagePackageOptions {
+            mode: opts.mode,
+            tag: opts.tag,
+            version: opts.version,
+            build_id: opts.build_id,
+            arch: opts.arch,
+            image: opts.image,
+            outdir: opts.outdir,
+            root: opts.root,
+            docker_bin,
+            node_bin,
+            workdir: "".clone(),
+        }
+        match package_image(opts) {
+            .Ok(names) => {
+                for name in names {
+                    write_stdout(path_join(outdir.clone(), name))
+                }
+            }
+            .Err(err) => fail_and_exit("package failed: ${err}"),
+        }
+    } else if cmd == "plan" {
+        let cfg = make_api_config(globals, token)
+        let channel: str = require_arg(args.view_of(), "--channel".clone())
+        let sha_opt: Option<str> = optional_arg(args.view_of(), "--sha".clone())
+        let source: str = match sha_opt {
+            .Some(s) => s,
+            .None => {
+                match git_run(globals.root.clone(), ["rev-parse".clone(), "origin/main".clone()]) {
+                    .Ok(out) => out.trim().clone(),
+                    .Err(err) => {
+                        fail_and_exit("plan failed: ${err}")
+                        "".clone()
+                    }
+                }
+            }
+        }
+        let version_opt: Option<str> = optional_arg(args.view_of(), "--version".clone())
+        let cliff: str = env_first(["ZERODECK_CLIFF_BIN".clone(), "GIT_CLIFF_BIN".clone()], "git-cliff".clone())
+        match compute_plan_remote(cfg, globals.root.clone(), channel, source, cliff, version_opt) {
+            .Ok(plan) => {
+                let text: str = write_plan_json(plan)
+                match optional_arg(args.view_of(), "--output".clone()) {
+                    .Some(path) => {
+                        let bytes: [u8] = text
+                        let res: Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match res {
+                            .Ok(()) => write_stdout("wrote ${path}"),
+                            .Err(err) => fail_and_exit("plan output failed: ${err.kind}"),
+                        }
+                    }
+                    .None => write_stdout(text.trim().clone()),
+                }
+            }
+            .Err(err) => fail_and_exit("plan failed: ${err}"),
+        }
+    } else if cmd == "cut" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "release cut")
+        let channel: str = require_arg(args.view_of(), "--channel".clone())
+        let operation: str = require_arg(args.view_of(), "--operation".clone())
+        let sha: Option<str> = optional_arg(args.view_of(), "--sha".clone())
+        let version: Option<str> = optional_arg(args.view_of(), "--version".clone())
+        let tag: Option<str> = optional_arg(args.view_of(), "--tag".clone())
+        let offline: bool = arg_present(args.view_of(), "--offline".clone())
+        let cliff: str = env_first(["ZERODECK_CLIFF_BIN".clone(), "GIT_CLIFF_BIN".clone()], "git-cliff".clone())
+        let opts = CutOptions {
+            root: globals.root.clone(),
+            channel,
+            operation,
+            sha,
+            version,
+            tag,
+            offline,
+            cliff,
+        }
+        match cut_release(cfg, opts) {
+            .Ok(outcome) => write_stdout(cut_outcome_json(outcome).trim().clone()),
+            .Err(err) => fail_and_exit("cut failed: ${err}"),
+        }
+    } else if cmd == "promote-image-aliases" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "image alias promotion")
+        let tag: str = require_arg(args.view_of(), "--tag".clone())
+        let digest: str = require_arg(args.view_of(), "--digest".clone())
+        let image_version: str = require_arg(args.view_of(), "--image-version".clone())
+        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN".clone()], "docker".clone())
+        match promote_image_aliases_with(cfg, docker_bin, tag.clone(), digest, image_version) {
+            .Ok(()) => write_stdout("image aliases promoted for ${tag}"),
+            .Err(err) => fail_and_exit("promote-image-aliases failed: ${err}"),
+        }
+    } else if cmd == "docs-links" {
+        if args.len() < 2u64 || args[0u64] != "check" {
+            usage_and_exit("usage: zerodeck-release docs-links check <ROOT> [--require <PATH>]...")
+        }
+        let root: str = args[1u64].clone()
+        let required: Vec<str> = []
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--require" {
+                if i + 1u64 >= args.len() {
+                    usage_and_exit("a value is required for '--require'")
+                }
+                required.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+            if a.starts_with("--require=") {
+                required.push(a[10u64..a.len].clone())
+                i = i + 1u64
+                continue
+            }
+            usage_and_exit("unexpected docs-links argument: ${a}")
+        }
+        let root_exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { _ => false }
+        if !root_exists {
+            std.sys.Stdio.eprintln("root is not a directory: ${root}")
+            std.sys.Process.exit(2u8)
+        }
+        let root_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(root.clone())?)
+        } catch {
+            _ => .None,
+        }
+        match root_st_opt {
+            .Some(st) => {
+                if !(st.kind is .Dir) {
+                    std.sys.Stdio.eprintln("root is not a directory: ${root}")
+                    std.sys.Process.exit(2u8)
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("root is not a directory: ${root}")
+                std.sys.Process.exit(2u8)
+            }
+        }
+        match check_docs_links(root.clone(), required.view_of()) {
+            .Ok(report) => {
+                if report.failures.len() == 0u64 {
+                    let resolved_opt: Option<str> = try {
+                        .Some(std.sys.Fs.resolve(root.clone())?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let resolved: str = match resolved_opt {
+                        .Some(p) => p,
+                        .None => root.clone(),
+                    }
+                    write_stdout("documentation links ok: ${resolved}")
+                } else {
+                    for failure in report.failures {
+                        std.sys.Stdio.eprintln(failure)
+                    }
+                    std.sys.Stdio.eprintln("documentation check failed: ${report.failures.len()} problem(s)")
+                    std.sys.Process.exit(1u8)
+                }
+            }
+            .Err(err) => fail_and_exit("docs-links failed: ${err}"),
         }
     } else if cmd == "doctor" {
         let dist: Option<str> = optional_arg(args.view_of(), "--dist".clone())
@@ -619,6 +819,7 @@ pub fn main() needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
 } {
     provide { dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         main_run()

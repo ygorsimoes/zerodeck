@@ -1,0 +1,46 @@
+/// Captured subprocess execution helper for git, docker, node and git-cliff.
+namespace release
+
+pub struct ProcOutput {
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn ProcOutput.success(o: ProcOutput) -> bool {
+    o.code == 0i32
+}
+
+/// Runs `program` with `args`, capturing stdout/stderr. A non-zero exit is returned as data.
+pub fn run_program(program: str, args: [str]) -> Result<ProcOutput, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => return .Err("cannot run ${program}: ${err.kind}"),
+    }
+    let out: std.sys.Output = match res {
+        .Ok(o) => o,
+        .Err(err) => return .Err("cannot run ${program}: ${err.kind}"),
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32(),
+        _ => -1i32,
+    }
+    .Ok(ProcOutput { code, stdout: out.stdout.clone(), stderr: out.stderr.clone() })
+}
+
+/// Allocates a fresh v4 UUID, returning `None` when OS entropy is unavailable.
+pub fn gen_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
+    let res = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    .Some(res)
+}

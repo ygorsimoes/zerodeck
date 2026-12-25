@@ -41,10 +41,7 @@ defaults:
 jobs:
   prepare:
     name: Validate candidate
-    # TODO(#17): `just release candidate --verify` requires GitHub API subcommands in apps/release
-    # (still TODO(13b)), so candidate preparation stays gated.
-    # Original condition: if: startsWith(github.ref, 'refs/tags/v')
-    if: false
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -80,7 +77,6 @@ jobs:
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
         run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
-      # TODO(13b): `just release candidate --verify` requires GitHub API subcommands in apps/release.
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -502,10 +498,7 @@ jobs:
   aliases:
     name: Tag the published image by digest
     needs: [prepare, build, publish]
-    # TODO(#17): `just promote-image-aliases` / `zerodeck-release promote-image-aliases` is not
-    # wired in apps/release yet.
-    # Original condition: if: always() && needs.publish.result == 'success'
-    if: false
+    if: always() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -535,7 +528,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # TODO(13b): `promote-image-aliases` is not yet wired in apps/release.
       - name: Promote the published aliases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

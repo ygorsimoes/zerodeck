@@ -201,8 +201,25 @@ pub fn mutate_archive(
     }
 }
 
+priv fn packaging_set_mode(path: str, mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        err => return .Err("cannot open ${path}: ${err.kind}"),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, mode)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err("cannot chmod ${path}: ${err.kind}"),
+    }
+}
+
 /// Options for deterministic local packaging from pre-staged manual/managed directories.
-/// Docker extraction and frontend `node --check` remain in 13b/13c.
 pub struct LocalPackageOptions {
     pub mode: PackageMode,
     pub tag: str,
@@ -275,10 +292,12 @@ pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> n
                     e => return .Err("cannot read ${src}: ${e.kind}"),
                 }
                 try {
-                    std.sys.Fs.write_durable(dst, bytes.view_of(), .Stable)?
+                    std.sys.Fs.write_durable(dst.clone(), bytes.view_of(), .Stable)?
                 } catch {
                     e => return .Err("cannot write ${dst}: ${e.kind}"),
                 }
+                let dst_mode: u32 = if pair[1] == LAUNCHER { 0o644u32 } else { 0o755u32 }
+                packaging_set_mode(dst.clone(), dst_mode)?
                 produced.push(pair[1].clone())
                 if pair[1] == INSTALL {
                     let digest: str = sha256_hex(bytes.view_of())

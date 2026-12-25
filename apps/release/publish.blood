@@ -418,6 +418,29 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     let _ = ReleaseTag.parse(opts.tag.clone())?
+    match opts.profile {
+        .Some(profile) => {
+            if profile != "pr" && profile != "full" {
+                return .Err("--profile must be pr or full")
+            }
+            match opts.source_sha {
+                .Some(sha) => {
+                    if !is_valid_source_sha(sha) {
+                        return .Err("--source-sha must be a 40-character lowercase commit")
+                    }
+                }
+                .None => return .Err("--profile needs --source-sha"),
+            }
+        }
+        .None => match opts.source_sha {
+            .Some(sha) => {
+                if !is_valid_source_sha(sha) {
+                    return .Err("--source-sha must be a 40-character lowercase commit")
+                }
+            }
+            .None => {}
+        },
+    }
     let changed: bool = opts.from_draft
     let release: GithubRelease = fetch_release(cfg.clone(), opts.release_id)?
     assert_tag(release.clone(), opts.tag.clone())?
@@ -535,4 +558,125 @@ pub fn tag_release(
         return .Err("--target-commitish must be a 40-character commit")
     }
     create_release(cfg, tag, target_commitish, name, body, draft, prerelease)
+}
+
+priv fn trim_end_ws(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 {
+        let b: u8 = text.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[0u64..end].clone()
+}
+
+priv fn body_asset_table(records: [AssetRecord]) -> str {
+    let names: Vec<str> = []
+    for rec in records {
+        names.push(rec.name.clone())
+    }
+    // Sort records by name (insertion sort keeps this deterministic and dependency-free).
+    let sorted_names: Vec<str> = sorted_strings(mut names)
+    let lines: Vec<str> = []
+    lines.push("| Asset | Size | SHA-256 |".clone())
+    lines.push("|---|---|---|".clone())
+    for name in sorted_names {
+        for rec in records {
+            if rec.name == name {
+                lines.push("| `${name}` | ${rec.size} | `${rec.sha256}` |")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn parse_asset_table_file(path: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+    let text_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
+    } catch {
+        err => return .Err("cannot read asset table ${path}: ${err.kind}"),
+    }
+    let text_str: str = try {
+        std.bytes.to_str(text_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("asset table ${path} is not UTF-8"),
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text_str)?
+    } catch {
+        std.json.Bad { .. } => return .Err("asset table ${path} is not valid JSON"),
+    }
+    let keys_vals = match doc {
+        std.json.Value.Object { keys, values } => (keys, values),
+        _ => return .Err("asset table ${path} must be a JSON object"),
+    }
+    let keys = keys_vals.0
+    let values = keys_vals.1
+    if keys.len() != values.len() {
+        return .Err("asset table ${path} is malformed")
+    }
+    let records: Vec<AssetRecord> = []
+    for i in 0u64..keys.len() {
+        let rec = values[i].clone()
+        let sha: str = match rec.get_view("sha256") {
+            .Some(std.json.Value.Str { value }) => value.clone(),
+            _ => return .Err("asset ${keys[i]} has no sha256"),
+        }
+        let size: u64 = match rec.get_view("size") {
+            .Some(std.json.Value.Number { value }) => {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(value.text.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .Some(n) => n,
+                    .None => return .Err("asset ${keys[i]} has no size"),
+                }
+            }
+            _ => return .Err("asset ${keys[i]} has no size"),
+        }
+        records.push(AssetRecord { name: keys[i].clone(), sha256: sha, size })
+    }
+    .Ok(records)
+}
+
+/// Renders the asset table into `<!-- zerodeck-assets -->` in the release notes body.
+pub fn render_release_body(input: str, assets: Option<str>, output: str) -> Result<(), str> needs { std.sys.Fs } {
+    let body_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(input.clone(), 16_777_216u64)?
+    } catch {
+        err => return .Err("cannot read ${input}: ${err.kind}"),
+    }
+    let body: str = try {
+        std.bytes.to_str(body_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${input} is not UTF-8"),
+    }
+    let table: str = match assets {
+        .Some(path) => {
+            let records: Vec<AssetRecord> = parse_asset_table_file(path)?
+            body_asset_table(records.view_of())
+        }
+        .None => "_Assets are attached by CI._".clone(),
+    }
+    let rendered: str = trim_end_ws(body.replace("<!-- zerodeck-assets -->", table))
+    let parent: str = parent_dir(output.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    let bytes: [u8] = rendered
+    try {
+        std.sys.Fs.write_durable(output.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write ${output}: ${err.kind}"),
+    }
+    .Ok(())
 }

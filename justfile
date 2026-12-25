@@ -24,7 +24,7 @@ dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] &&
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
 blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.22")
-blood := if native == "true" { "" } else { "docker run --rm --user 0:0 -e HOME=/root -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood\" -w /workspace " + blood_image }
+blood := if native == "true" { "" } else { "docker run --rm --user 0:0 -e HOME=/root -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood\" -w /workspace " + blood_image }
 
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
@@ -224,10 +224,10 @@ sync-release-locks:
 
 # Run the Blood release tool (`apps/release`, `.blood/bin/zerodeck-release`) in the pinned Blood dev image.
 # Implemented commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`,
-# `assets`, `manifest`, `candidate`, `tag`, `publish`, `attest`, `verify`, `doctor`.
-# TODO(#17): `cut`, `body`, `verify-channel`, `provenance`, `package`, `qualify`,
-# `update-channels`, `preview-prepare`, `preview-publish`, `promote-image-aliases` and
-# `docs-links` are not yet wired; workflows gate jobs that need them.
+# `assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`,
+# `attest`, `verify`, `verify-descriptor`, `promote-image-aliases`, `docs-links`, `doctor`.
+# TODO(#17): `verify-channel`, `provenance`, `qualify`, `update-channels`,
+# `preview-prepare` and `preview-publish` are not yet wired; workflows gate jobs that need them.
 [group('runtime')]
 [positional-arguments]
 release *args:
@@ -468,10 +468,7 @@ promote-image-aliases repository tag digest image_version:
 [private]
 [positional-arguments]
 _promote-image-aliases repository tag digest image_version: _blood-build-release
-    # TODO(#17): wire `./.blood/bin/zerodeck-release` promote-image-aliases once GitHub/registry
-    # orchestration lands in apps/release.
-    @echo "error: TODO(13b): zerodeck-release promote-image-aliases is not yet ported to apps/release (repo={{ repository }} tag={{ tag }} digest={{ digest }} image_version={{ image_version }})" >&2
-    @exit 1
+    ./.blood/bin/zerodeck-release --repo "{{ repository }}" promote-image-aliases --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
 
 # Unpack a managed archive and require the packaged daemon to accept its embedded identity and
 # importable Python worker host
@@ -493,10 +490,7 @@ verify-managed-image image archive:
 
 [private]
 _dist mode tag image: _blood-build-release
-    # TODO(#17): wire `./.blood/bin/zerodeck-release` image extraction/packaging once Docker
-    # extraction lands in apps/release (archive.blood notes TODO(13b/13c)).
-    @echo "error: TODO(13b): zerodeck-release package (Docker extraction -> dist/) is not yet ported to apps/release (mode={{ mode }} tag={{ tag }} image={{ image }})" >&2
-    @exit 1
+    ./.blood/bin/zerodeck-release --root . package --mode "{{ mode }}" --tag "{{ tag }}" --image "{{ image }}" --outdir dist
 
 [private]
 _perf:
@@ -630,8 +624,6 @@ _check-runtime tag image:
     smoke fail
     stop_daemon
 
-    # TODO(#16/#17): `_dist`/`package` (Docker extraction -> dist/) is not wired in apps/release
-    # yet, so archive packaging and validation stay gated until that subcommand lands.
 
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
@@ -769,10 +761,7 @@ _release-scripts:
 
 [private]
 _docs-links: _blood-build-release
-    # TODO(#17): port the legacy Rust docs-links check (`zerodeck-release` docs_links suite)
-    # to apps/release.
-    @echo "error: TODO(13b): docs-links check is not yet ported to apps/release" >&2
-    @exit 1
+    {{ blood }} ./.blood/bin/zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md
 
 [private]
 _sync-release-locks: _blood-build-release

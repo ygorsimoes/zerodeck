@@ -41,19 +41,27 @@ Runs Decky plugins on a smaller, faster, security-first core.
 - **Migration complete (runtime & core).** All 43 Blood packages (7 apps, 35 packages,
   `tools/dto-gen`) pass `blood check` and the native test suite; see the
   [final migration report](docs/migration/final-report.md). Release cutting, signed channels,
-  previews, qualification and provenance verification are active; online `install.sh` channel
-  selection is still rejected in this build.
+  previews, qualification, provenance verification and the online `install.sh` channel flow are
+  active.
 
 ## Install on Steam Deck
 
-> [!WARNING]
-> **Online installation (`curl ... | bash`) channel selection is not enabled in this Blood build.**
-> `deploy/update/install.sh` and `apps/installer` currently reject online channel flags
-> (`--channel`/`--version`/`--pr`/`--beta`/`--full`). Automated release publishing, signed
-> channels, previews and packaged qualification are implemented. What works today:
-> - **Local verified archive installs** (`./deploy/update/install.sh --package <manual.tar.gz> --sha256 <hex> --generation <managed.tar.gz> --generation-sha256 <hex>`, with optional `--manifest` / `--signature`).
-> - **Source development runs** via `./scripts/dev-run.sh`.
-> - **Full Blood verification** via `just check-blood` (`blood check`, native tests, graph/version/license gates, DTO parity, and all 7 app builds).
+Install from **Konsole** in Desktop Mode with the signed channel installer:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+```
+
+`install.sh` verifies the pinned Blood helper, signed channel metadata and bounded archive
+downloads, then runs the journaled host transaction. Use `--channel stable|beta|testing`
+(`--beta` is an alias), `--version vX.Y.Z` for an exact signed descriptor, `--pr N [--full]` for
+an approved preview, and `--check`/`--dry-run` to inspect the signed plan without changing the
+host. From a checkout the same entry point is `./deploy/update/install.sh`.
+
+Local verified archive installs remain supported
+(`./deploy/update/install.sh --package <manual.tar.gz> --sha256 <hex> --generation <managed.tar.gz> --generation-sha256 <hex>`,
+with optional `--manifest` / `--signature`), as are source development runs via
+`./scripts/dev-run.sh` and full Blood verification via `just check-blood`.
 
 Stop Decky Loader before installing: both use `127.0.0.1:1337`, and ZeroDeck refuses to run while
 another process owns the port. The installer never modifies Decky's files.

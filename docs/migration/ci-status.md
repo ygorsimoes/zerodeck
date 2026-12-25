@@ -20,7 +20,10 @@ and lock license/source policy (`tools/check-graph.sh`, `tools/check-version.sh`
 `if: false` gates were removed after `apps/release` gained `cut`/`plan`/`body`/`package`/
 `assets`/`manifest`/`publish`/`promote-image-aliases` (D1) and `provenance`/`qualify`/
 `verify-predicate`/`verify-channel`/`sign-channel`/`update-channels`/`preview-*` plus the Blood
-packaged lifecycle harness (D2).
+packaged lifecycle harness (D2). The online `install.sh` channel/preview installer is active (D3):
+it uses the runtime DNS resolver and pinned HTTPS transport, verifies signed channel/exact-release
+metadata, streams bounded SHA-256-checked downloads through `copy_verified`, and records monotonic
+trust state.
 
 The `rust` job:
 
@@ -185,10 +188,11 @@ workspace run total of **742**):
   writes `dist/lifecycle-result.json`.
 - **`justfile` placeholders:** `_test-qualification` now runs the Blood packaged lifecycle
   harness instead of exiting 1, and `_docs-links` is wired to `release docs-links`.
-- **Online `install.sh` mode:** explicitly rejected by `deploy/update/install.sh` and
-  `apps/installer`; local signed archive installs and the local host transaction work. Online
-  channel selection, DNS resolution and verified remote downloads remain the next release-tooling
-  block.
+- **Online `install.sh` mode:** active through `deploy/update/install.sh` and
+  `apps/installer/online.blood`. Channel, exact-version and preview selection verify signed
+  metadata against the trusted root, enforce monotonic sequences/expiry/revocations, resolve hosts
+  through `dns_native`/`SystemResolver`, stream bounded SHA-256-checked downloads and hand them to
+  the `copy_verified` host transaction. Local signed archive installs remain supported.
 - **Residual `TODO(tls_native)` references (see [`final-report.md`](final-report.md)):**
   `apps/controller/network.blood:6,211,223` still rejects `.Https`, asserted by
   `apps/controller/network_tests.blood:689,696`; stale comments/error strings also remain in

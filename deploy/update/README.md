@@ -34,8 +34,9 @@ just test-qualification                # packaged qualification harness on exact
 `verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`, `provenance`,
 `qualify`, `verify-predicate`, `preview-prepare`, `preview-publish`, `preview-revoke`,
 `sign-preview-index`, `verify-preview-index`, `promote-image-aliases`, `docs-links`, `doctor`).
-The release, qualification, channel and preview workflows are active; online `install.sh` channel
-selection remains the next release-tooling step.
+The release, qualification, channel, preview and online `install.sh` workflows are active;
+`install.sh` verifies the pinned helper, signed metadata and bounded archive downloads before
+delegating to the authenticated host transaction.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable

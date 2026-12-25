@@ -84,7 +84,7 @@ for `cargo` / `crates/`.
 | Lifecycle, state & strict validation | ✅ | `zerodeck-updater` decisions/state → `activation`, `admin` (ADR 0024), `backup`, `boot_fs`, `host`, `host_fs`, `journal`, `journal_fs`, `selection`, `staging`, `state`, `trust` | `d02e5d9`, `587f143`, `ecca956`, `6c30b14` |
 | Audited Ed25519 (`trust_crypto`) | ✅ | Replaced pure crypto with `libsodium` (`sodium_ed25519.c`, `verify_strict` semantics); `std.crypto`/`pkg/tls` banned graph-wide | `72c5235`, `packages/lifecycle/trust_crypto/` |
 | Recovery (`zerodeck-recover`) | ✅ | `zerodeck-recover` → `apps/recover` depending only on `packages/lifecycle/recover_reader` | `b9ae00d` |
-| Installer (`zerodeck-install`) | ✅ | `zerodeck-updater` installer → `apps/installer` (local signed archive transaction; online flags rejected) | `1811733`, `45e7063`, `ab7253c` |
+| Installer (`zerodeck-install`) | ✅ | `zerodeck-updater` installer → `apps/installer` (local verified transaction and signed online channel/exact/preview flow) | `1811733`, `45e7063`, `ab7253c` |
 | Controller (`zerodeckctl`) | ✅ | `zerodeck-updater` controller → `apps/controller` (split `operations_*.blood`, admin, doctor, status, network) | `d3b032b`, `57a2e20`, `45e7063`, `f242cf1`, `6c30b14` |
 | Public CLI (`zerodeck`) | ✅ | `zerodeck-updater` CLI → `apps/cli` (`zerodeck_cli.main`, completions, delegation, privilege rules) | `8f63233`, `287682d`, `be82c13` |
 | Terminal dashboard | ✅ | `zerodeck-tui` → `packages/terminal` (pure state machine, input decoder, theme, renderer; `caps: []`) | `d16e1f5` |
@@ -117,13 +117,17 @@ The remaining CI gap is the `docker` job in `.github/workflows/ci.yml`: it does 
 `qualify-release.yml` on exact candidate archives instead of every PR. No workflow job is gated by
 `if: false`.
 
-### (b) Online `install.sh` mode explicitly rejected
+### (b) Online `install.sh` mode active (D3)
 
-Online selection flags (`--channel`, `--version`, `--pr`, `--beta`, `--full`) are intentionally
-rejected without mutation in `deploy/update/install.sh:73,135,139` and
-`apps/installer/main.blood:405,408,450`. Verified **local archive** installs (`--package`,
-`--sha256`, `--generation`, `--generation-sha256`, optional `--manifest`/`--signature`) work and
-are covered by `apps/installer/installer_tests.blood` and `deploy/update/tests/install-local-e2e.sh`.
+`deploy/update/install.sh` and `apps/installer/online.blood` implement online channel selection
+with `--channel`/`--version`/`--pr`/`--beta`/`--full` plus `--check`/`--dry-run`. The installer
+uses the runtime DNS resolver and pinned HTTPS policy, verifies signed channel/install/descriptor
+metadata and Ed25519 signatures against the trusted root, enforces monotonic sequences, expiry and
+preview revocations, streams bounded SHA-256-checked downloads through `copy_verified`, and
+writes monotonic `state/trust.json`. Verified **local archive** installs (`--package`,
+`--sha256`, `--generation`, `--generation-sha256`, optional `--manifest`/`--signature`) remain
+supported and are covered by `apps/installer/installer_tests.blood`,
+`apps/installer/online_tests.blood` and `deploy/update/tests/install-local-e2e.sh`.
 
 ### (c) Pending findings recorded
 

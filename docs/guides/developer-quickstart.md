@@ -37,12 +37,15 @@ just check-blood               # full CI Blood gate (check, graph, license, vers
 
 ## Install on a Steam Deck
 
-> [!WARNING]
-> Online `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) are
-> explicitly rejected in this Blood build. Automated release publishing, channels, previews and
-> qualification are active. Use local verified archives or `./scripts/dev-run.sh` today.
+From Konsole in Desktop Mode, with Decky Loader stopped, run the signed online installer
+(`--channel stable|beta|testing`, `--version vX.Y.Z`, `--pr N [--full]`, and `--check`/`--dry-run`
+are supported):
 
-From Konsole in Desktop Mode, with Decky Loader stopped, pass a verified local archive pair:
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+```
+
+Local verified archives remain available:
 
 ```bash
 ./deploy/update/install.sh \

@@ -38,17 +38,26 @@ path.
 
 ## Install
 
-> [!WARNING]
-> **Online channel selection is not yet enabled:** online `install.sh` selectors (`--channel`,
-> `--version`, `--pr`, `--beta`, `--full`) are disabled in this Blood build. Both
-> `deploy/update/install.sh` and `apps/installer` reject them without mutating the host. Automated
-> release publishing and qualification are active. Use a **local verified archive pair** (below)
-> or `./scripts/dev-run.sh` for source runs today.
+### Online channel install (Konsole)
+
+Open **Konsole** in Desktop Mode as your normal desktop user and run the signed channel installer:
+
+```bash
+curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+```
+
+The installer defaults to **Stable**. Use `--channel stable|beta|testing` (or `--beta`),
+`--version vX.Y.Z` to pin one exact signed release descriptor, and `--pr N [--full]` to install
+the official baseline and switch to an approved preview. Add `--check`/`--dry-run` to verify the
+signed metadata and print the plan without changing the host. `install.sh` verifies the pinned
+Blood helper and signed channel/install metadata, bounds every archive download by its signed
+size, verifies SHA-256 before extraction and delegates the host transaction to
+`zerodeck-install`.
 
 ### Local verified archive install (Konsole)
 
-Open **Konsole** in Desktop Mode as your normal desktop user and pass both verified release
-archives and their SHA-256 digests:
+For offline or manual installs, pass both verified release archives and their SHA-256 digests to
+the checkout entry point:
 
 ```bash
 ./deploy/update/install.sh \
@@ -61,13 +70,14 @@ before installation.
 
 ### With the desktop launcher
 
-The release train publishes `ZeroDeck-Install.desktop` with each release. Until online channel
-selection is enabled, use the local verified archive install above.
+The release train publishes `ZeroDeck-Install.desktop` with each release. It runs the signed
+online `install.sh` flow from the release assets.
 
 ### What the installer verifies
 
-- Both the signed install manifest and the archives, including their shared build identity, before
-  changing anything.
+- The trusted root, signed channel or exact-release metadata and signatures, monotonic sequence
+  and expiry before trusting any release target.
+- Both archives' bytes and hashes, including their shared build identity, before changing anything.
 - Free space on the update and temporary filesystems, including extraction and recovery copies.
 - The managed systemd service and the authenticated `/readyz` identity before reporting success.
 - A journaled rollback on failure: the previous generation stays selectable and every journaled

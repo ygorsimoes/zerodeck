@@ -170,7 +170,8 @@ must fail with its own exception. Daemon logs are printed when it fails. Archive
 qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
 The CI `docker` job still does not export a `ci-package` artifact or invoke
 `just test-qualification`; packaged qualification runs in `qualify-release.yml` on the candidate
-archives. Online `install.sh` channel selection remains disabled.
+archives. The online `install.sh` channel/exact/preview selection is active and verifies signed
+metadata and bounded downloads before the host transaction.
 
 The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
 Because `package.lock` (Blood 0.0.22) has no license field, `package-licenses.json` is the reviewed

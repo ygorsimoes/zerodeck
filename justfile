@@ -745,6 +745,7 @@ _test-privileged:
 [private]
 _release-scripts:
     bash deploy/update/tests/entrypoints.sh
+    bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
     {{ blood }} blood pkg fetch
     {{ blood }} blood test --engine native apps/release

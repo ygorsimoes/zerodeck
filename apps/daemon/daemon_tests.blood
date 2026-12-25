@@ -11,6 +11,20 @@ test "parse_port accepts valid ports and rejects out-of-range or non-numeric inp
     assert parse_port("-1") is .None
 }
 
+test "healthcheck maps wildcard binds to loopback probe hosts and headers" {
+    assert healthcheck_probe_host("0.0.0.0") == "127.0.0.1"
+    assert healthcheck_probe_host("::") == "::1"
+    assert healthcheck_probe_host("[::]") == "::1"
+    assert healthcheck_probe_host("127.0.0.1") == "127.0.0.1"
+    assert healthcheck_probe_host("::1") == "::1"
+    assert healthcheck_probe_host("[::1]") == "::1"
+    assert healthcheck_probe_host("localhost") == "localhost"
+    assert healthcheck_host_header("0.0.0.0", 1337u16) == "127.0.0.1:1337"
+    assert healthcheck_host_header("::", 1337u16) == "[::1]:1337"
+    assert healthcheck_host_header("::1", 1337u16) == "[::1]:1337"
+    assert healthcheck_host_header("localhost", 1337u16) == "localhost:1337"
+}
+
 test "generate_auth_token produces distinct 64-char hex tokens" {
     provide { std.sys.Host } {
         let t1 = generate_auth_token()?

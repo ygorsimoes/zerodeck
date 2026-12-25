@@ -695,7 +695,12 @@ pub fn spawn_plugin_worker(
     // Send startup probe (type 3) and wait for matching ready response.
     let probe_line = "{\"type\":3,\"generation\":${std.json.encode(worker.generation)},\"probe\":0}\n"
     worker.tx_buf.push_str(probe_line)
-    let deadline = std.sys.Clock.now() + STARTUP_PROBE_TIMEOUT_NS
+    let probe_start = std.sys.Clock.now()
+    let deadline = if probe_start > u64.MAX - STARTUP_PROBE_TIMEOUT_NS {
+        u64.MAX
+    } else {
+        probe_start + STARTUP_PROBE_TIMEOUT_NS
+    }
     loop {
         let (next_off, send_dead) = send_all_nonblock(worker.sock, mut worker.tx_buf, mut worker.tx_off)
         worker.tx_off = next_off

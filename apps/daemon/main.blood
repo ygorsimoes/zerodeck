@@ -492,12 +492,15 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     apply_loader_settings(mut coord)
     init_admin(mut coord)
 
-    let workers = Vec.new_linear<PluginWorker>()
-    let eff_cfg = cfg.clone()
     let is_root = match std.os.current_euid() {
         .Some(uid) => uid == 0u32,
-        .None => false,
+        .None => {
+            std.sys.Stdio.eprintln("zerodeckd cannot determine effective uid; refusing to start")
+            return 1i32
+        }
     }
+    let workers = Vec.new_linear<PluginWorker>()
+    let eff_cfg = cfg.clone()
     if is_root && (eff_cfg.host_uid is .None || eff_cfg.host_gid is .None) {
         match storage.resolve_host_user(eff_cfg.user_home, eff_cfg.host_user) {
             .Ok(identity) => {
@@ -569,7 +572,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         tick_ms: 5u64,
     }
 
-    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
+    let plugin_cache = PluginDirCache.new(cfg.plugins_dir.clone())
+    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir) } {
         try {
             let s = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
             .Some(move s)
@@ -585,6 +589,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         }
     }
     let .Some(server) = move server_opt else {
+        plugin_cache.release()
         ws_loop.close()
         stop_all_workers(move workers)
         queue.release()
@@ -611,7 +616,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let notified_stopping = false
     let shutdown_deadline_ns: u64 = 0u64
 
-    provide { FsGatewayAssets(cfg.plugins_dir, cfg.frontend_dir, cfg.runtime_dir) } {
+    provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir) } {
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
@@ -623,7 +628,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             if server.is_draining() && !notified_stopping {
                 notified_stopping = true
                 coord.shutting_down = true
-                shutdown_deadline_ns = now_ns + SHUTDOWN_BUDGET_MS * 1_000_000u64
+                let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
+                shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
                 let _ = try notify.notify("STOPPING=1")
                 std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
             }
@@ -673,6 +679,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
 
     ws_loop.close()
     server.close()
+    plugin_cache.release()
     queue.release()
     stop_all_workers(move workers)
     std.sys.Stdio.eprintln("zerodeckd stopped")

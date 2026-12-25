@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         libc6-dev \
+        libssl-dev \
         lld \
     && rm -rf /var/lib/apt/lists/*
 
@@ -227,6 +228,7 @@ RUN test -n "${ZERODECK_BUILD_ID}" \
     fi \
     && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        libssl3 \
         python3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 zerodeck \

@@ -96,6 +96,7 @@ Blood verification recipes are `check-blood` (with `check-rust` kept as an alias
 | LLD | `Ubuntu LLD 18.1.3 (compatible with GNU linkers)` |
 | Python | `Python 3.12.3` |
 | glibc (image) | `ldd (Ubuntu GLIBC 2.39-0ubuntu8.14) 2.39` |
+| OpenSSL | `libssl-dev` (build/dev stages), `libssl3` (`runtime` stage) — required by `packages/platform/tls_native` |
 | git | `git version 2.43.0` |
 
 ## Local verification (working tree)

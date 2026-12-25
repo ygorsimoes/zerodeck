@@ -243,6 +243,7 @@ priv fn pump_daemon(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Fs,
+    tls_native.TlsClient,
 } {
     let t = 0u64
     while t < turns {
@@ -295,6 +296,7 @@ priv fn roundtrip_ws(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Fs,
+    tls_native.TlsClient,
 } {
     let _ = client.send_ws_text(text)
     let received = Vec.new<str>()
@@ -342,6 +344,7 @@ priv fn upgrade_ws(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Fs,
+    tls_native.TlsClient,
 } {
     let req = make_upgrade_request(path_and_query, extra_headers)
     let _ = client.send_nb(req.view_of())
@@ -370,6 +373,7 @@ priv fn open_test_server(
     queue: gateway_http.WsDetachQueue,
 ) -> Option<gateway_http.GatewayServer> needs {
     gateway_http.PluginAssetLoader,
+    tls_native.TlsClient,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -386,7 +390,7 @@ priv fn open_test_server(
 }
 
 test "daemon HTTP routes, auth token, readiness and plugin asset with real loopback client" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -514,7 +518,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
 }
 
 test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-ws")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -649,7 +653,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
 }
 
 test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC indeterminate" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-id41")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -816,7 +820,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 }
 
 test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -874,6 +878,7 @@ priv fn http_once_test(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Fs,
+    tls_native.TlsClient,
 } {
     let client = match (try open_client(port)) {
         .Ok(c) => c,
@@ -895,7 +900,7 @@ priv fn http_once_test(
 }
 
 test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, tls_native.TlsHost, tls_native.NativeTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -986,6 +991,247 @@ test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods 
             assert missing.contains("404")
             let missing_unauth = http_once_test(mut server, mut ws_loop, queue, mut workers, mut coord, port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assert missing_unauth.contains("403")
+        }
+    }
+}
+
+priv fn tls_e2e_run_cmd(prog: str, args: [str]) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code.to_i32(),
+            _ => -1i32,
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn tls_e2e_parse_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    if val == 0u64 || val > 65535u64 {
+        .None
+    } else {
+        .Some(val.to_u16())
+    }
+}
+
+priv fn tls_e2e_wait_port(port_path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < attempts {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(port_path)
+        if text_opt is .Some(text) {
+            if tls_e2e_parse_u16(text.trim()) is .Some(p) {
+                return .Some(p)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn tls_e2e_py_server() -> str {
+    let s = std.text.with_capacity(2048u64)
+    s.push("import os, socket, ssl, sys\n")
+    s.push("cert, key, port_file, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n")
+    s.push("ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n")
+    s.push("ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n")
+    s.push("ctx.set_alpn_protocols(['http/1.1'])\n")
+    s.push("ctx.load_cert_chain(certfile=cert, keyfile=key)\n")
+    s.push("sni_seen = {'v': ''}\n")
+    s.push("def on_sni(sock, name, _ctx):\n")
+    s.push("    sni_seen['v'] = name or ''\n")
+    s.push("ctx.sni_callback = on_sni\n")
+    s.push("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+    s.push("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+    s.push("srv.bind(('127.0.0.1', 0))\n")
+    s.push("srv.listen(8)\n")
+    s.push("srv.settimeout(10.0)\n")
+    s.push("port = srv.getsockname()[1]\n")
+    s.push("tmp = port_file + '.tmp'\n")
+    s.push("with open(tmp, 'w') as f: f.write(str(port))\n")
+    s.push("os.replace(tmp, port_file)\n")
+    s.push("for _ in range(count):\n")
+    s.push("    try:\n")
+    s.push("        conn, _ = srv.accept()\n")
+    s.push("    except OSError:\n")
+    s.push("        break\n")
+    s.push("    sni_seen['v'] = ''\n")
+    s.push("    conn.settimeout(5.0)\n")
+    s.push("    try:\n")
+    s.push("        with ctx.wrap_socket(conn, server_side=True) as tls_sock:\n")
+    s.push("            data = b''\n")
+    s.push("            while b'\\r\\n\\r\\n' not in data and len(data) < 16384:\n")
+    s.push("                chunk = tls_sock.recv(4096)\n")
+    s.push("                if not chunk: break\n")
+    s.push("                data += chunk\n")
+    s.push("            line = data.split(b'\\r\\n', 1)[0].decode('latin1', 'replace')\n")
+    s.push("            method = line.split(' ', 1)[0] if line else 'GET'\n")
+    s.push("            sni = sni_seen['v']\n")
+    s.push("            body = f'https-ok sni={sni}'.encode('utf-8')\n")
+    s.push("            hdr = (\n")
+    s.push("                'HTTP/1.1 200 OK\\r\\n'\n")
+    s.push("                f'Content-Length: {len(body)}\\r\\n'\n")
+    s.push("                f'X-Received-Sni: {sni}\\r\\n'\n")
+    s.push("                'Content-Type: text/plain\\r\\n'\n")
+    s.push("                'Connection: close\\r\\n\\r\\n'\n")
+    s.push("            ).encode('latin1')\n")
+    s.push("            tls_sock.sendall(hdr if method == 'HEAD' else hdr + body)\n")
+    s.push("            try: tls_sock.unwrap()\n")
+    s.push("            except OSError: pass\n")
+    s.push("    except (ssl.SSLError, OSError):\n")
+    s.push("        try: conn.close()\n")
+    s.push("        except OSError: pass\n")
+    s.push("srv.close()\n")
+    s
+}
+
+priv fn tls_e2e_serve_once(
+    listener: std.os.Fd,
+    cfg: gateway_fetch.FetchConfig,
+) -> gateway_fetch.FetchOutcome needs {
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    match (try gateway_fetch.serve_fetch_once(listener, cfg, b"Date: Fri, 25 Dec 2026 00:00:00 GMT\r\n")) {
+        .Ok(o) => o,
+        .Err(_) => gateway_fetch.FetchOutcome { status: 0u16, bytes_streamed: 0u64, completed: false },
+    }
+}
+
+priv fn tls_e2e_roundtrip(
+    px_l: std.os.Fd,
+    px_port: u16,
+    cfg: gateway_fetch.FetchConfig,
+    req: str,
+) -> (gateway_fetch.FetchOutcome, str) needs {
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    scope {
+        let px = fork { tls_e2e_serve_once(px_l, cfg) }
+        let resp = ""
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(px_port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))) is .Ok(fd) {
+            let _ = try std.sys.Net.send(fd, req)
+            let out = std.bytes.Bytes.new()
+            let scratch = std.bytes.Bytes.with_capacity(4096u64)
+            loop {
+                scratch.clear()
+                match (try std.sys.Net.recv_upto(fd, mut scratch, 4096u64)) {
+                    .Ok(0u64) | .Err(_) => break,
+                    .Ok(_) => out.push_bytes(scratch.view_of()),
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+            resp = std.text.from_utf8_lossy(out.view_of())
+        }
+        let outcome = std.tasks.Task.join_ok<gateway_fetch.FetchOutcome>(move px)
+        (outcome, resp)
+    }
+}
+
+test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cert or host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-tls")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cert = "${td.path()}/cert.pem"
+        let key = "${td.path()}/key.pem"
+        let port_file = "${td.path()}/port"
+        let gen_rc = tls_e2e_run_cmd(
+            "openssl",
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.clone(),
+                "-out",
+                cert.clone(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=pinned.test",
+                "-addext",
+                "subjectAltName=DNS:pinned.test,IP:127.0.0.1",
+            ],
+        )
+        assert gen_rc == 0i32
+
+        let px_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close_quiet(move px_l) }
+        let px_port = std.sys.Net.local_port(px_l)?
+        let script = tls_e2e_py_server()
+        let entries: Vec<gateway_fetch.DnsEntry> = [
+            gateway_fetch.loopback_dns_entry_for_testing("pinned.test"),
+            gateway_fetch.loopback_dns_entry_for_testing("wrong.test"),
+        ]
+
+        scope {
+            let srv = fork {
+                let _ = tls_e2e_run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "4"])
+            }
+            let port_opt = tls_e2e_wait_port(port_file, 150u64)
+            let .Some(up_port) = port_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("HTTPS test server did not publish port")
+                return
+            }
+
+            let cfg_trusted = gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])
+            cfg_trusted.tls_ca_file = cert.clone()
+            let cfg_system_ca = gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])
+
+            let (o1, r1) = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                tls_e2e_roundtrip(px_l, px_port, cfg_trusted.clone(), "GET /fetch?fetch_url=https://pinned.test:${up_port}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            }
+            let (o2, r2) = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                tls_e2e_roundtrip(px_l, px_port, cfg_trusted.clone(), "HEAD /fetch?fetch_url=https://pinned.test:${up_port}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            }
+            let (o3, r3) = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                tls_e2e_roundtrip(px_l, px_port, cfg_trusted.clone(), "GET /fetch?fetch_url=https://wrong.test:${up_port}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            }
+            let (o4, r4) = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                tls_e2e_roundtrip(px_l, px_port, cfg_system_ca, "GET /fetch?fetch_url=https://pinned.test:${up_port}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+
+            // 1. Pinned hostname GET over loopback IP -> 200 with SNI = pinned.test
+            assert o1.status == 200u16
+            assert r1.contains("x-received-sni: pinned.test")
+            assert r1.contains("https-ok sni=pinned.test")
+            // 2. Pinned hostname HEAD over loopback IP -> 200 with SNI = pinned.test, no body
+            assert o2.status == 200u16
+            assert r2.contains("x-received-sni: pinned.test")
+            assert !r2.contains("https-ok sni=")
+            // 3. Wrong hostname (DNS pinned to same IP) -> 502 verification failure
+            assert o3.status == 502u16
+            assert r3.contains("certificate verification failed")
+            // 4. Untrusted self-signed cert with default system CA store -> 502 verification failure
+            assert o4.status == 502u16
+            assert r4.contains("certificate verification failed")
         }
     }
 }

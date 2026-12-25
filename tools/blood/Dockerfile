@@ -46,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         libc6-dev \
+        libssl-dev \
         lld \
         python3 \
     && rm -rf /var/lib/apt/lists/*

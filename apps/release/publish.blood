@@ -311,7 +311,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
 }
 
 priv fn fetch_release(cfg: ApiConfig, release_id: u64) -> Result<GithubRelease, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     match get_release(cfg, release_id)? {
         .Some(r) => .Ok(r),
@@ -367,14 +367,14 @@ priv fn publish_write_file(path: str, bytes: [u8]) -> Result<(), str> needs { st
 }
 
 priv fn download_asset_to(cfg: ApiConfig, asset_id: u64, path: str) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     let bytes: Vec<u8> = download_asset(cfg, asset_id)?
     publish_write_file(path, bytes.view_of())
 }
 
 priv fn download_matches(cfg: ApiConfig, asset_id: u64, expected_sha: str) -> Result<bool, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let bytes: Vec<u8> = download_asset(cfg, asset_id)?
     let actual: str = sha256_hex(bytes.view_of())
@@ -382,7 +382,7 @@ priv fn download_matches(cfg: ApiConfig, asset_id: u64, expected_sha: str) -> Re
 }
 
 priv fn remote_matches(cfg: ApiConfig, release: GithubRelease, dist: str, names: [str]) -> Result<bool, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     assert_remote_asset_set(release.clone(), names)?
     for name in names {
@@ -399,7 +399,7 @@ priv fn remote_matches(cfg: ApiConfig, release: GithubRelease, dist: str, names:
 }
 
 priv fn upload_one(cfg: ApiConfig, release: GithubRelease, dist: str, name: str) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     let path: str = path_join(dist.clone(), name.clone())
     let bytes: Vec<u8> = try {
@@ -415,7 +415,7 @@ priv fn upload_one(cfg: ApiConfig, release: GithubRelease, dist: str, name: str)
 /// A published release is never modified: mismatched bytes fail closed and ask for a new version.
 /// Draft uploads are idempotent and replace only assets whose remote digest differs.
 pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOutcome, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     let _ = ReleaseTag.parse(opts.tag.clone())?
     let changed: bool = opts.from_draft
@@ -528,7 +528,7 @@ pub fn tag_release(
     draft: bool,
     prerelease: bool,
 ) -> Result<GithubRelease, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let _ = ReleaseTag.parse(tag.clone())?
     if target_commitish.len > 0u64 && target_commitish.len != 40u64 {

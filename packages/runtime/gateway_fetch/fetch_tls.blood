@@ -1,0 +1,44 @@
+/// Pure non-FFI client TLS port re-exported from `tls_native.TlsClient`.
+///
+/// Keeping `FetchTls` free of `.Ffi` lets `gateway_http`, `GatewayDaemonStreamApp`,
+/// `GatewayFullApp`, and `release.request` compose without FFI capability requirements.
+/// Only roots (`main` and tests) bind a concrete layer (`tls_native.NativeTls` over
+/// `tls_native.TlsHost`, or `DisabledFetchTls` for pure unit tests that do not exercise HTTPS).
+namespace gateway_fetch
+
+/// Re-exported pure TLS service bundle (zero `.Ffi`).
+pub bundle FetchTls = { tls_native.TlsClient }
+
+/// Pure fail-closed `FetchTls` layer delegating to `tls_native.DisabledTls` (zero `.Ffi`).
+pub layer DisabledFetchTls: tls_native.TlsClient needs { std.sys.Net } {
+    fn connect_fd_with_ca(
+        move fd: std.os.Fd,
+        server_name: str,
+        verify_host: str,
+        timeout_ms: u64,
+        alpn: [str],
+        ca_file: str,
+    ) -> tls_native.TlsStream fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.connect_fd_with_ca(move fd, server_name, verify_host, timeout_ms, alpn, ca_file)?
+        }
+    }
+
+    fn write(s: tls_native.TlsStream, data: [u8], timeout_ms: u64) -> u64 fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.write(s, data, timeout_ms)?
+        }
+    }
+
+    fn read(s: tls_native.TlsStream, max_bytes: u64, timeout_ms: u64) -> tls_native.ReadResult fails { tls_native.TlsError } {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.read(s, max_bytes, timeout_ms)?
+        }
+    }
+
+    fn close(move s: tls_native.TlsStream) {
+        provide { tls_native.DisabledTls } {
+            tls_native.TlsClient.close(move s)
+        }
+    }
+}

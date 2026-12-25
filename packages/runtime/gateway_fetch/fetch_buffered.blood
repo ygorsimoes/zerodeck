@@ -19,7 +19,7 @@ pub struct BufferedFetchResponse {
 pub fn handle_fetch_buffered(
     cfg: FetchConfig,
     req: http.Request,
-) -> BufferedFetchResponse needs { HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> BufferedFetchResponse needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let query = req.query()
     let path = req.path()
     if !std.bytes.eq(path, "/fetch") {

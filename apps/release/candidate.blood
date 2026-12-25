@@ -189,7 +189,7 @@ priv fn validate_candidate_manifest(
 
 /// Verifies a draft or published candidate against the API and reports what the pipeline needs.
 pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Result<CandidateOutcome, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     if opts.channel != "stable" && opts.channel != "beta" {
         return .Err("--channel must be stable or beta")

@@ -698,3 +698,45 @@ test "apply_dir_mode and create_dir_mode refuse symlinks and leave symlink targe
         assert (std.sys.Fs.lstat(file_path)?.mode.to_u32() & 511u32) == 384u32
     }
 }
+
+test "normalized_abs rejects double slashes, dot segments, and trailing slashes" {
+    assert normalized_abs("/home/.zerodeck/state/update.json")
+    assert normalized_abs("/")
+    assert !normalized_abs("")
+    assert !normalized_abs("relative/path")
+    assert !normalized_abs("/home//.zerodeck/state")
+    assert !normalized_abs("/home/./.zerodeck/state")
+    assert !normalized_abs("/home/../etc/passwd")
+    assert !normalized_abs("/home/.zerodeck/")
+}
+
+test "read_tree_modes fails closed on malformed, non-object, and duplicate entries" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-modes-strict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let backup: str = std.path.join(td.path().clone(), "bak")
+        let mpath: str = "${backup}.modes"
+
+        write_file(mpath, "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"sub\",\"mode\":493,\"directory\":true}]")?
+        match read_tree_modes(backup) {
+            .Ok(m) => {
+                assert lookup_saved_mode(m, "a.txt", false) == .Some(420u32)
+                assert lookup_saved_mode(m, "sub", true) == .Some(493u32)
+                assert lookup_saved_mode(m, "a.txt", true) is .None
+            }
+            .Err(_) => assert false,
+        }
+
+        // Missing mode fails closed.
+        write_file(mpath, "[{\"path\":\"a.txt\",\"directory\":false}]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+
+        // Non-object entry fails closed.
+        write_file(mpath, "[42]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+
+        // Duplicate (path, directory) fails closed.
+        write_file(mpath, "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"a.txt\",\"mode\":384,\"directory\":false}]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+    }
+}

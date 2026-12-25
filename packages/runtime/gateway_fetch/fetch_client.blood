@@ -64,8 +64,7 @@ pub fn FetchConfig.default() -> FetchConfig {
 /// Typed failure returned by `open_upstream_pinned` and `UpstreamStream.read_chunk`.
 pub enum FetchError {
     Policy { error: network_policy.PolicyError },
-    /// Outbound HTTPS requested after passing policy validation.
-    /// `TODO(tls_native)`: wire native mbedTLS/OpenSSL provider when available.
+    /// Outbound HTTPS requested while the active `TlsClient` provider is disabled.
     TlsNotAvailable { host: str, port: u16 },
     Timeout { phase: str },
     Upstream { detail: str },
@@ -85,7 +84,7 @@ pub fn fetch_error_status(err: FetchError) -> u16 {
 pub fn fetch_error_message(err: FetchError) -> str {
     match err {
         .Policy { error } => network_policy.policy_error_message(error),
-        .TlsNotAvailable { .. } => "TODO(tls_native): outbound HTTPS is not yet implemented",
+        .TlsNotAvailable { .. } => "outbound HTTPS is not available in this build",
         .Timeout { phase } => {
             let s = std.text.with_capacity(phase.len() + 32u64)
             s.push("upstream request timed out during ")

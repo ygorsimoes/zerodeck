@@ -105,7 +105,7 @@ pub struct GatewayConfig {
     pub auth_token: str,
     /// Optional override of the `/fetch` proxy configuration (tests use a loopback policy).
     pub fetch_config: Option<gateway_fetch.FetchConfig> = Option<gateway_fetch.FetchConfig>.None,
-    /// Deterministic extra hostname mappings for `/fetch` resolution (`LiteralResolver` when empty).
+    /// Deterministic extra hostname mappings for `/fetch` resolution (inherits ambient `HostResolver` when empty).
     pub fetch_resolver_entries: Vec<gateway_fetch.DnsEntry> = []
     /// Optional wall-clock seconds used to ignore future `If-Modified-Since` dates.
     pub now_secs: Option<u64> = Option<u64>.None,

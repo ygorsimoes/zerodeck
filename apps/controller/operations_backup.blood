@@ -160,8 +160,9 @@ fn ops_backup_tar_limits() -> archives.TarLimits {
 
 fn ops_backup_safe_mode(mode: u32, is_dir: bool) -> u32 {
     let masked = mode & 0o755u32
-    if masked == 0u32 {
-        if is_dir { 0o755u32 } else { 0o644u32 }
+    // Preserve intentional 0o000 on regular files; ensure directories remain traversable.
+    if masked == 0u32 && is_dir {
+        0o755u32
     } else {
         masked
     }
@@ -392,7 +393,7 @@ fn ops_backup_append_file_stream(
     let in_fd = match opened {
         .Ok(f) => f,
         .Err(err) => {
-            if err.kind is .Other { .. } {
+            if err.kind is .Other { code, .. } && code == std.os.ELOOP {
                 return .Err(op_fail("refusing to archive the symlink ${path}"))
             }
             return .Err(op_fail("cannot read '${path}': ${err.kind}"))

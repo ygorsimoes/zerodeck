@@ -20,6 +20,10 @@ test "help and version print the public contract" {
         assert std.text.contains(help.stdout.clone(), "new verified archive")
         assert std.text.contains(help.stdout.clone(), "must not already exist")
         assert std.text.contains(help.stdout.clone(), "0600")
+        assert std.text.contains(help.stdout.clone(), "dashboard")
+        assert std.text.contains(help.stdout.clone(), "recover")
+        assert std.text.contains(help.stdout.clone(), "admin")
+        assert std.text.contains(help.stdout.clone(), "steam-preflight")
         let backup_help = run_cli(["backup".clone(), "--help".clone()])
         assert backup_help.exit_code == 0u8
         assert std.text.contains(backup_help.stdout.clone(), "new verified archive")

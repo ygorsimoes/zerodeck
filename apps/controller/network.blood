@@ -283,7 +283,11 @@ fn net_fetch_request_bounded_mode_ca(
         local_direct,
     }
     let start_ns = std.sys.Clock.now()
-    let deadline_ns = if total_timeout_ns > 0u64 { start_ns + total_timeout_ns } else { 0u64 }
+    let deadline_ns = if total_timeout_ns > 0u64 {
+        if start_ns > u64.MAX - total_timeout_ns { u64.MAX } else { start_ns + total_timeout_ns }
+    } else {
+        0u64
+    }
     let upstream = match (try gateway_fetch.open_upstream_pinned(
         cfg,
         method,

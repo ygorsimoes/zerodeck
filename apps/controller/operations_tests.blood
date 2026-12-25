@@ -2075,3 +2075,11 @@ test "backup and restore round-trip nested plugin paths longer than 100 and 255 
         assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), rel_290))? == "{\"len\":\"over-255\"}"
     }
 }
+
+test "ops_backup_safe_mode preserves 0o000 for files and keeps directories traversable" {
+    assert ops_backup_safe_mode(0o000u32, false) == 0o000u32
+    assert ops_backup_safe_mode(0o000u32, true) == 0o755u32
+    assert ops_backup_safe_mode(0o640u32, false) == 0o640u32
+    assert ops_backup_safe_mode(0o777u32, true) == 0o755u32
+    assert ops_backup_safe_mode(0o666u32, false) == 0o644u32
+}

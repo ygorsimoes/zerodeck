@@ -456,6 +456,13 @@ int32_t zc_tls_connect_fd(
     /* SSL_set_bio takes ownership of bio (single ref shared for read/write). */
     SSL_set_bio(conn->ssl, bio, bio);
 
+    /* Non-blocking async handshake setup mode: UINT64_MAX returns the configured connection
+     * before any SSL_connect, to be driven one step at a time via zc_tls_handshake_step. */
+    if (timeout_ms == UINT64_MAX) {
+        *handle_out = (uint64_t)(uintptr_t)conn;
+        return ZC_TLS_OK;
+    }
+
     int64_t deadline = deadline_from_timeout(timeout_ms);
     for (;;) {
         ERR_clear_error();
@@ -744,4 +751,141 @@ int32_t zc_tls_alpn(
     memcpy(out, proto, proto_len);
     if (out_len != NULL) *out_len = (uint64_t)proto_len;
     return ZC_TLS_OK;
+}
+
+#define ZC_TLS_WANT_READ  9
+#define ZC_TLS_WANT_WRITE 10
+
+static int32_t tls_verify_completed_handshake(
+    zc_tls_conn *conn,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    long vr = SSL_get_verify_result(conn->ssl);
+    if (vr != X509_V_OK) {
+        write_err(err_buf, err_cap, err_len_out, X509_verify_cert_error_string(vr));
+        return ZC_TLS_ERR_VERIFY;
+    }
+    X509 *peer = SSL_get1_peer_certificate(conn->ssl);
+    if (peer == NULL) {
+        write_err(err_buf, err_cap, err_len_out, "peer did not present a certificate");
+        return ZC_TLS_ERR_VERIFY;
+    }
+    unsigned int fp_len = 0;
+    if (X509_digest(peer, EVP_sha256(), conn->fingerprint, &fp_len) == 1 && fp_len == ZC_TLS_FP_LEN) {
+        conn->has_fingerprint = 1;
+    }
+    X509_free(peer);
+    return ZC_TLS_OK;
+}
+
+int32_t zc_tls_handshake_step(
+    uint64_t handle,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    if (err_len_out != NULL) *err_len_out = 0;
+    if (handle == 0) {
+        write_err(err_buf, err_cap, err_len_out, "closed TLS stream");
+        return ZC_TLS_ERR_CLOSED;
+    }
+    zc_tls_conn *conn = (zc_tls_conn *)(uintptr_t)handle;
+    ERR_clear_error();
+    int ret = SSL_connect(conn->ssl);
+    if (ret == 1) {
+        int32_t vr = tls_verify_completed_handshake(conn, err_buf, err_cap, err_len_out);
+        if (vr != ZC_TLS_OK) return vr;
+        return ZC_TLS_OK;
+    }
+    int ssl_err = SSL_get_error(conn->ssl, ret);
+    if (ssl_err == SSL_ERROR_WANT_READ) return ZC_TLS_WANT_READ;
+    if (ssl_err == SSL_ERROR_WANT_WRITE) return ZC_TLS_WANT_WRITE;
+    long vr = SSL_get_verify_result(conn->ssl);
+    if (vr != X509_V_OK) {
+        write_err(err_buf, err_cap, err_len_out, X509_verify_cert_error_string(vr));
+        return ZC_TLS_ERR_VERIFY;
+    }
+    write_ossl_err(err_buf, err_cap, err_len_out, "TLS handshake failed");
+    return ZC_TLS_ERR_HANDSHAKE;
+}
+
+int32_t zc_tls_read_step(
+    uint64_t handle,
+    uint8_t *out,
+    size_t out_cap,
+    uint64_t *read_out,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    if (read_out != NULL) *read_out = 0;
+    if (err_len_out != NULL) *err_len_out = 0;
+    if (handle == 0) {
+        write_err(err_buf, err_cap, err_len_out, "closed TLS stream");
+        return ZC_TLS_ERR_CLOSED;
+    }
+    if (out_cap == 0) return ZC_TLS_OK;
+    if (out == NULL) {
+        write_err(err_buf, err_cap, err_len_out, "null read buffer");
+        return ZC_TLS_ERR_INVALID;
+    }
+    zc_tls_conn *conn = (zc_tls_conn *)(uintptr_t)handle;
+    int chunk = out_cap > (size_t)INT_MAX ? INT_MAX : (int)out_cap;
+    ERR_clear_error();
+    int ret = SSL_read(conn->ssl, out, chunk);
+    if (ret > 0) {
+        if (read_out != NULL) *read_out = (uint64_t)ret;
+        return ZC_TLS_OK;
+    }
+    int ssl_err = SSL_get_error(conn->ssl, ret);
+    if (ssl_err == SSL_ERROR_WANT_READ) return ZC_TLS_WANT_READ;
+    if (ssl_err == SSL_ERROR_WANT_WRITE) return ZC_TLS_WANT_WRITE;
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) return ZC_TLS_EOF;
+    if (ssl_err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0 && ret == 0) {
+        write_err(err_buf, err_cap, err_len_out, "unexpected EOF before TLS close_notify");
+        return ZC_TLS_ERR_IO;
+    }
+    write_ossl_err(err_buf, err_cap, err_len_out, "TLS read failed");
+    return ZC_TLS_ERR_IO;
+}
+
+int32_t zc_tls_write_step(
+    uint64_t handle,
+    const uint8_t *data,
+    size_t data_len,
+    uint64_t *written_out,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    if (written_out != NULL) *written_out = 0;
+    if (err_len_out != NULL) *err_len_out = 0;
+    if (handle == 0) {
+        write_err(err_buf, err_cap, err_len_out, "closed TLS stream");
+        return ZC_TLS_ERR_CLOSED;
+    }
+    if (data_len == 0) return ZC_TLS_OK;
+    if (data == NULL) {
+        write_err(err_buf, err_cap, err_len_out, "null write buffer");
+        return ZC_TLS_ERR_INVALID;
+    }
+    zc_tls_conn *conn = (zc_tls_conn *)(uintptr_t)handle;
+    int chunk = data_len > (size_t)INT_MAX ? INT_MAX : (int)data_len;
+    ERR_clear_error();
+    int ret = SSL_write(conn->ssl, data, chunk);
+    if (ret > 0) {
+        if (written_out != NULL) *written_out = (uint64_t)ret;
+        return ZC_TLS_OK;
+    }
+    int ssl_err = SSL_get_error(conn->ssl, ret);
+    if (ssl_err == SSL_ERROR_WANT_READ) return ZC_TLS_WANT_READ;
+    if (ssl_err == SSL_ERROR_WANT_WRITE) return ZC_TLS_WANT_WRITE;
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+        write_err(err_buf, err_cap, err_len_out, "peer closed TLS stream");
+        return ZC_TLS_ERR_CLOSED;
+    }
+    write_ossl_err(err_buf, err_cap, err_len_out, "TLS write failed");
+    return ZC_TLS_ERR_IO;
 }

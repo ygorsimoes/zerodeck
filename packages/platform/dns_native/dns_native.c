@@ -13,6 +13,8 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -141,4 +143,159 @@ int32_t zc_dns_resolve(
     }
     *out_count = count;
     return ZC_DNS_OK;
+}
+
+#define ZC_DNS_PENDING 4
+
+typedef struct {
+    pthread_mutex_t lock;
+    int refs;
+    int done;
+    int32_t rc;
+    uint64_t count;
+    uint64_t err_len;
+    uint8_t recs[64u * ZC_DNS_REC_BYTES];
+    uint8_t err[256];
+    char host[ZC_DNS_MAX_HOST + 1];
+} zc_dns_job;
+
+static void dns_job_release_locked(zc_dns_job *job) {
+    job->refs -= 1;
+}
+
+static void *dns_job_thread(void *arg) {
+    zc_dns_job *job = (zc_dns_job *)arg;
+    int32_t rc = zc_dns_resolve(
+        (const uint8_t *)job->host,
+        strlen(job->host),
+        job->recs,
+        sizeof(job->recs),
+        &job->count,
+        job->err,
+        sizeof(job->err),
+        &job->err_len
+    );
+    int free_it = 0;
+    pthread_mutex_lock(&job->lock);
+    job->done = 1;
+    job->rc = rc;
+    dns_job_release_locked(job);
+    if (job->refs == 0) free_it = 1;
+    pthread_mutex_unlock(&job->lock);
+    if (free_it) {
+        pthread_mutex_destroy(&job->lock);
+        free(job);
+    }
+    return NULL;
+}
+
+int32_t zc_dns_resolve_start(
+    const uint8_t *host,
+    size_t host_len,
+    uint64_t *handle_out,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    if (handle_out == NULL) return ZC_DNS_ERR_INVALID;
+    *handle_out = 0;
+    if (err_len_out != NULL) *err_len_out = 0;
+    if (host == NULL || host_len == 0 || host_len > ZC_DNS_MAX_HOST) {
+        write_err(err_buf, err_cap, err_len_out, "invalid DNS lookup arguments");
+        return ZC_DNS_ERR_INVALID;
+    }
+    for (size_t i = 0; i < host_len; ++i) {
+        if (host[i] == 0) {
+            write_err(err_buf, err_cap, err_len_out, "hostname contains NUL byte");
+            return ZC_DNS_ERR_INVALID;
+        }
+    }
+    zc_dns_job *job = (zc_dns_job *)calloc(1, sizeof(zc_dns_job));
+    if (job == NULL) {
+        write_err(err_buf, err_cap, err_len_out, "out of memory");
+        return ZC_DNS_ERR_FAILED;
+    }
+    if (pthread_mutex_init(&job->lock, NULL) != 0) {
+        free(job);
+        write_err(err_buf, err_cap, err_len_out, "failed to initialize DNS job lock");
+        return ZC_DNS_ERR_FAILED;
+    }
+    memcpy(job->host, host, host_len);
+    job->host[host_len] = '\0';
+    job->refs = 2;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        pthread_mutex_destroy(&job->lock);
+        free(job);
+        write_err(err_buf, err_cap, err_len_out, "failed to initialize thread attributes");
+        return ZC_DNS_ERR_FAILED;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, dns_job_thread, job);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        pthread_mutex_destroy(&job->lock);
+        free(job);
+        write_err(err_buf, err_cap, err_len_out, "failed to start DNS resolver thread");
+        return ZC_DNS_ERR_FAILED;
+    }
+    *handle_out = (uint64_t)(uintptr_t)job;
+    return ZC_DNS_OK;
+}
+
+int32_t zc_dns_resolve_poll(
+    uint64_t handle,
+    uint8_t *out_recs,
+    size_t out_cap,
+    uint64_t *out_count,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    if (out_count != NULL) *out_count = 0;
+    if (err_len_out != NULL) *err_len_out = 0;
+    if (handle == 0 || out_recs == NULL || out_count == NULL) return ZC_DNS_ERR_INVALID;
+    zc_dns_job *job = (zc_dns_job *)(uintptr_t)handle;
+    pthread_mutex_lock(&job->lock);
+    if (!job->done) {
+        pthread_mutex_unlock(&job->lock);
+        return ZC_DNS_PENDING;
+    }
+    int32_t rc = job->rc;
+    if (rc == ZC_DNS_OK) {
+        uint64_t max_recs = (uint64_t)(out_cap / ZC_DNS_REC_BYTES);
+        uint64_t n = job->count < max_recs ? job->count : max_recs;
+        memcpy(out_recs, job->recs, (size_t)n * ZC_DNS_REC_BYTES);
+        *out_count = n;
+    } else {
+        if (err_len_out != NULL) *err_len_out = 0;
+        if (err_buf != NULL && err_cap > 0 && job->err_len > 0) {
+            uint64_t n = job->err_len < err_cap ? job->err_len : err_cap;
+            if (n > sizeof(job->err)) n = sizeof(job->err);
+            memcpy(err_buf, job->err, (size_t)n);
+            if (err_len_out != NULL) *err_len_out = n;
+        }
+    }
+    dns_job_release_locked(job);
+    int free_it = job->refs == 0;
+    pthread_mutex_unlock(&job->lock);
+    if (free_it) {
+        pthread_mutex_destroy(&job->lock);
+        free(job);
+    }
+    return rc;
+}
+
+void zc_dns_resolve_cancel(uint64_t handle) {
+    if (handle == 0) return;
+    zc_dns_job *job = (zc_dns_job *)(uintptr_t)handle;
+    pthread_mutex_lock(&job->lock);
+    dns_job_release_locked(job);
+    int free_it = job->refs == 0;
+    pthread_mutex_unlock(&job->lock);
+    if (free_it) {
+        pthread_mutex_destroy(&job->lock);
+        free(job);
+    }
 }

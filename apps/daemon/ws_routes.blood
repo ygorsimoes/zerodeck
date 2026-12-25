@@ -407,7 +407,7 @@ pub fn dispatch_route(
         if !(args[0u64] is .Object { .. }) {
             return .Err(("ValueError", "invalid admin action"))
         }
-        match admin_plan_json(mut coord, args[0u64].clone(), now_ns) {
+        match admin_plan_json(coord, args[0u64].clone(), now_ns) {
             .Ok(result) => return .Ok(result),
             .Err(err) => return .Err(err),
         }

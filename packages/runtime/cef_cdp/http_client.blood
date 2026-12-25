@@ -22,7 +22,7 @@ priv struct HttpGetState {
 
 /// Non-blocking single-shot loopback HTTP/1.1 GET client (`Connection: close`).
 pub struct HttpGetClient {
-    priv fd: Option<std.os.Fd>,
+    priv fd: Option<i32>,
     priv inner: Option<HttpGetState>,
 }
 
@@ -66,8 +66,9 @@ pub fn HttpGetClient.open(
     req.push_str(ep.authority)
     req.push_str("\r\nConnection: close\r\n\r\n")
 
+    let raw_fd = std.os.into_raw(move fd)
     .Ok(HttpGetClient {
-        fd: .Some(move fd),
+        fd: .Some(raw_fd),
         inner: .Some(HttpGetState {
             tx: req.into_vec(),
             tx_off: 0u64,
@@ -75,44 +76,43 @@ pub fn HttpGetClient.open(
             head: .None,
             head_end: 0u64,
             max_body_bytes,
-            deadline_ns: now_ns + timeout_ns,
+            deadline_ns: sat_add_ns(now_ns, timeout_ns),
         }),
     })
 }
 
-pub fn HttpGetClient.close(move c: HttpGetClient) needs { std.sys.Net } {
-    let HttpGetClient { fd, inner: _ } = move c
-    match fd {
-        .Some(f) => std.sys.Net.close_quiet(move f),
+pub fn HttpGetClient.close(c: HttpGetClient) needs { std.sys.Net } {
+    match c.fd {
+        .Some(f) => close_raw(f),
         .None => {}
     }
 }
 
 /// Advances the HTTP GET state machine without blocking.
 pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs { std.sys.Net } {
-    let .Some(fd) = std.mem.replace(mut c.fd, .None) else {
+    let .Some(raw_fd) = std.mem.replace<Option<i32>>(mut c.fd, .None) else {
         return .Failed { err: .CdpResponse { detail: "HTTP client already closed" } }
     }
     let .Some(st) = std.mem.replace(mut c.inner, .None) else {
-        std.sys.Net.close_quiet(move fd)
+        close_raw(raw_fd)
         return .Failed { err: .CdpResponse { detail: "HTTP client already closed" } }
     }
     if now_ns >= st.deadline_ns {
-        std.sys.Net.close_quiet(move fd)
+        close_raw(raw_fd)
         return .Failed { err: .CdpTimeout }
     }
 
     // Flush request bytes first.
     while st.tx_off < st.tx.len() {
-        match try_send(fd, st.tx.view_of()[st.tx_off..st.tx.len()]) {
+        match try_send_raw(raw_fd, st.tx.view_of()[st.tx_off..st.tx.len()]) {
             .Wrote { n } => st.tx_off = st.tx_off + n,
             .WouldBlock => {
-                put_fd(mut c.fd, move fd)
+                put_raw(mut c.fd, raw_fd)
                 c.inner = .Some(move st)
                 return .Pending
             }
             .Error { detail } => {
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Failed { err: .CdpResponse { detail: "CDP write failed: ${detail}" } }
             }
         }
@@ -120,19 +120,19 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
 
     // Read response bytes until EOF or complete Content-Length / chunked body.
     let eof = false
-    let r = try_recv(fd, mut st.rx, DEFAULT_IO_READ_CHUNK)
+    let r = try_recv_raw(raw_fd, mut st.rx, DEFAULT_IO_READ_CHUNK)
     match r {
         .Data { .. } => {}
         .WouldBlock => {}
         .Eof => eof = true,
         .Error { detail } => {
-            std.sys.Net.close_quiet(move fd)
+            close_raw(raw_fd)
             return .Failed { err: .CdpResponse { detail: "CDP read failed: ${detail}" } }
         }
     }
 
     if st.rx.len() > st.max_body_bytes + DEFAULT_MAX_HEADER_BYTES {
-        std.sys.Net.close_quiet(move fd)
+        close_raw(raw_fd)
         return .Failed { err: .CdpResponse { detail: "CDP HTTP response exceeded size limit" } }
     }
 
@@ -140,7 +140,7 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
         match find_header_end(st.rx.view_of()) {
             .Some(end_pos) => {
                 if end_pos > DEFAULT_MAX_HEADER_BYTES {
-                    std.sys.Net.close_quiet(move fd)
+                    close_raw(raw_fd)
                     return .Failed { err: .CdpResponse { detail: "CDP HTTP headers too large" } }
                 }
                 match parse_http_head(st.rx.view_range(0u64, end_pos)) {
@@ -149,17 +149,17 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
                         st.head_end = end_pos
                     }
                     .Err(err) => {
-                        std.sys.Net.close_quiet(move fd)
+                        close_raw(raw_fd)
                         return .Failed { err }
                     }
                 }
             }
             .None => {
                 if eof {
-                    std.sys.Net.close_quiet(move fd)
+                    close_raw(raw_fd)
                     return .Failed { err: .CdpResponse { detail: "CDP closed before HTTP headers completed" } }
                 }
-                put_fd(mut c.fd, move fd)
+                put_raw(mut c.fd, raw_fd)
                 c.inner = .Some(move st)
                 return .Pending
             }
@@ -167,7 +167,7 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
     }
 
     let .Some(head) = st.head.clone() else {
-        put_fd(mut c.fd, move fd)
+        put_raw(mut c.fd, raw_fd)
         c.inner = .Some(move st)
         return .Pending
     }
@@ -176,20 +176,20 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
     if head.chunked {
         match try_decode_chunked(body_slice, st.max_body_bytes) {
             .Ok(.Some(decoded)) => {
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Done { status: head.status, body: decoded }
             }
             .Ok(.None) => {
                 if eof {
-                    std.sys.Net.close_quiet(move fd)
+                    close_raw(raw_fd)
                     return .Failed { err: .CdpResponse { detail: "CDP closed mid-chunked body" } }
                 }
-                put_fd(mut c.fd, move fd)
+                put_raw(mut c.fd, raw_fd)
                 c.inner = .Some(move st)
                 return .Pending
             }
             .Err(err) => {
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Failed { err }
             }
         }
@@ -198,20 +198,20 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
     match head.content_length {
         .Some(expected) => {
             if expected > st.max_body_bytes {
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Failed { err: .CdpResponse { detail: "CDP HTTP body exceeds size limit" } }
             }
             if body_slice.len() >= expected {
                 let out = std.bytes.Bytes.with_capacity(expected)
                 out.push_bytes(body_slice[0u64..expected])
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Done { status: head.status, body: out.into_vec() }
             }
             if eof {
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Failed { err: .CdpResponse { detail: "CDP closed before Content-Length satisfied" } }
             }
-            put_fd(mut c.fd, move fd)
+            put_raw(mut c.fd, raw_fd)
             c.inner = .Some(move st)
             .Pending
         }
@@ -219,10 +219,10 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
             if eof {
                 let out = std.bytes.Bytes.with_capacity(body_slice.len())
                 out.push_bytes(body_slice)
-                std.sys.Net.close_quiet(move fd)
+                close_raw(raw_fd)
                 return .Done { status: head.status, body: out.into_vec() }
             }
-            put_fd(mut c.fd, move fd)
+            put_raw(mut c.fd, raw_fd)
             c.inner = .Some(move st)
             .Pending
         }
@@ -238,7 +238,7 @@ pub fn http_get_loopback(
     max_body_bytes: u64,
 ) -> Result<(u16, Vec<u8>), steam.CefError> needs { std.sys.Net, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    let deadline_ns = start + timeout_ns
+    let deadline_ns = sat_add_ns(start, timeout_ns)
     let client = HttpGetClient.open(base_url, path, timeout_ns, max_body_bytes, start)?
     let backoff_ns: u64 = INITIAL_POLL_BACKOFF_NS
     loop {

@@ -140,24 +140,58 @@ pub fn init_cef(mut coord: CallCoordinator, cfg: DaemonConfig, bound_port: u16) 
     coord.cef_available = true
 }
 
+/// A pending non-blocking CEF discovery GET (`/json/list`) plus the recursion depth to resume.
+pub struct CefPendingDiscover {
+    pub client: cef_cdp.HttpGetClient,
+    pub depth: u64,
+}
+
+/// A pending non-blocking CEF `Runtime.evaluate` WebSocket exchange plus its resume depth.
+pub struct CefPendingInject {
+    pub client: cef_cdp.WsCdpClient,
+    pub depth: u64,
+}
+
+/// Processes supervisor decisions until one requires asynchronous CDP I/O; returns `true` when a
+/// pending operation was started (or resumed) and stored on `coord`.
 priv fn process_cef_decisions(
     mut coord: CallCoordinator,
     mut m: steam.CefMachine,
     decisions: Vec<steam.Decision>,
     now_ns: u64,
     depth: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     if depth > 4u64 {
-        return
+        return false
     }
     for i in 0u64..decisions.len() {
         let decision = decisions[i].clone()
         match decision {
             .Discover => {
-                let res = cef_cdp.fetch_tabs(coord.cef_cfg.clone())
-                let ev = cef_cdp.discovery_result_to_event(res)
-                let next = m.apply(ev, now_ns)
-                process_cef_decisions(mut coord, mut m, next, now_ns, depth + 1u64)
+                let opened = cef_cdp.HttpGetClient.open(
+                    coord.cef_cfg.debugger_base_url.clone(),
+                    "/json/list",
+                    coord.cef_cfg.discovery_timeout_ns,
+                    coord.cef_cfg.max_response_bytes,
+                    now_ns,
+                )
+                match opened {
+                    .Ok(client) => {
+                        coord.cef_pending_discover = .Some(CefPendingDiscover {
+                            client,
+                            depth: depth + 1u64,
+                        })
+                        return true
+                    }
+                    .Err(err) => {
+                        let res: Result<Vec<steam.CdpTabDescriptor>, steam.CefError> = .Err(err)
+                        let ev = cef_cdp.discovery_result_to_event(res)
+                        let next = m.apply(ev, now_ns)
+                        if process_cef_decisions(mut coord, mut m, next, now_ns, depth + 1u64) {
+                            return true
+                        }
+                    }
+                }
             }
             .Inject { attempt } => {
                 let snapshot = m.qam_mode_snapshot()
@@ -167,29 +201,52 @@ priv fn process_cef_decisions(
                     qam_mode,
                     attempt: attempt.clone(),
                 }
-                let ev = match steam_bundle.build_injection_script(spec) {
+                match steam_bundle.build_injection_script(spec) {
                     .Ok(script) => {
                         let cmd_id = coord.cef_next_cmd_id
                         coord.cef_next_cmd_id = coord.cef_next_cmd_id + 1u64
-                        let res = cef_cdp.cdp_evaluate(
+                        let opened = cef_cdp.WsCdpClient.open(
                             coord.cef_cfg.clone(),
                             attempt.websocket_url.clone(),
-                            script,
                             cmd_id,
+                            steam_bundle.CDP_ALLOWED_METHOD,
+                            script,
+                            now_ns,
                         )
-                        cef_cdp.evaluate_result_to_event(res)
+                        match opened {
+                            .Ok(client) => {
+                                coord.cef_pending_inject = .Some(CefPendingInject {
+                                    client,
+                                    depth: depth + 1u64,
+                                })
+                                return true
+                            }
+                            .Err(err) => {
+                                let ev = cef_cdp.evaluate_result_to_event(.Err(err))
+                                let next = m.apply(ev, now_ns)
+                                if process_cef_decisions(mut coord, mut m, next, now_ns, depth + 1u64) {
+                                    return true
+                                }
+                            }
+                        }
                     }
-                    .Err(err) => cef_cdp.evaluate_result_to_event(.Err(err)),
+                    .Err(err) => {
+                        let ev = cef_cdp.evaluate_result_to_event(.Err(err))
+                        let next = m.apply(ev, now_ns)
+                        if process_cef_decisions(mut coord, mut m, next, now_ns, depth + 1u64) {
+                            return true
+                        }
+                    }
                 }
-                let next = m.apply(ev, now_ns)
-                process_cef_decisions(mut coord, mut m, next, now_ns, depth + 1u64)
             }
             _ => {}
         }
     }
+    false
 }
 
-/// Advances the CEF supervisor machine by one monotonic tick and performs due discovery/evaluation.
+/// Advances the CEF supervisor machine by one monotonic tick and drives at most one bounded
+/// non-blocking CDP transport step per tick without blocking the reactor.
 pub fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
     std.sys.Net,
     std.sys.Clock,
@@ -202,9 +259,68 @@ pub fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
         return
     }
     let m = taken
+
+    match std.mem.replace<Option<CefPendingDiscover>>(mut coord.cef_pending_discover, .None) {
+        .Some(op) => {
+            let depth = op.depth
+            match op.client.step(now_ns) {
+                .Pending => {
+                    coord.cef_pending_discover = .Some(op)
+                    coord.cef_machine = .Some(m)
+                    return
+                }
+                step => {
+                    let res: Result<Vec<steam.CdpTabDescriptor>, steam.CefError> = match step {
+                        .Done { status, body } => {
+                            if status != 200u16 {
+                                .Err(.CdpResponse { detail: "CDP /json/list returned HTTP ${status}" })
+                            } else {
+                                steam_bundle.parse_cdp_tabs_json(body.view_of())
+                            }
+                        }
+                        .Failed { err } => .Err(err),
+                        .Pending => .Err(.CdpTimeout),
+                    }
+                    let ev = cef_cdp.discovery_result_to_event(res)
+                    let next = m.apply(ev, now_ns)
+                    let _ = process_cef_decisions(mut coord, mut m, next, now_ns, depth);
+                    coord.cef_machine = .Some(m);
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+
+    match std.mem.replace<Option<CefPendingInject>>(mut coord.cef_pending_inject, .None) {
+        .Some(op) => {
+            let depth = op.depth
+            match op.client.step(now_ns) {
+                .Pending => {
+                    coord.cef_pending_inject = .Some(op)
+                    coord.cef_machine = .Some(m)
+                    return
+                }
+                step => {
+                    let res: Result<(), steam.CefError> = match step {
+                        .Done => .Ok(()),
+                        .Failed { err } => .Err(err),
+                        .Pending => .Err(.CdpTimeout),
+                    }
+                    let ev = cef_cdp.evaluate_result_to_event(res)
+                    let next = m.apply(ev, now_ns)
+                    let _ = process_cef_decisions(mut coord, mut m, next, now_ns, depth);
+                    coord.cef_machine = .Some(m);
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+
     let decisions = m.apply(.Tick, now_ns)
-    process_cef_decisions(mut coord, mut m, decisions, now_ns, 0u64)
-    coord.cef_machine = .Some(m)
+    let _ = process_cef_decisions(mut coord, mut m, decisions, now_ns, 0u64);
+    coord.cef_machine = .Some(m);
 }
 
 /// Handles `zerodeck/cef/confirm` or `zerodeck/cef/heartbeat` with exact instance/context/attempt

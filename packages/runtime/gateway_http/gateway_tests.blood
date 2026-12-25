@@ -857,6 +857,62 @@ priv fn mutex_read_bool(m: std.sync.Mutex<bool>) -> bool {
     std.sync.Mutex.with<bool, bool>(m, |mut d: bool| -> bool { d })
 }
 
+test "GatewayServer Date header uses wall-clock time instead of monotonic uptime" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
+        let srv_cfg = GatewayServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            max_conns: 8u64,
+            drain_ms: 1000u64,
+            tick_ms: 5u64,
+        }
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server = GatewayServer.open(srv_cfg, test_config(), queue)?
+        defer server.close()
+        let port = server.port()
+        let c = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let _ = try std.sys.Net.send(c, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let rx = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < deadline && find_header_end(rx.view_of()) is .None {
+            let _ = try server.step()
+            let _ = recv_available(c, mut rx, 4096u64)
+        }
+        std.sys.Net.close_quiet(move c)
+        let .Some(end) = find_header_end(rx.view_of()) else {
+            assert false
+            return
+        }
+        let head = std.bytes.to_str(rx.view_range(0u64, end)) ?? ""
+        let date_line = ""
+        for line in head.split("\r\n") {
+            if line.starts_with("Date: ") {
+                date_line = line[6u64..line.len()].trim().clone()
+            }
+        }
+        assert date_line.len() > 0u64
+        assert !head.contains("1970")
+        let parsed = match http.parse_date(date_line.clone()) {
+            .Some(ts) => ts,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let now_ns = std.time.wall_ns()
+        let diff = if parsed.ns > now_ns { parsed.ns - now_ns } else { now_ns - parsed.ns }
+        assert diff < 300_000_000_000i64
+    }
+}
+
 test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets } {
         let up_l = http.listen_on(http.LOOPBACK, 0u16)?

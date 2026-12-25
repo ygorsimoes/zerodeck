@@ -44,7 +44,7 @@ pub fn sha256_hex(bytes: [u8]) -> str {
 }
 
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, storage.SafeFs
 } {
     // Privilege fails closed before any filesystem mutation.
     let privileged = host_fs.require_root(true)

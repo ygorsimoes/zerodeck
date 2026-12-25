@@ -8,8 +8,9 @@ Package {
     deps: [
         Dep { name: "archives", caps: [.Fs] }
         Dep { name: "host", caps: [] }
-        Dep { name: "host_fs", caps: [.Fs, .Process, .Clock] }
+        Dep { name: "host_fs", caps: [.Fs, .Process, .Clock, .Env] }
         Dep { name: "journal", caps: [] }
         Dep { name: "hash", caps: [] }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
     ]
 }

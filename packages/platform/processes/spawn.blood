@@ -64,6 +64,7 @@ priv extern service SpawnSys {
         mut result: SpawnResult,
     ) -> i32 = "zc_spawn";
     fn wait_kill(pid: i32, sig: i32, mut status_out: i32) -> i32 = "zc_wait_kill";
+    fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64, mut status_out: i32) -> i32 = "zc_wait_kill_timeout";
 }
 
 priv fn has_nul(s: str) -> bool {
@@ -257,6 +258,18 @@ pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys } fails
 pub fn wait_kill(pid: i32, sig: i32) -> i32 needs { SpawnSys } fails { std.sys.IoError } {
     let status: i32 = -1i32;
     let rc: i32 = SpawnSys.wait_kill(pid, sig, mut status);
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, "")
+    }
+    status
+}
+
+/// Signals `pid` with `sig` when `sig > 0`, polls for exit up to `timeout_ms`, escalates to
+/// `SIGKILL` if the process is still alive past the deadline, and reaps it. Returns the decoded
+/// exit status: the exit code for a normal exit, or `128 + signal` for a signal death.
+pub fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64) -> i32 needs { SpawnSys } fails { std.sys.IoError } {
+    let status: i32 = -1i32;
+    let rc: i32 = SpawnSys.wait_kill_timeout(pid, sig, timeout_ms, mut status);
     if rc != 0i32 {
         fail std.sys.io_of(rc, "")
     }

@@ -16,10 +16,10 @@
 ///   error (`AmbiguousMarker`, exit `1`) without mutating any file or deleting the journal.
 ///
 /// File mode note:
-/// - Blood 0.0.22 `std.sys.Fs` has no `chmod`/`fchmod` primitive (and `ffi` is restricted to
-///   `packages/platform/*`). File restores write through a sibling temp created with
-///   `open_mode_os(..., .ReadWriteCreateNew, entry.mode & 0o777)`, flushed with `SyncMode.Stable`,
-///   atomically renamed, and parent-directory synced.
+/// - File and directory restores create entries with explicit `mode & 0o777`, then apply the exact
+///   POSIX mode via `std.sys.set_file_mode(fd, mode)` on native descriptors so requested bits
+///   survive a restrictive `umask` (such as `umask 077`). File writes are flushed with
+///   `SyncMode.Stable`, atomically renamed, and parent-directory synced.
 namespace recover
 
 pub const JOURNAL_FILE: str = "recovery-journal.json"
@@ -92,14 +92,7 @@ priv fn path_under_root(candidate: str, canonical_root: str) -> bool {
 }
 
 priv fn is_trust_target(path: str) -> bool {
-    let after_state: bool = false
-    for part in path.split("/") {
-        if after_state && part == "trust.json" {
-            return true
-        }
-        after_state = part == "state"
-    }
-    false
+    recover_reader.is_forbidden_path(path)
 }
 
 priv fn read_file_limited(path: str, max_bytes: u64)
@@ -191,6 +184,30 @@ priv fn read_boot_id_from(path: str) -> Result<str, RecoverError> needs { std.sy
     .Ok(trimmed)
 }
 
+priv fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        return .Ok(())
+    }
+    try {
+        std.sys.set_file_mode(fd, mode & 511u32)?
+        .Ok(())
+    } catch {
+        err => .Err(.Io { path: path.clone(), kind: err.kind }),
+    }
+}
+
+priv fn apply_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let safe_mode: u32 = mode & 511u32
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, safe_mode)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    let res = apply_file_mode(fd, safe_mode, path)
+    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    res
+}
+
 priv fn open_unique_temp(path: str, mode: u32)
     -> Result<(str, std.os.Fd), RecoverError> needs { std.sys.Fs } {
     let (pid, seed) = std.sys.Fs.temp_seed("recover")
@@ -205,7 +222,15 @@ priv fn open_unique_temp(path: str, mode: u32)
             err => .Err(err),
         }
         match opened {
-            .Ok(fd) => return .Ok((candidate, fd)),
+            .Ok(fd) => {
+                let mode_res = apply_file_mode(fd, safe_mode, candidate)
+                if mode_res is .Err(err) {
+                    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+                    let _ = try { std.sys.Fs.remove_os(candidate_os)?; () } catch { _ => () }
+                    return .Err(err)
+                }
+                return .Ok((candidate, fd))
+            }
             .Err(err) => {
                 if err.kind == .Exists {
                     attempt = attempt + 1u64
@@ -311,7 +336,7 @@ priv fn create_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs 
             }
         }
     }
-    .Ok(())
+    apply_dir_mode(path, safe_mode)
 }
 
 /// Streams a regular file to `to` through a temp file with `mode`, `sync(.Stable)` on the file
@@ -420,12 +445,87 @@ priv fn copy_file_durable(from: str, to: str, mode: u32)
     sync_dir(parent)
 }
 
-priv fn copy_tree_durable(from: str, to: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.make_dir_all(to)?
-    } catch {
-        err => return .Err(map_io(err)),
+priv struct SavedEntryMode {
+    pub path: str,
+    pub mode: u32,
+    pub directory: bool,
+}
+
+priv fn read_tree_modes(backup: str) -> Result<Vec<SavedEntryMode>, RecoverError> needs { std.sys.Fs } {
+    let mpath: str = "${backup}.modes"
+    let out: Vec<SavedEntryMode> = Vec.new<SavedEntryMode>()
+    let bytes_opt: Option<Vec<u8>> = read_file_limited(mpath, DEFAULT_MAX_JOURNAL_BYTES)?
+    let .Some(bytes) = bytes_opt else {
+        return .Ok(out)
     }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidPath { detail: "backup modes manifest is malformed" }),
+    }
+    if !parsed.is_array() {
+        return .Err(.InvalidPath { detail: "backup modes manifest must be an array" })
+    }
+    for i in 0u64..parsed.len() {
+        let .Some(item) = parsed.at_view(i) else { continue }
+        let p: str = match item.get_view("path") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let m: u32 = match item.get_view("mode") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => (n & 511u64).to_u32(),
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let d: bool = match item.get_view("directory") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => false,
+            },
+            .None => false,
+        }
+        out.push(SavedEntryMode { path: p, mode: m, directory: d })
+    }
+    .Ok(out)
+}
+
+priv fn lookup_saved_mode(modes: Vec<SavedEntryMode>, rel: str, is_dir: bool) -> Option<u32> {
+    for entry in modes {
+        if entry.path == rel && entry.directory == is_dir {
+            return .Some(entry.mode)
+        }
+    }
+    .None
+}
+
+priv fn copy_tree_durable(
+    from: str,
+    to: str,
+    rel: str,
+    root_dir_mode: u32,
+    modes: Vec<SavedEntryMode>,
+) -> Result<(), RecoverError> needs { std.sys.Fs } {
+    let dir_mode: u32 = if rel.is_empty() {
+        root_dir_mode & 511u32
+    } else {
+        match lookup_saved_mode(modes, rel, true) {
+            .Some(m) => m,
+            .None => {
+                let src_st: std.sys.Stat = try {
+                    std.sys.Fs.stat(from)?
+                } catch {
+                    err => return .Err(map_io(err)),
+                }
+                src_st.mode.to_u32() & 511u32
+            }
+        }
+    }
+    create_dir_mode(to, dir_mode)?
     let listing: std.os.DirListing = try {
         std.sys.Fs.list_lossless(from)?
     } catch {
@@ -437,19 +537,31 @@ priv fn copy_tree_durable(from: str, to: str) -> Result<(), RecoverError> needs 
     for entry in listing.entries {
         let src: str = std.path.join(from, entry.name)
         let dst: str = std.path.join(to, entry.name)
+        let child_rel: str = if rel.is_empty() {
+            entry.name.clone()
+        } else {
+            std.path.join(rel, entry.name)
+        }
         if entry.kind == .Dir {
-            copy_tree_durable(src, dst)?
+            copy_tree_durable(src, dst, child_rel, root_dir_mode, modes.clone())?
         } else if entry.kind == .File {
-            let st: std.sys.Stat = try {
-                std.sys.Fs.stat(src)?
-            } catch {
-                err => return .Err(map_io(err)),
+            let file_mode: u32 = match lookup_saved_mode(modes, child_rel, false) {
+                .Some(m) => m,
+                .None => {
+                    let st: std.sys.Stat = try {
+                        std.sys.Fs.stat(src)?
+                    } catch {
+                        err => return .Err(map_io(err)),
+                    }
+                    st.mode.to_u32() & 511u32
+                }
             }
-            copy_file_durable(src, dst, st.mode.to_u32())?
+            copy_file_durable(src, dst, file_mode)?
         } else {
             return .Err(.InvalidPath { detail: "links and special files cannot be restored" })
         }
     }
+    apply_dir_mode(to, dir_mode)?
     sync_dir(to)
 }
 
@@ -676,8 +788,8 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
         }
         if entry.directory {
             remove_target_if_exists(entry.path, true)?
-            create_dir_mode(entry.path, entry.mode)?
-            copy_tree_durable(entry.backup, entry.path)?
+            let saved_modes: Vec<SavedEntryMode> = read_tree_modes(entry.backup)?
+            copy_tree_durable(entry.backup, entry.path, "", entry.mode, saved_modes)?
         } else {
             copy_file_durable(entry.backup, entry.path, entry.mode)?
         }

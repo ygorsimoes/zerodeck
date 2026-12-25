@@ -379,11 +379,29 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let workers = Vec.new_linear<PluginWorker>()
-    if !cfg.safe_mode && python_host_ready {
+    let eff_cfg = cfg.clone()
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    if is_root && (eff_cfg.host_uid is .None || eff_cfg.host_gid is .None) {
+        match storage.resolve_host_user(eff_cfg.user_home, eff_cfg.host_user) {
+            .Ok(identity) => {
+                eff_cfg.host_uid = .Some(identity.uid)
+                eff_cfg.host_gid = .Some(identity.gid)
+                eff_cfg.host_groups = identity.supplemental_gids
+                std.sys.Stdio.eprintln("zerodeckd non-root worker identity resolved user=${identity.username} uid=${identity.uid} gid=${identity.gid}")
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd cannot resolve non-root host user (non-root plugins will be refused): ${err}")
+            }
+        }
+    }
+    if !eff_cfg.safe_mode && python_host_ready {
         let gen_seq: u64 = 1u64
         for p in discovered {
             let pname = p.name.clone()
-            match spawn_plugin_worker(cfg, p, gen_seq) {
+            match spawn_plugin_worker(eff_cfg, p, gen_seq) {
                 .Ok(w) => {
                     std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${pname} pid=${w.pid}")
                     workers.push_linear(move w)

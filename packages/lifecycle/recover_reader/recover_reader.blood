@@ -110,7 +110,10 @@ priv fn absolute_normalized(path: str) -> bool {
     true
 }
 
-priv fn trust_target(path: str) -> bool {
+/// Canonical trust-state path check shared with `apps/recover`: only the update root's
+/// `state/trust.json` is forbidden; nested `settings/state/trust.json` and
+/// `data/state/trust.json` are ordinary plugin data (mirrors `backup.is_forbidden_path`).
+pub fn is_forbidden_path(path: str) -> bool {
     let suffix = "/state/trust.json"
     if path == "state/trust.json" {
         return true
@@ -125,6 +128,10 @@ priv fn trust_target(path: str) -> bool {
         }
     }
     true
+}
+
+priv fn trust_target(path: str) -> bool {
+    is_forbidden_path(path)
 }
 
 priv fn decode_phase(text: str) -> Option<Phase> {

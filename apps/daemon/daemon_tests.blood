@@ -45,6 +45,83 @@ test "load_plugin_asset serves files inside jail and blocks traversal" {
     }
 }
 
+test "load_plugin_scope_file blocks symlinked dist, assets, and data subroots and absolute rel paths" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-jail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let data_dir = "${root}/data"
+        let plugin_dir = "${plugins_dir}/evil"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(data_dir)?
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str("{\"name\":\"evil\"}"))?
+        std.sys.Fs.symlink("/etc", "${plugin_dir}/dist")?
+        std.sys.Fs.symlink("/etc", "${plugin_dir}/assets")?
+        std.sys.Fs.symlink("/etc", "${data_dir}/evil")?
+
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Assets, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Data, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Relative, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .FrontendBundle, "") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "/etc/passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "../plugin.json") is .None
+    }
+}
+
+test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM" {
+    provide { processes.SpawnHost, std.sys.Host } {
+        let req = processes.SpawnRequest.new("/bin/sh")
+        req.arg("-c")
+        req.arg("trap '' TERM; printf READY; sleep 30")
+        let spawned = req.spawn()?
+        let out_fd = std.os.from_raw(spawned.out_fd)
+        let err_fd = std.os.from_raw(spawned.err_fd)
+        let ready = std.bytes.Bytes.with_capacity(16u64)
+        let _ = try std.sys.Fs.read_some_max(out_fd, mut ready, 16u64)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                let _ = try processes.wait_kill_timeout(spawned.pid, 9i32, 1000u64)
+                fail err
+            }
+        }
+        let (sock_a, sock_b) = move pair
+        std.sys.Net.close_quiet(move sock_b)
+        let w = PluginWorker {
+            info: DiscoveredPlugin {
+                name: "stubborn",
+                dir: "/tmp",
+                entrypoint: "/tmp/main.py",
+                version: .None,
+                api_version: 1i64,
+                passive: false,
+                root_flag: false,
+            },
+            pid: spawned.pid,
+            generation: "gen-stubborn-1",
+            state: "running",
+            sock: sock_a,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let start = std.sys.Clock.now()
+        let code = w.stop()
+        let elapsed_ns = std.sys.Clock.now() - start
+        assert code == 137i32
+        assert elapsed_ns < 5_000_000_000u64
+    }
+}
+
 test "all 25 WS routes dispatch cleanly without panic" {
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("route-table-test")

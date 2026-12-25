@@ -171,3 +171,20 @@ test "explicit file and directory modes survive umask 077" {
         assert (std.sys.Fs.lstat(public_dir)?.mode.to_u32() & 0o777u32) == 0o755u32
     }
 }
+
+test "write_durable preserves an existing 0000 mode on native filesystems" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let target = dir.join("zero-mode.bin")?
+        assert write_durable_mode(target, dbytes("v1").view_of(), 0o000u32, .Stable) is .Ok(())
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777u32) == 0o000u32
+
+        // Mode-less write_durable must preserve real mode 0000 instead of treating it as virtual.
+        assert write_durable(target, dbytes("v2").view_of(), .Stable) is .Ok(())
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777u32) == 0o000u32
+        if std.os.current_euid() == .Some(0u32) {
+            assert dstr(std.sys.Fs.read(target)?)? == "v2"
+        }
+    }
+}

@@ -389,7 +389,7 @@ test "report JSON keeps result, stage, error code, target and warnings" {
 }
 
 test "install without TTY and without --yes fails closed before any mutation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
         let td = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move td)
         let root = td.join("root")?
@@ -420,7 +420,7 @@ test "install without TTY and without --yes fails closed before any mutation" {
 }
 
 test "host install validates pair, writes files/journal/marker, preserves foreign file, and is idempotent" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
         if !host_fs.is_root() {
             return
         }
@@ -519,7 +519,7 @@ test "host install validates pair, writes files/journal/marker, preserves foreig
 }
 
 test "host check and validation reject invalid pair, divergent identity, expected drift, and missing origin without mutating" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
         if !host_fs.is_root() {
             return
         }
@@ -618,5 +618,40 @@ test "host check and validation reject invalid pair, divergent identity, expecte
             }
             .Ok(_) => assert false,
         }
+    }
+}
+
+test "host_fs check_ownership rejects a real file owned by another uid via SafeFsHost" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if !host_fs.is_root() {
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let file = td.join("owned.txt")?
+        host_fs.write_file_durable(file.clone(), std.bytes.of_str("x").view_of(), 0o600u32, false)?
+        // Root-owned file passes expected_uid=0 and fails expected_uid=65534.
+        assert host_fs.check_ownership(file.clone(), 0u32) is .Ok(())
+        match host_fs.check_ownership(file.clone(), 65534u32) {
+            .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 0u32,
+            _ => assert false,
+        }
+        // Chown to nobody (65534:65534): must be refused when expected_uid=0!
+        let chown_args = Vec.with_capacity<str>(2u64)
+        chown_args.push("65534:65534")
+        chown_args.push(file.clone())
+        let res = match host_fs.run_captured("/bin/chown", chown_args) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg("chown failed: ${host_fs.HostFsError.message(err)}")
+                return
+            }
+        }
+        assert res.status is .Code { code: 0u8 }
+        match host_fs.check_ownership(file.clone(), 0u32) {
+            .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 65534u32,
+            _ => assert false,
+        }
+        assert host_fs.check_ownership(file, 65534u32) is .Ok(())
     }
 }

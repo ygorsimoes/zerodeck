@@ -4,6 +4,7 @@ namespace daemon
 
 priv const SIGTERM: i32 = 15i32
 priv const SIGKILL: i32 = 9i32
+priv const WORKER_STOP_TIMEOUT_MS: u64 = 2000u64
 priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const IPC_READ_CHUNK: u64 = 65536u64
 
@@ -359,6 +360,28 @@ pub fn spawn_plugin_worker(
     req.pdeathsig(SIGTERM)
     req.inherit_fd(child_raw)
 
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    if is_root && !plugin.root_flag {
+        match (cfg.host_uid, cfg.host_gid) {
+            (.Some(uid), .Some(gid)) => {
+                if uid == 0u32 {
+                    std.sys.Net.close_quiet(move child_fd)
+                    std.sys.Net.close_quiet(move parent_fd)
+                    return .Err("refusing to run non-root plugin ${plugin.name} as uid 0")
+                }
+                req.drop_privs(uid, gid, cfg.host_groups.view_of())
+            }
+            _ => {
+                std.sys.Net.close_quiet(move child_fd)
+                std.sys.Net.close_quiet(move parent_fd)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+    }
+
     let spawned = match (try req.spawn()) {
         .Ok(s) => s,
         .Err(err) => {
@@ -536,7 +559,7 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
     if pid <= 0i32 {
         return 0i32
     }
-    match (try processes.wait_kill(pid, SIGTERM)) {
+    match (try processes.wait_kill_timeout(pid, SIGTERM, WORKER_STOP_TIMEOUT_MS)) {
         .Ok(code) => code,
         .Err(_) => match (try processes.wait_kill(pid, SIGKILL)) {
             .Ok(code) => code,

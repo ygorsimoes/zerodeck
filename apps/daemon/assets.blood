@@ -89,11 +89,14 @@ priv fn load_jailed_file(root: str, rel_path: str) -> Option<gateway_http.AssetB
     if root.len() == 0u64 || rel_path.len() == 0u64 {
         return .None
     }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
     let root_jail = match storage.SafePath.new(root) {
         .Ok(j) => j,
         .Err(_) => return .None,
     }
-    let opened = match root_jail.open(rel_path) {
+    let opened = match root_jail.open(clean_rel) {
         .Ok(o) => o,
         .Err(_) => return .None,
     }
@@ -107,7 +110,7 @@ priv fn load_jailed_file(root: str, rel_path: str) -> Option<gateway_http.AssetB
     }
     opened.close()
     .Some(gateway_http.AssetBody {
-        content_type: content_type_for_path(rel_path),
+        content_type: content_type_for_path(clean_rel),
         body: move data,
         modified_ns,
     })
@@ -119,29 +122,10 @@ pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<g
     if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
         return .None
     }
-    let root_jail = match storage.SafePath.new(plugins_dir) {
-        .Ok(j) => j,
-        .Err(_) => return .None,
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
     }
-    let plugin_rel = "${name}/${rel_path}"
-    let opened = match root_jail.open(plugin_rel) {
-        .Ok(o) => o,
-        .Err(_) => return .None,
-    }
-    let modified_ns: Option<i64> = .Some(opened.stat.modified.ns)
-    let data = match opened.read_all(MAX_ASSET_BYTES) {
-        .Ok(bytes) => bytes,
-        .Err(_) => {
-            opened.close()
-            return .None
-        }
-    }
-    opened.close()
-    .Some(gateway_http.AssetBody {
-        content_type: content_type_for_path(rel_path),
-        body: move data,
-        modified_ns,
-    })
+    load_jailed_file(plugins_dir, "${name}/${clean_rel}")
 }
 
 priv fn read_manifest_name(plugin_dir: str) -> str needs { std.sys.Fs } {
@@ -225,10 +209,13 @@ pub fn load_static_file(
     if base.len() == 0u64 {
         return .None
     }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
     match root {
-        .Frontend => load_jailed_file(base, rel_path),
-        .Static => load_jailed_file("${base}/static", rel_path),
-        .Locales => load_jailed_file("${base}/locales", rel_path),
+        .Frontend => load_jailed_file(base, clean_rel),
+        .Static => load_jailed_file(base, "static/${clean_rel}"),
+        .Locales => load_jailed_file(base, "locales/${clean_rel}"),
     }
 }
 
@@ -242,24 +229,38 @@ pub fn load_plugin_scope_file(
     if !is_safe_plugin_name(name) {
         return .None
     }
-    let .Some((dir_name, plugin_path)) = find_plugin_dir(plugins_dir, name) else {
+    let .Some((dir_name, _plugin_path)) = find_plugin_dir(plugins_dir, name) else {
         return .None
     }
+    if !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    // Always anchor `SafePath` at the canonical `plugins_dir` (or `data_dir`), never at a
+    // plugin-controlled subroot (`dist`, `assets`, `<data_dir>/<name>`), so symlinked subroots
+    // are rejected by `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
     match scope {
-        .FrontendBundle => load_jailed_file("${plugin_path}/dist", "index.js"),
-        .Dist => load_jailed_file("${plugin_path}/dist", rel_path),
-        .Assets => load_jailed_file("${plugin_path}/assets", rel_path),
+        .FrontendBundle => load_jailed_file(plugins_dir, "${dir_name}/dist/index.js"),
+        .Dist => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(plugins_dir, "${dir_name}/dist/${clean_rel}")
+        }
+        .Assets => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(plugins_dir, "${dir_name}/assets/${clean_rel}")
+        }
         .Data => {
             if data_dir.len() == 0u64 {
                 return .None
             }
-            load_jailed_file("${data_dir}/${dir_name}", rel_path)
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(data_dir, "${dir_name}/${clean_rel}")
         }
         .Relative => {
-            let dist_opt = load_jailed_file("${plugin_path}/dist", rel_path)
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            let dist_opt = load_jailed_file(plugins_dir, "${dir_name}/dist/${clean_rel}")
             match dist_opt {
                 .Some(asset) => .Some(asset),
-                .None => load_jailed_file("${plugin_path}/assets", rel_path),
+                .None => load_jailed_file(plugins_dir, "${dir_name}/assets/${clean_rel}"),
             }
         }
     }
@@ -326,8 +327,14 @@ pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader 
 
     fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
         match scope {
-            .Dist => load_plugin_asset(plugins_dir, name, "dist/${rel_path}"),
-            .Assets => load_plugin_asset(plugins_dir, name, "assets/${rel_path}"),
+            .Dist => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset(plugins_dir, name, "dist/${clean_rel}")
+            }
+            .Assets => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset(plugins_dir, name, "assets/${clean_rel}")
+            }
             .FrontendBundle => load_plugin_asset(plugins_dir, name, "dist/index.js"),
             .Relative => load_plugin_asset(plugins_dir, name, rel_path),
             .Data => .None,

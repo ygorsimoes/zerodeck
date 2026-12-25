@@ -466,7 +466,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "packages/lifecycle/backup": {"contracts", "journal"},
     "packages/lifecycle/boot_fs": {"host"},
     "packages/lifecycle/host": {"contracts", "journal", "backup", "admin"},
-    "packages/lifecycle/host_fs": {"host", "journal", "storage_pure", "boot_fs"},
+    "packages/lifecycle/host_fs": {"host", "journal", "storage", "storage_pure", "boot_fs"},
     "packages/lifecycle/journal": set(),
     "packages/lifecycle/journal_fs": {"journal"},
     "packages/lifecycle/recover_reader": set(),
@@ -530,7 +530,7 @@ CAP_CEILING: dict[str, set[str]] = {
     "tools/dto-gen": {"Fs"},
     "packages/lifecycle/boot_fs": {"Fs"},
     "packages/lifecycle/journal_fs": {"Fs"},
-    "packages/lifecycle/host_fs": {"Fs", "Process", "Clock"},
+    "packages/lifecycle/host_fs": {"Fs", "Process", "Clock", "Env"},
     "packages/platform/archives": {"Fs"},
     "packages/platform/storage": {"Fs", "Clock", "Env"},
     "packages/platform/tls_native": {"Net", "Clock"},
@@ -694,7 +694,8 @@ for name, pkg in sorted(packages.items()):
                     )
             if dep.get("allow_ffi") is True:
                 gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name == "tls_native"
-                if not (rel.startswith("apps/") or rel.startswith("packages/platform/") or gateway_tls_exception):
+                host_fs_storage_exception = rel == "packages/lifecycle/host_fs" and dep_name == "storage"
+                if not (rel.startswith("apps/") or rel.startswith("packages/platform/") or gateway_tls_exception or host_fs_storage_exception):
                     fail(f"{display} usa allow_ffi em '{dep_name}' fora de apps/platform")
                 if target is None or target.get("ffi") is None:
                     fail(

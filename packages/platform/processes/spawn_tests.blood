@@ -332,3 +332,23 @@ test "spawn leaves no descriptor leak after 200 quick children" {
         assert after == before;
     }
 }
+
+test "wait_kill_timeout escalates to SIGKILL when child ignores SIGTERM" {
+    provide { SpawnHost, std.os.Libc, std.sys.Clock.Live } {
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("trap '' TERM; printf READY; sleep 30");
+        let child: Spawned = req.spawn()?;
+        let out_fd: std.os.Fd = std.os.from_raw(child.out_fd);
+        defer std.os.close_quiet(move out_fd)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64);
+        let _ = try { buf.read_from_fd(out_fd, 16u64)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") };
+        close_raw(child.err_fd);
+
+        let start: u64 = std.sys.Clock.now();
+        let status: i32 = wait_kill_timeout(child.pid, 15i32, 200u64)?;
+        let elapsed_ns: u64 = std.sys.Clock.now() - start;
+        assert status == 137i32;
+        assert elapsed_ns < 5_000_000_000u64;
+    }
+}

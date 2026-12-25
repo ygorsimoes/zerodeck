@@ -104,7 +104,7 @@ fn check_path(path: str, label: str) -> Result<(), HostFsError> {
 }
 
 /// Preflights every path, source and existing destination without mutating anything.
-pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs { std.sys.Fs } {
+pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs { std.sys.Fs, storage.SafeFs } {
     match require_root(plan.requires_root) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
@@ -393,7 +393,7 @@ fn apply_plan_entries(plan: InstallPlan) -> Result<(u64, u64, u64), HostFsError>
 
 /// Applies the plan: privilege fail-closed, preflight, journal BEFORE first mutation, mutate,
 /// recover on failure, then commit the journal phase and `last-committed` marker.
-pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs } {
+pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs, storage.SafeFs } {
     match validate_install_plan(plan.clone()) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),

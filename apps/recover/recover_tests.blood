@@ -543,3 +543,57 @@ test "retained backup cleanup failures do not turn a successful restore into an 
         assert !std.sys.Fs.exists(std.path.join(state_dir, JOURNAL_FILE))?
     }
 }
+
+test "nested plugin data/state/trust.json is allowed during recovery" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-nested-trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let target: str = std.path.join(root, "data/plugin/state/trust.json")
+        let backup: str = std.path.join(state_dir, "plugin-trust.backup")
+        write_file(target, "{\"v\":2}")?
+        write_file(backup, "{\"v\":1}")?
+        seed_journal(root, "00000000-0000-4000-8000-000000000009", "mutating", target, backup)?
+
+        let res = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert res is .Ok(_)
+        assert std.sys.Fs.read_text(target)? == "{\"v\":1}"
+    }
+}
+
+test "directory restore applies nested dir and file modes from backup modes manifest" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-modes-manifest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000010"
+        let bdir: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+        let target: str = std.path.join(state_dir, "tree")
+        let backup: str = std.path.join(bdir, "0.backup")
+        write_file(std.path.join(target, "stale.txt"), "remove")?
+        write_file(std.path.join(backup, "public.txt"), "pub")?
+        write_file(std.path.join(backup, "sub/run.sh"), "#!/bin/sh\n")?
+        let modes_json: str = "[{\"path\":\"public.txt\",\"mode\":420,\"directory\":false},{\"path\":\"sub\",\"mode\":493,\"directory\":true},{\"path\":\"sub/run.sh\",\"mode\":493,\"directory\":false}]"
+        write_file("${backup}.modes", modes_json)?
+
+        let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":488,\"existed\":true,\"directory\":true}]}\n"
+        write_file(std.path.join(state_dir, JOURNAL_FILE), json)?
+
+        let res = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert res is .Ok(_)
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 511u32) == 488u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "public.txt"))?.mode.to_u32() & 511u32) == 420u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "sub"))?.mode.to_u32() & 511u32) == 493u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "sub/run.sh"))?.mode.to_u32() & 511u32) == 493u32
+    }
+}

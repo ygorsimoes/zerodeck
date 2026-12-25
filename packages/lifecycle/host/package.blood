@@ -4,6 +4,7 @@ Package {
     caps: []
     test_caps: []
     deps: [
+        Dep { name: "backup", caps: [] }
         Dep { name: "journal", caps: [] }
     ]
 }

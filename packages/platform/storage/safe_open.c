@@ -64,6 +64,18 @@ int32_t zc_storage_open_component(int32_t dirfd, const uint8_t *name, size_t nam
     return open_flags_at((int)dirfd, path, flags);
 }
 
+int32_t zc_storage_lstat_owner(const uint8_t *path, size_t path_len, uint32_t *uid_out, uint32_t *gid_out) {
+    if (uid_out == NULL || gid_out == NULL) return -EINVAL;
+    char cpath[4096];
+    int32_t check = copy_cstr(path, path_len, cpath);
+    if (check != 0) return check;
+    struct stat st;
+    if (lstat(cpath, &st) != 0) return errno > 0 ? -errno : -EIO;
+    *uid_out = (uint32_t)st.st_uid;
+    *gid_out = (uint32_t)st.st_gid;
+    return 0;
+}
+
 uint32_t zc_storage_umask(uint32_t mask) {
     return (uint32_t)umask((mode_t)mask);
 }

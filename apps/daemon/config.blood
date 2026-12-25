@@ -29,6 +29,10 @@ pub struct DaemonConfig {
     pub healthcheck: bool,
     pub frontend_dir: Option<str> = Option<str>.None,
     pub update_status_path: Option<str> = Option<str>.None,
+    pub host_user: Option<str> = Option<str>.None,
+    pub host_uid: Option<u32> = Option<u32>.None,
+    pub host_gid: Option<u32> = Option<u32>.None,
+    pub host_groups: Vec<u32> = Vec.new<u32>(),
 }
 
 /// Parses a decimal `u16` port (`0`..=`65535`).
@@ -164,6 +168,7 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let invocation_id = env_nonempty("INVOCATION_ID") ?? ""
     let py_bin_opt = env_nonempty("ZERODECK_PYTHON_BIN")
     let py_host_opt = env_nonempty("ZERODECK_PYTHON_HOST")
+    let host_user = env_nonempty("DECKY_USER")
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -249,6 +254,7 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
         healthcheck,
         frontend_dir,
         update_status_path,
+        host_user,
     })
 }
 

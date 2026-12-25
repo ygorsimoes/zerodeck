@@ -7,11 +7,12 @@
 Package {
     name: "host_fs"
     version: "0.1.7"
-    caps: [.Fs, .Process, .Clock]
+    caps: [.Fs, .Process, .Clock, .Env]
     test_caps: [.Fs, .Process, .Clock, .Env]
     deps: [
         Dep { name: "host", caps: [] }
         Dep { name: "journal", caps: [] }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
         Dep { name: "storage_pure", caps: [] }
     ]
 }

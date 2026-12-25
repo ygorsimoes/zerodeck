@@ -157,6 +157,208 @@ fn backup_path_for(root: str, id: std.Uuid, index: u64) -> str {
     host.path_join(recovery_dir(root, id), "${index}.backup")
 }
 
+fn backup_modes_path(backup_path: str) -> str {
+    "${backup_path}.modes"
+}
+
+struct SavedEntryMode {
+    pub path: str,
+    pub mode: u32,
+    pub directory: bool,
+}
+
+fn collect_tree_modes(
+    root: str,
+    rel: str,
+    mut out: std.json.Writer,
+) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let full = if rel.len() == 0u64 { root.clone() } else { host.path_join(root.clone(), rel.clone()) }
+    let observed = lstat_optional(full.clone())
+    let st = match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(s)) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: full.clone() })
+    }
+    let st_mode = st.mode.to_u32() & 0o777u32
+    let is_dir = st.kind is .Dir
+    if rel.len() > 0u64 {
+        let mode_keep = if st_mode == 0u32 {
+            if is_dir { 0o700u32 } else { 0o600u32 }
+        } else {
+            st_mode
+        }
+        out.begin_object()
+        out.key("path")
+        out.str(rel.clone())
+        out.key("mode")
+        out.u64(mode_keep.to_u64())
+        out.key("directory")
+        out.bool(is_dir)
+        out.end_object()
+    }
+    if is_dir {
+        let entries = try {
+            std.sys.Fs.list(full.clone())?
+        } catch {
+            e => return .Err(io_error(full.clone(), e)),
+        }
+        for entry in entries {
+            let child_rel = if rel.len() == 0u64 {
+                entry.name.clone()
+            } else {
+                host.path_join(rel.clone(), entry.name.clone())
+            }
+            match collect_tree_modes(root.clone(), child_rel, mut out) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    match collect_tree_modes(source, "", mut w) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    w.end_array()
+    let text = w.finish()
+    write_secret(backup_modes_path(backup), std.bytes.of_str(text).view_of())
+}
+
+fn read_tree_modes(backup: str) -> Result<Vec<SavedEntryMode>, HostFsError> needs { std.sys.Fs } {
+    let mpath = backup_modes_path(backup)
+    let out = Vec.new<SavedEntryMode>()
+    let observed = lstat_optional(mpath.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(out),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: mpath.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.NotRegular { path: mpath.clone() })
+            }
+        }
+    }
+    let bytes_res = read_regular_bounded(mpath.clone(), MAX_JOURNAL_BYTES, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let parsed = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.JournalInvalid { detail: "backup modes manifest is malformed" }),
+    }
+    if !parsed.is_array() {
+        return .Err(.JournalInvalid { detail: "backup modes manifest must be an array" })
+    }
+    for i in 0u64..parsed.len() {
+        let .Some(item) = parsed.at_view(i) else { continue }
+        let p = match item.get_view("path") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let m = match item.get_view("mode") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => (n & 0o777u64).to_u32(),
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let d = match item.get_view("directory") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => false,
+            },
+            .None => false,
+        }
+        out.push(SavedEntryMode { path: p, mode: m, directory: d })
+    }
+    .Ok(out)
+}
+
+fn lookup_saved_mode(modes: Vec<SavedEntryMode>, rel: str, is_dir: bool) -> Option<u32> {
+    for entry in modes {
+        if entry.path == rel && entry.directory == is_dir {
+            return .Some(entry.mode)
+        }
+    }
+    .None
+}
+
+fn restore_tree_with_modes(
+    source: str,
+    destination: str,
+    rel: str,
+    root_dir_mode: u32,
+    fallback_file_mode: u32,
+    modes: Vec<SavedEntryMode>,
+) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(source.clone())
+    let st = match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Err(.OriginMissing { path: source.clone() }),
+        .Ok(.Some(s)) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: source.clone() })
+    }
+    if st.kind is .File {
+        let mode = match lookup_saved_mode(modes, rel, false) {
+            .Some(m) => m,
+            .None => fallback_file_mode,
+        }
+        return copy_file_durable(source, destination, mode, false, MAX_UPDATE_FILE)
+    }
+    if !(st.kind is .Dir) {
+        return .Err(.NotRegular { path: source.clone() })
+    }
+    let dir_mode = if rel.len() == 0u64 {
+        root_dir_mode & 0o777u32
+    } else {
+        match lookup_saved_mode(modes, rel, true) {
+            .Some(m) => m,
+            .None => 0o700u32,
+        }
+    }
+    match create_dir_mode(destination.clone(), dir_mode) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let entries = try {
+        std.sys.Fs.list(source.clone())?
+    } catch {
+        e => return .Err(io_error(source.clone(), e)),
+    }
+    let total = 0u64
+    for entry in entries {
+        let from = host.path_join(source.clone(), entry.name.clone())
+        let to = host.path_join(destination.clone(), entry.name.clone())
+        let child_rel = if rel.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            host.path_join(rel.clone(), entry.name.clone())
+        }
+        match restore_tree_with_modes(from, to, child_rel, root_dir_mode, fallback_file_mode, modes.clone()) {
+            .Ok(n) => total = total + n,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Ok(total)
+}
+
 /// Begins a new recovery journal: backs up every path BEFORE any protected mutation, then
 /// writes the journal file with mode `0600`.
 pub fn begin_journal(
@@ -219,6 +421,11 @@ pub fn begin_journal(
                 let st_mode = st.mode.to_u32() & 0o777u32
                 mode_keep = if st_mode == 0u32 { 0o600u32 } else { st_mode }
                 if directory {
+                    let recorded = write_tree_modes(path.clone(), backup.clone())
+                    match move recorded {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
                     let copied = copy_tree(path.clone(), backup.clone(), 0o700u32, 0o600u32, true)
                     match move copied {
                         .Ok(_) => {}
@@ -342,7 +549,19 @@ pub fn restore_journal(root: str, j: journal.Journal) -> Result<(), HostFsError>
                 }
                 if backup.existed {
                     if backup.directory {
-                        let copied = copy_tree(backup.backup.clone(), backup.path.clone(), backup.mode, backup.mode, false)
+                        let modes_res = read_tree_modes(backup.backup.clone())
+                        let saved_modes = match move modes_res {
+                            .Ok(m) => m,
+                            .Err(err) => return .Err(err.clone()),
+                        }
+                        let copied = restore_tree_with_modes(
+                            backup.backup.clone(),
+                            backup.path.clone(),
+                            "",
+                            backup.mode,
+                            0o600u32,
+                            saved_modes,
+                        )
                         match move copied {
                             .Ok(_) => {}
                             .Err(err) => return .Err(err.clone()),

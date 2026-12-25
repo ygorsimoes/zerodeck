@@ -281,14 +281,9 @@ pub fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
 }
 
 /// Monotonic trust file is never owned by a file manifest, journal, or removable artifact list
-/// (`crates/zerodeck-updater/src/journal.rs:6`, ADR 0017).
+/// (`crates/zerodeck-updater/src/journal.rs:6`, ADR 0017). Delegates to the canonical pure
+/// helper in `backup.is_forbidden_path` so nested `settings/state/trust.json` and
+/// `data/state/trust.json` plugin files remain allowed.
 pub fn is_forbidden_host_path(path: str) -> bool {
-    let after_state = false
-    for part in path.split("/") {
-        if after_state && part == "trust.json" {
-            return true
-        }
-        after_state = part == "state"
-    }
-    false
+    backup.is_forbidden_path(path)
 }

@@ -103,6 +103,7 @@ fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), PlatformEr
 }
 
 /// Mode of an existing target regular file, or `None` when absent/non-regular/virtual.
+/// On native filesystems, mode `0000` is a real permission word and is preserved.
 fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
     let res: Result<std.sys.Stat, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
@@ -116,8 +117,11 @@ fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
             }
             let mode: u32 = st.mode.to_u32() & 0o7777u32
             if mode == 0u32 {
-                // Virtual layers do not track POSIX mode bits.
-                .None
+                // Distinguish virtual layers (MemFs/SimFs) from real 0000 files on native FS.
+                match root_layer_is_native(parent_dir(path)) {
+                    .Ok(true) => .Some(0u32),
+                    _ => .None,
+                }
             } else {
                 .Some(mode)
             }

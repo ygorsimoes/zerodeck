@@ -247,7 +247,7 @@ fn current_euid() -> u32 {
 }
 
 fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, storage.SafeFs
 } {
     match run_host(cli.clone()) {
         .Ok(outcome) => {
@@ -332,7 +332,7 @@ fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) 
 }
 
 pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, storage.SafeFs
 } {
     match parsed {
         .Host(cli) => run_host_done(cli),
@@ -360,7 +360,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
         }
         .Ok(parsed) => {
             let start_ns = std.time.wall_ns()
-            match execute(parsed) {
+            match (provide { storage.SafeFsHost } { execute(parsed) }) {
                 .Ok(done) => {
                     let elapsed_ms = elapsed_ms_since(start_ns)
                     if done.report_to_stderr {

@@ -13,7 +13,7 @@ Package {
         Dep { name: "boot_fs", caps: [.Fs] }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
-        Dep { name: "host_fs", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "host_fs", caps: [.Clock, .Env, .Fs, .Process] }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "journal", caps: [] }
         Dep { name: "network_policy", caps: [] }

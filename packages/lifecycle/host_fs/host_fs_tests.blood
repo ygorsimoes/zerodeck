@@ -19,8 +19,18 @@ fn test_uuid(seed: str) -> std.Uuid {
     }
 }
 
+layer TestSafeFs(fixed_uid: u32, fixed_gid: u32): storage.SafeFs {
+    fn open_root(_path: str) -> i32 { -std.os.ENOSYS }
+    fn open_component(_dirfd: i32, _name: str, _is_last: bool) -> i32 { -std.os.ENOSYS }
+    fn lstat_owner(_path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        uid_out = fixed_uid
+        gid_out = fixed_gid
+        0i32
+    }
+}
+
 test "apply plan writes modes, secret 0600, journal before mutation, marker, and keeps foreign files" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { TestSafeFs(0u32, 0u32), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let td = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -150,14 +160,112 @@ test "ownership advisory uses stat plus pure storage_pure decision" {
         defer std.test.TempDir.close_quiet(move td)
         let file = td.join("owned.txt")?
         write_text(file.clone(), "x", 0o600u32)?
-        assert check_ownership(file.clone(), 0u32) is .Ok(())
+        provide { TestSafeFs(0u32, 0u32) } {
+            assert check_ownership(file.clone(), 0u32) is .Ok(())
+        }
+        provide { TestSafeFs(65534u32, 65534u32) } {
+            match check_ownership(file.clone(), 0u32) {
+                .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 65534u32,
+                _ => assert false,
+            }
+            assert check_ownership(file.clone(), 65534u32) is .Ok(())
+        }
         let link = td.join("link")?
         std.sys.Fs.symlink(file, link.clone())?
-        match check_ownership(link, 0u32) {
-            .Err(.OwnershipViolation { kind, .. }) => assert kind == .Symlink,
-            _ => assert false,
+        provide { TestSafeFs(0u32, 0u32) } {
+            match check_ownership(link, 0u32) {
+                .Err(.OwnershipViolation { kind, .. }) => assert kind == .Symlink,
+                _ => assert false,
+            }
         }
         assert read_boot_id().is_ok()
+    }
+}
+
+test "directory journal backup and restore preserve per-entry modes (0644 inside 0750)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = host.path_join(root.clone(), "cfg")
+        let nested = host.path_join(dir.clone(), "sub")
+        let pub_file = host.path_join(dir.clone(), "public.txt")
+        let sec_file = host.path_join(dir.clone(), "secret.txt")
+        let nested_file = host.path_join(nested.clone(), "run.sh")
+        create_dir_mode(dir.clone(), 0o750u32)?
+        create_dir_mode(nested.clone(), 0o755u32)?
+        write_text(pub_file.clone(), "pub", 0o644u32)?
+        write_text(sec_file.clone(), "sec", 0o600u32)?
+        write_text(nested_file.clone(), "#!/bin/sh\n", 0o755u32)?
+
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(dir.clone())
+        let j = begin_journal(root.clone(), test_uuid("44"), paths, 1700000000u64)?
+        // Mutate the directory before rolling back.
+        std.sys.Fs.remove_tree(dir.clone())?
+        assert restore_journal(root.clone(), j).is_ok()
+
+        assert (std.sys.Fs.lstat(dir.clone())?.mode.to_u32() & 0o777u32) == 0o750u32
+        assert (std.sys.Fs.lstat(nested.clone())?.mode.to_u32() & 0o777u32) == 0o755u32
+        assert (std.sys.Fs.lstat(pub_file.clone())?.mode.to_u32() & 0o777u32) == 0o644u32
+        assert (std.sys.Fs.lstat(sec_file.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert (std.sys.Fs.lstat(nested_file.clone())?.mode.to_u32() & 0o777u32) == 0o755u32
+        assert std.sys.Fs.read_text(pub_file)? == "pub"
+    }
+}
+
+test "legacy directory restore without sidecar modes defaults files to 0600, not dir mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = host.path_join(root.clone(), "legacy")
+        let data_file = host.path_join(dir.clone(), "data.txt")
+        create_dir_mode(dir.clone(), 0o750u32)?
+        write_text(data_file.clone(), "old", 0o644u32)?
+
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(dir.clone())
+        let j = begin_journal(root.clone(), test_uuid("45"), paths, 1700000000u64)?
+        // Remove the sidecar modes manifest to simulate a legacy backup.
+        let modes_file = "${j.backups[0u64].backup}.modes"
+        std.sys.Fs.remove(modes_file)?
+        std.sys.Fs.remove_tree(dir.clone())?
+        assert restore_journal(root.clone(), j).is_ok()
+
+        assert (std.sys.Fs.lstat(dir.clone())?.mode.to_u32() & 0o777u32) == 0o750u32
+        assert (std.sys.Fs.lstat(data_file.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+}
+
+test "copy_file_durable streams multi-chunk file with exact mode and enforces max_bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let src = td.join("big.bin")?
+        let dst = td.join("big-copy.bin")?
+        let payload = std.bytes.Bytes.with_capacity(262144u64)
+        for i in 0u64..262144u64 {
+            payload.push_byte((i % 251u64).to_u8())
+        }
+        write_file_durable(src.clone(), payload.view_of(), 0o644u32, false)?
+
+        let copied = copy_file_durable(src.clone(), dst.clone(), 0o644u32, false, 300000u64)?
+        assert copied == 262144u64
+        assert (std.sys.Fs.lstat(dst.clone())?.mode.to_u32() & 0o777u32) == 0o644u32
+        let read_back = std.sys.Fs.read(dst.clone())?
+        assert read_back.len() == 262144u64
+        assert read_back[0u64] == 0u8
+        assert read_back[65536u64] == (65536u64 % 251u64).to_u8()
+        assert read_back[262143u64] == (262143u64 % 251u64).to_u8()
+
+        // Enforcing max_bytes smaller than file rejects without leaving a temp file.
+        let rejected = td.join("too-big.bin")?
+        assert copy_file_durable(src, rejected.clone(), 0o644u32, false, 1024u64) is .Err(.Io { .. })
+        assert !std.sys.Fs.exists(rejected)?
+        for e in std.sys.Fs.list(td.path())? {
+            assert !std.text.contains(e.name, ".tmp.")
+        }
     }
 }
 

@@ -21,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -345,6 +346,22 @@ int32_t zc_spawn(
     return 0;
 }
 
+static int32_t decode_wait_status(int status) {
+    if (WIFEXITED(status)) {
+        return (int32_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        return 128 + (int32_t)WTERMSIG(status);
+    } else {
+        return -1;
+    }
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 int32_t zc_wait_kill(int32_t pid, int32_t sig, int32_t *status_out) {
     if (status_out == NULL || pid <= 0 || sig < 0) return EINVAL;
     if (sig > 0) {
@@ -360,12 +377,46 @@ int32_t zc_wait_kill(int32_t pid, int32_t sig, int32_t *status_out) {
         if (errno == EINTR) continue;
         return errno ? errno : EIO;
     }
-    if (WIFEXITED(status)) {
-        *status_out = (int32_t)WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        *status_out = 128 + (int32_t)WTERMSIG(status);
-    } else {
-        *status_out = -1;
-    }
+    *status_out = decode_wait_status(status);
     return 0;
+}
+
+int32_t zc_wait_kill_timeout(int32_t pid, int32_t sig, uint64_t timeout_ms, int32_t *status_out) {
+    if (status_out == NULL || pid <= 0 || sig < 0) return EINVAL;
+    if (sig > 0) {
+        if (kill((pid_t)pid, sig) != 0) {
+            int err = errno;
+            if (err != ESRCH) return err ? err : EIO;
+        }
+    }
+    int status = 0;
+    uint64_t start = monotonic_ms();
+    struct timespec pause = {0, 10000000L}; /* 10 ms */
+    for (;;) {
+        pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+        if (r == (pid_t)pid) {
+            *status_out = decode_wait_status(status);
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return errno ? errno : EIO;
+        }
+        if ((monotonic_ms() - start) >= timeout_ms) {
+            if (kill((pid_t)pid, SIGKILL) != 0) {
+                int err = errno;
+                if (err != ESRCH) return err ? err : EIO;
+            }
+            for (;;) {
+                pid_t kr = waitpid((pid_t)pid, &status, 0);
+                if (kr >= 0) {
+                    *status_out = decode_wait_status(status);
+                    return 0;
+                }
+                if (errno == EINTR) continue;
+                return errno ? errno : EIO;
+            }
+        }
+        nanosleep(&pause, NULL);
+    }
 }

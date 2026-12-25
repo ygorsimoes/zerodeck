@@ -446,6 +446,16 @@ test "journal_paths_for never includes state/trust.json and covers units and pol
     }
 }
 
+test "is_forbidden_host_path scopes trust.json to update root and allows plugin data trees" {
+    assert is_forbidden_host_path("state/trust.json")
+    assert is_forbidden_host_path("/home/.zerodeck/state/trust.json")
+    assert !is_forbidden_host_path("/home/deck/homebrew/data/plugin/state/trust.json")
+    assert !is_forbidden_host_path("/home/deck/homebrew/settings/plugin/state/trust.json")
+    assert !is_forbidden_host_path("data/plugin/state/trust.json")
+    assert !is_forbidden_host_path("settings/plugin/state/trust.json")
+    assert !is_forbidden_host_path("/home/.zerodeck/trust.json")
+}
+
 test "journal_paths_for includes destination unless it existed without replace" {
     let dest = "/var/lib/zerodeck/generations/${hex64("2")}"
     let fresh = journal_paths_for("/var/lib/zerodeck", "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", dest, false, false)

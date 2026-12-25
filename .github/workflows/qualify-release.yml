@@ -89,10 +89,7 @@ jobs:
     # Called at the release tag by the pipeline, or dispatched at a tag for an already published
     # release. The attestation source ref must be refs/tags/<tag>, so a dispatch from main is not
     # allowed to produce evidence; the harness itself is still checked out from protected main.
-    # TODO(#17): `release provenance verify-build`, `just test-qualification` and
-    # `just qualify-release` are not wired to apps/release yet, so qualification is gated.
-    # Original condition: if: startsWith(github.ref, 'refs/tags/v')
-    if: false
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -236,7 +233,6 @@ jobs:
             echo "QUALIFICATION_MANAGED_SHA256=${managed_expected}"
             echo "QUALIFICATION_HARNESS_SHA=$(git rev-parse HEAD)"
           } >>"${GITHUB_ENV}"
-      # TODO(13b): `provenance verify-build` requires GitHub attestation support in apps/release.
       - name: Verify the candidate manifest provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -248,7 +244,6 @@ jobs:
             --file dist/candidate.json --tag "${TAG}" \
             --source-sha "${QUALIFICATION_SOURCE_SHA}" \
             --source-ref "${QUALIFICATION_REF}"
-      # TODO(13b): `just test-qualification` awaits the Blood port of the packaged lifecycle harness.
       - name: Exercise the exact archives in the Docker lifecycle suite
         env:
           TAG: ${{ inputs.tag }}
@@ -262,7 +257,6 @@ jobs:
           export ZERODECK_LIFECYCLE_PROFILE="${PROFILE}"
           export ZERODECK_LIFECYCLE_TAG="${TAG}"
           just test-qualification
-      # TODO(13b): `just qualify-release` requires the `qualify` subcommand in apps/release.
       - name: Write the release-qualification/v2 predicate
         env:
           TAG: ${{ inputs.tag }}

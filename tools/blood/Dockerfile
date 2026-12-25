@@ -34,6 +34,9 @@ FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e79042
 
 ARG BLOOD_VERSION=0.0.22
 ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+ARG GH_VERSION=2.106.1
+ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
 ARG DEV_UID=1000
 ARG DEV_GID=1000
 
@@ -81,6 +84,22 @@ RUN arch="$(dpkg --print-architecture)" \
     && ld.lld --version | sed -n '1p' \
     && python3 --version \
     && ldd --version | sed -n '1p'
+
+# Prebuilt gh CLI (pinned and verified fail-closed) for `gh attestation verify`.
+RUN arch="$(dpkg --print-architecture)" \
+    && case "${arch}" in \
+        amd64) gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
+        arm64) gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
+        *) echo "Unsupported architecture for gh: ${arch}" >&2; exit 1 ;; \
+    esac \
+    && tmp="$(mktemp -d)" \
+    && trap 'rm -rf "${tmp}"' EXIT \
+    && curl -fsSL -o "${tmp}/gh.tar.gz" \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
+    && echo "${gh_sha}  ${tmp}/gh.tar.gz" | sha256sum -c - \
+    && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
+        "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
+    && gh --version
 
 # Login shells (`sh -lc`, `bash -l`) reset PATH via /etc/profile before sourcing profile.d.
 RUN printf '%s\n' \

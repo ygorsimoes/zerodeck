@@ -45,10 +45,7 @@ jobs:
   publish:
     # Secrets are available to this environment. A manual dispatch from a PR branch must never see
     # them; only the protected main branch may publish a preview.
-    # TODO(#17): `just preview-prepare`/`preview-publish` are not wired in apps/release/apps/signer
-    # yet, so publication is gated.
-    # Original condition: if: github.ref == 'refs/heads/main'
-    if: false
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release-preview
@@ -281,7 +278,6 @@ jobs:
             echo "the preview signing key does not match PREVIEW_PUBLIC_KEY" >&2
             exit 1
           }
-      # TODO(13b): `just preview-prepare` requires preview signing in apps/release and apps/signer.
       - name: Build and sign the schema 2 descriptor
         if: env.PREVIEW_REUSE != '1'
         env:
@@ -344,7 +340,6 @@ jobs:
             fi
           fi
           rm -f dist/previews.err
-      # TODO(13b): `just preview-publish` requires GitHub API and Ed25519 signing in apps/release and apps/signer.
       - name: Publish the immutable preview and update the index last
         env:
           PR: ${{ inputs.pr }}

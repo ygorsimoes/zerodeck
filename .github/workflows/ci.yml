@@ -190,9 +190,9 @@ jobs:
             echo "- build id: \`${ZERODECK_BUILD_ID}\`"
             echo "- check-runtime: ${elapsed}s"
           } >>"${GITHUB_STEP_SUMMARY}"
-      # TODO(#16/#17): `_dist`/`zerodeck-release package` is not wired yet, so the ci-package
-      # artifact (archives, SHA256SUMS, installer) and packaged lifecycle qualification are gated
-      # until apps/release package and test-qualification land.
+      # `just check-runtime` validates the packaged image. Candidate archives are packaged,
+      # qualified and attested by release-pipeline.yml / qualify-release.yml instead of a PR
+      # ci-package artifact; CI keeps the lifecycle and recovery suites below.
 
   # Packaged lifecycle in the pinned dev image: real archives, real controller, fake systemctl and
   # readiness seams. This replaces the retired QEMU/KVM gate without privileged hardware.
@@ -207,8 +207,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-image
-      # TODO(#17): add `just test-qualification` on the ci-package archives once the packaged
-      # qualification harness and `qualify-release` are ported to apps/release.
+      # `just test-qualification` runs the packaged lifecycle harness in qualify-release.yml on
+      # the exact draft/published candidate archives.
       - name: Run the packaged lifecycle and recovery suites
         run: |
           set -euo pipefail

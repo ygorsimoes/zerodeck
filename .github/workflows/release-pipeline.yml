@@ -146,12 +146,10 @@ jobs:
   build:
     name: Build and attest when needed
     needs: prepare
-    # TODO(#17): `just dist`/`_dist`, `release body` and `release provenance verify-build` are not
-    # wired in apps/release yet, so packaging/attestation stays gated.
-    # Original condition:
-    # if: needs.prepare.outputs.needs_build == '1' && needs.prepare.outputs.state == 'draft' &&
-    #     inputs.operation != 'publish'
-    if: false
+    if: >-
+      needs.prepare.outputs.needs_build == '1' &&
+      needs.prepare.outputs.state == 'draft' &&
+      inputs.operation != 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -246,7 +244,6 @@ jobs:
           repository="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REF=ghcr.io/${repository}@${DIGEST}" >>"${GITHUB_ENV}"
           echo "IMAGE_DIGEST=${DIGEST}" >>"${GITHUB_ENV}"
-      # TODO(13b): `just dist` (Docker extraction -> dist/) requires packaging support in apps/release.
       - name: Package and validate both release assets by OCI digest
         id: package
         env:
@@ -271,7 +268,6 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: just verify-managed-image "${IMAGE_REF}" "dist/zerodeck-${TAG}-linux-x86_64.managed.tar.gz"
-      # TODO(13b): `assets`, `manifest`, and `body` subcommands are not yet wired in apps/release.
       - name: Generate the candidate manifest and the final release body
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -305,7 +301,6 @@ jobs:
             dist/zerodeck-recover-linux-x86_64
             dist/ZeroDeck-Install.desktop
             dist/candidate.json
-      # TODO(13b): `publish` and `provenance verify-build` require GitHub API / attestation support in apps/release.
       - name: Upload, download and verify the draft assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -407,7 +402,6 @@ jobs:
             exit 1
           }
           echo "IMMUTABLE_RELEASES_CONFIRMED=1" >>"${GITHUB_ENV}"
-      # TODO(13b): `just release publish --from-draft` requires GitHub API support in apps/release.
       - name: Publish or reconcile the exact draft bytes
         # zizmor: ignore[use-trusted-publishing]
         env:
@@ -564,7 +558,6 @@ jobs:
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
         run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
-      # TODO(13b): `verify` and `candidate --verify` require GitHub API support in apps/release.
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

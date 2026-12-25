@@ -109,7 +109,7 @@ fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
-fn state_content(generation: str, version: str, build_id: str) -> Vec<u8> {
+fn state_content(generation: str, version: str, build_id: str, rollback_target: Option<str>) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -124,7 +124,10 @@ fn state_content(generation: str, version: str, build_id: str) -> Vec<u8> {
     w.u64(1u64)
     w.end_object()
     w.key("rollback_target")
-    w.null()
+    match rollback_target {
+        .Some(target) => w.str(target),
+        .None => w.null(),
+    }
     w.key("quarantined")
     w.begin_array()
     w.end_array()
@@ -150,6 +153,7 @@ fn build_plan(
     journal_paths: Vec<str>,
     transaction_id: std.Uuid,
     now_secs: u64,
+    rollback_target: Option<str>,
 ) -> Result<host_fs.InstallPlan, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let plan = host_fs.InstallPlan.new(cli.root.clone(), transaction_id, true)
     plan.add_dir(cli.root.clone(), 0o755u32)
@@ -219,7 +223,7 @@ fn build_plan(
     plan.add_content(host.path_join(cli.root.clone(), "current"), std.bytes.of_str("${generation_id}\n"), 0o644u32, false)
     plan.add_content(
         host.path_join(cli.root.clone(), "state/update.json"),
-        state_content(generation_id.clone(), version.clone(), build_id.clone()),
+        state_content(generation_id.clone(), version.clone(), build_id.clone(), rollback_target.clone()),
         0o600u32,
         true,
     )

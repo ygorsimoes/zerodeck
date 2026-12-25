@@ -64,6 +64,35 @@ pub fn sha256_hex(bytes: [u8]) -> str {
     hash.sha256_hex(bytes)
 }
 
+fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(link.clone())
+    let is_same: bool = match move observed {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                let existing = try {
+                    std.sys.Fs.read_link(link.clone())?
+                } catch {
+                    _ => return paths.clone(),
+                }
+                existing == target
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+    if !is_same {
+        return paths.clone()
+    }
+    let out: Vec<str> = []
+    for p in paths {
+        if p != link {
+            out.push(p.clone())
+        }
+    }
+    out.clone()
+}
+
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
@@ -169,6 +198,9 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         false,
         destination_existed,
     )
+    let bin_link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl".clone())
+    let controller_target = host.path_join(host.path_join(cli.controller_root.clone(), "bin"), "zerodeckctl".clone())
+    let journal_paths = drop_unchanged_link(journal_paths, bin_link, controller_target)
     let work_st = match host_fs.lstat_optional(work.clone()) {
         .Ok(.Some(st)) => st,
         _ => return .Err(map_fs_error(.Io { path: work.clone(), detail: "work dir disappeared" })),
@@ -285,6 +317,19 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         .Some(u) => u,
         .None => return .Err(map_fs_error(.Io { path: cli.root.clone(), detail: "cannot generate transaction id" })),
     }
+    let rollback_target: Option<str> = match disk.current_generation.clone() {
+        .Some(prev) => .Some(prev),
+        .None => match disk.confirmed_generation.clone() {
+            .Some(confirmed) => {
+                if confirmed != generation_id {
+                    .Some(confirmed)
+                } else {
+                    disk.rollback_target.clone()
+                }
+            }
+            .None => disk.rollback_target.clone(),
+        },
+    }
     let plan = match build_plan(
         cli.clone(),
         manual_layout.wrapper.clone(),
@@ -297,6 +342,7 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         journal_paths,
         transaction_id,
         host_fs.now_secs(),
+        rollback_target,
     ) {
         .Ok(p) => p,
         .Err(err) => return .Err(map_fs_error(err)),

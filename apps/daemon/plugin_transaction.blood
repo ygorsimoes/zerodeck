@@ -1,0 +1,534 @@
+/// Transactional plugin install/upgrade runtime state machine (ADR 0001).
+///
+/// Mirrors Rust `crates/zerodeck-core/src/manager.rs:611-658,725-792` and
+/// `crates/zerodeck-core/src/installer.rs:739-769`:
+/// 1. stop the previous worker before swapping trees;
+/// 2. swap candidate into place while keeping the parked backup tree;
+/// 3. durably write the `published` journal (rollback on failure);
+/// 4. discover candidate and wait for worker readiness (rollback on failure);
+/// 5. durably write the `confirmed` journal, checking its result (rollback on failure);
+/// 6. only after durable confirmation, remove the backup tree and journal (best-effort).
+namespace daemon
+
+/// Tracks a swapped-in plugin candidate that has not yet been durably confirmed.
+pub struct PendingReplacement {
+    pub directory: str,
+    pub target_path: str,
+    pub backup_path: str,
+    pub journal_path: str,
+    pub staging_root: str,
+    pub replaced: bool,
+    pub journal: plugins.InstallJournal,
+}
+
+/// Builds a `DaemonConfig` for worker spawning from coordinator paths and host identity.
+pub fn config_from_coord(coord: CallCoordinator) -> DaemonConfig needs { std.sys.Fs, storage.SafeFs } {
+    let host_uid = coord.host_uid
+    let host_gid = coord.host_gid
+    let host_groups = coord.host_groups.clone()
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    if is_root && !coord.host_identity_resolved && (host_uid is .None || host_gid is .None) {
+        match storage.resolve_host_user(coord.user_home.clone(), .None) {
+            .Ok(id) => {
+                host_uid = .Some(id.uid)
+                host_gid = .Some(id.gid)
+                host_groups = id.supplemental_gids
+            }
+            .Err(_) => {
+                if coord.plugins_dir.len() > 0u64 {
+                    match storage.resolve_host_user(coord.plugins_dir.clone(), .None) {
+                        .Ok(id) => {
+                            host_uid = .Some(id.uid)
+                            host_gid = .Some(id.gid)
+                            host_groups = id.supplemental_gids
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        unprivileged_path: coord.user_home.clone(),
+        privileged_path: coord.user_home.clone(),
+        user_home: coord.user_home.clone(),
+        plugins_dir: coord.plugins_dir.clone(),
+        settings_dir: coord.settings_dir.clone(),
+        runtime_dir: coord.data_dir.clone(),
+        log_dir: coord.log_dir.clone(),
+        python_bin: coord.python_bin.clone(),
+        python_host_dir: coord.python_host_dir.clone(),
+        version: coord.version.clone(),
+        build_id: coord.build_id.clone(),
+        invocation_id: coord.invocation_id.clone(),
+        safe_mode: coord.safe_mode,
+        check_config: false,
+        healthcheck: false,
+        host_uid,
+        host_gid,
+        host_groups,
+    }
+}
+
+priv fn coord_plugin_is_disabled(coord: CallCoordinator, name: str) -> bool {
+    for i in 0u64..coord.disabled_plugins.len() {
+        if coord.disabled_plugins[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Stops and removes any worker currently registered under `plugin_name`.
+/// Returns `true` if an active (non-dead) worker was stopped.
+pub fn stop_worker_by_name(
+    mut workers: Vec<PluginWorker>,
+    plugin_name: str,
+) -> bool needs { processes.SpawnHost, std.sys.Net } {
+    let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
+    let had_running = false
+    for w in move old {
+        if w.info.name == plugin_name {
+            if !w.dead {
+                had_running = true
+            }
+            let _ = w.stop()
+        } else {
+            workers.push_linear(move w)
+        }
+    }
+    had_running
+}
+
+/// Removes the candidate tree and restores the parked backup tree (when replacing).
+/// Returns `true` if disk state is cleanly restored so the journal can be removed.
+/// On failure, the `published` journal MUST remain on disk for startup reconciliation.
+pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
+    let target_removed = match lstat_optional(pending.target_path.clone()) {
+        .Some(_) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        },
+        .None => true,
+    }
+    if !target_removed {
+        return false
+    }
+    if pending.replaced {
+        match lstat_optional(pending.backup_path.clone()) {
+            .Some(_) => match (try std.sys.Fs.rename_os(
+                std.path.OsPath.from_str(pending.backup_path.clone()),
+                std.path.OsPath.from_str(pending.target_path.clone()),
+            )) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            },
+            .None => false,
+        }
+    } else {
+        true
+    }
+}
+
+/// Rolls back a failed post-swap replacement: restores the previous tree, updates the catalog,
+/// removes the journal only when disk rollback succeeded, and restarts the previous worker when
+/// it was running before the upgrade.
+pub fn rollback_replacement(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    eff_cfg: DaemonConfig,
+    pending: PendingReplacement,
+    candidate_name: Option<str>,
+    had_running_worker: bool,
+    keep_worker: bool,
+    now_ns: u64,
+) needs {
+    std.sys.Fs,
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+} {
+    if candidate_name is .Some(cname) {
+        let _ = stop_worker_by_name(mut workers, cname)
+    }
+    let restored_ok = restore_pending_trees(pending.clone())
+    if restored_ok {
+        remove_path_quiet(pending.journal_path.clone())
+    }
+    remove_tree_quiet(pending.staging_root.clone())
+    if !pending.replaced {
+        remove_plugin_entry(mut coord, pending.directory.clone())
+        return
+    }
+    if !restored_ok {
+        return
+    }
+    match discover_single_plugin(pending.target_path.clone(), pending.directory.clone()) {
+        .Ok(restored) => {
+            replace_plugin_entry(mut coord, restored.clone())
+            if keep_worker
+                && had_running_worker
+                && !restored.passive
+                && !coord.safe_mode
+                && !coord_plugin_is_disabled(coord.clone(), restored.name.clone())
+                && (coord.python_host_ready || restored.has_native_backend)
+            {
+                coord.plugin_generation = coord.plugin_generation + 1u64
+                match spawn_plugin_worker(eff_cfg, restored.clone(), coord.plugin_generation) {
+                    .Ok(w) => {
+                        plugin_failure_clear(mut coord, restored.name.clone())
+                        note_plugin_spawned(mut coord, restored.name.clone(), now_ns)
+                        workers.push_linear(move w)
+                    }
+                    .Err(err) => {
+                        record_plugin_crash(mut coord, restored.name.clone(), err, now_ns, true)
+                    }
+                }
+            }
+        }
+        .Err(_) => {
+            remove_plugin_entry(mut coord, pending.directory.clone())
+        }
+    }
+}
+
+/// Completes the transactional install after the candidate tree has been swapped into
+/// `pending.target_path`: writes `published`, discovers, verifies backend readiness, durably
+/// writes `confirmed` (checking the result), and cleans up backup/journal only afterwards.
+pub fn finalize_swapped_install(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    eff_cfg: DaemonConfig,
+    pending: PendingReplacement,
+    existing_name: Option<str>,
+    actual_sha: str,
+    had_running_worker: bool,
+    keep_worker: bool,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+} {
+    let published = match plugins.on_published(pending.journal.clone()) {
+        .Ok(j) => j,
+        .Err(err) => {
+            rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
+            return .Err(install_error_code(err))
+        }
+    }
+    if write_journal(pending.journal_path.clone(), published.clone()) is .Err(_) {
+        rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
+        return .Err(("BackendError", "cannot record plugin install publication".clone()))
+    }
+    let published_pending = PendingReplacement {
+        directory: pending.directory.clone(),
+        target_path: pending.target_path.clone(),
+        backup_path: pending.backup_path.clone(),
+        journal_path: pending.journal_path.clone(),
+        staging_root: pending.staging_root.clone(),
+        replaced: pending.replaced,
+        journal: published.clone(),
+    }
+
+    let discovered = match discover_single_plugin(published_pending.target_path.clone(), published_pending.directory.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            rollback_replacement(mut coord, mut workers, eff_cfg, published_pending, existing_name, had_running_worker, keep_worker, now_ns)
+            return .Err(("BackendError", msg))
+        }
+    }
+
+    let should_verify = !discovered.passive
+        && !coord.safe_mode
+        && !coord_plugin_is_disabled(coord.clone(), discovered.name.clone())
+        && (coord.python_host_ready || discovered.has_native_backend)
+
+    let candidate_workers = Vec.new_linear<PluginWorker>()
+    defer stop_all_workers(move candidate_workers)
+    if should_verify {
+        coord.plugin_generation = coord.plugin_generation + 1u64
+        match spawn_plugin_worker(eff_cfg.clone(), discovered.clone(), coord.plugin_generation) {
+            .Ok(w) => {
+                candidate_workers.push_linear(move w)
+            }
+            .Err(reason) => {
+                rollback_replacement(
+                    mut coord,
+                    mut workers,
+                    eff_cfg,
+                    published_pending,
+                    .Some(discovered.name.clone()),
+                    had_running_worker,
+                    keep_worker,
+                    now_ns,
+                )
+                return .Err(("PluginFailedError", "plugin `${discovered.name}` failed startup readiness probe: ${reason}"))
+            }
+        }
+    }
+
+    let confirmed = match plugins.on_confirmed(published.clone()) {
+        .Ok(j) => j,
+        .Err(err) => {
+            let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
+            stop_all_workers(move drained)
+            rollback_replacement(
+                mut coord,
+                mut workers,
+                eff_cfg,
+                published_pending,
+                .Some(discovered.name.clone()),
+                had_running_worker,
+                keep_worker,
+                now_ns,
+            )
+            return .Err(install_error_code(err))
+        }
+    }
+    match write_journal(published_pending.journal_path.clone(), confirmed.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
+            stop_all_workers(move drained)
+            rollback_replacement(
+                mut coord,
+                mut workers,
+                eff_cfg,
+                published_pending,
+                .Some(discovered.name.clone()),
+                had_running_worker,
+                keep_worker,
+                now_ns,
+            )
+            return .Err(err)
+        }
+    }
+
+    // Durable confirmation is now on disk: cleanup is best-effort and never turns a committed
+    // install into an error (startup reconciliation retries any leftover backup or journal).
+    if published_pending.replaced {
+        remove_path_quiet(published_pending.backup_path.clone())
+    }
+    remove_path_quiet(published_pending.journal_path.clone())
+    remove_tree_quiet(published_pending.staging_root.clone())
+
+    if existing_name is .Some(prev_name) {
+        if prev_name != discovered.name {
+            plugin_failure_clear(mut coord, prev_name.clone())
+            clear_plugin_restart(mut coord, prev_name)
+        }
+    }
+    plugin_failure_clear(mut coord, discovered.name.clone())
+    clear_plugin_restart(mut coord, discovered.name.clone())
+    replace_plugin_entry(mut coord, discovered.clone())
+
+    if keep_worker && candidate_workers.len_linear() > 0u64 {
+        let ready = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
+        for w in move ready {
+            note_plugin_spawned(mut coord, discovered.name.clone(), now_ns)
+            workers.push_linear(move w)
+        }
+    }
+
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(published_pending.replaced)}}"
+    .Ok(outcome)
+}
+
+test "W3-2.5 failed confirmation journal write rolls back candidate and restores previous tree" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-tx-confirm-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let target = "${plugins_dir}/TxPlug"
+        let backup = "${plugins_dir}/.TxPlug.previous-prev1"
+        let journal_path = "${plugins_dir}/${plugins.journal_file_name("TxPlug")}"
+        let staging_root = "${plugins_dir}/.zerodeck-install-stage.extract-staging"
+        std.sys.Fs.make_dir_all(target.clone())?
+        std.sys.Fs.make_dir_all(backup.clone())?
+        std.sys.Fs.make_dir_all(staging_root.clone())?
+        std.sys.Fs.write("${backup}/plugin.json", std.bytes.of_str("{\"name\":\"TxPlug\",\"author\":\"T\",\"api_version\":1,\"flags\":[]}"))?
+        std.sys.Fs.write("${backup}/package.json", std.bytes.of_str("{\"version\":\"1.0.0\",\"type\":\"module\"}"))?
+        std.sys.Fs.write("${target}/plugin.json", std.bytes.of_str("{\"name\":\"TxPlug\",\"author\":\"T\",\"api_version\":1,\"flags\":[]}"))?
+        std.sys.Fs.write("${target}/package.json", std.bytes.of_str("{\"version\":\"2.0.0\",\"type\":\"module\"}"))?
+        std.sys.Fs.write("${target}/${plugins.INSTALL_ID_FILE}", std.bytes.of_str("inst-2\n"))?
+
+        let journal = match plugins.begin("TxPlug", "bbbb", "inst-2", .Some(".TxPlug.previous-prev1"), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let pending = PendingReplacement {
+            directory: "TxPlug",
+            target_path: target.clone(),
+            backup_path: backup.clone(),
+            journal_path: journal_path.clone(),
+            staging_root: staging_root.clone(),
+            replaced: true,
+            journal,
+        }
+        let coord = CallCoordinator.new()
+        coord.plugins_dir = plugins_dir.clone()
+        coord.python_host_ready = false
+        let workers = Vec.new_linear<PluginWorker>()
+        defer stop_all_workers(move workers)
+        let eff_cfg = config_from_coord(coord.clone())
+
+        // Rollback restores 1.0.0 and removes the backup, journal, and staging directory.
+        rollback_replacement(mut coord, mut workers, eff_cfg, pending, .Some("TxPlug"), false, false, 1000u64)
+        let pkg = std.sys.Fs.read_text("${target}/package.json")?
+        assert pkg.contains("1.0.0")
+        assert lstat_optional(backup) is .None
+        assert lstat_optional(journal_path) is .None
+        assert lstat_optional(staging_root) is .None
+        let restored = find_known_plugin(coord, "TxPlug")
+        assert restored is .Some(_)
+    }
+}
+
+test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconnected calls" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        assert call_timeout_ns_for_route("loader/call_plugin_method") == 60_000_000_000u64
+        assert call_timeout_ns_for_route("loader/call_legacy_plugin_method") == 60_000_000_000u64
+        assert call_timeout_ns_for_route("loader/install_plugin") == 1_800_000_000_000u64
+        assert call_timeout_ns_for_route("utilities/install_plugin") == 1_800_000_000_000u64
+        assert call_timeout_ns_for_route("loader/uninstall_plugin") == 1_800_000_000_000u64
+
+        let t0: u64 = 1_000_000_000_000u64
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("tx-l3-test")
+        let act = coord.handle_call_with(
+            t0,
+            42u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall {
+                id: 10u64,
+                route: "loader/call_plugin_method".clone(),
+                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+            },
+            "[]",
+            "[]",
+            .None,
+            .None,
+        )
+        assert act is .InvokePlugin { .. }
+        // Client disconnects before reply: call remains pending until deadline.
+        coord.on_disconnect(42u64)
+        assert coord.pending.len() == 1u64
+        assert coord.cache.in_flight_count() == 1u64
+
+        // Not expired before 60 s.
+        let before = coord.expire_pending_calls(t0 + 59_000_000_000u64)
+        assert before.len() == 0u64
+        assert coord.pending.len() == 1u64
+
+        // Expired at 60 s: releases permits and records CallTimeoutError for FULL_SYNC.
+        let after = coord.expire_pending_calls(t0 + 60_000_000_000u64)
+        assert after.len() == 0u64
+        assert coord.pending.len() == 0u64
+        assert coord.cache.in_flight_count() == 0u64
+        assert coord.cache.conn_executing == 0u64
+        assert coord.cache.global_executing == 0u64
+
+        let sync = coord.handle_call_with(
+            t0 + 61_000_000_000u64,
+            43u64,
+            scope,
+            replay.WS_CODE_FULL_SYNC,
+            ParsedCall {
+                id: 10u64,
+                route: "loader/call_plugin_method".clone(),
+                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+            },
+            "[]",
+            "[]",
+            .None,
+            .None,
+        )
+        match sync {
+            .SendNow { frame: .Error { name, .. } } => assert name == "CallTimeoutError",
+            _ => assert false,
+        }
+    }
+}
+
+test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC line limit" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let t0: u64 = 1_000_000_000_000u64
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("tx-l3-cap")
+        let i: u64 = 1u64
+        while i <= 16u64 {
+            let act = coord.handle_call_with(
+                t0,
+                1u64,
+                scope.clone(),
+                replay.WS_CODE_CALL,
+                ParsedCall {
+                    id: i,
+                    route: "loader/call_plugin_method".clone(),
+                    args_json: "[\"BusyPlug\",\"op\"]".clone(),
+                },
+                "[]",
+                "[]",
+                .None,
+                .None,
+            )
+            assert act is .InvokePlugin { .. }
+            i = i + 1u64
+        }
+        let seventeenth = coord.handle_call_with(
+            t0,
+            1u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall {
+                id: 17u64,
+                route: "loader/call_plugin_method".clone(),
+                args_json: "[\"BusyPlug\",\"op\"]".clone(),
+            },
+            "[]",
+            "[]",
+            .None,
+            .None,
+        )
+        assert seventeenth is .Queued
+
+        // Oversized IPC payload (> 4 MiB) is rejected before queueing.
+        let big = std.bytes.Bytes.with_capacity(4_200_000u64)
+        let j: u64 = 0u64
+        while j < 4_200_000u64 {
+            big.push_byte(97u8)
+            j = j + 1u64
+        }
+        let big_str = try { big.into_str()? } catch { _ => "" }
+        let oversized = coord.handle_call_with(
+            t0,
+            1u64,
+            scope,
+            replay.WS_CODE_CALL,
+            ParsedCall {
+                id: 99u64,
+                route: "loader/call_plugin_method".clone(),
+                args_json: "[\"BusyPlug\",\"op\",\"${big_str}\"]".clone(),
+            },
+            "[]",
+            "[]",
+            .None,
+            .None,
+        )
+        match oversized {
+            .SendNow { frame: .Error { name, .. } } => assert name == "ValueError",
+            _ => assert false,
+        }
+    }
+}

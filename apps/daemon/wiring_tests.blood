@@ -280,6 +280,7 @@ priv fn w_pump(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
 } {
     let t = 0u64
@@ -337,6 +338,7 @@ priv fn w_upgrade(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
 } {
     let req = "GET /ws?auth=${W_AUTH}&session=wiring-session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
@@ -382,6 +384,7 @@ priv fn w_roundtrip(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
 } {
     let _ = w_send_ws_text(mut client, text)
@@ -492,6 +495,7 @@ priv fn w_ws_call(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
 } {
     let text = "{\"type\":0,\"id\":${id},\"route\":${std.json.encode(route)},\"args\":${args_json}}"

@@ -158,6 +158,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
                 assert !message.contains("not implemented in this vertical slice")
             }
             .InvokePlugin { .. } => assert false,
+            .InstallPlugin { .. } => assert false,
             .SendNow { frame: .Reply { .. } } => {}
             .SendNow { frame: .Discard { .. } } => assert false,
             .Joined => assert false,

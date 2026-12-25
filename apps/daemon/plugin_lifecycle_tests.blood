@@ -258,7 +258,7 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
 
         let coord = vl_coord_for(cfg.clone())
         coord.python_host_ready = true
-        coord.plugins.push(DiscoveredPlugin {
+        replace_plugin_entry(mut coord, DiscoveredPlugin {
             name: "ValidationRevision",
             dir: plugin_dir.clone(),
             entrypoint: "${plugin_dir}/main.py",

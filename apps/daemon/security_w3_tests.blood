@@ -93,7 +93,7 @@ priv fn w3_build_plugin_tar(plugin_name: str, main_py: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn w3_call_once(mut w: PluginWorker, method: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock } {
+priv fn w3_call_once(mut w: PluginWorker, method: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     if !w.enqueue_call("1", method, "[]") {
         return .None
     }

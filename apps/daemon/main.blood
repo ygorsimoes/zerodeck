@@ -61,6 +61,7 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
 }
 
 priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
 
 priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     match move raw {
@@ -88,7 +89,7 @@ priv fn dispatch_invoke_plugin(
     method_name: str,
     args_json: str,
     legacy: bool = false,
-) -> Vec<OutboundWs> needs { std.sys.Net } {
+) -> Vec<OutboundWs> needs { std.sys.Net, std.sys.Process } {
     if coord.safe_mode {
         return coord.fail_ipc(now_ns, ipc_id, "SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")
     }
@@ -226,7 +227,7 @@ priv fn dispatch_promoted(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
     let invs = coord.take_invocations()
     for inv in invs {
         let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
@@ -236,16 +237,25 @@ priv fn dispatch_promoted(
     }
 }
 
+priv fn encode_ws_event(event: str, args_json: str) -> str {
+    "{\"type\":${replay.WS_CODE_EVENT},\"event\":${std.json.encode(event)},\"args\":${args_json}}"
+}
+
+priv fn encode_plugin_event(ev: PluginEvent) -> str {
+    "[{\"plugin\":${std.json.encode(ev.plugin)},\"event\":${std.json.encode(ev.event)},\"args\":${ev.args_json}}]"
+}
+
 priv fn poll_workers(
     mut workers: Vec<PluginWorker>,
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
     let n = workers.len_linear()
     for i in 0u64..n {
         let was_dead = workers.items[i].dead
         let replies = workers.items[i].poll()
+        let events = workers.items[i].take_events()
         if !replies.is_empty() {
             let pname = workers.items[i].info.name.clone()
             for rep in replies {
@@ -254,6 +264,22 @@ priv fn poll_workers(
                     enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                 }
                 dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+            }
+        }
+        if !events.is_empty() {
+            for ev in events {
+                let args_json = encode_plugin_event(ev)
+                let event_text = encode_ws_event("loader/plugin_event".clone(), args_json)
+                let lagged = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+                if !lagged.is_empty() {
+                    let revision = coord.inventory_revision
+                    let plugins_json = build_live_plugins_json(coord.clone(), workers)
+                    for item in lagged {
+                        let resync_args = "[{\"source\":\"loader/plugin_event\",\"skipped\":${item.1},\"revision\":${revision},\"plugins\":${plugins_json}}]"
+                        let resync_text = encode_ws_event("zerodeck/resync".clone(), resync_args)
+                        enqueue_to_token(mut ws_loop, item.0, resync_text)
+                    }
+                }
             }
         }
         if !was_dead && workers.items[i].dead {
@@ -281,7 +307,7 @@ priv fn poll_workers(
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
 }
 
-priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net } {
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
     for w in move workers {
         let _ = w.stop()
     }
@@ -549,7 +575,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.host_gid = eff_cfg.host_gid
     coord.host_groups = eff_cfg.host_groups.clone()
     coord.host_identity_resolved = true
-    if !eff_cfg.safe_mode && python_host_ready {
+    if !eff_cfg.safe_mode {
         let gen_seq: u64 = 1u64
         for idx in 0u64..coord.plugins.len() {
             let p = coord.plugins[idx].clone()
@@ -561,6 +587,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 }
             }
             if p.passive || disabled {
+                continue
+            }
+            if !python_host_ready && !p.has_native_backend {
                 continue
             }
             match spawn_plugin_worker(eff_cfg.clone(), p, gen_seq) {

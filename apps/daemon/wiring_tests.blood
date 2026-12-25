@@ -276,13 +276,13 @@ priv fn w_pump(
     std.sys.Signals,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Stdio,
     std.sys.Env,
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let t = 0u64
     while t < turns {
@@ -335,13 +335,13 @@ priv fn w_upgrade(
     std.sys.Signals,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Stdio,
     std.sys.Env,
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let req = "GET /ws?auth=${W_AUTH}&session=wiring-session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let data = std.bytes.of_str(req)
@@ -382,13 +382,13 @@ priv fn w_roundtrip(
     std.sys.Signals,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Stdio,
     std.sys.Env,
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let _ = w_send_ws_text(mut client, text)
     let received = Vec.new<str>()
@@ -494,13 +494,13 @@ priv fn w_ws_call(
     std.sys.Signals,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Stdio,
     std.sys.Env,
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
-    storage.SafeFs,
 } {
     let text = "{\"type\":0,\"id\":${id},\"route\":${std.json.encode(route)},\"args\":${args_json}}"
     let replies = w_roundtrip(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, mut client, text)

@@ -171,6 +171,10 @@ priv fn wv_upgrade(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Unix,
+    storage.SafeFs,
+    processes.SpawnHost,
 } {
     let req = wv_make_upgrade_request(path_and_query, extra_headers)
     let _ = wv_client_send_nb(mut client, req.view_of())

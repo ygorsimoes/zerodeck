@@ -352,3 +352,40 @@ test "wait_kill_timeout escalates to SIGKILL when child ignores SIGTERM" {
         assert elapsed_ns < 5_000_000_000u64;
     }
 }
+
+test "wait_kill_timeout signals process group when new_pgroup is enabled" {
+    provide { SpawnHost, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs } {
+        let td = std.test.TempDir.new_in("/tmp", "zc-pgroup")?;
+        defer std.test.TempDir.close_quiet(move td);
+        let pidfile = td.join("grandchild.pid")?;
+        let req: SpawnRequest = SpawnRequest.new("/bin/sh");
+        req.arg("-c");
+        req.arg("sleep 30 & echo $! > \"$1\"; printf READY; sleep 30");
+        req.arg("sh");
+        req.arg(pidfile);
+        req.new_pgroup();
+        let child: Spawned = req.spawn()?;
+        let out_fd: std.os.Fd = std.os.from_raw(child.out_fd);
+        defer std.os.close_quiet(move out_fd);
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64);
+        let _ = try { buf.read_from_fd(out_fd, 16u64)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") };
+        close_raw(child.err_fd);
+
+        let gpid_text = std.sys.Fs.read_text(pidfile)?;
+        let gpid = gpid_text.trim().clone();
+        let status: i32 = wait_kill_timeout(child.pid, 15i32, 500u64)?;
+        assert status == 143i32 || status == 137i32;
+
+        // Wait briefly for the kernel to reap/remove the grandchild's /proc entry.
+        let deadline: u64 = std.sys.Clock.now() + 1_000_000_000u64;
+        let alive = true;
+        while std.sys.Clock.now() < deadline {
+            if !((try std.sys.Fs.exists("/proc/${gpid}")) is .Ok(true)) {
+                alive = false;
+                break;
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 });
+        }
+        assert !alive;
+    }
+}

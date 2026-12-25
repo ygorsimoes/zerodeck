@@ -180,20 +180,35 @@ pub fn parse_private_key(bytes: [u8]) -> Option<[u8; 32]> {
         }
         return .Some(seed)
     }
-    if !trimmed.contains("-----BEGIN PRIVATE KEY-----")
-        || !trimmed.contains("-----END PRIVATE KEY-----")
-    {
-        return .None
-    }
+    let in_block = false
+    let saw_end = false
     let encoded: str = ""
     for line in trimmed.split("\n") {
         let clean: str = line.trim().clone()
-        if clean.len == 0u64 || clean.starts_with("-----") {
+        if !in_block {
+            if clean == "-----BEGIN PRIVATE KEY-----" {
+                in_block = true
+            } else if clean.len > 0u64 {
+                return .None
+            }
             continue
+        }
+        if saw_end {
+            if clean.len > 0u64 {
+                return .None
+            }
+            continue
+        }
+        if clean == "-----END PRIVATE KEY-----" {
+            saw_end = true
+            continue
+        }
+        if clean.len == 0u64 || clean.starts_with("-----") {
+            return .None
         }
         encoded.push(clean)
     }
-    if encoded.len == 0u64 {
+    if !saw_end || encoded.len == 0u64 {
         return .None
     }
     let encoded_bytes: [u8] = encoded

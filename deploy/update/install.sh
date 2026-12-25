@@ -227,9 +227,6 @@ host_args=(host --package "${PACKAGE}" --sha256 "${PACKAGE_SHA256}" --generation
 [[ -n "${SYSTEMCTL}" ]] && host_args+=(--systemctl "${SYSTEMCTL}")
 if [[ "${FORCE_REINSTALL}" -eq 1 ]]; then CONVERT=1; fi
 [[ "${CONVERT}" -eq 1 ]] && host_args+=(--convert-existing-zerodeck)
-if [[ "${START}" -eq 1 && "${CHECK_ONLY}" -eq 0 ]]; then
-    host_args+=(--start)
-fi
 if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     host_args+=(--check)
     announce "Checking the signed local install plan..."

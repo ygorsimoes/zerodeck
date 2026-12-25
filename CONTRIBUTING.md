@@ -117,7 +117,8 @@ The shipped runtime image and release archive:
 just up / just down / just logs   # hardened container on 127.0.0.1:1337
 just smoke                        # build, wait until healthy, probe /healthz, stop
 just check-runtime v0.1.7   # packaged smoke (WebSocket RPC) + both release archives
-just dist v0.1.7            # release tarballs + SHA256SUMS into dist/
+# Gated TODO(#17): awaits remaining apps/release subcommands
+# just dist v0.1.7          # release tarballs + SHA256SUMS into dist/
 ```
 
 ### Dev Containers
@@ -202,7 +203,7 @@ ZERODECK_NATIVE=1 just check
 ```
 
 You then need Blood 0.0.22 (see [`tools/blood/README.md`](tools/blood/README.md)), Clang >= 16, Node
-26+ with `pnpm@12.16.1` (never `npm` or `yarn`), and Python >=3.10. Run `blood pkg fetch` once to
+26+ with `pnpm@12.29.0` (never `npm` or `yarn`), and Python >=3.10. Run `blood pkg fetch` once to
 populate `$HOME/.cache/blood`. Recipes that are Docker by nature (`lint-infra`, `py-test-on`,
 `py-matrix`, `smoke`, `up`, `dist`) still need Docker.
 

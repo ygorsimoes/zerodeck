@@ -232,9 +232,9 @@ fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs {
     write_secret(backup_modes_path(backup), std.bytes.of_str(text).view_of())
 }
 
-fn read_tree_modes(backup: str) -> Result<Vec<SavedEntryMode>, HostFsError> needs { std.sys.Fs } {
+fn read_tree_modes(backup: str) -> Result<std.Map<str, u32>, HostFsError> needs { std.sys.Fs } {
     let mpath = backup_modes_path(backup)
-    let out = Vec.new<SavedEntryMode>()
+    let out = std.Map.new<str, u32>()
     let observed = lstat_optional(mpath.clone())
     match move observed {
         .Err(err) => return .Err(err.clone()),
@@ -261,41 +261,51 @@ fn read_tree_modes(backup: str) -> Result<Vec<SavedEntryMode>, HostFsError> need
     if !parsed.is_array() {
         return .Err(.JournalInvalid { detail: "backup modes manifest must be an array" })
     }
+    let map = std.Map.new<str, u32>()
     for i in 0u64..parsed.len() {
-        let .Some(item) = parsed.at_view(i) else { continue }
+        let .Some(item) = parsed.at_view(i) else {
+            return .Err(.JournalInvalid { detail: "backup modes manifest contains an unreadable entry" })
+        }
+        if !item.is_object() {
+            return .Err(.JournalInvalid { detail: "backup modes manifest entry must be an object" })
+        }
         let p = match item.get_view("path") {
             .Some(v) => match v.as_str() {
                 .Some(s) => s.clone(),
-                .None => continue,
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry path must be a string" }),
             },
-            .None => continue,
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing path" }),
         }
         let m = match item.get_view("mode") {
             .Some(v) => match v.as_u64() {
                 .Some(n) => (n & 0o777u64).to_u32(),
-                .None => continue,
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry mode must be an integer" }),
             },
-            .None => continue,
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing mode" }),
         }
         let d = match item.get_view("directory") {
             .Some(v) => match v.as_bool() {
                 .Some(b) => b,
-                .None => false,
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry directory must be a boolean" }),
             },
-            .None => false,
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing directory" }),
         }
-        out.push(SavedEntryMode { path: p, mode: m, directory: d })
+        let key = if d { "d:${p}" } else { "f:${p}" }
+        if map.contains(key.clone()) {
+            return .Err(.JournalInvalid { detail: "backup modes manifest contains duplicate entry '${p}'" })
+        }
+        map.insert(key, m)
     }
-    .Ok(out)
+    .Ok(map)
 }
 
-fn lookup_saved_mode(modes: Vec<SavedEntryMode>, rel: str, is_dir: bool) -> Option<u32> {
-    for entry in modes {
-        if entry.path == rel && entry.directory == is_dir {
-            return .Some(entry.mode)
-        }
+fn lookup_saved_mode(modes: std.Map<str, u32>, rel: str, is_dir: bool) -> Option<u32> {
+    let key = if is_dir { "d:${rel}" } else { "f:${rel}" }
+    try {
+        .Some(modes.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
     }
-    .None
 }
 
 fn restore_tree_with_modes(
@@ -304,7 +314,7 @@ fn restore_tree_with_modes(
     rel: str,
     root_dir_mode: u32,
     fallback_file_mode: u32,
-    modes: Vec<SavedEntryMode>,
+    modes: std.Map<str, u32>,
 ) -> Result<u64, HostFsError> needs { std.sys.Fs } {
     let observed = lstat_optional(source.clone())
     let st = match move observed {
@@ -351,7 +361,7 @@ fn restore_tree_with_modes(
         } else {
             host.path_join(rel.clone(), entry.name.clone())
         }
-        match restore_tree_with_modes(from, to, child_rel, root_dir_mode, fallback_file_mode, modes.clone()) {
+        match restore_tree_with_modes(from, to, child_rel, root_dir_mode, fallback_file_mode, modes) {
             .Ok(n) => total = total + n,
             .Err(err) => return .Err(err.clone()),
         }

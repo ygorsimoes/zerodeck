@@ -37,29 +37,31 @@ just check-blood               # full CI Blood gate (check, graph, license, vers
 
 ## Install on a Steam Deck
 
-From Konsole in Desktop Mode, with Decky Loader stopped:
+> [!WARNING]
+> Online `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) and
+> automated release publishing are pending (`TODO(#17)`) and explicitly rejected in this Blood
+> build. Use local verified archives or `./scripts/dev-run.sh` today.
+
+From Konsole in Desktop Mode, with Decky Loader stopped, pass a verified local archive pair:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+./deploy/update/install.sh \
+  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
+  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
 zerodeck doctor
 ```
 
-Preview the signed plan without changing the host:
+Preview the local install plan without changing the host by adding `--check`:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --dry-run
+./deploy/update/install.sh --check \
+  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
+  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
 ```
 
-`./scripts/install.sh --help` shows the options from a checkout; release packaging fills in the tag,
-helper digest and signing keys. In this Blood build, `./scripts/install.sh` supports **local
-verified archives** (`--package`, `--sha256`, `--generation`, `--generation-sha256`) and explicitly
-rejects online channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`). Uninstall with
-`uninstall.sh` or `zerodeck uninstall` (plugins, settings and data are preserved):
-
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
-```
+`./deploy/update/install.sh --help` shows the options from a checkout; release packaging fills in
+the tag, helper digest and signing keys (`TODO(#17)`). Uninstall with `uninstall.sh` or
+`zerodeck uninstall` (plugins, settings and data are preserved).
 
 ## Troubleshooting
 

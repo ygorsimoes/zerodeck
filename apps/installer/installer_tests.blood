@@ -973,3 +973,60 @@ test "host_fs check_ownership rejects a real file owned by another uid via SafeF
         assert host_fs.check_ownership(file, 65534u32) is .Ok(())
     }
 }
+
+layer LowSpaceSafeFs(free_bytes: u64): storage.SafeFs {
+    fn open_root(_path: str) -> i32 { -std.os.ENOSYS }
+    fn open_component(_dirfd: i32, _name: str, _is_last: bool) -> i32 { -std.os.ENOSYS }
+    fn lstat_owner(_path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        uid_out = 0u32
+        gid_out = 0u32
+        0i32
+    }
+    fn statvfs_free_bytes(_path: str, mut free_bytes_out: u64) -> i32 {
+        free_bytes_out = free_bytes
+        0i32
+    }
+}
+
+test "host install refuses when statvfs reports insufficient free disk space" {
+    provide { LowSpaceSafeFs(1024u64), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-space", true)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-space")?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+        let root = td.join("root")?
+        host_fs.create_dir_mode(root.clone(), 0o755u32)?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+
+        let cli = match parse_host_args(
+            manual, manual_sha, managed, managed_sha,
+            root.clone(), controller.clone(), systemd_dir, config_dir, keep_dir,
+            data_dir, fake, false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        match run_host(cli) {
+            .Ok(_) => {
+                std.test.fail_msg("expected run_host to refuse with insufficient space")
+                return
+            }
+            .Err(mapped) => {
+                assert mapped.code == "INSUFFICIENT_SPACE"
+            }
+        }
+        assert !std.sys.Fs.exists(host.path_join(root, "current"))?
+        assert !std.sys.Fs.exists(host.path_join(controller, "bin/zerodeckctl"))?
+    }
+}

@@ -165,19 +165,21 @@ The following rules are now enforced in code and scripts, not only described:
   direct installer flow (`install --force-reinstall --root --keys --config-dir` plus optional
   `--check`/`--yes` and metadata/targets URLs read from `<config-dir>/update.env`); `reset-cef` is
   modeled as a direct daemon flow.
-- **Permission-matrix graph gate.** `tools/check-graph.sh` parses `package.blood` manifests and
-  `package.lock` (including nested `Dep`/caps blocks) and enforces the §5.2 matrix: allowed
-  direct/test dependencies per app/package (seven apps: `daemon`, `cli`, `controller`, `installer`,
-  `recover`, `release`, `signer`; external `test_deps` only for lock `test_only` providers),
-  declared `caps` within the role ceiling, mandatory `caps: []` for pure domain packages, `Dep`
-  caps not exceeding the target package or lock ceiling, `pkg/http` only from
+- **Permission-matrix graph gate.** `tools/check-graph.sh` parses `package.blood` manifests,
+  `workspace.blood`, and `package.lock` (including nested `Dep`/caps blocks) and enforces the §5.2
+  matrix: allowed direct/test dependencies per app/package (seven apps: `daemon`, `cli`,
+  `controller`, `installer`, `recover`, `release`, `signer`; external `test_deps` only for lock
+  `test_only` providers), declared `caps` within the role ceiling, `test_caps` within the
+  effective role ceiling, mandatory `caps: []` for pure domain packages, `Dep` caps not exceeding
+  the target package or lock ceiling (including external `test_only` providers), `pkg/http` only from
   `packages/runtime/gateway*`, transitive unreviewed-crypto blocking (including through `pkg/http`
   outside the gateway exception), `apps/recover` independence (only `recover_reader`), FFI only in
   `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary with explicit
-  `symbols` and only the `spawn.c`/`safe_open.c`/`tls_native.c`/`sodium_ed25519.c` C shims,
-  `allow_ffi: true` only from apps/platform/`gateway_fetch->tls_native`/`host_fs->storage` to an
-  allowed FFI provider, TLS source references blocked, and `std.crypto` banned across the entire
-  graph (no exceptions).
+  `symbols` matching every `extern` declaration and only the
+  `spawn.c`/`safe_open.c`/`tls_native.c`/`dns_native.c`/`sodium_ed25519.c` C shims on disk and in
+  manifests, `allow_ffi: true` only from apps/platform/`gateway_fetch->{tls,dns}_native`/
+  `host_fs->storage` to an allowed FFI provider, audited `workspace.blood` grants, TLS source
+  references blocked, and `std.crypto` banned across the entire graph (no exceptions).
 - **DTO generator metadata and atomic output.** `tools/dto-gen` validates every metadata field it
   reads: `rename_all` must derive the declared wire names from `rust_name`; `optional_fields_nullable`
   derives `nullable = optional && optional_fields_nullable`; `skip_serializing_if_none` requires an
@@ -186,6 +188,6 @@ The following rules are now enforced in code and scripts, not only described:
   required only for `tagged_enum`; `flatten` is only valid on structs with struct targets and is
   cycle-detected. Output is written with atomic `write_durable` and orphan `.ts` files are removed;
   the 44 golden TypeScript files remain byte-for-byte identical.
-- **Current workspace state.** 7 apps, 32 packages under `packages/`, 1 tool (`tools/dto-gen`), 40
-  `package.blood` manifests, 65 `*_tests.blood` files and 538 native tests passing, with
-  `check-graph: ok (40 pacotes)` and `check-version: ok (0.1.7)`.
+- **Current workspace state.** 7 apps, 35 packages under `packages/`, 1 tool (`tools/dto-gen`), 43
+  `package.blood` manifests, 77 `*_tests.blood` files and 652+ native tests passing, with
+  `check-graph: ok (43 pacotes)` and `check-version: ok (0.1.7)`.

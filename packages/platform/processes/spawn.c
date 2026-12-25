@@ -155,6 +155,8 @@ int32_t zc_spawn(
     res->err_fd = -1;
     res->status = 0;
     if (path == NULL || path_len == 0) return set_error(res, EINVAL);
+    if (path[path_len - 1] != 0) return set_error(res, EINVAL);
+    if (cwd_len > 0 && (cwd == NULL || cwd[cwd_len - 1] != 0)) return set_error(res, EINVAL);
 
     zc_spawn_req req;
     memset(&req, 0, sizeof(req));
@@ -381,13 +383,23 @@ int32_t zc_wait_kill(int32_t pid, int32_t sig, int32_t *status_out) {
     return 0;
 }
 
+static int32_t signal_group_or_pid(int32_t pid, int32_t sig) {
+    /* Signal the process group first so grandchildren under new_pgroup are terminated;
+     * fall back to the direct pid when the child is not a process group leader. */
+    if (kill(-(pid_t)pid, sig) == 0) return 0;
+    int err = errno;
+    if (err != ESRCH) return err ? err : EIO;
+    if (kill((pid_t)pid, sig) == 0) return 0;
+    err = errno;
+    if (err == ESRCH) return 0;
+    return err ? err : EIO;
+}
+
 int32_t zc_wait_kill_timeout(int32_t pid, int32_t sig, uint64_t timeout_ms, int32_t *status_out) {
     if (status_out == NULL || pid <= 0 || sig < 0) return EINVAL;
     if (sig > 0) {
-        if (kill((pid_t)pid, sig) != 0) {
-            int err = errno;
-            if (err != ESRCH) return err ? err : EIO;
-        }
+        int32_t ser = signal_group_or_pid(pid, sig);
+        if (ser != 0) return ser;
     }
     int status = 0;
     uint64_t start = monotonic_ms();
@@ -403,10 +415,8 @@ int32_t zc_wait_kill_timeout(int32_t pid, int32_t sig, uint64_t timeout_ms, int3
             return errno ? errno : EIO;
         }
         if ((monotonic_ms() - start) >= timeout_ms) {
-            if (kill((pid_t)pid, SIGKILL) != 0) {
-                int err = errno;
-                if (err != ESRCH) return err ? err : EIO;
-            }
+            int32_t ker = signal_group_or_pid(pid, SIGKILL);
+            if (ker != 0) return ker;
             for (;;) {
                 pid_t kr = waitpid((pid_t)pid, &status, 0);
                 if (kr >= 0) {

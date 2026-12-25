@@ -27,8 +27,29 @@ pub struct ArchiveScan {
     pub extracted_bytes: u64,
 }
 
-const FREE_SPACE_FACT_BYTES: u64 = 1024u64 * 1024u64 * 1024u64 * 1024u64
 const MAX_ARCHIVE_SCAN_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.sys.Fs, storage.SafeFs } {
+    let probe = path.clone()
+    loop {
+        if is_dir(probe.clone()) || is_file(probe.clone()) {
+            match storage.statvfs_free_bytes(probe.clone()) {
+                .Ok(bytes) => return .Ok(bytes),
+                .Err(storage.PlatformError.Io { path: p, detail }) => {
+                    return .Err(map_fs_error(.Io { path: p, detail }))
+                }
+                .Err(_) => {
+                    return .Err(map_fs_error(.Io { path: probe, detail: "statvfs failed".clone() }))
+                }
+            }
+        }
+        let parent = host.path_parent(probe.clone())
+        if parent == probe || parent.len() == 0u64 {
+            return .Err(map_fs_error(.Io { path: path.clone(), detail: "cannot locate existing filesystem for free-space check".clone() }))
+        }
+        probe = parent
+    }
+}
 
 fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
     let res = try {
@@ -132,21 +153,28 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         .Ok(.Some(st)) => st,
         _ => return .Err(map_fs_error(.Io { path: work.clone(), detail: "work dir disappeared" })),
     }
+    let work_free_bytes = match free_bytes_for_path(work.clone()) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
     let work_dir = host.WorkDirFact {
         path: work.clone(),
         mode: work_st.mode.to_u32() & 0o777u32,
         is_symlink: work_st.kind is .Symlink,
         owner_uid: match std.os.current_euid() { .Some(uid) => uid, .None => 0u32 },
-        free_bytes: FREE_SPACE_FACT_BYTES,
+        free_bytes: work_free_bytes,
     }
-    let disk = disk_state(
+    let disk = match disk_state(
         cli.clone(),
         managed_identity.clone(),
         manual_layout.wrapper.clone(),
         managed_layout.root.clone(),
         destination.clone(),
         journal_paths.clone(),
-    )
+    ) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(err),
+    }
     let manual_fact = archive_fact(manual_layout.clone(), cli.sha256.clone(), manual_actual, true)
     let managed_fact = archive_fact(managed_layout.clone(), cli.generation_sha256.clone(), managed_actual, false)
     let now_ns = host_fs.now_ns()

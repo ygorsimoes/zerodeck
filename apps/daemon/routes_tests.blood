@@ -51,7 +51,7 @@ test "WS route table and replay allowlist match the frozen contract" {
 }
 
 test "all 25 WS routes dispatch with their expected contract behavior" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     for r in contracts.routes.WS_ROUTES {
         let coord = CallCoordinator.new()
@@ -96,7 +96,7 @@ test "all 25 WS routes dispatch with their expected contract behavior" {
 }
 
 test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     for r in contracts.routes.WS_ROUTES {
         let coord = CallCoordinator.new()
@@ -127,7 +127,7 @@ test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
 }
 
 test "argument parsers mirror args.rs validation and error messages" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("args-test")
@@ -204,7 +204,7 @@ test "argument parsers mirror args.rs validation and error messages" {
 }
 
 test "settings routes read, write dotted paths and reject managed keys" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("settings-test")
@@ -226,7 +226,7 @@ test "settings routes read, write dotted paths and reject managed keys" {
 }
 
 test "update_status reports installed identity and handles never/checked/unreadable" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.new()
     coord.version = "1.2.3"
@@ -267,7 +267,7 @@ test "update_status reports installed identity and handles never/checked/unreada
 }
 
 test "admin status is typed without controller probe and admin plan/apply validate contract" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("admin-test")
     let status = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
@@ -300,7 +300,7 @@ test "admin status is typed without controller probe and admin plan/apply valida
 }
 
 test "cef routes report CefUnavailableError and validate confirmations when enabled" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
     let unavailable = CallCoordinator.new()
     let scope = replay.SyncScope.Session("cef-test")
     let act = unavailable.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
@@ -323,7 +323,7 @@ test "cef routes report CefUnavailableError and validate confirmations when enab
 }
 
 test "enable and disable routes update coordinator state for loaded plugins" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("enable-disable-test")
@@ -345,7 +345,7 @@ test "enable and disable routes update coordinator state for loaded plugins" {
 }
 
 test "filepicker route lists jailed entries and rejects path escape" {
-    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-filepicker")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

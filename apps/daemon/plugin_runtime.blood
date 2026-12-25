@@ -632,6 +632,7 @@ pub fn install_plugin_managed(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if coord.safe_mode {
@@ -664,18 +665,16 @@ pub fn install_plugin_managed(
             .Some(c) => c.clone(),
             .None => gateway_fetch.FetchConfig.default(),
         }
-        let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = provide { gateway_fetch.LiteralResolver } {
-            try {
-                .Ok(gateway_fetch.open_upstream_pinned(
-                    fetch_cfg.clone(),
-                    .Get,
-                    req.url_or_path.clone(),
-                    Vec.new<network_policy.HeaderPair>(),
-                    Vec.new<u8>(),
-                )?)
-            } catch {
-                err => .Err(err),
-            }
+        let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = try {
+            .Ok(gateway_fetch.open_upstream_pinned(
+                fetch_cfg.clone(),
+                .Get,
+                req.url_or_path.clone(),
+                Vec.new<network_policy.HeaderPair>(),
+                Vec.new<u8>(),
+            )?)
+        } catch {
+            err => .Err(err),
         }
         let upstream = match move opened {
             .Ok(u) => move u,

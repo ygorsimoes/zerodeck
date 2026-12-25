@@ -354,7 +354,7 @@ test "wait_kill_timeout escalates to SIGKILL when child ignores SIGTERM" {
 }
 
 test "wait_kill_timeout signals process group when new_pgroup is enabled" {
-    provide { SpawnHost, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { SpawnHost, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         let td = std.test.TempDir.new_in("/tmp", "zc-pgroup")?;
         defer std.test.TempDir.close_quiet(move td);
         let pidfile = td.join("grandchild.pid")?;
@@ -368,24 +368,52 @@ test "wait_kill_timeout signals process group when new_pgroup is enabled" {
         let out_fd: std.os.Fd = std.os.from_raw(child.out_fd);
         defer std.os.close_quiet(move out_fd);
         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64);
-        let _ = try { buf.read_from_fd(out_fd, 16u64)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") };
+        let ready = false;
+        let ready_deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64;
+        while std.sys.Clock.now() < ready_deadline {
+            let n: u64 = try {
+                buf.read_from_fd(out_fd, 16u64)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            };
+            if n == 0u64 {
+                break;
+            }
+            let text: str = try {
+                buf.to_str()?
+            } catch {
+                std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+            };
+            if text.contains("READY") {
+                ready = true;
+                break;
+            }
+        }
         close_raw(child.err_fd);
+        assert ready;
 
         let gpid_text = std.sys.Fs.read_text(pidfile)?;
-        let gpid = gpid_text.trim().clone();
+        let gpid: i64 = std.text.parse_i64(gpid_text.trim()) ?? -1i64;
+        assert gpid > 0i64;
+        assert !proc_dead(gpid.to_i32());
+
         let status: i32 = wait_kill_timeout(child.pid, 15i32, 500u64)?;
         assert status == 143i32 || status == 137i32;
 
-        // Wait briefly for the kernel to reap/remove the grandchild's /proc entry.
-        let deadline: u64 = std.sys.Clock.now() + 1_000_000_000u64;
-        let alive = true;
+        // Poll `/proc/<gpid>/stat` via `proc_dead` so zombie (Z) and dead (X/x) grandchildren
+        // are recognized immediately even when PID 1 does not promptly reap adopted orphans.
+        let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64;
+        let dead = false;
         while std.sys.Clock.now() < deadline {
-            if !((try std.sys.Fs.exists("/proc/${gpid}")) is .Ok(true)) {
-                alive = false;
+            if proc_dead(gpid.to_i32()) {
+                dead = true;
                 break;
             }
-            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 });
+            std.sys.Clock.sleep(std.time.millis(10i64));
         }
-        assert !alive;
+        if !dead {
+            let _ = try { std.sys.Process.kill(gpid.to_u64(), 9i32)?; false } catch { std.os.Errno { .. } => true };
+        }
+        assert dead;
     }
 }

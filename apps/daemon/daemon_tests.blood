@@ -137,7 +137,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
 }
 
 test "all 25 WS routes dispatch cleanly without panic" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("route-table-test")
@@ -182,7 +182,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
 }
 
 test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
 
     let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
     let scope = replay.SyncScope.Session("id41-session")

@@ -270,11 +270,11 @@ pub fn read_file_limited(path: str, max_bytes: u64)
 /// Reads and parses the v1 recovery journal using an explicit `max_bytes` bound.
 pub fn read_journal_with_limit(root: str, max_bytes: u64)
     -> Result<Option<journal.Journal>, JournalFsError> needs { std.sys.Fs } {
-    let path: str = journal_path(root)
+    let path: str = journal_path(root.clone())
     let .Some(bytes) = read_file_limited(path, max_bytes)? else {
         return .Ok(.None)
     }
-    match journal.parse(bytes.view_of(), max_bytes) {
+    match journal.parse_in_root(bytes.view_of(), max_bytes, root) {
         .Ok(j) => .Ok(.Some(j)),
         .Err(err) => .Err(.InvalidJournal { err }),
     }
@@ -288,13 +288,13 @@ pub fn read_journal(root: str)
 
 /// Reads the journal using the file's real observed size on disk (mirroring the Rust
 /// `zerodeck-recover` binary's unbounded `fs::read`), while still reading through a non-blocking
-/// `O_NOFOLLOW` descriptor and validating via `journal.parse`.
+/// `O_NOFOLLOW` descriptor and validating via `journal.parse_in_root`.
 ///
 /// Note: The controller enforces `CONTROLLER_MAX_JOURNAL_BYTES` (1 MiB). Prefer
 /// `read_journal` / `read_journal_with_limit` unless explicitly documenting unbounded recovery.
 pub fn read_journal_real_size(root: str)
     -> Result<Option<journal.Journal>, JournalFsError> needs { std.sys.Fs } {
-    let path: str = journal_path(root)
+    let path: str = journal_path(root.clone())
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
@@ -319,7 +319,7 @@ pub fn read_journal_real_size(root: str)
     // Read the already-sized descriptor itself; never reopen by path (no TOCTOU swap, and growth
     // beyond the observed `st.len` is failed closed as `OverLimit`).
     let bytes = read_fd_limited(fd, path.clone(), st.len)?
-    match journal.parse(bytes.view_of(), st.len) {
+    match journal.parse_in_root(bytes.view_of(), st.len, root) {
         .Ok(j) => .Ok(.Some(j)),
         .Err(err) => .Err(.InvalidJournal { err }),
     }

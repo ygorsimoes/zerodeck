@@ -16,11 +16,14 @@ Package {
     ffi: Ffi {
         symbols: [
             "zc_dns_resolve",
+            "zc_dns_resolve_start",
+            "zc_dns_resolve_poll",
+            "zc_dns_resolve_cancel",
         ]
         linux: Link {
             c_sources: ["dns_native.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
-            libs: []
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread"]
+            libs: ["pthread"]
         }
     }
 }

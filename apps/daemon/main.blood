@@ -61,6 +61,7 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
 }
 
 priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
 
 priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     match move raw {
@@ -88,7 +89,7 @@ priv fn dispatch_invoke_plugin(
     method_name: str,
     args_json: str,
     legacy: bool = false,
-) -> Vec<OutboundWs> needs { std.sys.Net } {
+) -> Vec<OutboundWs> needs { std.sys.Net, std.sys.Process } {
     if coord.safe_mode {
         return coord.fail_ipc(now_ns, ipc_id, "SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")
     }
@@ -226,7 +227,7 @@ priv fn dispatch_promoted(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
     let invs = coord.take_invocations()
     for inv in invs {
         let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
@@ -236,16 +237,25 @@ priv fn dispatch_promoted(
     }
 }
 
+priv fn encode_ws_event(event: str, args_json: str) -> str {
+    "{\"type\":${replay.WS_CODE_EVENT},\"event\":${std.json.encode(event)},\"args\":${args_json}}"
+}
+
+priv fn encode_plugin_event(ev: PluginEvent) -> str {
+    "[{\"plugin\":${std.json.encode(ev.plugin)},\"event\":${std.json.encode(ev.event)},\"args\":${ev.args_json}}]"
+}
+
 priv fn poll_workers(
     mut workers: Vec<PluginWorker>,
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let n = workers.len_linear()
     for i in 0u64..n {
         let was_dead = workers.items[i].dead
         let replies = workers.items[i].poll()
+        let events = workers.items[i].take_events()
         if !replies.is_empty() {
             let pname = workers.items[i].info.name.clone()
             for rep in replies {
@@ -254,6 +264,22 @@ priv fn poll_workers(
                     enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                 }
                 dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+            }
+        }
+        if !events.is_empty() {
+            for ev in events {
+                let args_json = encode_plugin_event(ev)
+                let event_text = encode_ws_event("loader/plugin_event".clone(), args_json)
+                let lagged = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+                if !lagged.is_empty() {
+                    let revision = coord.inventory_revision
+                    let plugins_json = build_live_plugins_json(coord.clone(), workers)
+                    for item in lagged {
+                        let resync_args = "[{\"source\":\"loader/plugin_event\",\"skipped\":${item.1},\"revision\":${revision},\"plugins\":${plugins_json}}]"
+                        let resync_text = encode_ws_event("zerodeck/resync".clone(), resync_args)
+                        enqueue_to_token(mut ws_loop, item.0, resync_text)
+                    }
+                }
             }
         }
         if !was_dead && workers.items[i].dead {
@@ -272,6 +298,10 @@ priv fn poll_workers(
             }
         }
     }
+    let admin_outs = step_admin_jobs(mut coord, now_ns)
+    for item in admin_outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
     let expired_outs = coord.expire_pending_calls(now_ns)
     if !expired_outs.is_empty() {
         for item in expired_outs {
@@ -281,18 +311,119 @@ priv fn poll_workers(
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
 }
 
-priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net } {
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    stop_all_workers_within(move workers, 2000u64)
+}
+
+/// Stops every worker in parallel under one shared SIGTERM budget, escalating remaining process
+/// groups to SIGKILL once the shared deadline passes.
+priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let pids = Vec.new<i32>()
+    let done = Vec.new<bool>()
     for w in move workers {
-        let _ = w.stop()
+        let PluginWorker {
+            info: _,
+            pid,
+            generation: _,
+            state: _,
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: _,
+            tx_buf: _,
+            scratch: _,
+            tx_off: _,
+            dead: _,
+            crash_recorded: _,
+            pending_events: _,
+            in_flight_calls: _,
+            out_log_buf: _,
+            err_log_buf: _,
+            socket_path,
+        } = move w
+        std.sys.Net.close_quiet(move sock)
+        std.sys.Net.close_quiet(move out_fd)
+        std.sys.Net.close_quiet(move err_fd)
+        native_remove_path_quiet(socket_path)
+        if pid > 0i32 {
+            let _ = processes.signal_group(pid, 15i32)
+            pids.push(pid)
+            done.push(false)
+        }
+    }
+    let n = pids.len()
+    if n == 0u64 {
+        return
+    }
+    let start = std.sys.Clock.now()
+    let budget_ns = budget_ms * 1_000_000u64
+    let deadline = if start > u64.MAX - budget_ns { u64.MAX } else { start + budget_ns }
+    let remaining = n
+    while remaining > 0u64 && std.sys.Clock.now() < deadline {
+        for i in 0u64..n {
+            if !done[i] {
+                match (try processes.wait_try(pids[i])) {
+                    .Ok(.Some(_)) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                }
+            }
+        }
+        if remaining > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    if remaining > 0u64 {
+        for i in 0u64..n {
+            if !done[i] {
+                let _ = processes.signal_group(pids[i], 9i32)
+            }
+        }
+        let kill_start = std.sys.Clock.now()
+        let kill_deadline = if kill_start > u64.MAX - 1_000_000_000u64 { u64.MAX } else { kill_start + 1_000_000_000u64 }
+        while remaining > 0u64 && std.sys.Clock.now() < kill_deadline {
+            for i in 0u64..n {
+                if !done[i] {
+                    match (try processes.wait_try(pids[i])) {
+                        .Ok(.Some(_)) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                    }
+                }
+            }
+            if remaining > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
     }
 }
 
-priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net } {
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let .Some(st) = move taken else {
         return
     }
     let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
     stop_all_workers(move workers)
+}
+
+priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+    stop_all_workers_within(move workers, budget_ms)
 }
 
 /// Maps a wildcard bind host to the matching loopback host for the `--healthcheck` probe.
@@ -545,7 +676,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.host_gid = eff_cfg.host_gid
     coord.host_groups = eff_cfg.host_groups.clone()
     coord.host_identity_resolved = true
-    if !eff_cfg.safe_mode && python_host_ready {
+    if !eff_cfg.safe_mode {
         let gen_seq: u64 = 1u64
         for idx in 0u64..coord.plugins.len() {
             let p = coord.plugins[idx].clone()
@@ -557,6 +688,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 }
             }
             if p.passive || disabled {
+                continue
+            }
+            if !python_host_ready && !p.has_native_backend {
                 continue
             }
             match spawn_plugin_worker(eff_cfg.clone(), p, gen_seq) {
@@ -657,6 +791,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let notified_stopping = false
+    let ws_closing = false
     let shutdown_deadline_ns: u64 = 0u64
     runtime.put(rt_state)
 
@@ -712,20 +847,27 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             refresh_update_status_at(mut rt_state.coord, now_ns, false)
             let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
             for wev in watch_events {
-                let text = encode_ws_event(wev.event, wev.plugin, wev.directory)
-                let toks = ws_loop.tokens()
-                for tok in toks {
-                    let _ = ws_loop.enqueue_text(tok, text.clone())
-                }
+                let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
+                let event_text = encode_ws_event(wev.event, args_json)
+                let _ = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
             }
 
-            // Exit promptly once draining finishes or the 12 s budget elapses.
+            // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
+            // have flushed; the 12 s budget bounds the whole shutdown.
             let stop_loop = if notified_stopping {
-                if !keep_http || now_ns >= shutdown_deadline_ns {
+                if now_ns >= shutdown_deadline_ns {
                     true
                 } else {
-                    // If no HTTP connections remain and no WS replies are in flight, finish right away.
-                    server.is_drained() && rt_state.coord.pending.len() == 0u64
+                    let done_now = server.is_drained() && rt_state.coord.pending.len() == 0u64
+                    if done_now {
+                        if !ws_closing {
+                            let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
+                            ws_closing = true
+                        }
+                        ws_loop.active_count() == 0u64
+                    } else {
+                        false
+                    }
                 }
             } else {
                 !keep_http
@@ -741,7 +883,19 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     server.close()
     plugin_cache.release()
     queue.release()
-    stop_runtime_leftover(runtime.take())
+    let stop_budget_ms: u64 = if notified_stopping && shutdown_deadline_ns != 0u64 {
+        let now_end = std.sys.Clock.now()
+        let rem_ns = if shutdown_deadline_ns > now_end { shutdown_deadline_ns - now_end } else { 0u64 }
+        let rem_ms = rem_ns / 1_000_000u64
+        if rem_ms < 2000u64 { rem_ms } else { 2000u64 }
+    } else {
+        2000u64
+    }
+    if stop_budget_ms == 0u64 {
+        stop_runtime_leftover_within(runtime.take(), 200u64)
+    } else {
+        stop_runtime_leftover_within(runtime.take(), stop_budget_ms)
+    }
     runtime.release()
     std.sys.Stdio.eprintln("zerodeckd stopped")
     0i32

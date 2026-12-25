@@ -375,6 +375,18 @@ pub fn WsLoop.total_retained_bytes(l: WsLoop) -> u64 {
 /// Number of currently active connections managed by `l`.
 pub fn WsLoop.active_count(l: WsLoop) -> u64 { l.conns.len_linear() }
 
+/// Raw poller tokens of all currently active WebSocket connections.
+pub fn WsLoop.active_token_raws(l: WsLoop) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(l.conns.len_linear())
+    let n = l.conns.len_linear()
+    let i = 0u64
+    while i < n {
+        out.push(l.conns.items[i].token.raw)
+        i = i + 1u64
+    }
+    out
+}
+
 /// Returns the validated `?session=` identifier associated with `token`, if any.
 pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
     let n = l.conns.len_linear()
@@ -402,10 +414,108 @@ pub fn WsLoop.enqueue_text(mut l: WsLoop, token: std.sys.Token, text: str) -> bo
     l.enqueue_frame(token, frame.view_of())
 }
 
+/// Broadcasts a plugin event to every active connection while bounding per-connection event
+/// backlog. Connections whose outbound buffer exceeds `max_pending_bytes` accumulate skipped
+/// counts instead of unbounded event bytes; the next fan-out returns `(token_raw, skipped)` for
+/// coalescing to a `zerodeck/resync` snapshot. That next event is withheld from lagged clients.
+pub fn WsLoop.broadcast_plugin_event(
+    mut l: WsLoop,
+    event_text: str,
+    max_pending_bytes: u64,
+) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Poll } {
+    let lagged = Vec.new<(u64, u64)>()
+    let frame = ws_session.encode_text(event_text)
+    let old = std.mem.replace<Vec<WsConn>>(mut l.conns, Vec.new_linear<WsConn>())
+    let kept = Vec.new_linear<WsConn>()
+    for conn in move old {
+        let pending = tx_pending_len(conn.tx_buf, conn.tx_off)
+        if pending > max_pending_bytes {
+            conn.plugin_event_skipped = conn.plugin_event_skipped + 1u64
+            kept.push_linear(move conn)
+        } else if conn.plugin_event_skipped > 0u64 {
+            let skipped = conn.plugin_event_skipped
+            conn.plugin_event_skipped = 0u64
+            lagged.push((conn.token.raw, skipped))
+            kept.push_linear(move conn)
+        } else {
+            conn.tx_buf.push_bytes(frame.view_of())
+            let want = desired_interest(true, conn.peer_eof, conn.session.state())
+            if want != conn.watched {
+                let fd = conn.duplex.fd()
+                match (try std.sys.Poll.modify(mut l.poller, fd, conn.token, want)) {
+                    .Ok(()) => {
+                        conn.watched = want
+                        kept.push_linear(move conn)
+                    }
+                    .Err(_) => {
+                        let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
+                        l.total_closed = l.total_closed + 1u64
+                    }
+                }
+            } else {
+                kept.push_linear(move conn)
+            }
+        }
+    }
+    for conn in move kept {
+        l.conns.push_linear(move conn)
+    }
+    lagged
+}
+
 /// Sends a close frame and closes `token` on the next flush turn.
 pub fn WsLoop.enqueue_close(mut l: WsLoop, token: std.sys.Token, code: u16, reason: str) -> bool needs { std.sys.Net, std.sys.Poll } {
     let frame = ws_session.encode_close_lossy(code, reason)
     l.enqueue_frame(token, frame.view_of())
+}
+
+/// Begins a server-initiated graceful close: queues an RFC 6455 Close frame on every active
+/// connection, moves each session to `Closing`, and marks it to close once flushed.
+pub fn WsLoop.begin_shutdown(mut l: WsLoop, now_ns: u64, code: u16, reason: str) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let sent: u64 = 0u64
+    let old = std.mem.replace<Vec<WsConn>>(mut l.conns, Vec.new_linear<WsConn>())
+    let kept = Vec.new_linear<WsConn>()
+    for conn in move old {
+        let frame = conn.session.close(now_ns, code, reason.clone())
+        if frame.len() > 0u64 {
+            conn.tx_buf.push_bytes(frame.view_of())
+            sent = sent + 1u64
+        }
+        conn.close_after_flush = true
+        let has_write = tx_pending_len(conn.tx_buf, conn.tx_off) > 0u64 || conn.duplex.wants_write()
+        let want = desired_interest(has_write, conn.peer_eof, conn.session.state())
+        if want != conn.watched {
+            let fd = conn.duplex.fd()
+            match (try std.sys.Poll.modify(mut l.poller, fd, conn.token, want)) {
+                .Ok(()) => {
+                    conn.watched = want
+                    kept.push_linear(move conn)
+                }
+                .Err(_) => {
+                    let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
+                    l.total_closed = l.total_closed + 1u64
+                }
+            }
+        } else {
+            kept.push_linear(move conn)
+        }
+    }
+    for conn in move kept {
+        l.conns.push_linear(move conn)
+    }
+    sent
+}
+
+/// True while any active connection still has unsent outbound bytes queued.
+pub fn WsLoop.has_pending_outbound(l: WsLoop) -> bool {
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        if tx_pending_len(l.conns.items[i].tx_buf, l.conns.items[i].tx_off) > 0u64
+            || l.conns.items[i].duplex.wants_write() {
+            return true
+        }
+    }
+    false
 }
 
 /// True when `token` is currently active and watching `InterestFlag.Writable`.

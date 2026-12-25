@@ -117,6 +117,7 @@ pub fn watch_tick_locked(
 ) -> Vec<WatchEvent> needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Process,
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
@@ -216,9 +217,4 @@ pub fn watch_tick_locked(
         reconcile_plugin_workers_at(mut state.coord, mut state.workers, cfg, now_ns)
     }
     events
-}
-
-/// Encodes a contract server-to-client EVENT frame (`type: 5`).
-pub fn encode_ws_event(event_name: str, plugin: str, directory: str) -> str {
-    "{\"type\":${replay.WS_CODE_EVENT},\"event\":${std.json.encode(event_name)},\"args\":[{\"plugin\":${std.json.encode(plugin)},\"directory\":${std.json.encode(directory)}}]}"
 }

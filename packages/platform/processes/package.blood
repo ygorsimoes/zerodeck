@@ -13,7 +13,7 @@ Package {
     caps: []
     test_caps: [.Fs, .Clock, .Process]
     ffi: Ffi {
-        symbols: ["zc_spawn", "zc_wait_kill", "zc_wait_kill_timeout", "zc_exec"]
+        symbols: ["zc_spawn", "zc_wait_kill", "zc_wait_kill_timeout", "zc_wait_try", "zc_signal_group", "zc_exec"]
         linux: Link {
             c_sources: ["spawn.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]

@@ -20,6 +20,9 @@ priv linear struct WsConn {
     priv close_after_flush: bool,
     priv dead: bool,
     priv close_reason: WsCloseReason,
+    /// Number of `loader/plugin_event` broadcasts skipped while this connection's outbound
+    /// buffer was above the plugin-event backlog threshold.
+    priv plugin_event_skipped: u64 = 0u64,
 }
 
 /// Readiness flags coalesced across all `PollEvent`s matching one connection token.

@@ -88,19 +88,10 @@ priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
         let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
         for w in move workers {
             let PluginWorker {
-                info: _,
-                pid: _,
-                generation: _,
-                state: _,
                 sock,
                 out_fd,
                 err_fd,
-                rx_buf: _,
-                tx_buf: _,
-                scratch: _,
-                tx_off: _,
-                dead: _,
-                crash_recorded: _,
+                ..
             } = move w
             let _ = std.os.into_raw(move sock)
             let _ = std.os.into_raw(move out_fd)
@@ -122,7 +113,7 @@ pub fn DaemonRuntime.put(rt: DaemonRuntime, move state: DaemonRuntimeState) {
 }
 
 /// Releases one runtime reference. Any leftover workers are stopped when the last reference drops.
-pub fn DaemonRuntime.release(move rt: DaemonRuntime) needs { processes.SpawnHost, std.sys.Net } {
+pub fn DaemonRuntime.release(move rt: DaemonRuntime) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
     let DaemonRuntime { inner } = move rt
     std.sync.Shared.release_with<std.sync.Mutex<DaemonRuntimeSlot>>(
         move inner,

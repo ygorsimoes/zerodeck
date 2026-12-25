@@ -185,6 +185,8 @@ priv fn backend_call_plugin_locked(
 ) -> gateway_http.PluginCallHttpReply needs {
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
 } {
     let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
@@ -266,6 +268,8 @@ priv fn backend_call_plugin_locked(
 pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBackend needs {
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
 } {
     fn cef_status() -> Option<str> {
         let .Some(st) = runtime.take() else {

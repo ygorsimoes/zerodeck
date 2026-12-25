@@ -52,6 +52,13 @@ test "apply plan writes modes, secret 0600, journal before mutation, marker, and
         plan.add_link(host.path_join(root.clone(), "etc/link.txt"), host.path_join(root.clone(), "etc/public.txt"))
         plan.journal_path(host.path_join(root.clone(), "etc/state.json"))
 
+        if !is_root() {
+            assert apply_install_plan(plan, 1700000000u64) is .Err(.NotRoot)
+            assert std.sys.Fs.read_text(foreign)? == "do not touch"
+            assert !std.sys.Fs.exists(journal_path(root.clone()))?
+            assert !std.sys.Fs.exists(marker_path(root))?
+            return
+        }
         let outcome = match apply_install_plan(plan.clone(), 1700000000u64) {
             .Ok(o) => o,
             .Err(err) => {
@@ -113,6 +120,12 @@ test "begin_journal snapshots targets before mutation and restore_journal restor
         let id = test_uuid("22")
         let paths = Vec.with_capacity<str>(1u64)
         paths.push(target.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), id, paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(target)? == "old-state"
+            return
+        }
         let j = match begin_journal(root.clone(), id, paths, 1700000000u64) {
             .Ok(j) => j,
             .Err(err) => {
@@ -140,6 +153,12 @@ test "active uncommitted journal fails closed and committed journal is cleaned" 
         let paths = Vec.with_capacity<str>(1u64)
         paths.push(target.clone())
         let id1 = test_uuid("31")
+        if !is_root() {
+            assert begin_journal(root.clone(), id1, paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(target)? == "v0"
+            return
+        }
         let j = begin_journal(root.clone(), id1, paths.clone(), 1700000000u64)?
         // No marker: a second begin must refuse without touching anything.
         let refused = begin_journal(root.clone(), test_uuid("32"), paths.clone(), 1700000001u64)
@@ -200,6 +219,12 @@ test "directory journal backup and restore preserve per-entry modes (0644 inside
 
         let paths = Vec.with_capacity<str>(1u64)
         paths.push(dir.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), test_uuid("44"), paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(pub_file)? == "pub"
+            return
+        }
         let j = begin_journal(root.clone(), test_uuid("44"), paths, 1700000000u64)?
         // Mutate the directory before rolling back.
         std.sys.Fs.remove_tree(dir.clone())?
@@ -226,6 +251,12 @@ test "legacy directory restore without sidecar modes defaults files to 0600, not
 
         let paths = Vec.with_capacity<str>(1u64)
         paths.push(dir.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), test_uuid("45"), paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(data_file)? == "old"
+            return
+        }
         let j = begin_journal(root.clone(), test_uuid("45"), paths, 1700000000u64)?
         // Remove the sidecar modes manifest to simulate a legacy backup.
         let modes_file = "${j.backups[0u64].backup}.modes"

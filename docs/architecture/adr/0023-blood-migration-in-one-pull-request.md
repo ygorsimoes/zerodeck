@@ -15,7 +15,7 @@ prove (`provide { … }`, `pkg/verify`). Splitting the port into one PR per crat
 two implementations of every contract alive at once and hide which one is authoritative.
 
 The full analysis, including the measurements taken against Blood 0.0.22 and the corrections
-to the earlier draft, is in [`docs/migration/zerodeck-blood-analysis.md`](../migration/zerodeck-blood-analysis.md).
+to the earlier draft, is in [`docs/migration/zerodeck-blood-analysis.md`](../../migration/zerodeck-blood-analysis.md).
 
 ## Decision
 

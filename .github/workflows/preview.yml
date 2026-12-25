@@ -48,7 +48,7 @@ jobs:
     # TODO(#17): `just preview-prepare`/`preview-publish` are not wired in apps/release/apps/signer
     # yet, so publication is gated.
     # Original condition: if: github.ref == 'refs/heads/main'
-    if: ${{ false }}
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release-preview

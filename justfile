@@ -322,9 +322,11 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
 [group('checks')]
 lint-infra: _toolchain-sync
     docker compose config --quiet
-    # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
+    # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746),
+    # and reports [if-cond] for jobs intentionally gated with `if: false` (`TODO(#17)`).
     docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
-        -ignore 'unexpected key "queue" for "concurrency" section'
+        -ignore 'unexpected key "queue" for "concurrency" section' \
+        -ignore 'constant expression "false" in condition'
     docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1 --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" hadolint/hadolint:v2.15.1 \
         hadolint --config /hadolint.yaml - < Dockerfile
@@ -652,7 +654,10 @@ _blood-lint:
 _blood-test:
     {{ blood }} blood pkg fetch
     {{ blood }} blood test --engine native
-    {{ blood }} blood test --engine vm
+    # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
+    # 4 tests that hit Blood 0.0.22's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
+    # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
+    {{ blood }} env BLOOD_TEST_VM=1 blood test
 
 [private]
 _blood-build-release:

@@ -47,7 +47,7 @@ jobs:
     # TODO(#17): `just update-channels` and `release verify-channel` are not wired in apps/release
     # yet, so channel signing/publishing is gated.
     # Original condition: if: github.ref == 'refs/heads/main'
-    if: ${{ false }}
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-signing

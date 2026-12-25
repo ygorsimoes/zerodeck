@@ -152,7 +152,7 @@ jobs:
     # Original condition:
     # if: needs.prepare.outputs.needs_build == '1' && needs.prepare.outputs.state == 'draft' &&
     #     inputs.operation != 'publish'
-    if: ${{ false }}
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -502,7 +502,7 @@ jobs:
     # TODO(#17): `just promote-image-aliases` / `zerodeck-release promote-image-aliases` is not
     # wired in apps/release yet.
     # Original condition: if: always() && needs.publish.result == 'success'
-    if: ${{ false }}
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

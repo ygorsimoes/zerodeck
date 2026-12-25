@@ -398,6 +398,16 @@ pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
     .None
 }
 
+/// Returns the poller tokens of all currently active WebSocket connections.
+pub fn WsLoop.tokens(l: WsLoop) -> Vec<std.sys.Token> {
+    let out = Vec.with_capacity<std.sys.Token>(l.conns.len_linear())
+    let n = l.conns.len_linear()
+    for i in 0u64..n {
+        out.push(l.conns.items[i].token)
+    }
+    out
+}
+
 /// Encodes `text` as an unmasked RFC 6455 text frame and queues it onto `token`.
 pub fn WsLoop.enqueue_text(mut l: WsLoop, token: std.sys.Token, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
     let frame = ws_session.encode_text(text)

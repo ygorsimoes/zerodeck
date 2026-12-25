@@ -85,6 +85,7 @@ priv fn v_pump_server_for(
     duration_ms: u64,
 ) needs {
     gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
     std.sys.Net,
@@ -109,6 +110,7 @@ test "W3-2.7: slow /fetch upstream headers block GatewayServer.step and starve /
         tls_native.TlsHost,
         tls_native.NativeTls,
         gateway_http.NoPluginAssets,
+        gateway_http.NoGatewayBackend,
     } {
         let (slow_l, slow_port) = v_listen_loopback()?
         defer std.sys.Net.close_quiet(move slow_l)

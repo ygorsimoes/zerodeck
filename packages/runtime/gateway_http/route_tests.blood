@@ -84,6 +84,40 @@ layer TestRouteAssets: PluginAssetLoader {
     }
 }
 
+layer ActiveRouteBackend: GatewayBackend {
+    fn cef_status() -> Option<str> {
+        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}".clone())
+    }
+
+    fn cef_bootstrap(body: str) -> Result<str, (u16, str)> {
+        if body == "{}" {
+            return .Err((400u16, "invalid CEF bootstrap report".clone()))
+        }
+        .Ok("{\"accepted\":true}".clone())
+    }
+
+    fn cef_reset() -> Result<str, (u16, str)> {
+        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}".clone())
+    }
+
+    fn call_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallHttpReply {
+        let _ = args_json
+        let _ = legacy
+        if plugin_name == "ci-echo" && method_name == "echo" {
+            return PluginCallHttpReply {
+                status: 200u16,
+                body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}".clone(),
+            }
+        }
+        PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}".clone() }
+    }
+}
+
 test "declared HTTP route table matches frozen contract exactly" {
     assert DECLARED_HTTP_ROUTES.len() == 18u64
     assert contracts.routes.HTTP_ROUTES.len() == 18u64
@@ -100,7 +134,7 @@ test "declared HTTP route table matches frozen contract exactly" {
 
 test "full daemon router compiles all 18 routes and serves health, readyz and auth token" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let h = http.call(.Get, "/healthz")
         assert h.status == 200u16
         assert route_body(h) == "{\"status\":\"ok\"}"
@@ -125,7 +159,7 @@ test "full daemon router compiles all 18 routes and serves health, readyz and au
 
 test "cef HTTP routes require auth and report unavailable supervisor" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let unauth = http.call(.Get, "/cef/status")
         assert unauth.status == 403u16
         let status = http.call(.Get, "/cef/status", "X-Decky-Auth: route-secret-token")
@@ -144,9 +178,41 @@ test "cef HTTP routes require auth and report unavailable supervisor" {
     }
 }
 
+test "cef HTTP routes return live supervisor status, reset and bootstrap responses" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, ActiveRouteBackend, GatewayFullApp(cfg) } {
+        let status = http.call(.Get, "/cef/status", "X-Decky-Auth: route-secret-token")
+        assert status.status == 200u16
+        assert status.content_type == "application/json"
+        assert route_body(status).contains("\"state\":\"ready\"")
+        assert route_body(status).contains("\"qam\"")
+
+        let reset = http.call(.Post, "/cef/reset", "X-Decky-Auth: route-secret-token", "")
+        assert reset.status == 200u16
+        assert route_body(reset).contains("\"reset\":true")
+        assert route_body(reset).contains("\"status\"")
+
+        let bad_boot = http.call(.Post, "/cef/bootstrap", "X-Decky-Auth: route-secret-token", "{}")
+        assert bad_boot.status == 400u16
+        let boot = http.call(.Post, "/cef/bootstrap", "X-Decky-Auth: route-secret-token", "{\"instance\":\"i\"}")
+        assert boot.status == 200u16
+        assert route_body(boot) == "{\"accepted\":true}"
+    }
+}
+
+test "legacy methods route forwards call_plugin_method to an active backend" {
+    let cfg = route_cfg()
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, ActiveRouteBackend, GatewayFullApp(cfg) } {
+        let known = http.call(.Post, "/methods/call_plugin_method", "X-Decky-Auth: route-secret-token", "{\"plugin_name\":\"ci-echo\",\"method_name\":\"echo\"}")
+        assert known.status == 200u16
+        assert route_body(known).contains("\"success\":true")
+        assert route_body(known).contains("CI Echo")
+    }
+}
+
 test "legacy methods route serves ping and get_plugins and validates call_plugin_method" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let unauth = http.call(.Post, "/methods/ping", "", "")
         assert unauth.status == 403u16
         let ping = http.call(.Post, "/methods/ping", "X-Decky-Auth: route-secret-token", "")
@@ -182,7 +248,7 @@ test "legacy methods route serves ping and get_plugins and validates call_plugin
 
 test "static file routes serve assets with validators and block traversal" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let fe = http.call(.Get, "/frontend/app.js")
         assert fe.status == 200u16
         assert fe.content_type == "application/javascript"
@@ -219,7 +285,7 @@ test "static file routes serve assets with validators and block traversal" {
 
 test "plugin asset scope routes serve bundles dist assets data relative and reject traversal" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let main = http.call(.Get, "/plugins/load_main/ci-echo")
         assert main.status == 200u16
         assert route_body(main) == "bundle:ci-echo"
@@ -256,7 +322,7 @@ test "plugin asset scope routes serve bundles dist assets data relative and reje
 
 test "fetch route requires query auth and rejects missing or invalid fetch_url" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
         let unauth = http.call(.Get, "/fetch?fetch_url=http%3A%2F%2F127.0.0.1%3A1%2F")
         assert unauth.status == 403u16
         let missing = http.call(.Get, "/fetch?auth=route-secret-token")
@@ -287,7 +353,7 @@ test "fetch route proxies an approved loopback upstream end to end" {
             }
             let cfg = route_cfg()
             cfg.fetch_config = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port]))
-            provide { gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+            provide { gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
                 let resp = http.call(.Get, "/fetch?auth=route-secret-token&fetch_url=http%3A%2F%2F127.0.0.1%3A${up_port}%2Fecho")
                 assert resp.status == 200u16
                 assert resp.content_type == "text/plain"

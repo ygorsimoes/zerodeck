@@ -385,6 +385,7 @@ pub fn dispatch_route(
         }
     }
     if route == "zerodeck/update_status" {
+        refresh_update_status_at(mut coord, now_ns, true)
         return .Ok(update_status_reply_json(coord))
     }
     if route == "zerodeck/system/status" {

@@ -41,6 +41,8 @@ pub struct DiscoveredPlugin {
     pub author: str = "",
     /// Normalized native backend relative path, when declared.
     pub backend: Option<str> = Option<str>.None,
+    /// True when `plugin.json` declares the `"debug"` flag (hot reload watcher eligible).
+    pub is_debug: bool = false,
     /// `package.json` `remote_binary` declarations, when present.
     pub remote_binary: Vec<contracts.plugin.RemoteBinarySpec> = Vec.new<contracts.plugin.RemoteBinarySpec>(),
 }
@@ -291,9 +293,13 @@ priv fn discover_single_plugin_with_manifest(
     }
     let (name, author, flags, api_version, backend) = parse_manifest_fields(parsed)?
     let root_flag = false
+    let is_debug = false
     for flag in flags {
         if flag == "root" {
             root_flag = true
+        }
+        if flag == "debug" {
+            is_debug = true
         }
     }
     if backend.clone() is .Some(raw_backend) {
@@ -365,6 +371,7 @@ priv fn discover_single_plugin_with_manifest(
         has_native_backend: has_backend,
         author,
         backend,
+        is_debug,
         remote_binary: remote_binaries,
     })
 }

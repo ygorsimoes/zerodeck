@@ -114,24 +114,26 @@ pub fn op_restore(
             .Ok(v) => v,
             .Err(err) => return op_from_result(.Err(err.clone())),
         }
-        let bytes = match read_optional_bytes(archive.clone(), backup.MAX_BACKUP_BYTES) {
-            .Ok(.Some(b)) => b,
-            .Ok(.None) => return op_from_result(.Err(op_fail("backup archive not found: ${archive}"))),
-            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        let verified = match ops_open_and_verify_archive(archive.clone(), expected_norm.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
         }
-        let actual = hash.sha256_hex(bytes.view_of())
-        if actual != expected_norm {
-            return op_from_result(.Err(op_fail("backup digest mismatch: expected ${expected_norm}, found ${actual}")))
-        }
+        let OpsVerifiedArchive { fd: archive_fd, size: archive_size, sha256: actual } = move verified
         let tx_uuid = match ops_new_uuid() {
             .Ok(u) => u,
-            .Err(err) => return op_from_result(.Err(err.clone())),
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move archive_fd)
+                return op_from_result(.Err(err.clone()))
+            }
         }
         let tx_id = tx_uuid.text()
         let staging = host.path_join(hb.clone(), ".restore-staging-${tx_id}")
         match host_fs.create_dir_mode(staging.clone(), 0o700u32) {
             .Ok(()) => {}
-            .Err(err) => return op_from_result(.Err(op_fail(host_fs.HostFsError.message(err)))),
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move archive_fd)
+                return op_from_result(.Err(op_fail(host_fs.HostFsError.message(err))))
+            }
         }
         defer {
             let cleanup: Result<(), std.sys.IoError> = try {
@@ -144,13 +146,13 @@ pub fn op_restore(
                 .Err(_) => {}
             }
         }
-        let outcome = match ops_restore_from_archive(
+        let outcome = match ops_restore_from_fd(
             hb.clone(),
             staging.clone(),
             tx_id.clone(),
-            archive.clone(),
+            move archive_fd,
             expected_norm.clone(),
-            bytes.len(),
+            archive_size,
             actual.clone(),
         ) {
             .Ok(o) => o,

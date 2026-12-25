@@ -82,58 +82,320 @@ fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Resu
     .Ok(std.bytes.Bytes.into_vec(move hdr))
 }
 
-fn ops_tar_append(
-    mut out: std.bytes.Bytes,
-    path: str,
-    mode: u32,
-    flag: u8,
-    mtime: u64,
-    data: [u8],
-) -> Result<(), OpError> {
-    let header = ops_tar_header(path.clone(), data.len, mode, flag, mtime)?
-    out.push_bytes(header.view_of())
-    if flag == 48u8 {
-        out.push_bytes(data)
-        let rem = data.len % 512u64
-        if rem > 0u64 {
-            let pad = 512u64 - rem
-            let i = 0u64
-            while i < pad {
-                out.push_byte(0u8)
-                i = i + 1u64
+const OPS_BACKUP_CHUNK_BYTES: u64 = 65_536u64
+const OPS_BACKUP_MAX_ENTRIES: u64 = 100_000u64
+
+fn ops_backup_tar_limits() -> archives.TarLimits {
+    archives.TarLimits {
+        max_entries: OPS_BACKUP_MAX_ENTRIES,
+        max_total_bytes: backup.MAX_BACKUP_BYTES,
+        max_entry_bytes: backup.MAX_BACKUP_BYTES,
+        max_metadata_bytes: archives.DEFAULT_MAX_TAR_METADATA_BYTES,
+        allow_writable_modes: true,
+    }
+}
+
+fn ops_backup_safe_mode(mode: u32, is_dir: bool) -> u32 {
+    let masked = mode & 0o755u32
+    if masked == 0u32 {
+        if is_dir { 0o755u32 } else { 0o644u32 }
+    } else {
+        masked
+    }
+}
+
+fn ops_pad_for_tar(size: u64) -> u64 {
+    let rem = size % 512u64
+    if rem == 0u64 { 0u64 } else { 512u64 - rem }
+}
+
+fn ops_write_all_at(fd: std.os.Fd, start: u64, data: [u8]) -> Result<u64, OpError> needs { std.sys.Fs } {
+    let written = 0u64
+    while written < data.len {
+        let slice = data[written..data.len]
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.write_at(fd, start + written, slice)?)
+        } catch {
+            err => .Err(err)
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(op_fail("short write while writing backup archive"))
+                }
+                written = written + n
             }
+            .Err(err) => return .Err(op_fail("could not write backup archive: ${err.kind}")),
+        }
+    }
+    .Ok(start + written)
+}
+
+fn ops_apply_fd_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        return .Ok(())
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode & 0o777u32)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot set mode on '${path}': ${err.kind}")),
+    }
+}
+
+linear struct OpsTempFile {
+    fd: std.os.Fd,
+    path: str,
+}
+
+struct OpsBackupStream {
+    out_pos: u64,
+    tar_bytes: u64,
+    entries: u64,
+    tar_buf: Vec<u8>,
+    gz_buf: Vec<u8>,
+    file_buf: std.bytes.Bytes,
+    scratch: std.compress.deflate.CompressScratch,
+    hasher: hash.Sha256,
+}
+
+fn ops_open_temp_backup(parent_dir: str) -> Result<OpsTempFile, OpError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed("zerodeck-backup")
+    let attempt = 0u64
+    while attempt < 64u64 {
+        let candidate = host.path_join(parent_dir.clone(), ".zerodeck-backup-${pid}-${seed}-${attempt}.tmp")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate.clone()), .ReadWriteCreateNew, 0o600u32)?)
+        } catch {
+            err => .Err(err)
+        }
+        match opened {
+            .Ok(fd) => {
+                match ops_apply_fd_mode(fd, 0o600u32, candidate.clone()) {
+                    .Ok(()) => return .Ok(OpsTempFile { fd, path: candidate }),
+                    .Err(err) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        let _ = ops_remove_path_if_exists(candidate)
+                        return .Err(err)
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.kind is .Exists {
+                    attempt = attempt + 1u64
+                    continue
+                }
+                return .Err(op_fail("could not create temporary backup file '${candidate}': ${err.kind}"))
+            }
+        }
+    }
+    .Err(op_fail("could not allocate a unique temporary backup file"))
+}
+
+fn ops_backup_stream_new() -> OpsBackupStream {
+    OpsBackupStream {
+        out_pos: 0u64,
+        tar_bytes: 0u64,
+        entries: 0u64,
+        tar_buf: Vec.with_capacity<u8>(OPS_BACKUP_CHUNK_BYTES),
+        gz_buf: Vec.with_capacity<u8>(OPS_BACKUP_CHUNK_BYTES),
+        file_buf: std.bytes.Bytes.with_capacity(OPS_BACKUP_CHUNK_BYTES),
+        scratch: std.compress.deflate.CompressScratch.new(),
+        hasher: hash.Sha256.new(),
+    }
+}
+
+fn ops_backup_flush(fd: std.os.Fd, mut bw: OpsBackupStream, force: bool) -> Result<(), OpError> needs { std.sys.Fs } {
+    if bw.tar_buf.len() == 0u64 {
+        return .Ok(())
+    }
+    if !force && bw.tar_buf.len() < OPS_BACKUP_CHUNK_BYTES {
+        return .Ok(())
+    }
+    bw.gz_buf.clear()
+    let _ = std.compress.gzip.compress_level_with_scratch_into(
+        bw.tar_buf.view_of(),
+        6u8,
+        mut bw.scratch,
+        mut bw.gz_buf,
+    )
+    let chunk_len = bw.gz_buf.len()
+    if chunk_len > backup.MAX_BACKUP_BYTES || bw.out_pos > backup.MAX_BACKUP_BYTES - chunk_len {
+        return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+    }
+    bw.hasher = bw.hasher.update(bw.gz_buf.view_of())
+    bw.out_pos = ops_write_all_at(fd, bw.out_pos, bw.gz_buf.view_of())?
+    bw.tar_buf.clear()
+    bw.gz_buf.clear()
+    .Ok(())
+}
+
+fn ops_backup_push_bytes(fd: std.os.Fd, mut bw: OpsBackupStream, data: [u8]) -> Result<(), OpError> needs { std.sys.Fs } {
+    let off = 0u64
+    while off < data.len {
+        let avail = if bw.tar_buf.len() < OPS_BACKUP_CHUNK_BYTES {
+            OPS_BACKUP_CHUNK_BYTES - bw.tar_buf.len()
+        } else {
+            0u64
+        }
+        if avail == 0u64 {
+            ops_backup_flush(fd, mut bw, true)?
+            continue
+        }
+        let rem = data.len - off
+        let take = if rem < avail { rem } else { avail }
+        bw.tar_buf.push_bytes(data[off..off + take])
+        off = off + take
+        if bw.tar_buf.len() >= OPS_BACKUP_CHUNK_BYTES {
+            ops_backup_flush(fd, mut bw, true)?
         }
     }
     .Ok(())
 }
 
-fn ops_tar_zero_tail(mut out: std.bytes.Bytes) {
-    let i = 0u64
-    while i < 1024u64 {
-        out.push_byte(0u8)
-        i = i + 1u64
+fn ops_backup_push_zeros(fd: std.os.Fd, mut bw: OpsBackupStream, count: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+    let zeros: [u8; 512] = [0u8; 512]
+    let left = count
+    while left > 0u64 {
+        let take = if left < 512u64 { left } else { 512u64 }
+        ops_backup_push_bytes(fd, mut bw, zeros[0u64..take])?
+        left = left - take
     }
+    .Ok(())
 }
 
-fn ops_read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
-    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
-        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
+fn ops_backup_reserve_entry(mut bw: OpsBackupStream, size: u64, is_dir: bool) -> Result<(), OpError> {
+    if bw.entries >= OPS_BACKUP_MAX_ENTRIES {
+        return .Err(op_fail("the backup exceeds the ${OPS_BACKUP_MAX_ENTRIES}-entry limit"))
+    }
+    let payload = if is_dir { 0u64 } else { size }
+    if payload > backup.MAX_BACKUP_BYTES {
+        return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+    }
+    let pad = ops_pad_for_tar(payload)
+    let tail_reserve = 1024u64
+    let max_body = backup.MAX_BACKUP_BYTES - tail_reserve
+    if payload > max_body || 512u64 + pad > max_body - payload {
+        return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+    }
+    let entry_bytes = 512u64 + payload + pad
+    if bw.tar_bytes > max_body - entry_bytes {
+        return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
+    }
+    bw.entries = bw.entries + 1u64
+    bw.tar_bytes = bw.tar_bytes + entry_bytes
+    .Ok(())
+}
+
+fn ops_backup_append_bytes(
+    fd: std.os.Fd,
+    mut bw: OpsBackupStream,
+    path: str,
+    mode: u32,
+    flag: u8,
+    mtime: u64,
+    data: [u8],
+) -> Result<(), OpError> needs { std.sys.Fs } {
+    let is_dir = flag == 53u8
+    let safe_mode = ops_backup_safe_mode(mode, is_dir)
+    ops_backup_reserve_entry(mut bw, data.len, is_dir)?
+    let header = ops_tar_header(path.clone(), if is_dir { 0u64 } else { data.len }, safe_mode, flag, mtime)?
+    ops_backup_push_bytes(fd, mut bw, header.view_of())?
+    if !is_dir {
+        ops_backup_push_bytes(fd, mut bw, data)?
+        let pad = ops_pad_for_tar(data.len)
+        if pad > 0u64 {
+            ops_backup_push_zeros(fd, mut bw, pad)?
+        }
+    }
+    .Ok(())
+}
+
+fn ops_backup_append_file_stream(
+    fd: std.os.Fd,
+    mut bw: OpsBackupStream,
+    rel: str,
+    path: str,
+) -> Result<(), OpError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
     } catch {
         err => .Err(err)
     }
-    match raw {
-        .Ok(bytes) => .Ok(std.bytes.Bytes.into_vec(move bytes)),
-        .Err(err) => .Err(op_fail("cannot read '${path}': ${err.kind}")),
+    let in_fd = match opened {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err.kind is .Other { .. } {
+                return .Err(op_fail("refusing to archive the symlink ${path}"))
+            }
+            return .Err(op_fail("cannot read '${path}': ${err.kind}"))
+        }
     }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(in_fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => return .Err(op_fail("cannot inspect '${path}': ${err.kind}")),
+    }
+    if st.kind is .Symlink {
+        return .Err(op_fail("refusing to archive the symlink ${path}"))
+    }
+    if !(st.kind is .File) {
+        return .Err(op_fail("refusing to archive the special file ${path}"))
+    }
+    let file_size = st.len
+    let safe_mode = ops_backup_safe_mode(st.mode.to_u32(), false)
+    ops_backup_reserve_entry(mut bw, file_size, false)?
+    let header = ops_tar_header(rel.clone(), file_size, safe_mode, 48u8, 0u64)?
+    ops_backup_push_bytes(fd, mut bw, header.view_of())?
+    let off = 0u64
+    while off < file_size {
+        let rem = file_size - off
+        let want = if rem < OPS_BACKUP_CHUNK_BYTES { rem } else { OPS_BACKUP_CHUNK_BYTES }
+        bw.file_buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(in_fd, off, want, mut bw.file_buf)?)
+        } catch {
+            err => .Err(err)
+        }
+        match read_res {
+            .Ok(0u64) => return .Err(op_fail("file changed while backing up '${path}'")),
+            .Ok(n) => {
+                ops_backup_push_bytes(fd, mut bw, bw.file_buf.view_of())?
+                off = off + n
+            }
+            .Err(err) => return .Err(op_fail("cannot read '${path}': ${err.kind}")),
+        }
+    }
+    let after_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(in_fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    if after_res is .Ok(after_st) && after_st.len != file_size {
+        return .Err(op_fail("file changed while backing up '${path}'"))
+    }
+    let pad = ops_pad_for_tar(file_size)
+    if pad > 0u64 {
+        ops_backup_push_zeros(fd, mut bw, pad)?
+    }
+    .Ok(())
 }
 
 fn ops_tar_append_tree(
-    mut out: std.bytes.Bytes,
+    fd: std.os.Fd,
+    mut bw: OpsBackupStream,
     root_dir: str,
     relative: str,
-    budget: u64,
-) -> Result<u64, OpError> needs { std.sys.Fs } {
-    let remaining = budget
+) -> Result<(), OpError> needs { std.sys.Fs } {
     let dir = if relative.len() == 0u64 { root_dir.clone() } else { host.path_join(root_dir.clone(), relative.clone()) }
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         .Ok(std.sys.Fs.list(dir.clone())?)
@@ -159,24 +421,15 @@ fn ops_tar_append_tree(
             return .Err(op_fail("refusing to archive the symlink ${path}"))
         }
         if st.kind is .Dir {
-            ops_tar_append(mut out, rel.clone(), st.mode.to_u32() & 0o777u32, 53u8, 0u64, b"")?
-            let next = ops_tar_append_tree(mut out, root_dir.clone(), rel, remaining)?
-            remaining = next
+            ops_backup_append_bytes(fd, mut bw, rel.clone(), st.mode.to_u32(), 53u8, 0u64, b"")?
+            ops_tar_append_tree(fd, mut bw, root_dir.clone(), rel)?
         } else if st.kind is .File {
-            if st.len > remaining {
-                return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
-            }
-            let data = ops_read_file_bytes(path.clone(), backup.MAX_BACKUP_BYTES)?
-            if data.len() > remaining {
-                return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
-            }
-            remaining = remaining - data.len()
-            ops_tar_append(mut out, rel.clone(), st.mode.to_u32() & 0o777u32, 48u8, 0u64, data.view_of())?
+            ops_backup_append_file_stream(fd, mut bw, rel.clone(), path.clone())?
         } else {
             return .Err(op_fail("refusing to archive the special file ${path}"))
         }
     }
-    .Ok(remaining)
+    .Ok(())
 }
 
 fn ops_classify_root(homebrew: str, root: str) -> Result<str, OpError> needs { std.sys.Fs } {
@@ -293,34 +546,92 @@ pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
             .Ok(b) => b,
             .Err(err) => return op_from_result(.Err(err.clone())),
         }
-        let out = std.bytes.Bytes.new()
-        match ops_tar_append(mut out, "manifest.json".clone(), 0o644u32, 48u8, created_unix.clone(), manifest_bytes.view_of()) {
-            .Ok(()) => {}
+        let temp = match ops_open_temp_backup(resolved_parent.clone()) {
+            .Ok(t) => t,
             .Err(err) => return op_from_result(.Err(err.clone())),
         }
-        let budget = backup.MAX_BACKUP_BYTES
-        for entry in manifest.root_states.clone() {
-            if entry.state is .Present {
-                match ops_tar_append_tree(mut out, resolved_hb.clone(), entry.root.clone(), budget) {
-                    .Ok(next) => budget = next,
-                    .Err(err) => return op_from_result(.Err(err.clone())),
+        let OpsTempFile { fd: out_fd, path: tmp_path } = move temp
+        let committed = false
+        defer {
+            if !committed {
+                let _ = ops_remove_path_if_exists(tmp_path.clone())
+            }
+        }
+        let bw = ops_backup_stream_new()
+        let build_err: Option<OpError> = match ops_backup_append_bytes(
+            out_fd,
+            mut bw,
+            "manifest.json".clone(),
+            0o644u32,
+            48u8,
+            created_unix.clone(),
+            manifest_bytes.view_of(),
+        ) {
+            .Ok(()) => .None,
+            .Err(err) => .Some(err),
+        }
+        if build_err is .None {
+            for entry in manifest.root_states.clone() {
+                if entry.state is .Present {
+                    match ops_tar_append_tree(out_fd, mut bw, resolved_hb.clone(), entry.root.clone()) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            build_err = .Some(err)
+                            break
+                        }
+                    }
                 }
             }
         }
-        ops_tar_zero_tail(mut out)
-        let tar_bytes = std.bytes.Bytes.into_vec(move out)
-        if tar_bytes.len() > backup.MAX_BACKUP_BYTES {
-            return op_from_result(.Err(op_fail("the backup exceeds the 268435456-byte limit")))
+        if build_err is .None {
+            if bw.tar_bytes > backup.MAX_BACKUP_BYTES - 1024u64 {
+                build_err = .Some(op_fail("the backup exceeds the 268435456-byte limit"))
+            } else {
+                match ops_backup_push_zeros(out_fd, mut bw, 1024u64) {
+                    .Ok(()) => {}
+                    .Err(err) => build_err = .Some(err),
+                }
+            }
         }
-        let compressed = std.compress.gzip.compress(tar_bytes.view_of())
-        if compressed.len() > backup.MAX_BACKUP_BYTES {
-            return op_from_result(.Err(op_fail("the backup exceeds the 268435456-byte limit")))
+        if build_err is .None {
+            match ops_backup_flush(out_fd, mut bw, true) {
+                .Ok(()) => {}
+                .Err(err) => build_err = .Some(err),
+            }
         }
-        let sha256 = hash.sha256_hex(compressed.view_of())
-        let bytes_len = compressed.len()
-        match storage.write_new_exclusive(target.clone(), compressed.view_of(), 0o600u32, .Stable) {
-            .Ok(()) => {}
-            .Err(err) => return op_from_result(.Err(op_fail("could not publish backup archive: ${storage.platform_error_message(err)}"))),
+        if build_err is .None {
+            let synced: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Fs.sync(out_fd, .Stable)?)
+            } catch {
+                err => .Err(err)
+            }
+            if synced is .Err(err) {
+                build_err = .Some(op_fail("could not sync backup archive: ${err.kind}"))
+            }
+        }
+        std.sys.Fs.close_quiet(move out_fd)
+        if build_err is .Some(err) {
+            return op_from_result(.Err(err))
+        }
+        let sha256 = bw.hasher.hex()
+        let bytes_len = bw.out_pos
+        let link_res: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path.clone()), std.path.OsPath.from_str(target.clone()))?)
+        } catch {
+            err => .Err(err)
+        }
+        match link_res {
+            .Ok(()) => {
+                committed = true
+                let _ = ops_remove_path_if_exists(tmp_path.clone())
+                ops_sync_dir_quiet(resolved_parent.clone())
+            }
+            .Err(err) => {
+                if err.kind is .Exists {
+                    return op_from_result(.Err(op_fail("the backup output ${output} already exists; choose a new path or remove the existing file first")))
+                }
+                return op_from_result(.Err(op_fail("could not publish backup archive: ${err.kind}")))
+            }
         }
         if json {
             let w = std.json.Writer.new()

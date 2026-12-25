@@ -358,7 +358,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
         }
     }
-    let python_host_ready = probe_python_host(cfg.python_bin, cfg.python_host_dir)
+    let python_probe = probe_python_host_detail(cfg.python_bin, cfg.python_host_dir)
+    let python_host_ready = python_probe.is_ready()
     let discovered = discover_plugins(cfg.plugins_dir)
     std.sys.Stdio.eprintln(
         "zerodeckd starting version=${cfg.version} plugins_dir=${cfg.plugins_dir} discovered=${discovered.len()} python_host_ready=${python_host_ready}",
@@ -366,7 +367,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
 
     if cfg.check_config {
         if !python_host_ready {
-            std.sys.Stdio.eprintln("check-config failed: python host not found at ${cfg.python_host_dir}")
+            std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
             return 1i32
         }
         return 0i32

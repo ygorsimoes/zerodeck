@@ -32,3 +32,18 @@ test "streaming Sha256 matches one-shot across split updates" {
     h = h.update(raw[13u64..raw.len])
     assert h.hex() == sha256_hex(raw)
 }
+
+test "streaming Sha256 handles exact 64-byte block multiples without OOB" {
+    let block64 = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let h1 = Sha256.new()
+    h1 = h1.update(block64.view_of())
+    assert h1.hex() == sha256_hex(block64.view_of())
+
+    let block128 = std.bytes.Bytes.new()
+    block128.push_bytes(block64.view_of())
+    block128.push_bytes(block64.view_of())
+    let h2 = Sha256.new()
+    h2 = h2.update(block64.view_of())
+    h2 = h2.update(block64.view_of())
+    assert h2.hex() == sha256_hex(block128.view_of())
+}

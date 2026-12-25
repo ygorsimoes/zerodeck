@@ -334,11 +334,19 @@ pub fn Sha256.update(mut s: Sha256, bytes: [u8]) -> Sha256 {
         s.buf_len = s.buf_len + take
         s.total_len = s.total_len + take
         off = off + take
+        if s.buf_len == 64u64 {
+            s.state = sha256_block(s.buf, s.state)
+            s.buf_len = 0u64
+        }
     }
     s
 }
 
 pub fn Sha256.finish(mut s: Sha256) -> [u8; 32] {
+    if s.buf_len == 64u64 {
+        s.state = sha256_block(s.buf, s.state)
+        s.buf_len = 0u64
+    }
     let total_bits = s.total_len * 8u64
     s.buf[s.buf_len] = 128u8
     s.buf_len = s.buf_len + 1u64

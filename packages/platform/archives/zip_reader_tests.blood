@@ -470,3 +470,22 @@ test "zip reader never returns an entry path outside the jail for fuzzed names" 
         }
     }
 }
+
+test "zip open refuses symlinks to valid archives" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-nofollow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bytes = build_zip([stored_fixture("hello.txt", std.bytes.of_str("world"))], "")
+        let target = write_zip(td, "real.zip", bytes)?
+        let link = std.path.join(std.r#test.TempDir.path(td), "link.zip")
+        std.sys.Fs.symlink(target, link.clone())?
+        let refused: bool = try {
+            let zr = ZipReader.open(link)?
+            defer ZipReader.close(move zr)
+            false
+        } catch {
+            _ => true,
+        }
+        assert refused
+    }
+}

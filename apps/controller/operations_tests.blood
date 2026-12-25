@@ -824,6 +824,427 @@ test "restore roundtrips backup, is idempotent, and fails closed on wrong digest
     }
 }
 
+fn ot_tar_fixture_entry(
+    mut out: std.bytes.Bytes,
+    name: str,
+    mode: u32,
+    flag: u8,
+    linkname: str,
+    data: [u8],
+) {
+    let hdr = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    ops_put_bytes_at(mut hb, 0u64, nb)
+    ops_tar_octal(mut hb, 100u64, 8u64, (mode & 0o777u32).to_u64())
+    ops_tar_octal(mut hb, 108u64, 8u64, 0u64)
+    ops_tar_octal(mut hb, 116u64, 8u64, 0u64)
+    let sz: u64 = if flag == 48u8 { data.len } else { 0u64 }
+    ops_tar_octal(mut hb, 124u64, 12u64, sz)
+    ops_tar_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = flag
+    if linkname.len() > 0u64 {
+        let lb: [u8] = linkname
+        ops_put_bytes_at(mut hb, 157u64, lb)
+    }
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    ops_put_bytes_at(mut hb, 257u64, magic)
+    ops_tar_set_checksum(mut hb)
+    out.push_bytes(hdr.view_of())
+    if flag == 48u8 {
+        out.push_bytes(data)
+        let pad = ops_pad_for_tar(data.len)
+        let i = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i = i + 1u64
+        }
+    }
+}
+
+fn ot_tar_fixture_finish(mut out: std.bytes.Bytes) -> Vec<u8> {
+    let i = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i = i + 1u64
+    }
+    std.compress.gzip.compress(out.view_of())
+}
+
+fn ot_hash_file_stream(path: str) -> str needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return ""
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return ""
+        }
+    }
+    let hasher = hash.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let off = 0u64
+    while off < st.len {
+        let rem = st.len - off
+        let want = if rem < 65_536u64 { rem } else { 65_536u64 }
+        buf.clear()
+        let n = match (try std.sys.Fs.read_at(fd, off, want, mut buf)) {
+            .Ok(got) => got,
+            .Err(_) => {
+                assert false
+                return ""
+            }
+        }
+        if n == 0u64 { break }
+        hasher = hasher.update(buf.view_of())
+        off = off + n
+    }
+    hasher.hex()
+}
+
+fn ot_parse_u64_prefix(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    let val = 0u64
+    let digits = 0u64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        digits = digits + 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(val) }
+}
+
+fn ot_sample_vm_rss_kb() -> u64 needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text) = text_opt else {
+        return 0u64
+    }
+    for line in std.text.split(text, "\n") {
+        if std.text.starts_with(line.clone(), "VmRSS:") {
+            let rest = line[6u64..line.len()].trim()
+            return ot_parse_u64_prefix(rest) ?? 0u64
+        }
+    }
+    0u64
+}
+
+test "restore rejects symlink archive and binds verification to the open fd across path swap" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore-toctou")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+
+        // Archive A: original verified backup.
+        let hb_a = host.path_join(base.clone(), "hb-a")
+        ot_mkdir(host.path_join(hb_a.clone(), "settings"))
+        ot_mkdir(host.path_join(hb_a.clone(), "data"))
+        ot_write(host.path_join(hb_a.clone(), "settings/origin.txt"), "verified-A", 0o644u32)
+        let archive_a = host.path_join(out_dir.clone(), "a.tar.gz")
+        assert op_backup(hb_a, archive_a.clone(), false).exit_code == 0u8
+        let sha_a = ot_hash_file(archive_a.clone())
+
+        // Archive B: attacker-swapped backup.
+        let hb_b = host.path_join(base.clone(), "hb-b")
+        ot_mkdir(host.path_join(hb_b.clone(), "settings"))
+        ot_mkdir(host.path_join(hb_b.clone(), "data"))
+        ot_write(host.path_join(hb_b.clone(), "settings/origin.txt"), "swapped-B", 0o644u32)
+        let archive_b = host.path_join(out_dir.clone(), "b.tar.gz")
+        assert op_backup(hb_b, archive_b.clone(), false).exit_code == 0u8
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(host.path_join(target_hb.clone(), "settings"))
+        ot_write(host.path_join(target_hb.clone(), "settings/keep.txt"), "untouched", 0o644u32)
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        // (1) Symlink supplied as --archive must be refused even with matching SHA-256.
+        let sym_archive = host.path_join(out_dir.clone(), "link.tar.gz")
+        std.sys.Fs.symlink(archive_a.clone(), sym_archive.clone())?
+        let sym_res = op_restore(root.clone(), target_hb.clone(), sym_archive, sha_a.clone(), systemctl, false)
+        assert sym_res.exit_code == 1u8
+        assert std.text.contains(sym_res.stderr.clone(), "symlink")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/keep.txt"))? == "untouched"
+
+        // (2) Verify opens once into fd; swapping the path on disk before parse must have no effect.
+        let verified = match ops_open_and_verify_archive(archive_a.clone(), sha_a.clone()) {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.test.fail_msg("open_and_verify failed: ${err.message}")
+                return
+            }
+        }
+        let OpsVerifiedArchive { fd: verified_fd, size: verified_size, sha256: verified_sha } = move verified
+        let swap_res: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.rename(archive_b, archive_a.clone())?)
+        } catch {
+            err => .Err(err),
+        }
+        if swap_res is .Err(err) {
+            std.sys.Fs.close_quiet(move verified_fd)
+            fail err
+        }
+        let tx_uuid = match ops_new_uuid() {
+            .Ok(u) => u,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move verified_fd)
+                std.test.fail_msg("uuid failed: ${err.message}")
+                return
+            }
+        }
+        let staging = host.path_join(target_hb.clone(), ".restore-staging-${tx_uuid.text()}")
+        ot_mkdir(staging.clone())
+        defer { let _ = ops_remove_tree_quiet(staging.clone()) }
+        let outcome = ops_restore_from_fd(
+            target_hb.clone(),
+            staging.clone(),
+            tx_uuid.text(),
+            move verified_fd,
+            sha_a,
+            verified_size,
+            verified_sha,
+        )
+        assert outcome is .Ok(_)
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "settings/origin.txt"))? == "verified-A"
+    }
+}
+
+test "backup and restore normalize 0664/0775 modes, accept legacy writable modes, and reject archive symlinks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-modes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = host.path_join(base.clone(), "hb")
+        ot_mkdir(host.path_join(hb.clone(), "settings"))
+        let sub = host.path_join(hb.clone(), "data/groupdir")
+        ot_mkdir(sub.clone())
+        ot_write(host.path_join(sub.clone(), "shared.txt"), "group-writable", 0o664u32)
+        // Ensure real 0775 dir and 0664 file modes ignoring process umask.
+        let sub_fd = std.sys.Fs.open(sub.clone(), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move sub_fd)
+        std.sys.set_file_mode(sub_fd, 0o775u32)?
+        let shared_path = host.path_join(sub.clone(), "shared.txt")
+        let shared_fd = std.sys.Fs.open(shared_path.clone(), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move shared_fd)
+        std.sys.set_file_mode(shared_fd, 0o664u32)?
+
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "modes.tar.gz")
+        assert op_backup(hb, archive.clone(), false).exit_code == 0u8
+
+        // Strict default TarReader accepts the archive produced by op_backup (no 0o022 bits stored).
+        let strict_r = archives.TarReader.open(archive.clone())?
+        defer archives.TarReader.close(move strict_r)
+        let saw_shared = false
+        loop {
+            match strict_r.next_entry()? {
+                .Some(e) => {
+                    assert (e.mode & 0o022u32) == 0u32
+                    if e.path == "data/groupdir/shared.txt" {
+                        saw_shared = true
+                        assert e.mode == 0o644u32
+                    }
+                    if e.path == "data/groupdir" {
+                        assert e.mode == 0o755u32
+                    }
+                }
+                .None => break,
+            }
+        }
+        assert saw_shared
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let sha = ot_hash_file(archive.clone())
+        let res = op_restore(root.clone(), target_hb.clone(), archive, sha, systemctl.clone(), false)
+        assert res.exit_code == 0u8
+        let restored_st = std.sys.Fs.lstat(host.path_join(target_hb.clone(), "data/groupdir/shared.txt"))?
+        assert (restored_st.mode.to_u32() & 0o777u32) == 0o644u32
+        let restored_dir_st = std.sys.Fs.lstat(host.path_join(target_hb.clone(), "data/groupdir"))?
+        assert (restored_dir_st.mode.to_u32() & 0o777u32) == 0o755u32
+
+        // Legacy archive containing raw 0664 mode is accepted and restored with safe 0644 mode.
+        let manifest_json = "{\"schema\":2,\"created_unix\":1700000000,\"source\":\"/hb\",\"roots\":[\"settings\",\"data\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"empty\"},{\"root\":\"data\",\"state\":\"present\"}]}"
+        let legacy_tar = std.bytes.Bytes.new()
+        ot_tar_fixture_entry(mut legacy_tar, "manifest.json", 0o644u32, 48u8, "", std.bytes.of_str(manifest_json).view_of())
+        ot_tar_fixture_entry(mut legacy_tar, "data/legacy.txt", 0o664u32, 48u8, "", std.bytes.of_str("legacy-ok").view_of())
+        let legacy_gz = ot_tar_fixture_finish(mut legacy_tar)
+        let legacy_path = host.path_join(out_dir.clone(), "legacy.tar.gz")
+        ot_write_bytes(legacy_path.clone(), legacy_gz.view_of(), 0o600u32)
+        let legacy_sha = ot_hash_file(legacy_path.clone())
+        let legacy_res = op_restore(root.clone(), target_hb.clone(), legacy_path, legacy_sha, systemctl.clone(), false)
+        assert legacy_res.exit_code == 0u8
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "data/legacy.txt"))? == "legacy-ok"
+        let leg_st = std.sys.Fs.lstat(host.path_join(target_hb.clone(), "data/legacy.txt"))?
+        assert (leg_st.mode.to_u32() & 0o777u32) == 0o644u32
+
+        // Archive containing a symlink entry is rejected even when its SHA-256 matches.
+        let sym_tar = std.bytes.Bytes.new()
+        ot_tar_fixture_entry(mut sym_tar, "manifest.json", 0o644u32, 48u8, "", std.bytes.of_str(manifest_json).view_of())
+        ot_tar_fixture_entry(mut sym_tar, "data/evil", 0o777u32, 50u8, "/etc/passwd", b"")
+        let sym_gz = ot_tar_fixture_finish(mut sym_tar)
+        let sym_path = host.path_join(out_dir.clone(), "symlink-entry.tar.gz")
+        ot_write_bytes(sym_path.clone(), sym_gz.view_of(), 0o600u32)
+        let sym_sha = ot_hash_file(sym_path.clone())
+        let bad_res = op_restore(root, target_hb.clone(), sym_path, sym_sha, systemctl, false)
+        assert bad_res.exit_code == 1u8
+        assert std.text.contains(bad_res.stderr.clone(), "link")
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "data/legacy.txt"))? == "legacy-ok"
+    }
+}
+
+test "backup and restore roundtrip over 10000 entries" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-10k")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = host.path_join(base.clone(), "hb")
+        ot_mkdir(host.path_join(hb.clone(), "settings"))
+        let data_dir = host.path_join(hb.clone(), "data")
+        ot_mkdir(data_dir.clone())
+
+        // Create 10,050 tiny files across 101 buckets (100 files per bucket except last 50).
+        let total_files = 10_050u64
+        let created = 0u64
+        while created < total_files {
+            let bucket = created / 100u64
+            let bdir = host.path_join(data_dir.clone(), "b${bucket}")
+            if created % 100u64 == 0u64 {
+                std.sys.Fs.create_dir(bdir.clone())?
+            }
+            let fpath = host.path_join(bdir, "f${created}")
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fpath), .ReadWriteCreateNew, 0o644u32)?
+            std.sys.Fs.close_quiet(move fd)
+            created = created + 1u64
+        }
+
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "many.tar.gz")
+        let made = op_backup(hb, archive.clone(), false)
+        if made.exit_code != 0u8 {
+            std.test.fail_msg("10k backup failed: ${made.stderr}")
+        }
+        let sha = ot_hash_file_stream(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let restored = op_restore(root, target_hb.clone(), archive, sha, systemctl, false)
+        if restored.exit_code != 0u8 {
+            std.test.fail_msg("10k restore failed: ${restored.stderr}")
+        }
+        assert std.sys.Fs.exists(host.path_join(target_hb.clone(), "data/b0/f0"))?
+        assert std.sys.Fs.exists(host.path_join(target_hb.clone(), "data/b100/f10049"))?
+    }
+}
+
+test "backup and restore stream a file larger than 64 MiB with bounded memory" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-big")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = host.path_join(base.clone(), "hb")
+        ot_mkdir(host.path_join(hb.clone(), "settings"))
+        let big_dir = host.path_join(hb.clone(), "data/big")
+        ot_mkdir(big_dir.clone())
+        let big_path = host.path_join(big_dir, "blob.bin")
+
+        // Write 65 MiB (> 64 MiB default TarReader entry cap) in 64 KiB streaming chunks.
+        let chunk_size = 65_536u64
+        let total_size = 65u64 * 1024u64 * 1024u64
+        let chunk = std.bytes.Bytes.zeroed(chunk_size)
+        let cb: [u8] = chunk.slice_mut(0u64, chunk_size)
+        let k = 0u64
+        while k < chunk_size {
+            cb[k] = ((k % 251u64)).to_u8()
+            k = k + 1u64
+        }
+        let wfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(big_path.clone()), .ReadWriteCreateNew, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move wfd)
+        let wrote = 0u64
+        while wrote < total_size {
+            let _ = std.sys.Fs.write_at(wfd, wrote, chunk.view_of())?
+            wrote = wrote + chunk_size
+        }
+        let orig_sha = ot_hash_file_stream(big_path)
+
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "big.tar.gz")
+
+        let rss_before_backup = ot_sample_vm_rss_kb()
+        let made = op_backup(hb, archive.clone(), false)
+        let rss_after_backup = ot_sample_vm_rss_kb()
+        if made.exit_code != 0u8 {
+            std.test.fail_msg("big backup failed: ${made.stderr}")
+        }
+        if rss_before_backup > 0u64 && rss_after_backup > rss_before_backup {
+            // Streaming backup must stay well below holding the 65 MiB payload in memory.
+            assert (rss_after_backup - rss_before_backup) < 48u64 * 1024u64
+        }
+        let archive_sha = ot_hash_file_stream(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let rss_before_restore = ot_sample_vm_rss_kb()
+        let restored = op_restore(root, target_hb.clone(), archive, archive_sha, systemctl, false)
+        let rss_after_restore = ot_sample_vm_rss_kb()
+        if restored.exit_code != 0u8 {
+            std.test.fail_msg("big restore failed: ${restored.stderr}")
+        }
+        if rss_before_restore > 0u64 && rss_after_restore > rss_before_restore {
+            assert (rss_after_restore - rss_before_restore) < 48u64 * 1024u64
+        }
+
+        let restored_path = host.path_join(target_hb, "data/big/blob.bin")
+        let restored_st = std.sys.Fs.lstat(restored_path.clone())?
+        assert restored_st.len == total_size
+        assert ot_hash_file_stream(restored_path) == orig_sha
+    }
+}
+
 // ---------------------------------------------------------------------------
 // uninstall
 // ---------------------------------------------------------------------------

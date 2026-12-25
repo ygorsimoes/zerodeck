@@ -417,3 +417,61 @@ test "tar counts PAX and GNU metadata blocks separately from headers and content
         assert c.end_blocks == 2u64
     }
 }
+
+test "tar open refuses symlinks, from_fd survives path swap, and allow_writable_modes is opt-in" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-nofollow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let out_a: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        append_entry(mut out_a, "payload.txt", 48u8, 0o664u32, std.bytes.of_str("from-a"))
+        let path_a = write_archive(td, "a.tar", finish_bytes(move out_a))?
+
+        let out_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        append_entry(mut out_b, "payload.txt", 48u8, 0o644u32, std.bytes.of_str("from-b"))
+        let path_b = write_archive(td, "b.tar", finish_bytes(move out_b))?
+
+        // Symlink to a valid archive must be refused by TarReader.open.
+        let link_path = std.path.join(std.r#test.TempDir.path(td), "link.tar")
+        std.sys.Fs.symlink(path_a.clone(), link_path.clone())?
+        let refused_link: bool = try {
+            let r = TarReader.open(link_path)?
+            defer TarReader.close(move r)
+            false
+        } catch {
+            _ => true,
+        }
+        assert refused_link
+
+        // Default limits still reject 0664.
+        let rejected_mode: bool = try {
+            let r = TarReader.open(path_a.clone())?
+            defer TarReader.close(move r)
+            let _ = r.next_entry()?
+            false
+        } catch {
+            TarError.InsecureMode { .. } => true,
+            _ => false,
+        }
+        assert rejected_mode
+
+        // from_fd bound to an open descriptor ignores later path replacement and honors opt-in mode.
+        let fd: std.os.Fd = std.sys.Fs.open(path_a.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let swap_res: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.rename(path_b, path_a.clone())?)
+        } catch {
+            err => .Err(err),
+        }
+        if swap_res is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+        let limits = TarLimits { allow_writable_modes: true, ..TarLimits.default() }
+        let r_fd = TarReader.from_fd(move fd, limits)?
+        defer TarReader.close(move r_fd)
+        let .Some(entry) = r_fd.next_entry()? else { assert false; return }
+        assert entry.path == "payload.txt"
+        assert entry.mode == 0o664u32
+        assert read_data(mut r_fd, 64u64)? == std.bytes.of_str("from-a")
+        assert r_fd.next_entry()?.is_none()
+    }
+}

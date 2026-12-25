@@ -309,3 +309,61 @@ test "parse_ws_inbound rejects missing, non-u64, and duplicate ids via contracts
     // Negative fixture: duplicate key inside FULL_SYNC call payload.
     assert parse_ws_inbound("{\"type\":4,\"messages\":[{\"id\":1,\"id\":2,\"route\":\"utilities/ping\"}]}") is .Invalid { .. }
 }
+
+test "probe_python_host runs real import and distinguishes missing, broken, corrupt, and timed-out hosts" {
+    provide { processes.SpawnHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-py-probe")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let py_bin = if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
+            "/usr/bin/python3"
+        } else {
+            "/bin/python3"
+        }
+
+        // Missing binary.
+        assert probe_python_host_detail("${base}/no-such-python", base) is .MissingBinary
+
+        // Missing package.
+        assert probe_python_host_detail(py_bin, "${base}/empty") is .MissingPackage
+
+        // Valid package succeeds real import.
+        let good_dir = "${base}/good"
+        std.sys.Fs.make_dir_all("${good_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${good_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("READY = True\n"))?
+        assert probe_python_host_detail(py_bin, good_dir) is .Ready
+        assert probe_python_host(py_bin, good_dir)
+
+        // Corrupt package (__init__.py exists but fails to import).
+        let bad_dir = "${base}/bad"
+        std.sys.Fs.make_dir_all("${bad_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${bad_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("raise RuntimeError('corrupt host')\n"))?
+        let bad_probe = probe_python_host_detail(py_bin, bad_dir)
+        assert bad_probe is .ImportFailed { .. }
+        assert !probe_python_host(py_bin, bad_dir)
+        assert std.text.contains(bad_probe.describe(), "corrupt host")
+
+        // Syntax error inside package also fails.
+        let syn_dir = "${base}/syntax"
+        std.sys.Fs.make_dir_all("${syn_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${syn_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("def broken(:\n"))?
+        assert probe_python_host_detail(py_bin, syn_dir) is .ImportFailed { .. }
+
+        // Broken non-executable binary fails with SpawnFailed.
+        let fake_bin = "${base}/not-exec"
+        std.sys.Fs.write(fake_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let fake_fd = std.sys.Fs.open(fake_bin, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fake_fd)
+        std.sys.set_file_mode(fake_fd, 0o644u32)?
+        assert probe_python_host_detail(fake_bin, good_dir) is .SpawnFailed { .. }
+
+        // Hanging interpreter times out cleanly.
+        let hang_bin = "${base}/hang-py"
+        std.sys.Fs.write(hang_bin, std.bytes.of_str("#!/bin/sh\nsleep 30\n"))?
+        let hang_fd = std.sys.Fs.open(hang_bin, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move hang_fd)
+        std.sys.set_file_mode(hang_fd, 0o755u32)?
+        assert probe_python_host_with_timeout(hang_bin, good_dir, 200u64) is .TimedOut
+    }
+}

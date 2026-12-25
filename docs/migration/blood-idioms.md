@@ -189,5 +189,5 @@ The following rules are now enforced in code and scripts, not only described:
   cycle-detected. Output is written with atomic `write_durable` and orphan `.ts` files are removed;
   the 44 golden TypeScript files remain byte-for-byte identical.
 - **Current workspace state.** 7 apps, 35 packages under `packages/`, 1 tool (`tools/dto-gen`), 43
-  `package.blood` manifests, 78 `*_tests.blood` files and 683 native tests passing, with
+  `package.blood` manifests, 90 `*_tests.blood` files and 750 native tests passing, with
   `check-graph: ok (43 pacotes)` and `check-version: ok (0.1.7)`.

@@ -1,11 +1,12 @@
 # ZeroDeck Blood — Repository Layout Map (PR #127)
 
 - **Date:** 2026-12-25
-- **Branch / HEAD:** `refactor/zerodeck-blood` (PR #127, post-chip-review)
+- **Branch / HEAD:** `refactor/zerodeck-blood` (PR #127, wave 3 close-out)
 - **Workspace size:** **43** Blood manifests — `7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`.
-- **Source size:** **345** `.blood` files / **111,213** lines under `packages/` + `apps/` (**352** / **112,668** incl. `tools/dto-gen`).
-- **Tests:** **78** `*_tests.blood` files; **683** native tests passing
-  (`picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0`).
+- **Source size:** **373** `.blood` files / **135,719** lines under `packages/` + `apps/` (**380** / **137,174** incl. `tools/dto-gen`).
+- **Tests:** **90** `*_tests.blood` files; **750** native tests passing with
+  `BLOOD_TEST_TIMEOUT_MS=60000`
+  (`picked=750 executed=750 passed=750 failed=0 skipped=0 refused=0`).
 - **Verified status:** `blood check` (`ok: check`), `check-graph.sh` (`ok (43 pacotes)`),
   `check-version.sh` (`ok (0.1.7)`), `check-license.sh`
   (`ok (5 dependencias travadas, licencas e origens verificadas)`).
@@ -74,11 +75,11 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | Path | Package / entry | Purpose | Caps | Tests |
 | --- | --- | --- | --- | ---: |
 | `apps/cli` | `cli` / `zerodeck_cli.main` | Public `zerodeck` CLI: parser, completions, delegation and rendering | `[.Stdio, .Env, .Fs, .Process]` | 44 |
-| `apps/controller` | `controller` / `controller.main` | `zerodeckctl`: state, status, doctor, admin, network and split `operations_*` modules | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 53 |
-| `apps/daemon` | `daemon` / `daemon.main` | `zerodeckd`: HTTP/WS gateway, replay dispatch, supervised Python workers, plugin/admin/CEF wiring | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 38 |
-| `apps/installer` | `installer` / `installer.main` | `zerodeck-install`: verified local-archive host transaction installer | `[.Stdio, .Env, .Fs, .Process, .Clock, .Random]` | 10 |
+| `apps/controller` | `controller` / `controller.main` | `zerodeckctl`: state, status, doctor, admin, network and split `operations_*` modules (including `bootstrap`/`unquarantine`/`adopt-plugin`) | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 56 |
+| `apps/daemon` | `daemon` / `daemon.main` | `zerodeckd`: HTTP/WS gateway, replay dispatch, supervised Python/native workers, plugin events, transactional installs, admin/CEF wiring | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 68 |
+| `apps/installer` | `installer` / `installer.main` | `zerodeck-install`: verified local-archive host transaction and online channel/exact/preview installer | `[.Stdio, .Env, .Fs, .Process, .Clock, .Random]` | 21 |
 | `apps/recover` | `recover` / `recover.main` | Independent `zerodeck-recover` binary (depends only on `recover_reader`) | `[.Fs, .Stdio, .Env, .Process]` | 20 |
-| `apps/release` | `release` / `release.main` | Release tooling: version, archive, doctor, signing, publish, attestation | `[.Stdio, .Fs, .Process, .Env, ...]` | 34 |
+| `apps/release` | `release` / `release.main` | Release tooling: version, archive, doctor, signing, publish, attestation, packaging, plan/cut, channels, previews and qualification | `[.Stdio, .Fs, .Process, .Env, ...]` | 52 |
 | `apps/signer` | `signer` / `signer.main` | Offline `zerodeck-sign` Ed25519 signer backed by `trust_crypto` | `[.Stdio, .Fs, .Random]` | 4 |
 
 ### Packages — `packages/contracts`
@@ -126,7 +127,7 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | --- | --- | --- | --- | ---: |
 | `packages/runtime/cef_cdp` | `cef_cdp` | Loopback DevTools HTTP + RFC 6455 WebSocket CDP transport | `[.Net, .Clock]` | 9 |
 | `packages/runtime/gateway_fetch` | `gateway_fetch` | Streaming `/fetch` CORS proxy over `pkg/http`, `network_policy` and `FetchTls` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | 6 |
-| `packages/runtime/gateway_http` | `gateway_http` | HTTP/1.1 router, auth/host guard and WebSocket loop over `pkg/http` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | 25 |
+| `packages/runtime/gateway_http` | `gateway_http` | HTTP/1.1 router, auth/host guard and WebSocket loop over `pkg/http` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | 30 |
 | `packages/runtime/http_policy` | `http_policy` | Pure HTTP policy helpers (exercised via gateway suites) | `[]` | 0 |
 | `packages/runtime/inventory` | `inventory` | Pure filepicker, settings, plugin inventory and debug watch rules | `[]` | 5 |
 | `packages/runtime/plugins` | `plugins` | Pure plugin install journal, lifecycle/snapshot rules and privilege policy | `[]` | 20 |
@@ -166,14 +167,16 @@ Former Rust crates (`crates/*`), Cargo manifests, `rust-toolchain.toml`, `rustfm
 `deny.toml`, and Rust `fuzz/*.rs` targets were removed in block 15 — see
 [`rust-removal.md`](rust-removal.md).
 
-## Open TODOs in Blood code (snapshot post-chip-review)
+## Open TODOs in Blood code (snapshot post-wave-3)
 
 | File:line | Marker | Note |
 | --- | --- | --- |
 | `packages/lifecycle/activation/package.blood:6` | `TODO(verify)` | `pkg/verify` not cached in the pinned offline dev image |
 | `packages/lifecycle/activation/activation_tests.blood:6` | `TODO(verify)` | Same offline cache gap |
 | `packages/lifecycle/admin/window_tests.blood:5` | `TODO(verify)` | Same offline cache gap |
-| `apps/release/archive.blood:12` | `TODO(13b/13c)` | Docker extraction / `node --check` follow-up |
+
+The former `apps/release/archive.blood` `TODO(13b/13c)` was closed by D1 Docker packaging and
+`docs-links`; no release workflow gate remains disabled.
 
 ## C shims (exact list of 5)
 

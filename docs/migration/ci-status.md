@@ -1,14 +1,14 @@
 # Blood Migration CI Status
 
 - **Date:** 2026-12-25
-- **Branch:** `refactor/zerodeck-blood` (PR #127, post-chip-review)
+- **Branch:** `refactor/zerodeck-blood` (PR #127, wave 3 close-out @ `2c7e734`)
 - **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
-- **Tests:** **742** native tests (`executed=742 passed=742 failed=0 skipped=0 refused=0`)
+- **Tests:** **750** native tests (`executed=750 passed=750 failed=0 skipped=0 refused=0`, with `BLOOD_TEST_TIMEOUT_MS=60000` as reported for the wave 3 runs)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
   (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
   SHA-256 for its `blood` / `dev` / `blood-builder` stages.
 
-## Pipeline after block 14 (what re-enabled CI runs)
+## Pipeline after wave 3 (what re-enabled CI runs)
 
 ### `.github/workflows/ci.yml`
 
@@ -16,14 +16,15 @@ The required job ids `rust`, `deny`, `python`, `frontend` and `docker` stay stab
 protection: `rust` runs the Blood verification and `deny` runs the package graph, version markers
 and lock license/source policy (`tools/check-graph.sh`, `tools/check-version.sh`,
 `tools/check-license.sh`). The remaining jobs are `python-tests`, `website`, `lifecycle` and
-`privileged`. The release, qualification, channel and preview workflows are active: all
-`if: false` gates were removed after `apps/release` gained `cut`/`plan`/`body`/`package`/
+`privileged`. The release, qualification, channel and preview workflows are active: every
+workflow gate is enabled after `apps/release` gained `cut`/`plan`/`body`/`package`/
 `assets`/`manifest`/`publish`/`promote-image-aliases` (D1) and `provenance`/`qualify`/
 `verify-predicate`/`verify-channel`/`sign-channel`/`update-channels`/`preview-*` plus the Blood
 packaged lifecycle harness (D2). The online `install.sh` channel/preview installer is active (D3):
 it uses the runtime DNS resolver and pinned HTTPS transport, verifies signed channel/exact-release
 metadata, streams bounded SHA-256-checked downloads through `copy_verified`, and records monotonic
-trust state.
+trust state. Its shell entry-point contract is exercised by
+`deploy/update/tests/install-local-e2e.sh` in `_release-scripts` (`5d690d0`).
 
 The `rust` job:
 
@@ -99,31 +100,31 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 | OpenSSL | `libssl-dev` (build/dev stages), `libssl3` (`runtime` stage) — backs `packages/platform/tls_native/tls_native.c` |
 | git | installed in `tools/blood/Dockerfile` (for `blood pkg fetch`) |
 
-## Final verification (post-chip-review, `zerodeck-blood-dev:0.0.22-verify`)
+## Final verification (wave 3 close-out, `zerodeck-blood-dev:0.0.22-verify`)
 
 | Check | Result | Output |
 | --- | --- | --- |
 | `blood --version` | pass | `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` |
 | `blood check` | pass | `ok: check` |
-| `BLOOD_OFFLINE=1 blood test --engine native` | pass | `ok listed=0 picked=742 executed=742 passed=742 failed=0 skipped=0 refused=0` |
-| `BLOOD_OFFLINE=1 blood test --engine vm` | pass | `listed=0 picked=742 executed=372 passed=372 failed=0 skipped=0 refused=370` (host-effect refusals expected) |
+| `BLOOD_OFFLINE=1 BLOOD_TEST_TIMEOUT_MS=60000 blood test --engine native` | pass | `ok listed=0 picked=750 executed=750 passed=750 failed=0 skipped=0 refused=0` |
+| `BLOOD_OFFLINE=1 BLOOD_TEST_TIMEOUT_MS=60000 blood test --engine vm` | pass | `ok listed=0 picked=750 executed=372 passed=372 failed=0 skipped=0 refused=378` (host-effect refusals expected) |
 | `./tools/check-graph.sh` | pass | `check-graph: ok (43 pacotes)` |
 | `./tools/check-version.sh` | pass | `check-version: ok (0.1.7)` |
 | `./tools/check-license.sh` | pass | `check-license: ok (5 dependencias travadas, licencas e origens verificadas)` |
 | `python3 tools/test-check-graph.py` | pass | `test-check-graph: ok (6/6)` |
 | `blood build dto_gen.main` + byte comparison | pass | `golden=44 generated=44` — `dto-parity: ok (44/44 identical)` |
 
-## Package and test inventory (742 tests / 43 packages)
+## Package and test inventory (750 tests / 43 packages)
 
 Static count of `test "..."` declarations across all 43 workspace packages (matches the native
-workspace run total of **742**):
+workspace run total of **750**):
 
 | Package | Tests | Notes |
 | --- | ---: | --- |
 | `apps/cli` (`zerodeck_cli`) | 44 | CLI parser, completions, command execution |
 | `apps/controller` | 56 | `zerodeckctl` state, status, doctor, admin, network & split `operations_*` |
 | `apps/daemon` | 68 | `zerodeckd` unit + wiring + vertical-slice loopback HTTP/WS/worker tests |
-| `apps/installer` | 13 | Host transaction CLI parser/plan/install/host (local archive mode, `statvfs`, packaged lifecycle harness) |
+| `apps/installer` | 21 | Host transaction CLI parser/plan/install/host (local archive mode, `statvfs`, packaged lifecycle harness) + online channel/exact/preview installer |
 | `apps/recover` | 20 | Independent recovery binary, reader integration, strict `.modes` & `normalized_abs` |
 | `apps/release` | 52 | Version/archive/parity/doctor/release/signing/attestation, channels, previews and qualification tests |
 | `apps/signer` | 4 | Offline Ed25519 signer (`zerodeck-sign`) backed by `trust_crypto` |
@@ -163,7 +164,7 @@ workspace run total of **742**):
 | `packages/runtime/ws_session` | 20 | RFC 6455 codec/state machine/seeded fuzz |
 | `packages/terminal` | 21 | Pure dashboard state machine, input parser, renderer & theme |
 | `tools/dto-gen` | 11 | Golden 44-file parity, determinism, property tests |
-| **Total** | **742** | `picked=742 executed=742 passed=742 failed=0 skipped=0 refused=0` |
+| **Total** | **750** | `picked=750 executed=750 passed=750 failed=0 skipped=0 refused=0` |
 
 ## Build Entry Points
 
@@ -179,27 +180,34 @@ workspace run total of **742**):
 
 ## Known Issues & Open Gaps
 
-- **Release workflows:** no `if: false` gates remain. `release.yml:cut`,
+- **Release workflows:** every workflow gate is enabled after D1–D3. `release.yml:cut`,
   `release-pipeline.yml:prepare/build/qualify/publish/channels/aliases/verify`,
   `qualify-release.yml:qualify`, `channels.yml:sign` and `preview.yml:publish` are wired to
   `apps/release`. The `ci.yml` `docker` job still does not upload a `ci-package` artifact or call
   `just test-qualification`; packaged qualification consumes the candidate archives in
   `qualify-release.yml` via the Blood harness (`apps/installer/qualification_tests.blood`) and
-  writes `dist/lifecycle-result.json`.
-- **`justfile` placeholders:** `_test-qualification` now runs the Blood packaged lifecycle
-  harness instead of exiting 1, and `_docs-links` is wired to `release docs-links`.
+  writes `dist/lifecycle-result.json`. The `justfile` recipes `_test-qualification` and
+  `_docs-links` are wired, and `_release-scripts` runs `deploy/update/tests/install-local-e2e.sh`.
 - **Online `install.sh` mode:** active through `deploy/update/install.sh` and
   `apps/installer/online.blood`. Channel, exact-version and preview selection verify signed
   metadata against the trusted root, enforce monotonic sequences/expiry/revocations, resolve hosts
   through `dns_native`/`SystemResolver`, stream bounded SHA-256-checked downloads and hand them to
-  the `copy_verified` host transaction. Local signed archive installs remain supported.
-- **Residual `TODO(tls_native)` references (see [`final-report.md`](final-report.md)):**
-  `apps/controller/network.blood:6,211,223` still rejects `.Https`, asserted by
-  `apps/controller/network_tests.blood:689,696`; stale comments/error strings also remain in
-  `apps/release/http_api.blood:6,190` and `packages/runtime/gateway_fetch/fetch_client.blood:68,88`.
+  the `copy_verified` host transaction. Local signed archive installs remain supported. Wave 3
+  covers it with `apps/installer/online_tests.blood` (loopback + injected DNS) and
+  `install-local-e2e.sh` (shell flag forwarding); no real network/GitHub/production key run is
+  part of local verification.
+- **Wave 3 review closure:** per-finding verdicts, fix commits and exact regression tests are in
+  [`notes/wave3-review-response.md`](../../notes/wave3-review-response.md) (20 findings confirmed
+  and fixed, `/fetch` 1 MiB claim refuted). The five validation reports are under `notes/`.
+- **`TODO(tls_native)` blockers closed:** `apps/controller/network.blood`, the release HTTP client
+  and `gateway_fetch` use `tls_native`/`SystemResolver`; `apps/controller/network_tests.blood`
+  asserts HTTPS no longer reports a `TODO(tls_native)` stub message.
 - **Other Blood TODOs:** `TODO(verify)` in `packages/lifecycle/admin/window_tests.blood:5`,
   `packages/lifecycle/activation/package.blood:6` and `activation_tests.blood:6` (`pkg/verify` not
   cached in the offline image).
 - **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
   CI caches/restores it and `blood pkg fetch` populates it (requires `git`).
-- **No Steam Deck / Game Mode hardware run** has been performed yet.
+- **Not exercised in wave 3 (see [`final-report.md`](final-report.md) §4):** no physical Steam
+  Deck / Gaming Mode / real Steam client run, no new RSS/CPU/latency measurement on Deck, no
+  automated Rust×Blood differential suite (Rust tree removed in block 15), and no architectural
+  split of `apps/daemon`.

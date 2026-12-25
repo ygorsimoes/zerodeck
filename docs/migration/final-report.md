@@ -2,23 +2,29 @@
 
 - **Date:** 2026-12-25
 - **PR / branch:** PR #127 (`refactor/zerodeck-blood`, single-PR migration per [ADR 0023](../architecture/adr/0023-blood-migration-in-one-pull-request.md))
-- **Verified commit:** `72c5235` (updated after deep-review fixes and chip review at `f5d2039`+)
+- **Verified commit:** `2c7e734` (wave 3 fixes S/W/L/R/G/D1–D3 merged over `45aee7e`; post-wave-3 documentation closure)
 - **Version:** `0.1.7` (`VERSION`, enforced by `tools/check-version.sh`)
 - **Toolchain / image:** Blood `0.0.22` (`zerodeck-blood-dev:0.0.22` / `zerodeck-blood-dev:0.0.22-verify`, Clang/lld 18, `libsodium-dev`, `libssl-dev`)
 
 This report closes out the Rust → Blood `0.0.22` migration documentation and reflects the
 post-review state of PR #127 (including `dns_native`, daemon plugin/admin/CEF wiring, rooted
-trust-path validation, and chip review fixes recorded in `notes/chip-review-2026-12-25.md`).
+trust-path validation, chip review fixes recorded in [`notes/chip-review-2026-12-25.md`](../../notes/chip-review-2026-12-25.md),
+and the wave 3 response to the external review on `45aee7e` recorded in
+[`notes/wave3-review-response.md`](../../notes/wave3-review-response.md) with its five
+independent validation reports). Wave 3 closed the confirmed blockers (root plugin preflight,
+installer/plugin archive TOCTOU, distribution pipeline activation and online installer) and the
+confirmed plugin worker, lifecycle, gateway/CEF, reactor/shutdown findings; the `/fetch`
+1 MiB HTTP-limit claim was refuted.
 
 ## 1. Before / After Metrics
 
 | Metric | Rust (`main`) | Blood (PR #127) | Notes |
 | --- | ---: | ---: | --- |
-| Source files | 169 `.rs` | 345 `.blood` | `packages/` + `apps/` (`352` incl. `tools/dto-gen`) |
-| Source lines | 97,213 | 111,213 | `packages/` + `apps/` (`112,668` incl. `tools/dto-gen`) |
+| Source files | 169 `.rs` | 373 `.blood` | `packages/` + `apps/` (`380` incl. `tools/dto-gen`) |
+| Source lines | 97,213 | 135,719 | `packages/` + `apps/` (`137,174` incl. `tools/dto-gen`) |
 | Crates / packages | 11 crates + 1 `fuzz` | 35 packages + 7 apps + 1 tool | **43** Blood manifests in `workspace.blood` |
-| Test files | — | 78 `*_tests.blood` | Sibling unit, integration, and seeded fuzz tests |
-| Native test suite | — | **683 / 683 passed** | `failed=0 skipped=0 refused=0` |
+| Test files | — | 90 `*_tests.blood` | Sibling unit, integration, and seeded fuzz tests |
+| Native test suite | — | **750 / 750 passed** | `BLOOD_TEST_TIMEOUT_MS=60000`; `failed=0 skipped=0 refused=0` (`372` VM executed, `378` host-effect refusals) |
 | Generated TS bindings | 44 `.ts` | **44 / 44 identical** | Byte-for-byte `diff -ru` vs `frontend/src/protocol/generated/` |
 | Native C shims | — | 5 `.c` | `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c`, `sodium_ed25519.c` |
 | Rust leftovers | — | 0 | Removed in block 15 (`docs/migration/rust-removal.md`) |
@@ -28,24 +34,28 @@ Exact Rust baseline on `main`: 165 `.rs` files under `crates/` + 4 `.rs` files u
 `zerodeck-platform`, `zerodeck-plugin-host`, `zerodeck-protocol`, `zerodeck-recover`,
 `zerodeck-release`, `zerodeck-server`, `zerodeck-tui`, `zerodeck-updater`, and `zerodeckd`.
 
-Exact Blood counts after chip review: `find packages apps -name '*.blood' | wc -l` → **345**;
-line count → **111,213** (`tools/dto-gen` adds 7 files / 1,455 lines for **352 / 112,668**).
+Exact Blood counts after wave 3: `find packages apps -name '*.blood' | wc -l` → **373**;
+line count → **135,719** (`tools/dto-gen` adds 7 files / 1,455 lines for **380 / 137,174**).
 
-## 2. Verified Command Output (`zerodeck-blood-dev:0.0.22-verify`)
+## 2. Verified Command Output (`zerodeck-blood-dev:0.0.22-verify`, wave 3 close-out)
 
 ```text
 $ docker run --rm --user 0:0 -v "$PWD":/workspace -v /root/.cache/blood:/root/.cache/blood \
     -w /workspace zerodeck-blood-dev:0.0.22-verify sh -lc \
     'export PATH=/opt/blood/bin:$PATH; blood pkg fetch >/dev/null 2>&1; blood --version;
-     blood check && BLOOD_OFFLINE=1 blood test --engine native 2>&1 | tail -2 &&
+     blood check &&
+     BLOOD_OFFLINE=1 BLOOD_TEST_TIMEOUT_MS=60000 blood test --engine native 2>&1 | tail -2 &&
+     BLOOD_OFFLINE=1 BLOOD_TEST_TIMEOUT_MS=60000 blood test --engine vm 2>&1 | tail -2 &&
      ./tools/check-graph.sh && ./tools/check-version.sh && ./tools/check-license.sh'
 
 === blood --version ===
 blood 0.0.22 (#22a8a91f, store vintage #97d9c993)
 === blood check ===
 ok: check
-=== blood test ===
-ok listed=0 picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0
+=== blood test --engine native ===
+ok listed=0 picked=750 executed=750 passed=750 failed=0 skipped=0 refused=0
+=== blood test --engine vm ===
+ok listed=0 picked=750 executed=372 passed=372 failed=0 skipped=0 refused=378
 === check-graph ===
 check-graph: ok (43 pacotes)
 === check-version ===
@@ -64,8 +74,10 @@ dto-parity: ok (44/44 identical)
 
 Static contract grep on living documentation (`README.md`, `CHANGELOG.md`, `docs/README.md`,
 `docs/guides/developer-quickstart.md`, `docs/architecture/adr/README.md`) returned **0 matches**
-for `crates/`, `\bcargo\b`, and `TODO(tls_native)`. `.github/workflows/` also returned **0 matches**
-for `cargo` / `crates/`.
+for `crates/`, `\bcargo\b`, and current `TODO(tls_native)` blockers. `.github/workflows/` also
+returned **0 matches** for `cargo` / `crates/`. The wave 3 verification used
+`BLOOD_TEST_TIMEOUT_MS=60000` so the two `controller.backup` cases do not hit the 30 s ambient
+timeout under load; both pass in the full run.
 
 ## 3. Area-by-Area Summary
 
@@ -80,15 +92,15 @@ for `cargo` / `crates/`.
 | Processes & `sd_notify` | ✅ | `zerodeck-plugin-host` → `packages/platform/processes` (`spawn.c`: pgroup, uid/gid drop, `PDEATHSIG`, inherited fd) + `notify` | `8b2c3ef`, `cd546f1` |
 | Plugins & inventory | ✅ | `zerodeck-core` plugins → `packages/runtime/plugins`, `packages/runtime/inventory` | `a092fbb`, `cd546f1` |
 | Steam CEF & QAM bundle | ✅ | `zerodeck-cef` → `steam`, `steam_bundle` (`BOOTSTRAP_PAGE_JS`), `cef_cdp` (bounded CDP parsing) | `4fc4617`, `eef4648`, `151f910` |
-| Daemon (`zerodeckd`) | ✅ | `zerodeckd` → `apps/daemon` (HTTP/WS gateway, replay dispatch, supervised Python workers, deterministic shutdown) | `12e7b5c`, `9745c46` |
+| Daemon (`zerodeckd`) | ✅ | `zerodeckd` → `apps/daemon` (HTTP/WS gateway, replay dispatch, supervised Python/native workers, plugin events, transactional installs/deadlines/backoff, deterministic shutdown) | `12e7b5c`, `9745c46`, `31711ee`, `f5015ca`, `62ced23`, `f42dd8e`, `bd4861c` |
 | Lifecycle, state & strict validation | ✅ | `zerodeck-updater` decisions/state → `activation`, `admin` (ADR 0024), `backup`, `boot_fs`, `host`, `host_fs`, `journal`, `journal_fs`, `selection`, `staging`, `state`, `trust` | `d02e5d9`, `587f143`, `ecca956`, `6c30b14` |
 | Audited Ed25519 (`trust_crypto`) | ✅ | Replaced pure crypto with `libsodium` (`sodium_ed25519.c`, `verify_strict` semantics); `std.crypto`/`pkg/tls` banned graph-wide | `72c5235`, `packages/lifecycle/trust_crypto/` |
 | Recovery (`zerodeck-recover`) | ✅ | `zerodeck-recover` → `apps/recover` depending only on `packages/lifecycle/recover_reader` | `b9ae00d` |
-| Installer (`zerodeck-install`) | ✅ | `zerodeck-updater` installer → `apps/installer` (local verified transaction and signed online channel/exact/preview flow) | `1811733`, `45e7063`, `ab7253c` |
-| Controller (`zerodeckctl`) | ✅ | `zerodeck-updater` controller → `apps/controller` (split `operations_*.blood`, admin, doctor, status, network) | `d3b032b`, `57a2e20`, `45e7063`, `f242cf1`, `6c30b14` |
+| Installer (`zerodeck-install`) | ✅ | `zerodeck-updater` installer → `apps/installer` (local verified transaction and signed online channel/exact/preview flow) | `1811733`, `45e7063`, `ab7253c`, `143e356`, `143e8fe` |
+| Controller (`zerodeckctl`) | ✅ | `zerodeck-updater` controller → `apps/controller` (split `operations_*.blood`, admin, doctor, status, network, `bootstrap`/`unquarantine`/`adopt-plugin`) | `d3b032b`, `57a2e20`, `45e7063`, `f242cf1`, `6c30b14`, `29a8592` |
 | Public CLI (`zerodeck`) | ✅ | `zerodeck-updater` CLI → `apps/cli` (`zerodeck_cli.main`, completions, delegation, privilege rules) | `8f63233`, `287682d`, `be82c13` |
 | Terminal dashboard | ✅ | `zerodeck-tui` → `packages/terminal` (pure state machine, input decoder, theme, renderer; `caps: []`) | `d16e1f5` |
-| Release & signer tools | ✅ | `zerodeck-release` → `apps/release` + `apps/signer` (offline Ed25519 via `trust_crypto`) | `28b49d5`, `09351f4` |
+| Release & signer tools | ✅ | `zerodeck-release` → `apps/release` + `apps/signer` (offline Ed25519 via `trust_crypto`; D1/D2 packaging, plan/cut, channels, previews, provenance and qualification) | `28b49d5`, `09351f4`, `c3df7d6`, `53e2b63` |
 | Rust removal | ✅ | Removed all 11 crates, `fuzz/*.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `deny.toml` | `7479e76`, `docs/migration/rust-removal.md` |
 | Policy, CI & license guards | ✅ | `check-graph.sh`, `check-version.sh`, `gen-version.sh`, `check-license.sh` + `package-licenses.json` | `be82c13`, `945a513`, `771ee17` |
 
@@ -96,9 +108,10 @@ for `cargo` / `crates/`.
 
 ### (a) Release workflows active; remaining CI artifact gap
 
-All `if: false` gates were removed after D1 (packaging, body, plan/cut, postcondition verify,
-image aliases, docs-links) and D2 (provenance, qualification predicate, signed channels, previews
-and the Blood packaged lifecycle harness):
+Every release, qualification, channel and preview workflow job is active after D1 (packaging,
+body, plan/cut, postcondition verify, image aliases, docs-links), D2 (provenance, qualification
+predicate, signed channels, previews and the Blood packaged lifecycle harness) and D3 (verified
+online channel/exact/preview installation):
 
 - `.github/workflows/preview.yml` — `preview-prepare` / `preview-publish` /
   `preview-revoke` / `sign-preview-index` / `verify-preview-index`
@@ -110,12 +123,13 @@ and the Blood packaged lifecycle harness):
   provenance verify-build`), `qualify`, `publish`, `channels`, `aliases`, `verify`
 - `.github/workflows/channels.yml` — `just update-channels`, `release verify-channel` local and
   `--remote`
-- `justfile` — `_test-qualification` and `_docs-links` are wired
+- `justfile` — `_test-qualification`, `_docs-links` and `install-local-e2e.sh` in
+  `_release-scripts` are wired
 
 The remaining CI gap is the `docker` job in `.github/workflows/ci.yml`: it does not export a
 `ci-package` artifact or run `just test-qualification` on it. Packaged qualification runs in
-`qualify-release.yml` on exact candidate archives instead of every PR. No workflow job is gated by
-`if: false`.
+`qualify-release.yml` on exact candidate archives instead of every PR. No workflow job remains
+gated off.
 
 ### (b) Online `install.sh` mode active (D3)
 
@@ -127,28 +141,48 @@ preview revocations, streams bounded SHA-256-checked downloads through `copy_ver
 writes monotonic `state/trust.json`. Verified **local archive** installs (`--package`,
 `--sha256`, `--generation`, `--generation-sha256`, optional `--manifest`/`--signature`) remain
 supported and are covered by `apps/installer/installer_tests.blood`,
-`apps/installer/online_tests.blood` and `deploy/update/tests/install-local-e2e.sh`.
+`apps/installer/online_tests.blood`, `deploy/update/tests/entrypoints.sh` and
+`deploy/update/tests/install-local-e2e.sh`.
 
 ### (c) Pending findings recorded
 
+- **Wave 3 closure:** the external review response and per-finding evidence (20 confirmed/fixed,
+  1 refuted — the `/fetch` HTTP limit) are in
+  [`notes/wave3-review-response.md`](../../notes/wave3-review-response.md), backed by the five
+  validation reports under `notes/validation-w3-*.md`. Root-plugin preflight, archive TOCTOU,
+  transactional plugin install/rollback, deadlines, crash backoff, native backends, plugin
+  events, CEF/legacy HTTP, `remote_binary`, stdout/stderr logging,
+  `zerodeckctl bootstrap`/`unquarantine`/`adopt-plugin`, the release pipeline (D1–D3) and the
+  online installer now have the regression tests named there.
 - **Resolved since `72c5235`:** `TODO(tls_native)` blockers in `apps/controller/network.blood`,
   `apps/release/http_api.blood`, and `packages/runtime/gateway_fetch/fetch_client.blood` are
   closed; `packages/platform/dns_native` provides `SystemResolver` (`getaddrinfo`) across
   controller, release, daemon `/fetch`, and daemon plugin install; daemon plugin manager, admin
   and CEF runtimes are wired into `apps/daemon`; `apps/recover` uses strict `std.Map` mode
   manifest parsing and tightened `normalized_abs`; `apps/daemon` uses `FsGatewayAssetsCached`.
+  D1 also implemented Docker image packaging and `docs-links`.
 - **`TODO(verify)` (offline cache gap):** `pkg/verify` is locked in `package.lock` but not baked into
   the offline dev image (`packages/lifecycle/admin/window_tests.blood:5`,
   `packages/lifecycle/activation/package.blood:6`, `activation_tests.blood:6`).
-- **`apps/release/archive.blood:12` (`TODO(13b/13c)`):** Docker image extraction / `node --check` follow-up.
-- **Hardware validation:** no physical Steam Deck / Gaming Mode run has been executed yet.
-- **Performance follow-ups:** remaining non-blocking optimization items are tracked in
-  [`perf-review.md`](perf-review.md); release-profile budgets on Deck hardware are not yet measured.
+- **Out of scope in wave 3 (recorded, not claimed):**
+  - **Rust×Blood differential tests:** the validation compared against `origin/main` snapshots
+    and reproduced each symptom, but there is no automated Rust×Blood side-by-side suite; the
+    Rust crates/toolchain were removed in block 15.
+  - **RSS/CPU/latency measurements:** no new Blood runtime benchmark or Deck measurement was run;
+    the README performance numbers are the pre-migration macOS arm64 baseline and follow-ups
+    remain in [`perf-review.md`](perf-review.md).
+  - **Physical Steam Deck / Gaming Mode / Steam client:** no physical device run was performed;
+    native QAM/ESM remain pending physical verification in the
+    [compatibility matrix](../architecture/compatibility-matrix.md).
+  - **`apps/daemon` architectural split:** the suggested refactor into smaller modules/packages
+    was not performed; wave 3 kept fixes localized in the existing files to avoid mixing a
+    structural refactor with the review corrections.
 - **Unchanged non-Blood layers:** `hosts/python` (`dependencies = []`) and `frontend` (`SP_REACT`
   globals) remain outside the Blood language port; Python/frontend suites are run by CI.
 - **Compatibility wrapper:** `tools/check_licenses.sh` remains as a shim forwarding to
   `tools/check-license.sh` (per the ADR 0023 name).
-- **Chip review report:** see [`notes/chip-review-2026-12-25.md`](../../notes/chip-review-2026-12-25.md).
+- **Reports:** see [`notes/chip-review-2026-12-25.md`](../../notes/chip-review-2026-12-25.md) and
+  [`notes/wave3-review-response.md`](../../notes/wave3-review-response.md).
 
 ## 5. Run and Validate in One Page
 

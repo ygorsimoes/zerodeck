@@ -225,7 +225,7 @@ priv fn poll_workers(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let n = workers.len_linear()
     for i in 0u64..n {
         let was_dead = workers.items[i].dead
@@ -248,11 +248,101 @@ priv fn poll_workers(
             }
         }
     }
+    let admin_outs = step_admin_jobs(mut coord, now_ns)
+    for item in admin_outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
 }
 
-priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net } {
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    stop_all_workers_within(move workers, 2000u64)
+}
+
+/// Stops every worker in parallel under one shared SIGTERM budget, escalating remaining process
+/// groups to SIGKILL once the shared deadline passes.
+priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    let pids = Vec.new<i32>()
+    let done = Vec.new<bool>()
     for w in move workers {
-        let _ = w.stop()
+        let PluginWorker {
+            info: _,
+            pid,
+            generation: _,
+            state: _,
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: _,
+            tx_buf: _,
+            scratch: _,
+            tx_off: _,
+            dead: _,
+        } = move w
+        std.sys.Net.close_quiet(move sock)
+        std.sys.Net.close_quiet(move out_fd)
+        std.sys.Net.close_quiet(move err_fd)
+        if pid > 0i32 {
+            let _ = processes.signal_group(pid, 15i32)
+            pids.push(pid)
+            done.push(false)
+        }
+    }
+    let n = pids.len()
+    if n == 0u64 {
+        return
+    }
+    let start = std.sys.Clock.now()
+    let budget_ns = budget_ms * 1_000_000u64
+    let deadline = if start > u64.MAX - budget_ns { u64.MAX } else { start + budget_ns }
+    let remaining = n
+    while remaining > 0u64 && std.sys.Clock.now() < deadline {
+        for i in 0u64..n {
+            if !done[i] {
+                match (try processes.wait_try(pids[i])) {
+                    .Ok(.Some(_)) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                }
+            }
+        }
+        if remaining > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    if remaining > 0u64 {
+        for i in 0u64..n {
+            if !done[i] {
+                let _ = processes.signal_group(pids[i], 9i32)
+            }
+        }
+        let kill_start = std.sys.Clock.now()
+        let kill_deadline = if kill_start > u64.MAX - 1_000_000_000u64 { u64.MAX } else { kill_start + 1_000_000_000u64 }
+        while remaining > 0u64 && std.sys.Clock.now() < kill_deadline {
+            for i in 0u64..n {
+                if !done[i] {
+                    match (try processes.wait_try(pids[i])) {
+                        .Ok(.Some(_)) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                    }
+                }
+            }
+            if remaining > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
     }
 }
 
@@ -614,6 +704,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let notified_stopping = false
+    let ws_closing = false
     let shutdown_deadline_ns: u64 = 0u64
 
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir) } {
@@ -662,14 +753,20 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             reconcile_plugin_workers(mut coord, mut workers, eff_cfg.clone())
             persist_settings_if_dirty(mut coord, cfg.settings_dir)
 
-            // Exit promptly once draining finishes or the 12 s budget elapses.
+            // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
+            // have flushed; the 12 s budget bounds the whole shutdown.
             if notified_stopping {
-                if !keep_http || now_ns >= shutdown_deadline_ns {
+                if now_ns >= shutdown_deadline_ns {
                     break
                 }
-                // If no HTTP connections remain and no WS replies are in flight, finish right away.
                 if server.is_drained() && coord.pending.len() == 0u64 {
-                    break
+                    if !ws_closing {
+                        let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
+                        ws_closing = true
+                    }
+                    if ws_loop.active_count() == 0u64 {
+                        break
+                    }
                 }
             } else if !keep_http {
                 break
@@ -681,7 +778,19 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     server.close()
     plugin_cache.release()
     queue.release()
-    stop_all_workers(move workers)
+    let stop_budget_ms: u64 = if notified_stopping && shutdown_deadline_ns != 0u64 {
+        let now_end = std.sys.Clock.now()
+        let rem_ns = if shutdown_deadline_ns > now_end { shutdown_deadline_ns - now_end } else { 0u64 }
+        let rem_ms = rem_ns / 1_000_000u64
+        if rem_ms < 2000u64 { rem_ms } else { 2000u64 }
+    } else {
+        2000u64
+    }
+    if stop_budget_ms == 0u64 {
+        stop_all_workers_within(move workers, 200u64)
+    } else {
+        stop_all_workers_within(move workers, stop_budget_ms)
+    }
     std.sys.Stdio.eprintln("zerodeckd stopped")
     0i32
 }

@@ -754,26 +754,685 @@ fn plan_to_raw_value(raw: str) -> std.json.Value {
     }
 }
 
-fn admin_run_controller(coord: CallCoordinator, args: Vec<str>) -> Result<std.sys.Output, (str, str)> needs { std.sys.Process } {
-    if coord.controller_path.len() == 0u64 {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    let argv = Vec.with_capacity<str>(args.len() + 3u64)
-    argv.push(coord.controller_path.clone())
-    for i in 0u64..args.len() {
-        argv.push(args[i].clone())
+pub const ADMIN_PLUGIN_NAME: str = "__admin__";
+pub const ADMIN_KIND_CHECK: u8 = 0u8;
+pub const ADMIN_KIND_PLAN: u8 = 1u8;
+pub const ADMIN_KIND_APPLY: u8 = 2u8;
+pub const ADMIN_KIND_CANCEL: u8 = 3u8;
+priv const ADMIN_COMMAND_DEADLINE_NS: u64 = 10_000_000_000u64;
+priv const ADMIN_APPLY_WAIT_NS: u64 = 1_000_000_000u64;
+priv const ADMIN_SHELL_SCRIPT: str = "out=\"$$1\"; err=\"$$2\"; st=\"$$3\"; shift 3\n( \"$$@\" >\"$$out\" 2>\"$$err\"; printf '%s' \"$$?\" >\"$$st\" ) &\nexit 0\n";
+
+/// One asynchronous controller/systemctl invocation driven by `step_admin_jobs`.
+pub struct AdminJob {
+    pub ipc_id: str,
+    pub kind: u8,
+    pub stage: u8,
+    pub plan_id: str,
+    pub out_path: str,
+    pub err_path: str,
+    pub status_path: str,
+    pub deadline_ns: u64,
+}
+
+priv fn admin_sat_add(a: u64, b: u64) -> u64 {
+    if b >= u64.MAX || a > u64.MAX - b { u64.MAX } else { a + b }
+}
+
+priv fn admin_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())?; () } catch { _ => () }
+}
+
+priv fn admin_job_paths(root: str, ipc_id: str, stage: u8) -> (str, str, str) {
+    let base = admin_root_path(root, "state")
+    (
+        "${base}/.${ipc_id}-${stage}.out",
+        "${base}/.${ipc_id}-${stage}.err",
+        "${base}/.${ipc_id}-${stage}.status",
+    )
+}
+
+priv fn admin_cleanup_paths(out_path: str, err_path: str, status_path: str) needs { std.sys.Fs } {
+    admin_remove_quiet(out_path)
+    admin_remove_quiet(err_path)
+    admin_remove_quiet(status_path)
+}
+
+priv fn admin_controller_program_args(coord: CallCoordinator, args: Vec<str>) -> (str, Vec<str>) {
+    let argv = Vec.with_capacity<str>(args.len() + 2u64)
+    for a in args {
+        argv.push(a.clone())
     }
     argv.push("--root".clone())
     argv.push(coord.update_root.clone())
+    (coord.controller_path.clone(), argv)
+}
+
+/// Spawns one shell-wrapped child that runs detached into state files; the short launcher shell is
+/// reaped immediately so the daemon keeps no zombie, and the caller polls the status file each tick.
+priv fn admin_spawn_job(
+    ipc_id: str,
+    kind: u8,
+    stage: u8,
+    plan_id: str,
+    root: str,
+    program: str,
+    args: Vec<str>,
+    deadline_ns: u64,
+    spawn_error: str,
+) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process } {
+    if program.len() == 0u64 {
+        return .Err(("AdminRejected", spawn_error.clone()))
+    }
+    let (out_path, err_path, status_path) = admin_job_paths(root.clone(), ipc_id.clone(), stage)
+    let _ = try std.sys.Fs.make_dir_all(admin_root_path(root.clone(), "state".clone()))
+    admin_remove_quiet(out_path.clone())
+    admin_remove_quiet(err_path.clone())
+    admin_remove_quiet(status_path.clone())
+
+    let argv = Vec.with_capacity<str>(8u64 + args.len())
+    argv.push("/bin/sh".clone())
+    argv.push("-c".clone())
+    argv.push(ADMIN_SHELL_SCRIPT.clone())
+    argv.push("sh".clone())
+    argv.push(out_path.clone())
+    argv.push(err_path.clone())
+    argv.push(status_path.clone())
+    argv.push(program.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
     let cmd = std.sys.argv_command(argv)
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => .Ok(out),
-        .Err(err) => .Err(("AdminRejected", "failed to invoke controller: ${storage.io_error_detail(err)}")),
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    match move child_res {
+        .Ok(child) => {
+            match (try child.close()) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .Err(err) => return .Err(("AdminRejected", "${spawn_error}: ${storage.io_error_detail(err)}")),
+    }
+    .Ok(AdminJob {
+        ipc_id: ipc_id.clone(),
+        kind,
+        stage,
+        plan_id: plan_id.clone(),
+        out_path,
+        err_path,
+        status_path,
+        deadline_ns,
+    })
+}
+
+priv fn admin_start_check_job(
+    mut coord: CallCoordinator,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !coord.admin_available {
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+    }
+    let update_args = Vec.new<str>()
+    update_args.push("update".clone())
+    update_args.push("--check-only".clone())
+    let (program, args) = admin_controller_program_args(coord.clone(), update_args)
+    let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+    let job = admin_spawn_job(
+        ipc_id,
+        ADMIN_KIND_CHECK,
+        0u8,
+        "".clone(),
+        coord.update_root.clone(),
+        program,
+        args,
+        deadline,
+        "failed to invoke controller".clone(),
+    )?
+    coord.admin_jobs.push(job)
+    .Ok(())
+}
+
+priv fn admin_start_check_stage2(
+    coord: CallCoordinator,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let check_args = Vec.new<str>()
+    check_args.push("admin".clone())
+    check_args.push("check".clone())
+    check_args.push("--json".clone())
+    let (program, args) = admin_controller_program_args(coord.clone(), check_args)
+    let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+    admin_spawn_job(
+        ipc_id,
+        ADMIN_KIND_CHECK,
+        1u8,
+        "".clone(),
+        coord.update_root.clone(),
+        program,
+        args,
+        deadline,
+        "failed to invoke controller".clone(),
+    )
+}
+
+priv fn admin_start_plan_job(
+    mut coord: CallCoordinator,
+    action: admin.Action,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = admin_action_cli_args(action)?
+    let auth = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable".clone() }
+    args.push("--authorization".clone())
+    args.push(auth)
+    let (program, cargs) = admin_controller_program_args(coord.clone(), args)
+    let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+    let job = admin_spawn_job(
+        ipc_id,
+        ADMIN_KIND_PLAN,
+        0u8,
+        "".clone(),
+        coord.update_root.clone(),
+        program,
+        cargs,
+        deadline,
+        "failed to invoke controller".clone(),
+    )?
+    coord.admin_jobs.push(job)
+    .Ok(())
+}
+
+priv fn admin_start_cancel_job(
+    mut coord: CallCoordinator,
+    plan_id: str,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !coord.admin_available {
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+    }
+    let args = Vec.new<str>()
+    args.push("admin".clone())
+    args.push("cancel".clone())
+    args.push(plan_id.clone())
+    args.push("--json".clone())
+    let (program, cargs) = admin_controller_program_args(coord.clone(), args)
+    let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+    let job = admin_spawn_job(
+        ipc_id,
+        ADMIN_KIND_CANCEL,
+        0u8,
+        "".clone(),
+        coord.update_root.clone(),
+        program,
+        cargs,
+        deadline,
+        "failed to invoke controller".clone(),
+    )?
+    coord.admin_jobs.push(job)
+    .Ok(())
+}
+
+priv fn admin_validate_apply(coord: CallCoordinator, plan_id: str) -> Result<admin.Plan, (str, str)> needs { std.sys.Fs, std.sys.Clock } {
+    if !coord.admin_available {
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+    }
+    let loaded = admin_load_stored_plan(coord.clone(), plan_id)?
+    let plan = loaded.1
+    match admin.valid_plan_shape(plan.clone(), admin_now_ns()) {
+        .Ok(_) => {}
+        .Err(reason) => return .Err(("AdminRejected", "admin plan rejected: ${admin.PlanRejection.code(reason)}".clone())),
+    }
+    if plan.consumed {
+        return .Err(("AdminRejected", "the plan was already consumed".clone()))
+    }
+    if plan.authorization == .Unavailable {
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+    }
+    if plan.authorized_at_ns is .None {
+        let command = admin_authorization_command(coord.clone(), plan.clone())
+        return .Err(("AdminAuthorizationRequired", "administrative authorization is required: ${command}"))
+    }
+    .Ok(plan)
+}
+
+priv fn admin_start_apply_job(
+    mut coord: CallCoordinator,
+    plan_id: str,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let plan = admin_validate_apply(coord.clone(), plan_id.clone())?
+    let verify_args = Vec.new<str>()
+    verify_args.push("admin".clone())
+    verify_args.push("verify".clone())
+    verify_args.push("--plan".clone())
+    verify_args.push(plan_id.clone())
+    verify_args.push("--require-authorization".clone())
+    verify_args.push("--json".clone())
+    let (program, args) = admin_controller_program_args(coord.clone(), verify_args)
+    let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+    let verify_job = admin_spawn_job(
+        ipc_id.clone(),
+        ADMIN_KIND_APPLY,
+        0u8,
+        plan_id.clone(),
+        coord.update_root.clone(),
+        program,
+        args,
+        deadline,
+        "failed to invoke controller".clone(),
+    )?
+    let _ = plan
+    coord.admin_jobs.push(verify_job)
+    .Ok(())
+}
+
+priv fn admin_valid_uuid(raw: str) -> bool {
+    if raw.len() != 36u64 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = raw.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else {
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+priv fn admin_parse_plan_id_route(args_json: str) -> Result<str, (str, str)> {
+    let args = match parse_args_array(args_json) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    let .Some(first) = (if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }) else {
+        return .Err(("ValueError", "missing plan id"))
+    }
+    let .Str(id) = first else {
+        return .Err(("ValueError", "missing plan id"))
+    }
+    if !admin_valid_uuid(id) {
+        return .Err(("ValueError", "invalid plan id"))
+    }
+    .Ok(id)
+}
+
+priv fn admin_parse_plan_route(args_json: str) -> Result<admin.Action, (str, str)> {
+    let args = match parse_args_array(args_json) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    if args.len() == 0u64 || args[0u64] is .Null {
+        return .Err(("ValueError", "missing admin action"))
+    }
+    if !(args[0u64] is .Object { .. }) {
+        return .Err(("ValueError", "invalid admin action"))
+    }
+    match admin_parse_action_value(args[0u64].clone()) {
+        .Ok(a) => .Ok(a),
+        .Err(msg) => .Err(("ValueError", msg)),
     }
 }
 
+/// Parses and starts one asynchronous admin route (`check`, `plan`, `apply`, `cancel`).
+/// Returns `Ok(Some(result))` for immediate results or `Ok(None)` when a job is pending.
+pub fn start_admin_route(
+    mut coord: CallCoordinator,
+    route: str,
+    args_json: str,
+    ipc_id: str,
+    now_ns: u64,
+) -> Result<Option<str>, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Env,
+} {
+    if route == "zerodeck/system/check" {
+        match admin_start_check_job(mut coord, ipc_id, now_ns) {
+            .Ok(()) => return .Ok(.None),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/plan" {
+        let action = match admin_parse_plan_route(args_json) {
+            .Ok(a) => a,
+            .Err(err) => return .Err(err),
+        }
+        if !coord.admin_available {
+            return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+        }
+        if coord.admin_last_plan_ns != 0u64 && now_ns >= coord.admin_last_plan_ns && now_ns - coord.admin_last_plan_ns < 1_000_000_000u64 {
+            return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again".clone()))
+        }
+        coord.admin_last_plan_ns = now_ns
+        match admin_start_plan_job(mut coord, action, ipc_id, now_ns) {
+            .Ok(()) => return .Ok(.None),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/apply" {
+        let plan_id = match admin_parse_plan_id_route(args_json) {
+            .Ok(p) => p,
+            .Err(err) => return .Err(err),
+        }
+        match admin_start_apply_job(mut coord, plan_id, ipc_id, now_ns) {
+            .Ok(()) => return .Ok(.None),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/cancel" {
+        let plan_id = match admin_parse_plan_id_route(args_json) {
+            .Ok(p) => p,
+            .Err(err) => return .Err(err),
+        }
+        match admin_start_cancel_job(mut coord, plan_id, ipc_id, now_ns) {
+            .Ok(()) => return .Ok(.None),
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Err(("RouteNotFoundError", "Route `${route}` does not exist."))
+}
+
+priv fn admin_rejected_text_text(err_text: str, fallback: str) -> (str, str) {
+    let trimmed = err_text.trim().clone()
+    if trimmed.len() > 0u64 {
+        ("AdminRejected", trimmed)
+    } else {
+        ("AdminRejected", fallback.clone())
+    }
+}
+
+priv fn admin_complete_queued(
+    mut out: Vec<OutboundWs>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    job: AdminJob,
+    result: Result<str, (str, str)>,
+) {
+    let success = false
+    let res_json = "null".clone()
+    let err_name = "".clone()
+    let err_msg = "".clone()
+    match result {
+        .Ok(r) => {
+            success = true
+            res_json = r.clone()
+        }
+        .Err((n, m)) => {
+            err_name = n.clone()
+            err_msg = m.clone()
+        }
+    }
+    let outs = coord.complete_ipc(
+        now_ns,
+        ADMIN_PLUGIN_NAME.clone(),
+        IpcReply {
+            ipc_id: job.ipc_id.clone(),
+            success,
+            res_json: res_json.clone(),
+            error_name: err_name.clone(),
+            error_message: err_msg.clone(),
+        },
+    )
+    for item in outs {
+        out.push(item.clone())
+    }
+}
+
+/// Advances pending admin jobs, spawning follow-up commands and completing matched WS calls.
+pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundWs> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Env,
+} {
+    let out = Vec.new<OutboundWs>()
+    if coord.admin_jobs.len() == 0u64 {
+        return out
+    }
+    let old = std.mem.replace<Vec<AdminJob>>(mut coord.admin_jobs, Vec.new<AdminJob>())
+    let kept = Vec.new<AdminJob>()
+    for job in move old {
+        if job.kind == ADMIN_KIND_APPLY && job.stage == 2u8 {
+            let op_path = admin_root_path(coord.update_root.clone(), ADMIN_OPERATION_FILE.clone())
+            let done = match admin_read_text(op_path.clone(), ADMIN_MAX_STATE_BYTES) {
+                .Some(raw) => match admin_parse_operation(raw) {
+                    .Some(stored) => {
+                        if stored.state.plan_id == job.plan_id {
+                            let result = format_admin_operation_json(stored.clone(), stored.state.clone())
+                            admin_complete_queued(mut out, mut coord, now_ns, job, .Ok(result))
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false,
+                },
+                .None => false,
+            }
+            if done {
+                continue
+            }
+            if now_ns >= job.deadline_ns {
+                let msg = "no operation was recorded for plan ${job.plan_id}"
+                admin_complete_queued(
+                    mut out,
+                    mut coord,
+                    now_ns,
+                    job,
+                    .Err(("AdminRejected", msg)),
+                )
+                continue
+            }
+            kept.push(job)
+            continue
+        }
+        match admin_read_text(job.status_path.clone(), 64u64) {
+            .Some(raw) => {
+                let trimmed = raw.trim().clone()
+                if trimmed.len() == 0u64 {
+                    if now_ns >= job.deadline_ns {
+                        admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
+                        admin_complete_queued(
+                            mut out,
+                            mut coord,
+                            now_ns,
+                            job,
+                            .Err(("AdminRejected", "administrative command timed out".clone())),
+                        )
+                    } else {
+                        kept.push(job)
+                    }
+                    continue
+                }
+                let exit_code_i64: i64 = try { std.num.parse_i64(trimmed)? } catch { _ => -1i64 }
+                let exit_code = exit_code_i64.to_i32()
+                let out_text = match admin_read_text(job.out_path.clone(), ADMIN_MAX_STATE_BYTES) {
+                    .Some(t) => t,
+                    .None => "".clone(),
+                }
+                let err_text = match admin_read_text(job.err_path.clone(), ADMIN_MAX_STATE_BYTES) {
+                    .Some(t) => t,
+                    .None => "".clone(),
+                }
+                admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
+                if job.kind == ADMIN_KIND_CHECK && job.stage == 0u8 {
+                    if exit_code != 0i32 {
+                        let (n, m) = admin_rejected_text_text(err_text, "controller update check failed".clone())
+                        admin_complete_queued(mut out, mut coord, now_ns, job, .Err((n, m)))
+                        continue
+                    }
+                    match admin_start_check_stage2(coord.clone(), job.ipc_id.clone(), now_ns) {
+                        .Ok(next_job) => {
+                            kept.push(next_job)
+                        }
+                        .Err(err) => admin_complete_queued(mut out, mut coord, now_ns, job, .Err(err)),
+                    }
+                    continue
+                }
+                if exit_code != 0i32 {
+                    let fallback = if job.kind == ADMIN_KIND_APPLY {
+                        "zerodeck-admin.service could not start".clone()
+                    } else if job.kind == ADMIN_KIND_PLAN {
+                        "controller rejected admin plan".clone()
+                    } else if job.kind == ADMIN_KIND_CANCEL {
+                        "controller admin cancel failed".clone()
+                    } else {
+                        "controller admin check failed".clone()
+                    }
+                    let (n, m) = admin_rejected_text_text(err_text, fallback)
+                    admin_complete_queued(mut out, mut coord, now_ns, job, .Err((n, m)))
+                    continue
+                }
+                if job.kind == ADMIN_KIND_APPLY && job.stage == 0u8 {
+                    let env_path = admin_root_path(coord.update_root.clone(), ADMIN_APPLY_ENV_FILE.clone())
+                    let env_text = "ZERODECK_ADMIN_PLAN=${job.plan_id}\n"
+                    let bytes = std.bytes.of_str(env_text)
+                    match storage.write_durable_mode(env_path, bytes.view_of(), 0o600u32, .Stable) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            admin_complete_queued(
+                                mut out,
+                                mut coord,
+                                now_ns,
+                                job,
+                                .Err(("AdminRejected", "cannot write admin apply request: ${storage.platform_error_message(err)}")),
+                            )
+                            continue
+                        }
+                    }
+                    let sc_args = Vec.new<str>()
+                    sc_args.push("start".clone())
+                    sc_args.push("--no-block".clone())
+                    sc_args.push("zerodeck-admin.service".clone())
+                    let sc_deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
+                    match admin_spawn_job(
+                        job.ipc_id.clone(),
+                        ADMIN_KIND_APPLY,
+                        1u8,
+                        job.plan_id.clone(),
+                        coord.update_root.clone(),
+                        coord.systemctl_path.clone(),
+                        sc_args,
+                        sc_deadline,
+                        "zerodeck-admin.service could not start".clone(),
+                    ) {
+                        .Ok(sc_job) => kept.push(sc_job),
+                        .Err(err) => admin_complete_queued(mut out, mut coord, now_ns, job, .Err(err)),
+                    }
+                    continue
+                }
+                if job.kind == ADMIN_KIND_APPLY && job.stage == 1u8 {
+                    let wait_job = AdminJob {
+                        ipc_id: job.ipc_id.clone(),
+                        kind: ADMIN_KIND_APPLY,
+                        stage: 2u8,
+                        plan_id: job.plan_id.clone(),
+                        out_path: "".clone(),
+                        err_path: "".clone(),
+                        status_path: "".clone(),
+                        deadline_ns: admin_sat_add(now_ns, ADMIN_APPLY_WAIT_NS),
+                    }
+                    kept.push(wait_job)
+                    continue
+                }
+                if job.kind == ADMIN_KIND_CHECK {
+                    let trimmed_out = out_text.trim().clone()
+                    match (try std.json.Value.parse(trimmed_out)) {
+                        .Ok(v) => admin_complete_queued(mut out, mut coord, now_ns, job, .Ok(std.json.encode(v))),
+                        .Err(_) => admin_complete_queued(
+                            mut out,
+                            mut coord,
+                            now_ns,
+                            job,
+                            .Err(("AdminRejected", "controller admin check returned invalid JSON".clone())),
+                        ),
+                    }
+                    continue
+                }
+                if job.kind == ADMIN_KIND_PLAN {
+                    let trimmed_out = out_text.trim().clone()
+                    match (try std.json.Value.parse(trimmed_out)) {
+                        .Ok(v) => admin_complete_queued(mut out, mut coord, now_ns, job, .Ok(std.json.encode(v))),
+                        .Err(_) => admin_complete_queued(
+                            mut out,
+                            mut coord,
+                            now_ns,
+                            job,
+                            .Err(("AdminRejected", "controller admin plan returned invalid JSON".clone())),
+                        ),
+                    }
+                    continue
+                }
+                if job.kind == ADMIN_KIND_CANCEL {
+                    let trimmed_out = out_text.trim().clone()
+                    let parsed = match (try std.json.Value.parse(trimmed_out)) {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                            admin_complete_queued(
+                                mut out,
+                                mut coord,
+                                now_ns,
+                                job,
+                                .Err(("AdminRejected", "controller admin cancel returned invalid JSON".clone())),
+                            )
+                            continue
+                        }
+                    }
+                    let cancelled = match parsed.get_view("cancelled") {
+                        .Some(v) => v.as_bool() ?? false,
+                        .None => false,
+                    }
+                    admin_complete_queued(
+                        mut out,
+                        mut coord,
+                        now_ns,
+                        job,
+                        .Ok("{\"cancelled\":${json_bool(cancelled)}}".clone()),
+                    )
+                    continue
+                }
+                admin_complete_queued(
+                    mut out,
+                    mut coord,
+                    now_ns,
+                    job,
+                    .Err(("AdminRejected", "unknown administrative job".clone())),
+                )
+            }
+            .None => {
+                if now_ns >= job.deadline_ns {
+                    admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
+                    admin_complete_queued(
+                        mut out,
+                        mut coord,
+                        now_ns,
+                        job,
+                        .Err(("AdminRejected", "administrative command timed out".clone())),
+                    )
+                } else {
+                    kept.push(job)
+                }
+            }
+        }
+    }
+    coord.admin_jobs = kept
+    move out
+}
 fn admin_output_ok(out: std.sys.Output) -> bool {
     match out.status {
         .Code { code } => code == 0u8,
@@ -827,77 +1486,6 @@ fn admin_action_cli_args(action: admin.Action) -> Result<Vec<str>, (str, str)> {
     .Ok(args)
 }
 
-/// Runs the signed catalog check through the controller (`zerodeck/system/check`).
-pub fn admin_check_json(coord: CallCoordinator) -> Result<str, (str, str)> needs { std.sys.Process } {
-    if !coord.admin_available {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    let update_args = Vec.new<str>()
-    update_args.push("update".clone())
-    update_args.push("--check-only".clone())
-    let upd = match admin_run_controller(coord.clone(), update_args) {
-        .Ok(o) => move o,
-        .Err(err) => return .Err(err),
-    }
-    if !admin_output_ok(upd) {
-        return .Err(admin_rejected_from_output(upd, "controller update check failed".clone()))
-    }
-    let check_args = Vec.new<str>()
-    check_args.push("admin".clone())
-    check_args.push("check".clone())
-    check_args.push("--json".clone())
-    let out = match admin_run_controller(coord.clone(), check_args) {
-        .Ok(o) => move o,
-        .Err(err) => return .Err(err),
-    }
-    if !admin_output_ok(out) {
-        return .Err(admin_rejected_from_output(out, "controller admin check failed".clone()))
-    }
-    let trimmed = out.stdout.trim().clone()
-    match (try std.json.Value.parse(trimmed.clone())) {
-        .Ok(v) => .Ok(std.json.encode(v)),
-        .Err(_) => .Err(("AdminRejected", "controller admin check returned invalid JSON".clone())),
-    }
-}
-
-/// Creates and persists a plan through the controller (`zerodeck/system/plan`).
-pub fn admin_plan_json(
-    mut coord: CallCoordinator,
-    action_value: std.json.Value,
-    now_ns: u64,
-) -> Result<str, (str, str)> needs { std.sys.Process } {
-    let action = match admin_parse_action_value(action_value) {
-        .Ok(a) => a,
-        .Err(msg) => return .Err(("ValueError", msg)),
-    }
-    if !coord.admin_available {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    if coord.admin_last_plan_ns != 0u64 && now_ns >= coord.admin_last_plan_ns && now_ns - coord.admin_last_plan_ns < 1_000_000_000u64 {
-        return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again".clone()))
-    }
-    coord.admin_last_plan_ns = now_ns
-    let args = match admin_action_cli_args(action) {
-        .Ok(a) => a,
-        .Err(err) => return .Err(err),
-    }
-    let auth = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable".clone() }
-    args.push("--authorization".clone())
-    args.push(auth)
-    let out = match admin_run_controller(coord.clone(), args) {
-        .Ok(o) => move o,
-        .Err(err) => return .Err(err),
-    }
-    if !admin_output_ok(out) {
-        return .Err(admin_rejected_from_output(out, "controller rejected admin plan".clone()))
-    }
-    let trimmed = out.stdout.trim().clone()
-    match (try std.json.Value.parse(trimmed.clone())) {
-        .Ok(v) => .Ok(std.json.encode(v)),
-        .Err(_) => .Err(("AdminRejected", "controller admin plan returned invalid JSON".clone())),
-    }
-}
-
 fn admin_authorization_command(coord: CallCoordinator, plan: admin.Plan) -> str {
     match plan.authorization {
         .Polkit => "pkexec ${coord.update_root}/bin/zerodeck-authorize admin authorize --plan ${plan.id}",
@@ -944,120 +1532,6 @@ pub fn admin_authorize_json(coord: CallCoordinator, plan_id: str) -> Result<str,
     }
     let command = admin_authorization_command(coord.clone(), plan.clone())
     .Err(("AdminAuthorizationRequired", "administrative authorization is required: ${command}"))
-}
-
-/// Verifies a plan, writes `state/admin-apply.env`, starts `zerodeck-admin.service`, and waits for
-/// the controller's operation record (`zerodeck/system/apply`).
-pub fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !coord.admin_available {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    let loaded = match admin_load_stored_plan(coord.clone(), plan_id) {
-        .Ok(v) => move v,
-        .Err(err) => return .Err(err),
-    }
-    let _raw = loaded.0
-    let plan = loaded.1
-    match admin.valid_plan_shape(plan.clone(), admin_now_ns()) {
-        .Ok(_) => {}
-        .Err(reason) => return .Err(("AdminRejected", "admin plan rejected: ${admin.PlanRejection.code(reason)}")),
-    }
-    if plan.consumed {
-        return .Err(("AdminRejected", "the plan was already consumed".clone()))
-    }
-    if plan.authorization == .Unavailable {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    if plan.authorized_at_ns is .None {
-        let command = admin_authorization_command(coord.clone(), plan.clone())
-        return .Err(("AdminAuthorizationRequired", "administrative authorization is required: ${command}"))
-    }
-    let verify_args = Vec.new<str>()
-    verify_args.push("admin".clone())
-    verify_args.push("verify".clone())
-    verify_args.push("--plan".clone())
-    verify_args.push(plan_id.clone())
-    verify_args.push("--require-authorization".clone())
-    verify_args.push("--json".clone())
-    let verified = match admin_run_controller(coord.clone(), verify_args) {
-        .Ok(o) => move o,
-        .Err(err) => return .Err(err),
-    }
-    if !admin_output_ok(verified.clone()) {
-        return .Err(admin_rejected_from_output(verified, "controller admin verify failed".clone()))
-    }
-    let env_path = admin_root_path(coord.update_root.clone(), ADMIN_APPLY_ENV_FILE.clone())
-    let env_text = "ZERODECK_ADMIN_PLAN=${plan_id}\n"
-    let bytes = std.bytes.of_str(env_text)
-    match storage.write_durable_mode(env_path, bytes.view_of(), 0o600u32, .Stable) {
-        .Ok(()) => {}
-        .Err(err) => return .Err(("AdminRejected", "cannot write admin apply request: ${storage.platform_error_message(err)}")),
-    }
-    let systemctl = coord.systemctl_path.clone()
-    let sc_argv = Vec.new<str>()
-    sc_argv.push(systemctl.clone())
-    sc_argv.push("start".clone())
-    sc_argv.push("--no-block".clone())
-    sc_argv.push("zerodeck-admin.service".clone())
-    let sc_cmd = std.sys.argv_command(sc_argv)
-    sc_cmd.stdout = std.sys.Stream.Null
-    sc_cmd.stderr = std.sys.Stream.Capture
-    let sc_res: Result<std.sys.Output, std.sys.IoError> = try {
-        .Ok(std.sys.Process.run_status(sc_cmd)?)
-    } catch {
-        _ => .Err(std.sys.io_of(std.os.EIO, systemctl.clone())),
-    }
-    match move sc_res {
-        .Ok(out) => {
-            if !admin_output_ok(out) {
-                return .Err(("AdminRejected", "zerodeck-admin.service could not start".clone()))
-            }
-        }
-        .Err(_) => return .Err(("AdminRejected", "zerodeck-admin.service could not start".clone())),
-    }
-    for _attempt in 0u64..50u64 {
-        match admin_read_text(admin_root_path(coord.update_root.clone(), ADMIN_OPERATION_FILE.clone()), ADMIN_MAX_STATE_BYTES) {
-            .Some(raw) => match admin_parse_operation(raw) {
-                .Some(stored) => {
-                    if stored.state.plan_id == plan_id {
-                        return .Ok(format_admin_operation_json(stored.clone(), stored.state.clone()))
-                    }
-                }
-                .None => {}
-            },
-            .None => {}
-        }
-        std.sys.Clock.sleep(std.time.millis(20i64))
-    }
-    .Err(("AdminRejected", "no operation was recorded for plan ${plan_id}"))
-}
-
-/// Cancels an unconsumed plan slot through the controller (`zerodeck/system/cancel`).
-pub fn admin_cancel_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs { std.sys.Process } {
-    if !coord.admin_available {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
-    }
-    let args = Vec.new<str>()
-    args.push("admin".clone())
-    args.push("cancel".clone())
-    args.push(plan_id.clone())
-    args.push("--json".clone())
-    let out = match admin_run_controller(coord.clone(), args) {
-        .Ok(o) => move o,
-        .Err(err) => return .Err(err),
-    }
-    if !admin_output_ok(out.clone()) {
-        return .Err(admin_rejected_from_output(out, "controller admin cancel failed".clone()))
-    }
-    let parsed = match (try std.json.Value.parse(out.stdout.trim().clone())) {
-        .Ok(v) => v,
-        .Err(_) => return .Err(("AdminRejected", "controller admin cancel returned invalid JSON".clone())),
-    }
-    let cancelled = match parsed.get_view("cancelled") {
-        .Some(v) => v.as_bool() ?? false,
-        .None => false,
-    }
-    .Ok("{\"cancelled\":${json_bool(cancelled)}}".clone())
 }
 
 /// Returns one persisted operation by id, reconciled with the execution lease (`zerodeck/system/operation`).
@@ -1168,5 +1642,82 @@ pub fn init_admin(mut coord: CallCoordinator) needs { std.sys.Env, std.sys.Fs, s
             coord.systemctl_path = v
         }
         .None => {}
+    }
+}
+
+priv fn admin_direct_ipc_id(coord: CallCoordinator) -> str {
+    "admin-direct-${coord.next_ipc_id}"
+}
+
+/// Legacy direct entry point: starts an asynchronous check and returns `AdminPending` immediately.
+pub fn admin_check_json(coord: CallCoordinator) -> Result<str, (str, str)> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let local = coord.clone()
+    let ipc_id = admin_direct_ipc_id(local.clone())
+    let now_ns = std.sys.Clock.now()
+    match start_admin_route(mut local, "zerodeck/system/check".clone(), "[]".clone(), ipc_id, now_ns) {
+        .Ok(.Some(r)) => .Ok(r),
+        .Ok(.None) => .Err(("AdminPending", "administrative check started".clone())),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Legacy direct entry point: starts an asynchronous plan and returns `AdminPending` immediately.
+pub fn admin_plan_json(
+    coord: CallCoordinator,
+    action_value: std.json.Value,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let action = match admin_parse_action_value(action_value) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    let local = coord.clone()
+    if !local.admin_available {
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+    }
+    if local.admin_last_plan_ns != 0u64 && now_ns >= local.admin_last_plan_ns && now_ns - local.admin_last_plan_ns < 1_000_000_000u64 {
+        return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again".clone()))
+    }
+    local.admin_last_plan_ns = now_ns
+    let ipc_id = admin_direct_ipc_id(local.clone())
+    let next_id = local.next_ipc_id
+    local.next_ipc_id = next_id + 1u64
+    match admin_start_plan_job(mut local, action, ipc_id, now_ns) {
+        .Ok(()) => .Err(("AdminPending", "administrative plan started".clone())),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Legacy direct entry point: starts an asynchronous apply and returns immediately.
+pub fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let local = coord.clone()
+    let ipc_id = admin_direct_ipc_id(local.clone())
+    let next_id = local.next_ipc_id
+    local.next_ipc_id = next_id + 1u64
+    let now_ns = std.sys.Clock.now()
+    match admin_start_apply_job(mut local, plan_id, ipc_id, now_ns) {
+        .Ok(()) => .Err(("AdminPending", "administrative apply started".clone())),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Legacy direct entry point: starts an asynchronous cancel and returns immediately.
+pub fn admin_cancel_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let local = coord.clone()
+    let ipc_id = admin_direct_ipc_id(local.clone())
+    let next_id = local.next_ipc_id
+    local.next_ipc_id = next_id + 1u64
+    let now_ns = std.sys.Clock.now()
+    match admin_start_cancel_job(mut local, plan_id, ipc_id, now_ns) {
+        .Ok(()) => .Err(("AdminPending", "administrative cancel started".clone())),
+        .Err(err) => .Err(err),
     }
 }

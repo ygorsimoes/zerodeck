@@ -206,6 +206,11 @@ pub struct CallCoordinator {
     pub cef_machine: Option<steam.CefMachine>,
     pub cef_cfg: cef_cdp.CdpConfig,
     pub cef_next_cmd_id: u64,
+    /// In-flight non-blocking CEF discovery or Runtime.evaluate transport.
+    pub cef_pending_discover: Option<CefPendingDiscover>,
+    pub cef_pending_inject: Option<CefPendingInject>,
+    /// In-flight asynchronous administrative controller/systemctl jobs.
+    pub admin_jobs: Vec<AdminJob>,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -255,6 +260,9 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         cef_machine: .None,
         cef_cfg: cef_cdp.CdpConfig.default(),
         cef_next_cmd_id: 1u64,
+        cef_pending_discover: .None,
+        cef_pending_inject: .None,
+        admin_jobs: Vec.new<AdminJob>(),
     }
 }
 
@@ -311,6 +319,9 @@ pub fn CallCoordinator.with_limits(
         cef_machine: .None,
         cef_cfg: cef_cdp.CdpConfig.default(),
         cef_next_cmd_id: 1u64,
+        cef_pending_discover: .None,
+        cef_pending_inject: .None,
+        admin_jobs: Vec.new<AdminJob>(),
     }
 }
 
@@ -583,6 +594,46 @@ pub fn CallCoordinator.handle_call_with(
                             key,
                             legacy: legacy_flag,
                         }
+                    }
+                }
+            }
+            if call.route == "zerodeck/system/check"
+                || call.route == "zerodeck/system/plan"
+                || call.route == "zerodeck/system/apply"
+                || call.route == "zerodeck/system/cancel"
+            {
+                let ipc_id = "admin-${coord.next_ipc_id}"
+                coord.next_ipc_id = coord.next_ipc_id + 1u64
+                match start_admin_route(
+                    mut coord,
+                    call.route.clone(),
+                    call.args_json.clone(),
+                    ipc_id.clone(),
+                    now_ns,
+                ) {
+                    .Ok(.Some(result_json)) => {
+                        let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
+                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        return .SendNow { frame }
+                    }
+                    .Ok(.None) => {
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        coord.pending.push(PendingCall {
+                            ipc_id,
+                            plugin_name: ADMIN_PLUGIN_NAME.clone(),
+                            method_name: call.route.clone(),
+                            args_json: "[]".clone(),
+                            key: key.clone(),
+                            subscribers: subs,
+                            legacy: false,
+                        })
+                        return .Queued
+                    }
+                    .Err((ename, emsg)) => {
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        return .SendNow { frame }
                     }
                 }
             }

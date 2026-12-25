@@ -15,7 +15,6 @@ pub const DEFAULT_KEEP_LIST: str = "/etc/atomic-update.conf.d/zerodeck.conf"
 pub const DEFAULT_USER_HOME: str = "/home/deck"
 pub const DEFAULT_SYSTEMCTL: str = "systemctl"
 pub const DEFAULT_LINES: u16 = 100u16
-pub const VERSION_TEXT: str = "0.1.7"
 
 @derive(Eq)
 pub struct Cli {
@@ -885,7 +884,7 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
                 return op_ok("${main_help_text()}\n".clone())
             }
             if cli.version {
-                return op_ok("zerodeckctl ${VERSION_TEXT}\n".clone())
+                return op_ok("zerodeckctl ${contracts.version.DECLARED_VERSION}\n".clone())
             }
             match main_validate(cli.clone()) {
                 .Err(err) => OpOutcome {

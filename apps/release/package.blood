@@ -14,6 +14,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "archives", caps: [.Fs] }
+        Dep { name: "contracts", caps: [] }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }

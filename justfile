@@ -223,10 +223,11 @@ sync-release-locks:
     just _sync-release-locks
 
 # Run the Blood release tool (`apps/release`, `.blood/bin/zerodeck-release`) in the pinned Blood dev image.
-# Offline 13a commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`.
-# TODO(13b): network/GitHub/Ed25519 subcommands (`cut`, `candidate`, `assets`, `manifest`, `body`,
-# `publish`, `provenance`, `verify`, `verify-channel`, `package`, `qualify`, `update-channels`,
-# `preview-prepare`, `preview-publish`, `promote-image-aliases`, `docs-links`) are not yet wired.
+# Implemented commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`,
+# `assets`, `manifest`, `candidate`, `tag`, `publish`, `attest`, `verify`, `doctor`.
+# TODO(#17): `cut`, `body`, `verify-channel`, `provenance`, `package`, `qualify`,
+# `update-channels`, `preview-prepare`, `preview-publish`, `promote-image-aliases` and
+# `docs-links` are not yet wired; workflows gate jobs that need them.
 [group('runtime')]
 [positional-arguments]
 release *args:
@@ -247,7 +248,7 @@ preview pr *flags:
 
 # Prepare/sign a preview descriptor or publish it (runs in the pinned Blood dev image). The private
 # key is mounted read-only at a fixed container path; it never enters the workspace.
-# TODO(13b): invoke `./.blood/bin/zerodeck-release preview-prepare` once preview signing lands in
+# TODO(#17): invoke `./.blood/bin/zerodeck-release preview-prepare` once preview signing lands in
 # apps/release and apps/signer.
 [group('runtime')]
 [positional-arguments]
@@ -301,6 +302,7 @@ preview-publish key *args:
 
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
+# TODO(#17): gate the caller job until `apps/release qualify` exists.
 [group('checks')]
 [positional-arguments]
 qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
@@ -428,7 +430,7 @@ test-release-package archive:
 
 # Re-sign the stable/beta/testing channel documents when a release changed or one is close to
 # expiry. Runs in the pinned Blood dev image; the private key is mounted read-only at a fixed path.
-# TODO(13b): invoke `./.blood/bin/zerodeck-release` + `./.blood/bin/zerodeck-signer` once
+# TODO(#17): invoke `./.blood/bin/zerodeck-release` + `./.blood/bin/zerodeck-signer` once
 # update-channels and Ed25519 signing land in apps/release / apps/signer.
 [group('runtime')]
 update-channels repository channels_dir key:
@@ -464,7 +466,7 @@ promote-image-aliases repository tag digest image_version:
 [private]
 [positional-arguments]
 _promote-image-aliases repository tag digest image_version: _blood-build-release
-    # TODO(13b): wire `./.blood/bin/zerodeck-release` promote-image-aliases once GitHub/registry
+    # TODO(#17): wire `./.blood/bin/zerodeck-release` promote-image-aliases once GitHub/registry
     # orchestration lands in apps/release.
     @echo "error: TODO(13b): zerodeck-release promote-image-aliases is not yet ported to apps/release (repo={{ repository }} tag={{ tag }} digest={{ digest }} image_version={{ image_version }})" >&2
     @exit 1
@@ -489,7 +491,7 @@ verify-managed-image image archive:
 
 [private]
 _dist mode tag image: _blood-build-release
-    # TODO(13b): wire `./.blood/bin/zerodeck-release` image extraction/packaging once Docker
+    # TODO(#17): wire `./.blood/bin/zerodeck-release` image extraction/packaging once Docker
     # extraction lands in apps/release (archive.blood notes TODO(13b/13c)).
     @echo "error: TODO(13b): zerodeck-release package (Docker extraction -> dist/) is not yet ported to apps/release (mode={{ mode }} tag={{ tag }} image={{ image }})" >&2
     @exit 1
@@ -626,20 +628,8 @@ _check-runtime tag image:
     smoke fail
     stop_daemon
 
-    just _dist all "{{ tag }}" "{{ image }}"
-    image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
-    case "${image_arch}" in
-        amd64) arch_name=x86_64 ;;
-        arm64) arch_name=aarch64 ;;
-        *) arch_name="${image_arch}" ;;
-    esac
-    just _test-release-package "dist/zerodeck-{{ tag }}-linux-${arch_name}.tar.gz"
-    if [[ "${arch_name}" == "x86_64" ]]; then
-        just _test-release-package "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
-        just verify-managed-image "{{ image }}" "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
-    else
-        echo "warning: the managed archive is only built for linux-x86_64; skipping it on ${arch_name}"
-    fi
+    # TODO(#16/#17): `_dist`/`package` (Docker extraction -> dist/) is not wired in apps/release
+    # yet, so archive packaging and validation stay gated until that subcommand lands.
 
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
@@ -655,6 +645,7 @@ _blood-lint:
     {{ blood }} blood pkg fetch
     {{ blood }} blood check
     {{ blood }} ./tools/check-graph.sh
+    {{ blood }} ./tools/check-license.sh
     {{ blood }} ./tools/check-version.sh
 
 [private]
@@ -742,7 +733,7 @@ _test-qualification:
     {{ blood }} mkdir -p .blood/bin
     {{ blood }} blood build daemon.main -o .blood/bin/zerodeckd
     {{ blood }} blood build recover.main -o .blood/bin/zerodeck-recover
-    # TODO(13b): port the legacy Rust packaged lifecycle qualification harness (`zerodeck-updater`
+    # TODO(#17): port the legacy Rust packaged lifecycle qualification harness (`zerodeck-updater`
     # lifecycle integration suite) to Blood and write dist/lifecycle-result.json with
     # profile=${ZERODECK_LIFECYCLE_PROFILE:-full}.
     echo "error: TODO(13b): packaged lifecycle qualification harness is not yet ported to Blood" >&2
@@ -773,7 +764,7 @@ _release-scripts:
 
 [private]
 _docs-links: _blood-build-release
-    # TODO(13b): port the legacy Rust docs-links check (`zerodeck-release` docs_links suite)
+    # TODO(#17): port the legacy Rust docs-links check (`zerodeck-release` docs_links suite)
     # to apps/release.
     @echo "error: TODO(13b): docs-links check is not yet ported to apps/release" >&2
     @exit 1
@@ -810,7 +801,9 @@ _py-lint:
 
 [private]
 _deny:
+    {{ blood }} blood pkg fetch
     {{ blood }} ./tools/check-graph.sh
+    {{ blood }} ./tools/check-license.sh
     {{ blood }} ./tools/check-version.sh
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).

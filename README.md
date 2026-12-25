@@ -36,7 +36,8 @@ Runs Decky plugins on a smaller, faster, security-first core.
   drop and supervised plugin workers are part of the design.
 - **Fast and small.** Millisecond startup, single-digit MiB idle memory and a compact release binary.
 - **MIT, clean-room.** Built from public protocols and plugin contracts; no Decky Loader code is
-  copied, and copyleft dependencies are blocked in CI.
+  copied, and the required `deny` CI job blocks copyleft or unpinned dependencies by checking every
+  `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
 
 ## Install on Steam Deck
 

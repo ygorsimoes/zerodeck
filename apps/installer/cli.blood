@@ -209,7 +209,7 @@ pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
         return .Err(cli_error(.Help, help_text()))
     }
     if first == "--version" || first == "-V" {
-        return .Err(cli_error(.Help, "zerodeck-install 0.1.7"))
+        return .Err(cli_error(.Help, "zerodeck-install ${contracts.version.DECLARED_VERSION}"))
     }
     match first {
         "verify" => parse_verify(args),

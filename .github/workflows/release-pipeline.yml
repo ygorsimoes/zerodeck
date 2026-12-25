@@ -147,10 +147,12 @@ jobs:
   build:
     name: Build and attest when needed
     needs: prepare
-    if: >-
-      needs.prepare.outputs.needs_build == '1' &&
-      needs.prepare.outputs.state == 'draft' &&
-      inputs.operation != 'publish'
+    # TODO(#17): `just dist`/`_dist`, `release body` and `release provenance verify-build` are not
+    # wired in apps/release yet, so packaging/attestation stays gated.
+    # Original condition:
+    # if: needs.prepare.outputs.needs_build == '1' && needs.prepare.outputs.state == 'draft' &&
+    #     inputs.operation != 'publish'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -497,8 +499,10 @@ jobs:
   aliases:
     name: Tag the published image by digest
     needs: [prepare, build, publish]
-    # See channels: the skipped build/qualify jobs must not suppress the post-publish aliases.
-    if: always() && needs.publish.result == 'success'
+    # TODO(#17): `just promote-image-aliases` / `zerodeck-release promote-image-aliases` is not
+    # wired in apps/release yet.
+    # Original condition: if: always() && needs.publish.result == 'success'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

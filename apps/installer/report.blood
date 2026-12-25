@@ -9,7 +9,6 @@ namespace installer
 pub const REPORT_SENTINEL: str = "ZERODECK_INSTALL_REPORT "
 pub const MAX_REPORT_LINE_BYTES: u64 = 16u64 * 1024u64
 pub const MAX_REPORT_ENTRIES: u64 = 10u64
-pub const INSTALLER_VERSION: str = "0.1.7"
 
 @derive(Copy, Eq)
 pub enum InstallResult {
@@ -176,7 +175,7 @@ fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id
     w.key("operation_id")
     w.str(id)
     w.key("installer")
-    w.str(INSTALLER_VERSION)
+    w.str(contracts.version.DECLARED_VERSION)
     w.key("operation")
     w.str(cap400(operation))
     w.key("result")

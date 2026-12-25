@@ -364,7 +364,7 @@ fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
     }
 }
 
-fn doc_check_generation_files(root: str, generation: GenerationId) -> Check needs { std.sys.Fs } {
+fn doc_check_generation_files(root: str, generation: state.GenerationId) -> Check needs { std.sys.Fs } {
     let dir = generation_dir(root, generation.clone())
     let required = [
         "release.json",
@@ -568,7 +568,7 @@ fn doc_collect_tree(tree: str, relative: str, mut out: Vec<DocIntegrityEntry>) -
     .Ok(())
 }
 
-fn doc_check_generation_integrity(root: str, generation: GenerationId) -> Check needs { std.sys.Fs } {
+fn doc_check_generation_integrity(root: str, generation: state.GenerationId) -> Check needs { std.sys.Fs } {
     let path = integrity_path(root.clone(), generation.clone())
     let bytes = match read_optional_bytes(path.clone(), 32u64 * 1024u64 * 1024u64) {
         .Ok(.Some(b)) => b,
@@ -687,7 +687,7 @@ fn doc_check_public_sidecar(root: str, mut checks: Vec<Check>) needs { std.sys.F
     }
 }
 
-fn doc_check_confirmation(active: GenerationId, confirmed: Option<GenerationId>, pending: bool) -> Check {
+fn doc_check_confirmation(active: state.GenerationId, confirmed: Option<state.GenerationId>, pending: bool) -> Check {
     match confirmed {
         .Some(c) => {
             if c == active {
@@ -706,7 +706,7 @@ fn doc_check_confirmation(active: GenerationId, confirmed: Option<GenerationId>,
     }
 }
 
-fn doc_checks_from_public(root: str, active: Option<GenerationId>, public: PublicStatus) -> Vec<Check> needs { std.sys.Fs } {
+fn doc_checks_from_public(root: str, active: Option<state.GenerationId>, public: PublicStatus) -> Vec<Check> needs { std.sys.Fs } {
     let checks = Vec.new<Check>()
     checks.push(check_new(
         "update state",
@@ -728,8 +728,8 @@ fn doc_checks_from_public(root: str, active: Option<GenerationId>, public: Publi
     }
     match active {
         .Some(act) => {
-            let confirmed: Option<GenerationId> = match public.last_confirmed.clone() {
-                .Some(raw) => parse_generation_id(raw),
+            let confirmed: Option<state.GenerationId> = match public.last_confirmed.clone() {
+                .Some(raw) => state.parse_generation_id(raw),
                 .None => .None,
             }
             checks.push(doc_check_confirmation(act, confirmed, public.pending.is_some()))
@@ -739,11 +739,11 @@ fn doc_checks_from_public(root: str, active: Option<GenerationId>, public: Publi
     checks
 }
 
-fn doc_check_update_state(root: str, active: Option<GenerationId>) -> Vec<Check> needs { std.sys.Fs } {
+fn doc_check_update_state(root: str, active: Option<state.GenerationId>) -> Vec<Check> needs { std.sys.Fs } {
     let read = read_state(root.clone())
-    let state: UpdateState = match read {
+    let state: state.UpdateState = match read {
         .Ok(.Some(s)) => s,
-        .Ok(.None) => empty(),
+        .Ok(.None) => state.empty(),
         .Err(err) => {
             match read_public_status(root.clone()) {
                 .Some(public) => return doc_checks_from_public(root.clone(), active, public),
@@ -794,7 +794,7 @@ fn doc_check_update_state(root: str, active: Option<GenerationId>) -> Vec<Check>
     }
     match active {
         .Some(act) => {
-            let confirmed: Option<GenerationId> = match state.confirmed.clone() {
+            let confirmed: Option<state.GenerationId> = match state.confirmed.clone() {
                 .Some(c) => .Some(c.generation),
                 .None => .None,
             }
@@ -962,7 +962,7 @@ pub fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, st
     checks.push(doc_check_update_root(options.root.clone()))
     checks.push(doc_check_environment(options.steam_home.clone()))
 
-    let active: Option<GenerationId> = .None
+    let active: Option<state.GenerationId> = .None
     let active_path = current_path(options.root.clone())
     if doc_file_exists(active_path.clone()) {
         match read_current(options.root.clone()) {

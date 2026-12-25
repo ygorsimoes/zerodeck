@@ -2,8 +2,10 @@ Package {
     name: "controller"
     version: "0.1.7"
     entry: "controller.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    // .Net enables the pinned catalog/release download client; .Random/.Scheduler mirror
+    // gateway_fetch's declared pkg/http coverage (the controller calls only Net, Poll and Clock).
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "activation", caps: [] }
         Dep { name: "archives", caps: [.Fs] }
@@ -12,13 +14,18 @@ Package {
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
         Dep { name: "host_fs", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "journal", caps: [] }
+        Dep { name: "network_policy", caps: [] }
         Dep { name: "plugins", caps: [] }
         Dep { name: "replay", caps: [] }
         Dep { name: "selection", caps: [] }
         Dep { name: "steam", caps: [] }
+        Dep { name: "staging", caps: [] }
         Dep { name: "steam_bundle", caps: [] }
+        Dep { name: "state", caps: [] }
         Dep { name: "storage", caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "trust", caps: [] }
+        Dep { name: "trust_crypto", caps: [] }
     ]
 }

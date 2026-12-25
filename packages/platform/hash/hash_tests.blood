@@ -22,3 +22,13 @@ test "sha1 known vectors empty abc and block boundary" {
     let two_blocks = bytes_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()
     assert std.enc.hex_str(sha1(two_blocks)) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
 }
+
+test "streaming Sha256 matches one-shot across split updates" {
+    let data = std.bytes.of_str("the quick brown fox jumps over the lazy dog")
+    let raw = data.view_of()
+    let h = Sha256.new()
+    h = h.update(raw[0u64..7u64])
+    h = h.update(raw[7u64..13u64])
+    h = h.update(raw[13u64..raw.len])
+    assert h.hex() == sha256_hex(raw)
+}

@@ -109,7 +109,7 @@ pub fn valid_sha256_hex(value: str) -> bool {
 }
 
 pub fn valid_version_label(value: str) -> bool {
-    valid_version(value.clone())
+    state.valid_version(value.clone())
 }
 
 fn valid_iso_sha(value: str) -> bool {
@@ -536,7 +536,7 @@ pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs 
 }
 
 /// Builds the redacted public snapshot from durable private state (`public_status.rs:106-140`).
-pub fn build_public_status(root: str, state: UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
+pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
     let current: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
         .None => .None,
@@ -616,7 +616,7 @@ pub fn build_public_status(root: str, state: UpdateState) -> PublicStatus needs 
     result
 }
 
-fn public_preview_of(session: PreviewSession) -> PublicPreview {
+fn public_preview_of(session: state.PreviewSession) -> PublicPreview {
     PublicPreview {
         pr: session.pr,
         version: session.version.clone(),
@@ -780,7 +780,7 @@ pub fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs 
 }
 
 /// Refreshes `<root>/public-status.json` for `state`; failures are swallowed (best effort).
-pub fn write_status_sidecar_best_effort(root: str, state: UpdateState) needs { std.sys.Fs, std.sys.Clock } {
+pub fn write_status_sidecar_best_effort(root: str, state: state.UpdateState) needs { std.sys.Fs, std.sys.Clock } {
     let status = build_public_status(root.clone(), state)
     let bytes = public_status_bytes(status)
     let path = public_status_path(root)
@@ -940,7 +940,7 @@ fn trim_path_punctuation(text: str) -> str {
 }
 
 /// Builds the full controller status document (`status_document` in `main.rs:3230-3286`).
-pub fn build_controller_status(root: str, state: UpdateState) -> ControllerStatus needs { std.sys.Fs } {
+pub fn build_controller_status(root: str, state: state.UpdateState) -> ControllerStatus needs { std.sys.Fs } {
     let active: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
         .None => .None,

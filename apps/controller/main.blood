@@ -34,6 +34,9 @@ pub struct Cli {
     pub subcommand: str,
     pub positionals: Vec<str>,
     pub channel: Option<str>,
+    pub metadata_url: Option<str>,
+    pub targets_url: Option<str>,
+    pub pr: Option<u64>,
     pub check_only: bool,
     pub read_only: bool,
     pub apply: bool,
@@ -82,6 +85,9 @@ fn main_defaults() -> Cli needs { std.sys.Env } {
         subcommand: "".clone(),
         positionals: Vec.new<str>(),
         channel: .None,
+        metadata_url: .None,
+        targets_url: .None,
+        pr: .None,
         check_only: false,
         read_only: false,
         apply: false,
@@ -209,6 +215,33 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
                         return .Err(main_usage("invalid value '${v}' for '--channel <CHANNEL>': possible values: stable, beta, testing"))
                     }
                     cli.channel = .Some(v)
+                    i = next
+                }
+                "--metadata-url" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--metadata-url".clone(), inline)?
+                    cli.metadata_url = .Some(v)
+                    i = next
+                }
+                "--targets-url" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--targets-url".clone(), inline)?
+                    cli.targets_url = .Some(v)
+                    i = next
+                }
+                "--pr" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--pr".clone(), inline)?
+                    let parsed: Result<u64, str> = try {
+                        .Ok(std.num.parse_u64(v.trim().clone())?)
+                    } catch {
+                        _ => .Err("invalid".clone())
+                    }
+                    match parsed {
+                        .Ok(n) => if n == 0u64 {
+                            return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number"))
+                        } else {
+                            cli.pr = .Some(n)
+                        },
+                        .Err(_) => return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number")),
+                    }
                     i = next
                 }
                 "--output" => {
@@ -377,7 +410,7 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
 }
 
 fn main_help_text() -> str {
-    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status      Print the installed, staged and pending state\n  doctor      Read-only diagnostics for the installation\n  update      Verify/stage a release or print an offline check report\n  upgrade     Activate the staged update (exit 75 when --start is required)\n  switch      Select stable, beta, back, an exact version or pr <N>\n  rollback    Restore the retained rollback generation\n  repair      Check the installation and reinstall via zerodeck-install\n  backup      Export plugin settings and data to a new verified archive (mode 0600)\n              --output must not already exist (existing files, symlinks and directories are refused)\n  restore     Restore plugin settings and data from a verified archive\n  uninstall   Remove the managed installation and keep user data\n  qam         Inspect or change the native QAM mode (status|off|auto|on)\n  reset-cef   Reset CEF safe mode using the local daemon\n  logs        Show bounded, redacted service logs\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version"
+    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status      Print the installed, staged and pending state\n  doctor      Read-only diagnostics for the installation\n  update      Verify/stage a release or print an offline check report\n  upgrade     Activate the staged update (exit 75 when --start is required)\n  switch      Select stable, beta, back, an exact version or pr <N>\n  preview     Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback    Restore the retained rollback generation\n  repair      Check the installation and reinstall via zerodeck-install\n  backup      Export plugin settings and data to a new verified archive (mode 0600)\n              --output must not already exist (existing files, symlinks and directories are refused)\n  restore     Restore plugin settings and data from a verified archive\n  uninstall   Remove the managed installation and keep user data\n  qam         Inspect or change the native QAM mode (status|off|auto|on)\n  reset-cef   Reset CEF safe mode using the local daemon\n  logs        Show bounded, redacted service logs\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version"
 }
 
 fn main_offline_supported(cli: Cli) -> bool {
@@ -389,13 +422,19 @@ fn main_offline_supported(cli: Cli) -> bool {
     if cli.subcommand == "switch" && cli.positionals.len() == 1u64 && cli.positionals[0u64] == "back" {
         return true
     }
+    if cli.subcommand == "preview" {
+        if cli.positionals.len() == 0u64 {
+            return cli.pr is .None
+        }
+        return cli.positionals[0u64] == "leave"
+    }
     false
 }
 
 fn main_json_supported(cli: Cli) -> bool {
     match cli.subcommand.clone() {
         "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
-        | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs" => true,
+        | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs" => true,
         _ => false,
     }
 }
@@ -422,6 +461,7 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     }
     if cli.subcommand != "status" && cli.subcommand != "doctor" && cli.subcommand != "update"
         && cli.subcommand != "upgrade" && cli.subcommand != "qam" && cli.subcommand != "switch"
+        && cli.subcommand != "preview"
         && cli.subcommand != "rollback" && cli.subcommand != "repair" && cli.subcommand != "backup"
         && cli.subcommand != "restore" && cli.subcommand != "uninstall"
         && cli.subcommand != "reset-cef" && cli.subcommand != "logs"
@@ -452,14 +492,15 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     if cli.subcommand == "upgrade" && cli.json && !cli.check {
         return .Err(op_fail("--json with `upgrade` requires `--check`"))
     }
+    let update_check = cli.check_only || cli.check
     if cli.subcommand == "update" {
-        if cli.read_only && !cli.check_only {
+        if cli.read_only && !update_check {
             return .Err(main_usage("`--read-only` requires `--check-only`"))
         }
-        if cli.offline && !cli.check_only {
+        if cli.offline && !update_check {
             return .Err(main_usage("`--offline` requires `--check-only`"))
         }
-        if cli.apply && cli.check_only {
+        if cli.apply && update_check {
             return .Err(main_usage("`--apply` cannot be used with `--check-only`"))
         }
         if cli.start && !cli.apply {
@@ -484,11 +525,16 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         }
     }
     if cli.subcommand == "switch" {
-        if cli.positionals.len() == 0u64 {
+        if cli.positionals.len() == 0u64 && cli.pr is .None {
             return .Err(main_usage("the following required arguments were not provided: <TARGET>..."))
         }
         if cli.positionals.len() > 2u64 {
             return .Err(main_usage("unexpected argument; switch accepts at most two target words"))
+        }
+    }
+    if cli.subcommand == "preview" {
+        if cli.positionals.len() > 2u64 {
+            return .Err(main_usage("unexpected argument; preview accepts at most two words"))
         }
     }
     .Ok(())
@@ -562,25 +608,28 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
 }
 
 fn main_dispatch(cli: Cli) -> OpOutcome needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
+    std.sys.Poll, gateway_fetch.HostResolver
 } {
     match cli.subcommand.clone() {
         "status" => main_status(cli.root.clone(), cli.json),
         "doctor" => main_doctor(cli.clone()),
-        "update" => op_update(
+        "update" => op_update_with_urls(
             cli.root.clone(),
             cli.channel.clone(),
-            cli.check_only,
+            cli.check_only || cli.check,
             cli.read_only,
             cli.offline,
             cli.json,
             cli.quiet,
             cli.apply,
             cli.start,
+            cli.metadata_url.clone(),
+            cli.targets_url.clone(),
         ),
         "upgrade" => {
             if cli.check {
-                op_update(
+                op_update_with_urls(
                     cli.root.clone(),
                     cli.channel.clone(),
                     true,
@@ -590,14 +639,33 @@ fn main_dispatch(cli: Cli) -> OpOutcome needs {
                     cli.quiet,
                     false,
                     false,
+                    cli.metadata_url.clone(),
+                    cli.targets_url.clone(),
                 )
             } else {
                 op_upgrade(cli.root.clone(), cli.start, cli.channel.clone(), cli.json)
             }
         }
         "switch" => {
-            let target = vec_join(cli.positionals.clone(), " ".clone())
+            let target = match cli.pr {
+                .Some(pr) => "pr ${pr}".clone(),
+                .None => vec_join(cli.positionals.clone(), " ".clone()),
+            }
             op_switch(cli.root.clone(), target, cli.start, cli.full, cli.json)
+        }
+        "preview" => {
+            let action = match cli.positionals.len() {
+                0u64 => if cli.pr is .Some(_) { "install".clone() } else { "leave".clone() },
+                _ => cli.positionals[0u64].clone(),
+            }
+            match action {
+                "install" => match cli.pr {
+                    .Some(pr) => op_switch_preview_online(cli.root.clone(), pr, cli.full, cli.json),
+                    .None => op_from_result(.Err(op_fail("preview install requires --pr <N>"))),
+                },
+                "leave" => op_switch(cli.root.clone(), "back".clone(), cli.start, false, cli.json),
+                _ => op_from_result(.Err(op_fail("unsupported preview action `${action}`; expected install or leave"))),
+            }
         }
         "rollback" => op_rollback(cli.root.clone(), cli.json),
         "repair" => op_repair(
@@ -662,7 +730,8 @@ fn main_dispatch(cli: Cli) -> OpOutcome needs {
 
 /// Runs one CLI invocation without calling `exit`; returns the exact streams and exit code.
 pub fn run_cli(args: [str]) -> OpOutcome needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
+    std.sys.Poll, gateway_fetch.HostResolver
 } {
     match parse_cli(args) {
         .Err(err) => OpOutcome {
@@ -716,9 +785,12 @@ fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn main() needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
+    std.sys.Poll
 } {
     let args = std.os.args()
-    let outcome = run_cli(args.view_of())
+    let outcome = provide { gateway_fetch.LiteralResolver } {
+        run_cli(args.view_of())
+    }
     main_emit(outcome)
 }

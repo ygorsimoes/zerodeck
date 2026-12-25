@@ -131,6 +131,53 @@ pub struct PendingCall {
     pub key: replay.DedupKey,
     pub subscribers: Vec<u64>,
     pub legacy: bool = false,
+    /// Monotonic admission timestamp in nanoseconds.
+    pub admitted_at_ns: u64 = 0u64,
+    /// Saturating monotonic deadline in nanoseconds (`0` means unset for legacy test fixtures).
+    pub deadline_ns: u64 = 0u64,
+    /// Estimated IPC line byte size counted toward `WORKER_MAX_QUEUED_CALL_BYTES`.
+    pub encoded_bytes: u64 = 0u64,
+}
+
+priv const DISPATCH_U64_MAX: u64 = 18446744073709551615u64
+
+priv fn dispatch_sat_add(a: u64, b: u64) -> u64 {
+    if b > DISPATCH_U64_MAX - a { DISPATCH_U64_MAX } else { a + b }
+}
+
+/// Server-side call deadline budget for `route` (60 s for plugin RPC, 30 min for install/uninstall).
+pub fn call_timeout_ns_for_route(route: str) -> u64 {
+    if route == "loader/install_plugin"
+        || route == "utilities/install_plugin"
+        || route == "loader/uninstall_plugin"
+    {
+        return contracts.limits.INSTALL_TIMEOUT_NS
+    }
+    contracts.limits.RPC_TIMEOUT_NS
+}
+
+priv fn plugin_active_calls(coord: CallCoordinator, plugin_name: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..coord.pending.len() {
+        if coord.pending[i].ipc_id.len() > 0u64 && coord.pending[i].plugin_name == plugin_name {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn plugin_queued_bytes(coord: CallCoordinator, plugin_name: str) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..coord.pending.len() {
+        if coord.pending[i].plugin_name == plugin_name {
+            total = dispatch_sat_add(total, coord.pending[i].encoded_bytes)
+        }
+    }
+    total
+}
+
+priv fn estimate_ipc_line_bytes(method_name: str, args_json: str) -> u64 {
+    dispatch_sat_add(64u64, dispatch_sat_add(method_name.len(), args_json.len()))
 }
 
 /// One promoted call ready to be written to its plugin worker.
@@ -186,7 +233,14 @@ pub struct CallCoordinator {
     pub plugin_reload_pending: Vec<str>,
     /// Spawn/preflight refusals by plugin name (reported as `Failed` in inventory summaries).
     pub plugin_failures: Vec<(str, str)>,
+    /// Per-plugin crash backoff and circuit-breaker state.
+    pub plugin_restarts: Vec<PluginRestartState>,
     pub plugin_generation: u64,
+    /// Resolved non-root worker identity (populated by `main.blood` when running as root).
+    pub host_uid: Option<u32>,
+    pub host_gid: Option<u32>,
+    pub host_groups: Vec<u32>,
+    pub host_identity_resolved: bool,
     /// Root-owned update state directory used by the QAM administration backend.
     pub update_root: str,
     /// Controller binary invoked with fixed typed admin subcommands.
@@ -243,7 +297,12 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         plugin_mutation_dirty: false,
         plugin_reload_pending: Vec.new<str>(),
         plugin_failures: Vec.new<(str, str)>(),
+        plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        host_uid: Option<u32>.None,
+        host_gid: Option<u32>.None,
+        host_groups: Vec.new<u32>(),
+        host_identity_resolved: false,
         update_root: "",
         controller_path: "",
         admin_authorization: "cli-only",
@@ -299,7 +358,12 @@ pub fn CallCoordinator.with_limits(
         plugin_mutation_dirty: false,
         plugin_reload_pending: Vec.new<str>(),
         plugin_failures: Vec.new<(str, str)>(),
+        plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        host_uid: Option<u32>.None,
+        host_gid: Option<u32>.None,
+        host_groups: Vec.new<u32>(),
+        host_identity_resolved: false,
         update_root: "",
         controller_path: "",
         admin_authorization: "cli-only",
@@ -332,6 +396,12 @@ pub enum DispatchAction {
     /// Admitted as `InFlight` without an execution permit yet; will be promoted on completion
     /// of an earlier call (or still reattach via `FULL_SYNC` after disconnect).
     Queued,
+    /// Execute a transactional plugin install against the daemon's live worker table.
+    InstallPlugin {
+        id: u64,
+        req: InstallRequest,
+        key: replay.DedupKey,
+    },
 }
 
 priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
@@ -541,6 +611,22 @@ pub fn CallCoordinator.handle_call_with(
                 let _ = coord.cache.complete(now_ns, key, frame)
                 return .SendNow { frame }
             }
+            if call.route == "loader/install_plugin" || call.route == "utilities/install_plugin" {
+                let req = match parse_install_request(call.args_json) {
+                    .Ok(r) => r,
+                    .Err(msg) => {
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: "ValueError", message: msg }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        return .SendNow { frame }
+                    }
+                }
+                if !coord.plugin_manager_ready {
+                    let frame = replay.ReplyFrame.Error { id: call.id, name: "BackendError", message: "plugin manager is not initialized" }
+                    let _ = coord.cache.complete(now_ns, key, frame)
+                    return .SendNow { frame }
+                }
+                return .InstallPlugin { id: call.id, req, key }
+            }
             if call.route == "loader/call_plugin_method" || call.route == "loader/call_legacy_plugin_method" {
                 let legacy_call = call.route == "loader/call_legacy_plugin_method"
                 match parse_plugin_rpc_args(legacy_call, call.args_json) {
@@ -550,9 +636,33 @@ pub fn CallCoordinator.handle_call_with(
                         return .SendNow { frame }
                     }
                     .Ok((plugin_name, method_name, forward_args, legacy_flag)) => {
+                        let call_bytes = estimate_ipc_line_bytes(method_name.clone(), forward_args.clone())
+                        if call_bytes > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+                            let frame = replay.ReplyFrame.Error {
+                                id: call.id,
+                                name: "ValueError",
+                                message: "plugin call payload exceeds IPC line limit",
+                            }
+                            let _ = coord.cache.complete(now_ns, key, frame)
+                            return .SendNow { frame }
+                        }
+                        if dispatch_sat_add(plugin_queued_bytes(coord.clone(), plugin_name.clone()), call_bytes)
+                            > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES
+                        {
+                            let frame = replay.ReplyFrame.Error {
+                                id: call.id,
+                                name: "TooManyPendingCalls",
+                                message: "plugin queued call byte budget exceeded",
+                            }
+                            let _ = coord.cache.complete(now_ns, key, frame)
+                            return .SendNow { frame }
+                        }
+                        let deadline_ns = dispatch_sat_add(now_ns, call_timeout_ns_for_route(call.route.clone()))
                         let subs = Vec.new<u64>()
                         subs.push(token_raw)
-                        if !coord.cache.try_acquire_permit(key) {
+                        let plugin_saturated = plugin_active_calls(coord.clone(), plugin_name.clone())
+                            >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS
+                        if plugin_saturated || !coord.cache.try_acquire_permit(key) {
                             coord.pending.push(PendingCall {
                                 ipc_id: "",
                                 plugin_name,
@@ -561,6 +671,9 @@ pub fn CallCoordinator.handle_call_with(
                                 key,
                                 subscribers: subs,
                                 legacy: legacy_flag,
+                                admitted_at_ns: now_ns,
+                                deadline_ns,
+                                encoded_bytes: call_bytes,
                             })
                             return .Queued
                         }
@@ -574,6 +687,9 @@ pub fn CallCoordinator.handle_call_with(
                             key: key.clone(),
                             subscribers: subs,
                             legacy: legacy_flag,
+                            admitted_at_ns: now_ns,
+                            deadline_ns,
+                            encoded_bytes: call_bytes,
                         })
                         return .InvokePlugin {
                             ipc_id,
@@ -612,6 +728,11 @@ pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
     let i = 0u64
     while i < n {
         if coord.pending[i].ipc_id.len() == 0u64 {
+            let pname = coord.pending[i].plugin_name.clone()
+            if plugin_active_calls(coord.clone(), pname) >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS {
+                i = i + 1u64
+                continue
+            }
             if !coord.cache.try_acquire_permit(coord.pending[i].key.clone()) {
                 return
             }
@@ -628,6 +749,42 @@ pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
         }
         i = i + 1u64
     }
+}
+
+/// Expires pending calls (both executing and queued, including disconnected calls) whose
+/// monotonic deadline has elapsed at `now_ns`. Completes them in the replay cache with
+/// `CallTimeoutError` so permits are released while keeping at-most-once `FULL_SYNC`
+/// reconciliation intact (without modifying `ReplayCache`'s `InFlight` non-expiry invariant).
+pub fn CallCoordinator.expire_pending_calls(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let kept = Vec.new<PendingCall>()
+    let expired_any = false
+    let old = std.mem.replace<Vec<PendingCall>>(mut coord.pending, Vec.new<PendingCall>())
+    for entry in move old {
+        if entry.deadline_ns > 0u64 && now_ns >= entry.deadline_ns {
+            expired_any = true
+            let frame = replay.ReplyFrame.Error {
+                id: entry.key.id,
+                name: "CallTimeoutError",
+                message: "plugin call timed out",
+            }
+            let _ = coord.cache.complete(now_ns, entry.key, frame)
+            let wire = encode_reply_frame(frame)
+            for tok in entry.subscribers {
+                out.push(OutboundWs { token_raw: tok, text: wire.clone() })
+            }
+        } else {
+            kept.push(entry)
+        }
+    }
+    coord.pending = kept
+    if expired_any {
+        coord.promote_waiting()
+    }
+    out
 }
 
 /// Drains invocations promoted by permit release so the caller can dispatch them to workers.

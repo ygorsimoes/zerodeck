@@ -1,6 +1,209 @@
 /// Reconciles live Python plugin workers with the daemon plugin catalog and persisted disabled
-/// list, stopping removed/disabled/reloaded workers and spawning enabled non-passive plugins.
+/// list, stopping removed/disabled/reloaded/stale workers and respawning enabled non-passive
+/// plugins with exponential backoff and a crash-loop circuit breaker (no reactor sleeps).
 namespace daemon
+
+/// Crash-loop window matching Rust `SupervisorConfig::default` (60 s).
+pub const PLUGIN_CRASH_WINDOW_NS: u64 = 60_000_000_000u64
+/// Maximum crashes/startup failures allowed within `PLUGIN_CRASH_WINDOW_NS`.
+pub const PLUGIN_MAX_CRASHES_IN_WINDOW: u64 = 5u64
+/// Uptime required to clear prior crash history and reset backoff (30 s).
+pub const PLUGIN_STABILITY_WINDOW_NS: u64 = 30_000_000_000u64
+/// Initial exponential backoff delay after an unexpected exit (1 s).
+pub const PLUGIN_INITIAL_BACKOFF_NS: u64 = 1_000_000_000u64
+/// Maximum exponential backoff delay (30 s).
+pub const PLUGIN_MAX_BACKOFF_NS: u64 = 30_000_000_000u64
+
+priv const RETRY_U64_MAX: u64 = 18446744073709551615u64
+
+/// Per-plugin supervisor restart tracking (backoff deadline, crash window, circuit breaker).
+pub struct PluginRestartState {
+    pub plugin_name: str,
+    pub recent_crashes_ns: Vec<u64>,
+    pub startup_failures: u64,
+    pub backoff_ns: u64,
+    pub next_retry_at_ns: u64,
+    pub tripped: bool,
+    pub last_spawned_at_ns: u64,
+}
+
+priv fn sat_add_ns(a: u64, b: u64) -> u64 {
+    if b > RETRY_U64_MAX - a { RETRY_U64_MAX } else { a + b }
+}
+
+priv fn next_backoff_ns(current_ns: u64) -> u64 {
+    if current_ns == 0u64 {
+        return PLUGIN_INITIAL_BACKOFF_NS
+    }
+    let doubled = sat_add_ns(current_ns, current_ns)
+    if doubled > PLUGIN_MAX_BACKOFF_NS {
+        PLUGIN_MAX_BACKOFF_NS
+    } else {
+        doubled
+    }
+}
+
+priv fn prune_crashes(crashes: Vec<u64>, now_ns: u64) -> Vec<u64> {
+    let kept = Vec.new<u64>()
+    for i in 0u64..crashes.len() {
+        let t = crashes[i]
+        if now_ns < t || (now_ns - t) < PLUGIN_CRASH_WINDOW_NS {
+            kept.push(t)
+        }
+    }
+    kept
+}
+
+/// Looks up restart/circuit-breaker state for `name`.
+pub fn plugin_restart_state(coord: CallCoordinator, name: str) -> Option<PluginRestartState> {
+    for i in 0u64..coord.plugin_restarts.len() {
+        let st = coord.plugin_restarts[i].clone()
+        if st.plugin_name == name {
+            return .Some(st)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` is currently waiting in exponential crash backoff.
+pub fn plugin_is_backing_off(coord: CallCoordinator, name: str) -> bool {
+    match plugin_restart_state(coord, name) {
+        .Some(st) => !st.tripped && st.next_retry_at_ns > 0u64,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `name` has tripped its crash-loop circuit breaker (`Failed`).
+pub fn plugin_is_tripped(coord: CallCoordinator, name: str) -> bool {
+    match plugin_restart_state(coord, name) {
+        .Some(st) => st.tripped,
+        .None => false,
+    }
+}
+
+/// Clears all restart/backoff/breaker history for `name`.
+pub fn clear_plugin_restart(mut coord: CallCoordinator, name: str) {
+    let next = Vec.new<PluginRestartState>()
+    for i in 0u64..coord.plugin_restarts.len() {
+        let st = coord.plugin_restarts[i].clone()
+        if st.plugin_name != name {
+            next.push(st)
+        }
+    }
+    coord.plugin_restarts = next
+}
+
+priv fn upsert_plugin_restart(mut coord: CallCoordinator, entry: PluginRestartState) {
+    let next = Vec.new<PluginRestartState>()
+    for i in 0u64..coord.plugin_restarts.len() {
+        let st = coord.plugin_restarts[i].clone()
+        if st.plugin_name != entry.plugin_name {
+            next.push(st)
+        }
+    }
+    next.push(entry.clone())
+    coord.plugin_restarts = next
+}
+
+/// Records the timestamp of a successful worker spawn without clearing crash history until
+/// `PLUGIN_STABILITY_WINDOW_NS` elapses.
+pub fn note_plugin_spawned(mut coord: CallCoordinator, name: str, now_ns: u64) {
+    let st = match plugin_restart_state(coord.clone(), name.clone()) {
+        .Some(existing) => PluginRestartState {
+            plugin_name: existing.plugin_name.clone(),
+            recent_crashes_ns: existing.recent_crashes_ns.clone(),
+            startup_failures: existing.startup_failures,
+            backoff_ns: existing.backoff_ns,
+            next_retry_at_ns: 0u64,
+            tripped: false,
+            last_spawned_at_ns: now_ns,
+        },
+        .None => PluginRestartState {
+            plugin_name: name.clone(),
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 0u64,
+            backoff_ns: PLUGIN_INITIAL_BACKOFF_NS,
+            next_retry_at_ns: 0u64,
+            tripped: false,
+            last_spawned_at_ns: now_ns,
+        },
+    }
+    upsert_plugin_restart(mut coord, st)
+}
+
+/// Records a worker crash or startup failure, updates inventory `plugin_failures`, computes the
+/// next backoff deadline, and trips the crash-loop circuit breaker when the threshold is reached.
+pub fn record_plugin_crash(
+    mut coord: CallCoordinator,
+    name: str,
+    reason: str,
+    now_ns: u64,
+    is_startup_failure: bool,
+) {
+    plugin_failure_set(mut coord, name.clone(), reason)
+    let st = match plugin_restart_state(coord.clone(), name.clone()) {
+        .Some(existing) => existing,
+        .None => PluginRestartState {
+            plugin_name: name.clone(),
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 0u64,
+            backoff_ns: PLUGIN_INITIAL_BACKOFF_NS,
+            next_retry_at_ns: 0u64,
+            tripped: false,
+            last_spawned_at_ns: 0u64,
+        },
+    }
+    let stable = !is_startup_failure
+        && st.last_spawned_at_ns > 0u64
+        && now_ns >= st.last_spawned_at_ns
+        && (now_ns - st.last_spawned_at_ns) >= PLUGIN_STABILITY_WINDOW_NS
+    let crashes = if stable {
+        Vec.new<u64>()
+    } else {
+        prune_crashes(st.recent_crashes_ns, now_ns)
+    }
+    let backoff = if stable || st.backoff_ns == 0u64 {
+        PLUGIN_INITIAL_BACKOFF_NS
+    } else {
+        st.backoff_ns
+    }
+    let startup_failures = if stable {
+        0u64
+    } else if is_startup_failure {
+        st.startup_failures + 1u64
+    } else {
+        0u64
+    }
+    crashes.push(now_ns)
+    let tripped = st.tripped
+        || startup_failures >= PLUGIN_MAX_CRASHES_IN_WINDOW
+        || crashes.len() >= PLUGIN_MAX_CRASHES_IN_WINDOW
+    let next_retry = if tripped {
+        RETRY_U64_MAX
+    } else {
+        sat_add_ns(now_ns, backoff)
+    }
+    let next_backoff = if tripped { backoff } else { next_backoff_ns(backoff) }
+    upsert_plugin_restart(
+        mut coord,
+        PluginRestartState {
+            plugin_name: name.clone(),
+            recent_crashes_ns: crashes,
+            startup_failures,
+            backoff_ns: next_backoff,
+            next_retry_at_ns: next_retry,
+            tripped,
+            last_spawned_at_ns: 0u64,
+        },
+    )
+    coord.plugin_mutation_dirty = true
+}
+
+/// Returns `true` when any descriptor field of the catalog entry differs from the running worker.
+/// Mirrors Rust `metadata_changed = refreshed != existing` (`manager.rs:477`).
+pub fn plugin_descriptor_changed(running: DiscoveredPlugin, catalog: DiscoveredPlugin) -> bool {
+    running != catalog
+}
 
 priv fn coord_plugin_by_name(coord: CallCoordinator, name: str) -> Option<DiscoveredPlugin> {
     for i in 0u64..coord.plugins.len() {
@@ -39,6 +242,15 @@ priv fn worker_present(workers: Vec<PluginWorker>, name: str) -> bool {
     false
 }
 
+priv fn worker_matches_catalog(workers: Vec<PluginWorker>, p: DiscoveredPlugin) -> bool {
+    for i in 0u64..workers.len_linear() {
+        if !workers.items[i].dead && workers.items[i].info.name == p.name {
+            return !plugin_descriptor_changed(workers.items[i].info.clone(), p)
+        }
+    }
+    false
+}
+
 priv fn plugin_should_run(coord: CallCoordinator, p: DiscoveredPlugin) -> bool {
     if coord.safe_mode || p.passive || coord_plugin_disabled(coord.clone(), p.name.clone()) {
         return false
@@ -47,7 +259,145 @@ priv fn plugin_should_run(coord: CallCoordinator, p: DiscoveredPlugin) -> bool {
     coord.python_host_ready || p.has_native_backend
 }
 
-/// Brings worker processes in line with the catalog after a plugin mutation or reload.
+priv fn plugin_retry_allowed(coord: CallCoordinator, name: str, now_ns: u64) -> bool {
+    match plugin_restart_state(coord, name) {
+        .None => true,
+        .Some(st) => {
+            if st.tripped {
+                return false
+            }
+            st.next_retry_at_ns == 0u64 || now_ns >= st.next_retry_at_ns
+        }
+    }
+}
+
+priv fn reconcile_needed(
+    coord: CallCoordinator,
+    workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> bool {
+    if coord.plugin_mutation_dirty || coord.plugin_reload_pending.len() > 0u64 {
+        return true
+    }
+    for i in 0u64..workers.len_linear() {
+        if workers.items[i].dead {
+            return true
+        }
+    }
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if !plugin_should_run(coord.clone(), p.clone()) {
+            continue
+        }
+        if !worker_matches_catalog(workers, p.clone()) {
+            if plugin_retry_allowed(coord.clone(), p.name.clone(), now_ns)
+                || worker_present(workers, p.name.clone())
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Brings worker processes in line with the catalog at monotonic timestamp `now_ns`.
+/// Restarts workers whose descriptor changed, automatically recovers dead workers with backoff
+/// and crash-loop circuit breaking, and never sleeps on the reactor loop.
+pub fn reconcile_plugin_workers_at(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    cfg: DaemonConfig,
+    now_ns: u64,
+) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+} {
+    if !reconcile_needed(coord.clone(), workers, now_ns) {
+        return
+    }
+    let reloaded_list = coord.plugin_reload_pending.clone()
+    for i in 0u64..reloaded_list.len() {
+        let rname = reloaded_list[i].clone()
+        clear_plugin_restart(mut coord, rname.clone())
+        plugin_failure_clear(mut coord, rname)
+    }
+
+    let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
+    for w in move old {
+        let name = w.info.name.clone()
+        let dead = w.dead
+        let crash_recorded = w.crash_recorded
+        let reloaded = coord_reload_wanted(coord.clone(), name.clone())
+        let catalog_opt = coord_plugin_by_name(coord.clone(), name.clone())
+        let desc_changed = match catalog_opt.clone() {
+            .None => false,
+            .Some(p) => plugin_descriptor_changed(w.info.clone(), p),
+        }
+        if desc_changed {
+            clear_plugin_restart(mut coord, name.clone())
+            plugin_failure_clear(mut coord, name.clone())
+        }
+        let stop = dead
+            || reloaded
+            || match catalog_opt.clone() {
+                .None => true,
+                .Some(p) => desc_changed || !plugin_should_run(coord.clone(), p),
+            }
+        if stop {
+            if dead && !crash_recorded && !reloaded && !desc_changed {
+                if catalog_opt is .Some(p) {
+                    if plugin_should_run(coord.clone(), p) {
+                        record_plugin_crash(
+                            mut coord,
+                            name.clone(),
+                            "plugin worker exited unexpectedly".clone(),
+                            now_ns,
+                            false,
+                        )
+                    }
+                }
+            }
+            let _ = w.stop()
+            if catalog_opt is .None {
+                clear_plugin_restart(mut coord, name.clone())
+                plugin_failure_clear(mut coord, name)
+            }
+        } else {
+            workers.push_linear(move w)
+        }
+    }
+    coord.plugin_reload_pending = Vec.new<str>()
+    for i in 0u64..coord.plugins.len() {
+        let p = coord.plugins[i].clone()
+        if !plugin_should_run(coord.clone(), p.clone()) {
+            plugin_failure_clear(mut coord, p.name.clone())
+            clear_plugin_restart(mut coord, p.name.clone())
+            continue
+        }
+        if worker_present(workers, p.name.clone()) {
+            continue
+        }
+        if !plugin_retry_allowed(coord.clone(), p.name.clone(), now_ns) {
+            continue
+        }
+        coord.plugin_generation = coord.plugin_generation + 1u64
+        match spawn_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation) {
+            .Ok(w) => {
+                plugin_failure_clear(mut coord, p.name.clone())
+                note_plugin_spawned(mut coord, p.name.clone(), now_ns)
+                workers.push_linear(move w)
+            }
+            .Err(err) => {
+                record_plugin_crash(mut coord, p.name.clone(), err, now_ns, true)
+            }
+        }
+    }
+    coord.plugin_mutation_dirty = false
+}
+
+/// Brings worker processes in line with the catalog using the current monotonic clock.
 pub fn reconcile_plugin_workers(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
@@ -60,49 +410,70 @@ pub fn reconcile_plugin_workers(
     std.sys.Fs,
     storage.SafeFs,
 } {
-    if !coord.plugin_mutation_dirty && coord.plugin_reload_pending.len() == 0u64 {
-        return
+    reconcile_plugin_workers_at(mut coord, mut workers, cfg, std.sys.Clock.now())
+}
+
+test "W3-2.4 plugin_descriptor_changed detects revision, version, entrypoint, api_version, and flags changes" {
+    let base = DiscoveredPlugin {
+        name: "Demo",
+        dir: "/plugins/Demo",
+        entrypoint: "/plugins/Demo/main.py",
+        version: .Some("1.0.0"),
+        api_version: 1i64,
+        passive: false,
+        root_flag: false,
+        directory: "Demo",
+        revision: .Some("aaaa"),
     }
-    let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
-    for w in move old {
-        let name = w.info.name.clone()
-        let directory = w.info.directory.clone()
-        let dead = w.dead
-        let stop = dead
-            || coord_reload_wanted(coord.clone(), name.clone())
-            || match coord_plugin_by_name(coord.clone(), name.clone()) {
-                .None => true,
-                .Some(p) => {
-                    p.directory != directory
-                        || !plugin_should_run(coord.clone(), p)
-                }
-            }
-        if stop {
-            let _ = w.stop()
-        } else {
-            workers.push_linear(move w)
-        }
+    assert !plugin_descriptor_changed(base.clone(), base.clone())
+    let rev = base.clone()
+    rev.revision = .Some("bbbb")
+    assert plugin_descriptor_changed(base.clone(), rev)
+    let ver = base.clone()
+    ver.version = .Some("1.0.1")
+    assert plugin_descriptor_changed(base.clone(), ver)
+    let ep = base.clone()
+    ep.entrypoint = "/plugins/Demo/alt.py"
+    assert plugin_descriptor_changed(base.clone(), ep)
+    let api = base.clone()
+    api.api_version = 2i64
+    assert plugin_descriptor_changed(base.clone(), api)
+    let root = base.clone()
+    root.root_flag = true
+    assert plugin_descriptor_changed(base, root)
+}
+
+test "W3-2.9 crash backoff escalates, resets after stability window, and trips breaker after 5 crashes" {
+    let coord = CallCoordinator.new()
+    let t0: u64 = 1_000_000_000_000u64
+
+    record_plugin_crash(mut coord, "Flaky", "boom 1", t0, false)
+    let s1 = match plugin_restart_state(coord.clone(), "Flaky") {
+        .Some(s) => s,
+        .None => { assert false; return }
     }
-    coord.plugin_reload_pending = Vec.new<str>()
-    for i in 0u64..coord.plugins.len() {
-        let p = coord.plugins[i].clone()
-        if !plugin_should_run(coord.clone(), p.clone()) {
-            plugin_failure_clear(mut coord, p.name.clone())
-            continue
-        }
-        if worker_present(workers, p.name.clone()) {
-            continue
-        }
-        coord.plugin_generation = coord.plugin_generation + 1u64
-        match spawn_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation) {
-            .Ok(w) => {
-                plugin_failure_clear(mut coord, p.name.clone())
-                workers.push_linear(move w)
-            }
-            .Err(err) => {
-                plugin_failure_set(mut coord, p.name.clone(), err)
-            }
-        }
+    assert !s1.tripped
+    assert s1.next_retry_at_ns == t0 + 1_000_000_000u64
+    assert plugin_is_backing_off(coord.clone(), "Flaky")
+    assert plugin_failure_reason(coord.clone(), "Flaky") is .Some(_)
+
+    // Stability window resets crash history and backoff.
+    note_plugin_spawned(mut coord, "Flaky", t0 + 2_000_000_000u64)
+    record_plugin_crash(mut coord, "Flaky", "after stable", t0 + 35_000_000_000u64, false)
+    let s_stable = match plugin_restart_state(coord.clone(), "Flaky") {
+        .Some(s) => s,
+        .None => { assert false; return }
     }
-    coord.plugin_mutation_dirty = false
+    assert s_stable.recent_crashes_ns.len() == 1u64
+    assert s_stable.next_retry_at_ns == t0 + 36_000_000_000u64
+
+    // Rapid crashes trip the breaker at 5 crashes in the window.
+    let i = 1u64
+    while i < PLUGIN_MAX_CRASHES_IN_WINDOW {
+        record_plugin_crash(mut coord, "Flaky", "crash ${i}", t0 + 35_000_000_000u64 + i * 1_000_000_000u64, false)
+        i = i + 1u64
+    }
+    assert plugin_is_tripped(coord.clone(), "Flaky")
+    assert !plugin_is_backing_off(coord.clone(), "Flaky")
+    assert !plugin_retry_allowed(coord, "Flaky", t0 + 1_000_000_000_000u64)
 }

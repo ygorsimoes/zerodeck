@@ -139,7 +139,7 @@ priv fn process_ws_message(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
         .Invalid { id, code: _, message } => {
@@ -170,6 +170,14 @@ priv fn process_ws_message(
                         enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                     }
                 }
+                .InstallPlugin { id, req, key } => {
+                    let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                        .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                        .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                    }
+                    let _ = coord.cache.complete(now_ns, key, frame)
+                    enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                }
                 .Joined => {}
                 .Queued => {}
             }
@@ -196,6 +204,14 @@ priv fn process_ws_message(
                         for item in errs {
                             enqueue_to_token(mut ws_loop, item.token_raw, item.text)
                         }
+                    }
+                    .InstallPlugin { id, req, key } => {
+                        let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                            .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                            .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                        }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
                     .Joined => {}
                     .Queued => {}
@@ -242,12 +258,27 @@ priv fn poll_workers(
         }
         if !was_dead && workers.items[i].dead {
             let pname = workers.items[i].info.name.clone()
+            workers.items[i].crash_recorded = true
+            record_plugin_crash(
+                mut coord,
+                pname.clone(),
+                "plugin worker exited unexpectedly".clone(),
+                now_ns,
+                false,
+            )
             let outs = coord.discard_plugin_calls(now_ns, pname)
             for item in outs {
                 enqueue_to_token(mut ws_loop, item.token_raw, item.text)
             }
         }
     }
+    let expired_outs = coord.expire_pending_calls(now_ns)
+    if !expired_outs.is_empty() {
+        for item in expired_outs {
+            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+        }
+    }
+    dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
 }
 
 priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net } {
@@ -514,6 +545,10 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
         }
     }
+    coord.host_uid = eff_cfg.host_uid
+    coord.host_gid = eff_cfg.host_gid
+    coord.host_groups = eff_cfg.host_groups.clone()
+    coord.host_identity_resolved = true
     if !eff_cfg.safe_mode && python_host_ready {
         let gen_seq: u64 = 1u64
         for idx in 0u64..coord.plugins.len() {
@@ -530,11 +565,12 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
             match spawn_plugin_worker(eff_cfg.clone(), p, gen_seq) {
                 .Ok(w) => {
+                    note_plugin_spawned(mut coord, pname.clone(), std.sys.Clock.now())
                     std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${pname} pid=${w.pid}")
                     workers.push_linear(move w)
                 }
                 .Err(err) => {
-                    plugin_failure_set(mut coord, pname.clone(), err.clone())
+                    record_plugin_crash(mut coord, pname.clone(), err.clone(), std.sys.Clock.now(), true)
                     std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
                 }
             }
@@ -659,7 +695,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
 
             // Poll Python workers for completed IPC replies and route them to attached WS clients.
             poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
-            reconcile_plugin_workers(mut coord, mut workers, eff_cfg.clone())
+            reconcile_plugin_workers_at(mut coord, mut workers, eff_cfg.clone(), now_ns)
             persist_settings_if_dirty(mut coord, cfg.settings_dir)
 
             // Exit promptly once draining finishes or the 12 s budget elapses.

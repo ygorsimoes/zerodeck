@@ -69,6 +69,7 @@ test "all 25 WS routes dispatch with their expected contract behavior" {
         let outcome = match act {
             .SendNow { frame } => reply_or_error(frame),
             .InvokePlugin { .. } => "invoke",
+            .InstallPlugin { .. } => "install",
             .Joined => "joined",
             .Queued => "queued",
         }
@@ -113,6 +114,7 @@ test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
         let outcome = match act {
             .SendNow { frame } => reply_or_error(frame),
             .InvokePlugin { .. } => "invoke",
+            .InstallPlugin { .. } => "install",
             .Joined => "joined",
             .Queued => "queued",
         }

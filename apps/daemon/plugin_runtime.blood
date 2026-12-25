@@ -654,7 +654,8 @@ fn decode_file_uri(raw: str) -> Result<str, (str, str)> {
     .Err(("ValueError", "invalid file:// URI `${raw}`".clone()))
 }
 
-/// Installs a plugin from a local or remote ZIP/TAR archive using the transactional journal layout.
+/// Installs a plugin from a local or remote ZIP/TAR archive using the transactional journal layout,
+/// verifying backend readiness before confirming and rolling back on failure.
 pub fn install_plugin_managed(
     mut coord: CallCoordinator,
     req: InstallRequest,
@@ -664,6 +665,33 @@ pub fn install_plugin_managed(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let temp_workers = Vec.new_linear<PluginWorker>()
+    defer stop_all_workers(move temp_workers)
+    install_plugin_managed_with_workers(mut coord, mut temp_workers, req, false, std.sys.Clock.now())
+}
+
+/// Same as `install_plugin_managed`, coordinating directly with the live daemon worker table.
+pub fn install_plugin_managed_with_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    req: InstallRequest,
+    keep_worker: bool,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
@@ -942,6 +970,21 @@ pub fn install_plugin_managed(
             return .Err(err)
         }
     }
+    let existing_name: Option<str> = match existing.clone() {
+        .Some(p) => .Some(p.name.clone()),
+        .None => .None,
+    }
+    let eff_cfg = config_from_coord(coord.clone())
+    let had_running_worker = match existing_name.clone() {
+        .Some(prev_name) => {
+            let was_active = stop_worker_by_name(mut workers, prev_name.clone())
+            if was_active {
+                let _ = coord.discard_plugin_calls(now_ns, prev_name)
+            }
+            was_active
+        }
+        .None => false,
+    }
     let backup_path = "${plugins_dir}/${backup_name}"
     if replaced {
         if lstat_optional(target_path.clone()) is .Some(_) {
@@ -963,37 +1006,26 @@ pub fn install_plugin_managed(
             return .Err(("BackendError", "cannot move the installed plugin into place".clone()))
         }
     }
-    let published = match plugins.on_published(journal.clone()) {
-        .Ok(j) => j,
-        .Err(_) => journal.clone(),
+    let pending = PendingReplacement {
+        directory: target_dir_name.clone(),
+        target_path: target_path.clone(),
+        backup_path: backup_path.clone(),
+        journal_path: journal_path.clone(),
+        staging_root: staging_root.clone(),
+        replaced,
+        journal,
     }
-    if write_journal(journal_path.clone(), published.clone()) is .Err(_) {
-        let _ = try std.sys.Fs.remove_tree(target_path.clone())
-        if replaced && lstat_optional(backup_path.clone()) is .Some(_) {
-            let _ = try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))
-        }
-        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(journal_path.clone()))
-        remove_tree_quiet(staging_root)
-        return .Err(("BackendError", "cannot record plugin install publication".clone()))
-    }
-    let confirmed = match plugins.on_confirmed(published.clone()) {
-        .Ok(j) => j,
-        .Err(_) => published.clone(),
-    }
-    let _ = write_journal(journal_path.clone(), confirmed.clone())
-    if replaced {
-        remove_path_quiet(backup_path)
-    }
-    remove_path_quiet(journal_path)
-    remove_tree_quiet(staging_root)
-
-    let discovered = match discover_single_plugin(target_path.clone(), target_dir_name.clone()) {
-        .Ok(p) => p,
-        .Err(msg) => return .Err(("BackendError", msg)),
-    }
-    replace_plugin_entry(mut coord, discovered.clone())
-    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(replaced)}}"
-    .Ok(outcome)
+    finalize_swapped_install(
+        mut coord,
+        mut workers,
+        eff_cfg,
+        pending,
+        existing_name,
+        actual_sha,
+        had_running_worker,
+        keep_worker,
+        now_ns,
+    )
 }
 
 /// Enables or disables an installed plugin by manifest name and persists `loader.json`.
@@ -1247,12 +1279,33 @@ pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker
         }
         let loadable = !disabled && !coord.safe_mode
         let failure = plugin_failure_reason(coord.clone(), entry.name.clone())
-        let state = match failure.clone() {
-            .Some(_) => "Failed".clone(),
-            .None => match worker_state_for(workers, entry.name.clone()) {
-                .Some(s) => s,
-                .None => "Stopped".clone(),
-            },
+        let state = match worker_state_for(workers, entry.name.clone()) {
+            .Some(s) => {
+                if s == "Stopped" {
+                    if plugin_is_tripped(coord.clone(), entry.name.clone()) {
+                        "Failed".clone()
+                    } else if plugin_is_backing_off(coord.clone(), entry.name.clone()) {
+                        "BackingOff".clone()
+                    } else if failure is .Some(_) {
+                        "Failed".clone()
+                    } else {
+                        s
+                    }
+                } else {
+                    s
+                }
+            }
+            .None => {
+                if plugin_is_tripped(coord.clone(), entry.name.clone()) {
+                    "Failed".clone()
+                } else if plugin_is_backing_off(coord.clone(), entry.name.clone()) {
+                    "BackingOff".clone()
+                } else if failure is .Some(_) {
+                    "Failed".clone()
+                } else {
+                    "Stopped".clone()
+                }
+            }
         }
         let summary = PluginSummaryDto {
             name: entry.name.clone(),
@@ -1453,9 +1506,15 @@ pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>
             .Some(v) => v,
             .None => {
                 let failure = plugin_failure_reason(coord.clone(), name.clone())
-                let state = match failure {
-                    .Some(_) => "Failed".clone(),
-                    .None => "Stopped".clone(),
+                let state = if plugin_is_tripped(coord.clone(), name.clone()) {
+                    "Failed".clone()
+                } else if plugin_is_backing_off(coord.clone(), name.clone()) {
+                    "BackingOff".clone()
+                } else {
+                    match failure {
+                        .Some(_) => "Failed".clone(),
+                        .None => "Stopped".clone(),
+                    }
                 }
                 PluginHealthDto {
                     name: name.clone(),

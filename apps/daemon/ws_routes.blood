@@ -274,17 +274,15 @@ pub fn dispatch_route(
         return .Ok("true")
     }
     if route == "loader/install_plugin" || route == "utilities/install_plugin" {
-        let req = match parse_install_request(args_json) {
+        let _ = match parse_install_request(args_json) {
             .Ok(r) => r,
             .Err(msg) => return .Err(("ValueError", msg)),
         }
         if !coord.plugin_manager_ready {
             return .Err(("BackendError", "plugin manager is not initialized"))
         }
-        match install_plugin_managed(mut coord, req) {
-            .Ok(result) => return .Ok(result),
-            .Err(err) => return .Err(err),
-        }
+        // Installs run transactionally against the live worker table via `DispatchAction.InstallPlugin`.
+        return .Err(("BackendError", "plugin install must run through the daemon worker loop"))
     }
     if route == "loader/uninstall_plugin" {
         let parsed = match parse_uninstall_args(args_json) {

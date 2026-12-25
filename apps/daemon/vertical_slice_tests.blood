@@ -292,6 +292,9 @@ priv fn pump_daemon(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
 } {
     let t = 0u64
     while t < turns {
@@ -350,6 +353,9 @@ priv fn roundtrip_ws(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
 } {
     let _ = client.send_ws_text(text)
     let received = Vec.new<str>()
@@ -402,6 +408,9 @@ priv fn upgrade_ws(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
 } {
     let req = make_upgrade_request(path_and_query, extra_headers)
     let _ = client.send_nb(req.view_of())
@@ -941,6 +950,9 @@ priv fn http_once_test(
     std.sys.Random,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    processes.SpawnHost,
+    storage.SafeFs,
 } {
     let client = match (try open_client(port)) {
         .Ok(c) => c,

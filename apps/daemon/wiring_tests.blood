@@ -280,6 +280,7 @@ priv fn w_pump(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
     storage.SafeFs,
 } {
@@ -338,6 +339,7 @@ priv fn w_upgrade(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
     storage.SafeFs,
 } {
@@ -384,6 +386,7 @@ priv fn w_roundtrip(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
     storage.SafeFs,
 } {
@@ -495,6 +498,7 @@ priv fn w_ws_call(
     std.sys.Random,
     processes.SpawnHost,
     std.sys.Unix,
+    storage.SafeFs,
     tls_native.TlsClient,
     storage.SafeFs,
 } {

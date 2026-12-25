@@ -82,6 +82,7 @@ pub linear struct PluginWorker {
     pub scratch: std.bytes.Bytes,
     pub tx_off: u64,
     pub dead: bool,
+    pub crash_recorded: bool = false,
 }
 
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
@@ -1005,6 +1006,9 @@ pub fn PluginWorker.enqueue_call(
     }
     let legacy_tail = if legacy { ",\"legacy\":true" } else { "" }
     let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}${legacy_tail}}\n"
+    if line.len() > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+        return false
+    }
     w.tx_buf.push_str(line)
     let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
     w.tx_off = next_off
@@ -1081,6 +1085,7 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
         scratch: _,
         tx_off: _,
         dead: _,
+        crash_recorded: _,
     } = move w
     std.sys.Net.close_quiet(move sock)
     std.sys.Net.close_quiet(move out_fd)

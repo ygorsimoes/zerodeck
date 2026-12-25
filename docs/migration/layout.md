@@ -36,7 +36,7 @@ contracts/
 hosts/
   python/                     # zerodeck-py-host, no third-party runtime dependencies
 frontend/                     # @zerodeck/frontend (React externalized to Steam CEF globals)
-crates/*                      # being removed in block 15 (legacy Rust crates)
+crates/*                      # REMOVED in block 15 — see docs/migration/rust-removal.md
 deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical notes, site
 ```
 
@@ -135,7 +135,7 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | `contracts/dto` | 43 neutral DTO descriptions (`schema: 1`) plus `README.md`; source of truth for `tools/dto-gen` and the committed `frontend/src/protocol/generated/` files |
 | `hosts/python` | `zerodeck-py-host` Python 3.10+ plugin worker host; `dependencies = []`; tests in `hosts/python/tests` |
 | `frontend` | `@zerodeck/frontend` React/TypeScript UI for Steam CEF; React externalized to `SP_REACT`/`SP_JSX`/`SP_REACTDOM`; `tests/` (unit), `e2e/` (Playwright), `scripts/` |
-| `crates/*` | Legacy Rust crates — **being removed in block 15**: `zerodeck-cef`, `zerodeck-core`, `zerodeck-platform`, `zerodeck-plugin-host`, `zerodeck-protocol`, `zerodeck-recover`, `zerodeck-release`, `zerodeck-server`, `zerodeck-tui`, `zerodeck-updater`, `zerodeckd` |
+| `crates/*` | **Removed in block 15** (see [`rust-removal.md`](rust-removal.md)): former Rust crates `zerodeck-cef`, `zerodeck-core`, `zerodeck-platform`, `zerodeck-plugin-host`, `zerodeck-protocol`, `zerodeck-recover`, `zerodeck-release`, `zerodeck-server`, `zerodeck-tui`, `zerodeck-updater`, `zerodeckd` |
 | `deploy`, `scripts`, `website`, `docs`, `notes` | systemd/Polkit/update/perf assets, helper probes, documentation site, architecture/guides/migration docs, historical review/validation notes |
 
 ## Naming deviations (list only — no renames in this block)

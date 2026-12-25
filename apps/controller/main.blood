@@ -66,6 +66,13 @@ pub struct Cli {
     pub discard_request: bool,
     pub generation_archive: Option<str>,
     pub generation_sha256: Option<str>,
+    /// `--generation <digest>` for bootstrap (repair falls back to it as an archive path).
+    pub generation: Option<str>,
+    pub prepare: bool,
+    pub confirm: bool,
+    pub convert_existing_zerodeck: bool,
+    pub directory: Option<str>,
+    pub expected_name: Option<str>,
 }
 
 fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -125,6 +132,12 @@ fn main_defaults() -> Cli needs { std.sys.Env } {
         discard_request: false,
         generation_archive: .None,
         generation_sha256: .None,
+        generation: .None,
+        prepare: false,
+        confirm: false,
+        convert_existing_zerodeck: false,
+        directory: .None,
+        expected_name: .None,
     }
 }
 
@@ -336,7 +349,32 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
                 }
                 "--generation" => {
                     let (v, next) = main_flag_value(args, i + 1u64, "--generation".clone(), inline)?
-                    cli.generation_archive = .Some(v)
+                    cli.generation = .Some(v)
+                    i = next
+                }
+                "--prepare" => {
+                    main_bool_inline("--prepare".clone(), inline)?
+                    cli.prepare = true
+                    i = i + 1u64
+                }
+                "--confirm" => {
+                    main_bool_inline("--confirm".clone(), inline)?
+                    cli.confirm = true
+                    i = i + 1u64
+                }
+                "--convert-existing-zerodeck" => {
+                    main_bool_inline("--convert-existing-zerodeck".clone(), inline)?
+                    cli.convert_existing_zerodeck = true
+                    i = i + 1u64
+                }
+                "--directory" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--directory".clone(), inline)?
+                    cli.directory = .Some(v)
+                    i = next
+                }
+                "--expected-name" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--expected-name".clone(), inline)?
+                    cli.expected_name = .Some(v)
                     i = next
                 }
                 "--generation-sha256" => {
@@ -480,7 +518,7 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
 }
 
 fn main_help_text() -> str {
-    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status           Print the installed, staged and pending state\n  doctor           Read-only diagnostics for the installation\n  update           Verify/stage a release or print an offline check report\n  upgrade          Activate the staged update (exit 75 when --start is required)\n  switch           Select stable, beta, back, an exact version or pr <N>\n  preview          Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback         Restore the retained rollback generation\n  repair           Check the installation and reinstall via zerodeck-install\n  backup           Export plugin settings and data to a new verified archive (mode 0600)\n                   --output must not already exist (existing files, symlinks and directories are refused)\n  restore          Restore plugin settings and data from a verified archive\n  uninstall        Remove the managed installation and keep user data\n  qam              Inspect or change the native QAM mode (status|off|auto|on)\n  dashboard        Open the interactive terminal dashboard [alias: tui]\n  reset-cef        Reset CEF safe mode using the local daemon\n  logs             Show bounded, redacted service logs\n  recover          Reconcile an interrupted activation or discard a stale apply request\n  admin            Manage typed QAM administrative plans\n  steam-preflight  Inspect or configure Steam CEF remote debugging marker\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version"
+    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status           Print the installed, staged and pending state\n  doctor           Read-only diagnostics for the installation\n  update           Verify/stage a release or print an offline check report\n  upgrade          Activate the staged update (exit 75 when --start is required)\n  switch           Select stable, beta, back, an exact version or pr <N>\n  preview          Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback         Restore the retained rollback generation\n  repair           Check the installation and reinstall via zerodeck-install\n  backup           Export plugin settings and data to a new verified archive (mode 0600)\n                   --output must not already exist (existing files, symlinks and directories are refused)\n  restore          Restore plugin settings and data from a verified archive\n  uninstall        Remove the managed installation and keep user data\n  qam              Inspect or change the native QAM mode (status|off|auto|on)\n  dashboard        Open the interactive terminal dashboard [alias: tui]\n  reset-cef        Reset CEF safe mode using the local daemon\n  logs             Show bounded, redacted service logs\n  recover          Reconcile an interrupted activation or discard a stale apply request\n  admin            Manage typed QAM administrative plans\n  steam-preflight  Inspect or configure Steam CEF remote debugging marker\n  bootstrap        Install or convert an already extracted verified generation\n  unquarantine     Remove a reviewed digest from update state quarantine\n  adopt-plugin     Root-only: verify and publish a local plugin archive into the plugin store\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version"
 }
 
 fn main_offline_supported(cli: Cli) -> bool {
@@ -505,13 +543,13 @@ fn main_json_supported(cli: Cli) -> bool {
     match cli.subcommand.clone() {
         "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
         | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs"
-        | "admin" | "steam-preflight" => true,
+        | "admin" | "steam-preflight" | "bootstrap" | "unquarantine" | "adopt-plugin" => true,
         _ => false,
     }
 }
 
 fn main_check_supported(cli: Cli) -> bool {
-    cli.subcommand == "update" || cli.subcommand == "upgrade" || cli.subcommand == "repair"
+    cli.subcommand == "update" || cli.subcommand == "upgrade" || cli.subcommand == "repair" || cli.subcommand == "bootstrap"
 }
 
 fn main_validate(cli: Cli) -> Result<(), OpError> {
@@ -543,6 +581,8 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         && cli.subcommand != "recover-after-apply" && cli.subcommand != "recover-boot"
         && cli.subcommand != "recover" && cli.subcommand != "admin"
         && cli.subcommand != "steam-preflight"
+        && cli.subcommand != "bootstrap" && cli.subcommand != "unquarantine"
+        && cli.subcommand != "adopt-plugin"
     {
         if cli.json_before {
             return .Err(op_fail("--json is not supported by this command"))
@@ -618,6 +658,29 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     if cli.subcommand == "steam-preflight" {
         if cli.enable_marker && cli.disable_marker {
             return .Err(main_usage("the argument `--enable-marker` cannot be used with `--disable-marker`"))
+        }
+    }
+    if cli.subcommand == "bootstrap" {
+        if cli.prepare && cli.confirm {
+            return .Err(main_usage("the argument `--prepare` cannot be used with `--confirm`"))
+        }
+        if cli.check && (cli.prepare || cli.confirm) {
+            return .Err(main_usage("the argument `--check` cannot be used with `--prepare` or `--confirm`"))
+        }
+        if !cli.confirm && cli.generation is .None {
+            return .Err(main_usage("the following required arguments were not provided: --generation <GENERATION>"))
+        }
+    }
+    if cli.subcommand == "unquarantine" {
+        if cli.positionals.len() != 1u64 {
+            return .Err(main_usage("the following required arguments were not provided: <DIGEST>"))
+        }
+    }
+    if cli.subcommand == "adopt-plugin" {
+        let missing = cli.plugin_root is .None || cli.archive is .None || cli.sha256 is .None
+            || cli.directory is .None || cli.expected_name is .None
+        if missing {
+            return .Err(main_usage("the following required arguments were not provided: --plugin-root <PLUGIN_ROOT> --archive <ARCHIVE> --sha256 <SHA256> --directory <DIRECTORY> --expected-name <NAME>"))
         }
     }
     if cli.subcommand == "admin" {
@@ -784,25 +847,31 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             }
         }
         "rollback" => op_rollback(cli.root.clone(), cli.json),
-        "repair" => op_repair(
-            cli.root.clone(),
-            cli.controller.clone(),
-            cli.check,
-            cli.yes,
-            cli.json,
-            cli.quiet,
-            cli.no_color,
-            cli.archive.clone(),
-            cli.sha256.clone(),
-            cli.generation_archive.clone(),
-            cli.generation_sha256.clone(),
-            cli.systemd_dir.clone(),
-            cli.config_dir.clone(),
-            cli.keep_list.clone(),
-            cli.homebrew.clone(),
-            cli.systemctl.clone(),
-            cli.ready_url.clone(),
-        ),
+        "repair" => {
+            let generation_archive: Option<str> = match cli.generation_archive.clone() {
+                .Some(v) => .Some(v),
+                .None => cli.generation.clone(),
+            }
+            op_repair(
+                cli.root.clone(),
+                cli.controller.clone(),
+                cli.check,
+                cli.yes,
+                cli.json,
+                cli.quiet,
+                cli.no_color,
+                cli.archive.clone(),
+                cli.sha256.clone(),
+                generation_archive,
+                cli.generation_sha256.clone(),
+                cli.systemd_dir.clone(),
+                cli.config_dir.clone(),
+                cli.keep_list.clone(),
+                cli.homebrew.clone(),
+                cli.systemctl.clone(),
+                cli.ready_url.clone(),
+            )
+        }
         "backup" => match cli.output.clone() {
             .Some(output) => op_backup(cli.homebrew.clone(), output, cli.json),
             .None => op_from_result(.Err(main_usage("the following required arguments were not provided: --output <OUTPUT>"))),
@@ -864,6 +933,27 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
         "recover-boot" => op_recover(cli.root.clone(), .BeforeBootStart, false, true),
         "admin" => op_admin(cli.clone()),
         "steam-preflight" => op_steam_preflight(cli.clone()),
+        "bootstrap" => op_bootstrap(
+            cli.root.clone(),
+            cli.generation.clone(),
+            cli.convert_existing_zerodeck,
+            cli.check,
+            cli.prepare,
+            cli.confirm,
+        ),
+        "unquarantine" => {
+            let digest = if cli.positionals.len() > 0u64 { cli.positionals[0u64].clone() } else { "".clone() }
+            op_unquarantine(cli.root.clone(), digest)
+        }
+        "adopt-plugin" => op_adopt_plugin(
+            cli.root.clone(),
+            cli.plugin_root.clone(),
+            cli.archive.clone(),
+            cli.sha256.clone(),
+            cli.directory.clone(),
+            cli.expected_name.clone(),
+            cli.systemctl.clone(),
+        ),
         _ => op_from_result(.Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))),
     }
 }

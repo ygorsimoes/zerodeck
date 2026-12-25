@@ -1,0 +1,219 @@
+/// Post-publication image alias promotion through `docker buildx imagetools create`.
+namespace release
+
+priv fn promote_trimmed(text: str) -> str {
+    text.trim().clone()
+}
+
+priv fn promote_ascii_lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try {
+        std.bytes.to_str(out.into_vec().view_of())?
+    } catch {
+        std.Malformed { .. } => text.clone(),
+    }
+}
+
+priv fn promote_is_hex_ascii(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+pub fn validate_image_digest(digest: str) -> Result<(), str> {
+    if !digest.starts_with("sha256:") || digest.len != 71u64 {
+        return .Err("invalid image digest: ${digest}")
+    }
+    let i: u64 = 7u64
+    while i < 71u64 {
+        if !promote_is_hex_ascii(digest.byte(i)) {
+            return .Err("invalid image digest: ${digest}")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn promote_semver_cmp(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    let a_pre: bool = a.pre.len > 0u64
+    let b_pre: bool = b.pre.len > 0u64
+    if !a_pre && !b_pre {
+        return 0i32
+    }
+    if !a_pre {
+        return 1i32
+    }
+    if !b_pre {
+        return -1i32
+    }
+    let a_parts: Vec<str> = a.pre.split(".")
+    let b_parts: Vec<str> = b.pre.split(".")
+    let count: u64 = if a_parts.len() < b_parts.len() { a_parts.len() } else { b_parts.len() }
+    let i: u64 = 0u64
+    while i < count {
+        let ap: str = a_parts[i].clone()
+        let bp: str = b_parts[i].clone()
+        if ap != bp {
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            match (an, bn) {
+                (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
+                (.Some(_), .None) => return -1i32,
+                (.None, .Some(_)) => return 1i32,
+                (.None, .None) => return if ap < bp { -1i32 } else { 1i32 },
+            }
+        }
+        i += 1u64
+    }
+    if a_parts.len() == b_parts.len() {
+        0i32
+    } else if a_parts.len() < b_parts.len() {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+priv fn latest_published_release(releases: [GithubRelease], prerelease_only: bool) -> Option<GithubRelease> {
+    let best: Option<GithubRelease> = .None
+    let best_semver: Option<SemVer> = .None
+    for release in releases {
+        if release.draft {
+            continue
+        }
+        if prerelease_only {
+            if !release.prerelease {
+                continue
+            }
+        } else {
+            if release.prerelease {
+                continue
+            }
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(parsed) => {
+                let candidate: SemVer = parsed.version.clone()
+                let better: bool = match best_semver {
+                    .Some(current) => promote_semver_cmp(candidate.clone(), current) > 0i32,
+                    .None => true,
+                }
+                if better {
+                    best_semver = .Some(candidate)
+                    best = .Some(release.clone())
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    best
+}
+
+/// Computes the exact `docker` argv for the alias promotion command (pure, exercised by tests).
+pub fn alias_promotion_args(
+    repo: str,
+    tag: str,
+    digest: str,
+    image_version: str,
+    releases: [GithubRelease],
+) -> Result<Vec<str>, str> {
+    validate_image_digest(digest.clone())?
+    let image: str = "ghcr.io/${promote_ascii_lower(repo)}".clone()
+    let plus: u64 = match find_char(tag.clone(), 43u8) {
+        .Some(pos) => pos,
+        .None => tag.len,
+    }
+    let version_without_metadata: str = tag[0u64..plus].clone()
+    let tags: Vec<str> = []
+    tags.push("${image}:${image_version}")
+    if version_without_metadata.contains("-") {
+        match latest_published_release(releases, true) {
+            .Some(latest) => {
+                if latest.tag_name == tag {
+                    tags.push("${image}:beta")
+                }
+            }
+            .None => {}
+        }
+    } else {
+        match latest_published_release(releases, false) {
+            .Some(latest) => {
+                if latest.tag_name == tag {
+                    let raw_series: str = version_without_metadata.clone()
+                    let series: str = if raw_series.starts_with("v") { raw_series[1u64..raw_series.len].clone() } else { raw_series }
+                    let dot: u64 = 0u64
+                    let mut_pos: u64 = 0u64
+                    while mut_pos < series.len {
+                        if series.byte(mut_pos) == 46u8 {
+                            dot = mut_pos
+                        }
+                        mut_pos += 1u64
+                    }
+                    let minor: str = if dot < series.len { series[0u64..dot].clone() } else { series.clone() }
+                    tags.push("${image}:${minor}")
+                    tags.push("${image}:latest")
+                }
+            }
+            .None => {}
+        }
+    }
+    let args: Vec<str> = []
+    args.push("buildx".clone())
+    args.push("imagetools".clone())
+    args.push("create".clone())
+    args.push("--prefer-index=false".clone())
+    for tag_item in tags {
+        args.push("--tag".clone())
+        args.push(tag_item.clone())
+    }
+    args.push("${image}@${digest}")
+    .Ok(args)
+}
+
+/// Promotes the published digest to the channel/series aliases using the given docker binary.
+pub fn promote_image_aliases_with(
+    cfg: ApiConfig,
+    docker_bin: str,
+    tag: str,
+    digest: str,
+    image_version: str,
+) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    let _ = ReleaseTag.parse(tag.clone())?
+    validate_image_digest(digest.clone())?
+    let releases: Vec<GithubRelease> = list_releases(cfg)?
+    let args: Vec<str> = alias_promotion_args(cfg.repo.clone(), tag.clone(), digest, image_version, releases.view_of())?
+    let out: ProcOutput = run_program(docker_bin, args)?
+    if !out.success() {
+        return .Err("docker imagetools failed: ${promote_trimmed(out.stderr)}")
+    }
+    .Ok(())
+}
+
+pub fn promote_image_aliases(
+    cfg: ApiConfig,
+    tag: str,
+    digest: str,
+    image_version: str,
+) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    promote_image_aliases_with(cfg, "docker".clone(), tag, digest, image_version)
+}

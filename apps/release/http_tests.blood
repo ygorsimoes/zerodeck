@@ -323,21 +323,29 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                     .Ok(v) => v,
                     .Err(_) => std.json.Value.Null,
                 }
-                let new_body: str = r13h_json_str(doc.clone(), "body".clone())
-                if new_body.len > 0u64 { body_text = new_body }
-                match r13h_json_bool(doc.clone(), "draft".clone()) {
-                    .Some(false) => { draft = false; immutable = true }
-                    .Some(true) => { draft = true }
-                    .None => {}
+                if r13h_json_str(doc.clone(), "tag_name".clone()) != "v1.2.3" {
+                    mut_resp_status = 422u16
+                    let text: str = "{\"message\":\"PATCH must resend tag_name\"}"
+                    let bb = std.bytes.Bytes.with_capacity(text.len)
+                    bb.push_str(text)
+                    mut_resp_body = bb.into_vec()
+                } else {
+                    let new_body: str = r13h_json_str(doc.clone(), "body".clone())
+                    if new_body.len > 0u64 { body_text = new_body }
+                    match r13h_json_bool(doc.clone(), "draft".clone()) {
+                        .Some(false) => { draft = false; immutable = true }
+                        .Some(true) => { draft = true }
+                        .None => {}
+                    }
+                    match r13h_json_bool(doc.clone(), "prerelease".clone()) {
+                        .Some(v) => prerelease = v,
+                        .None => {}
+                    }
+                    let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url.clone(), assets.view_of())
+                    let bb = std.bytes.Bytes.with_capacity(text.len)
+                    bb.push_str(text)
+                    mut_resp_body = bb.into_vec()
                 }
-                match r13h_json_bool(doc.clone(), "prerelease".clone()) {
-                    .Some(v) => prerelease = v,
-                    .None => {}
-                }
-                let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url.clone(), assets.view_of())
-                let bb = std.bytes.Bytes.with_capacity(text.len)
-                bb.push_str(text)
-                mut_resp_body = bb.into_vec()
             } else if req.method == "POST" && std.text.starts_with(path.clone(), "/uploads/repos/o/r/releases/1/assets".clone()) {
                 let name: str = r13h_query_name(req.target.clone())
                 let data = std.bytes.Bytes.new()
@@ -528,8 +536,8 @@ test "publish uploads, verifies and publishes a release against a fake loopback 
             from_draft: false,
             body_text: .Some("updated release body".clone()),
             immutable_confirmed: true,
-            profile: .None,
-            source_sha: .None,
+            profile: .Some("full".clone()),
+            source_sha: .Some(std.text.repeat("a".clone(), 40u64)),
         }
         // 10 canonical assets: 1 initial GET + 2 body PATCH/GET + 30 upload-loop
         // + 1 post-upload GET + 10 verification downloads + 2 publish PATCH/GET

@@ -9,8 +9,9 @@
 /// not in `package.lock`, this module implements a minimal deterministic GNU/USTAR tar writer
 /// compressed with `std.compress.gzip.compress_level` (canonical header: `MTIME=0`, `OS=3`).
 ///
-/// TODO(13b/13c): Docker image extraction (`docker create`/`docker cp`), `node --check` frontend
-/// verification, GitHub upload/attestation, and Ed25519 signing live in the later release blocks.
+/// Docker image extraction (`docker create`/`docker cp`) and `node --check` frontend verification
+/// live in `docker_package.blood`; GitHub upload/publish, archive attestation and Ed25519 signing
+/// live in the dedicated release modules.
 namespace release
 
 pub const TAR_BLOCK_SIZE: u64 = 512u64

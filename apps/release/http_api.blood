@@ -624,3 +624,40 @@ pub fn find_char(text: str, needle: u8) -> Option<u64> {
     }
     .None
 }
+
+/// Reads the repository immutable-release policy (`GET /repos/{owner}/{repo}/immutable-releases`).
+pub fn immutable_releases_enabled(cfg: ApiConfig) -> Result<bool, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/immutable-releases"
+    let body: Vec<u8> = api_json(cfg, .Get, endpoint, .None)?
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(body.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err("GitHub API returned invalid JSON for immutable-releases"),
+    }
+    match doc.get_view("enabled") {
+        .Some(v) => match v.as_bool() {
+            .Some(enabled) => .Ok(enabled),
+            .None => .Err("immutable-releases response has no boolean enabled field"),
+        },
+        .None => .Err("immutable-releases response has no enabled field"),
+    }
+}
+
+/// Reads one file from the `channels` branch as raw bytes (`Ok(None)` on HTTP 404).
+pub fn get_channel_contents(cfg: ApiConfig, name: str) -> Result<Option<Vec<u8>>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/contents/${name}?ref=channels"
+    let url: str = api_url(cfg.clone(), endpoint)
+    let headers = auth_headers(cfg.clone(), "application/vnd.github.raw".clone(), "".clone())
+    let resp = request(cfg, .Get, url.clone(), headers, Vec.new<u8>())?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(.Some(resp.body))
+    }
+    if resp.status == 404u16 {
+        return .Ok(.None)
+    }
+    .Err(failure_message("GET", url, resp))
+}

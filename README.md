@@ -39,7 +39,7 @@ Runs Decky plugins on a smaller, faster, security-first core.
   copied, and the required `deny` CI job blocks copyleft or unpinned dependencies by checking every
   `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
 - **Migration complete (runtime & core).** All 43 Blood packages (7 apps, 35 packages,
-  `tools/dto-gen`) pass `blood check` and 652+ native tests; see the
+  `tools/dto-gen`) pass `blood check` and 683 native tests; see the
   [final migration report](docs/migration/final-report.md). Online `install.sh` channel selection
   and automated release workflows stay gated pending `TODO(#17)`.
 

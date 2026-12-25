@@ -1,11 +1,12 @@
 # ZeroDeck Blood — Repository Layout Map (PR #127)
 
 - **Date:** 2026-12-25
-- **Branch / HEAD:** `refactor/zerodeck-blood` (PR #127, `72c5235`)
-- **Workspace size:** **42** Blood manifests — `7` `apps/*`, `34` `packages/**`, `1` `tools/dto-gen`.
-- **Tests:** **76** `*_tests.blood` files; **652** native tests passing
-  (`picked=652 executed=652 passed=652 failed=0 skipped=0 refused=0`).
-- **Verified status:** `blood check` (`ok: check`), `check-graph.sh` (`ok (42 pacotes)`),
+- **Branch / HEAD:** `refactor/zerodeck-blood` (PR #127, post-chip-review)
+- **Workspace size:** **43** Blood manifests — `7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`.
+- **Source size:** **345** `.blood` files / **111,213** lines under `packages/` + `apps/` (**352** / **112,668** incl. `tools/dto-gen`).
+- **Tests:** **78** `*_tests.blood` files; **683** native tests passing
+  (`picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0`).
+- **Verified status:** `blood check` (`ok: check`), `check-graph.sh` (`ok (43 pacotes)`),
   `check-version.sh` (`ok (0.1.7)`), `check-license.sh`
   (`ok (5 dependencias travadas, licencas e origens verificadas)`).
 
@@ -38,6 +39,7 @@ packages/
     trust_crypto/             # sodium_ed25519.c (audited libsodium Ed25519)
   platform/
     archives/
+    dns_native/               # dns_native.c (POSIX getaddrinfo resolver)
     hash/
     network/policy/
     notify/
@@ -72,11 +74,11 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | Path | Package / entry | Purpose | Caps | Tests |
 | --- | --- | --- | --- | ---: |
 | `apps/cli` | `cli` / `zerodeck_cli.main` | Public `zerodeck` CLI: parser, completions, delegation and rendering | `[.Stdio, .Env, .Fs, .Process]` | 44 |
-| `apps/controller` | `controller` / `controller.main` | `zerodeckctl`: state, status, doctor, admin, network and split `operations_*` modules | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 50 |
-| `apps/daemon` | `daemon` / `daemon.main` | `zerodeckd`: HTTP/WS gateway, replay dispatch, supervised Python workers | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 27 |
-| `apps/installer` | `installer` / `installer.main` | `zerodeck-install`: verified local-archive host transaction installer | `[.Stdio, .Env, .Fs, .Process, .Clock, .Random]` | 9 |
-| `apps/recover` | `recover` / `recover.main` | Independent `zerodeck-recover` binary (depends only on `recover_reader`) | `[.Fs, .Stdio, .Env, .Process]` | 16 |
-| `apps/release` | `release` / `release.main` | Release tooling: version, archive, doctor, signing, publish, attestation | `[.Stdio, .Fs, .Process, .Env, ...]` | 33 |
+| `apps/controller` | `controller` / `controller.main` | `zerodeckctl`: state, status, doctor, admin, network and split `operations_*` modules | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 53 |
+| `apps/daemon` | `daemon` / `daemon.main` | `zerodeckd`: HTTP/WS gateway, replay dispatch, supervised Python workers, plugin/admin/CEF wiring | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 38 |
+| `apps/installer` | `installer` / `installer.main` | `zerodeck-install`: verified local-archive host transaction installer | `[.Stdio, .Env, .Fs, .Process, .Clock, .Random]` | 10 |
+| `apps/recover` | `recover` / `recover.main` | Independent `zerodeck-recover` binary (depends only on `recover_reader`) | `[.Fs, .Stdio, .Env, .Process]` | 20 |
+| `apps/release` | `release` / `release.main` | Release tooling: version, archive, doctor, signing, publish, attestation | `[.Stdio, .Fs, .Process, .Env, ...]` | 34 |
 | `apps/signer` | `signer` / `signer.main` | Offline `zerodeck-sign` Ed25519 signer backed by `trust_crypto` | `[.Stdio, .Fs, .Random]` | 4 |
 
 ### Packages — `packages/contracts`
@@ -93,11 +95,11 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | `packages/lifecycle/admin` | `admin` | Pure admin window, plan validation (ADR 0024) and operation-state rules | `[]` | 19 |
 | `packages/lifecycle/backup` | `backup` | Pure backup manifest (v1/v2) and restore decision rules | `[]` | 12 |
 | `packages/lifecycle/boot_fs` | `boot_fs` | Per-boot recovery marker adapter (`boot_id`) | `[.Fs]` | 5 |
-| `packages/lifecycle/host` | `host` | Pure host install/uninstall, adoption, boot gate and integration machines | `[]` | 14 |
-| `packages/lifecycle/host_fs` | `host_fs` | Filesystem, `systemctl` process and clock adapters for `host` | `[.Fs, .Process, .Clock]` | 10 |
+| `packages/lifecycle/host` | `host` | Pure host install/uninstall, adoption, boot gate and integration machines | `[]` | 15 |
+| `packages/lifecycle/host_fs` | `host_fs` | Filesystem, `systemctl` process and clock adapters for `host` | `[.Fs, .Process, .Clock]` | 12 |
 | `packages/lifecycle/journal` | `journal` | Pure v1 durable recovery-journal kernel | `[]` | 7 |
-| `packages/lifecycle/journal_fs` | `journal_fs` | Filesystem adapter for the `journal` kernel | `[.Fs]` | 8 |
-| `packages/lifecycle/recover_reader` | `recover_reader` | Independent recovery-journal reader for `zerodeck-recover` | `[]` | 8 |
+| `packages/lifecycle/journal_fs` | `journal_fs` | Filesystem adapter for the `journal` kernel | `[.Fs]` | 9 |
+| `packages/lifecycle/recover_reader` | `recover_reader` | Independent recovery-journal reader for `zerodeck-recover` | `[]` | 9 |
 | `packages/lifecycle/selection` | `selection` | Pure channel, pin, preview selection, anchor and rollback state | `[]` | 13 |
 | `packages/lifecycle/staging` | `staging` | Pure download and extraction `StagePlan` planning | `[]` | 6 |
 | `packages/lifecycle/state` | `state` | Shared `UpdateState` v2 codec, strict JSON parser and SemVer 2.0.0 (`state_*.blood`) | `[]` | 19 |
@@ -109,11 +111,12 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | Path | Package | Purpose | Caps | Tests |
 | --- | --- | --- | --- | ---: |
 | `packages/platform/archives` | `archives` | Incremental ZIP/TAR readers, path guards, seeded Zip-Slip fuzz | `[.Fs]` | 19 |
+| `packages/platform/dns_native` | `dns_native` | Narrow POSIX `getaddrinfo` DNS resolver shim (`dns_native.c`) | `[.Net]` (with `ffi`) | 4 |
 | `packages/platform/hash` | `hash` | Pure SHA-256 implementation and test vectors | `[]` | 4 |
 | `packages/platform/network/policy` | `network_policy` | Pure outbound HTTP/SSRF policy, DNS pinning and redirect/proxy rules | `[]` | 9 |
 | `packages/platform/notify` | `notify` | Minimal `sd_notify(3)` adapter over Unix sockets | `[]` (with `ffi`) | 4 |
-| `packages/platform/processes` | `processes` | Worker-spawn shim (`spawn.c`): pgroup, uid/gid drop, `PDEATHSIG`, inherited fd | `[]` (with `ffi`) | 13 |
-| `packages/platform/storage` | `storage` | Durable atomic writes, layouts, ownership checks and `SafePath` (`safe_open.c`) | `[.Fs, .Clock, .Env]` | 34 |
+| `packages/platform/processes` | `processes` | Worker-spawn shim (`spawn.c`): pgroup, uid/gid drop, `PDEATHSIG`, inherited fd | `[]` (with `ffi`) | 14 |
+| `packages/platform/storage` | `storage` | Durable atomic writes, layouts, ownership checks, `statvfs` and `SafePath` (`safe_open.c`) | `[.Fs, .Clock, .Env]` | 35 |
 | `packages/platform/storage/pure` | `storage_pure` | Pure storage domain rules (exercised via `storage` and `host_fs`) | `[]` | 0 |
 | `packages/platform/tls_native` | `tls_native` | OpenSSL 3 client TLS 1.2+ boundary (`tls_native.c`, `BIO_NOCLOSE`) | `[.Net, .Clock]` (with `ffi`) | 4 |
 
@@ -163,22 +166,19 @@ Former Rust crates (`crates/*`), Cargo manifests, `rust-toolchain.toml`, `rustfm
 `deny.toml`, and Rust `fuzz/*.rs` targets were removed in block 15 — see
 [`rust-removal.md`](rust-removal.md).
 
-## Open TODOs in Blood code (snapshot at `72c5235`)
+## Open TODOs in Blood code (snapshot post-chip-review)
 
 | File:line | Marker | Note |
 | --- | --- | --- |
-| `apps/controller/network.blood:6,211,223` | `TODO(tls_native)` | Controller `net_url_policy` still rejects `.Https` instead of wiring `tls_native` |
-| `apps/controller/network_tests.blood:689,696` | `TODO(tls_native)` | Test asserts the `TODO(tls_native)` refusal string |
-| `apps/release/http_api.blood:6,190` | `TODO(tls_native)` | Stale doc comment and `describe_fetch_error` message for `TlsNotAvailable` |
-| `packages/runtime/gateway_fetch/fetch_client.blood:68,88` | `TODO(tls_native)` | Stale doc comment and `fetch_error_message` string for `TlsNotAvailable` |
 | `packages/lifecycle/activation/package.blood:6` | `TODO(verify)` | `pkg/verify` not cached in the pinned offline dev image |
 | `packages/lifecycle/activation/activation_tests.blood:6` | `TODO(verify)` | Same offline cache gap |
 | `packages/lifecycle/admin/window_tests.blood:5` | `TODO(verify)` | Same offline cache gap |
 | `apps/release/archive.blood:12` | `TODO(13b/13c)` | Docker extraction / `node --check` follow-up |
 
-## C shims (exact list of 4)
+## C shims (exact list of 5)
 
 - `packages/lifecycle/trust_crypto/sodium_ed25519.c` — audited `libsodium` Ed25519 boundary
+- `packages/platform/dns_native/dns_native.c` — POSIX `getaddrinfo` DNS resolution shim
 - `packages/platform/processes/spawn.c` — worker spawn, credential drop, `PDEATHSIG`, inherited fd
-- `packages/platform/storage/safe_open.c` — path-jail descriptor open helpers
+- `packages/platform/storage/safe_open.c` — path-jail descriptor open helpers and `statvfs`
 - `packages/platform/tls_native/tls_native.c` — OpenSSL 3 client TLS 1.2+ (`BIO_NOCLOSE`)

@@ -1,9 +1,9 @@
 # Blood Migration CI Status
 
 - **Date:** 2026-12-25
-- **Branch:** `refactor/zerodeck-blood` (PR #127, HEAD `72c5235`)
-- **Packages:** **42** workspace manifests (`7` `apps/*`, `34` `packages/**`, `1` `tools/dto-gen`)
-- **Tests:** **652** native tests (`executed=652 passed=652 failed=0 skipped=0 refused=0`)
+- **Branch:** `refactor/zerodeck-blood` (PR #127, post-chip-review)
+- **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
+- **Tests:** **683** native tests (`executed=683 passed=683 failed=0 skipped=0 refused=0`)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
   (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
   SHA-256 for its `blood` / `dev` / `blood-builder` stages.
@@ -93,54 +93,56 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 | OpenSSL | `libssl-dev` (build/dev stages), `libssl3` (`runtime` stage) — backs `packages/platform/tls_native/tls_native.c` |
 | git | installed in `tools/blood/Dockerfile` (for `blood pkg fetch`) |
 
-## Final verification (`72c5235`, `zerodeck-blood-dev:0.0.22-verify`)
+## Final verification (post-chip-review, `zerodeck-blood-dev:0.0.22-verify`)
 
 | Check | Result | Output |
 | --- | --- | --- |
 | `blood --version` | pass | `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` |
 | `blood check` | pass | `ok: check` |
-| `BLOOD_OFFLINE=1 blood test --engine native` | pass | `ok listed=0 picked=652 executed=652 passed=652 failed=0 skipped=0 refused=0` |
-| `./tools/check-graph.sh` | pass | `check-graph: ok (42 pacotes)` |
+| `BLOOD_OFFLINE=1 blood test --engine native` | pass | `ok listed=0 picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0` |
+| `BLOOD_OFFLINE=1 blood test --engine vm` | pass | `listed=0 picked=683 executed=368 passed=368 failed=0 skipped=0 refused=315` (host-effect refusals expected) |
+| `./tools/check-graph.sh` | pass | `check-graph: ok (43 pacotes)` |
 | `./tools/check-version.sh` | pass | `check-version: ok (0.1.7)` |
 | `./tools/check-license.sh` | pass | `check-license: ok (5 dependencias travadas, licencas e origens verificadas)` |
+| `python3 tools/test-check-graph.py` | pass | `test-check-graph: ok (6/6)` |
 | `blood build dto_gen.main` + byte comparison | pass | `golden=44 generated=44` — `dto-parity: ok (44/44 identical)` |
-| `blood test --engine vm` | historical | Earlier run at 538 tests: `picked=483 executed=327 passed=327 refused=156` (host-effect tests refused by VM; not re-run in this docs close-out) |
 
-## Package and test inventory (652 tests / 42 packages)
+## Package and test inventory (683 tests / 43 packages)
 
-Static count of `test "..."` declarations across all 42 workspace packages (matches the native
-workspace run total of **652**):
+Static count of `test "..."` declarations across all 43 workspace packages (matches the native
+workspace run total of **683**):
 
 | Package | Tests | Notes |
 | --- | ---: | --- |
 | `apps/cli` (`zerodeck_cli`) | 44 | CLI parser, completions, command execution |
-| `apps/controller` | 50 | `zerodeckctl` state, status, doctor, admin, network & split `operations_*` |
-| `apps/daemon` | 27 | `zerodeckd` unit + vertical-slice loopback HTTP/WS/worker tests |
-| `apps/installer` | 9 | Host transaction CLI parser/plan/install/host (local archive mode) |
-| `apps/recover` | 16 | Independent recovery binary and reader integration |
-| `apps/release` | 33 | Version/archive/parity/doctor/release/signing/attestation tests |
+| `apps/controller` | 53 | `zerodeckctl` state, status, doctor, admin, network & split `operations_*` |
+| `apps/daemon` | 38 | `zerodeckd` unit + wiring + vertical-slice loopback HTTP/WS/worker tests |
+| `apps/installer` | 10 | Host transaction CLI parser/plan/install/host (local archive mode, `statvfs`) |
+| `apps/recover` | 20 | Independent recovery binary, reader integration, strict `.modes` & `normalized_abs` |
+| `apps/release` | 34 | Version/archive/parity/doctor/release/signing/attestation tests |
 | `apps/signer` | 4 | Offline Ed25519 signer (`zerodeck-sign`) backed by `trust_crypto` |
 | `packages/contracts` | 26 | DTO contracts, wire codecs, parity properties |
 | `packages/lifecycle/activation` | 18 | Ten activation checkpoints and rollback |
 | `packages/lifecycle/admin` | 19 | Admin plan/lease/window/authorization |
 | `packages/lifecycle/backup` | 12 | Backup manifest (v1/v2) and restore validation |
 | `packages/lifecycle/boot_fs` | 5 | Boot state adapter |
-| `packages/lifecycle/host` | 14 | Host install decisions |
-| `packages/lifecycle/host_fs` | 10 | Host filesystem adapter |
+| `packages/lifecycle/host` | 15 | Host install decisions and rooted trust-path checks |
+| `packages/lifecycle/host_fs` | 12 | Host filesystem adapter and strict `.modes` manifest |
 | `packages/lifecycle/journal` | 7 | Recovery journal parser/reconciler |
-| `packages/lifecycle/journal_fs` | 8 | Journal filesystem adapter |
-| `packages/lifecycle/recover_reader` | 8 | Independent recovery reader |
+| `packages/lifecycle/journal_fs` | 9 | Journal filesystem adapter and rooted trust-path checks |
+| `packages/lifecycle/recover_reader` | 9 | Independent recovery reader and rooted trust-path checks |
 | `packages/lifecycle/selection` | 13 | Channel/pin/downgrade/preview selection |
 | `packages/lifecycle/staging` | 6 | Staging limits and validation |
 | `packages/lifecycle/state` | 19 | Shared `UpdateState` codec, strict JSON & SemVer 2.0.0 validation |
 | `packages/lifecycle/trust` | 16 | Monotonic trust floor and expiry |
 | `packages/lifecycle/trust_crypto` | 14 | Audited `libsodium` Ed25519 `verify_strict` boundary (`sodium_ed25519.c`) |
 | `packages/platform/archives` | 19 | Zip/tar safety, path guard, seeded fuzz |
+| `packages/platform/dns_native` | 4 | POSIX `getaddrinfo` DNS resolution shim (`dns_native.c`) |
 | `packages/platform/hash` | 4 | SHA-256 vectors |
 | `packages/platform/network/policy` | 9 | SSRF/redirect/header policy |
 | `packages/platform/notify` | 4 | `sd_notify` socket tests |
-| `packages/platform/processes` | 13 | Spawn/FFI/privilege drop/`PDEATHSIG` (`spawn.c`) |
-| `packages/platform/storage` | 34 | `SafePath`, durable writes, ownership, layout (`safe_open.c`) |
+| `packages/platform/processes` | 14 | Spawn/FFI/privilege drop/`PDEATHSIG`/pgroup kill (`spawn.c`) |
+| `packages/platform/storage` | 35 | `SafePath`, durable writes, ownership, `statvfs`, layout (`safe_open.c`) |
 | `packages/platform/storage/pure` | 0 | Pure decisions exercised via `storage` and `host_fs` suites |
 | `packages/platform/tls_native` | 4 | OpenSSL 3 client TLS boundary (`tls_native.c`, TLS 1.2+, `BIO_NOCLOSE`) |
 | `packages/runtime/cef_cdp` | 9 | CDP transport/codec |
@@ -155,7 +157,7 @@ workspace run total of **652**):
 | `packages/runtime/ws_session` | 20 | RFC 6455 codec/state machine/seeded fuzz |
 | `packages/terminal` | 21 | Pure dashboard state machine, input parser, renderer & theme |
 | `tools/dto-gen` | 11 | Golden 44-file parity, determinism, property tests |
-| **Total** | **652** | `picked=652 executed=652 passed=652 failed=0 skipped=0 refused=0` |
+| **Total** | **683** | `picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0` |
 
 ## Build Entry Points
 

@@ -12,6 +12,11 @@ import { BASE_PATH } from '@/lib/urls';
       Run the command in Konsole on Desktop Mode as your normal desktop user. The installer verifies
       the release, requests elevation once and shows the plan before applying it.
     </p>
+    <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-sm text-fd-muted-foreground">
+      Note: online <code>install.sh</code> channel flags and automated release publishing are gated
+      in the Blood build pending <code>TODO(#17)</code>. Use verified local archives or
+      <code>./scripts/dev-run.sh</code> from a checkout today.
+    </p>
 
     <div class="mt-8">
       <InstallSelector client:load />

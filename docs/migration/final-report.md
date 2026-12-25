@@ -2,25 +2,25 @@
 
 - **Date:** 2026-12-25
 - **PR / branch:** PR #127 (`refactor/zerodeck-blood`, single-PR migration per [ADR 0023](../architecture/adr/0023-blood-migration-in-one-pull-request.md))
-- **Verified commit:** `72c5235` (`fix(blood): audit-grade Ed25519 through libsodium in trust_crypto`)
+- **Verified commit:** `72c5235` (updated after deep-review fixes and chip review at `f5d2039`+)
 - **Version:** `0.1.7` (`VERSION`, enforced by `tools/check-version.sh`)
 - **Toolchain / image:** Blood `0.0.22` (`zerodeck-blood-dev:0.0.22` / `zerodeck-blood-dev:0.0.22-verify`, Clang/lld 18, `libsodium-dev`, `libssl-dev`)
 
-This report closes out the Rust → Blood `0.0.22` migration documentation before re-enabling CI.
-No production code (`packages/`, `apps/`, `.github/workflows/`, `justfile`, `tools/*.sh`) was
-changed in this close-out; open items found during auditing are recorded below with `file:line`.
+This report closes out the Rust → Blood `0.0.22` migration documentation and reflects the
+post-review state of PR #127 (including `dns_native`, daemon plugin/admin/CEF wiring, rooted
+trust-path validation, and chip review fixes recorded in `notes/chip-review-2026-12-25.md`).
 
 ## 1. Before / After Metrics
 
-| Metric | Rust (`main`) | Blood (`72c5235`) | Notes |
+| Metric | Rust (`main`) | Blood (PR #127) | Notes |
 | --- | ---: | ---: | --- |
-| Source files | 169 `.rs` | 337 `.blood` | `packages/` + `apps/` (`344` incl. `tools/dto-gen`) |
-| Source lines | 97,213 | 104,433 | `packages/` + `apps/` (`105,888` incl. `tools/dto-gen`) |
-| Crates / packages | 11 crates + 1 `fuzz` | 34 packages + 7 apps + 1 tool | **42** Blood manifests in `workspace.blood` |
-| Test files | — | 76 `*_tests.blood` | Sibling unit, integration, and seeded fuzz tests |
-| Native test suite | — | **652 / 652 passed** | `failed=0 skipped=0 refused=0` |
+| Source files | 169 `.rs` | 345 `.blood` | `packages/` + `apps/` (`352` incl. `tools/dto-gen`) |
+| Source lines | 97,213 | 111,213 | `packages/` + `apps/` (`112,668` incl. `tools/dto-gen`) |
+| Crates / packages | 11 crates + 1 `fuzz` | 35 packages + 7 apps + 1 tool | **43** Blood manifests in `workspace.blood` |
+| Test files | — | 78 `*_tests.blood` | Sibling unit, integration, and seeded fuzz tests |
+| Native test suite | — | **683 / 683 passed** | `failed=0 skipped=0 refused=0` |
 | Generated TS bindings | 44 `.ts` | **44 / 44 identical** | Byte-for-byte `diff -ru` vs `frontend/src/protocol/generated/` |
-| Native C shims | — | 4 `.c` | `spawn.c`, `safe_open.c`, `tls_native.c`, `sodium_ed25519.c` |
+| Native C shims | — | 5 `.c` | `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c`, `sodium_ed25519.c` |
 | Rust leftovers | — | 0 | Removed in block 15 (`docs/migration/rust-removal.md`) |
 
 Exact Rust baseline on `main`: 165 `.rs` files under `crates/` + 4 `.rs` files under
@@ -28,8 +28,8 @@ Exact Rust baseline on `main`: 165 `.rs` files under `crates/` + 4 `.rs` files u
 `zerodeck-platform`, `zerodeck-plugin-host`, `zerodeck-protocol`, `zerodeck-recover`,
 `zerodeck-release`, `zerodeck-server`, `zerodeck-tui`, `zerodeck-updater`, and `zerodeckd`.
 
-Exact Blood counts at `72c5235`: `find packages apps -name '*.blood' | wc -l` → **337**;
-line count → **104,433** (`tools/dto-gen` adds 7 files / 1,455 lines for **344 / 105,888**).
+Exact Blood counts after chip review: `find packages apps -name '*.blood' | wc -l` → **345**;
+line count → **111,213** (`tools/dto-gen` adds 7 files / 1,455 lines for **352 / 112,668**).
 
 ## 2. Verified Command Output (`zerodeck-blood-dev:0.0.22-verify`)
 
@@ -45,9 +45,9 @@ blood 0.0.22 (#22a8a91f, store vintage #97d9c993)
 === blood check ===
 ok: check
 === blood test ===
-ok listed=0 picked=652 executed=652 passed=652 failed=0 skipped=0 refused=0
+ok listed=0 picked=683 executed=683 passed=683 failed=0 skipped=0 refused=0
 === check-graph ===
-check-graph: ok (42 pacotes)
+check-graph: ok (43 pacotes)
 === check-version ===
 check-version: ok (0.1.7)
 === check-license ===
@@ -117,21 +117,18 @@ rejected without mutation in `deploy/update/install.sh:73,135,139` and
 `--sha256`, `--generation`, `--generation-sha256`, optional `--manifest`/`--signature`) work and
 are covered by `apps/installer/installer_tests.blood` and `deploy/update/tests/install-local-e2e.sh`.
 
-### (c) Pending findings recorded (not modified in this docs close-out)
+### (c) Pending findings recorded
 
-- **Residual `TODO(tls_native)` sites (High — controller HTTPS still blocked):**
-  - `apps/controller/network.blood:6,211,223` — `net_url_policy` still rejects `.Https` with
-    `"TODO(tls_native): outbound HTTPS is not yet implemented"` even though `packages/platform/tls_native`
-    is now implemented and wired into `gateway_fetch` via `FetchTls`.
-  - `apps/controller/network_tests.blood:689,696` — asserts that refusal string.
-  - `apps/release/http_api.blood:6,190` — stale comment and `describe_fetch_error` message for `TlsNotAvailable`.
-  - `packages/runtime/gateway_fetch/fetch_client.blood:68,88` — stale comment and `fetch_error_message` string for `TlsNotAvailable`.
+- **Resolved since `72c5235`:** `TODO(tls_native)` blockers in `apps/controller/network.blood`,
+  `apps/release/http_api.blood`, and `packages/runtime/gateway_fetch/fetch_client.blood` are
+  closed; `packages/platform/dns_native` provides `SystemResolver` (`getaddrinfo`) across
+  controller, release, daemon `/fetch`, and daemon plugin install; daemon plugin manager, admin
+  and CEF runtimes are wired into `apps/daemon`; `apps/recover` uses strict `std.Map` mode
+  manifest parsing and tightened `normalized_abs`; `apps/daemon` uses `FsGatewayAssetsCached`.
 - **`TODO(verify)` (offline cache gap):** `pkg/verify` is locked in `package.lock` but not baked into
   the offline dev image (`packages/lifecycle/admin/window_tests.blood:5`,
   `packages/lifecycle/activation/package.blood:6`, `activation_tests.blood:6`).
 - **`apps/release/archive.blood:12` (`TODO(13b/13c)`):** Docker image extraction / `node --check` follow-up.
-- **VM engine run not refreshed at 652 tests:** last recorded `blood test --engine vm` run was at
-  538 tests (`picked=483 executed=327 passed=327 refused=156`; host-effect refusals expected).
 - **Hardware validation:** no physical Steam Deck / Gaming Mode run has been executed yet.
 - **Performance follow-ups:** remaining non-blocking optimization items are tracked in
   [`perf-review.md`](perf-review.md); release-profile budgets on Deck hardware are not yet measured.
@@ -139,6 +136,7 @@ are covered by `apps/installer/installer_tests.blood` and `deploy/update/tests/i
   globals) remain outside the Blood language port; Python/frontend suites are run by CI.
 - **Compatibility wrapper:** `tools/check_licenses.sh` remains as a shim forwarding to
   `tools/check-license.sh` (per the ADR 0023 name).
+- **Chip review report:** see [`notes/chip-review-2026-12-25.md`](../../notes/chip-review-2026-12-25.md).
 
 ## 5. Run and Validate in One Page
 

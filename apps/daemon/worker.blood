@@ -198,10 +198,11 @@ priv fn parse_package_fields(parsed: std.json.Value) -> Result<(Option<str>, u8,
     .Ok((version, load_type, remote_binaries))
 }
 
-/// Discovers and validates one plugin directory (`plugin.json` + optional `package.json`).
-pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
-    let manifest_path = "${dir_path}/plugin.json"
-    let raw = read_manifest_text(manifest_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+priv fn discover_single_plugin_with_manifest(
+    dir_path: str,
+    directory: str,
+    raw: str,
+) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
     let parsed = match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
         .Err(_) => return .Err("plugin.json is not valid JSON".clone()),
@@ -285,9 +286,17 @@ pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<Discovere
     })
 }
 
+/// Discovers and validates one plugin directory (`plugin.json` + optional `package.json`).
+pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
+    let manifest_path = "${dir_path}/plugin.json"
+    let raw = read_manifest_text(manifest_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+    discover_single_plugin_with_manifest(dir_path, directory, raw)
+}
+
 /// Discovers runnable plugins under `plugins_dir` (non-hidden directories with a valid
-/// `plugin.json`), sorted by directory and deduplicated by manifest name.
-pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs } {
+/// `plugin.json` read through `SafePath` + `O_NOFOLLOW` and a 64 KiB cap), sorted by directory
+/// and deduplicated by manifest name.
+pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs, storage.SafeFs } {
     let out = Vec.new<DiscoveredPlugin>()
     let entries = match (try std.sys.Fs.list(plugins_dir)) {
         .Ok(list) => list,
@@ -299,7 +308,10 @@ pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.s
             continue
         }
         let dir = "${plugins_dir}/${entry_name}"
-        match discover_single_plugin(dir, entry_name) {
+        let .Some(manifest_raw) = read_jailed_manifest_text(plugins_dir, entry_name.clone()) else {
+            continue
+        }
+        match discover_single_plugin_with_manifest(dir, entry_name, manifest_raw) {
             .Ok(p) => out.push(p),
             .Err(_) => {}
         }
@@ -369,7 +381,9 @@ pub fn probe_python_host_with_timeout(
     }
     let req = processes.SpawnRequest.new(python_bin)
     req.arg("-c")
-    req.arg("import zerodeck_py_host")
+    // Redirect stdout to /dev/null and cap stderr inside Python so a noisy import (> 64 KiB)
+    // cannot block on a full pipe and masquerade as a timeout.
+    req.arg("import os, sys, traceback\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n")
     req.env("PYTHONPATH", python_host_dir)
     req.env("PYTHONDONTWRITEBYTECODE", "1")
     req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -388,7 +402,8 @@ pub fn probe_python_host_with_timeout(
     let eff_timeout = if timeout_ms == 0u64 { PYTHON_PROBE_TIMEOUT_MS } else { timeout_ms }
     let start = std.sys.Clock.now()
     let wait_res = try processes.wait_kill_timeout(spawned.pid, 0i32, eff_timeout)
-    let elapsed_ns = std.sys.Clock.now() - start
+    let end = std.sys.Clock.now()
+    let elapsed_ns = if end >= start { end - start } else { 0u64 }
 
     let err_buf = std.bytes.Bytes.with_capacity(PYTHON_PROBE_STDERR_MAX)
     let _ = try std.sys.Fs.read_some_max(err_fd, mut err_buf, PYTHON_PROBE_STDERR_MAX)
@@ -623,7 +638,11 @@ pub fn spawn_plugin_worker(
 
     let is_root = match std.os.current_euid() {
         .Some(uid) => uid == 0u32,
-        .None => false,
+        .None => {
+            std.sys.Net.close_quiet(move child_fd)
+            std.sys.Net.close_quiet(move parent_fd)
+            return .Err("refusing to spawn plugin ${plugin.name}: unable to determine effective uid")
+        }
     }
     if is_root && !plugin.root_flag {
         match (cfg.host_uid, cfg.host_gid) {

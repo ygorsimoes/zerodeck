@@ -38,40 +38,32 @@ path.
 
 ## Install
 
-### One command (Konsole)
+> [!WARNING]
+> **Pending (`TODO(#17)`):** online `install.sh` channel selection (`--channel`, `--version`,
+> `--pr`, `--beta`, `--full`) and automated release publishing are disabled in this Blood build.
+> Both `deploy/update/install.sh` and `apps/installer` reject online selector flags without
+> mutating the host. Use a **local verified archive pair** (below) or `./scripts/dev-run.sh` for
+> source runs today.
 
-Open **Konsole** in Desktop Mode as your normal desktop user and run:
+### Local verified archive install (Konsole)
+
+Open **Konsole** in Desktop Mode as your normal desktop user and pass both verified release
+archives and their SHA-256 digests:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+./deploy/update/install.sh \
+  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
+  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
 ```
 
-The script verifies and runs the pinned Blood installer from the release. The installer requests
-elevation once; the elevated helper verifies the signed plan, downloads and checks the archives,
-shows the plan, asks for confirmation and performs the host transaction with the recovery journal.
-Extra flags go after `bash -s --`:
-
-```bash
-# Opt into Testing for this install.
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --channel testing
-
-# Install one exact signed release, or a verified PR preview.
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --version v0.1.9
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --pr 123
-```
+You can also pass `--manifest` and `--signature` together to verify the signed local manifest
+before installation.
 
 ### With the desktop launcher
 
-1. Download `ZeroDeck-Install.desktop` from the
-   [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
-2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
-3. Read the summary (installer version, channel and selected release), approve it and enter your
-   desktop password. The input is invisible.
-4. When it finishes, return to Gaming Mode. The installer publishes the public `zerodeck` command and
-   a `~/.local/bin/zerodeck` link for the installing user.
+Once automated releases are re-enabled (`TODO(#17)`), `ZeroDeck-Install.desktop` from the
+[latest release](https://github.com/ygorsimoes/zerodeck/releases/latest) will provide a graphical
+entry point from **Dolphin**.
 
 ### What the installer verifies
 

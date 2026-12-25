@@ -19,9 +19,12 @@
 #      auditado via shim C estreito `sodium_ed25519.c`.
 #   8. `ffi` so em packages/platform/* ou na fronteira auditada `packages/lifecycle/trust_crypto`;
 #      `allow_ffi: true` apenas em apps/*, packages/platform/*, `gateway_fetch->{tls,dns}_native` ou
-#      `host_fs->storage`, apontando para um provedor ffi permitido; os unicos shims C sao
+#      `host_fs->storage`, apontando para um provedor ffi permitido; todo simbolo `extern` em
+#      `.blood` deve constar em `ffi.symbols`; os unicos shims C em disco/manifest sao
 #      `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c` e `sodium_ed25519.c`.
-#   9. O grafo e aciclico (DFS local + `blood map` quando disponivel).
+#   9. `test_caps` respeita o teto declarado (`TEST_CAP_CEILING` / `CAP_CEILING`) e `workspace.blood`
+#      so pode conter `Grant`s explicitamente auditados.
+#  10. O grafo e aciclico (DFS local + `blood map` quando disponivel).
 #
 # A tabela cobre as sete apps (daemon, cli, controller, installer, recover, release, signer),
 # as packages de dominio/plataforma/runtime e a ferramenta tools/dto-gen.
@@ -501,7 +504,6 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "http",
         "network_policy",
         "http_policy",
-        "gateway_http",
         "ws_session",
         "contracts",
         "replay",
@@ -551,6 +553,25 @@ CAP_CEILING: dict[str, set[str]] = {
     "packages/runtime/gateway_fetch": {"Clock", "Fs", "Net", "Process", "Random", "Scheduler"},
     "packages/runtime/gateway_http": {"Clock", "Fs", "Net", "Process", "Random", "Scheduler"},
 }
+
+TEST_CAP_CEILING: dict[str, set[str]] = {
+    # Pure packages whose tests read fixture files, bind local unix sockets, or run child probes.
+    "packages/lifecycle/journal": {"Fs"},
+    "packages/lifecycle/recover_reader": {"Fs"},
+    "packages/lifecycle/state": {"Fs"},
+    "packages/platform/notify": {"Fs"},
+    "packages/platform/processes": {"Fs", "Clock", "Process"},
+    "packages/platform/tls_native": {"Net", "Clock", "Fs", "Process", "Random", "Scheduler"},
+    "packages/terminal": {"Fs"},
+}
+
+ALLOWED_WORKSPACE_GRANTS: dict[tuple[str, ...], set[str]] = {
+    ("http", "schedule"): {"Clock"},
+    ("http", "tls"): {"Fs"},
+    ("http", "tls.io"): {"Fs", "Net"},
+}
+
+ALLOWED_WORKSPACE_MEMBERS = ["apps/*", "packages/**", "tools/dto-gen"]
 
 KNOWN_CAPS = {"Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty", "Db"}
 CRYPTO_PACKAGES = {"tls", "tls.io", "jwt", "bls", "secp256k1"}
@@ -616,21 +637,35 @@ for name, pkg in sorted(packages.items()):
     unknown_test = test_caps - KNOWN_CAPS
     if unknown_test:
         fail(f"{display} declara test_caps desconhecidas: {sorted(unknown_test)}")
+    test_ceiling = TEST_CAP_CEILING.get(rel, ceiling)
+    if not test_caps <= test_ceiling:
+        fail(f"{display} test_caps {sorted(test_caps)} excedem o teto {sorted(test_ceiling)}")
 
     # ffi declarations are reserved to packages/platform/* and trust_crypto (libsodium).
+    declared_ffi_symbols: set[str] = set()
+    declared_c_shims: set[str] = set()
     ffi_value = pkg["ffi"]
     if ffi_value is not None:
         if not (rel.startswith("packages/platform/") or rel in FFI_ALLOWED_NON_PLATFORM):
             fail(f"{display} declara ffi fora de packages/platform/* ou trust_crypto")
         raw_ffi = ffi_value[1] if isinstance(ffi_value, tuple) else ""
-        if not re.search(r"\bsymbols\s*:\s*\[[^\]]*\"[^\"]+\"", raw_ffi, re.S):
+        symbols_match = re.search(r"\bsymbols\s*:\s*\[([^\]]*)\]", raw_ffi, re.S)
+        if symbols_match is None:
             fail(f"{display} declara ffi sem lista `symbols` explicita")
+        else:
+            declared_ffi_symbols = set(re.findall(r'"([^"]+)"', symbols_match.group(1)))
+            if not declared_ffi_symbols:
+                fail(f"{display} declara ffi sem lista `symbols` explicita")
         c_sources = re.search(r"\bc_sources\s*:\s*\[([^\]]*)\]", raw_ffi, re.S)
         if c_sources is not None:
             shims = re.findall(r'"([^"]+)"', c_sources.group(1))
+            declared_c_shims = set(shims)
             for shim in shims:
                 if shim not in ALLOWED_C_SHIMS:
                     fail(f"{display} declara C shim nao permitido '{shim}' (so {sorted(ALLOWED_C_SHIMS)})")
+
+    pkg["declared_ffi_symbols"] = declared_ffi_symbols
+    pkg["declared_c_shims"] = declared_c_shims
 
     for dep_key, dep_list in (("deps", pkg["deps"]), ("test_deps", pkg["test_deps"])):
         assert isinstance(dep_list, list)
@@ -640,16 +675,13 @@ for name, pkg in sorted(packages.items()):
                 fail(f"{display} declara Dep sem nome em {dep_key}")
                 continue
             is_external = dep_name not in packages
-            if is_external and dep_name in external and external[dep_name]["test_only"]:
+            is_external_test_only = (
+                is_external and dep_name in external and bool(external[dep_name]["test_only"])
+            )
+            if is_external_test_only:
                 if dep_key == "deps":
                     fail(f"{display} depende do provedor test-only '{dep_name}' em producao")
-                if dep_name == "http":
-                    fail(f"{display} depende de http: pkg/http so e permitido em packages/runtime/gateway*")
-                if dep_name in CRYPTO_PACKAGES:
-                    fail(f"{display} depende de cripto nao auditada '{dep_name}'")
-                # External test-only providers (verify) are allowed only in test_deps.
-                continue
-            if dep_key == "deps":
+            elif dep_key == "deps":
                 if dep_name not in allowed:
                     fail(
                         f"{display} depende de '{dep_name}' "
@@ -706,6 +738,10 @@ for name, pkg in sorted(packages.items()):
                         f"{display} concede caps {sorted(dep_caps)} a '{dep_name}' acima do lock "
                         f"{sorted(lock_caps)}"
                     )
+            if is_external_test_only:
+                if dep.get("allow_ffi") is True:
+                    fail(f"{display} usa allow_ffi em provedor test-only '{dep_name}'")
+                continue
             if dep.get("allow_ffi") is True:
                 gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name in {"tls_native", "dns_native"}
                 host_fs_storage_exception = rel == "packages/lifecycle/host_fs" and dep_name == "storage"
@@ -826,7 +862,40 @@ if recover is not None:
     if "http" in seen_recover:
         fail("apps/recover alcanca pkg/http")
 
-# --- Source-level gates: std.crypto banned and TLS references ----------------
+# --- Source-level gates: std.crypto, TLS refs, extern symbols, C shims -------
+
+
+def owner_package_dir(file_path: Path) -> str | None:
+    cur = file_path.parent
+    while cur != root and cur != cur.parent:
+        rel_cur = cur.relative_to(root).as_posix()
+        if rel_cur in by_dir:
+            return rel_cur
+        cur = cur.parent
+    return None
+
+
+def extract_extern_symbols(raw_text: str) -> list[str]:
+    stripped = strip_comments(raw_text)
+    symbols: list[str] = []
+    for m in re.finditer(r"\bextern\s+service\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
+        open_idx = stripped.find("{", m.start())
+        close_idx = find_matching(stripped, open_idx, "{", "}")
+        if close_idx < 0:
+            fail("bloco extern service sem fechamento")
+            continue
+        body = stripped[open_idx + 1 : close_idx]
+        for fn_m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", body):
+            fn_name = fn_m.group(1)
+            semi_idx = body.find(";", fn_m.end())
+            if semi_idx < 0:
+                stmt = body[fn_m.end() :]
+            else:
+                stmt = body[fn_m.end() : semi_idx]
+            alias_m = re.search(r'=\s*"([^"]+)"', stmt)
+            symbols.append(alias_m.group(1) if alias_m is not None else fn_name)
+    return symbols
+
 
 source_files = sorted(
     [p for base in ("apps", "packages") for p in (root / base).rglob("*.blood")]
@@ -848,6 +917,134 @@ for src in source_files:
             )
         if re.search(r"http\.Tls|\btls\.|TlsTransport", code):
             fail(f"{rel}:{lineno} referencia TLS nao auditado (http.Tls, tls. ou TlsTransport)")
+    extern_syms = extract_extern_symbols(text)
+    if extern_syms:
+        owner_dir = owner_package_dir(src)
+        if owner_dir is None:
+            fail(f"{rel} declara simbolos extern fora de um pacote conhecido")
+        else:
+            owner_pkg = by_dir[owner_dir]
+            if not (owner_dir.startswith("packages/platform/") or owner_dir in FFI_ALLOWED_NON_PLATFORM):
+                fail(f"{rel} declara extern service fora de packages/platform/* ou trust_crypto")
+            if owner_pkg.get("ffi") is None:
+                fail(f"{rel} declara extern service sem bloco `ffi` em {owner_dir}/package.blood")
+            declared = owner_pkg.get("declared_ffi_symbols", set())
+            assert isinstance(declared, set)
+            for sym in extern_syms:
+                if sym not in declared:
+                    fail(
+                        f"{rel} declara simbolo extern '{sym}' nao listado em "
+                        f"{owner_dir}/package.blood ffi.symbols"
+                    )
+
+# Every .c file in apps/, packages/, tools/dto-gen/ must be in ALLOWED_C_SHIMS and declared.
+c_files = sorted(
+    [p for base in ("apps", "packages") for p in (root / base).rglob("*.c")]
+    + ([p for p in (root / "tools/dto-gen").rglob("*.c")] if (root / "tools/dto-gen").exists() else [])
+)
+for cpath in c_files:
+    rel_c = cpath.relative_to(root).as_posix()
+    cname = cpath.name
+    if cname not in ALLOWED_C_SHIMS:
+        fail(f"{rel_c}: arquivo C em disco fora de ALLOWED_C_SHIMS ({sorted(ALLOWED_C_SHIMS)})")
+        continue
+    owner_dir = owner_package_dir(cpath)
+    if owner_dir is None:
+        fail(f"{rel_c}: arquivo C em disco sem package.blood proprietario")
+        continue
+    owner_pkg = by_dir[owner_dir]
+    if not (owner_dir.startswith("packages/platform/") or owner_dir in FFI_ALLOWED_NON_PLATFORM):
+        fail(f"{rel_c}: arquivo C fora de packages/platform/* ou trust_crypto")
+    declared_shims = owner_pkg.get("declared_c_shims", set())
+    assert isinstance(declared_shims, set)
+    if cname not in declared_shims:
+        fail(f"{rel_c}: arquivo C em disco nao declarado em {owner_dir}/package.blood ffi.linux.c_sources")
+
+# --- workspace.blood audit ---------------------------------------------------
+
+ws_path = root / "workspace.blood"
+if not ws_path.is_file():
+    fail("workspace.blood ausente")
+else:
+    ws_raw = strip_comments(ws_path.read_text(encoding="utf-8"))
+    ws_m = re.search(r"\bWorkspace\s*\{", ws_raw)
+    if ws_m is None:
+        fail("workspace.blood: bloco Workspace ausente")
+    else:
+        ws_open = ws_raw.find("{", ws_m.start())
+        ws_close = find_matching(ws_raw, ws_open, "{", "}")
+        if ws_close < 0:
+            fail("workspace.blood: bloco Workspace sem fechamento")
+        else:
+            ws_fields = parse_fields(ws_raw[ws_open + 1 : ws_close], "workspace.blood")
+            members_val = ws_fields.get("members")
+            if members_val is None or members_val[0] != "list":
+                fail("workspace.blood: campo 'members' ausente ou nao e lista")
+            else:
+                members = re.findall(r'"([^"]+)"', members_val[1])
+                if members != ALLOWED_WORKSPACE_MEMBERS:
+                    fail(
+                        f"workspace.blood: members {members} diverge do esperado "
+                        f"{ALLOWED_WORKSPACE_MEMBERS}"
+                    )
+            grants_val = ws_fields.get("grants")
+            if grants_val is not None:
+                if grants_val[0] != "list":
+                    fail("workspace.blood: campo 'grants' deve ser lista")
+                else:
+                    graw = grants_val[1]
+                    gi = 0
+                    gn = len(graw)
+                    seen_grants: set[tuple[str, ...]] = set()
+                    while gi < gn:
+                        while gi < gn and (graw[gi].isspace() or graw[gi] in ",;"):
+                            gi += 1
+                        if gi >= gn:
+                            break
+                        if not graw.startswith("Grant", gi) or (
+                            gi + 5 < gn and (graw[gi + 5].isalnum() or graw[gi + 5] == "_")
+                        ):
+                            fail("workspace.blood: item inesperado em grants")
+                            break
+                        gj = gi + 5
+                        while gj < gn and graw[gj].isspace():
+                            gj += 1
+                        if gj >= gn or graw[gj] != "{":
+                            fail("workspace.blood: Grant sem bloco '{'")
+                            break
+                        gend = find_matching(graw, gj, "{", "}")
+                        if gend < 0:
+                            fail("workspace.blood: Grant sem fechamento")
+                            break
+                        gfields = parse_fields(graw[gj + 1 : gend], "workspace.blood.Grant")
+                        via_val = gfields.get("via")
+                        if via_val is None or via_val[0] != "list":
+                            fail("workspace.blood.Grant: campo 'via' ausente ou nao e lista")
+                            gi = gend + 1
+                            continue
+                        via = tuple(re.findall(r'"([^"]+)"', via_val[1]))
+                        gcaps = parse_caps_field(gfields, "caps", f"workspace.blood.Grant({via})")
+                        unknown_gcaps = gcaps - KNOWN_CAPS
+                        if unknown_gcaps:
+                            fail(
+                                f"workspace.blood.Grant({list(via)}): caps desconhecidas "
+                                f"{sorted(unknown_gcaps)}"
+                            )
+                        if via in seen_grants:
+                            fail(f"workspace.blood.Grant duplicado para via {list(via)}")
+                        seen_grants.add(via)
+                        allowed_gcaps = ALLOWED_WORKSPACE_GRANTS.get(via)
+                        if allowed_gcaps is None:
+                            fail(
+                                f"workspace.blood.Grant nao autorizado para via {list(via)} "
+                                f"com caps {sorted(gcaps)}"
+                            )
+                        elif not gcaps <= allowed_gcaps:
+                            fail(
+                                f"workspace.blood.Grant({list(via)}) concede caps {sorted(gcaps)} "
+                                f"acima do auditado {sorted(allowed_gcaps)}"
+                            )
+                        gi = gend + 1
 
 # --- blood map still accepts the graph (if compiler is available) ------------
 

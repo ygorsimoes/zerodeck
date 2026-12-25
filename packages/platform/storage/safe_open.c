@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -76,6 +77,31 @@ int32_t zc_storage_lstat_owner(const uint8_t *path, size_t path_len, uint32_t *u
     return 0;
 }
 
+int32_t zc_storage_statvfs(const uint8_t *path, size_t path_len, uint64_t *free_bytes_out) {
+    if (free_bytes_out == NULL) return -EINVAL;
+    *free_bytes_out = 0;
+    char cpath[4096];
+    int32_t check = copy_cstr(path, path_len, cpath);
+    if (check != 0) return check;
+    struct statvfs stv;
+    int rc;
+    do {
+        rc = statvfs(cpath, &stv);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) return errno > 0 ? -errno : -EIO;
+    uint64_t avail = (uint64_t)stv.f_bavail;
+    uint64_t bsize = stv.f_frsize > 0 ? (uint64_t)stv.f_frsize : (uint64_t)stv.f_bsize;
+    if (avail == 0 || bsize == 0) {
+        *free_bytes_out = 0;
+    } else if (avail > UINT64_MAX / bsize) {
+        *free_bytes_out = UINT64_MAX;
+    } else {
+        *free_bytes_out = avail * bsize;
+    }
+    return 0;
+}
+
+/* Process-global and NOT thread-safe: strictly for sequential unit tests only. */
 uint32_t zc_storage_umask(uint32_t mask) {
     return (uint32_t)umask((mode_t)mask);
 }

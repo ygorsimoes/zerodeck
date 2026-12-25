@@ -387,5 +387,69 @@ test "probe_python_host runs real import and distinguishes missing, broken, corr
         defer std.sys.Fs.close_quiet(move hang_fd)
         std.sys.set_file_mode(hang_fd, 0o755u32)?
         assert probe_python_host_with_timeout(hang_bin, good_dir, 200u64) is .TimedOut
+
+        // Noisy package flooding stdout/stderr (> 64 KiB) before failing must not deadlock as TimedOut.
+        let noisy_dir = "${base}/noisy"
+        std.sys.Fs.make_dir_all("${noisy_dir}/zerodeck_py_host")?
+        std.sys.Fs.write(
+            "${noisy_dir}/zerodeck_py_host/__init__.py",
+            std.bytes.of_str("import sys\nsys.stdout.write('A' * 131072)\nsys.stderr.write('B' * 131072)\nraise RuntimeError('noisy boom')\n"),
+        )?
+        let noisy_probe = probe_python_host_with_timeout(py_bin, noisy_dir, 2000u64)
+        assert noisy_probe is .ImportFailed { .. }
+        assert std.text.contains(noisy_probe.describe(), "noisy boom")
+    }
+}
+
+test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-manifest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir("${plugins_dir}/ok")?
+        std.sys.Fs.write("${plugins_dir}/ok/plugin.json", std.bytes.of_str("{\"name\":\"ok-name\"}"))?
+        assert read_jailed_manifest_text(plugins_dir, "ok") is .Some(_)
+
+        // Symlinked plugin.json must be refused.
+        std.sys.Fs.write("${root}/outside.json", std.bytes.of_str("{\"name\":\"evil\"}"))?
+        std.sys.Fs.create_dir("${plugins_dir}/sym")?
+        std.sys.Fs.symlink("${root}/outside.json", "${plugins_dir}/sym/plugin.json")?
+        assert read_jailed_manifest_text(plugins_dir, "sym") is .None
+
+        // Oversized (> 64 KiB) plugin.json must be refused.
+        std.sys.Fs.create_dir("${plugins_dir}/big")?
+        let big = Vec.with_capacity<u8>(70000u64)
+        for _ in 0u64..70000u64 {
+            big.push(65u8)
+        }
+        std.sys.Fs.write("${plugins_dir}/big/plugin.json", big)?
+        assert read_jailed_manifest_text(plugins_dir, "big") is .None
+    }
+}
+
+test "PluginDirCache resolves by manifest name without rescanning on repeated lookups" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let plugins_dir = td.path()
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.write(
+            "${plugins_dir}/dir-alpha/plugin.json",
+            std.bytes.of_str("{\"name\":\"Alpha Plugin\"}"),
+        )?
+        let cache = PluginDirCache.new(plugins_dir)
+        defer cache.release()
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.rebuild_count() == 1u64
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.resolve_dir("dir-alpha") == .Some("dir-alpha")
+        assert cache.plugin_names().len() == 1u64
+        assert cache.rebuild_count() == 1u64
+
+        cache.invalidate()
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.rebuild_count() == 2u64
     }
 }

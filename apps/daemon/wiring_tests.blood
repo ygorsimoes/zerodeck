@@ -214,7 +214,7 @@ priv fn w_gateway_cfg(python_ready: bool) -> gateway_http.GatewayConfig {
     }
 }
 
-priv fn w_loader(cfg: DaemonConfig, python_ready: bool, cef: bool) -> CallCoordinator needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn w_loader(cfg: DaemonConfig, python_ready: bool, cef: bool) -> CallCoordinator needs { std.sys.Fs, storage.SafeFs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let coord = CallCoordinator.new()
     coord.version = cfg.version.clone()
     coord.build_id = cfg.build_id.clone()

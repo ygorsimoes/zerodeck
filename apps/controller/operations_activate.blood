@@ -71,8 +71,7 @@ fn ops_wait_for_ready(
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let ready_url = ops_env_nonempty("ZERODECK_READY_URL") ?? "http://127.0.0.1:1337".clone()
-    let started = host_fs.now_ns()
-    let deadline = started + 60_000_000_000u64
+    let started = std.sys.Clock.now()
     let attempt = 0u64
     let last_message = "daemon did not become ready".clone()
     loop {
@@ -120,8 +119,9 @@ fn ops_wait_for_ready(
             }
         }
         attempt = attempt + 1u64
-        let now = host_fs.now_ns()
-        if now >= deadline || attempt >= 600u64 {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= started { now - started } else { 0u64 }
+        if elapsed >= 60_000_000_000u64 || attempt >= 600u64 {
             return .Err(op_fail("daemon did not become ready before the deadline: ${last_message}"))
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })

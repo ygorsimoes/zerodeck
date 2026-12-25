@@ -27,7 +27,7 @@ tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.
 - `packages/contracts` MUST have **zero** internal dependencies and `caps: []`.
 - Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `platform/storage/pure`, `platform/network/policy`, `platform/hash`) declare `caps: []` and no service `needs`.
 - `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal_fs`, or `contracts`) so controller regressions cannot break recovery.
-- `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary are the only packages with `ffi`; `ffi.symbols` lists every imported symbol and `spawn.c`/`safe_open.c`/`tls_native.c`/`sodium_ed25519.c` are the only C shims. `pkg/tls`, `pkg/jwt`, `pkg/bls`, `pkg/secp256k1` and `std.crypto` are blocked across the entire graph (no exceptions); `tools/check-graph.sh` enforces this.
+- `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary are the only packages with `ffi`; `ffi.symbols` lists every imported symbol and `spawn.c`/`safe_open.c`/`tls_native.c`/`dns_native.c`/`sodium_ed25519.c` are the only C shims. `pkg/tls`, `pkg/jwt`, `pkg/bls`, `pkg/secp256k1` and `std.crypto` are blocked across the entire graph (no exceptions); `tools/check-graph.sh` enforces this.
 - The terminal dashboard is a UI leaf and never linked into the daemon.
 - Keep `hosts/python` (`zerodeck-py-host`) free of third-party runtime dependencies (`dependencies = []` in `hosts/python/pyproject.toml`).
 - Keep `frontend` (`@zerodeck/frontend`) externalizing `react`, `react/jsx-runtime`, and `react-dom` to Steam CEF globals (`SP_REACT`, `SP_JSX`, `SP_REACTDOM`).
@@ -39,7 +39,7 @@ tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.
   - Enforce FFI only in `packages/platform/*` with explicit `ffi.symbols` and an `allow_ffi: true` grant; keep `std.Unsafe` inside the adapter package.
   - Run `blood check`, `blood lint`, `blood test --engine native`, `./tools/check-graph.sh` and `./tools/check-version.sh` in CI. `blood build <entry>` must succeed for every app entry.
 - **Python (`hosts/python`):** Target `>=3.10`, line length `100`, `ruff` (`E`, `F`, `I`, `UP`, `B`, `SIM`, `RUF`, `ASYNC`, `C4`, `PIE`; `ASYNC` ignored under `tests/`), and `pyright` in `"strict"` mode.
-- **Frontend (`frontend/`):** Use **`pnpm` exclusively** (`pnpm@12.16.1`, pinned by `packageManager` in the root `package.json`; workspace in `pnpm-workspace.yaml`; never create `package-lock.json` or `yarn.lock`). TypeScript `^7.0.2` strict mode + `@biomejs/biome` (`biome.json`: 2-space indent, single quotes in JS/TS, line width `100`).
+- **Frontend (`frontend/`):** Use **`pnpm` exclusively** (`pnpm@12.29.0`, pinned by `packageManager` in the root `package.json`; workspace in `pnpm-workspace.yaml`; never create `package-lock.json` or `yarn.lock`). TypeScript `^7.0.2` strict mode + `@biomejs/biome` (`biome.json`: 2-space indent, single quotes in JS/TS, line width `100`).
 - **Editor defaults:** Follow `.editorconfig` (LF, UTF-8, trailing newline, 4 spaces for `.blood`/`.py`/`.toml`/`justfile`, 2 spaces for `.ts`/`.json`/`.yml`/`.md`).
 
 ## 4. Non-Negotiable Security Invariants

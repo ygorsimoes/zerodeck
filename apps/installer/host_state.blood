@@ -112,7 +112,7 @@ fn disk_state(
     managed_root: str,
     destination: str,
     journal_paths: Vec<str>,
-) -> host.DiskState needs { std.sys.Fs } {
+) -> Result<host.DiskState, MappedError> needs { std.sys.Fs, storage.SafeFs } {
     let root_exists = is_dir(cli.root.clone())
     let current_generation = read_current_generation(cli.root.clone())
     let state = read_state_facts(cli.root.clone())
@@ -172,9 +172,13 @@ fn disk_state(
         }
         .None => true,
     }
-    host.DiskState {
+    let root_free_bytes = match free_bytes_for_path(cli.root.clone()) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(host.DiskState {
         root_exists,
-        root_free_bytes: FREE_SPACE_FACT_BYTES,
+        root_free_bytes,
         has_current: current_generation is .Some(_),
         has_controller_bin: is_file(host.path_join(cli.controller_root.clone(), "bin/zerodeckctl")),
         destination_exists,
@@ -194,5 +198,5 @@ fn disk_state(
         confirmed_generation: state.confirmed_generation,
         rollback_target: state.rollback_target,
         previous_generation_valid: previous_valid,
-    }
+    })
 }

@@ -300,3 +300,29 @@ test "safe_path open rejects a parent or root exchanged for a symlink after jail
         assert is_open_escape(move root_jail.open("icon.svg"))
     }
 }
+
+test "statvfs_free_bytes returns real available space and fails closed on missing path" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move base_dir)
+        let free = match statvfs_free_bytes(base_dir.path()) {
+            .Ok(bytes) => bytes,
+            .Err(err) => {
+                let msg = match err {
+                    .Io { detail, .. } => detail,
+                    _ => "unexpected platform error".clone(),
+                }
+                std.test.fail_msg("statvfs_free_bytes failed: ${msg}")
+                return
+            }
+        }
+        assert free > 0u64
+
+        let missing = base_dir.join("does-not-exist-statvfs")?
+        match statvfs_free_bytes(missing) {
+            .Ok(_) => assert false,
+            .Err(.Io { .. }) => assert true,
+            .Err(_) => assert false,
+        }
+    }
+}

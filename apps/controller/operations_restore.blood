@@ -212,10 +212,7 @@ fn ops_restore_from_fd(
     defer archives.TarReader.close(move reader)
     let manifest_bytes: Option<Vec<u8>> = .None
     let file_entries = Vec.new<backup.FileEntry>()
-    let staged_roots = Vec.new<str>()
     let total = 0u64
-    let staged_settings = false
-    let staged_data = false
     loop {
         let next_entry: Result<Option<archives.TarEntry>, str> = try {
             .Ok(reader.next_entry()?)
@@ -253,16 +250,8 @@ fn ops_restore_from_fd(
         if top != "settings" && top != "data" {
             return .Err(op_fail("archive entry is outside settings/ or data/: ${entry.path}"))
         }
-        if top == "settings" {
-            staged_settings = true
-        } else {
-            staged_data = true
-        }
         let dest = host.path_join(staging.clone(), entry.path.clone())
         if entry.kind is .Directory {
-            if !ops_str_vec_has(staged_roots.clone(), top.clone()) {
-                staged_roots.push(top.clone())
-            }
             let dir_mode = ops_backup_safe_mode(entry.mode, true)
             let created = host_fs.create_dir_mode(dest.clone(), dir_mode)
             match created {

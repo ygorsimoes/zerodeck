@@ -38,36 +38,41 @@ Runs Decky plugins on a smaller, faster, security-first core.
 - **MIT, clean-room.** Built from public protocols and plugin contracts; no Decky Loader code is
   copied, and the required `deny` CI job blocks copyleft or unpinned dependencies by checking every
   `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
-- **Migration complete.** All 42 Blood packages (7 apps, 34 packages, `tools/dto-gen`) pass
-  `blood check` and 652/652 native tests; see the
-  [final migration report](docs/migration/final-report.md).
+- **Migration complete (runtime & core).** All 43 Blood packages (7 apps, 35 packages,
+  `tools/dto-gen`) pass `blood check` and 652+ native tests; see the
+  [final migration report](docs/migration/final-report.md). Online `install.sh` channel selection
+  and automated release workflows stay gated pending `TODO(#17)`.
 
 ## Install on Steam Deck
+
+> [!WARNING]
+> **Online installation (`curl ... | bash`) and automated release publishing are not enabled in
+> this Blood build (`TODO(#17)`).** `deploy/update/install.sh` and `apps/installer` currently reject
+> online channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`). What works today:
+> - **Local verified archive installs** (`./deploy/update/install.sh --package <manual.tar.gz> --sha256 <hex> --generation <managed.tar.gz> --generation-sha256 <hex>`, with optional `--manifest` / `--signature`).
+> - **Source development runs** via `./scripts/dev-run.sh`.
+> - **Full Blood verification** via `just check-blood` (`blood check`, native tests, graph/version/license gates, DTO parity, and all 7 app builds).
 
 Stop Decky Loader before installing: both use `127.0.0.1:1337`, and ZeroDeck refuses to run while
 another process owns the port. The installer never modifies Decky's files.
 
-Open **Konsole** in Desktop Mode and run:
+Once you have a verified release archive pair (`manual` and `managed`) and their SHA-256 digests,
+install from **Konsole** in Desktop Mode:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+./deploy/update/install.sh \
+  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
+  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
 ```
 
-The script downloads the pinned signed installer, which verifies the release, shows the selected
-plan, asks for confirmation once and installs the managed service. Extra flags go after `bash -s --`:
+To try ZeroDeck directly from a checkout without installing system-wide, run `./scripts/dev-run.sh`
+(see [Development](#development) and [`docs/guides/developer-quickstart.md`](docs/guides/developer-quickstart.md)).
 
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --channel testing
-```
-
-Prefer a graphical entry point? Download `ZeroDeck-Install.desktop` from the
-[latest release](https://github.com/ygorsimoes/zerodeck/releases/latest) and open it from **Dolphin**.
-
-The installer verifies the signed manifest and both archives before touching the installation,
-preflights disk space, keeps the previous generation selectable and preserves `~/homebrew` plugins,
-settings and data. See the [Steam Deck guide](docs/guides/steamdeck.md) for Desktop Mode setup,
-manual installation, Stable/Beta channels, troubleshooting and uninstall details.
+The installer verifies the signed manifest (when passed) and both archives before touching the
+installation, preflights real disk space on the target and temp filesystems, keeps the previous
+generation selectable and preserves `~/homebrew` plugins, settings and data. See the
+[Steam Deck guide](docs/guides/steamdeck.md) for Desktop Mode setup, manual installation,
+troubleshooting and uninstall details.
 
 ## Essential commands
 

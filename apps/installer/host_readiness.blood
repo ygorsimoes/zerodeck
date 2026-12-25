@@ -24,8 +24,7 @@ fn verify_host_ready(
     std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
-    let started = host_fs.now_ns()
-    let deadline = started + READINESS_DEADLINE_NS
+    let started = std.sys.Clock.now()
     let attempt = 0u64
     let last_error = "daemon did not report readiness".clone()
     loop {
@@ -70,9 +69,10 @@ fn verify_host_ready(
         } else {
             last_error = "daemon unit did not become active with a new invocation".clone()
         }
-        let now = host_fs.now_ns()
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= started { now - started } else { 0u64 }
         attempt = attempt + 1u64
-        if now >= deadline || attempt >= READINESS_MAX_ATTEMPTS {
+        if elapsed >= READINESS_DEADLINE_NS || attempt >= READINESS_MAX_ATTEMPTS {
             return .Err(map_activation_failure("daemon did not become ready before the deadline: ${last_error}"))
         }
         std.sys.Clock.sleep(std.time.Duration { ns: READINESS_RETRY_NS.to_i64() })

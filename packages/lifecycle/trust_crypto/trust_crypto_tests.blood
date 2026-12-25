@@ -379,6 +379,12 @@ test "parse_private_key accepts raw, hex and PKCS#8 PEM" {
     let pem: str = "-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n"
     let pem_bytes: [u8] = pem
     assert parse_private_key(pem_bytes) is .Some(_)
+    let prefixed: [u8] = "junk\n${pem}"
+    assert parse_private_key(prefixed) is .None
+    let suffixed: [u8] = "${pem}junk\n"
+    assert parse_private_key(suffixed) is .None
+    let missing_end: [u8] = "-----BEGIN PRIVATE KEY-----\n${b64}\n"
+    assert parse_private_key(missing_end) is .None
     let garbage: [u8] = "not a key"
     assert parse_private_key(garbage) is .None
 }

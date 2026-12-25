@@ -41,7 +41,10 @@ defaults:
 jobs:
   prepare:
     name: Validate candidate
-    if: startsWith(github.ref, 'refs/tags/v')
+    # TODO(#17): `just release candidate --verify` requires GitHub API subcommands in apps/release
+    # (still TODO(13b)), so candidate preparation stays gated.
+    # Original condition: if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

@@ -61,6 +61,7 @@ typedef struct {
     BIO_METHOD *bio_meth;
     int fd;
     int orig_flags;
+    int has_orig_flags;
     int has_fingerprint;
     uint8_t fingerprint[ZC_TLS_FP_LEN];
 } zc_tls_conn;
@@ -271,6 +272,10 @@ static BIO_METHOD *create_socket_bio_method(void) {
 
 static void free_conn(zc_tls_conn *conn) {
     if (conn == NULL) return;
+    if (conn->has_orig_flags && conn->fd >= 0) {
+        restore_flags(conn->fd, conn->orig_flags);
+        conn->has_orig_flags = 0;
+    }
     if (conn->ssl != NULL) SSL_free(conn->ssl);
     if (conn->ctx != NULL) SSL_CTX_free(conn->ctx);
     if (conn->bio_meth != NULL) BIO_meth_free(conn->bio_meth);
@@ -342,6 +347,7 @@ int32_t zc_tls_connect_fd(
         return ZC_TLS_ERR_IO;
     }
     conn->orig_flags = saved_flags;
+    conn->has_orig_flags = 1;
 
     ERR_clear_error();
     conn->ctx = SSL_CTX_new(TLS_client_method());

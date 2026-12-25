@@ -27,6 +27,10 @@ layer TestSafeFs(fixed_uid: u32, fixed_gid: u32): storage.SafeFs {
         gid_out = fixed_gid
         0i32
     }
+    fn statvfs_free_bytes(_path: str, mut free_bytes_out: u64) -> i32 {
+        free_bytes_out = 1024u64 * 1024u64 * 1024u64
+        0i32
+    }
 }
 
 test "apply plan writes modes, secret 0600, journal before mutation, marker, and keeps foreign files" {
@@ -353,5 +357,38 @@ test "privilege gate fails closed for non-root callers" {
         assert require_root(true) is .Ok(())
     } else {
         assert require_root(true) is .Err(.NotRoot)
+    }
+}
+
+test "read_tree_modes fails closed on malformed and duplicate entries" {
+    provide { TestSafeFs(0u32, 0u32), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let backup = td.join("bak")?
+        host_fs.create_dir_mode(backup.clone(), 0o700u32)?
+        let mpath = backup_modes_path(backup.clone())
+
+        // Valid manifest indexes cleanly.
+        write_text(mpath.clone(), "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false}]", 0o600u32)?
+        let ok_map = match read_tree_modes(backup.clone()) {
+            .Ok(m) => m,
+            .Err(err) => {
+                std.test.fail_msg("valid modes manifest failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        assert lookup_saved_mode(ok_map, "a.txt", false) == .Some(0o644u32)
+
+        // Missing mode must fail closed.
+        write_text(mpath.clone(), "[{\"path\":\"a.txt\",\"directory\":false}]", 0o600u32)?
+        assert read_tree_modes(backup.clone()) is .Err(.JournalInvalid { .. })
+
+        // Duplicate (path, directory) must fail closed.
+        write_text(
+            mpath.clone(),
+            "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"a.txt\",\"mode\":384,\"directory\":false}]",
+            0o600u32,
+        )?
+        assert read_tree_modes(backup.clone()) is .Err(.JournalInvalid { .. })
     }
 }

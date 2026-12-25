@@ -12,6 +12,7 @@ Package {
         Dep { name: "backup", caps: [] }
         Dep { name: "boot_fs", caps: [.Fs] }
         Dep { name: "contracts", caps: [] }
+        Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
         Dep { name: "host_fs", caps: [.Clock, .Env, .Fs, .Process] }

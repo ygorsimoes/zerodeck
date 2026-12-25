@@ -57,3 +57,19 @@ pub layer StaticResolver(entries: Vec<DnsEntry>): HostResolver {
         }
     }
 }
+
+/// System resolver backed by `dns_native.DnsClient` (`getaddrinfo`).
+///
+/// Returned addresses are still validated and pinned per hop by `network_policy.validate_and_pin`
+/// before any socket is connected.
+pub layer SystemResolver: HostResolver needs { dns_native.DnsClient } {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        match (try dns_native.DnsClient.resolve(host)) {
+            .Ok(addrs) => addrs,
+            .Err(err) => fail ResolveError {
+                host: host.clone(),
+                detail: err.detail.clone(),
+            },
+        }
+    }
+}

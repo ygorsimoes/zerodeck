@@ -454,6 +454,11 @@ test "is_forbidden_host_path scopes trust.json to update root and allows plugin 
     assert !is_forbidden_host_path("data/plugin/state/trust.json")
     assert !is_forbidden_host_path("settings/plugin/state/trust.json")
     assert !is_forbidden_host_path("/home/.zerodeck/trust.json")
+    assert is_forbidden_host_path_in_root("state/trust.json", "/home/deck/data/zerodeck")
+    assert is_forbidden_host_path_in_root("/home/deck/data/zerodeck/state/trust.json", "/home/deck/data/zerodeck")
+    assert is_forbidden_host_path_in_root("/home/deck/settings/zerodeck/state/trust.json", "/home/deck/settings/zerodeck")
+    assert !is_forbidden_host_path_in_root("/home/deck/data/zerodeck/logs/state/trust.json", "/home/deck/data/zerodeck")
+    assert !is_forbidden_host_path_in_root("/home/deck/settings/zerodeck/logs/state/trust.json", "/home/deck/settings/zerodeck")
 }
 
 test "journal_paths_for includes destination unless it existed without replace" {

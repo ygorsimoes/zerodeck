@@ -249,9 +249,44 @@ pub fn previous_artifact_name(root: str, tx_id: str) -> str {
     ".$root.previous-$tx_id"
 }
 
-/// Paths that backup/restore must never touch (`journal.rs:6`, `recover/src/main.rs:4-6`,
-/// ADR 0017). Only the update root's monotonic `state/trust.json` is forbidden; a nested
-/// `settings/state/trust.json` or `data/state/trust.json` is ordinary plugin data.
+priv fn trim_trailing_slashes_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+///
+/// Only the exact relative path `state/trust.json` or `<canonical_root>/state/trust.json`
+/// is forbidden. Paths under `<canonical_root>/settings/`, `<canonical_root>/data/`, or
+/// `<canonical_root>/logs/` are allowed even when `canonical_root` itself contains a `data`
+/// or `settings` segment (for example `/home/deck/data/zerodeck`).
+pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+    let norm_path = trim_trailing_slashes_path(path)
+    if norm_path == "state/trust.json" {
+        return true
+    }
+    let norm_root = trim_trailing_slashes_path(canonical_root)
+    if norm_root.is_empty() {
+        return false
+    }
+    let trust_path: str = if norm_root == "/" {
+        "/state/trust.json"
+    } else {
+        "${norm_root}/state/trust.json"
+    }
+    norm_path == trust_path
+}
+
+/// Root-less fallback check for relative archive entries and legacy fixtures where no
+/// `canonical_root` is available (`journal.rs:6`, `recover/src/main.rs:4-6`, ADR 0017).
+/// Prefer `is_forbidden_path_in_root` whenever the canonical update root is known.
 pub fn is_forbidden_path(path: str) -> bool {
     if path == "state/trust.json" {
         return true

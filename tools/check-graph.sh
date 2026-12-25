@@ -18,9 +18,9 @@
 #   7. `std.crypto` e proibido em todo o grafo (sem excecoes). `trust_crypto` usa libsodium
 #      auditado via shim C estreito `sodium_ed25519.c`.
 #   8. `ffi` so em packages/platform/* ou na fronteira auditada `packages/lifecycle/trust_crypto`;
-#      `allow_ffi: true` apenas em apps/*, packages/platform/*, `gateway_fetch->tls_native` ou
+#      `allow_ffi: true` apenas em apps/*, packages/platform/*, `gateway_fetch->{tls,dns}_native` ou
 #      `host_fs->storage`, apontando para um provedor ffi permitido; os unicos shims C sao
-#      `spawn.c`, `safe_open.c`, `tls_native.c` e `sodium_ed25519.c`.
+#      `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c` e `sodium_ed25519.c`.
 #   9. O grafo e aciclico (DFS local + `blood map` quando disponivel).
 #
 # A tabela cobre as sete apps (daemon, cli, controller, installer, recover, release, signer),
@@ -401,6 +401,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     # as sete apps
     "apps/daemon": {
         "contracts",
+        "dns_native",
         "gateway_http",
         "gateway_fetch",
         "replay",
@@ -418,6 +419,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "apps/cli": {"contracts", "terminal"},
     "apps/controller": {
         "contracts",
+        "dns_native",
         "tls_native",
         "terminal",
         "selection",
@@ -460,7 +462,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "trust_crypto",
     },
     "apps/recover": {"recover_reader"},
-    "apps/release": {"archives", "contracts", "hash", "gateway_fetch", "host", "network_policy", "tls_native", "trust_crypto"},
+    "apps/release": {"archives", "contracts", "dns_native", "hash", "gateway_fetch", "host", "network_policy", "tls_native", "trust_crypto"},
     "apps/signer": {"contracts", "trust_crypto"},
     # ferramenta de geracao
     "tools/dto-gen": set(),
@@ -482,6 +484,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "packages/lifecycle/trust_crypto": set(),
     # plataforma
     "packages/platform/archives": {"storage_pure"},
+    "packages/platform/dns_native": {"network_policy"},
     "packages/platform/hash": set(),
     "packages/platform/network/policy": set(),
     "packages/platform/notify": set(),
@@ -499,6 +502,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "ws_session",
         "contracts",
         "replay",
+        "dns_native",
         "tls_native",
     },
     "packages/runtime/gateway_http": {
@@ -537,6 +541,7 @@ CAP_CEILING: dict[str, set[str]] = {
     "packages/lifecycle/journal_fs": {"Fs"},
     "packages/lifecycle/host_fs": {"Fs", "Process", "Clock", "Env"},
     "packages/platform/archives": {"Fs"},
+    "packages/platform/dns_native": {"Net"},
     "packages/platform/storage": {"Fs", "Clock", "Env"},
     "packages/platform/tls_native": {"Net", "Clock"},
     "packages/runtime/cef_cdp": {"Net", "Clock", "Random"},
@@ -546,7 +551,7 @@ CAP_CEILING: dict[str, set[str]] = {
 
 KNOWN_CAPS = {"Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty", "Db"}
 CRYPTO_PACKAGES = {"tls", "tls.io", "jwt", "bls", "secp256k1"}
-ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c", "tls_native.c", "sodium_ed25519.c"}
+ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c", "tls_native.c", "dns_native.c", "sodium_ed25519.c"}
 FFI_ALLOWED_NON_PLATFORM = {"packages/lifecycle/trust_crypto"}
 
 # --- Load package manifests and package.lock ---------------------------------
@@ -699,7 +704,7 @@ for name, pkg in sorted(packages.items()):
                         f"{sorted(lock_caps)}"
                     )
             if dep.get("allow_ffi") is True:
-                gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name == "tls_native"
+                gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name in {"tls_native", "dns_native"}
                 host_fs_storage_exception = rel == "packages/lifecycle/host_fs" and dep_name == "storage"
                 if not (rel.startswith("apps/") or rel.startswith("packages/platform/") or gateway_tls_exception or host_fs_storage_exception):
                     fail(f"{display} usa allow_ffi em '{dep_name}' fora de apps/platform")

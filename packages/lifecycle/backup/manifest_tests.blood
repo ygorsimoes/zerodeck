@@ -345,6 +345,16 @@ test "only root state/trust.json is forbidden; nested plugin state/trust.json is
     assert !is_forbidden_path("/home/.zerodeck/settings/state/trust.json")
     assert !is_forbidden_path("data/state/trust.json")
     assert !is_forbidden_path("/home/.zerodeck/data/state/trust.json")
+    // Root-anchored check rejects `<root>/state/trust.json` even when `<root>` contains `data` or `settings`,
+    // and allows nested `logs/state/trust.json` as ordinary data.
+    assert is_forbidden_path_in_root("state/trust.json", "/home/deck/data/zerodeck")
+    assert is_forbidden_path_in_root("/home/deck/data/zerodeck/state/trust.json", "/home/deck/data/zerodeck")
+    assert is_forbidden_path_in_root("/home/deck/settings/zerodeck/state/trust.json", "/home/deck/settings/zerodeck")
+    assert is_forbidden_path_in_root("/home/deck/data/zerodeck/state/trust.json/", "/home/deck/data/zerodeck/")
+    assert !is_forbidden_path_in_root("/home/deck/data/zerodeck/logs/state/trust.json", "/home/deck/data/zerodeck")
+    assert !is_forbidden_path_in_root("/home/deck/settings/zerodeck/logs/state/trust.json", "/home/deck/settings/zerodeck")
+    assert !is_forbidden_path_in_root("/home/deck/data/zerodeck/data/plugin/state/trust.json", "/home/deck/data/zerodeck")
+    assert !is_forbidden_path_in_root("/home/deck/settings/zerodeck/settings/plugin/state/trust.json", "/home/deck/settings/zerodeck")
     assert forbidden_paths().len() >= 1u64
 
     let nested = Vec.new<FileEntry>()

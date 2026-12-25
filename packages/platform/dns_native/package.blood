@@ -1,0 +1,26 @@
+/// `dns_native`: narrow POSIX `getaddrinfo` system resolver boundary.
+///
+/// Mirrors `tls_native`: isolates C FFI behind a pure non-FFI service port (`DnsClient`) so
+/// runtime packages can propagate DNS resolution needs without holding `.Ffi`. Every returned
+/// address list must still be validated and pinned by `network_policy.validate_and_pin` before
+/// dialing a socket.
+Package {
+    name: "dns_native"
+    src: "."
+    version: "0.1.7"
+    caps: [.Net]
+    test_caps: [.Net]
+    deps: [
+        Dep { name: "network_policy", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "zc_dns_resolve",
+        ]
+        linux: Link {
+            c_sources: ["dns_native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
+            libs: []
+        }
+    }
+}

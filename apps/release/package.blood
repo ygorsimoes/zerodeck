@@ -2,9 +2,8 @@
 ///
 /// `Stdio`/`Fs`/`Process`/`Env` serve the CLI, deterministic packaging, archive and signing
 /// checks. `Net` (with `Clock`, `Scheduler` and the service caps mirrored from `gateway_fetch`)
-/// lets the GitHub client use the pinned `gateway_fetch`/`network_policy` transport: plain
-/// `http://` loopback for tests, while real `https://` stays behind the `tls_native` provider
-/// (`TlsNotAvailable`). `Random` is used only by tests to generate throwaway Ed25519 key pairs
+/// lets the GitHub client use the pinned `gateway_fetch`/`network_policy` transport with
+/// `dns_native` (`getaddrinfo`) and `tls_native` (OpenSSL 3) injected in `main.blood`. `Random` is used only by tests to generate throwaway Ed25519 key pairs
 /// through `trust_crypto`/`std.sys.Random`; no production signing path generates long-lived keys.
 Package {
     name: "release"
@@ -15,6 +14,7 @@ Package {
     deps: [
         Dep { name: "archives", caps: [.Fs] }
         Dep { name: "contracts", caps: [] }
+        Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }

@@ -100,7 +100,7 @@ pub fn read_journal(root: str) -> Result<Option<journal.Journal>, HostFsError> n
         .Ok(b) => b,
         .Err(err) => return .Err(err.clone()),
     }
-    let parsed = journal.parse(bytes, MAX_JOURNAL_BYTES)
+    let parsed = journal.parse_in_root(bytes, MAX_JOURNAL_BYTES, root)
     match move parsed {
         .Ok(j) => .Ok(.Some(j)),
         .Err(err) => .Err(.JournalInvalid { detail: journal.JournalError.code(err) }),
@@ -398,7 +398,7 @@ pub fn begin_journal(
         if !host.is_absolute_normalized(path.clone()) {
             return .Err(.InvalidPath { path: path.clone(), detail: "journal path is not normalized" })
         }
-        if host.is_forbidden_host_path(path.clone()) {
+        if host.is_forbidden_host_path_in_root(path.clone(), root.clone()) {
             return .Err(.ForbiddenPath { path: path.clone() })
         }
         if seen_paths.contains_str(path) {

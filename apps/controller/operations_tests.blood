@@ -2018,3 +2018,60 @@ test "admin plan authorize and cancel operate on the single plan slot" {
         assert !std.sys.Fs.exists(plan_path)?
     }
 }
+
+test "backup and restore round-trip nested plugin paths longer than 100 and 255 bytes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-longname")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let hb = host.path_join(base.clone(), "hb")
+        ot_mkdir(host.path_join(hb.clone(), "settings"))
+
+        let rel_120 = "data/plugin-long/nested-dir-alpha/nested-dir-beta/nested-dir-gamma/nested-dir-delta/nested-dir-epsilon/payload-over-100.json"
+        assert rel_120.len() > 100u64 && rel_120.len() < 255u64
+        let rel_290 = "data/plugin-very-long/segment-001/segment-002/segment-003/segment-004/segment-005/segment-006/segment-007/segment-008/segment-009/segment-010/segment-011/segment-012/segment-013/segment-014/segment-015/segment-016/segment-017/segment-018/segment-019/segment-020/segment-021/deep-payload-over-255.json"
+        assert rel_290.len() > 255u64
+
+        let p120 = host.path_join(hb.clone(), rel_120.clone())
+        let p290 = host.path_join(hb.clone(), rel_290.clone())
+        ot_mkdir(host.path_parent(p120.clone()))
+        ot_mkdir(host.path_parent(p290.clone()))
+        let w1 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p120), .ReadWriteCreateNew, 0o644u32)?
+        let b1: [u8] = "{\"len\":\"over-100\"}"
+        let r1 = try std.sys.Fs.write_all(w1, b1)
+        std.sys.Fs.close_quiet(move w1)
+        assert r1 is .Ok(_)
+        let w2 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p290), .ReadWriteCreateNew, 0o644u32)?
+        let b2: [u8] = "{\"len\":\"over-255\"}"
+        let r2 = try std.sys.Fs.write_all(w2, b2)
+        std.sys.Fs.close_quiet(move w2)
+        assert r2 is .Ok(_)
+
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "longnames.tar.gz")
+        let made = op_backup(hb, archive.clone(), false)
+        if made.exit_code != 0u8 {
+            std.test.fail_msg("long-name backup failed: ${made.stderr}")
+        }
+        let sha = ot_hash_file_stream(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let restored = op_restore(root, target_hb.clone(), archive, sha, systemctl, false)
+        if restored.exit_code != 0u8 {
+            std.test.fail_msg("long-name restore failed: ${restored.stderr}")
+        }
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), rel_120))? == "{\"len\":\"over-100\"}"
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), rel_290))? == "{\"len\":\"over-255\"}"
+    }
+}

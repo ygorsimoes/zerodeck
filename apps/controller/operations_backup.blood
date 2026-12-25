@@ -82,6 +82,69 @@ fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Resu
     .Ok(std.bytes.Bytes.into_vec(move hdr))
 }
 
+fn ops_decimal_len(n: u64) -> u64 {
+    let v = n
+    let digits = 1u64
+    while v >= 10u64 {
+        v = v / 10u64
+        digits = digits + 1u64
+    }
+    digits
+}
+
+/// Encodes one PAX extended record `<total_len> path=<name>\n`.
+fn ops_pax_path_record(name: str) -> Result<Vec<u8>, OpError> {
+    // Fixed overhead: " " + "path=" + "\n" = 7 bytes.
+    let base = 7u64 + name.len()
+    let total = base + ops_decimal_len(base)
+    loop {
+        let next = base + ops_decimal_len(total)
+        if next == total {
+            break
+        }
+        total = next
+    }
+    if total > archives.DEFAULT_MAX_TAR_METADATA_BYTES {
+        return .Err(op_fail("archive entry name exceeds PAX metadata limit: ${name}"))
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u64(total)
+    out.push_str(" path=")
+    out.push_str(name)
+    out.push_byte(10u8)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Encodes the TAR header block(s) for `name`, emitting a PAX `x` extended `path=` header
+/// whenever `name.len() > 100` so nested plugin paths > 100 and > 255 bytes round-trip cleanly.
+fn ops_tar_headers(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Result<Vec<u8>, OpError> {
+    if name.len() == 0u64 {
+        return .Err(op_fail("archive entry name is empty"))
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err(op_fail("archive entry name contains NUL"))
+        }
+    }
+    if name.len() <= 100u64 {
+        return ops_tar_header(name, size, mode, flag, mtime)
+    }
+    let pax_payload = ops_pax_path_record(name)?
+    let pax_pad = ops_pad_for_tar(pax_payload.len())
+    let pax_hdr = ops_tar_header("PaxHeader/entry".clone(), pax_payload.len(), 0o644u32, 120u8, mtime)?
+    let entry_hdr = ops_tar_header("pax-entry".clone(), size, mode, flag, mtime)?
+    let out = std.bytes.Bytes.with_capacity(512u64 + pax_payload.len() + pax_pad + 512u64)
+    out.push_bytes(pax_hdr.view_of())
+    out.push_bytes(pax_payload.view_of())
+    let z = 0u64
+    while z < pax_pad {
+        out.push_byte(0u8)
+        z = z + 1u64
+    }
+    out.push_bytes(entry_hdr.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
 const OPS_BACKUP_CHUNK_BYTES: u64 = 65_536u64
 const OPS_BACKUP_MAX_ENTRIES: u64 = 100_000u64
 
@@ -268,7 +331,7 @@ fn ops_backup_push_zeros(fd: std.os.Fd, mut bw: OpsBackupStream, count: u64) -> 
     .Ok(())
 }
 
-fn ops_backup_reserve_entry(mut bw: OpsBackupStream, size: u64, is_dir: bool) -> Result<(), OpError> {
+fn ops_backup_reserve_entry(mut bw: OpsBackupStream, header_bytes: u64, size: u64, is_dir: bool) -> Result<(), OpError> {
     if bw.entries >= OPS_BACKUP_MAX_ENTRIES {
         return .Err(op_fail("the backup exceeds the ${OPS_BACKUP_MAX_ENTRIES}-entry limit"))
     }
@@ -279,10 +342,10 @@ fn ops_backup_reserve_entry(mut bw: OpsBackupStream, size: u64, is_dir: bool) ->
     let pad = ops_pad_for_tar(payload)
     let tail_reserve = 1024u64
     let max_body = backup.MAX_BACKUP_BYTES - tail_reserve
-    if payload > max_body || 512u64 + pad > max_body - payload {
+    if payload > max_body || header_bytes > max_body - payload || pad > max_body - payload - header_bytes {
         return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
     }
-    let entry_bytes = 512u64 + payload + pad
+    let entry_bytes = header_bytes + payload + pad
     if bw.tar_bytes > max_body - entry_bytes {
         return .Err(op_fail("the backup exceeds the 268435456-byte limit"))
     }
@@ -302,8 +365,8 @@ fn ops_backup_append_bytes(
 ) -> Result<(), OpError> needs { std.sys.Fs } {
     let is_dir = flag == 53u8
     let safe_mode = ops_backup_safe_mode(mode, is_dir)
-    ops_backup_reserve_entry(mut bw, data.len, is_dir)?
-    let header = ops_tar_header(path.clone(), if is_dir { 0u64 } else { data.len }, safe_mode, flag, mtime)?
+    let header = ops_tar_headers(path.clone(), if is_dir { 0u64 } else { data.len }, safe_mode, flag, mtime)?
+    ops_backup_reserve_entry(mut bw, header.len(), data.len, is_dir)?
     ops_backup_push_bytes(fd, mut bw, header.view_of())?
     if !is_dir {
         ops_backup_push_bytes(fd, mut bw, data)?
@@ -353,8 +416,8 @@ fn ops_backup_append_file_stream(
     }
     let file_size = st.len
     let safe_mode = ops_backup_safe_mode(st.mode.to_u32(), false)
-    ops_backup_reserve_entry(mut bw, file_size, false)?
-    let header = ops_tar_header(rel.clone(), file_size, safe_mode, 48u8, 0u64)?
+    let header = ops_tar_headers(rel.clone(), file_size, safe_mode, 48u8, 0u64)?
+    ops_backup_reserve_entry(mut bw, header.len(), file_size, false)?
     ops_backup_push_bytes(fd, mut bw, header.view_of())?
     let off = 0u64
     while off < file_size {

@@ -142,9 +142,38 @@ priv fn valid_path(path: str) -> bool {
     true
 }
 
+priv fn trim_trailing_slashes_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+    let norm_path = trim_trailing_slashes_path(path)
+    if norm_path == "state/trust.json" {
+        return true
+    }
+    let norm_root = trim_trailing_slashes_path(canonical_root)
+    if norm_root.is_empty() {
+        return false
+    }
+    let trust_path: str = if norm_root == "/" {
+        "/state/trust.json"
+    } else {
+        "${norm_root}/state/trust.json"
+    }
+    norm_path == trust_path
+}
+
 // `journal.rs:6` / ADR 0017: monotonic trust is never restored and therefore never journaled.
-/// Only the update root's `state/trust.json` is forbidden; a nested `settings/state/trust.json`
-/// or `data/state/trust.json` is ordinary plugin data.
+/// Root-less fallback check when no `canonical_root` is available.
 priv fn forbidden_trust_path(path: str) -> bool {
     let suffix = "/state/trust.json"
     if path == "state/trust.json" {
@@ -162,6 +191,13 @@ priv fn forbidden_trust_path(path: str) -> bool {
     true
 }
 
+priv fn forbidden_trust_path_in_root(path: str, canonical_root: Option<str>) -> bool {
+    match canonical_root {
+        .Some(root) => is_forbidden_path_in_root(path, root),
+        .None => forbidden_trust_path(path),
+    }
+}
+
 priv fn parse_phase(text: str) -> Option<Phase> {
     // v1 Rust journal stores only `mutating` / `committing` (`journal.rs:29-34`).
     if text == "mutating" {
@@ -173,8 +209,17 @@ priv fn parse_phase(text: str) -> Option<Phase> {
     }
 }
 
+/// Parses a v1 journal anchored at `canonical_root` (exact `state/trust.json` check).
+pub fn parse_in_root(bytes: [u8], max_bytes: u64, canonical_root: str) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .Some(canonical_root.clone()))
+}
+
 /// Parses a v1 journal from bytes, rejecting anything larger than `max_bytes` before JSON work.
 pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .None)
+}
+
+priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>) -> Result<Journal, JournalError> {
     if bytes.len() > max_bytes {
         return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
     }
@@ -268,7 +313,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
         if !valid_path(path) {
             return .Err(.InvalidPath { path })
         }
-        if forbidden_trust_path(path) {
+        if forbidden_trust_path_in_root(path, canonical_root.clone()) {
             return .Err(.ForbiddenPath { path })
         }
         if seen.contains_str(path) {

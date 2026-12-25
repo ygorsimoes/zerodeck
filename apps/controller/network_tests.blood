@@ -686,15 +686,226 @@ test "online update check reports no newer release, missing channel and https co
             assert std.text.contains(missing_out.stdout.clone(), "HTTP status 404")
             assert read_current(root.clone()) == .Some(installed.clone())
 
-            // 3. HTTPS fails closed with the documented TODO(tls_native) contract error.
+            // 3. HTTPS is no longer blocked by TODO(tls_native) (fails on DNS/TLS, never stub message).
             let https_out = op_update_with_urls(
                 root.clone(), .Some("stable".clone()), true, false, false, true, false, false, false,
-                .Some("https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels".clone()),
-                .Some("https://github.com/ygorsimoes/zerodeck/releases/download".clone()),
+                .Some("https://nonexistent.invalid/channels".clone()),
+                .Some("https://nonexistent.invalid/releases/download".clone()),
             )
             assert https_out.exit_code == 1u8
-            assert std.text.contains(https_out.stdout.clone(), "TODO(tls_native)")
+            assert !std.text.contains(https_out.stdout.clone(), "TODO(tls_native)")
             assert read_current(root.clone()) == .Some(installed.clone())
+        }
+    }
+}
+
+fn nt_run_cmd(prog: str, args: [str]) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code.to_i32(),
+            _ => -1i32,
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+fn nt_tls_py_server() -> str {
+    let s = std.text.with_capacity(1024u64)
+    s.push("import os, socket, ssl, sys\n")
+    s.push("cert, key, port_file, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n")
+    s.push("ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n")
+    s.push("ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n")
+    s.push("ctx.set_alpn_protocols(['http/1.1'])\n")
+    s.push("ctx.load_cert_chain(certfile=cert, keyfile=key)\n")
+    s.push("sni_seen = {'v': ''}\n")
+    s.push("def on_sni(sock, name, _ctx):\n")
+    s.push("    sni_seen['v'] = name or ''\n")
+    s.push("ctx.sni_callback = on_sni\n")
+    s.push("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+    s.push("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+    s.push("srv.bind(('127.0.0.1', 0))\n")
+    s.push("srv.listen(8)\n")
+    s.push("srv.settimeout(10.0)\n")
+    s.push("port = srv.getsockname()[1]\n")
+    s.push("tmp = port_file + '.tmp'\n")
+    s.push("with open(tmp, 'w') as f: f.write(str(port))\n")
+    s.push("os.replace(tmp, port_file)\n")
+    s.push("for _ in range(count):\n")
+    s.push("    try:\n")
+    s.push("        conn, _ = srv.accept()\n")
+    s.push("    except OSError:\n")
+    s.push("        break\n")
+    s.push("    sni_seen['v'] = ''\n")
+    s.push("    conn.settimeout(5.0)\n")
+    s.push("    try:\n")
+    s.push("        with ctx.wrap_socket(conn, server_side=True) as tls_sock:\n")
+    s.push("            data = b''\n")
+    s.push("            while b'\\r\\n\\r\\n' not in data and len(data) < 16384:\n")
+    s.push("                chunk = tls_sock.recv(4096)\n")
+    s.push("                if not chunk: break\n")
+    s.push("                data += chunk\n")
+    s.push("            sni = sni_seen['v']\n")
+    s.push("            body = f'ctl-https-ok sni={sni}'.encode('utf-8')\n")
+    s.push("            hdr = f'HTTP/1.1 200 OK\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode('latin1')\n")
+    s.push("            tls_sock.sendall(hdr + body)\n")
+    s.push("            try: tls_sock.unwrap()\n")
+    s.push("            except OSError: pass\n")
+    s.push("    except (ssl.SSLError, OSError):\n")
+    s.push("        try: conn.close()\n")
+    s.push("        except OSError: pass\n")
+    s.push("srv.close()\n")
+    s
+}
+
+fn nt_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < attempts {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if text_opt is .Some(raw) {
+            let p_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+            if p_opt is .Some(p) {
+                if p > 0u64 && p <= 65535u64 {
+                    return .Some(p.to_u16())
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        i = i + 1u64
+    }
+    .None
+}
+
+test "controller outbound HTTPS uses SystemResolver, respects IP pin, and fails closed on wrong host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-https-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cert = "${td.path()}/cert.pem"
+        let key = "${td.path()}/key.pem"
+        let port_file = "${td.path()}/port"
+        let gen_rc = nt_run_cmd(
+            "openssl",
+            [
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", key.clone(), "-out", cert.clone(), "-days", "1",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,DNS:pinned.test,IP:127.0.0.1",
+            ],
+        )
+        assert gen_rc == 0i32
+        let script = nt_tls_py_server()
+        let entries: Vec<gateway_fetch.DnsEntry> = [
+            gateway_fetch.loopback_dns_entry_for_testing("pinned.test"),
+            gateway_fetch.loopback_dns_entry_for_testing("wrong.test"),
+        ]
+
+        scope {
+            let srv = fork {
+                let _ = nt_run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "4"])
+            }
+            let port_opt = nt_wait_port(port_file, 150u64)
+            let .Some(up_port) = port_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("HTTPS test server did not publish port")
+                return
+            }
+
+            // 1. Real SystemResolver (`getaddrinfo`) over HTTPS to localhost.
+            let ok_sys = net_fetch_bounded_with_ca(
+                "https://localhost:${up_port}/channels/stable.json".clone(),
+                4096u64, 5000u64, 10_000_000_000u64, 5000u64, 5000u64, cert.clone(),
+            )
+            match ok_sys {
+                .Ok(body) => {
+                    let text = std.text.from_utf8_lossy(body.view_of())
+                    assert std.text.contains(text, "ctl-https-ok sni=localhost")
+                }
+                .Err(err) => std.test.fail_msg("controller HTTPS via SystemResolver failed: ${err.message}"),
+            }
+
+            // 2. Non-loopback hostname pinned to 127.0.0.1 is blocked by catalog SSRF policy
+            // before dialing (proving network_policy IP pinning is enforced).
+            let ssrf_pin = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                net_fetch_bounded_with_ca(
+                    "https://pinned.test:${up_port}/channels/stable.json".clone(),
+                    4096u64, 5000u64, 10_000_000_000u64, 5000u64, 5000u64, cert.clone(),
+                )
+            }
+            match ssrf_pin {
+                .Err(err) => assert std.text.contains(err.message.clone(), "blocked"),
+                .Ok(_) => assert false,
+            }
+
+            // 3. With loopback test policy, pinned.test connects to pinned IP with SNI = pinned.test.
+            let pin_cfg = gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])
+            pin_cfg.tls_ca_file = cert.clone()
+            let ok_pin = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                match (try gateway_fetch.open_upstream_pinned(
+                    pin_cfg.clone(),
+                    .Get,
+                    "https://pinned.test:${up_port}/channels/stable.json".clone(),
+                    Vec.new<network_policy.HeaderPair>(),
+                    Vec.new<u8>(),
+                )) {
+                    .Ok(s) => {
+                        let out = std.bytes.Bytes.new()
+                        let err_s: Option<gateway_fetch.FetchError> = .None
+                        loop {
+                            match (try s.read_chunk()) {
+                                .Ok(.Some(chunk)) => out.push_bytes(chunk.view_of()),
+                                .Ok(.None) => break,
+                                .Err(e) => { err_s = .Some(e); break },
+                            }
+                        }
+                        s.close()
+                        match err_s {
+                            .Some(e) => Result<Vec<u8>, str>.Err(gateway_fetch.fetch_error_message(e)),
+                            .None => Result<Vec<u8>, str>.Ok(out.into_vec()),
+                        }
+                    }
+                    .Err(e) => Result<Vec<u8>, str>.Err(gateway_fetch.fetch_error_message(e)),
+                }
+            }
+            match ok_pin {
+                .Ok(body) => {
+                    let text = std.text.from_utf8_lossy(body.view_of())
+                    assert std.text.contains(text, "ctl-https-ok sni=pinned.test")
+                }
+                .Err(msg) => std.test.fail_msg("pinned HTTPS fetch failed: ${msg}"),
+            }
+
+            // 4. Wrong hostname pinned to 127.0.0.1 fails closed on certificate verification.
+            let bad_host = provide { gateway_fetch.StaticResolver(entries.clone()) } {
+                match (try gateway_fetch.open_upstream_pinned(
+                    pin_cfg,
+                    .Get,
+                    "https://wrong.test:${up_port}/channels/stable.json".clone(),
+                    Vec.new<network_policy.HeaderPair>(),
+                    Vec.new<u8>(),
+                )) {
+                    .Ok(s) => { s.close(); Result<(), str>.Ok(()) }
+                    .Err(e) => Result<(), str>.Err(gateway_fetch.fetch_error_message(e)),
+                }
+            }
+            match bad_host {
+                .Err(msg) => assert std.text.contains(msg, "certificate verification failed"),
+                .Ok(()) => assert false,
+            }
+
+            // 5. Untrusted self-signed cert with system CA store fails closed.
+            let bad_ca = net_fetch_bounded_with_ca(
+                "https://localhost:${up_port}/channels/stable.json".clone(),
+                4096u64, 5000u64, 10_000_000_000u64, 5000u64, 5000u64, "".clone(),
+            )
+            match bad_ca {
+                .Err(err) => assert std.text.contains(err.message.clone(), "certificate verification failed"),
+                .Ok(_) => assert false,
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move srv)
         }
     }
 }

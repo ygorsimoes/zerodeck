@@ -91,8 +91,8 @@ priv fn path_under_root(candidate: str, canonical_root: str) -> bool {
     candidate.starts_with(prefix)
 }
 
-priv fn is_trust_target(path: str) -> bool {
-    recover_reader.is_forbidden_path(path)
+priv fn is_trust_target(path: str, canonical_root: str) -> bool {
+    recover_reader.is_forbidden_path_in_root(path, canonical_root)
 }
 
 priv fn read_file_limited(path: str, max_bytes: u64)
@@ -198,10 +198,28 @@ priv fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), Recov
 
 priv fn apply_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs { std.sys.Fs } {
     let safe_mode: u32 = mode & 511u32
+    // Open with O_NOFOLLOW | O_NONBLOCK and verify the descriptor refers to a real directory
+    // before calling fchmod so a symlink swapped into `path` can never be chmod'd through.
     let fd: std.os.Fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, safe_mode)?
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
         err => return .Err(map_io(err)),
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => .Err(err),
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err(map_io(err))
+        }
+    }
+    if st.kind != .Dir {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err(.Io { path: path.clone(), kind: .NotDir })
     }
     let res = apply_file_mode(fd, safe_mode, path)
     let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
@@ -689,7 +707,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
         return .Ok(lines)
     }
 
-    let journal: recover_reader.Journal = match recover_reader.parse(bytes.view_of(), max_journal_bytes) {
+    let journal: recover_reader.Journal = match recover_reader.parse_in_root(bytes.view_of(), max_journal_bytes, root.clone()) {
         .Ok(j) => j,
         .Err(err) => {
             return .Err(.InvalidJournal {
@@ -718,12 +736,13 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
         }
     }
 
-    let action: recover_reader.RecoveryAction = recover_reader.decide_recovery(
+    let action: recover_reader.RecoveryAction = recover_reader.decide_recovery_in_root(
         recover_reader.RecoveryState {
             journal: journal.clone(),
             marker,
             aborted: false,
         },
+        root.clone(),
     )
 
     match action {
@@ -745,7 +764,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
 
     // Validate every backup and target path before mutating any file.
     for entry in journal.backups {
-        if is_trust_target(entry.path) {
+        if is_trust_target(entry.path, root.clone()) {
             return .Err(.ForbiddenTrustTarget { path: entry.path.clone() })
         }
         if !normalized_abs(entry.path) {

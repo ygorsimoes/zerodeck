@@ -38,6 +38,9 @@ Runs Decky plugins on a smaller, faster, security-first core.
 - **MIT, clean-room.** Built from public protocols and plugin contracts; no Decky Loader code is
   copied, and the required `deny` CI job blocks copyleft or unpinned dependencies by checking every
   `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
+- **Migration complete.** All 42 Blood packages (7 apps, 34 packages, `tools/dto-gen`) pass
+  `blood check` and 652/652 native tests; see the
+  [final migration report](docs/migration/final-report.md).
 
 ## Install on Steam Deck
 
@@ -163,6 +166,7 @@ Useful next steps:
 
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development workflow, CI jobs, commit conventions and PRs.
 - [`docs/README.md`](docs/README.md) — complete documentation map.
+- [`docs/migration/final-report.md`](docs/migration/final-report.md) — Rust → Blood `0.0.22` migration close-out report.
 - [`docs/architecture/`](docs/architecture) — wire protocol, ABI, threat model and ADRs.
 - [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md) — release train, signing and qualification.
 - [`AGENTS.md`](AGENTS.md) — rules for AI coding agents.

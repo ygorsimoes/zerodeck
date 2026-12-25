@@ -1,5 +1,43 @@
 # Changelog
 
+## [Unreleased]
+
+### Migration — Rust to Blood `0.0.22` (PR #127)
+
+ZeroDeck's runtime, CLI, controller, installer, recovery tool, terminal dashboard, and release
+tooling have been migrated from Rust to **Blood `0.0.22`** in a single pull request
+(`refactor/zerodeck-blood`, per [ADR 0023](docs/architecture/adr/0023-blood-migration-in-one-pull-request.md)).
+All 11 former Rust crates, `fuzz/` targets, and Cargo manifests/configs were removed.
+
+- **Breaking changes:** **None** on the frozen external contract. Wire protocol, HTTP/WebSocket
+  routes, CLI semantics and exit codes, persisted schema versions, and all 44 generated TypeScript
+  DTO files (`frontend/src/protocol/generated/`) are unchanged. Deliberate fail-closed admin plan
+  hardening is documented in
+  [ADR 0024](docs/architecture/adr/0024-blood-lifecycle-strict-administration.md). Online
+  `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) are rejected
+  explicitly in this build (local verified archive installs work).
+- **Apps (7):** `apps/cli` (`zerodeck`), `apps/controller` (`zerodeckctl`), `apps/daemon`
+  (`zerodeckd`), `apps/installer` (`zerodeck-install`), `apps/recover` (`zerodeck-recover`),
+  `apps/release` (`zerodeck-release`), `apps/signer` (`zerodeck-signer`).
+- **Packages (34 + `tools/dto-gen`):**
+  - `packages/contracts`
+  - `packages/lifecycle/`: `activation`, `admin`, `backup`, `boot_fs`, `host`, `host_fs`,
+    `journal`, `journal_fs`, `recover_reader`, `selection`, `staging`, `state`, `trust`,
+    `trust_crypto` (audited `libsodium` Ed25519 shim `sodium_ed25519.c`)
+  - `packages/platform/`: `archives`, `hash`, `network/policy`, `notify`, `processes`
+    (`spawn.c`), `storage` (`safe_open.c`), `storage/pure`, `tls_native` (OpenSSL 3 client shim
+    `tls_native.c`)
+  - `packages/runtime/`: `cef_cdp`, `gateway_fetch`, `gateway_http`, `http_policy`, `inventory`,
+    `plugins`, `replay`, `steam`, `steam_bundle`, `ws_session`
+  - `packages/terminal` (pure dashboard state machine and renderer)
+  - `tools/dto-gen` (deterministic 44-file TypeScript binding generator)
+- **Tooling & CI:** `tools/check-graph.sh`, `tools/check-license.sh` (with
+  `package-licenses.json`; `tools/check_licenses.sh` compat wrapper), `tools/check-version.sh`,
+  `tools/gen-version.sh`, pinned `tools/blood/Dockerfile` (`zerodeck-blood-dev:0.0.22`), and
+  `scripts/dev-run.sh`. Release/preview/channel/qualification workflow jobs remain gated with
+  `if: ${{ false }}` (`TODO(#17)`) pending remaining `apps/release` subcommands.
+- **Full report:** see [`docs/migration/final-report.md`](docs/migration/final-report.md).
+
 ## [0.1.7](https://github.com/ygorsimoes/zerodeck/compare/v0.1.6...v0.1.7) (2026-12-04)
 
 

@@ -30,6 +30,7 @@ foreground on `http://127.0.0.1:1337` (`/healthz` is polled before the ready lin
 
 ```bash
 ./scripts/dev-run.sh --check   # blood check + blood test --engine native
+just check-blood               # full CI Blood gate (check, graph, license, version, tests, DTO parity, 7 builds)
 ```
 
 `--check` uses the same toolchain selection and exits without starting the daemon.
@@ -51,8 +52,10 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/insta
 ```
 
 `./scripts/install.sh --help` shows the options from a checkout; release packaging fills in the tag,
-helper digest and signing keys. Uninstall with `uninstall.sh` or `zerodeck uninstall` (plugins,
-settings and data are preserved):
+helper digest and signing keys. In this Blood build, `./scripts/install.sh` supports **local
+verified archives** (`--package`, `--sha256`, `--generation`, `--generation-sha256`) and explicitly
+rejects online channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`). Uninstall with
+`uninstall.sh` or `zerodeck uninstall` (plugins, settings and data are preserved):
 
 ```bash
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
@@ -67,3 +70,5 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/unins
 - **Port 1337 already in use:** stop Decky Loader or another `zerodeckd`, or pass `--port 1338`.
 - **CEF not found:** `dev-run.sh` only starts the daemon; QAM/CEF features need Steam running with
   remote debugging enabled. HTTP/WebSocket endpoints work without it.
+- **More details:** see [`docs/migration/final-report.md`](../migration/final-report.md) and
+  [`tools/blood/README.md`](../../tools/blood/README.md).

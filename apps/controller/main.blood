@@ -612,7 +612,7 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
 
 pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, gateway_fetch.HostResolver
+    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     match cli.subcommand.clone() {
         "status" => main_status(cli.root.clone(), cli.json),
@@ -741,7 +741,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
 /// Runs one CLI invocation without calling `exit`; returns the exact streams and exit code.
 pub fn run_cli(args: [str]) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, gateway_fetch.HostResolver
+    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     match parse_cli(args) {
         .Err(err) => OpOutcome {
@@ -799,7 +799,7 @@ pub fn main() needs {
     std.sys.Net, std.sys.Poll
 } {
     let args = std.os.args()
-    provide { gateway_fetch.LiteralResolver } {
+    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
         let handled = false
         match parse_cli(args.view_of()) {
             .Ok(cli) => {

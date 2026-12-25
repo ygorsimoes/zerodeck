@@ -2584,7 +2584,7 @@ fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
 
 pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let _ = start
     let result: Result<str, OpError> = {
@@ -2927,7 +2927,7 @@ fn ops_online_select(
     config_dir: str,
 ) -> Result<OpsNetSelection, OpError> needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let trusted_root_path = ops_update_trusted_root_path(config_dir)
     let keys = net_load_trusted_keys(trusted_root_path)?;
@@ -3056,7 +3056,7 @@ fn ops_online_update(
     targets_url: str,
 ) -> Result<str, OpError> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let channel_name = channel.as_str()
     let now_ns = std.sys.Clock.now()
@@ -3283,7 +3283,7 @@ pub fn op_update(
     start: bool,
 ) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     op_update_with_urls(
         root, channel_req, check_only, read_only, offline, json, quiet, apply, start,
@@ -3305,7 +3305,7 @@ pub fn op_update_with_urls(
     targets_override: Option<str>,
 ) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let result: Result<str, OpError> = {
         if !read_only {
@@ -3504,7 +3504,7 @@ pub fn op_update_with_urls(
 
 pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,

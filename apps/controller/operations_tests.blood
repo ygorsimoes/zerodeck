@@ -115,7 +115,10 @@ fn ot_json_str(value: std.json.Value, key: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 test "qam defaults to auto, writes private state, reports runtime and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -178,7 +181,10 @@ test "qam defaults to auto, writes private state, reports runtime and is idempot
 }
 
 test "qam rejects malformed runtime snapshots and invalid actions" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -203,7 +209,10 @@ fn ot_fake_curl(dir: str, response: str, token: str) -> str needs { std.sys.Fs }
 }
 
 test "reset-cef uses the loopback token and reset endpoint with json and text output" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-reset")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
@@ -280,7 +289,10 @@ fn ot_repair_fixture(base: str, exit_code: u8) -> (str, str, str) needs { std.sy
 }
 
 test "repair forwards installer args, metadata endpoints and exit code" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-repair")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -351,7 +363,10 @@ test "repair forwards installer args, metadata endpoints and exit code" {
 // ---------------------------------------------------------------------------
 
 test "logs redacts credentials and CDP endpoints while forwarding unit arguments" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-logs")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
@@ -426,7 +441,10 @@ fn ot_inactive_systemctl(dir: str) -> str needs { std.sys.Fs } {
 }
 
 test "backup creates a private verified gzip tar archive and refuses overwrite" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -474,7 +492,10 @@ test "backup creates a private verified gzip tar archive and refuses overwrite" 
 }
 
 test "backup fails without partial output on symlink or special entries" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -500,7 +521,10 @@ test "backup fails without partial output on symlink or special entries" {
 }
 
 test "restore roundtrips backup, is idempotent, and fails closed on wrong digest or active service" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -626,7 +650,10 @@ fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> 
 }
 
 test "uninstall removes managed artifacts, retains root, preserves data and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -694,7 +721,10 @@ test "uninstall removes managed artifacts, retains root, preserves data and is i
 }
 
 test "uninstall requires --yes, refuses pending activation and active apply, and mutates nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall-refuse")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -790,7 +820,10 @@ fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
 }
 
 test "rollback swaps confirmed and retained generations and records last committed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback")?
         defer std.r#test.TempDir.close_quiet(move td)
         let f = ot_switch_fixture(std.r#test.TempDir.path(td).clone())
@@ -853,7 +886,10 @@ test "rollback swaps confirmed and retained generations and records last committ
 }
 
 test "rollback refuses missing target, active preview and quarantined target without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -908,7 +944,10 @@ test "rollback refuses missing target, active preview and quarantined target wit
 }
 
 test "switch channel is idempotent and uses persisted catalog authorization offline" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -954,7 +993,10 @@ test "switch channel is idempotent and uses persisted catalog authorization offl
 }
 
 test "switch exact version, preview no-op and invalid targets" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch-exact")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1049,7 +1091,10 @@ fn ot_inactive_systemctl_bin(base: str) -> str needs { std.sys.Fs } {
 }
 
 test "update offline check reports available/unavailable/pinned/error with exit codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-check")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1092,7 +1137,10 @@ test "update offline check reports available/unavailable/pinned/error with exit 
 }
 
 test "update apply returns StartRequired 75 when stopped and activates with --start" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-apply")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1143,7 +1191,10 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
 }
 
 test "upgrade requires --start when stopped and refuses pinned selections" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-upgrade")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1175,7 +1226,10 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
 }
 
 test "update apply without a verified catalog fails without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-noauth")?
         defer std.r#test.TempDir.close_quiet(move td)
         let f = ot_update_fixture(std.r#test.TempDir.path(td).clone())

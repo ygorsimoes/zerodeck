@@ -116,7 +116,10 @@ fn st_full_state() -> state.UpdateState {
 }
 
 test "public status empty fixture matches Rust bytes and sidecar modes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-empty")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -137,7 +140,10 @@ test "public status empty fixture matches Rust bytes and sidecar modes" {
 }
 
 test "public status full fixture matches Rust bytes field by field" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -188,7 +194,10 @@ test "public status full fixture matches Rust bytes field by field" {
 }
 
 test "public status pinned fixture reports pinned selection and failed check" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-pinned")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -238,7 +247,10 @@ test "public status pinned fixture reports pinned selection and failed check" {
 }
 
 test "status falls back to public snapshot and unavailable JSON with exit 0" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-cli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()

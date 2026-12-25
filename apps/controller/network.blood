@@ -246,7 +246,7 @@ pub fn net_fetch_bounded(
     header_timeout_ms: u64,
     connect_timeout_ms: u64,
 ) -> Result<Vec<u8>, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
     let policy = match net_url_policy(url.clone()) {
         .Ok(p) => p,
@@ -549,7 +549,7 @@ pub fn net_fetch_channel(
     keys: NetTrustedKeys,
     total_timeout_ns: u64,
 ) -> Result<NetChannelDoc, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
     let name = from_trust_channel(to_trust_channel(channel.clone())).as_str()
     let doc_url = net_join_path(metadata_url.clone(), "${name}.json".clone())

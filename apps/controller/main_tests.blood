@@ -10,7 +10,10 @@ fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
 }
 
 test "help and version print the public contract" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let help = run_cli(["--help".clone()])
         assert help.exit_code == 0u8
         assert std.text.contains(help.stdout.clone(), "Usage: zerodeckctl")
@@ -30,7 +33,10 @@ test "help and version print the public contract" {
 }
 
 test "CLI rejects unsupported and malformed invocations with usage or runtime codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-flags")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -110,7 +116,10 @@ test "CLI rejects unsupported and malformed invocations with usage or runtime co
 }
 
 test "status --json emits the controller document and human summary" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-status")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -153,7 +162,10 @@ test "status --json emits the controller document and human summary" {
 }
 
 test "JSON flag after subcommand is accepted by every operation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-main-json")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()

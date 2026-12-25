@@ -24,6 +24,8 @@ test "controller dashboard paints a frame and restores raw mode and alternate sc
         std.sys.Clock.Test,
         std.sys.Stdio.Capture,
         TtyDashFake,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
     } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -58,6 +60,8 @@ test "controller dashboard --json returns the status snapshot while json before 
         std.sys.SystemEnv,
         std.sys.Clock.Test,
         std.sys.Stdio.Capture,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
     } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash-json")?
         defer std.r#test.TempDir.close_quiet(move td)

@@ -95,7 +95,7 @@ pub fn net_download_verified(
     expected_digest: str,
     total_timeout_ns: u64,
 ) -> Result<NetDownloaded, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, tls_native.TlsClient
 } {
     if !net_valid_sha256(expected_digest.clone()) {
         return .Err(op_fail("authorized release digest is invalid"))

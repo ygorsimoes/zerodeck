@@ -418,6 +418,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "apps/cli": {"contracts", "terminal"},
     "apps/controller": {
         "contracts",
+        "tls_native",
         "terminal",
         "selection",
         "trust",

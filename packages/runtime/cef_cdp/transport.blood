@@ -134,6 +134,15 @@ priv enum ReadTry {
 priv const INITIAL_POLL_BACKOFF_NS: u64 = 250_000u64
 priv const MAX_POLL_BACKOFF_NS: u64 = 10_000_000u64
 
+/// Saturating `now_ns + timeout_ns` for reactor-free deadlines.
+pub fn sat_add_ns(now_ns: u64, timeout_ns: u64) -> u64 {
+    if timeout_ns >= u64.MAX || now_ns > u64.MAX - timeout_ns {
+        u64.MAX
+    } else {
+        now_ns + timeout_ns
+    }
+}
+
 /// Converts a nanosecond timeout into a `Timespec` for `std.sys.Net.connect`.
 /// Returns `None` only when `timeout_ns == 0`.
 pub fn timeout_ns_to_timespec(timeout_ns: u64) -> Option<std.os.Timespec> {
@@ -231,4 +240,31 @@ priv fn try_send(fd: std.os.Fd, data: [u8]) -> WriteTry needs { std.sys.Net } {
             }
         }
     }
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn put_raw(mut slot: Option<i32>, raw: i32) needs { std.sys.Net } {
+    match std.mem.replace<Option<i32>>(mut slot, .Some(raw)) {
+        .Some(old) => close_raw(old),
+        .None => {}
+    }
+}
+
+priv fn try_recv_raw(raw: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> ReadTry needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res = try_recv(f, mut buf, max_bytes)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn try_send_raw(raw: i32, data: [u8]) -> WriteTry needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res = try_send(f, data)
+    let _ = std.os.into_raw(move f)
+    res
 }

@@ -9,7 +9,7 @@ pub fn cdp_evaluate(
     command_id: u64,
 ) -> Result<(), steam.CefError> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let start = std.sys.Clock.now()
-    let deadline_ns = start + cfg.command_timeout_ns
+    let deadline_ns = sat_add_ns(start, cfg.command_timeout_ns)
     let client = WsCdpClient.open(
         cfg,
         ws_url,

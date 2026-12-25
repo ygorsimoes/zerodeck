@@ -39,10 +39,10 @@ pub fn journal_paths_for(
     if bin_link != ctl {
         raw.push(bin_link)
     }
-    // Deduplicate and guarantee `state/trust.json` can never enter the journal.
+    // Deduplicate and guarantee `state/trust.json` under `root` can never enter the journal.
     let out = Vec.new<str>()
     for p in raw {
-        if !is_forbidden_host_path(p) && !str_vec_contains(out, p) {
+        if !is_forbidden_host_path_in_root(p, root) && !str_vec_contains(out, p) {
             out.push(p.clone())
         }
     }

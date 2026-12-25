@@ -139,7 +139,7 @@ priv fn process_ws_message(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
         .Invalid { id, code: _, message } => {

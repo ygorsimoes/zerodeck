@@ -449,6 +449,7 @@ pub fn CallCoordinator.handle_call(
     std.sys.Net,
     std.sys.Process,
     std.sys.Env,
+    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     coord.handle_call_with(
@@ -484,6 +485,7 @@ pub fn CallCoordinator.handle_call_with(
     std.sys.Net,
     std.sys.Process,
     std.sys.Env,
+    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if coord.shutting_down {

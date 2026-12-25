@@ -43,7 +43,8 @@ fn validate_root(root: str) -> Result<(), HostFsError> {
     if !host.is_absolute_normalized(root.clone()) {
         return .Err(.InvalidPath { path: root.clone(), detail: "root must be absolute and normalized" })
     }
-    if host.is_forbidden_host_path(root.clone()) {
+    let parent_root = host.path_parent(host.path_parent(root.clone()))
+    if host.is_forbidden_host_path_in_root(root.clone(), parent_root) {
         return .Err(.ForbiddenPath { path: root.clone() })
     }
     .Ok(())

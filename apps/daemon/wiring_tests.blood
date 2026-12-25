@@ -1058,8 +1058,76 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
     }
 }
 
+test "live daemon WS remote plugin install resolves DNS hostname via SystemResolver" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-dns")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let cfg = w_make_config(root.clone(), "http://127.0.0.1:8080".clone(), true)
+        w_prepare_dirs(root.clone(), cfg.clone())
+        let serve_dir = "${root}/serve"
+        std.sys.Fs.make_dir_all(serve_dir.clone())?
+        w_chmod(serve_dir.clone(), 0o755u32)
+        let zip_bytes = std.sys.Fs.read("tests/fixtures/plugins/fixture-plugin.zip")?
+        let served_zip = "${serve_dir}/fixture-plugin.zip"
+        std.sys.Fs.write(served_zip.clone(), zip_bytes)?
+        w_chmod(served_zip.clone(), 0o644u32)
+        let zip_sha = w_sha256(served_zip.clone())?
+        let port_file = "${root}/http.port"
+        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
+        req.arg("-u".clone())
+        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
+        req.arg(port_file.clone())
+        req.arg(serve_dir.clone())
+        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        req.new_pgroup()
+        let child = req.spawn()?
+        let child_pid = child.pid
+        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+        defer {
+            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
+        }
+        let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
+            assert false
+            return
+        }
+        let url = "http://localhost:${http_port}/fixture-plugin.zip"
+
+        provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()) } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            defer stop_all_workers(move workers)
+            let coord = w_loader(cfg.clone(), false, false)
+            coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
+            let .Some(server) = w_open_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+            let client = w_open(port)?
+            defer w_close(move client)
+            let head = w_upgrade(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client)
+            assert head.starts_with("HTTP/1.1 101 ")
+
+            let ok_args = "[${std.json.encode(url.clone())},\"FixturePlug\",\"1.0.0\",${std.json.encode(zip_sha.clone())},null,false]"
+            let ok = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 1u64, "loader/install_plugin", ok_args)
+            assert ok.contains("\"type\":1")
+            assert ok.contains("\"name\":\"FixturePlug\"")
+            assert ok.contains("\"sha256\":\"${zip_sha}\"")
+            assert std.sys.Fs.exists("${cfg.plugins_dir}/FixturePlug/plugin.json")? is true
+            let un = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 2u64, "loader/uninstall_plugin", "[\"FixturePlug\",true]")
+            assert un.contains("\"type\":1")
+        }
+    }
+}
+
 test "admin status projects public-status document, preview and available target" {
-    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-status")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

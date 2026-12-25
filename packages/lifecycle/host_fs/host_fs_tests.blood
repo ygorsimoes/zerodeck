@@ -392,3 +392,11 @@ test "read_tree_modes fails closed on malformed and duplicate entries" {
         assert read_tree_modes(backup.clone()) is .Err(.JournalInvalid { .. })
     }
 }
+
+test "validate_root rejects trust.json even under data and settings segments" {
+    assert validate_root("/home/deck/data/zerodeck/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/home/deck/settings/zerodeck/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/home/deck/data/zerodeck") is .Ok(())
+    assert validate_root("/home/deck/settings/zerodeck") is .Ok(())
+}

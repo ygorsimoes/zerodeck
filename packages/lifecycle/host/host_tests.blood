@@ -471,6 +471,24 @@ test "journal_paths_for includes destination unless it existed without replace" 
     assert str_vec_contains(existed_replace, dest)
 }
 
+test "journal_paths_for anchors forbidden trust.json check under data and settings roots" {
+    let roots: Vec<str> = [
+        "/home/deck/data/zerodeck",
+        "/home/deck/settings/zerodeck",
+    ]
+    for root in roots {
+        let trust = "${root}/state/trust.json"
+        let excluded = journal_paths_for(root.clone(), "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", trust.clone(), true, true)
+        assert !str_vec_contains(excluded, trust)
+        assert str_vec_contains(excluded, "${root}/state/update.json")
+        assert str_vec_contains(excluded, "${root}/current")
+
+        let nested = "${root}/logs/state/trust.json"
+        let allowed = journal_paths_for(root.clone(), "/opt/zerodeck", "/etc/systemd/system", "/etc/zerodeck", "/etc/atomic-update.conf.d", nested.clone(), true, true)
+        assert str_vec_contains(allowed, nested)
+    }
+}
+
 test "readiness verification requires full identity match, python host, new invocation, frontend, and ping" {
     let expected = sample_identity("0.2.0", "build-a")
     let ok = ReadinessFact {

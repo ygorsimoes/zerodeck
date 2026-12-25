@@ -236,6 +236,7 @@ pub fn dispatch_route(
     std.sys.Net,
     std.sys.Process,
     std.sys.Env,
+    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if route == "utilities/filepicker" {

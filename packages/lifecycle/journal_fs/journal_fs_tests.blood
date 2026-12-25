@@ -189,3 +189,35 @@ test "invalid UUID journal is rejected" {
         }
     }
 }
+
+test "journal_fs anchors forbidden trust.json check to canonical root under data and settings" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-rooted-trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let roots: Vec<str> = [
+            "${td.path()}/data/zerodeck",
+            "${td.path()}/settings/zerodeck",
+        ]
+        for root in roots {
+            let trust_target: str = "${root}/state/trust.json"
+            let bad: str = "{\"schema\":1,\"transaction_id\":\"00000000-0000-4000-8000-000000000010\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${trust_target}\",\"backup\":\"${root}/state/recovery/00000000-0000-4000-8000-000000000010/0.backup\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+            assert write_durable_bytes(journal_path(root.clone()), bad, .Ordered).is_ok()
+            match read_journal(root.clone()) {
+                .Err(.InvalidJournal { err }) => assert err.code() == "forbidden_path",
+                _ => assert false,
+            }
+            match read_journal_real_size(root.clone()) {
+                .Err(.InvalidJournal { err }) => assert err.code() == "forbidden_path",
+                _ => assert false,
+            }
+
+            let nested_target: str = "${root}/logs/state/trust.json"
+            let ok_doc: str = "{\"schema\":1,\"transaction_id\":\"00000000-0000-4000-8000-000000000011\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${nested_target}\",\"backup\":\"${root}/state/recovery/00000000-0000-4000-8000-000000000011/0.backup\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+            assert write_durable_bytes(journal_path(root.clone()), ok_doc, .Ordered).is_ok()
+            let .Ok(.Some(got)) = read_journal(root.clone()) else { assert false; return }
+            assert got.entries.len() == 1u64
+            let .Ok(.Some(got_real)) = read_journal_real_size(root) else { assert false; return }
+            assert got_real.entries.len() == 1u64
+        }
+    }
+}

@@ -2,11 +2,11 @@
 /// uninstall, rollback, switch, update and upgrade.
 namespace controller
 
-fn ot_sha(fill: str) -> GenerationId {
+fn ot_sha(fill: str) -> state.GenerationId {
     let text = std.text.repeat(fill.clone(), 64u64)
-    let .Some(id) = parse_generation_id(text) else {
+    let .Some(id) = state.parse_generation_id(text) else {
         assert false
-        return GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+        return state.GenerationId { value: std.text.repeat("0".clone(), 64u64) }
     }
     id
 }
@@ -51,7 +51,7 @@ fn ot_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } {
     path
 }
 
-fn ot_generation(root: str, id: GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+fn ot_generation(root: str, id: state.GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
     let dir = generation_dir(root.clone(), id)
     let dirs = [
         host.path_join(dir.clone(), "bin"),
@@ -67,12 +67,12 @@ fn ot_generation(root: str, id: GenerationId, version: str, build_id: str) needs
     ot_write(host.path_join(dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
 }
 
-fn ot_write_state(root: str, st: UpdateState) needs { std.sys.Fs } {
-    let bytes = to_bytes(st)
+fn ot_write_state(root: str, st: state.UpdateState) needs { std.sys.Fs } {
+    let bytes = state.to_bytes(st)
     ot_write_bytes(state_path(root.clone()), bytes.view_of(), 0o600u32)
 }
 
-fn ot_write_catalog(root: str, channel: str, version: str, digest: GenerationId, build_id: str) needs { std.sys.Fs } {
+fn ot_write_catalog(root: str, channel: str, version: str, digest: state.GenerationId, build_id: str) needs { std.sys.Fs } {
     ot_mkdir(host.path_join(root.clone(), "state"))
     let text = "{\"schema\":1,\"last_verified_at\":1700000000,\"expires_at\":1900000000,\"authorization\":{\"channel\":\"${channel}\",\"version\":\"${version}\",\"digest\":\"${digest.as_str()}\",\"size\":123,\"build_id\":\"${build_id}\",\"min_updater\":\"0.1.0\",\"target\":\"v${version}/zerodeck.tar.gz\"},\"selection\":{\"channel\":\"${channel}\",\"updater_version\":\"0.1.7\",\"installed_version\":null,\"installed_digest\":null}}"
     ot_write(host.path_join(host.path_join(root.clone(), "state"), "catalog.json"), text, 0o600u32)
@@ -115,7 +115,7 @@ fn ot_json_str(value: std.json.Value, key: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 test "qam defaults to auto, writes private state, reports runtime and is idempotent" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -178,7 +178,7 @@ test "qam defaults to auto, writes private state, reports runtime and is idempot
 }
 
 test "qam rejects malformed runtime snapshots and invalid actions" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-qam-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
@@ -203,7 +203,7 @@ fn ot_fake_curl(dir: str, response: str, token: str) -> str needs { std.sys.Fs }
 }
 
 test "reset-cef uses the loopback token and reset endpoint with json and text output" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-reset")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
@@ -280,7 +280,7 @@ fn ot_repair_fixture(base: str, exit_code: u8) -> (str, str, str) needs { std.sy
 }
 
 test "repair forwards installer args, metadata endpoints and exit code" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-repair")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -351,7 +351,7 @@ test "repair forwards installer args, metadata endpoints and exit code" {
 // ---------------------------------------------------------------------------
 
 test "logs redacts credentials and CDP endpoints while forwarding unit arguments" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-logs")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bin = host.path_join(std.r#test.TempDir.path(td).clone(), "bin")
@@ -426,7 +426,7 @@ fn ot_inactive_systemctl(dir: str) -> str needs { std.sys.Fs } {
 }
 
 test "backup creates a private verified gzip tar archive and refuses overwrite" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -474,7 +474,7 @@ test "backup creates a private verified gzip tar archive and refuses overwrite" 
 }
 
 test "backup fails without partial output on symlink or special entries" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-backup-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -500,7 +500,7 @@ test "backup fails without partial output on symlink or special entries" {
 }
 
 test "restore roundtrips backup, is idempotent, and fails closed on wrong digest or active service" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -626,7 +626,7 @@ fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> 
 }
 
 test "uninstall removes managed artifacts, retains root, preserves data and is idempotent" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -694,7 +694,7 @@ test "uninstall removes managed artifacts, retains root, preserves data and is i
 }
 
 test "uninstall requires --yes, refuses pending activation and active apply, and mutates nothing" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-uninstall-refuse")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -710,9 +710,9 @@ test "uninstall requires --yes, refuses pending activation and active apply, and
         assert std.sys.Fs.exists(host.path_join(f.systemd.clone(), "zerodeck.service"))?
 
         // Pending activation blocks before any mutation.
-        let st = empty()
+        let st = state.empty()
         let a = ot_sha("a".clone())
-        st.pending = .Some(runtime_pending(
+        st.pending = .Some(state.runtime_pending(
             ot_uuid("00000000-0000-4000-8000-000000000001".clone()),
             .None,
             a.clone(),
@@ -765,8 +765,8 @@ test "uninstall requires --yes, refuses pending activation and active apply, and
 @derive(Eq)
 struct OtSwitch {
     root: str,
-    a: GenerationId,
-    b: GenerationId,
+    a: state.GenerationId,
+    b: state.GenerationId,
 }
 
 fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
@@ -777,8 +777,8 @@ fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
     ot_generation(root.clone(), a.clone(), "0.1.6".clone(), "old".clone())
     ot_generation(root.clone(), b.clone(), "0.1.7".clone(), "new".clone())
     ot_write(current_path(root.clone()), "${a.as_str()}\n", 0o600u32)
-    let st = empty()
-    st.confirmed = .Some(ConfirmedGeneration {
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
         generation: a.clone(),
         selection: .Follow { channel: .Stable },
         data_schema: 1u32,
@@ -790,7 +790,7 @@ fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
 }
 
 test "rollback swaps confirmed and retained generations and records last committed" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback")?
         defer std.r#test.TempDir.close_quiet(move td)
         let f = ot_switch_fixture(std.r#test.TempDir.path(td).clone())
@@ -812,7 +812,7 @@ test "rollback swaps confirmed and retained generations and records last committ
                 return
             }
         }
-        assert st.confirmed == .Some(ConfirmedGeneration {
+        assert st.confirmed == .Some(state.ConfirmedGeneration {
             generation: f.b.clone(),
             selection: .Follow { channel: .Beta },
             data_schema: 1u32,
@@ -853,7 +853,7 @@ test "rollback swaps confirmed and retained generations and records last committ
 }
 
 test "rollback refuses missing target, active preview and quarantined target without mutation" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-rollback-bad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -862,8 +862,8 @@ test "rollback refuses missing target, active preview and quarantined target wit
 
         let st = match read_state(f.root.clone()) {
             .Ok(.Some(s)) => s,
-            .Ok(.None) => empty(),
-            .Err(_) => empty(),
+            .Ok(.None) => state.empty(),
+            .Err(_) => state.empty(),
         }
         st.quarantined.push(f.b.clone())
         ot_write_state(f.root.clone(), st.clone())
@@ -873,7 +873,7 @@ test "rollback refuses missing target, active preview and quarantined target wit
         assert read_current(f.root.clone()) == .Some(f.a.clone())
 
         st.quarantined.truncate(0u64)
-        st.preview = .Some(PreviewSession {
+        st.preview = .Some(state.PreviewSession {
             schema: 1u32,
             pr: 7u64,
             tested_sha: std.text.repeat("1".clone(), 40u64),
@@ -908,7 +908,7 @@ test "rollback refuses missing target, active preview and quarantined target wit
 }
 
 test "switch channel is idempotent and uses persisted catalog authorization offline" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -939,7 +939,7 @@ test "switch channel is idempotent and uses persisted catalog authorization offl
                 return
             }
         }
-        assert after_beta.confirmed == .Some(ConfirmedGeneration {
+        assert after_beta.confirmed == .Some(state.ConfirmedGeneration {
             generation: f.b.clone(),
             selection: .Follow { channel: .Beta },
             data_schema: 1u32,
@@ -954,7 +954,7 @@ test "switch channel is idempotent and uses persisted catalog authorization offl
 }
 
 test "switch exact version, preview no-op and invalid targets" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-switch-exact")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -973,9 +973,9 @@ test "switch exact version, preview no-op and invalid targets" {
                 return
             }
         }
-        assert st.confirmed == .Some(ConfirmedGeneration {
+        assert st.confirmed == .Some(state.ConfirmedGeneration {
             generation: f.b.clone(),
-            selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+            selection: .Pinned { identity: state.ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
             data_schema: 1u32,
         })
         let exact_again = op_switch(f.root.clone(), "v0.1.7".clone(), false, false, true)
@@ -992,10 +992,10 @@ test "switch exact version, preview no-op and invalid targets" {
         // Preview offline no-op when PR matches, network refusal otherwise.
         let pst = match read_state(f.root.clone()) {
             .Ok(.Some(s)) => s,
-            .Ok(.None) => empty(),
-            .Err(_) => empty(),
+            .Ok(.None) => state.empty(),
+            .Err(_) => state.empty(),
         }
-        pst.preview = .Some(PreviewSession {
+        pst.preview = .Some(state.PreviewSession {
             schema: 1u32,
             pr: 7u64,
             tested_sha: std.text.repeat("1".clone(), 40u64),
@@ -1031,8 +1031,8 @@ test "switch exact version, preview no-op and invalid targets" {
 fn ot_update_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
     let f = ot_switch_fixture(base.clone())
     // Fresh state without a rollback target, following stable.
-    let st = empty()
-    st.confirmed = .Some(ConfirmedGeneration {
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
         generation: f.a.clone(),
         selection: .Follow { channel: .Stable },
         data_schema: 1u32,
@@ -1049,7 +1049,7 @@ fn ot_inactive_systemctl_bin(base: str) -> str needs { std.sys.Fs } {
 }
 
 test "update offline check reports available/unavailable/pinned/error with exit codes" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-check")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1070,10 +1070,10 @@ test "update offline check reports available/unavailable/pinned/error with exit 
         assert cli_offline.exit_code == 0u8
         assert cli_offline.stdout == available.stdout
 
-        let st = empty()
-        st.confirmed = .Some(ConfirmedGeneration {
+        let st = state.empty()
+        st.confirmed = .Some(state.ConfirmedGeneration {
             generation: f.b.clone(),
-            selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+            selection: .Pinned { identity: state.ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
             data_schema: 1u32,
         })
         ot_write_state(f.root.clone(), st)
@@ -1092,7 +1092,7 @@ test "update offline check reports available/unavailable/pinned/error with exit 
 }
 
 test "update apply returns StartRequired 75 when stopped and activates with --start" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-apply")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1125,7 +1125,7 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
                     return
                 }
             }
-            assert st.confirmed == .Some(ConfirmedGeneration {
+            assert st.confirmed == .Some(state.ConfirmedGeneration {
                 generation: f.b.clone(),
                 selection: .Follow { channel: .Stable },
                 data_schema: 1u32,
@@ -1143,7 +1143,7 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
 }
 
 test "upgrade requires --start when stopped and refuses pinned selections" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-upgrade")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -1160,10 +1160,10 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
             assert read_current(f.root.clone()) == .Some(f.b.clone())
             assert std.text.contains(started.stdout.clone(), "\"changed\": true")
 
-            let pinned = empty()
-            pinned.confirmed = .Some(ConfirmedGeneration {
+            let pinned = state.empty()
+            pinned.confirmed = .Some(state.ConfirmedGeneration {
                 generation: f.b.clone(),
-                selection: .Pinned { identity: ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
+                selection: .Pinned { identity: state.ReleaseIdentity { version: "0.1.7".clone(), build_id: "new".clone() } },
                 data_schema: 1u32,
             })
             ot_write_state(f.root.clone(), pinned)
@@ -1175,7 +1175,7 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
 }
 
 test "update apply without a verified catalog fails without mutation" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-update-noauth")?
         defer std.r#test.TempDir.close_quiet(move td)
         let f = ot_update_fixture(std.r#test.TempDir.path(td).clone())

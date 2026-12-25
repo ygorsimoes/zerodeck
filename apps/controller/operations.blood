@@ -2015,7 +2015,7 @@ pub fn op_uninstall(
             || doc_file_exists(host.path_join(host.path_join(root.clone(), "state"), "admin-operation.json"))
         let state = match read_state(root.clone()) {
             .Ok(.Some(s)) => s,
-            .Ok(.None) => empty(),
+            .Ok(.None) => state.empty(),
             .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
         }
         let has_pending_activation = state.pending.is_some()
@@ -2270,7 +2270,7 @@ fn ops_find_generation_by_version(root: str, version: str) -> Option<GenerationR
     }
     names.sort()
     for name in names {
-        let .Some(id) = parse_generation_id(name.clone()) else { continue }
+        let .Some(id) = state.parse_generation_id(name.clone()) else { continue }
         match read_generation_release(root.clone(), id.clone()) {
             .Some(info) => {
                 if info.version == version {
@@ -2283,7 +2283,7 @@ fn ops_find_generation_by_version(root: str, version: str) -> Option<GenerationR
     .None
 }
 
-fn ops_selection_unknown(selection: Selection) -> bool {
+fn ops_selection_unknown(selection: state.Selection) -> bool {
     match selection {
         .Unknown => true,
         .Follow { .. } => false,
@@ -2291,7 +2291,7 @@ fn ops_selection_unknown(selection: Selection) -> bool {
     }
 }
 
-fn ops_check_activate_target(state: UpdateState, target: GenerationId) -> Result<(), OpError> {
+fn ops_check_activate_target(state: state.UpdateState, target: state.GenerationId) -> Result<(), OpError> {
     for q in state.quarantined.clone() {
         if q == target {
             return .Err(op_fail("generation ${target.as_str()} is quarantined"))
@@ -2302,10 +2302,10 @@ fn ops_check_activate_target(state: UpdateState, target: GenerationId) -> Result
 
 fn ops_activate_generation(
     root: str,
-    state: UpdateState,
-    target: GenerationId,
+    state: state.UpdateState,
+    target: state.GenerationId,
     target_info: GenerationReleaseInfo,
-    selection: Selection,
+    selection: state.Selection,
     data_schema: u32,
     clear_preview: bool,
     result_text: str,
@@ -2318,7 +2318,7 @@ fn ops_activate_generation(
     let old_current = read_current(root.clone())
     let previous_confirmed = state.confirmed.clone()
     let next = state.clone()
-    next.confirmed = .Some(ConfirmedGeneration {
+    next.confirmed = .Some(state.ConfirmedGeneration {
         generation: target.clone(),
         selection: selection.clone(),
         data_schema,
@@ -2394,7 +2394,7 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str) -> Result<str, Op
     }
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,
-        .Ok(.None) => empty(),
+        .Ok(.None) => state.empty(),
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
     if state.preview is .Some(_) {
@@ -2417,12 +2417,12 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str) -> Result<str, Op
     if current == .Some(target.clone()) && confirmed_is_target {
         return .Err(op_fail("generation ${target.as_str()} is already active"))
     }
-    let selection: Selection = match state.rollback_selection.clone() {
+    let selection: state.Selection = match state.rollback_selection.clone() {
         .Some(sel) => {
             if ops_selection_unknown(sel.clone()) {
                 match state.confirmed.clone() {
                     .Some(c) => c.selection,
-                    .None => Selection.Unknown,
+                    .None => .Unknown,
                 }
             } else {
                 sel
@@ -2430,7 +2430,7 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str) -> Result<str, Op
         }
         .None => match state.confirmed.clone() {
             .Some(c) => c.selection,
-            .None => Selection.Unknown,
+            .None => .Unknown,
         },
     }
     let data_schema: u32 = match state.confirmed.clone() {
@@ -2468,7 +2468,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
 } {
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,
-        .Ok(.None) => empty(),
+        .Ok(.None) => state.empty(),
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
     if state.preview is .Some(_) {
@@ -2478,7 +2478,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
         return .Err(op_fail("another activation transaction is pending"))
     }
     let channel_name = channel.as_str()
-    let wanted_channel: Channel = ops_from_trust_channel(channel)
+    let wanted_channel: state.Channel = ops_from_trust_channel(channel)
     match state.confirmed.clone() {
         .Some(confirmed) => match confirmed.selection.clone() {
             .Follow { channel: active } => {
@@ -2496,14 +2496,14 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
         .Ok(v) => v,
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
-    let target_opt: Option<(GenerationId, GenerationReleaseInfo, Selection)> = match candidate {
+    let target_opt: Option<(state.GenerationId, GenerationReleaseInfo, state.Selection)> = match candidate {
         .Some(rel) => {
             if rel.channel != channel_name {
                 .None
             } else {
-                let .Some(gen) = parse_generation_id(rel.digest.clone()) else { return .Err(op_fail("catalog candidate digest is invalid")) }
+                let .Some(gen) = ops_parse_generation_id(rel.digest.clone()) else { return .Err(op_fail("catalog candidate digest is invalid")) }
                 match read_generation_release(root.clone(), gen.clone()) {
-                    .Some(info) => .Some((gen, info, Selection.Follow { channel: ops_from_trust_channel(channel) })),
+                    .Some(info) => .Some((gen, info, state.Selection.Follow { channel: ops_from_trust_channel(channel) })),
                     .None => return .Err(op_fail("staged generation ${gen.as_str()} is not installed")),
                 }
             }
@@ -2512,7 +2512,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
     }
     let .Some((target, info, selection)) = target_opt else {
         // Offline fallback: a rollback target already following the requested channel.
-        let fallback: Option<(GenerationId, GenerationReleaseInfo)> = match state.rollback_target.clone() {
+        let fallback: Option<(state.GenerationId, GenerationReleaseInfo)> = match state.rollback_target.clone() {
             .Some(rt) => match state.rollback_selection.clone() {
                 .Some(sel) => match sel {
                     .Follow { channel: c } => {
@@ -2541,7 +2541,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
                     state,
                     gen,
                     info,
-                    Selection.Follow { channel: ops_from_trust_channel(channel) },
+                    state.Selection.Follow { channel: ops_from_trust_channel(channel) },
                     ds,
                     false,
                     "switched channel to ${channel_name}".clone(),
@@ -2574,7 +2574,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
     )
 }
 
-fn ops_from_trust_channel(channel: trust.Channel) -> Channel {
+fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
     match channel {
         .Stable => .Stable,
         .Beta => .Beta,
@@ -2583,7 +2583,8 @@ fn ops_from_trust_channel(channel: trust.Channel) -> Channel {
 }
 
 pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
 } {
     let _ = start
     let result: Result<str, OpError> = {
@@ -2595,7 +2596,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
         if target_trim == "back" {
             let state = match read_state(root.clone()) {
                 .Ok(.Some(s)) => s,
-                .Ok(.None) => empty(),
+                .Ok(.None) => state.empty(),
                 .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
             }
             if state.pending is .Some(_) {
@@ -2648,19 +2649,16 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
             }
             let state = match read_state(root.clone()) {
                 .Ok(.Some(s)) => s,
-                .Ok(.None) => empty(),
+                .Ok(.None) => state.empty(),
                 .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
             }
-            match state.preview.clone() {
-                .Some(session) => {
-                    if session.pr == pr {
-                        let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
-                        return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
-                    }
-                    return op_from_result(.Err(op_fail("switching previews requires a signed preview descriptor (network unavailable in this build)")))
+            if state.preview.clone() is .Some(session) {
+                if session.pr == pr {
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
                 }
-                .None => return op_from_result(.Err(op_fail("selecting a preview requires a signed preview descriptor (network unavailable in this build)")))
             }
+            return op_switch_preview_online(root.clone(), pr, full, json)
         }
         let version = if std.text.starts_with(target_trim.clone(), "v") { target_trim[1u64..target_trim.len()].clone() } else { target_trim.clone() }
         let .Some(info) = ops_find_generation_by_version(root.clone(), version.clone()) else {
@@ -2668,7 +2666,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
         }
         let state = match read_state(root.clone()) {
             .Ok(.Some(s)) => s,
-            .Ok(.None) => empty(),
+            .Ok(.None) => state.empty(),
             .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
         }
         if state.preview is .Some(_) {
@@ -2686,8 +2684,8 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                 .None => {}
             }
         }
-        let selection = Selection.Pinned {
-            identity: ReleaseIdentity {
+        let selection = state.Selection.Pinned {
+            identity: state.ReleaseIdentity {
                 version: info.version.clone(),
                 build_id: info.build_id.clone(),
             },
@@ -2713,7 +2711,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
 // update / upgrade — offline authorization, check reports and StartRequired (75)
 // ---------------------------------------------------------------------------
 
-fn ops_parse_channel(raw: str) -> Option<Channel> {
+fn ops_parse_channel(raw: str) -> Option<state.Channel> {
     match raw {
         "stable" => .Some(.Stable),
         "beta" => .Some(.Beta),
@@ -2722,7 +2720,7 @@ fn ops_parse_channel(raw: str) -> Option<Channel> {
     }
 }
 
-fn ops_channel_name(channel: Channel) -> str {
+fn ops_channel_name(channel: state.Channel) -> str {
     match channel {
         .Stable => "stable".clone(),
         .Beta => "beta".clone(),
@@ -2810,7 +2808,7 @@ fn ops_update_report_error(channel: Option<str>, message: str) -> str {
     ops_compact_json_line(move w)
 }
 
-fn ops_write_preview_fields(mut w: std.json.Writer, session: PreviewSession) {
+fn ops_write_preview_fields(mut w: std.json.Writer, session: state.PreviewSession) {
     w.begin_object()
     w.key("pr")
     w.u64(session.pr)
@@ -2830,7 +2828,7 @@ fn ops_write_preview_fields(mut w: std.json.Writer, session: PreviewSession) {
     w.end_object()
 }
 
-fn ops_update_report_preview(session: PreviewSession, available: Option<PublicRelease>) -> str {
+fn ops_update_report_preview(session: state.PreviewSession, available: Option<PublicRelease>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
@@ -2855,7 +2853,7 @@ fn ops_update_report_preview(session: PreviewSession, available: Option<PublicRe
     ops_compact_json_line(move w)
 }
 
-fn ops_resolve_channel(requested: Option<str>, state: UpdateState) -> Result<Channel, OpError> {
+fn ops_resolve_channel(requested: Option<str>, state: state.UpdateState) -> Result<state.Channel, OpError> {
     match requested {
         .Some(raw) => match ops_parse_channel(raw.clone()) {
             .Some(ch) => .Ok(ch),
@@ -2876,6 +2874,403 @@ fn ops_print_release(label: str, rel: PublicRelease) -> str {
     "${label}: ${rel.version} ${rel.digest} ${rel.build_id} (${rel.channel})\n".clone()
 }
 
+fn ops_update_url_opt(
+    override_opt: Option<str>,
+    env_name: str,
+    config_dir: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if override_opt.clone() is .Some(raw) {
+        let trimmed = raw.trim().clone()
+        if trimmed.len() > 0u64 {
+            return .Some(trimmed)
+        }
+    }
+    match ops_env_nonempty(env_name.clone()) {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    ops_read_update_env(config_dir, env_name)
+}
+
+fn ops_update_trusted_root_path(config_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match ops_env_nonempty("ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    std.path.join_in(.Posix, config_dir, "trusted-root.json")
+}
+
+fn ops_installed_release(root: str) -> Option<(str, state.GenerationId)> needs { std.sys.Fs } {
+    let generation = read_current(root.clone())?;
+    let info = read_generation_release(root, generation.clone())?;
+    .Some((info.version, generation))
+}
+
+@derive(Eq)
+struct OpsNetSelection {
+    candidate: Option<NetCandidate>,
+    floor: trust.TrustState,
+}
+
+fn ops_online_select(
+    root: str,
+    channel: state.Channel,
+    updater_state: state.UpdateState,
+    allow_downgrade: bool,
+    metadata_url: str,
+    deadline_ns: u64,
+    now_ns: u64,
+    config_dir: str,
+) -> Result<OpsNetSelection, OpError> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
+} {
+    let trusted_root_path = ops_update_trusted_root_path(config_dir)
+    let keys = net_load_trusted_keys(trusted_root_path)?;
+    let doc = net_fetch_channel(metadata_url, channel.clone(), keys.clone(), deadline_ns)?;
+    let trust_state = match read_trust(root.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let installed = ops_installed_release(root.clone())
+    let installed_version: Option<str> = match installed.clone() {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+    let installed_digest: Option<str> = match installed {
+        .Some(pair) => .Some(pair.1.as_str()),
+        .None => .None,
+    }
+    let cand = trust.TrustCandidate.ChannelUpdate {
+        channel: to_trust_channel(channel.clone()),
+        sequence: doc.sequence,
+        expires_ns: doc.expires * 1_000_000_000u64,
+        version: doc.version.clone(),
+        min_updater: doc.min_updater.clone(),
+        updater_version: VERSION_TEXT.clone(),
+        trusted_root: keys.digest.clone(),
+        installed_version: installed_version.clone(),
+        allow_downgrade,
+    }
+    let floor = match trust.accept(trust_state.clone(), cand, now_ns) {
+        .Accept(next) => next,
+        .Reject(reason) => return .Err(op_fail("release authorization rejected: ${reason.code()}")),
+    }
+    let choice = net_evaluate_channel(
+        doc.clone(),
+        keys.digest.clone(),
+        floor.clone(),
+        updater_state,
+        installed_version.clone(),
+        installed_digest.clone(),
+        allow_downgrade,
+        now_ns,
+    )?;
+    let candidate = net_candidate_from_choice(
+        choice,
+        doc,
+        keys.digest,
+        installed_version,
+        installed_digest,
+    )?;
+    .Ok(OpsNetSelection { candidate, floor })
+}
+
+fn ops_check_failure_code(message: str) -> str {
+    let lower = ops_lower_ascii(message)
+    if std.text.contains(lower.clone(), "timed out")
+        || std.text.contains(lower.clone(), "network request")
+        || std.text.contains(lower.clone(), "http status")
+        || std.text.contains(lower.clone(), "failed")
+    {
+        return "unreachable".clone()
+    }
+    if std.text.contains(lower.clone(), "expired")
+        || std.text.contains(lower.clone(), "clock_rollback")
+        || std.text.contains(lower.clone(), "sequence_not_advancing")
+    {
+        return "expired".clone()
+    }
+    if std.text.contains(lower.clone(), "signature")
+        || std.text.contains(lower.clone(), "digest")
+        || std.text.contains(lower.clone(), "rejected")
+        || std.text.contains(lower.clone(), "downgrade")
+        || std.text.contains(lower.clone(), "quarantined")
+        || std.text.contains(lower.clone(), "root_changed")
+    {
+        return "rejected".clone()
+    }
+    "invalid".clone()
+}
+
+fn ops_public_release_of(candidate: NetCandidate) -> PublicRelease {
+    PublicRelease {
+        version: candidate.version.clone(),
+        build_id: candidate.build_id.clone(),
+        digest: candidate.digest.clone(),
+        channel: candidate.channel.as_str(),
+        size: candidate.size,
+    }
+}
+
+fn ops_update_report_available_public(channel: str, rel: PublicRelease) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("kind")
+    w.str("available".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("available")
+    w.begin_object()
+    w.key("version")
+    w.str(rel.version.clone())
+    w.key("digest")
+    w.str(rel.digest.clone())
+    w.key("build_id")
+    w.str(rel.build_id.clone())
+    w.end_object()
+    w.end_object()
+    ops_compact_json_line(move w)
+}
+
+fn ops_update_report_error_with_message(channel: str, message: str) -> str {
+    ops_update_report_error(.Some(channel.clone()), message)
+}
+
+fn ops_online_update(
+    root: str,
+    channel: state.Channel,
+    updater_state: state.UpdateState,
+    check_only: bool,
+    read_only: bool,
+    json: bool,
+    quiet: bool,
+    apply: bool,
+    start: bool,
+    allow_downgrade: bool,
+    metadata_url: str,
+    targets_url: str,
+) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
+} {
+    let channel_name = channel.as_str()
+    let now_ns = std.sys.Clock.now()
+    let now_s = now_ns / 1_000_000_000u64
+    let config_dir = ops_config_dir()
+    let selection_res = ops_online_select(
+        root.clone(),
+        channel.clone(),
+        updater_state.clone(),
+        allow_downgrade,
+        metadata_url,
+        if check_only { NET_CHECK_DEADLINE_NS } else { NET_PLAN_DEADLINE_NS },
+        now_ns,
+        config_dir,
+    )
+    let selected = match selection_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            if !read_only {
+                net_write_update_check(
+                    root.clone(),
+                    now_s,
+                    channel.clone(),
+                    "failed".clone(),
+                    .None,
+                    .None,
+                    .Some(ops_check_failure_code(err.message.clone())),
+                )
+            }
+            if check_only && json {
+                return .Err(op_fail_with_stdout(
+                    err.message.clone(),
+                    ops_update_report_error_with_message(channel_name.clone(), err.message.clone()),
+                ))
+            }
+            return .Err(err)
+        }
+    }
+    if check_only {
+        if !read_only {
+            match write_trust(root.clone(), selected.floor.clone()) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(StoreError.message(err))),
+            }
+            match selected.candidate.clone() {
+                .Some(c) => net_write_update_check(
+                    root.clone(),
+                    now_s,
+                    channel.clone(),
+                    "available".clone(),
+                    .Some(c.clone()),
+                    .Some(c.expires),
+                    .None,
+                ),
+                .None => net_write_update_check(
+                    root.clone(),
+                    now_s,
+                    channel.clone(),
+                    "up_to_date".clone(),
+                    .None,
+                    .None,
+                    .None,
+                ),
+            }
+        }
+        let .Some(candidate) = selected.candidate else {
+            if json {
+                return .Ok(ops_update_report_unavailable(channel_name));
+            }
+            if !quiet {
+                return .Ok("zerodeckctl: no newer ${channel_name} release is available\n".clone());
+            }
+            return .Ok("".clone());
+        }
+        let rel = ops_public_release_of(candidate);
+        if json {
+            return .Ok(ops_update_report_available_public(channel_name, rel));
+        }
+        if !quiet {
+            return .Ok(ops_print_release("available", rel));
+        }
+        return .Ok("".clone());
+    }
+    let .Some(candidate) = selected.candidate else {
+        if !read_only {
+            match write_trust(root.clone(), selected.floor) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(StoreError.message(err))),
+            }
+        }
+        if json {
+            return .Ok(ops_switch_emit_noop("", true, "".clone()));
+        }
+        if !quiet {
+            return .Ok("zerodeckctl: no newer ${channel_name} release is available\n".clone());
+        }
+        return .Ok("".clone());
+    }
+    let archive_url = net_join_path(targets_url.clone(), candidate.target.clone());
+    let downloaded = match net_download_verified(
+        root.clone(),
+        archive_url,
+        candidate.size,
+        candidate.digest.clone(),
+        0u64,
+    ) {
+        .Ok(d) => d,
+        .Err(err) => {
+            if !read_only {
+                net_write_update_check(
+                    root.clone(),
+                    now_s,
+                    channel.clone(),
+                    "failed".clone(),
+                    .None,
+                    .None,
+                    .Some(ops_check_failure_code(err.message.clone())),
+                )
+            }
+            return .Err(err)
+        }
+    }
+    let extracted = net_extract_release_archive(
+        root.clone(),
+        downloaded.path.clone(),
+        candidate.digest.clone(),
+        candidate.version.clone(),
+        candidate.build_id.clone(),
+    )
+    let _ = net_remove_quiet(downloaded.path)
+    match extracted {
+        .Ok(()) => {}
+        .Err(err) => {
+            if !read_only {
+                net_write_update_check(
+                    root.clone(),
+                    now_s,
+                    channel.clone(),
+                    "failed".clone(),
+                    .None,
+                    .None,
+                    .Some(ops_check_failure_code(err.message.clone())),
+                )
+            }
+            return .Err(err)
+        }
+    }
+    if !read_only {
+        match net_persist_candidate(root.clone(), candidate.clone(), now_s) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        net_write_update_check(
+            root.clone(),
+            now_s,
+            channel.clone(),
+            "available".clone(),
+            .Some(candidate.clone()),
+            .Some(candidate.expires),
+            .None,
+        )
+    }
+    let .Some(generation) = ops_parse_generation_id(candidate.digest.clone()) else {
+        return .Err(op_fail("authorized release digest is invalid"))
+    }
+    let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+        return .Err(op_fail("staged generation ${generation.as_str()} is not installed"))
+    }
+    if apply {
+        if read_current(root.clone()) == .Some(generation.clone()) {
+            if json {
+                return .Ok(ops_switch_emit_noop(generation.as_str(), true, "".clone()));
+            }
+            if !quiet {
+                return .Ok("zerodeckctl: generation ${generation.as_str()} is already active\n".clone());
+            }
+            return .Ok("".clone());
+        }
+        let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+            .Some(v) => v,
+            .None => ops_resolve_program("systemctl".clone()),
+        }
+        let active = ops_managed_service_active(systemctl_program);
+        if !active && !start {
+            return .Err(op_start_required(
+                "candidate ${generation.as_str()} is staged but the managed service is stopped; start it and rerun `update --apply` (or use `upgrade --start`)",
+            ))
+        }
+        let fresh_state = match read_state(root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => updater_state,
+            .Err(err) => return .Err(op_fail(StoreError.message(err))),
+        }
+        return ops_activate_generation(
+            root,
+            fresh_state,
+            generation,
+            info.clone(),
+            state.Selection.Follow { channel: channel.clone() },
+            info.data_schema,
+            false,
+            "upgraded to ${candidate.version}".clone(),
+            json,
+        )
+    }
+    if json {
+        return .Ok(ops_update_report_available_public(channel_name, ops_public_release_of(candidate)));
+    }
+    if !quiet {
+        return .Ok("zerodeckctl: staged ${candidate.digest} (${candidate.version} ${channel_name})\n".clone());
+    }
+    .Ok("".clone())
+}
+
 pub fn op_update(
     root: str,
     channel_req: Option<str>,
@@ -2887,7 +3282,30 @@ pub fn op_update(
     apply: bool,
     start: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
+} {
+    op_update_with_urls(
+        root, channel_req, check_only, read_only, offline, json, quiet, apply, start,
+        .None, .None,
+    )
+}
+
+pub fn op_update_with_urls(
+    root: str,
+    channel_req: Option<str>,
+    check_only: bool,
+    read_only: bool,
+    offline: bool,
+    json: bool,
+    quiet: bool,
+    apply: bool,
+    start: bool,
+    metadata_override: Option<str>,
+    targets_override: Option<str>,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
 } {
     let result: Result<str, OpError> = {
         if !read_only {
@@ -2901,12 +3319,12 @@ pub fn op_update(
                 .Err(err) => return op_from_result(.Err(op_fail("cannot create update root: ${err.kind}"))),
             }
         }
-        let state = match read_state(root.clone()) {
+        let updater_state = match read_state(root.clone()) {
             .Ok(.Some(s)) => s,
-            .Ok(.None) => empty(),
+            .Ok(.None) => state.empty(),
             .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
         }
-        let pinned_without_channel = channel_req is .None && match state.confirmed.clone() {
+        let pinned_without_channel = channel_req is .None && match updater_state.confirmed.clone() {
             .Some(c) => match c.selection {
                 .Pinned { .. } => true,
                 .Follow { .. } => false,
@@ -2915,7 +3333,7 @@ pub fn op_update(
             .None => false,
         }
         if pinned_without_channel {
-            match state.confirmed.clone() {
+            match updater_state.confirmed.clone() {
                 .Some(c) => match c.selection {
                     .Pinned { identity } => {
                         if check_only {
@@ -2935,12 +3353,12 @@ pub fn op_update(
                 .None => {}
             }
         }
-        let channel = match ops_resolve_channel(channel_req.clone(), state.clone()) {
+        let channel = match ops_resolve_channel(channel_req.clone(), updater_state.clone()) {
             .Ok(ch) => ch,
             .Err(err) => return op_from_result(.Err(err)),
         }
         let channel_name = ops_channel_name(channel.clone())
-        match state.preview.clone() {
+        match updater_state.preview.clone() {
             .Some(session) => {
                 if check_only {
                     let available: Option<PublicRelease> = match read_catalog_candidate(root.clone()) {
@@ -2991,10 +3409,46 @@ pub fn op_update(
                 }
             }
         }
+        let config_dir = ops_config_dir()
+        let metadata_opt = ops_update_url_opt(
+            metadata_override.clone(),
+            "ZERODECK_UPDATE_METADATA_URL".clone(),
+            config_dir.clone(),
+        )
+        let targets_opt = ops_update_url_opt(
+            targets_override.clone(),
+            "ZERODECK_UPDATE_TARGETS_URL".clone(),
+            config_dir,
+        )
+        let has_network_config = metadata_opt is .Some(_) && targets_opt is .Some(_)
+        if has_network_config {
+            let .Some(metadata_url) = metadata_opt else { return op_from_result(.Err(op_fail("missing metadata URL"))) }
+            let .Some(targets_url) = targets_opt else { return op_from_result(.Err(op_fail("missing targets URL"))) }
+            match ops_online_update(
+                root.clone(),
+                channel.clone(),
+                updater_state.clone(),
+                check_only,
+                read_only,
+                json,
+                quiet,
+                apply,
+                start,
+                false,
+                metadata_url,
+                targets_url,
+            ) {
+                .Ok(text) => return op_from_result(.Ok(text)),
+                .Err(err) => return op_from_result(.Err(err)),
+            }
+        }
         if check_only {
-            let message = "network catalog check is not available in this build (deferred to block 18b)"
+            let message = "network catalog check requires ZERODECK_UPDATE_METADATA_URL and ZERODECK_UPDATE_TARGETS_URL"
             if json {
-                return op_from_result(.Err(op_fail_with_stdout(message, ops_update_report_error(.Some(channel_name.clone()), message.clone()))))
+                return op_from_result(.Err(op_fail_with_stdout(
+                    message,
+                    ops_update_report_error(.Some(channel_name.clone()), message.clone()),
+                )))
             }
             return op_from_result(.Err(op_fail(message)))
         }
@@ -3003,14 +3457,14 @@ pub fn op_update(
             .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
         }
         let .Some(rel) = candidate else {
-            return op_from_result(.Err(op_fail("no verified release to stage; network catalog verification is not available in this build")))
-        }
-        let .Some(generation) = parse_generation_id(rel.digest.clone()) else {
+            return op_from_result(.Err(op_fail("no verified release to stage; run an online update check first")))
+        };
+        let .Some(generation) = ops_parse_generation_id(rel.digest.clone()) else {
             return op_from_result(.Err(op_fail("authorized release digest is invalid")))
-        }
+        };
         let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
             return op_from_result(.Err(op_fail("candidate ${generation.as_str()} is staged but the generation is not installed")))
-        }
+        };
         if apply {
             if read_current(root.clone()) == .Some(generation.clone()) {
                 if json {
@@ -3021,7 +3475,7 @@ pub fn op_update(
                 }
                 return op_from_result(.Ok("".clone()))
             }
-            let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL") {
+            let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
                 .Some(v) => v,
                 .None => ops_resolve_program("systemctl".clone()),
             }
@@ -3033,28 +3487,28 @@ pub fn op_update(
             }
             return op_from_result(ops_activate_generation(
                 root,
-                state,
+                updater_state,
                 generation,
                 info,
-                Selection.Follow { channel },
+                state.Selection.Follow { channel },
                 info.data_schema,
                 false,
                 "upgraded to ${rel.version}".clone(),
                 json,
             ))
         }
-        // Staging a remote release requires the signed catalog network path (18b).
-        return op_from_result(.Err(op_fail("update staging requires signed catalog network access (deferred to block 18b)")))
-    }
+        return op_from_result(.Err(op_fail("update staging requires signed catalog network access (metadata and targets URLs)")))
+    };
     op_from_result(result)
 }
 
 pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver
 } {
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,
-        .Ok(.None) => empty(),
+        .Ok(.None) => state.empty(),
         .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
     }
     let pinned_without_channel = channel is .None && match state.confirmed.clone() {

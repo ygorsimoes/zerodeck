@@ -46,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         libc6-dev \
+        libsodium-dev \
         libssl-dev \
         lld \
         python3 \

@@ -13,7 +13,7 @@ pub fn op_update(
     start: bool,
 ) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     op_update_with_urls(
         root, channel_req, check_only, read_only, offline, json, quiet, apply, start,
@@ -35,7 +35,7 @@ pub fn op_update_with_urls(
     targets_override: Option<str>,
 ) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     let result: Result<str, OpError> = {
         if !read_only {
@@ -235,7 +235,7 @@ pub fn op_update_with_urls(
 
 pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,

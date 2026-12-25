@@ -16,7 +16,7 @@ fn ops_online_update(
     targets_url: str,
 ) -> Result<str, OpError> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     let channel_name = channel.as_str()
     let now_ns = std.sys.Clock.now()

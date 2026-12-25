@@ -148,7 +148,7 @@ their callers' suites or remain bootstrap shells.
 | `packages/lifecycle/selection` | 13 | Channel/pin/downgrade/preview selection |
 | `packages/lifecycle/staging` | 6 | Staging limits and validation |
 | `packages/lifecycle/trust` | 10 | Monotonic trust floor and expiry |
-| `packages/lifecycle/trust_crypto` | 9 | Isolated Ed25519 boundary |
+| `packages/lifecycle/trust_crypto` | 14 | Isolated audited libsodium Ed25519 boundary (`sodium_ed25519.c`) |
 | `packages/platform/archives` | 17 | Zip/tar safety, path guard, fuzz seed |
 | `packages/platform/hash` | 2 | SHA-256 vectors |
 | `packages/platform/network/policy` | 9 | SSRF/redirect/header policy |
@@ -211,6 +211,10 @@ Dockerfile and CI build commands use the exact declared entry names.
 - **`apps/controller` and `apps/signer`:** still bootstrap shells with zero tests.
 - **`rust-toolchain.toml`, `rustfmt.toml`, `deny.toml`, `crates/`, `Cargo.toml`, `Cargo.lock`:**
   removed in block 15 — see [`rust-removal.md`](rust-removal.md).
+- **Native libsodium dependency:** `tools/blood/Dockerfile` and the `Dockerfile` `blood` stage
+  install `libsodium-dev`, and the `Dockerfile` `runtime` stage installs `libsodium23`, backing
+  `packages/lifecycle/trust_crypto/sodium_ed25519.c` so `std.crypto` is completely banned from the
+  workspace graph.
 - **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
   CI caches/restores it and `blood pkg fetch` seeds it when missing (requires `git`, included in the
   image).

@@ -10,7 +10,7 @@ fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
 }
 
 test "help and version print the public contract" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -33,7 +33,7 @@ test "help and version print the public contract" {
 }
 
 test "CLI rejects unsupported and malformed invocations with usage or runtime codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -116,7 +116,7 @@ test "CLI rejects unsupported and malformed invocations with usage or runtime co
 }
 
 test "status --json emits the controller document and human summary" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -162,7 +162,7 @@ test "status --json emits the controller document and human summary" {
 }
 
 test "JSON flag after subcommand is accepted by every operation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -187,7 +187,7 @@ test "JSON flag after subcommand is accepted by every operation" {
 }
 
 test "systemd unit entry points and documented admin/steam commands dispatch without usage errors" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {

@@ -16,6 +16,6 @@ Package {
         Dep { name: "network_policy", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
         Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
-        Dep { name: "trust_crypto", caps: [] }
+        Dep { name: "trust_crypto", caps: [], allow_ffi: true }
     ]
 }

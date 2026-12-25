@@ -42,9 +42,10 @@ to the earlier draft, is in [`docs/migration/zerodeck-blood-analysis.md`](../mig
   inherited socket descriptor and `execve` with a CLOEXEC error pipe. All other decisions and
   I/O stay in Blood.
 - **No unaudited cryptography in a production path.** TLS to the outside world uses a native,
-  reviewed library behind `packages/platform/network/tls_native`; `pkg/tls` and `std.crypto`
-  are blocked from the production graph by `tools/check_graph.sh`. Release signing lives in
-  `apps/signer`, off the network, behind a small reviewed binding.
+  reviewed library behind `packages/platform/tls_native`, and Ed25519 signing/verification uses
+  audited `libsodium` behind `packages/lifecycle/trust_crypto/sodium_ed25519.c`; `pkg/tls` and
+  `std.crypto` are blocked across the entire production graph by `tools/check-graph.sh`. Release
+  signing lives in `apps/signer`, off the network, using the same `trust_crypto` binding.
 - **`VERSION` is the single declared version.** The release planner reads historical
   `Cargo.toml` only as text, and a generated constants module replaces every
   `CARGO_PKG_VERSION`. The schema versions do not change because the language did.

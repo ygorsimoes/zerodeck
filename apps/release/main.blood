@@ -204,6 +204,7 @@ priv fn main_run() needs {
     std.sys.Poll,
     std.sys.Clock,
     tls_native.TlsClient,
+    trust_crypto.SodiumHost,
 } {
     let raw = std.os.args()
     let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
@@ -618,7 +619,7 @@ pub fn main() needs {
     std.sys.Poll,
     std.sys.Clock,
 } {
-    provide { tls_native.TlsHost, tls_native.NativeTls } {
+    provide { tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         main_run()
     }
 }

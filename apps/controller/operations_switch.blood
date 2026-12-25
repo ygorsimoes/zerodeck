@@ -144,7 +144,7 @@ fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
 
 pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     let result: Result<str, OpError> = {
         let target_trim = target.trim().clone()

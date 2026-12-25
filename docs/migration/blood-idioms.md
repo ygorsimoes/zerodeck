@@ -173,9 +173,11 @@ The following rules are now enforced in code and scripts, not only described:
   caps not exceeding the target package or lock ceiling, `pkg/http` only from
   `packages/runtime/gateway*`, transitive unreviewed-crypto blocking (including through `pkg/http`
   outside the gateway exception), `apps/recover` independence (only `recover_reader`), FFI only in
-  `packages/platform/*` with explicit `symbols` and only the `spawn.c`/`safe_open.c` C shims,
-  `allow_ffi: true` only from apps/platform to an FFI platform provider, TLS source references
-  blocked, and `std.crypto` allowed only in `packages/lifecycle/trust_crypto/trust_crypto.blood`.
+  `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary with explicit
+  `symbols` and only the `spawn.c`/`safe_open.c`/`tls_native.c`/`sodium_ed25519.c` C shims,
+  `allow_ffi: true` only from apps/platform/`gateway_fetch->tls_native`/`host_fs->storage` to an
+  allowed FFI provider, TLS source references blocked, and `std.crypto` banned across the entire
+  graph (no exceptions).
 - **DTO generator metadata and atomic output.** `tools/dto-gen` validates every metadata field it
   reads: `rename_all` must derive the declared wire names from `rust_name`; `optional_fields_nullable`
   derives `nullable = optional && optional_fields_nullable`; `skip_serializing_if_none` requires an

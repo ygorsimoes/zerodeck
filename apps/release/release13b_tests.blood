@@ -73,7 +73,7 @@ priv fn r13_seed_dist(dist: str, tag: str) needs { std.sys.Fs, std.test.Asserts 
 }
 
 test "attest and verify release descriptor with generated keypair and wrong-key rejection" {
-    provide { std.sys.SystemFs, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-attest")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -213,7 +213,7 @@ test "attest and verify release descriptor with generated keypair and wrong-key 
 }
 
 test "detached crypto helpers detect tamper and wrong key" {
-    provide { std.sys.SystemFs, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-crypto")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -258,7 +258,7 @@ test "detached crypto helpers detect tamper and wrong key" {
 }
 
 test "release doctor checks layout, digests, candidate manifest and signature" {
-    provide { std.sys.SystemFs, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-doctor")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -377,7 +377,7 @@ test "release doctor checks layout, digests, candidate manifest and signature" {
 }
 
 test "candidate manifest generation hashes the manual archive systemd units" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-cand")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()

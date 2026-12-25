@@ -12,7 +12,7 @@ pub struct ReleaseDoctorOptions {
 }
 
 pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, str>
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let checks: Vec<Check> = []
     match opts.dist {

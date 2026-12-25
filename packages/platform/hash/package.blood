@@ -1,8 +1,7 @@
 /// Pure SHA-256/SHA-1 helpers for checksums and RFC 6455 framing.
 ///
 /// `caps: []` and no dependencies: all state is local and all arithmetic is explicitly
-/// wrapping, so this package carries no production `std.crypto` reference (only the isolated
-/// `packages/lifecycle/trust_crypto` boundary may call `std.crypto`).
+/// wrapping, so this package carries no `std.crypto` reference (banned across the whole graph).
 Package {
     name: "hash"
     version: "0.1.7"

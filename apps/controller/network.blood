@@ -488,7 +488,7 @@ pub fn net_verify_detached(
     signature_raw: [u8],
     keys: NetTrustedKeys,
     label: str,
-) -> Result<(), OpError> {
+) -> Result<(), OpError> needs { trust_crypto.SodiumHost } {
     let text = match (try std.bytes.to_str(signature_raw)) {
         .Ok(t) => t,
         .Err(_) => return .Err(op_fail("${label} signature is not UTF-8 hex")),
@@ -631,7 +631,8 @@ pub fn net_fetch_channel(
     keys: NetTrustedKeys,
     total_timeout_ns: u64,
 ) -> Result<NetChannelDoc, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient,
+    trust_crypto.SodiumHost
 } {
     let name = from_trust_channel(to_trust_channel(channel.clone())).as_str()
     let doc_url = net_join_path(metadata_url.clone(), "${name}.json".clone())

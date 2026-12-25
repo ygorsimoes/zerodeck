@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         libc6-dev \
+        libsodium-dev \
         libssl-dev \
         lld \
     && rm -rf /var/lib/apt/lists/*
@@ -228,6 +229,7 @@ RUN test -n "${ZERODECK_BUILD_ID}" \
     fi \
     && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        libsodium23 \
         libssl3 \
         python3 \
     && rm -rf /var/lib/apt/lists/* \

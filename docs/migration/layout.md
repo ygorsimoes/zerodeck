@@ -86,7 +86,7 @@ deploy/ scripts/ docs/ notes/ website/   # deployment, helpers, docs, historical
 | `packages/lifecycle/selection` | `selection` | Pure release-channel, pin and preview selection plus anchor/rollback state | `[]` | `selection_tests.blood` (11) |
 | `packages/lifecycle/staging` | `staging` | Pure download and extraction `StagePlan` planning for plugins, catalogs and releases | `[]` | `staging_tests.blood` (6) |
 | `packages/lifecycle/trust` | `trust` | Pure monotonic trust floor (`state/trust.json`, schema v1) | `[]` | `trust_tests.blood` (9) |
-| `packages/lifecycle/trust_crypto` | `trust_crypto` | Isolated Ed25519 `verify_strict` boundary (only allowlisted `std.crypto` user) | `[]` | `trust_crypto_tests.blood` (9) |
+| `packages/lifecycle/trust_crypto` | `trust_crypto` | Isolated audited libsodium Ed25519 `verify_strict` boundary (`sodium_ed25519.c`; `std.crypto` banned graph-wide) | `[]` (with `ffi`) | `trust_crypto_tests.blood` (14) |
 
 ### Packages — `packages/platform/*`
 
@@ -208,7 +208,6 @@ No duplicate `try_from_*` aliases were found. `to_*` helpers (`to_bytes`, `to_ht
 | `packages/lifecycle/activation/activation_tests.blood:6` | `TODO(verify)` | Same cache gap |
 | `packages/lifecycle/admin/window_tests.blood:5` | `TODO(verify)` | Same cache gap |
 | `packages/runtime/ws_session/session_tests.blood:4` | deferred comment | Optional property test deferred until `verify` is available |
-| `packages/lifecycle/trust_crypto/trust_crypto.blood:1` | `TODO(libsodium)` | Replace single-file `std.crypto` backend with audited libsodium; reserved area |
 | `packages/runtime/gateway_fetch/package.blood:7` | `TODO(tls_native)` | Outbound HTTPS not implemented |
 | `packages/runtime/gateway_fetch/fetch_client.blood:13,58,78,606` | `TODO(tls_native)` | Same; line 78 is the user-visible error string asserted by tests |
 | `packages/runtime/gateway_fetch/fetch_tests.blood:9,526,534` | `TODO(tls_native)` | Tests assert the `501 TODO(tls_native)` refusal |

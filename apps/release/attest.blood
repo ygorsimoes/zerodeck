@@ -150,7 +150,7 @@ pub fn build_release_descriptor(
 ///
 /// Writes `descriptor` (default `<dist>/install-release.json`) and `<descriptor>.sig`, each
 /// durably and atomically. Returns both paths.
-pub fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs { std.sys.Fs } {
+pub fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let descriptor: ReleaseDescriptor = build_release_descriptor(
         opts.dist.clone(),
         opts.tag.clone(),
@@ -239,7 +239,7 @@ pub fn verify_release_descriptor(
     expected_tag: Option<str>,
     now_secs: u64,
     sequence_floor: Option<u64>,
-) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs } {
+) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(descriptor_path.clone(), host.MAX_INSTALL_MANIFEST_BYTES)?
     } catch {
@@ -276,7 +276,7 @@ pub fn verify_release_descriptor_with_keys(
     expected_tag: Option<str>,
     now_secs: u64,
     sequence_floor: Option<u64>,
-) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs } {
+) -> Result<ReleaseDescriptor, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(descriptor_path.clone(), host.MAX_INSTALL_MANIFEST_BYTES)?
     } catch {

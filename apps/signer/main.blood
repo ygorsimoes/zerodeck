@@ -12,7 +12,7 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, trust_crypto.SodiumHost } {
     let cmd = match parse_cli(args) {
         .Ok(c) => c,
         .Err(err) => {
@@ -120,7 +120,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, s
         argv.push(args[i].clone())
         i = i + 1u64
     }
-    let code = run(argv.view_of())
+    let code = provide { trust_crypto.SodiumHost } {
+        run(argv.view_of())
+    }
     if code != 0u8 {
         std.sys.Process.exit(code)
     }

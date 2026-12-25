@@ -603,7 +603,8 @@ fn adm_now_secs() -> u64 needs { std.sys.Clock } {
 
 fn adm_execute_plan(root: str, plan: admin.Plan) -> OpOutcome needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,
+    trust_crypto.SodiumHost
 } {
     match plan.action.clone() {
         .CheckUpdates { .. } => op_from_result(.Err(op_fail("check_updates is not an apply action"))),
@@ -651,7 +652,8 @@ fn adm_execute_plan(root: str, plan: admin.Plan) -> OpOutcome needs {
 
 fn adm_apply_plan_result(root: str, plan_raw: str, json: bool, require_auth: bool) -> Result<str, OpError> needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,
+    trust_crypto.SodiumHost
 } {
     let plan = adm_load_plan_by_id(root.clone(), plan_raw)?
     let current = adm_current_state(root.clone())
@@ -708,7 +710,8 @@ fn adm_apply_plan_result(root: str, plan_raw: str, json: bool, require_auth: boo
 
 fn adm_apply_plan(root: str, plan_raw: str, json: bool, require_auth: bool) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,
+    trust_crypto.SodiumHost
 } {
     op_from_result(adm_apply_plan_result(root, plan_raw, json, require_auth))
 }
@@ -917,7 +920,8 @@ fn adm_plan_build(root: str, cli: Cli) -> Result<admin.Plan, OpError> needs { st
 
 pub fn op_admin(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,
+    trust_crypto.SodiumHost
 } {
     let action = cli.positionals[0u64].clone()
     if action == "check" {

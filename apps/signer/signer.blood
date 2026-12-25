@@ -112,7 +112,7 @@ pub fn sign_document(
     document: str,
     key_path: str,
     output: Option<str>,
-) -> Result<str, SignerError> needs { std.sys.Fs } {
+) -> Result<str, SignerError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let seed: [u8; 32] = read_private_key(key_path)?
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(document, MAX_DOCUMENT_BYTES)?
@@ -152,7 +152,7 @@ pub fn verify_document(
     document: str,
     signature: str,
     trusted_keys: Vec<[u8; 32]>,
-) -> Result<bool, SignerError> needs { std.sys.Fs } {
+) -> Result<bool, SignerError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(document, MAX_DOCUMENT_BYTES)?
     } catch {
@@ -236,7 +236,7 @@ pub fn load_trusted_keys(path: str) -> Result<Vec<[u8; 32]>, SignerError> needs 
 }
 
 /// Derives the hex public key for a private key file.
-pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys.Fs } {
+pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let seed: [u8; 32] = read_private_key(key_path)?
     let pk: [u8; 32] = match trust_crypto.public_key(seed) {
         .Some(p) => p,
@@ -249,7 +249,7 @@ pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys
 /// Generates a fresh 32-byte Ed25519 seed from OS entropy at a new mode-0600 file and returns its
 /// hex public key. Fails if the output path already exists.
 pub fn generate_key_file(path: str) -> Result<str, SignerError>
-    needs { std.sys.Fs, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Random, trust_crypto.SodiumHost }
 {
     let raw: Vec<u8> = try {
         std.sys.Random.bytes(32u64)?

@@ -230,7 +230,7 @@ fn ot_json_str(value: std.json.Value, key: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 test "qam defaults to auto, writes private state, reports runtime and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -296,7 +296,7 @@ test "qam defaults to auto, writes private state, reports runtime and is idempot
 }
 
 test "qam rejects malformed runtime snapshots and invalid actions" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -318,7 +318,7 @@ test "qam rejects malformed runtime snapshots and invalid actions" {
 // ---------------------------------------------------------------------------
 
 test "reset-cef uses the in-process loopback client without curl on PATH" {
-    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-reset")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -460,7 +460,7 @@ fn ot_repair_fixture(base: str, exit_code: u8) -> (str, str, str) needs { std.sy
 }
 
 test "repair uses local signed archives through the host transaction and rejects network mode" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -585,7 +585,7 @@ test "repair uses local signed archives through the host transaction and rejects
 // ---------------------------------------------------------------------------
 
 test "logs redacts credentials and CDP endpoints while forwarding unit arguments" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -663,7 +663,7 @@ fn ot_inactive_systemctl(dir: str) -> str needs { std.sys.Fs } {
 }
 
 test "backup creates a private verified gzip tar archive and refuses overwrite" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -714,7 +714,7 @@ test "backup creates a private verified gzip tar archive and refuses overwrite" 
 }
 
 test "backup fails without partial output on symlink or special entries" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -743,7 +743,7 @@ test "backup fails without partial output on symlink or special entries" {
 }
 
 test "restore roundtrips backup, is idempotent, and fails closed on wrong digest or active service" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -936,7 +936,7 @@ fn ot_sample_vm_rss_kb() -> u64 needs { std.sys.Fs } {
 }
 
 test "restore rejects symlink archive and binds verification to the open fd across path swap" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1024,7 +1024,7 @@ test "restore rejects symlink archive and binds verification to the open fd acro
 }
 
 test "backup and restore normalize 0664/0775 modes, accept legacy writable modes, and reject archive symlinks" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1118,7 +1118,7 @@ test "backup and restore normalize 0664/0775 modes, accept legacy writable modes
 }
 
 test "backup and restore roundtrip over 10000 entries" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1172,7 +1172,7 @@ test "backup and restore roundtrip over 10000 entries" {
 }
 
 test "backup and restore stream a file larger than 64 MiB with bounded memory" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1293,7 +1293,7 @@ fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> 
 }
 
 test "uninstall removes managed artifacts, retains root, preserves data and is idempotent" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1364,7 +1364,7 @@ test "uninstall removes managed artifacts, retains root, preserves data and is i
 }
 
 test "uninstall requires --yes, refuses pending activation and active apply, and mutates nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1463,7 +1463,7 @@ fn ot_switch_fixture(base: str) -> OtSwitch needs { std.sys.Fs } {
 }
 
 test "rollback swaps confirmed and retained generations and records last committed" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1529,7 +1529,7 @@ test "rollback swaps confirmed and retained generations and records last committ
 }
 
 test "rollback refuses missing target, active preview and quarantined target without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1587,7 +1587,7 @@ test "rollback refuses missing target, active preview and quarantined target wit
 }
 
 test "switch channel is idempotent and uses persisted catalog authorization offline" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1636,7 +1636,7 @@ test "switch channel is idempotent and uses persisted catalog authorization offl
 }
 
 test "switch exact version, preview no-op and invalid targets" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1734,7 +1734,7 @@ fn ot_inactive_systemctl_bin(base: str) -> str needs { std.sys.Fs } {
 }
 
 test "update offline check reports available/unavailable/pinned/error with exit codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1780,7 +1780,7 @@ test "update offline check reports available/unavailable/pinned/error with exit 
 }
 
 test "update apply returns StartRequired 75 when stopped and activates with --start" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         std.tasks.PoolTasks,
         tls_native.TlsHost,
         tls_native.NativeTls,
@@ -1855,7 +1855,7 @@ test "update apply returns StartRequired 75 when stopped and activates with --st
 }
 
 test "upgrade requires --start when stopped and refuses pinned selections" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         std.tasks.PoolTasks,
         tls_native.TlsHost,
         tls_native.NativeTls,
@@ -1901,7 +1901,7 @@ test "upgrade requires --start when stopped and refuses pinned selections" {
 }
 
 test "activation rolls back current and state when readiness reports the wrong build" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         std.tasks.PoolTasks,
         tls_native.TlsHost,
         tls_native.NativeTls,
@@ -1975,7 +1975,7 @@ test "transaction ids are random v4 UUIDs and fail closed when RNG is unavailabl
 }
 
 test "update apply without a verified catalog fails without mutation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -1990,7 +1990,7 @@ test "update apply without a verified catalog fails without mutation" {
 }
 
 test "admin plan authorize and cancel operate on the single plan slot" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {

@@ -12,6 +12,6 @@ Package {
     test_caps: [.Fs, .Env, .Random, .Stdio]
     deps: [
         Dep { name: "contracts", caps: [] }
-        Dep { name: "trust_crypto", caps: [] }
+        Dep { name: "trust_crypto", caps: [], allow_ffi: true }
     ]
 }

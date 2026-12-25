@@ -167,7 +167,7 @@ pub fn verify_manifest_files(
     channel: str,
     now: u64,
     min_sequence: Option<u64>,
-) -> Result<VerifiedManifest, MappedError> needs { std.sys.Fs } {
+) -> Result<VerifiedManifest, MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let document = manifest_read_file(manifest_path, MAX_INSTALL_MANIFEST_BYTES, "install manifest".clone())?
     let signature_raw = manifest_read_file(signature_path, 1024u64, "install manifest signature".clone())?
     let keys = manifest_load_keys(keys_path)?

@@ -15,12 +15,12 @@
 #      `secp256k1`), inclusive quando alcancada via `pkg/http` fora da excecao dos gateways.
 #   6. `apps/recover` e independente: so pode depender de `recover_reader`, sem nenhuma
 #      dependencia transitiva interna adicional, rede ou cripto.
-#   7. `std.crypto` so pode aparecer no arquivo unico
-#      `packages/lifecycle/trust_crypto/trust_crypto.blood` (excecao unica, sem excecoes
-#      adicionais).
-#   8. `ffi` so em packages/platform/*; `allow_ffi: true` apenas em apps/*,
-#      packages/platform/* ou gateway_fetch->tls_native apontando para um provedor ffi de
-#      packages/platform/*; os unicos shims C sao `spawn.c`, `safe_open.c` e `tls_native.c`.
+#   7. `std.crypto` e proibido em todo o grafo (sem excecoes). `trust_crypto` usa libsodium
+#      auditado via shim C estreito `sodium_ed25519.c`.
+#   8. `ffi` so em packages/platform/* ou na fronteira auditada `packages/lifecycle/trust_crypto`;
+#      `allow_ffi: true` apenas em apps/*, packages/platform/*, `gateway_fetch->tls_native` ou
+#      `host_fs->storage`, apontando para um provedor ffi permitido; os unicos shims C sao
+#      `spawn.c`, `safe_open.c`, `tls_native.c` e `sodium_ed25519.c`.
 #   9. O grafo e aciclico (DFS local + `blood map` quando disponivel).
 #
 # A tabela cobre as sete apps (daemon, cli, controller, installer, recover, release, signer),
@@ -546,8 +546,8 @@ CAP_CEILING: dict[str, set[str]] = {
 
 KNOWN_CAPS = {"Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty", "Db"}
 CRYPTO_PACKAGES = {"tls", "tls.io", "jwt", "bls", "secp256k1"}
-ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c", "tls_native.c"}
-STD_CRYPTO_EXCEPTION = "packages/lifecycle/trust_crypto/trust_crypto.blood"
+ALLOWED_C_SHIMS = {"spawn.c", "safe_open.c", "tls_native.c", "sodium_ed25519.c"}
+FFI_ALLOWED_NON_PLATFORM = {"packages/lifecycle/trust_crypto"}
 
 # --- Load package manifests and package.lock ---------------------------------
 
@@ -609,11 +609,11 @@ for name, pkg in sorted(packages.items()):
     if unknown_test:
         fail(f"{display} declara test_caps desconhecidas: {sorted(unknown_test)}")
 
-    # ffi declarations are reserved to packages/platform/*, with symbols and audited C shims.
+    # ffi declarations are reserved to packages/platform/* and trust_crypto (libsodium).
     ffi_value = pkg["ffi"]
     if ffi_value is not None:
-        if not rel.startswith("packages/platform/"):
-            fail(f"{display} declara ffi fora de packages/platform/*")
+        if not (rel.startswith("packages/platform/") or rel in FFI_ALLOWED_NON_PLATFORM):
+            fail(f"{display} declara ffi fora de packages/platform/* ou trust_crypto")
         raw_ffi = ffi_value[1] if isinstance(ffi_value, tuple) else ""
         if not re.search(r"\bsymbols\s*:\s*\[[^\]]*\"[^\"]+\"", raw_ffi, re.S):
             fail(f"{display} declara ffi sem lista `symbols` explicita")
@@ -687,8 +687,9 @@ for name, pkg in sorted(packages.items()):
                     )
                 if target_has_ffi and dep_key == "deps" and not (
                     str(target["dir"]).startswith("packages/platform/")
+                    or str(target["dir"]) in FFI_ALLOWED_NON_PLATFORM
                 ):
-                    fail(f"{display} usa provedor ffi '{dep_name}' fora de packages/platform/*")
+                    fail(f"{display} usa provedor ffi '{dep_name}' fora de packages/platform/* ou trust_crypto")
             elif dep_name in external:
                 lock_caps = external[dep_name]["caps"]
                 assert isinstance(lock_caps, set)
@@ -705,10 +706,13 @@ for name, pkg in sorted(packages.items()):
                 if target is None or target.get("ffi") is None:
                     fail(
                         f"{display} usa allow_ffi em '{dep_name}', "
-                        "que nao declara ffi em packages/platform/*"
+                        "que nao declara ffi em packages/platform/* ou trust_crypto"
                     )
-                elif not str(target["dir"]).startswith("packages/platform/"):
-                    fail(f"{display} usa allow_ffi em '{dep_name}' fora de packages/platform/*")
+                elif not (
+                    str(target["dir"]).startswith("packages/platform/")
+                    or str(target["dir"]) in FFI_ALLOWED_NON_PLATFORM
+                ):
+                    fail(f"{display} usa allow_ffi em '{dep_name}' fora de packages/platform/* ou trust_crypto")
             elif dep_key == "deps" and target is not None and target.get("ffi") is not None:
                 fail(f"{display} depende do provedor ffi '{dep_name}' sem allow_ffi: true")
 
@@ -814,7 +818,7 @@ if recover is not None:
     if "http" in seen_recover:
         fail("apps/recover alcanca pkg/http")
 
-# --- Source-level gates: std.crypto unique exception and TLS references -----
+# --- Source-level gates: std.crypto banned and TLS references ----------------
 
 source_files = sorted(
     [p for base in ("apps", "packages") for p in (root / base).rglob("*.blood")]
@@ -829,10 +833,10 @@ for src in source_files:
         continue
     for lineno, line in enumerate(text.splitlines(), 1):
         code = strip_comment(line)
-        if "std.crypto" in code and rel != STD_CRYPTO_EXCEPTION:
+        if "std.crypto" in code:
             fail(
-                f"{rel}:{lineno} referencia std.crypto fora da excecao unica "
-                f"{STD_CRYPTO_EXCEPTION}"
+                f"{rel}:{lineno} referencia std.crypto (banido em todo o grafo; "
+                "use packages/lifecycle/trust_crypto com libsodium)"
             )
         if re.search(r"http\.Tls|\btls\.|TlsTransport", code):
             fail(f"{rel}:{lineno} referencia TLS nao auditado (http.Tls, tls. ou TlsTransport)")

@@ -58,7 +58,7 @@ pub fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.s
 }
 
 /// Signs exact bytes with a 32-byte seed and returns lowercase hex.
-pub fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> {
+pub fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> needs { trust_crypto.SodiumHost } {
     let sig: [u8; 64] = match trust_crypto.sign(seed, document_bytes) {
         .Some(s) => s,
         .None => return .Err("Ed25519 signing rejected the seed"),
@@ -72,7 +72,7 @@ pub fn sign_document_file(
     document: str,
     key_path: str,
     output: Option<str>,
-) -> Result<str, str> needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let seed: [u8; 32] = read_private_key_secure(key_path)?
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
@@ -180,7 +180,7 @@ pub fn verify_detached_bytes(
     document_bytes: [u8],
     signature_hex: str,
     trusted: Vec<[u8; 32]>,
-) -> Result<(), str> {
+) -> Result<(), str> needs { trust_crypto.SodiumHost } {
     let sig: Vec<u8> = parse_signature_hex(signature_hex)?
     if trusted.len() == 0u64 {
         return .Err("trusted root lists no key")
@@ -198,7 +198,7 @@ pub fn verify_document_file(
     document: str,
     signature: str,
     trusted_root: str,
-) -> Result<(), str> needs { std.sys.Fs } {
+) -> Result<(), str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
     } catch {
@@ -223,7 +223,7 @@ pub fn verify_document_with_keys(
     document: str,
     signature: str,
     keys: Vec<[u8; 32]>,
-) -> Result<(), str> needs { std.sys.Fs } {
+) -> Result<(), str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let doc_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
     } catch {

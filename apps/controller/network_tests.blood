@@ -184,7 +184,7 @@ fn nt_setup_root(root: str, installed_version: str) -> state.GenerationId needs 
 }
 
 test "online update check verifies signature, trusts floor and reports available" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-check")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -232,7 +232,7 @@ test "online update check verifies signature, trusts floor and reports available
 }
 
 test "online update rejects high min_updater, bad signature, channel mismatch and downgrade" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-reject")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -326,7 +326,7 @@ test "online update rejects high min_updater, bad signature, channel mismatch an
 }
 
 test "online release staging refuses wrong SHA-256 before any mutation and stages valid archive" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-stage")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -404,7 +404,7 @@ test "online release staging refuses wrong SHA-256 before any mutation and stage
 }
 
 test "network client enforces catalog and streaming limits and timeouts" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-limit")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -501,7 +501,7 @@ test "network client enforces catalog and streaming limits and timeouts" {
 }
 
 test "preview switch verifies signed index and descriptor, records anchor and switches back offline" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-preview")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -606,7 +606,7 @@ test "missing pin is reported by the shared selection rule" {
 }
 
 test "online update check reports no newer release, missing channel and https contract error" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-empty")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -700,7 +700,7 @@ test "online update check reports no newer release, missing channel and https co
 }
 
 test "preview --full rejects a managed-only preview without mutation" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-fullbad")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -740,7 +740,7 @@ test "preview --full rejects a managed-only preview without mutation" {
 }
 
 test "full preview verifies every asset, records the session and switches back offline" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()

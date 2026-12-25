@@ -505,7 +505,7 @@ fn net_download_and_extract_preview(
 /// while retaining the pre-preview anchor for offline `switch back`.
 pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, start: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
-    gateway_fetch.HostResolver, tls_native.TlsClient
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
     let result: Result<str, OpError> = {
         if pr == 0u64 {

@@ -218,7 +218,7 @@ fn install_confirm(yes: bool) -> Result<(), MappedError> needs { std.sys.Stdio }
 fn verified_manifest_from_install(
     cli: InstallCli,
     now_secs: u64,
-) -> Result<Option<VerifiedManifest>, MappedError> needs { std.sys.Fs } {
+) -> Result<Option<VerifiedManifest>, MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     match (cli.manifest.clone(), cli.signature.clone()) {
         (.Some(manifest_path), .Some(signature_path)) => {
             let verified = verify_manifest_files(
@@ -270,7 +270,8 @@ fn run_install_local(
     now_secs: u64,
 ) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
+    trust_crypto.SodiumHost
 } {
     let manifest_opt = match verified_manifest_from_install(cli.clone(), now_secs) {
         .Ok(v) => v,
@@ -378,7 +379,8 @@ fn run_install_local(
 
 fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
+    trust_crypto.SodiumHost
 } {
     let operation = if cli.pr is .Some(_) {
         "preview"
@@ -596,7 +598,7 @@ fn ops_pretty_json(compact: str) -> str {
     "${text}\n"
 }
 
-fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),
@@ -634,7 +636,7 @@ fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clo
     }
 }
 
-fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),
@@ -715,7 +717,8 @@ fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, 
 
 pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
+    trust_crypto.SodiumHost
 } {
     match parsed {
         .Host(cli) => run_host_done(cli),
@@ -727,7 +730,7 @@ pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
-    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
     match parse(args) {
         .Err(err) => {
             match err.kind {

@@ -100,7 +100,7 @@ test "declared HTTP route table matches frozen contract exactly" {
 
 test "full daemon router compiles all 18 routes and serves health, readyz and auth token" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let h = http.call(.Get, "/healthz")
         assert h.status == 200u16
         assert route_body(h) == "{\"status\":\"ok\"}"
@@ -125,7 +125,7 @@ test "full daemon router compiles all 18 routes and serves health, readyz and au
 
 test "cef HTTP routes require auth and report unavailable supervisor" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let unauth = http.call(.Get, "/cef/status")
         assert unauth.status == 403u16
         let status = http.call(.Get, "/cef/status", "X-Decky-Auth: route-secret-token")
@@ -146,7 +146,7 @@ test "cef HTTP routes require auth and report unavailable supervisor" {
 
 test "legacy methods route serves ping and get_plugins and validates call_plugin_method" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let unauth = http.call(.Post, "/methods/ping", "", "")
         assert unauth.status == 403u16
         let ping = http.call(.Post, "/methods/ping", "X-Decky-Auth: route-secret-token", "")
@@ -182,7 +182,7 @@ test "legacy methods route serves ping and get_plugins and validates call_plugin
 
 test "static file routes serve assets with validators and block traversal" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let fe = http.call(.Get, "/frontend/app.js")
         assert fe.status == 200u16
         assert fe.content_type == "application/javascript"
@@ -219,7 +219,7 @@ test "static file routes serve assets with validators and block traversal" {
 
 test "plugin asset scope routes serve bundles dist assets data relative and reject traversal" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let main = http.call(.Get, "/plugins/load_main/ci-echo")
         assert main.status == 200u16
         assert route_body(main) == "bundle:ci-echo"
@@ -256,7 +256,7 @@ test "plugin asset scope routes serve bundles dist assets data relative and reje
 
 test "fetch route requires query auth and rejects missing or invalid fetch_url" {
     let cfg = route_cfg()
-    provide { std.sys.Host, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
         let unauth = http.call(.Get, "/fetch?fetch_url=http%3A%2F%2F127.0.0.1%3A1%2F")
         assert unauth.status == 403u16
         let missing = http.call(.Get, "/fetch?auth=route-secret-token")
@@ -287,7 +287,7 @@ test "fetch route proxies an approved loopback upstream end to end" {
             }
             let cfg = route_cfg()
             cfg.fetch_config = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port]))
-            provide { gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
+            provide { gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, GatewayFullApp(cfg) } {
                 let resp = http.call(.Get, "/fetch?auth=route-secret-token&fetch_url=http%3A%2F%2F127.0.0.1%3A${up_port}%2Fecho")
                 assert resp.status == 200u16
                 assert resp.content_type == "text/plain"

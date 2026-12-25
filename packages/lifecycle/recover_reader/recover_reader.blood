@@ -110,9 +110,45 @@ priv fn absolute_normalized(path: str) -> bool {
     true
 }
 
-/// Canonical trust-state path check shared with `apps/recover`: only the update root's
-/// `state/trust.json` is forbidden; nested `settings/state/trust.json` and
-/// `data/state/trust.json` are ordinary plugin data (mirrors `backup.is_forbidden_path`).
+priv fn trim_trailing_slashes_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+///
+/// Only the exact relative path `state/trust.json` or `<canonical_root>/state/trust.json`
+/// is forbidden. Paths under `<canonical_root>/settings/`, `<canonical_root>/data/`, or
+/// `<canonical_root>/logs/` are allowed even when `canonical_root` itself contains a `data`
+/// or `settings` segment (mirrors `backup.is_forbidden_path_in_root`, keeping `recover_reader`
+/// dependency-free).
+pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+    let norm_path = trim_trailing_slashes_path(path)
+    if norm_path == "state/trust.json" {
+        return true
+    }
+    let norm_root = trim_trailing_slashes_path(canonical_root)
+    if norm_root.is_empty() {
+        return false
+    }
+    let trust_path: str = if norm_root == "/" {
+        "/state/trust.json"
+    } else {
+        "${norm_root}/state/trust.json"
+    }
+    norm_path == trust_path
+}
+
+/// Root-less fallback check for standalone fixtures where no `canonical_root` is available
+/// (mirrors `backup.is_forbidden_path`). Prefer `is_forbidden_path_in_root` when the canonical
+/// update root is known.
 pub fn is_forbidden_path(path: str) -> bool {
     let suffix = "/state/trust.json"
     if path == "state/trust.json" {
@@ -130,8 +166,11 @@ pub fn is_forbidden_path(path: str) -> bool {
     true
 }
 
-priv fn trust_target(path: str) -> bool {
-    is_forbidden_path(path)
+priv fn trust_target_in_root(path: str, canonical_root: Option<str>) -> bool {
+    match canonical_root {
+        .Some(root) => is_forbidden_path_in_root(path, root),
+        .None => is_forbidden_path(path),
+    }
 }
 
 priv fn decode_phase(text: str) -> Option<Phase> {
@@ -144,8 +183,17 @@ priv fn decode_phase(text: str) -> Option<Phase> {
     }
 }
 
+/// Parses a schema-v1 journal anchored at `canonical_root` (exact `state/trust.json` check).
+pub fn parse_in_root(bytes: [u8], max_bytes: u64, canonical_root: str) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .Some(canonical_root.clone()))
+}
+
 /// Parses a schema-v1 journal independently from the controller kernel.
 pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .None)
+}
+
+priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>) -> Result<Journal, JournalError> {
     if bytes.len() > max_bytes {
         return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
     }
@@ -251,7 +299,7 @@ pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
         if !absolute_normalized(target_path) {
             return .Err(.InvalidPath { path: target_path })
         }
-        if trust_target(target_path) {
+        if trust_target_in_root(target_path, canonical_root.clone()) {
             return .Err(.ForbiddenPath { path: target_path })
         }
         if unique_paths.contains_str(target_path) {
@@ -404,15 +452,20 @@ priv fn inspect_marker(marker: Option<str>, id: std.Uuid) -> MarkerOutcome {
     }
 }
 
-priv fn backup_targets(j: Journal) -> Vec<str> {
+priv fn backup_targets_in_root(j: Journal, canonical_root: Option<str>) -> Vec<str> {
     let paths = Vec.with_capacity<str>(j.backups.len())
     for entry in j.backups {
         // Defense in depth: never restore monotonic trust state.
-        if !trust_target(entry.path) {
+        if !trust_target_in_root(entry.path, canonical_root.clone()) {
             paths.push(entry.path.clone())
         }
     }
     paths
+}
+
+/// Recovery decision anchored at `canonical_root` (exact `state/trust.json` check).
+pub fn decide_recovery_in_root(j: RecoveryState, canonical_root: str) -> RecoveryAction {
+    decide_recovery_with_root(j, .Some(canonical_root.clone()))
 }
 
 /// Recovery decision with the recoverer's precedence:
@@ -422,8 +475,12 @@ priv fn backup_targets(j: Journal) -> Vec<str> {
 /// - ambiguous markers do nothing;
 /// - trust (`state/trust.json`) is never restored (`zerodeck-recover/src/main.rs:4-6`).
 pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
+    decide_recovery_with_root(j, .None)
+}
+
+priv fn decide_recovery_with_root(j: RecoveryState, canonical_root: Option<str>) -> RecoveryAction {
     if j.aborted {
-        return .RestoreBackups { paths: backup_targets(j.journal) }
+        return .RestoreBackups { paths: backup_targets_in_root(j.journal, canonical_root) }
     }
     let marker = inspect_marker(j.marker, j.journal.id)
     if marker == .Ambiguous {
@@ -432,7 +489,7 @@ pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
     if marker == .Confirmed {
         return .CleanupOnly
     }
-    .RestoreBackups { paths: backup_targets(j.journal) }
+    .RestoreBackups { paths: backup_targets_in_root(j.journal, canonical_root) }
 }
 
 /// Idempotent reconciliation entry point: repeated calls yield the same action.

@@ -929,7 +929,7 @@ pub fn main() needs {
     std.sys.Net, std.sys.Poll
 } {
     let args = std.os.args()
-    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, processes.SpawnHost, trust_crypto.SodiumHost } {
+    provide { dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, processes.SpawnHost, trust_crypto.SodiumHost } {
         let handled = false
         match parse_cli(args.view_of()) {
             .Ok(cli) => {

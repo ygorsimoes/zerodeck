@@ -1,0 +1,65 @@
+/// Unit tests for `dns_native` (system `getaddrinfo` resolver boundary).
+namespace dns_native
+
+test "resolve_system parses IPv4 and IPv6 literals directly" {
+    provide { DnsHost } {
+        let v4 = match (try resolve_system("127.0.0.1")) {
+            .Ok(a) => a,
+            .Err(err) => {
+                std.test.fail_msg(err.detail)
+                return
+            }
+        }
+        assert v4.len() == 1u64
+        assert v4[0] == network_policy.IpAddr.V4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 }
+
+        let v6 = match (try resolve_system("::1")) {
+            .Ok(a) => a,
+            .Err(err) => {
+                std.test.fail_msg(err.detail)
+                return
+            }
+        }
+        assert v6.len() == 1u64
+        assert v6[0] == network_policy.IpAddr.V6 {
+            s0: 0u16, s1: 0u16, s2: 0u16, s3: 0u16,
+            s4: 0u16, s5: 0u16, s6: 0u16, s7: 1u16,
+        }
+    }
+}
+
+test "resolve_system resolves localhost via getaddrinfo" {
+    provide { DnsHost, NativeDns } {
+        let addrs = match (try DnsClient.resolve("localhost")) {
+            .Ok(a) => a,
+            .Err(err) => {
+                std.test.fail_msg(err.detail)
+                return
+            }
+        }
+        assert addrs.len() >= 1u64
+        let has_loopback = false
+        for ip in addrs {
+            if network_policy.is_loopback(ip) {
+                has_loopback = true
+            }
+        }
+        assert has_loopback
+    }
+}
+
+test "resolve_system fails closed on empty or invalid hostname" {
+    provide { DnsHost, NativeDns } {
+        assert (try DnsClient.resolve("")) is .Err(_)
+        assert (try DnsClient.resolve("nonexistent.invalid")) is .Err(_)
+    }
+}
+
+test "DisabledDns fails closed without touching system DNS" {
+    provide { DisabledDns } {
+        match (try DnsClient.resolve("localhost")) {
+            .Err(err) => assert err.detail.contains("disabled"),
+            .Ok(_) => assert false,
+        }
+    }
+}

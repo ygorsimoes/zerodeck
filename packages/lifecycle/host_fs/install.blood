@@ -90,14 +90,14 @@ pub fn InstallPlan.journal_path(mut plan: InstallPlan, path: str) {
     plan.journal_paths.push(path.clone())
 }
 
-fn check_path(path: str, label: str) -> Result<(), HostFsError> {
+fn check_path(path: str, label: str, canonical_root: str) -> Result<(), HostFsError> {
     if !host.is_absolute_normalized(path.clone()) {
         return .Err(.InvalidPath {
             path: path.clone(),
             detail: "${label} must be absolute and normalized",
         })
     }
-    if host.is_forbidden_host_path(path.clone()) {
+    if host.is_forbidden_host_path_in_root(path.clone(), canonical_root) {
         return .Err(.ForbiddenPath { path: path.clone() })
     }
     .Ok(())
@@ -109,7 +109,7 @@ pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
-    match check_path(plan.root.clone(), "root") {
+    match check_path(plan.root.clone(), "root", plan.root.clone()) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
@@ -123,7 +123,7 @@ pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs
     }
 
     for dir in plan.dirs {
-        match check_path(dir.path.clone(), "directory") {
+        match check_path(dir.path.clone(), "directory", plan.root.clone()) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -151,7 +151,7 @@ pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs
     }
 
     for file in plan.files {
-        match check_path(file.destination.clone(), "file destination") {
+        match check_path(file.destination.clone(), "file destination", plan.root.clone()) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -192,7 +192,7 @@ pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs
     }
 
     for content in plan.contents {
-        match check_path(content.destination.clone(), "content destination") {
+        match check_path(content.destination.clone(), "content destination", plan.root.clone()) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -220,7 +220,7 @@ pub fn validate_install_plan(plan: InstallPlan) -> Result<(), HostFsError> needs
     }
 
     for link in plan.links {
-        match check_path(link.link.clone(), "link destination") {
+        match check_path(link.link.clone(), "link destination", plan.root.clone()) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }

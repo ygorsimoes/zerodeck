@@ -449,7 +449,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
 }
 
 test "release API surfaces HTTP 422 validation errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -476,7 +476,7 @@ test "release API surfaces HTTP 422 validation errors" {
 }
 
 test "release API follows release-list pagination" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -504,7 +504,7 @@ test "release API follows release-list pagination" {
 }
 
 test "publish uploads, verifies and publishes a release against a fake loopback server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-publish")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -563,7 +563,7 @@ priv fn r13h_serve_created(listener: std.os.Fd) needs { std.sys.Net } {
 }
 
 test "tag creates a GitHub release through the loopback API" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
         let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
@@ -590,7 +590,7 @@ test "tag creates a GitHub release through the loopback API" {
 }
 
 test "production https API origin fails closed without a DNS resolver" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls_native.DisabledTls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let cfg = match ApiConfig.new("o/r", "token".clone(), DEFAULT_API_BASE.clone(), .None) {
             .Ok(c) => c,
             .Err(err) => {
@@ -601,6 +601,182 @@ test "production https API origin fails closed without a DNS resolver" {
         match tag_release(cfg, "v1.2.3".clone(), "".clone(), "v1.2.3".clone(), "notes".clone(), true, false) {
             .Err(msg) => assert msg.contains("api.github.com"),
             .Ok(_) => assert false,
+        }
+    }
+}
+
+priv fn r13h_run_cmd(prog: str, args: [str]) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code.to_i32(),
+            _ => -1i32,
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn r13h_tls_py_server() -> str {
+    let s = std.text.with_capacity(1024u64)
+    s.push("import os, socket, ssl, sys\n")
+    s.push("cert, key, port_file, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n")
+    s.push("ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n")
+    s.push("ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n")
+    s.push("ctx.set_alpn_protocols(['http/1.1'])\n")
+    s.push("ctx.load_cert_chain(certfile=cert, keyfile=key)\n")
+    s.push("sni_seen = {'v': ''}\n")
+    s.push("def on_sni(sock, name, _ctx):\n")
+    s.push("    sni_seen['v'] = name or ''\n")
+    s.push("ctx.sni_callback = on_sni\n")
+    s.push("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+    s.push("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+    s.push("srv.bind(('127.0.0.1', 0))\n")
+    s.push("srv.listen(8)\n")
+    s.push("srv.settimeout(10.0)\n")
+    s.push("port = srv.getsockname()[1]\n")
+    s.push("tmp = port_file + '.tmp'\n")
+    s.push("with open(tmp, 'w') as f: f.write(str(port))\n")
+    s.push("os.replace(tmp, port_file)\n")
+    s.push("for _ in range(count):\n")
+    s.push("    try:\n")
+    s.push("        conn, _ = srv.accept()\n")
+    s.push("    except OSError:\n")
+    s.push("        break\n")
+    s.push("    sni_seen['v'] = ''\n")
+    s.push("    conn.settimeout(5.0)\n")
+    s.push("    try:\n")
+    s.push("        with ctx.wrap_socket(conn, server_side=True) as tls_sock:\n")
+    s.push("            data = b''\n")
+    s.push("            while b'\\r\\n\\r\\n' not in data and len(data) < 16384:\n")
+    s.push("                chunk = tls_sock.recv(4096)\n")
+    s.push("                if not chunk: break\n")
+    s.push("                data += chunk\n")
+    s.push("            sni = sni_seen['v']\n")
+    s.push("            body = ('{\"id\":42,\"tag_name\":\"v1.2.3\",\"draft\":true,\"sni\":\"' + sni + '\"}').encode('utf-8')\n")
+    s.push("            hdr = f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode('latin1')\n")
+    s.push("            tls_sock.sendall(hdr + body)\n")
+    s.push("            try: tls_sock.unwrap()\n")
+    s.push("            except OSError: pass\n")
+    s.push("    except (ssl.SSLError, OSError):\n")
+    s.push("        try: conn.close()\n")
+    s.push("        except OSError: pass\n")
+    s.push("srv.close()\n")
+    s
+}
+
+priv fn r13h_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < attempts {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if text_opt is .Some(raw) {
+            let p_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+            if p_opt is .Some(p) {
+                if p > 0u64 && p <= 65535u64 {
+                    return .Some(p.to_u16())
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        i = i + 1u64
+    }
+    .None
+}
+
+test "release client speaks HTTPS via SystemResolver and fails closed on wrong host or untrusted CA" {
+    provide { std.sys.Host, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-https-e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cert = "${td.path()}/cert.pem"
+        let key = "${td.path()}/key.pem"
+        let port_file = "${td.path()}/port"
+        let gen_rc = r13h_run_cmd(
+            "openssl",
+            [
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", key.clone(), "-out", cert.clone(), "-days", "1",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            ],
+        )
+        assert gen_rc == 0i32
+        let script = r13h_tls_py_server()
+        let wrong_entries: Vec<gateway_fetch.DnsEntry> = [
+            gateway_fetch.loopback_dns_entry_for_testing("wrong.test"),
+        ]
+
+        scope {
+            let srv = fork {
+                let _ = r13h_run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "3"])
+            }
+            let port_opt = r13h_wait_port(port_file, 150u64)
+            let .Some(up_port) = port_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("HTTPS test server did not publish port")
+                return
+            }
+
+            let ok_cfg = match ApiConfig.new("o/r", "tok".clone(), "https://localhost:${up_port}", .None) {
+                .Ok(c) => c,
+                .Err(err) => { std.test.fail_msg(err); let _ = std.tasks.Task.join_ok<()>(move srv); return },
+            }
+            ok_cfg.tls_ca_file = cert.clone()
+            match request(ok_cfg, .Get, "https://localhost:${up_port}/repos/o/r/releases/42".clone(), Vec.new<network_policy.HeaderPair>(), Vec.new<u8>()) {
+                .Ok(resp) => {
+                    assert resp.status == 200u16
+                    let text = std.text.from_utf8_lossy(resp.body.view_of())
+                    assert text.contains("\"sni\":\"localhost\"")
+                }
+                .Err(msg) => std.test.fail_msg("release HTTPS via SystemResolver failed: ${msg}"),
+            }
+
+            // Wrong hostname pinned to 127.0.0.1 fails closed on cert verification.
+            let bad_cfg = ApiConfig {
+                repo: "o/r".clone(),
+                api_base: "https://wrong.test:${up_port}".clone(),
+                upload_base: .None,
+                token: "tok".clone(),
+                allow_loopback: true,
+                allowed_hosts: ["wrong.test".clone()],
+                tls_ca_file: cert.clone(),
+            }
+            let bad_res = provide { gateway_fetch.StaticResolver(wrong_entries) } {
+                let p = network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port])
+                let fcfg = gateway_fetch.FetchConfig {
+                    policy: p,
+                    max_request_body_bytes: MAX_API_BODY_BYTES,
+                    max_redirects: 5u64,
+                    connect_timeout_ms: 10_000u64,
+                    header_timeout_ms: 30_000u64,
+                    idle_timeout_ms: 30_000u64,
+                    stream_chunk_bytes: 16_384u64,
+                    auth_token: "".clone(),
+                    enforce_auth: false,
+                    tls_ca_file: bad_cfg.tls_ca_file.clone(),
+                }
+                match (try gateway_fetch.open_upstream_pinned(fcfg, .Get, "https://wrong.test:${up_port}/repos/o/r/releases/42".clone(), Vec.new<network_policy.HeaderPair>(), Vec.new<u8>())) {
+                    .Ok(s) => { s.close(); Result<(), str>.Ok(()) }
+                    .Err(err) => Result<(), str>.Err(describe_fetch_error(err)),
+                }
+            }
+            match bad_res {
+                .Err(msg) => assert msg.contains("certificate verification failed"),
+                .Ok(()) => assert false,
+            }
+
+            // Untrusted self-signed cert without tls_ca_file fails closed.
+            let no_ca_cfg = match ApiConfig.new("o/r", "tok".clone(), "https://localhost:${up_port}", .None) {
+                .Ok(c) => c,
+                .Err(err) => { std.test.fail_msg(err); let _ = std.tasks.Task.join_ok<()>(move srv); return },
+            }
+            match request(no_ca_cfg, .Get, "https://localhost:${up_port}/repos/o/r/releases/42".clone(), Vec.new<network_policy.HeaderPair>(), Vec.new<u8>()) {
+                .Err(msg) => assert msg.contains("certificate verification failed"),
+                .Ok(_) => assert false,
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move srv)
         }
     }
 }

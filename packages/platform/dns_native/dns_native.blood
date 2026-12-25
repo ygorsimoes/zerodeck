@@ -1,0 +1,143 @@
+/// Narrow system DNS resolver boundary (`getaddrinfo`) returning `network_policy.IpAddr` values.
+///
+/// Mirrors `packages/platform/tls_native`:
+/// - `DnsHost` is the public bundle binding the package-private extern `DnsSys` service.
+/// - `DnsClient` is the pure non-FFI service port propagated by `gateway_fetch.SystemResolver`.
+/// - `NativeDns` binds `DnsClient` to `DnsHost`; `DisabledDns` fails closed with zero FFI.
+///
+/// Returned addresses are never dialed here; `gateway_fetch` always validates and pins them
+/// per hop through `network_policy.validate_and_pin` before calling `std.sys.Net.connect`.
+namespace dns_native
+
+priv const ZC_DNS_OK: i32 = 0i32
+priv const ZC_DNS_MAX_RECS: u64 = 64u64
+priv const ZC_DNS_REC_BYTES: u64 = 17u64
+priv const ERR_BUF_LEN: u64 = 256u64
+
+/// Typed DNS resolution error returned by `DnsClient.resolve`.
+@derive(Eq)
+pub struct DnsError {
+    pub host: str,
+    pub detail: str,
+}
+
+/// Public bundle for root wiring; consumers write `provide { dns_native.DnsHost }` without
+/// naming the package-private extern service.
+pub bundle DnsHost = { DnsSys }
+
+/// Pure non-FFI DNS service port so runtime packages can propagate resolution needs without
+/// carrying `.Ffi`.
+pub shareable service DnsClient {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { DnsError };
+}
+
+/// Pure fail-closed `DnsClient` layer with zero FFI (for tests that must not touch system DNS).
+pub layer DisabledDns: DnsClient {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { DnsError } {
+        fail DnsError {
+            host: host.clone(),
+            detail: "system DNS resolver is disabled in this context",
+        }
+    }
+}
+
+/// Live `DnsClient` layer backed by POSIX `getaddrinfo` via `DnsHost`.
+pub layer NativeDns: DnsClient needs { DnsSys } {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { DnsError } {
+        resolve_system(host)?
+    }
+}
+
+@target(os = "linux")
+priv shareable extern service DnsSys {
+    fn resolve(
+        host: [u8],
+        mut out_recs: [u8],
+        mut out_count: u64,
+        mut err_buf: [u8],
+        mut err_len_out: u64,
+    ) -> i32 = "zc_dns_resolve";
+}
+
+priv fn zeroed_vec(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(0u8)
+        i = i + 1u64
+    }
+    b.into_vec()
+}
+
+/// Resolves `host` via the system resolver (`getaddrinfo`). Canonical IPv4/IPv6 literals are
+/// parsed directly without invoking C FFI.
+pub fn resolve_system(host: str) -> Vec<network_policy.IpAddr> needs { DnsSys } fails { DnsError } {
+    let norm = network_policy.normalize_host(host)
+    if norm.is_empty() {
+        fail DnsError {
+            host: host.clone(),
+            detail: "empty hostname",
+        }
+    }
+    if network_policy.parse_ip(norm) is .Some(ip) {
+        return [ip]
+    }
+    if !(std.os.target() is .Linux) {
+        fail DnsError {
+            host: host.clone(),
+            detail: "dns_native is currently supported on Linux only",
+        }
+    }
+    let recs = zeroed_vec(ZC_DNS_MAX_RECS * ZC_DNS_REC_BYTES)
+    let count: u64 = 0u64
+    let err_buf = zeroed_vec(ERR_BUF_LEN)
+    let err_len: u64 = 0u64
+    let host_bytes: [u8] = norm
+    let rc = DnsSys.resolve(host_bytes, mut recs, mut count, mut err_buf, mut err_len)
+    if rc != ZC_DNS_OK || count == 0u64 {
+        let clamped = if err_len > err_buf.len() { err_buf.len() } else { err_len }
+        let detail = if clamped > 0u64 {
+            std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
+        } else {
+            "system DNS lookup failed".clone()
+        }
+        fail DnsError {
+            host: host.clone(),
+            detail,
+        }
+    }
+    let view = recs.view_of()
+    let max_count = if count > ZC_DNS_MAX_RECS { ZC_DNS_MAX_RECS } else { count }
+    let out = Vec.with_capacity<network_policy.IpAddr>(max_count)
+    let i: u64 = 0u64
+    while i < max_count {
+        let base = i * ZC_DNS_REC_BYTES
+        let fam = view[base]
+        if fam == 4u8 {
+            out.push(network_policy.IpAddr.V4 {
+                a: view[base + 1u64],
+                b: view[base + 2u64],
+                c: view[base + 3u64],
+                d: view[base + 4u64],
+            })
+        } else if fam == 6u8 {
+            let s0 = (view[base + 1u64].to_u16() << 8u16) | view[base + 2u64].to_u16()
+            let s1 = (view[base + 3u64].to_u16() << 8u16) | view[base + 4u64].to_u16()
+            let s2 = (view[base + 5u64].to_u16() << 8u16) | view[base + 6u64].to_u16()
+            let s3 = (view[base + 7u64].to_u16() << 8u16) | view[base + 8u64].to_u16()
+            let s4 = (view[base + 9u64].to_u16() << 8u16) | view[base + 10u64].to_u16()
+            let s5 = (view[base + 11u64].to_u16() << 8u16) | view[base + 12u64].to_u16()
+            let s6 = (view[base + 13u64].to_u16() << 8u16) | view[base + 14u64].to_u16()
+            let s7 = (view[base + 15u64].to_u16() << 8u16) | view[base + 16u64].to_u16()
+            out.push(network_policy.IpAddr.V6 { s0, s1, s2, s3, s4, s5, s6, s7 })
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 {
+        fail DnsError {
+            host: host.clone(),
+            detail: "system DNS lookup returned no supported IP addresses",
+        }
+    }
+    out
+}

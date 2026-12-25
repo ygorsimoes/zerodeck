@@ -597,3 +597,104 @@ test "directory restore applies nested dir and file modes from backup modes mani
         assert (std.sys.Fs.lstat(std.path.join(target, "sub/run.sh"))?.mode.to_u32() & 511u32) == 493u32
     }
 }
+
+test "root under data/ or settings/ refuses state/trust.json while logs/state/trust.json succeeds" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-root-scope")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+
+        // 1. Update root under `data/` refuses `<root>/state/trust.json`.
+        let data_root: str = std.path.join(base, "data/zerodeck")
+        let data_state: str = std.path.join(data_root, "state")
+        let data_trust: str = std.path.join(data_state, "trust.json")
+        let data_backup: str = std.path.join(data_state, "trust.backup")
+        write_file(data_trust, "{\"floor\":9}")?
+        write_file(data_backup, "{\"floor\":1}")?
+        seed_journal(data_root, "00000000-0000-4000-8000-000000000021", "mutating", data_trust, data_backup)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: data_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "forbidden_path",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(data_trust)? == "{\"floor\":9}"
+
+        // 2. Update root under `settings/` refuses `<root>/state/trust.json`.
+        let settings_root: str = std.path.join(base, "settings/zerodeck")
+        let settings_state: str = std.path.join(settings_root, "state")
+        let settings_trust: str = std.path.join(settings_state, "trust.json")
+        let settings_backup: str = std.path.join(settings_state, "trust.backup")
+        write_file(settings_trust, "{\"floor\":7}")?
+        write_file(settings_backup, "{\"floor\":1}")?
+        seed_journal(settings_root, "00000000-0000-4000-8000-000000000022", "mutating", settings_trust, settings_backup)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: settings_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "forbidden_path",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(settings_trust)? == "{\"floor\":7}"
+
+        // 3. `<root>/logs/state/trust.json` is allowed as ordinary data.
+        let logs_root: str = std.path.join(base, "logs-root")
+        let logs_state: str = std.path.join(logs_root, "state")
+        let logs_target: str = std.path.join(logs_root, "logs/state/trust.json")
+        let logs_backup: str = std.path.join(logs_state, "logs-trust.backup")
+        write_file(logs_target, "{\"v\":2}")?
+        write_file(logs_backup, "{\"v\":1}")?
+        seed_journal(logs_root, "00000000-0000-4000-8000-000000000023", "mutating", logs_target, logs_backup)?
+        let logs_res = run_with_limit(
+            RunOptions { mode: .Standalone, root: logs_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert logs_res is .Ok(_)
+        assert std.sys.Fs.read_text(logs_target)? == "{\"v\":1}"
+    }
+}
+
+test "apply_dir_mode and create_dir_mode refuse symlinks and leave symlink target mode untouched" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-dir-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let victim: str = std.path.join(base, "victim")
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(victim), 448u32)? // 0o700
+        let victim_fd: std.os.Fd = std.sys.Fs.open(victim, .ReadNonBlockNoFollow)?
+        let v_res = try std.sys.set_file_mode(victim_fd, 448u32)
+        std.sys.Fs.close(move victim_fd)?
+        assert v_res is .Ok(_)
+        let link: str = std.path.join(base, "link")
+        std.sys.Fs.symlink(victim, link)?
+
+        match apply_dir_mode(link, 511u32) {
+            .Err(.Io { .. }) => {}
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(victim)?.mode.to_u32() & 511u32) == 448u32
+
+        match create_dir_mode(link, 511u32) {
+            .Err(.Io { .. }) => {}
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(victim)?.mode.to_u32() & 511u32) == 448u32
+
+        // Regular file swapped into target directory path must also fail closed.
+        let file_path: str = std.path.join(base, "not-a-dir")
+        write_file(file_path, "x")?
+        let file_fd: std.os.Fd = std.sys.Fs.open(file_path, .ReadNonBlockNoFollow)?
+        let f_res = try std.sys.set_file_mode(file_fd, 384u32) // 0o600
+        std.sys.Fs.close(move file_fd)?
+        assert f_res is .Ok(_)
+        match apply_dir_mode(file_path, 511u32) {
+            .Err(.Io { kind, .. }) => assert kind == .NotDir,
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(file_path)?.mode.to_u32() & 511u32) == 384u32
+    }
+}

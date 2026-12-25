@@ -307,3 +307,32 @@ test "reconcile twice returns the same recovery action" {
         assert reconcile(cleanup_state) == .CleanupOnly
     }
 }
+
+test "parse_in_root rejects trust.json under data/ or settings/ root and accepts logs/state/trust.json" {
+    let data_root: str = "/home/deck/data/zerodeck"
+    let settings_root: str = "/home/deck/settings/zerodeck"
+    assert is_forbidden_path_in_root("state/trust.json", data_root)
+    assert is_forbidden_path_in_root("${data_root}/state/trust.json", data_root)
+    assert is_forbidden_path_in_root("${settings_root}/state/trust.json", settings_root)
+    assert !is_forbidden_path_in_root("${data_root}/logs/state/trust.json", data_root)
+    assert !is_forbidden_path_in_root("${settings_root}/logs/state/trust.json", settings_root)
+
+    let tx_id: str = "00000000-0000-4000-8000-0000000000aa"
+    let data_trust_j: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${data_root}/state/trust.json\",\"backup\":\"${data_root}/state/b\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+    let data_bytes: [u8] = data_trust_j
+    match parse_in_root(data_bytes, MAX_JOURNAL_BYTES, data_root) {
+        .Err(.ForbiddenPath { .. }) => {}
+        _ => assert false,
+    }
+
+    let settings_trust_j: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${settings_root}/state/trust.json\",\"backup\":\"${settings_root}/state/b\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+    let settings_bytes: [u8] = settings_trust_j
+    match parse_in_root(settings_bytes, MAX_JOURNAL_BYTES, settings_root) {
+        .Err(.ForbiddenPath { .. }) => {}
+        _ => assert false,
+    }
+
+    let logs_j: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${data_root}/logs/state/trust.json\",\"backup\":\"${data_root}/state/b\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+    let logs_bytes: [u8] = logs_j
+    assert parse_in_root(logs_bytes, MAX_JOURNAL_BYTES, data_root).is_ok()
+}

@@ -6,6 +6,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "contracts", caps: [] }
+        Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
         Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inventory", caps: [] }

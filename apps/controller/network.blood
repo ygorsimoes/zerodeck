@@ -1,9 +1,9 @@
 /// Bounded HTTP catalog/release client and signed metadata verification for `zerodeckctl`.
 ///
 /// All outbound requests go through `gateway_fetch.open_upstream_pinned` and the pure
-/// `network_policy` checks. Only loopback `http://127.0.0.1` (or `localhost` / `::1`) is
-/// accepted in this build for tests; `https://` fails closed with the documented
-/// `TODO(tls_native)` contract error until the native TLS provider exists.
+/// `network_policy` checks. Loopback `http://` is accepted for tests; outbound `https://` uses
+/// `gateway_fetch.HostResolver` + `tls_native.TlsClient` (OpenSSL 3, verified TLS 1.2+ with IP
+/// pinning and SNI from the original hostname).
 namespace controller
 
 /// Admin-operation deadlines from `docs/architecture/performance-budget.md`.
@@ -208,7 +208,7 @@ fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
 fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
     match err {
         .Policy { error } => op_fail("outbound request blocked: ${network_policy.policy_error_message(error)}"),
-        .TlsNotAvailable { .. } => op_fail("TODO(tls_native): outbound HTTPS is not yet implemented"),
+        .TlsNotAvailable { .. } => op_fail("outbound HTTPS TLS provider is not available"),
         .Timeout { phase } => op_fail("network request timed out during ${phase}"),
         .Upstream { detail } => op_fail("network request failed: ${detail}"),
     }
@@ -219,26 +219,33 @@ fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
         .Ok(u) => u,
         .Err(e) => return .Err(op_fail("invalid outbound URL: ${network_policy.policy_error_message(e)}")),
     }
-    match parsed.scheme {
-        .Https => return .Err(op_fail("TODO(tls_native): outbound HTTPS is not yet implemented")),
-        .Http => {}
-    }
     let is_loop = parsed.host == "localhost" || parsed.host == "::1"
         || match network_policy.parse_ip(parsed.host.clone()) {
             .Some(ip) => network_policy.is_loopback(ip),
             .None => false,
         }
-    if !is_loop {
-        return .Err(op_fail("outbound HTTP is only accepted for loopback test endpoints; HTTPS requires the native TLS provider"))
+    match parsed.scheme {
+        .Https => {
+            if is_loop {
+                .Ok(network_policy.OutboundPolicy.for_loopback_ports_for_testing([parsed.port]))
+            } else {
+                .Ok(network_policy.OutboundPolicy.catalog([parsed.host.clone()]))
+            }
+        }
+        .Http => {
+            if !is_loop {
+                return .Err(op_fail("outbound HTTP is only accepted for loopback test endpoints; use https:// for remote hosts"))
+            }
+            .Ok(network_policy.OutboundPolicy.for_loopback_ports_for_testing([parsed.port]))
+        }
     }
-    .Ok(network_policy.OutboundPolicy.for_loopback_ports_for_testing([parsed.port]))
 }
 
 /// Fetches one bounded response body over the pinned HTTP client.
 ///
 /// `total_timeout_ns == 0` disables the total deadline (used for streaming release archives
 /// where only the per-chunk idle timeout and size boundary apply).
-fn net_fetch_request_bounded_mode(
+fn net_fetch_request_bounded_mode_ca(
     url: str,
     method: network_policy.HttpMethod,
     headers: Vec<network_policy.HeaderPair>,
@@ -249,6 +256,7 @@ fn net_fetch_request_bounded_mode(
     header_timeout_ms: u64,
     connect_timeout_ms: u64,
     local_direct: bool,
+    tls_ca_file: str,
 ) -> Result<Vec<u8>, OpError> needs {
     gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
@@ -271,6 +279,7 @@ fn net_fetch_request_bounded_mode(
         stream_chunk_bytes: 16_384u64,
         auth_token: "",
         enforce_auth: false,
+        tls_ca_file: tls_ca_file.clone(),
         local_direct,
     }
     let start_ns = std.sys.Clock.now()
@@ -357,7 +366,7 @@ pub fn net_fetch_request_bounded(
 ) -> Result<Vec<u8>, OpError> needs {
     gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
-    net_fetch_request_bounded_mode(
+    net_fetch_request_bounded_mode_ca(
         url,
         method,
         headers,
@@ -368,6 +377,33 @@ pub fn net_fetch_request_bounded(
         header_timeout_ms,
         connect_timeout_ms,
         false,
+        "".clone(),
+    )
+}
+
+pub fn net_fetch_bounded_with_ca(
+    url: str,
+    max_bytes: u64,
+    idle_timeout_ms: u64,
+    total_timeout_ns: u64,
+    header_timeout_ms: u64,
+    connect_timeout_ms: u64,
+    tls_ca_file: str,
+) -> Result<Vec<u8>, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+} {
+    net_fetch_request_bounded_mode_ca(
+        url,
+        .Get,
+        Vec.new<network_policy.HeaderPair>(),
+        Vec.new<u8>(),
+        max_bytes,
+        idle_timeout_ms,
+        total_timeout_ns,
+        header_timeout_ms,
+        connect_timeout_ms,
+        false,
+        tls_ca_file.clone(),
     )
 }
 
@@ -384,7 +420,7 @@ pub fn net_fetch_loopback_auth_request(
 ) -> Result<Vec<u8>, OpError> needs {
     gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
 } {
-    net_fetch_request_bounded_mode(
+    net_fetch_request_bounded_mode_ca(
         url,
         method,
         headers,
@@ -395,6 +431,7 @@ pub fn net_fetch_loopback_auth_request(
         header_timeout_ms,
         connect_timeout_ms,
         true,
+        "".clone(),
     )
 }
 

@@ -2,9 +2,9 @@
 ///
 /// The client never opens sockets itself and never uses TLS directly. It validates and pins every
 /// URL through `gateway_fetch.open_upstream_pinned`:
-/// - production `https://api.github.com` / `https://uploads.github.com` URLs pass policy checks
-///   and then fail closed with `TlsNotAvailable` (`TODO(tls_native)`) until the native TLS provider
-///   is wired in;
+/// - production `https://api.github.com` / `https://uploads.github.com` URLs resolve through
+///   the injected `gateway_fetch.HostResolver` (`SystemResolver` in `main.blood`) and connect
+///   over `tls_native.NativeTls` (OpenSSL 3, TLS 1.2+, IP pinning and SNI);
 /// - tests point `--api-base` (or `ZERODECK_API_BASE`) at a loopback `http://127.0.0.1:<port>`
 ///   server and the policy explicitly permits that loopback port.
 ///
@@ -25,6 +25,8 @@ pub struct ApiConfig {
     pub token: str,
     pub allow_loopback: bool,
     pub allowed_hosts: Vec<str>,
+    /// Optional CA PEM file for HTTPS verification (empty uses system default CA store).
+    pub tls_ca_file: str = "",
 }
 
 /// One asset attached to a GitHub release.
@@ -187,7 +189,7 @@ priv fn policy_for_url(cfg: ApiConfig, raw_url: str) -> Result<network_policy.Ou
 priv fn describe_fetch_error(err: gateway_fetch.FetchError) -> str {
     match err {
         .TlsNotAvailable { host, port } => {
-            "outbound HTTPS to ${host}:${port} is not available until the tls_native provider is wired (TODO(tls_native))"
+            "outbound HTTPS TLS provider is not available for ${host}:${port}"
         }
         .Policy { error } => "HTTP policy refused the request: ${network_policy.policy_error_message(error)}",
         .Timeout { phase } => "HTTP request timed out during ${phase}",
@@ -203,7 +205,7 @@ pub fn request(
     raw_url: str,
     headers: Vec<network_policy.HeaderPair>,
     move body: Vec<u8>,
-) -> Result<ApiResponse, str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<ApiResponse, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let policy: network_policy.OutboundPolicy = policy_for_url(cfg.clone(), raw_url)?
     let fetch_cfg = gateway_fetch.FetchConfig {
         policy,
@@ -215,17 +217,11 @@ pub fn request(
         stream_chunk_bytes: 16_384u64,
         auth_token: "".clone(),
         enforce_auth: false,
+        tls_ca_file: cfg.tls_ca_file.clone(),
     }
-    let entries: Vec<gateway_fetch.DnsEntry> = []
-    match network_policy.parse_ip("127.0.0.1".clone()) {
-        .Some(ip) => entries.push(gateway_fetch.DnsEntry { host: "localhost".clone(), addrs: [ip] }),
-        .None => {}
-    }
-    let upstream: Result<gateway_fetch.UpstreamStream, str> = provide { gateway_fetch.StaticResolver(entries) } {
-        match (try gateway_fetch.open_upstream_pinned(fetch_cfg, method, raw_url.clone(), headers, move body)) {
-            .Ok(s) => .Ok(s),
-            .Err(err) => .Err(describe_fetch_error(err)),
-        }
+    let upstream: Result<gateway_fetch.UpstreamStream, str> = match (try gateway_fetch.open_upstream_pinned(fetch_cfg, method, raw_url.clone(), headers, move body)) {
+        .Ok(s) => .Ok(s),
+        .Err(err) => .Err(describe_fetch_error(err)),
     }
     let stream = match upstream {
         .Ok(s) => s,
@@ -308,7 +304,7 @@ pub fn api_call(
     method: network_policy.HttpMethod,
     endpoint: str,
     body_json: Option<str>,
-) -> Result<ApiResponse, str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<ApiResponse, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let method_name: str = network_policy.method_name(method)
     let url: str = api_url(cfg.clone(), endpoint)
     let content_type: str = if body_json is .Some(_) { "application/json".clone() } else { "".clone() }
@@ -330,7 +326,7 @@ pub fn api_json(
     method: network_policy.HttpMethod,
     endpoint: str,
     body_json: Option<str>,
-) -> Result<Vec<u8>, str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<Vec<u8>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let method_name: str = network_policy.method_name(method)
     let url: str = api_url(cfg.clone(), endpoint)
     let resp = api_call(cfg, method, endpoint, body_json)?
@@ -345,7 +341,7 @@ pub fn api_json_optional(
     cfg: ApiConfig,
     method: network_policy.HttpMethod,
     endpoint: str,
-) -> Result<Option<Vec<u8>>, str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<Option<Vec<u8>>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let method_name: str = network_policy.method_name(method)
     let url: str = api_url(cfg.clone(), endpoint)
     let resp = api_call(cfg, method, endpoint, .None)?
@@ -368,7 +364,7 @@ priv fn decode_body<T: std.Json>(body: [u8], what: str) -> Result<T, str> {
 
 /// Lists releases newest-first, following `per_page=100&page=N` pagination.
 pub fn list_releases(cfg: ApiConfig) -> Result<Vec<GithubRelease>, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let all: Vec<GithubRelease> = []
     let page: u64 = 1u64
@@ -396,7 +392,7 @@ pub fn list_releases(cfg: ApiConfig) -> Result<Vec<GithubRelease>, str>
 
 /// Fetches a release by numeric id (`Ok(None)` on HTTP 404).
 pub fn get_release(cfg: ApiConfig, id: u64) -> Result<Option<GithubRelease>, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/releases/${id}"
     let body_opt = api_json_optional(cfg, .Get, endpoint)?
@@ -411,7 +407,7 @@ pub fn get_release(cfg: ApiConfig, id: u64) -> Result<Option<GithubRelease>, str
 
 /// Fetches a release by tag (`Ok(None)` on HTTP 404).
 pub fn get_release_by_tag(cfg: ApiConfig, tag: str) -> Result<Option<GithubRelease>, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let encoded: str = percent_component(tag)
     let endpoint: str = "repos/${cfg.repo}/releases/tags/${encoded}"
@@ -485,7 +481,7 @@ pub fn create_release(
     body: str,
     draft: bool,
     prerelease: bool,
-) -> Result<GithubRelease, str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<GithubRelease, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let payload: str = create_release_payload(tag, target_commitish, name, body, draft, prerelease)
     let endpoint: str = "repos/${cfg.repo}/releases"
     let resp_bytes = api_json(cfg, .Post, endpoint, .Some(payload.clone()))?
@@ -494,7 +490,7 @@ pub fn create_release(
 
 /// Patches a release and returns the decoded response.
 pub fn patch_release(cfg: ApiConfig, id: u64, payload: str) -> Result<GithubRelease, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/releases/${id}"
     let resp_bytes = api_json(cfg, .Patch, endpoint, .Some(payload.clone()))?
@@ -503,7 +499,7 @@ pub fn patch_release(cfg: ApiConfig, id: u64, payload: str) -> Result<GithubRele
 
 /// Deletes a release.
 pub fn delete_release(cfg: ApiConfig, id: u64) -> Result<(), str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/releases/${id}"
     let _ = api_json(cfg, .Delete, endpoint, .None)?
@@ -512,7 +508,7 @@ pub fn delete_release(cfg: ApiConfig, id: u64) -> Result<(), str>
 
 /// Deletes a tag ref.
 pub fn delete_tag(cfg: ApiConfig, tag: str) -> Result<(), str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/git/refs/tags/${percent_component(tag)}"
     let _ = api_json(cfg, .Delete, endpoint, .None)?
@@ -521,7 +517,7 @@ pub fn delete_tag(cfg: ApiConfig, tag: str) -> Result<(), str>
 
 /// Deletes one release asset.
 pub fn delete_asset(cfg: ApiConfig, id: u64) -> Result<(), str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/releases/assets/${id}"
     let _ = api_json(cfg, .Delete, endpoint, .None)?
@@ -530,7 +526,7 @@ pub fn delete_asset(cfg: ApiConfig, id: u64) -> Result<(), str>
 
 /// Downloads one release asset by id (binary body).
 pub fn download_asset(cfg: ApiConfig, id: u64) -> Result<Vec<u8>, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/releases/assets/${id}"
     let url: str = api_url(cfg.clone(), endpoint.clone())
@@ -544,7 +540,7 @@ pub fn download_asset(cfg: ApiConfig, id: u64) -> Result<Vec<u8>, str>
 
 /// Checks whether a tag ref resolves (404 = absent).
 pub fn tag_exists(cfg: ApiConfig, tag: str) -> Result<bool, str>
-    needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let endpoint: str = "repos/${cfg.repo}/git/ref/tags/${percent_component(tag)}"
     let body = api_json_optional(cfg, .Get, endpoint)?
@@ -598,7 +594,7 @@ pub fn upload_asset(
     upload_url: str,
     name: str,
     bytes: [u8],
-) -> Result<(), str> needs { gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<(), str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if cfg.token.len == 0u64 && !cfg.allow_loopback {
         return .Err("GH_TOKEN is required for asset upload")
     }

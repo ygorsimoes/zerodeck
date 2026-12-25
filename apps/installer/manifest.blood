@@ -159,6 +159,29 @@ fn manifest_parse_asset(value: std.json.Value, label: str) -> Result<(str, str, 
     .Ok((name, digest, size))
 }
 
+/// Verifies a detached Ed25519 signature over exact bytes against the trusted keys file.
+pub fn verify_detached_bytes_with_keys(
+    document: [u8],
+    signature_raw: [u8],
+    keys_path: str,
+    label: str,
+) -> Result<(), MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let keys = manifest_load_keys(keys_path)?
+    let sig_text = match (try std.bytes.to_str(signature_raw)) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(reject("${label} signature is not UTF-8 hex")),
+    }
+    let .Some(signature) = manifest_decode_hex(sig_text.trim().clone(), 64u64) else {
+        return .Err(reject("${label} signature is not 64 bytes of hex"))
+    }
+    for key in keys {
+        if trust_crypto.verify(document, signature.view_of(), key.view_of()) is .Valid {
+            return .Ok(())
+        }
+    }
+    .Err(reject("${label} signature is not trusted"))
+}
+
 /// Verifies a detached Ed25519 signature over the exact manifest bytes and validates every field.
 pub fn verify_manifest_files(
     manifest_path: str,

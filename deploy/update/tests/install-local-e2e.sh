@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end contract for the install.sh local-archive path: render the template with test values,
-# stub curl/helper, and assert that install.sh delegates to `zerodeck-install host` and rejects the
-# unsupported online channel mode clearly.
+# End-to-end contract for the install.sh entry point: render the template with test values, stub
+# curl and the verified Blood helper, and assert both the online channel path and the local
+# verified-archive path forward the documented arguments.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-install-local.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-install-e2e.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
 
 mkdir -p "${tmp}/bin"
@@ -47,6 +47,53 @@ printf '{}\n' >"${tmp}/install.json"
 printf 'sig\n' >"${tmp}/install.json.sig"
 log="${tmp}/helper.log"
 
+# Online channel mode delegates to `zerodeck-install install` with the pinned keys and selectors.
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --channel beta --version v0.1.7 \
+        --metadata-url http://127.0.0.1:9/channels \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${tmp}/root" --config-dir "${tmp}/config" \
+        --check --json --yes --no-sudo --allow-http \
+        --quiet >/dev/null 2>"${tmp}/online.err"
+# Online mode forwards every documented option (the stub does not validate conflicts).
+grep -qx 'install' "${log}"
+grep -qx -- '--keys' "${log}"
+grep -qx -- '--channel' "${log}"
+grep -qx 'beta' "${log}"
+grep -qx -- '--version' "${log}"
+grep -qx 'v0.1.7' "${log}"
+grep -qx -- '--metadata-url' "${log}"
+grep -qx 'http://127.0.0.1:9/channels' "${log}"
+grep -qx -- '--targets-url' "${log}"
+grep -qx 'http://127.0.0.1:9/releases' "${log}"
+grep -qx -- '--root' "${log}"
+grep -qx "${tmp}/root" "${log}"
+grep -qx -- '--config-dir' "${log}"
+grep -qx "${tmp}/config" "${log}"
+grep -qx -- '--check' "${log}"
+grep -qx -- '--json' "${log}"
+grep -qx -- '--yes' "${log}"
+grep -qx -- '--no-sudo' "${log}"
+grep -qx -- '--allow-http' "${log}"
+grep -qx -- '--quiet' "${log}"
+
+# Preview selectors and repair flags are forwarded unchanged as well.
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --pr 42 --full --metadata-url http://127.0.0.1:9/channels \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${tmp}/root" --yes --force-reinstall --allow-http >/dev/null 2>"${tmp}/preview.err"
+grep -qx 'install' "${log}"
+grep -qx -- '--pr' "${log}"
+grep -qx '42' "${log}"
+grep -qx -- '--full' "${log}"
+grep -qx -- '--force-reinstall' "${log}"
+
+# Local verified archive mode verifies the signed manifest and delegates to `host`.
+: >"${log}"
 PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
     bash "${tmp}/install.sh" \
         --package "${tmp}/manual.tar" --sha256 "${manual_sha}" \
@@ -68,11 +115,4 @@ grep -qx -- '--config-dir' "${log}"
 grep -qx "${tmp}/config" "${log}"
 grep -qx -- '--start' "${log}"
 
-if PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
-    bash "${tmp}/install.sh" --channel stable --yes >"${tmp}/out" 2>"${tmp}/online.err"; then
-    echo "install.sh accepted the unsupported online mode" >&2
-    exit 1
-fi
-grep -q 'online channel installation is not supported' "${tmp}/online.err"
-
-echo "install.sh local-archive e2e passed"
+echo "install.sh local and online e2e passed"

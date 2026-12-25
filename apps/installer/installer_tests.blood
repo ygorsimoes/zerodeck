@@ -839,16 +839,18 @@ test "local signed manifest verifies, plans and installs through the host transa
         let log = systemctl_log(base.clone(), "systemctl".clone())?
         assert std.text.contains(log.clone(), "start --no-block zerodeck.service")
 
-        // Unsupported online install mode fails clearly without mutation.
+        // Online install rejects plain HTTP without explicit --allow-http before any network I/O.
         let online_args: Vec<str> = [
             "install".clone(), "--keys".clone(), keys.clone(), "--root".clone(), host.path_join(base.clone(), "online-root").clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:9/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:9/releases".clone(),
             "--yes".clone(), "--no-sudo".clone(),
         ]
         match parse(online_args) {
             .Ok(parsed) => match execute(parsed) {
                 .Err(failed) => {
                     assert failed.mapped.stage == "plan"
-                    assert std.text.contains(failed.mapped.detail.clone(), "local verified archives are required")
+                    assert std.text.contains(failed.mapped.detail.clone(), "HTTPS is required")
                 }
                 .Ok(_) => assert false,
             },

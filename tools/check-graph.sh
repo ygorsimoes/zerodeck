@@ -455,6 +455,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "apps/installer": {
         "contracts",
         "archives",
+        "dns_native",
         "host",
         "host_fs",
         "journal",
@@ -464,7 +465,9 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "hash",
         "gateway_fetch",
         "network_policy",
+        "selection",
         "tls_native",
+        "trust",
         "trust_crypto",
     },
     "apps/recover": {"recover_reader"},

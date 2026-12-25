@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Minimal ZeroDeck install entry point.
+# Minimal ZeroDeck install entry point (POSIX sh compatible syntax).
 #
 # Downloads and verifies the pinned Blood `zerodeck-install` helper (apps/installer), then hands
-# every install decision to it. This build supports local verified archives through
-# `zerodeck-install host`; network channel selection is rejected explicitly.
-set -euo pipefail
+# every install decision to it. Channel installs (`--channel`, `--version`, `--pr`, `--beta`,
+# `--full`) verify signed metadata and download bounded, hashed archives; local verified archive
+# installs pass `--package`/`--generation` and their SHA-256 digests directly.
+set -eu
 
 PROGRAM="install.sh"
 TARGETS_URL="https://github.com/ygorsimoes/zerodeck/releases/download"
@@ -34,65 +35,90 @@ KEEP_LIST_DIR=""
 DATA_DIR=""
 READY_URL=""
 SYSTEMCTL=""
-START=0
 CONVERT=0
-FORCE_REINSTALL=0
+ONLINE_ARGS_Q=""
+HOST_ARGS_Q=""
 
 usage() {
     cat <<EOF
-Install ZeroDeck on this Steam Deck with local verified release archives.
+Install ZeroDeck on this Steam Deck from the signed release channel or local verified archives.
 
-usage: ${PROGRAM} [options] --package <manual.tar.gz> --sha256 <sha> --generation <managed.tar.gz> --generation-sha256 <sha>
+usage: ${PROGRAM} [options] [--channel stable|beta|testing | --version vX.Y.Z | --pr N [--full]]
 
-  --package PATH                 Manual release archive (local, verified by SHA-256)
-  --sha256 HEX                   Expected SHA-256 of the manual archive
-  --generation PATH              Managed generation archive (local, verified by SHA-256)
-  --generation-sha256 HEX        Expected SHA-256 of the managed archive
-  --manifest PATH                Optional signed install manifest verified before installation
-  --signature PATH               Detached signature for --manifest
-  --expected-version VER         Expected release version from the signed descriptor
-  --expected-build-id ID         Expected build identity from the signed descriptor
-  --trusted-root PATH            Use another pinned keys file (default: embedded keys)
-  --root PATH                    Update root (default: /home/.zerodeck)
-  --controller-root PATH         Controller root (default: update root)
-  --systemd-dir PATH             systemd unit directory
-  --config-dir PATH              Configuration directory
-  --keep-list-dir PATH           atomic-update keep-list directory
-  --data-dir PATH                Plugin/data directory
-  --ready-url URL                Loopback readiness endpoint
-  --systemctl PATH               systemctl binary
-  --start                        Start and verify the managed service
-  --convert-existing-zerodeck    Convert an existing installation
-  --check, --dry-run             Verify the signed manifest and archives; change nothing
-  --no-color                     Use plain output
-  --force-reinstall              Reinstall over the current installation
-  --targets-url URL              Release asset directory used to download the helper
-  --allow-http                   Allow plain HTTP (local tests only)
-  -h, --help                     Show this message
+Online channel mode (default without local archive flags):
+  --channel stable|beta|testing   Signed channel to install (default: stable)
+  --version vX.Y.Z                Install one exact signed release descriptor
+  --pr N                          Install the official baseline, then switch to PR N
+  --full                          Require the PR preview to be full scope
+  --metadata-url URL              Signed channel directory
+  --targets-url URL               Release asset directory (also used to download the helper)
+  --trusted-root PATH             Use another pinned keys file (default: embedded keys)
+  --allow-http                    Allow plain HTTP (local tests only)
 
-Online channel mode (--channel/--version/--pr/--beta/--full) is not supported in this build and
-is rejected explicitly. Use local archives from the release page or the packaged helper directly.
+Local verified archive mode:
+  --package PATH                  Manual release archive (local, verified by SHA-256)
+  --sha256 HEX                    Expected SHA-256 of the manual archive
+  --generation PATH               Managed generation archive (local, verified by SHA-256)
+  --generation-sha256 HEX         Expected SHA-256 of the managed archive
+  --manifest PATH                 Optional signed install manifest verified before installation
+  --signature PATH                Detached signature for --manifest
+  --expected-version VER          Expected release version from the signed descriptor
+  --expected-build-id ID          Expected build identity from the signed descriptor
+  --force-reinstall               Reinstall over the current installation
+
+Common options:
+  --root PATH                     Update root (default: /home/.zerodeck)
+  --controller-root PATH          Controller root (default: update root)
+  --systemd-dir PATH              systemd unit directory
+  --config-dir PATH               Configuration directory
+  --keep-list-dir PATH            atomic-update keep-list directory
+  --data-dir PATH                 Plugin/data directory
+  --ready-url URL                 Loopback readiness endpoint
+  --systemctl PATH                systemctl binary
+  --check, --dry-run              Verify signed metadata and print the plan; change nothing
+  --json                          Print a machine-readable check plan
+  --yes                           Skip the confirmation prompt
+  --quiet                         Suppress plan and progress with --yes
+  --verbose                       Print download details
+  --no-color                      Use plain output
+  --no-sudo                       Do not request elevation
+  -h, --help                      Show this message
 EOF
     exit 0
 }
 
 die() {
     printf '%s: error: %s\n' "${PROGRAM}" "$1" >&2
-    if [[ $# -ge 2 && -n "$2" ]]; then
+    if [ $# -ge 2 ] && [ -n "$2" ]; then
         printf '  next: %s\n' "$2" >&2
     fi
     exit 1
 }
 
 announce() {
-    [[ "${QUIET}" -eq 1 ]] || printf '%s\n' "$*" >&2
+    [ "${QUIET}" -eq 1 ] || printf '%s\n' "$*" >&2
 }
 
 need_value() {
-    [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value" "run ${PROGRAM} --help to see options"
+    if [ $# -lt 2 ] || [ -z "$2" ]; then
+        die "$1 requires a value" "run ${PROGRAM} --help to see options"
+    fi
 }
 
-while [[ $# -gt 0 ]]; do
+quote_arg() {
+    quoted="$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+    printf "'%s'" "${quoted}"
+}
+
+add_online_arg() {
+    ONLINE_ARGS_Q="${ONLINE_ARGS_Q} $(quote_arg "$1")"
+}
+
+add_host_arg() {
+    HOST_ARGS_Q="${HOST_ARGS_Q} $(quote_arg "$1")"
+}
+
+while [ $# -gt 0 ]; do
     case "$1" in
         --package) need_value "$@"; PACKAGE="$2"; LOCAL_MODE=1; shift 2 ;;
         --sha256) need_value "$@"; PACKAGE_SHA256="$2"; LOCAL_MODE=1; shift 2 ;;
@@ -102,27 +128,29 @@ while [[ $# -gt 0 ]]; do
         --signature) need_value "$@"; SIGNATURE="$2"; LOCAL_MODE=1; shift 2 ;;
         --expected-version) need_value "$@"; EXPECTED_VERSION="$2"; LOCAL_MODE=1; shift 2 ;;
         --expected-build-id) need_value "$@"; EXPECTED_BUILD_ID="$2"; LOCAL_MODE=1; shift 2 ;;
-        --root) need_value "$@"; ROOT="$2"; LOCAL_MODE=1; shift 2 ;;
-        --controller-root) need_value "$@"; CONTROLLER_ROOT="$2"; LOCAL_MODE=1; shift 2 ;;
-        --systemd-dir) need_value "$@"; SYSTEMD_DIR="$2"; LOCAL_MODE=1; shift 2 ;;
-        --config-dir) need_value "$@"; CONFIG_DIR="$2"; LOCAL_MODE=1; shift 2 ;;
-        --keep-list-dir) need_value "$@"; KEEP_LIST_DIR="$2"; LOCAL_MODE=1; shift 2 ;;
-        --data-dir) need_value "$@"; DATA_DIR="$2"; LOCAL_MODE=1; shift 2 ;;
-        --ready-url) need_value "$@"; READY_URL="$2"; LOCAL_MODE=1; shift 2 ;;
-        --systemctl) need_value "$@"; SYSTEMCTL="$2"; LOCAL_MODE=1; shift 2 ;;
-        --channel) need_value "$@"; CHANNEL="$2"; shift 2 ;;
-        --version|--pr) need_value "$@"; ONLINE_SELECTOR=1; shift 2 ;;
-        --targets-url) need_value "$@"; TARGETS_URL="$2"; shift 2 ;;
-        --metadata-url) need_value "$@"; shift 2 ;;
+        --root) need_value "$@"; ROOT="$2"; add_online_arg --root; add_online_arg "$2"; shift 2 ;;
+        --controller-root) need_value "$@"; CONTROLLER_ROOT="$2"; add_online_arg --controller-root; add_online_arg "$2"; shift 2 ;;
+        --systemd-dir) need_value "$@"; SYSTEMD_DIR="$2"; add_online_arg --systemd-dir; add_online_arg "$2"; shift 2 ;;
+        --config-dir) need_value "$@"; CONFIG_DIR="$2"; add_online_arg --config-dir; add_online_arg "$2"; shift 2 ;;
+        --keep-list-dir) need_value "$@"; KEEP_LIST_DIR="$2"; add_online_arg --keep-list-dir; add_online_arg "$2"; shift 2 ;;
+        --data-dir) need_value "$@"; DATA_DIR="$2"; add_online_arg --data-dir; add_online_arg "$2"; shift 2 ;;
+        --ready-url) need_value "$@"; READY_URL="$2"; add_online_arg --ready-url; add_online_arg "$2"; shift 2 ;;
+        --systemctl) need_value "$@"; SYSTEMCTL="$2"; add_online_arg --systemctl; add_online_arg "$2"; shift 2 ;;
+        --channel) need_value "$@"; CHANNEL="$2"; add_online_arg --channel; add_online_arg "$2"; shift 2 ;;
+        --version|--pr) need_value "$@"; ONLINE_SELECTOR=1; add_online_arg "$1"; add_online_arg "$2"; shift 2 ;;
+        --beta|--full) ONLINE_SELECTOR=1; add_online_arg "$1"; shift ;;
+        --metadata-url) need_value "$@"; add_online_arg --metadata-url; add_online_arg "$2"; shift 2 ;;
+        --targets-url) need_value "$@"; TARGETS_URL="$2"; add_online_arg --targets-url; add_online_arg "$2"; shift 2 ;;
+        --check|--dry-run) CHECK_ONLY=1; add_online_arg "$1"; shift ;;
+        --quiet) QUIET=1; add_online_arg --quiet; shift ;;
+        --verbose) add_online_arg --verbose; shift ;;
+        --no-color) add_online_arg --no-color; shift ;;
+        --json) add_online_arg --json; shift ;;
+        --yes) add_online_arg --yes; shift ;;
+        --no-sudo) add_online_arg --no-sudo; shift ;;
+        --force-reinstall) CONVERT=1; add_online_arg --force-reinstall; shift ;;
+        --allow-http) ALLOW_HTTP=1; add_online_arg --allow-http; shift ;;
         --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
-        --start) START=1; LOCAL_MODE=1; shift ;;
-        --convert-existing-zerodeck) CONVERT=1; LOCAL_MODE=1; shift ;;
-        --force-reinstall) FORCE_REINSTALL=1; shift ;;
-        --beta|--full) ONLINE_SELECTOR=1; shift ;;
-        --check|--dry-run) CHECK_ONLY=1; shift ;;
-        --quiet) QUIET=1; shift ;;
-        --yes|--verbose|--no-color|--no-sudo) shift ;;
-        --allow-http) ALLOW_HTTP=1; shift ;;
         --help|-h) usage ;;
         --uninstall)
             die "--uninstall is handled by uninstall.sh, not the installer helper" \
@@ -131,41 +159,45 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "${LOCAL_MODE}" -eq 0 ]]; then
-    die "online channel installation is not supported in this build" \
-        "pass local signed archives with --package <manual.tar.gz> --sha256 <sha> --generation <managed.tar.gz> --generation-sha256 <sha> (or use \`zerodeck-install host\`)"
-fi
-if [[ "${ONLINE_SELECTOR}" -eq 1 ]]; then
-    die "online selection flags (--channel/--version/--pr/--beta/--full) are not supported with local archives" \
+if [ "${LOCAL_MODE}" -eq 1 ] && [ "${ONLINE_SELECTOR}" -eq 1 ]; then
+    die "online selection flags (--version/--pr/--beta/--full) are not supported with local archives" \
         "remove the online selector flags and pass --package/--generation with their SHA-256 digests"
 fi
-[[ -n "${PACKAGE}" && -f "${PACKAGE}" ]] || die "manual archive not found: ${PACKAGE:-<missing>}" "pass --package <manual.tar.gz> from the verified release"
-[[ -n "${GENERATION}" && -f "${GENERATION}" ]] || die "managed generation archive not found: ${GENERATION:-<missing>}" "pass --generation <managed.tar.gz> from the verified release"
-if [[ -n "${MANIFEST}" && -z "${SIGNATURE}" ]] || [[ -z "${MANIFEST}" && -n "${SIGNATURE}" ]]; then
-    die "--manifest and --signature must be provided together" "pass both files from the signed release metadata"
+if [ "${LOCAL_MODE}" -eq 1 ]; then
+    if [ -z "${PACKAGE}" ] || [ ! -f "${PACKAGE}" ]; then
+        die "manual archive not found: ${PACKAGE:-<missing>}" "pass --package <manual.tar.gz> from the verified release"
+    fi
+    if [ -z "${GENERATION}" ] || [ ! -f "${GENERATION}" ]; then
+        die "managed generation archive not found: ${GENERATION:-<missing>}" "pass --generation <managed.tar.gz> from the verified release"
+    fi
+    if { [ -n "${MANIFEST}" ] && [ -z "${SIGNATURE}" ]; } || { [ -z "${MANIFEST}" ] && [ -n "${SIGNATURE}" ]; }; then
+        die "--manifest and --signature must be provided together" "pass both files from the signed release metadata"
+    fi
+    if [ -z "${PACKAGE_SHA256}" ] || [ -z "${GENERATION_SHA256}" ]; then
+        [ -n "${MANIFEST}" ] || die "explicit --sha256 and --generation-sha256 are required without --manifest" "read both digests from the release SHA256SUMS.txt or pass the signed manifest"
+    fi
 fi
-if [[ -z "${PACKAGE_SHA256}" || -z "${GENERATION_SHA256}" ]]; then
-    [[ -n "${MANIFEST}" ]] || die "explicit --sha256 and --generation-sha256 are required without --manifest" "read both digests from the release SHA256SUMS.txt or pass the signed manifest"
-fi
-[[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || \
+printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || \
     die "installer tag is not embedded" "download install.sh from a GitHub release; this file is the source template"
-[[ "${HELPER_SHA256}" =~ ^[0-9a-f]{64}$ ]] || \
+printf '%s' "${HELPER_SHA256}" | grep -Eq '^[0-9a-f]{64}$' || \
     die "installer digest is not embedded" "download install.sh from a GitHub release; this file is the source template"
-[[ "${EMBEDDED_KEYS}" =~ ^[0-9a-f]{64}([[:space:]]+[0-9a-f]{64})*$ ]] || \
+printf '%s' "${EMBEDDED_KEYS}" | grep -Eq '^[0-9a-f]{64}([[:space:]]+[0-9a-f]{64})*$' || \
     die "embedded signing keys are invalid" "download install.sh from a GitHub release; this file is the source template"
 TARGETS_URL="${TARGETS_URL%/}"
-if [[ "${ALLOW_HTTP}" -eq 0 ]]; then
-    [[ "${TARGETS_URL}" == https://* ]] || \
-        die "HTTPS is required unless --allow-http is passed for a local test" \
-            "use an https:// --targets-url or omit the override"
+if [ "${ALLOW_HTTP}" -eq 0 ]; then
+    case "${TARGETS_URL}" in
+        https://*) ;;
+        *) die "HTTPS is required unless --allow-http is passed for a local test" \
+            "use an https:// --targets-url or omit the override" ;;
+    esac
 fi
 
 command -v curl >/dev/null 2>&1 || die "curl is required" "install curl and rerun"
 work="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-installer.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
 
-if [[ -n "${TRUSTED_ROOT}" ]]; then
-    [[ -f "${TRUSTED_ROOT}" ]] || \
+if [ -n "${TRUSTED_ROOT}" ]; then
+    [ -f "${TRUSTED_ROOT}" ] || \
         die "trusted root not found: ${TRUSTED_ROOT}" "pass a valid --trusted-root path or omit the flag"
     keys="${TRUSTED_ROOT}"
 else
@@ -174,7 +206,7 @@ else
     printf '{\n  "keys": [' >"${keys}"
     first=1
     for key in ${EMBEDDED_KEYS}; do
-        if [[ "${first}" -eq 0 ]]; then printf ', ' >>"${keys}"; fi
+        if [ "${first}" -eq 0 ]; then printf ', ' >>"${keys}"; fi
         printf '"%s"' "${key}" >>"${keys}"
         first=0
     done
@@ -183,7 +215,7 @@ fi
 
 helper="${work}/zerodeck-install"
 protocols="=https"
-[[ "${ALLOW_HTTP}" -eq 1 ]] && protocols="=http,https"
+[ "${ALLOW_HTTP}" -eq 1 ] && protocols="=http,https"
 announce "Downloading the ZeroDeck installer ${TAG}..."
 curl --proto "$protocols" --proto-redir "$protocols" --retry 2 --connect-timeout 10 --max-time 600 --fail --silent --show-error --location \
     "${TARGETS_URL}/${TAG}/zerodeck-install-linux-x86_64" -o "${helper}" || \
@@ -195,14 +227,29 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     actual="$(shasum -a 256 "${helper}" | cut -d' ' -f1)"
 fi
-[[ "${actual}" == "${HELPER_SHA256}" ]] || \
+[ "${actual}" = "${HELPER_SHA256}" ] || \
     die "the downloaded installer does not match install.sh; nothing was run" \
         "download install.sh again from the same release and retry"
 chmod 0755 "${helper}"
 
-if [[ -n "${MANIFEST}" ]]; then
+if [ "${LOCAL_MODE}" -eq 0 ]; then
+    eval "set -- install --keys $(quote_arg "${keys}")${ONLINE_ARGS_Q}"
+    # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give
+    # the helper the terminal for confirmation while bash keeps reading the pipe.
+    if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null && ( : >/dev/tty ) 2>/dev/null; then
+        "${helper}" "$@" </dev/tty
+    else
+        "${helper}" "$@"
+    fi
+    if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ]; then
+        printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n'
+    fi
+    exit 0
+fi
+
+if [ -n "${MANIFEST}" ]; then
     announce "Verifying the signed local install manifest..."
-    if [[ -z "${PACKAGE_SHA256}" || -z "${GENERATION_SHA256}" ]]; then
+    if [ -z "${PACKAGE_SHA256}" ] || [ -z "${GENERATION_SHA256}" ]; then
         manifest_json="$("${helper}" verify --json --manifest "${MANIFEST}" --signature "${SIGNATURE}" --keys "${keys}" --channel "${CHANNEL}")"
         command -v python3 >/dev/null 2>&1 || die "python3 is required to extract digests from --manifest" "pass --sha256 and --generation-sha256 explicitly"
         PACKAGE_SHA256="$(printf '%s' "${manifest_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["manual"]["digest"])')" || \
@@ -214,35 +261,45 @@ if [[ -n "${MANIFEST}" ]]; then
     fi
 fi
 
-host_args=(host --package "${PACKAGE}" --sha256 "${PACKAGE_SHA256}" --generation "${GENERATION}" --generation-sha256 "${GENERATION_SHA256}")
-[[ -n "${EXPECTED_VERSION}" ]] && host_args+=(--expected-version "${EXPECTED_VERSION}")
-[[ -n "${EXPECTED_BUILD_ID}" ]] && host_args+=(--expected-build-id "${EXPECTED_BUILD_ID}")
-[[ -n "${ROOT}" ]] && host_args+=(--root "${ROOT}")
-[[ -n "${CONTROLLER_ROOT}" ]] && host_args+=(--controller-root "${CONTROLLER_ROOT}")
-[[ -n "${SYSTEMD_DIR}" ]] && host_args+=(--systemd-dir "${SYSTEMD_DIR}")
-[[ -n "${CONFIG_DIR}" ]] && host_args+=(--config-dir "${CONFIG_DIR}")
-[[ -n "${KEEP_LIST_DIR}" ]] && host_args+=(--keep-list-dir "${KEEP_LIST_DIR}")
-[[ -n "${DATA_DIR}" ]] && host_args+=(--data-dir "${DATA_DIR}")
-[[ -n "${READY_URL}" ]] && host_args+=(--ready-url "${READY_URL}")
-[[ -n "${SYSTEMCTL}" ]] && host_args+=(--systemctl "${SYSTEMCTL}")
-if [[ "${FORCE_REINSTALL}" -eq 1 ]]; then CONVERT=1; fi
-[[ "${CONVERT}" -eq 1 ]] && host_args+=(--convert-existing-zerodeck)
-if [[ "${CHECK_ONLY}" -eq 1 ]]; then
-    host_args+=(--check)
+add_host_arg host
+add_host_arg --package
+add_host_arg "${PACKAGE}"
+add_host_arg --sha256
+add_host_arg "${PACKAGE_SHA256}"
+add_host_arg --generation
+add_host_arg "${GENERATION}"
+add_host_arg --generation-sha256
+add_host_arg "${GENERATION_SHA256}"
+[ -n "${EXPECTED_VERSION}" ] && add_host_arg --expected-version && add_host_arg "${EXPECTED_VERSION}"
+[ -n "${EXPECTED_BUILD_ID}" ] && add_host_arg --expected-build-id && add_host_arg "${EXPECTED_BUILD_ID}"
+[ -n "${ROOT}" ] && add_host_arg --root && add_host_arg "${ROOT}"
+[ -n "${CONTROLLER_ROOT}" ] && add_host_arg --controller-root && add_host_arg "${CONTROLLER_ROOT}"
+[ -n "${SYSTEMD_DIR}" ] && add_host_arg --systemd-dir && add_host_arg "${SYSTEMD_DIR}"
+[ -n "${CONFIG_DIR}" ] && add_host_arg --config-dir && add_host_arg "${CONFIG_DIR}"
+[ -n "${KEEP_LIST_DIR}" ] && add_host_arg --keep-list-dir && add_host_arg "${KEEP_LIST_DIR}"
+[ -n "${DATA_DIR}" ] && add_host_arg --data-dir && add_host_arg "${DATA_DIR}"
+[ -n "${READY_URL}" ] && add_host_arg --ready-url && add_host_arg "${READY_URL}"
+[ -n "${SYSTEMCTL}" ] && add_host_arg --systemctl && add_host_arg "${SYSTEMCTL}"
+if [ "${CONVERT}" -eq 1 ]; then
+    add_host_arg --convert-existing-zerodeck
+fi
+if [ "${CHECK_ONLY}" -eq 1 ]; then
+    add_host_arg --check
     announce "Checking the signed local install plan..."
 else
-    host_args+=(--start)
+    add_host_arg --start
     announce "Installing ZeroDeck from local verified archives..."
 fi
+eval "set -- ${HOST_ARGS_Q}"
 
 # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
 # helper the terminal for confirmation while bash keeps reading the pipe.
-if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null && { : >/dev/tty; } 2>/dev/null; then
-    "${helper}" "${host_args[@]}" </dev/tty
+if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null && ( : >/dev/tty ) 2>/dev/null; then
+    "${helper}" "$@" </dev/tty
 else
-    "${helper}" "${host_args[@]}"
+    "${helper}" "$@"
 fi
 
-if [[ "${CHECK_ONLY}" -eq 0 && "${QUIET}" -eq 0 ]]; then
+if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ]; then
     printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n'
 fi

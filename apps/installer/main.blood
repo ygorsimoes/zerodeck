@@ -379,8 +379,8 @@ fn run_install_local(
 
 fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
-    trust_crypto.SodiumHost
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
+    tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
 } {
     let operation = if cli.pr is .Some(_) {
         "preview"
@@ -437,20 +437,14 @@ fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
         return run_install_local(cli, operation, host_fs.now_secs())
     }
 
-    if !cli.yes {
+    if !cli.check && !cli.yes {
         if !std.sys.Stdio.is_tty(0i32) {
             return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("rerun with --yes in a noninteractive environment".clone())))
         }
         return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("cancelled".clone())))
     }
 
-    .Err(install_fail(cli.clone(), operation.clone(), MappedError {
-        stage: "plan".clone(),
-        code: "PLAN_REJECTED".clone(),
-        title: "Network installation is not supported by this build.".clone(),
-        detail: "local verified archives are required; pass --package, --sha256, --generation and --generation-sha256 (or --manifest and --signature) to `zerodeck-install install` or use `zerodeck-install host`".clone(),
-        next_step: "Download the signed release archives and run `zerodeck-install host --package ... --generation ...`; install.sh accepts the same local archives.".clone(),
-    }))
+    run_install_online(cli, operation)
 }
 
 fn current_euid() -> u32 {
@@ -717,8 +711,8 @@ fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, 
 
 pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
-    trust_crypto.SodiumHost
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
+    tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
 } {
     match parsed {
         .Host(cli) => run_host_done(cli),
@@ -730,7 +724,7 @@ pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
-    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
     match parse(args) {
         .Err(err) => {
             match err.kind {

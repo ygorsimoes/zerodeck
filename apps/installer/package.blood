@@ -3,14 +3,18 @@ Package {
     name: "installer"
     version: "0.1.7"
     entry: "installer.main"
-    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
-    test_caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random, .Net, .Scheduler]
+    test_caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random, .Net, .Scheduler]
     deps: [
         Dep { name: "archives", caps: [.Fs] }
         Dep { name: "host", caps: [] }
         Dep { name: "host_fs", caps: [.Fs, .Process, .Clock, .Env] }
         Dep { name: "journal", caps: [] }
         Dep { name: "hash", caps: [] }
+        Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "network_policy", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
+        Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
+        Dep { name: "trust_crypto", caps: [] }
     ]
 }

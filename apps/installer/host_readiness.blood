@@ -1,0 +1,130 @@
+/// Authenticated daemon readiness verification for the host installer transaction.
+namespace installer
+
+pub const READINESS_DEADLINE_NS: u64 = 60u64 * 1_000_000_000u64;
+pub const READINESS_RETRY_NS: u64 = 100_000_000u64;
+pub const READINESS_MAX_ATTEMPTS: u64 = 600u64;
+
+priv fn retryable_ready_error(err: gateway_fetch.ReadyFetchError) -> bool {
+    match err {
+        .Network { .. } => true,
+        .Malformed { .. } => false,
+        .InvalidEndpoint { .. } => false,
+        .Http { status, .. } => status == 408u16 || status == 429u16 || (status >= 500u16 && status <= 599u16),
+    }
+}
+
+/// Polls systemd state and authenticated `/readyz` until the expected release is ready.
+fn verify_host_ready(
+    cli: HostCli,
+    expected_version: str,
+    expected_build_id: str,
+    baseline_invocation: str,
+) -> Result<(), MappedError> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let started = host_fs.now_ns()
+    let deadline = started + READINESS_DEADLINE_NS
+    let attempt = 0u64
+    let last_error = "daemon did not report readiness".clone()
+    loop {
+        let state = match host_fs.query_state(cli.systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+        if state.active && state.main_pid != 0u32 && state.invocation_id.len() > 0u64 {
+            let baseline: Option<str> = if baseline_invocation.len() > 0u64 {
+                Option.Some(baseline_invocation.clone())
+            } else {
+                Option.None
+            }
+            match gateway_fetch.fetch_ready_identity(cli.ready_url.clone()) {
+                .Ok(observed) => match gateway_fetch.verify_ready_identity(
+                    expected_version.clone(),
+                    expected_build_id.clone(),
+                    state.invocation_id.clone(),
+                    baseline.clone(),
+                    observed,
+                ) {
+                    .Ok(()) => return .Ok(()),
+                    .Err(err) => {
+                        let msg = gateway_fetch.ReadyFetchError.message(err.clone())
+                        // An identity mismatch is a wrong daemon, not a transient startup race.
+                        if retryable_ready_error(err) {
+                            last_error = msg
+                        } else {
+                            return .Err(map_activation_failure("daemon readiness verification failed: ${msg}"))
+                        }
+                    }
+                },
+                .Err(err) => {
+                    let msg = gateway_fetch.ReadyFetchError.message(err.clone())
+                    if retryable_ready_error(err) {
+                        last_error = msg
+                    } else {
+                        return .Err(map_activation_failure("daemon readiness verification failed: ${msg}"))
+                    }
+                }
+            }
+        } else {
+            last_error = "daemon unit did not become active with a new invocation".clone()
+        }
+        let now = host_fs.now_ns()
+        attempt = attempt + 1u64
+        if now >= deadline || attempt >= READINESS_MAX_ATTEMPTS {
+            return .Err(map_activation_failure("daemon did not become ready before the deadline: ${last_error}"))
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: READINESS_RETRY_NS.to_i64() })
+    }
+}
+
+/// Reloads units, enables the managed services, and (when requested) stops the old daemon,
+/// starts the candidate and verifies its authenticated readiness.
+fn post_apply_activate(
+    cli: HostCli,
+    service_before: host.ServiceState,
+    expected_version: str,
+    expected_build_id: str,
+) -> Result<(), MappedError> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    match host_fs.daemon_reload(cli.systemctl.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let enable_units = Vec.with_capacity<str>(2u64)
+    enable_units.push("zerodeck-recovery.service")
+    enable_units.push("zerodeck.service")
+    match host_fs.enable(cli.systemctl.clone(), enable_units) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    if cli.start {
+        let baseline = match host_fs.invocation_id(cli.systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(v) => v,
+            .Err(_) => "".clone(),
+        }
+        if service_before.zerodeck_active {
+            match host_fs.stop(cli.systemctl.clone(), "zerodeck.service".clone()) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(map_fs_error(err)),
+            }
+        }
+        match host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+        match verify_host_ready(
+            cli.clone(),
+            expected_version,
+            expected_build_id,
+            baseline,
+        ) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok(())
+}

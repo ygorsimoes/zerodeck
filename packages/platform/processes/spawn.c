@@ -420,3 +420,32 @@ int32_t zc_wait_kill_timeout(int32_t pid, int32_t sig, uint64_t timeout_ms, int3
         nanosleep(&pause, NULL);
     }
 }
+
+int32_t zc_exec(
+    const uint8_t *path, size_t path_len,
+    const uint8_t *argv_blob, size_t argv_blob_len,
+    const uint8_t *envp_blob, size_t envp_blob_len
+) {
+    if (path == NULL || path_len == 0) return EINVAL;
+    if (path[path_len - 1] != 0) return EINVAL;
+    zc_strvec argv = {NULL, 0};
+    zc_strvec envp = {NULL, 0};
+    int32_t err = parse_nul_list((uint64_t)(uintptr_t)argv_blob, (uint64_t)argv_blob_len, &argv);
+    if (err == 0) {
+        err = parse_nul_list((uint64_t)(uintptr_t)envp_blob, (uint64_t)envp_blob_len, &envp);
+    }
+    if (err != 0) {
+        free_strvec(&argv);
+        free_strvec(&envp);
+        return err > 0 ? err : EIO;
+    }
+    if (argv.count == 0) {
+        argv.items[0] = (char *)(uintptr_t)path;
+        argv.items[1] = NULL;
+    }
+    execve((const char *)(uintptr_t)path, argv.items, envp.items);
+    int32_t saved = errno ? errno : EIO;
+    free_strvec(&argv);
+    free_strvec(&envp);
+    return saved;
+}

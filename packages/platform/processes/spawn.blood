@@ -65,6 +65,7 @@ priv extern service SpawnSys {
     ) -> i32 = "zc_spawn";
     fn wait_kill(pid: i32, sig: i32, mut status_out: i32) -> i32 = "zc_wait_kill";
     fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64, mut status_out: i32) -> i32 = "zc_wait_kill_timeout";
+    fn exec(path: [u8], argv: [u8], envp: [u8]) -> i32 = "zc_exec";
 }
 
 priv fn has_nul(s: str) -> bool {
@@ -274,4 +275,32 @@ pub fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64) -> i32 needs { Spa
         fail std.sys.io_of(rc, "")
     }
     status
+}
+
+/// Replaces the current process image with `path` and `args` (excluding `argv[0]`, which defaults
+/// to `path`). `env` entries must be exact `KEY=VALUE` strings. Only returns on failure.
+pub fn exec_replace(path: str, args: Vec<str>, env: Vec<str>) -> () needs { SpawnSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, path) }
+    if path.len == 0u64 || has_nul(path) { fail invalid(path) }
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 1u64);
+    push_cstr(mut path_b, path)
+    let argv_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    push_cstr(mut argv_b, path)
+    for i in 0u64..args.len() {
+        if has_nul(args[i]) { fail invalid(path) }
+        push_cstr(mut argv_b, args[i])
+    }
+    let envp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0u64..env.len() {
+        let entry: str = env[i];
+        if has_nul(entry) { fail invalid(path) }
+        let eq: u64 = std.bytes.find_byte(entry, 0u64, entry.len, 61u8);
+        if eq == 0u64 || eq >= entry.len { fail invalid(path) }
+        push_cstr(mut envp_b, entry)
+    }
+    let rc: i32 = SpawnSys.exec(path_b.view_of(), argv_b.view_of(), envp_b.view_of());
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, path)
+    }
+    fail std.sys.io_of(std.os.EIO, path)
 }

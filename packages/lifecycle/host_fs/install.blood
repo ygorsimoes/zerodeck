@@ -391,9 +391,19 @@ fn apply_plan_entries(plan: InstallPlan) -> Result<(u64, u64, u64), HostFsError>
     .Ok((dirs_written, files_written, links_written))
 }
 
-/// Applies the plan: privilege fail-closed, preflight, journal BEFORE first mutation, mutate,
-/// recover on failure, then commit the journal phase and `last-committed` marker.
-pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs, storage.SafeFs } {
+/// Result of a plan whose mutations have landed but whose journal has not been committed yet.
+@derive(Eq)
+pub struct PendingInstall {
+    pub journal: journal.Journal,
+    pub dirs_written: u64,
+    pub files_written: u64,
+    pub links_written: u64,
+}
+
+/// Applies all plan mutations after preflight + journal creation, without committing the journal.
+///
+/// The caller can verify the started service and then commit or restore the pending transaction.
+pub fn begin_install_plan(plan: InstallPlan, now_secs: u64) -> Result<PendingInstall, HostFsError> needs { std.sys.Fs, storage.SafeFs } {
     match validate_install_plan(plan.clone()) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
@@ -420,17 +430,40 @@ pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutco
         }
     }
 
-    let committed = commit_journal(plan.root.clone(), active_journal)
+    .Ok(PendingInstall {
+        journal: active_journal,
+        dirs_written,
+        files_written,
+        links_written,
+    })
+}
+
+/// Commits a pending install journal after the caller verified the activated service.
+pub fn commit_install_plan(root: str, pending: PendingInstall) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs } {
+    let committed = commit_journal(root.clone(), pending.journal)
     match move committed {
         .Ok(_) => {}
         .Err(err) => return .Err(err.clone()),
     }
     .Ok(ApplyOutcome {
         changed: true,
-        written_files: files_written,
-        written_dirs: dirs_written,
-        written_links: links_written,
-        journal_path: journal_path(plan.root.clone()),
-        marker_path: marker_path(plan.root.clone()),
+        written_files: pending.files_written,
+        written_dirs: pending.dirs_written,
+        written_links: pending.links_written,
+        journal_path: journal_path(root.clone()),
+        marker_path: marker_path(root),
     })
+}
+
+/// Restores a pending install transaction from its journal backups.
+pub fn restore_install_plan(root: str, pending: PendingInstall) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    restore_journal(root, pending.journal)
+}
+
+/// Applies the plan: privilege fail-closed, preflight, journal BEFORE first mutation, mutate,
+/// recover on failure, then commit the journal phase and `last-committed` marker.
+pub fn apply_install_plan(plan: InstallPlan, now_secs: u64) -> Result<ApplyOutcome, HostFsError> needs { std.sys.Fs, storage.SafeFs } {
+    let root = plan.root.clone()
+    let pending = begin_install_plan(plan, now_secs)?
+    commit_install_plan(root, pending)
 }

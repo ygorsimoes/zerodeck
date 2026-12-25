@@ -264,8 +264,8 @@ fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { st
 
 /// Runs the interactive controller dashboard. Only reached from `main` on a real terminal.
 pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
-    std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost
 } {
     let ctx = dash_ctx(cli.clone())
     let (cols, rows) = dash_size()

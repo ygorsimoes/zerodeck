@@ -44,7 +44,8 @@ pub fn sha256_hex(bytes: [u8]) -> str {
 }
 
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, storage.SafeFs
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
 } {
     // Privilege fails closed before any filesystem mutation.
     let privileged = host_fs.require_root(true)
@@ -258,37 +259,47 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         .Ok(p) => p,
         .Err(err) => return .Err(map_fs_error(err)),
     };
-    let applied = host_fs.apply_install_plan(plan, host_fs.now_secs())
-    match move applied {
+    let pending = match host_fs.begin_install_plan(plan, host_fs.now_secs()) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+
+    // 2. Reload systemd, enable units, and optionally start/verify the service. The journal stays
+    // uncommitted until readiness succeeds; any failure restores the previous installation.
+    let post_result = post_apply_activate(
+        cli.clone(),
+        service_before.clone(),
+        managed_identity.version.clone(),
+        managed_identity.build_id.clone(),
+    )
+    match post_result {
+        .Ok(()) => {}
+        .Err(mapped) => {
+            if cli.start || service_before.zerodeck_active {
+                let _ = host_fs.stop(cli.systemctl.clone(), "zerodeck.service".clone());
+            }
+            let restore = host_fs.restore_install_plan(cli.root.clone(), pending);
+            let detail = mapped.detail.clone()
+            match restore {
+                .Ok(()) => {}
+                .Err(err) => detail = "${detail}; rollback failed: ${host_fs.HostFsError.message(err)}",
+            }
+            if service_before.zerodeck_active {
+                let _ = host_fs.daemon_reload(cli.systemctl.clone());
+                let _ = host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone());
+            }
+            return .Err(MappedError {
+                stage: mapped.stage.clone(),
+                code: mapped.code.clone(),
+                title: mapped.title.clone(),
+                detail,
+                next_step: mapped.next_step.clone(),
+            })
+        }
+    }
+    match host_fs.commit_install_plan(cli.root.clone(), pending) {
         .Ok(_) => {}
         .Err(err) => return .Err(map_fs_error(err)),
-    }
-
-    // 2. Reload systemd, enable units, and optionally start/verify the service.
-    match host_fs.daemon_reload(cli.systemctl.clone()) {
-        .Ok(()) => {}
-        .Err(err) => return .Err(map_fs_error(err)),
-    }
-    let enable_units = Vec.with_capacity<str>(2u64)
-    enable_units.push("zerodeck-recovery.service")
-    enable_units.push("zerodeck.service")
-    match host_fs.enable(cli.systemctl.clone(), enable_units) {
-        .Ok(()) => {}
-        .Err(err) => return .Err(map_fs_error(err)),
-    }
-    if cli.start {
-        match host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone()) {
-            .Ok(()) => {}
-            .Err(err) => return .Err(map_fs_error(err)),
-        }
-        let state_res = host_fs.query_state(cli.systemctl.clone(), "zerodeck.service".clone())
-        let state = match move state_res {
-            .Ok(s) => s,
-            .Err(err) => return .Err(map_fs_error(err)),
-        }
-        if !state.active || state.main_pid == 0u32 {
-            return .Err(map_activation_failure("daemon unit did not become active with a main PID"))
-        }
     }
 
     .Ok(HostOutcome {

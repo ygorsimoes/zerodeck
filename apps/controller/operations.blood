@@ -123,18 +123,6 @@ fn ops_read_update_env(config_dir: str, name: str) -> Option<str> needs { std.sy
     .None
 }
 
-fn ops_uuid_from_hex(hex_text: str) -> Result<std.Uuid, OpError> {
-    let parsed: Result<std.Uuid, std.Malformed> = try {
-        .Ok(std.Uuid.parse(hex_text.clone())?)
-    } catch {
-        err => .Err(err)
-    }
-    match parsed {
-        .Ok(id) => .Ok(id),
-        .Err(_) => .Err(op_fail("could not allocate a transaction id")),
-    }
-}
-
 fn ops_str_vec_has(items: Vec<str>, needle: str) -> bool {
     for item in items {
         if item == needle {
@@ -196,51 +184,13 @@ fn ops_run_status(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoErro
     res
 }
 
-fn ops_hex_digit(value: u64) -> u8 {
-    let nib = value & 15u64
-    if nib < 10u64 { 48u8 + nib.to_u8() } else { 87u8 + nib.to_u8() }
-}
-
-fn ops_push_hex_u64(mut b: std.bytes.Bytes, value: u64, nibbles: u64) {
-    let shift = nibbles * 4u64
-    let i = 0u64
-    while i < nibbles {
-        let idx = shift - 4u64 - i * 4u64
-        b.push_byte(ops_hex_digit(value >> idx))
-        i = i + 1u64
-    }
-}
-
-/// Allocates a canonical UUID from the clock, process id and a per-call counter (no `.Random`).
-@overflow(wrap)
-fn ops_new_uuid(seed: u64) -> Result<std.Uuid, OpError> needs { std.sys.Clock, std.sys.Process } {
-    let now = std.sys.Clock.now()
-    let pid = std.sys.Process.pid().to_u64()
-    let mixed = (now ^ (pid << 13u64) ^ (seed * 0x9e3779b97f4a7c15u64)) | 0x0000_4000_0000_4000u64
-    let b = std.bytes.Bytes.with_capacity(36u64)
-    ops_push_hex_u64(mut b, mixed, 16u64)
-    ops_push_hex_u64(mut b, now ^ (pid * 31u64) ^ seed, 16u64)
-    let raw = try {
-        b.into_str()?
+/// Allocates a canonical random v4 UUID, failing closed when OS entropy is unavailable.
+fn ops_new_uuid() -> Result<std.Uuid, OpError> needs { std.sys.Random } {
+    try {
+        .Ok(std.Uuid.v4()?)
     } catch {
-        std.Malformed { .. } => return .Err(op_fail("could not encode transaction id")),
+        std.os.Errno { .. } => .Err(op_fail("could not allocate a random transaction id")),
     }
-    let out = std.bytes.Bytes.with_capacity(36u64)
-    out.push_str(raw[0u64..8u64].clone())
-    out.push_byte(45u8)
-    out.push_str(raw[8u64..12u64].clone())
-    out.push_byte(45u8)
-    out.push_str(raw[12u64..16u64].clone())
-    out.push_byte(45u8)
-    out.push_str(raw[16u64..20u64].clone())
-    out.push_byte(45u8)
-    out.push_str(raw[20u64..32u64].clone())
-    let text = try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => return .Err(op_fail("could not encode transaction id")),
-    }
-    ops_uuid_from_hex(text)
 }
 
 fn ops_write_outcome_stdout(text: str) -> str {
@@ -815,11 +765,20 @@ pub fn op_repair(
     json: bool,
     quiet: bool,
     no_color: bool,
+    manual_archive: Option<str>,
+    manual_sha: Option<str>,
+    generation_archive: Option<str>,
+    generation_sha: Option<str>,
+    systemd_dir: str,
+    config_dir: str,
+    keep_list: str,
+    data_dir: str,
+    systemctl: str,
+    ready_url: Option<str>,
 ) -> OpOutcome needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock
 } {
     let result: Result<str, OpError> = {
-        let config_dir = ops_config_dir()
         let installer = ops_installer_path(root.clone(), controller_path.clone())
         match doc_lstat_opt(installer.clone()) {
             .Some(st) => {
@@ -836,34 +795,62 @@ pub fn op_repair(
                 "repair reinstalls the currently installed build; rerun with --yes after reviewing `zerodeck repair --check`",
             )))
         }
-        let args = Vec.new<str>()
-        args.push("install".clone())
-        args.push("--force-reinstall".clone())
+        let .Some(manual_path) = manual_archive else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: pass --archive <manual.tar.gz> --sha256 <sha256> --generation-archive <managed.tar.gz> --generation-sha256 <sha256>",
+            )))
+        }
+        let .Some(manual_digest) = manual_sha else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --sha256 <manual-sha256>",
+            )))
+        }
+        let .Some(generation_path) = generation_archive else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --generation-archive <managed.tar.gz>",
+            )))
+        }
+        let .Some(generation_digest) = generation_sha else {
+            return op_from_result(.Err(op_fail(
+                "repair requires local signed archives in this build: missing --generation-sha256 <managed-sha256>",
+            )))
+        }
+        let args = Vec.with_capacity<str>(28u64)
+        args.push("host".clone())
+        args.push("--package".clone())
+        args.push(manual_path.clone())
+        args.push("--sha256".clone())
+        args.push(manual_digest.clone())
+        args.push("--generation".clone())
+        args.push(generation_path.clone())
+        args.push("--generation-sha256".clone())
+        args.push(generation_digest.clone())
         args.push("--root".clone())
         args.push(root.clone())
-        args.push("--keys".clone())
-        args.push(std.path.join_in(.Posix, config_dir.clone(), "trusted-root.json"))
+        args.push("--controller-root".clone())
+        args.push(root.clone())
+        args.push("--systemd-dir".clone())
+        args.push(systemd_dir.clone())
         args.push("--config-dir".clone())
         args.push(config_dir.clone())
+        args.push("--keep-list-dir".clone())
+        args.push(keep_list.clone())
+        args.push("--data-dir".clone())
+        args.push(data_dir.clone())
+        args.push("--systemctl".clone())
+        args.push(systemctl.clone())
+        match ready_url {
+            .Some(url) => {
+                args.push("--ready-url".clone())
+                args.push(url.clone())
+            }
+            .None => {}
+        }
         if check {
             args.push("--check".clone())
-        }
-        if yes {
-            args.push("--yes".clone())
-        }
-        match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_METADATA_URL".clone()) {
-            .Some(url) => {
-                args.push("--metadata-url".clone())
-                args.push(url)
-            }
-            .None => {}
-        }
-        match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_TARGETS_URL".clone()) {
-            .Some(url) => {
-                args.push("--targets-url".clone())
-                args.push(url)
-            }
-            .None => {}
+        } else {
+            args.push("--start".clone())
+            args.push("--convert-existing-zerodeck".clone())
         }
         let euid = ops_euid()
         let use_sudo = euid != 0u32
@@ -912,7 +899,6 @@ pub fn op_repair(
                     if code == 0u8 {
                         .Ok(stdout)
                     } else {
-                        // Propagate the child's exit code exactly by returning an error with stdout/stderr.
                         .Err(OpError {
                             message: if stderr_text.len() > 0u64 { stderr_text.trim().clone() } else { "installer failed".clone() },
                             exit_code: code,
@@ -930,34 +916,33 @@ pub fn op_repair(
 // reset-cef — reset the CEF safe-mode latch through the local daemon endpoint
 // ---------------------------------------------------------------------------
 
-fn ops_curl(argv: Vec<str>) -> Result<str, OpError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let program = ops_resolve_program("curl".clone())
-    let cmd = std.sys.command(program)
-    for arg in argv {
-        std.sys.arg(mut cmd, arg)
-    }
-    match ops_run_status(cmd) {
-        .Err(err) => .Err(op_fail("cannot run curl: ${err.path}")),
-        .Ok(out) => {
-            let code = match out.status {
-                .Code { code } => code,
-                .Signal { .. } => 1u8,
-                .Unknown => 1u8,
-            }
-            if code != 0u8 {
-                let detail = out.stderr.trim().clone()
-                if detail.len() > 0u64 {
-                    return .Err(op_fail("reset-cef request failed: ${detail}"))
-                }
-                return .Err(op_fail("reset-cef request failed (curl exit ${code})"))
-            }
-            .Ok(out.stdout)
-        }
-    }
+fn ops_loopback_post_reset(
+    url: str,
+    token: str,
+) -> Result<Vec<u8>, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient
+} {
+    let headers = Vec.new<network_policy.HeaderPair>()
+    headers.push(network_policy.HeaderPair {
+        name: "X-Decky-Auth".clone(),
+        value: token.clone(),
+    })
+    net_fetch_loopback_auth_request(
+        url,
+        .Post,
+        headers,
+        Vec.new<u8>(),
+        1024u64 * 1024u64,
+        5_000u64,
+        5_000_000_000u64,
+        5_000u64,
+        5_000u64,
+    )
 }
 
 pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
-    std.sys.Process, std.sys.Env, std.sys.Fs
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let result: Result<str, OpError> = {
         let endpoint = ops_env_nonempty("ZERODECK_READY_URL") ?? "http://127.0.0.1:1337".clone()
@@ -966,46 +951,34 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
             .Err(_) => return op_from_result(.Err(op_fail("invalid ZERODECK_READY_URL: ${endpoint}"))),
         }
         let base = "http://${parsed.authority}"
-        let token_args = Vec.new<str>()
-        token_args.push("--silent".clone())
-        token_args.push("--show-error".clone())
-        token_args.push("--fail".clone())
-        token_args.push("--max-time".clone())
-        token_args.push("5".clone())
-        token_args.push("--noproxy".clone())
-        token_args.push("*".clone())
-        token_args.push("--proto".clone())
-        token_args.push("=http".clone())
-        token_args.push("${base}/auth/token".clone())
-        let token_raw = match ops_curl(token_args) {
+        let token_bytes = match net_fetch_loopback_auth_request(
+            "${base}/auth/token".clone(),
+            .Get,
+            Vec.new<network_policy.HeaderPair>(),
+            Vec.new<u8>(),
+            4096u64,
+            5_000u64,
+            5_000_000_000u64,
+            5_000u64,
+            5_000u64,
+        ) {
             .Ok(v) => v,
-            .Err(err) => return op_from_result(.Err(err.clone())),
+            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed: ${err.message}"))),
         }
-        let token = token_raw.trim().clone()
+        let token_str = match (try std.bytes.to_str(token_bytes.view_of())) {
+            .Ok(t) => t,
+            .Err(_) => return op_from_result(.Err(op_fail("/auth/token did not return UTF-8 text"))),
+        }
+        let token = token_str.trim().clone()
         if token.len() == 0u64 {
             return op_from_result(.Err(op_fail("/auth/token did not return a token")))
         }
-        let reset_args = Vec.new<str>()
-        reset_args.push("--silent".clone())
-        reset_args.push("--show-error".clone())
-        reset_args.push("--fail".clone())
-        reset_args.push("--max-time".clone())
-        reset_args.push("5".clone())
-        reset_args.push("--noproxy".clone())
-        reset_args.push("*".clone())
-        reset_args.push("--proto".clone())
-        reset_args.push("=http".clone())
-        reset_args.push("-X".clone())
-        reset_args.push("POST".clone())
-        reset_args.push("-H".clone())
-        reset_args.push("X-Decky-Auth: ${token}".clone())
-        reset_args.push("${base}/cef/reset".clone())
-        let body = match ops_curl(reset_args) {
+        let reset_response = match ops_loopback_post_reset("${base}/cef/reset".clone(), token) {
             .Ok(v) => v,
-            .Err(err) => return op_from_result(.Err(err.clone())),
+            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed: ${err.message}"))),
         }
         let value = try {
-            std.json.Value.parse_bytes(std.bytes.of_str(body.clone()).view_of())?
+            std.json.Value.parse_bytes(reset_response.view_of())?
         } catch {
             std.json.Bad { .. } => return op_from_result(.Err(op_fail("CEF reset response is not valid JSON"))),
         }
@@ -1739,7 +1712,7 @@ pub fn op_restore(
     systemctl: str,
     json: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
 } {
     let result: Result<str, OpError> = {
         let hb = match ops_resolve_path(homebrew.clone()) {
@@ -1762,7 +1735,7 @@ pub fn op_restore(
         if actual != expected_norm {
             return op_from_result(.Err(op_fail("backup digest mismatch: expected ${expected_norm}, found ${actual}")))
         }
-        let tx_uuid = match ops_new_uuid(7u64) {
+        let tx_uuid = match ops_new_uuid() {
             .Ok(u) => u,
             .Err(err) => return op_from_result(.Err(err.clone())),
         }
@@ -2300,6 +2273,101 @@ fn ops_check_activate_target(state: state.UpdateState, target: state.GenerationI
     .Ok(())
 }
 
+fn ops_ready_error_retryable(err: gateway_fetch.ReadyFetchError) -> bool {
+    match err {
+        .Network { .. } => true,
+        .Malformed { .. } => false,
+        .InvalidEndpoint { .. } => false,
+        .Http { status, .. } => status == 408u16 || status == 429u16 || (status >= 500u16 && status <= 599u16),
+    }
+}
+
+fn ops_wait_for_ready(
+    systemctl: str,
+    expected_version: str,
+    expected_build_id: str,
+    baseline_invocation: str,
+) -> Result<(), OpError> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let ready_url = ops_env_nonempty("ZERODECK_READY_URL") ?? "http://127.0.0.1:1337".clone()
+    let started = host_fs.now_ns()
+    let deadline = started + 60_000_000_000u64
+    let attempt = 0u64
+    let last_message = "daemon did not become ready".clone()
+    loop {
+        match host_fs.query_state(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(unit) => {
+                if unit.active && unit.main_pid != 0u32 && unit.invocation_id.len() > 0u64 {
+                    let baseline: Option<str> = if baseline_invocation.len() > 0u64 {
+                        Option.Some(baseline_invocation.clone())
+                    } else {
+                        Option.None
+                    }
+                    match gateway_fetch.fetch_ready_identity(ready_url.clone()) {
+                        .Ok(observed) => match gateway_fetch.verify_ready_identity(
+                            expected_version.clone(),
+                            expected_build_id.clone(),
+                            unit.invocation_id.clone(),
+                            baseline,
+                            observed,
+                        ) {
+                            .Ok(()) => return .Ok(()),
+                            .Err(err) => {
+                                let message = gateway_fetch.ReadyFetchError.message(err.clone())
+                                if ops_ready_error_retryable(err) {
+                                    last_message = message
+                                } else {
+                                    return .Err(op_fail("daemon readiness verification failed: ${message}"))
+                                }
+                            }
+                        },
+                        .Err(err) => {
+                            let message = gateway_fetch.ReadyFetchError.message(err.clone())
+                            if ops_ready_error_retryable(err) {
+                                last_message = message
+                            } else {
+                                return .Err(op_fail("daemon readiness verification failed: ${message}"))
+                            }
+                        }
+                    }
+                } else {
+                    last_message = "daemon unit did not become active with a main PID".clone()
+                }
+            }
+            .Err(err) => {
+                last_message = "systemctl status failed: ${host_fs.HostFsError.message(err)}".clone()
+            }
+        }
+        attempt = attempt + 1u64
+        let now = host_fs.now_ns()
+        if now >= deadline || attempt >= 600u64 {
+            return .Err(op_fail("daemon did not become ready before the deadline: ${last_message}"))
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+    }
+}
+
+fn ops_activation_rollback(
+    root: str,
+    j: journal.Journal,
+    systemctl: str,
+    was_running: bool,
+    message: str,
+) -> OpError needs { std.sys.Fs, std.sys.Process } {
+    let _ = host_fs.stop(systemctl.clone(), "zerodeck.service".clone())
+    let restore = host_fs.restore_journal(root.clone(), j)
+    if was_running {
+        let _ = host_fs.daemon_reload(systemctl.clone())
+        let _ = host_fs.start(systemctl, "zerodeck.service".clone())
+    }
+    match restore {
+        .Ok(()) => op_fail(message),
+        .Err(err) => op_fail("${message}; rollback failed: ${host_fs.HostFsError.message(err)}"),
+    }
+}
+
 fn ops_activate_generation(
     root: str,
     state: state.UpdateState,
@@ -2310,12 +2378,15 @@ fn ops_activate_generation(
     clear_preview: bool,
     result_text: str,
     json: bool,
-) -> Result<str, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    start: bool,
+) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
     match ops_check_activate_target(state.clone(), target.clone()) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
-    let old_current = read_current(root.clone())
     let previous_confirmed = state.confirmed.clone()
     let next = state.clone()
     next.confirmed = .Some(state.ConfirmedGeneration {
@@ -2323,49 +2394,130 @@ fn ops_activate_generation(
         selection: selection.clone(),
         data_schema,
     })
-    let rollback_did_change = false
     match previous_confirmed.clone() {
         .Some(prev) => {
             if prev.generation != target {
                 next.rollback_target = .Some(prev.generation.clone())
                 next.rollback_selection = .Some(prev.selection.clone())
                 next.rollback_data_schema = prev.data_schema
-                rollback_did_change = true
             }
         }
         .None => {}
     }
-    let _ = rollback_did_change
     next.pending = .None
     if clear_preview {
         next.preview = .None
     }
-    let tx_uuid = match ops_new_uuid(3u64) {
+    let tx_uuid = match ops_new_uuid() {
         .Ok(u) => u,
         .Err(err) => return .Err(err),
     };
     next.last_committed_transaction = .Some(tx_uuid.clone())
     next.last_result = .Some(result_text.clone())
     next.last_error = .None
+
+    let systemctl = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+        .Some(v) => v,
+        .None => ops_resolve_program("systemctl".clone()),
+    }
+    let was_running = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(active) => active,
+        .Err(_) => false,
+    }
+    let should_run = was_running || start
+    let baseline = match host_fs.invocation_id(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let journal_paths = Vec.with_capacity<str>(2u64)
+    journal_paths.push(current_path(root.clone()))
+    journal_paths.push(state_path(root.clone()))
+    let active_journal = match host_fs.begin_journal(root.clone(), tx_uuid, journal_paths, host_fs.now_secs()) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(op_fail("cannot prepare activation journal: ${host_fs.HostFsError.message(err)}")),
+    };
+    if should_run && was_running {
+        match host_fs.stop(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    "cannot stop the managed service: ${host_fs.HostFsError.message(err)}",
+                ))
+            }
+        }
+    }
     match write_current(root.clone(), target.clone()) {
         .Ok(()) => {}
-        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+        .Err(err) => {
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                active_journal,
+                systemctl,
+                was_running,
+                StoreError.message(err),
+            ))
+        }
     }
     match write_state(root.clone(), next.clone()) {
         .Ok(()) => {}
         .Err(err) => {
-            match old_current.clone() {
-                .Some(old) => { let _ = write_current(root.clone(), old) }
-                .None => {
-                    let res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(current_path(root.clone()))?) } catch { e => .Err(e) }
-                    let _ = res
-                }
-            }
-            return .Err(op_fail(StoreError.message(err)))
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                active_journal,
+                systemctl,
+                was_running,
+                StoreError.message(err),
+            ))
         }
     }
-    let _ = write_last_committed(root.clone(), tx_uuid)
-    let _ = target_info
+    if should_run {
+        match host_fs.start(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    "cannot start the managed service: ${host_fs.HostFsError.message(err)}",
+                ))
+            }
+        }
+        match ops_wait_for_ready(
+            systemctl.clone(),
+            target_info.version.clone(),
+            target_info.build_id.clone(),
+            baseline,
+        ) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    err.message.clone(),
+                ))
+            }
+        }
+    }
+    let rollback_journal = active_journal.clone()
+    match host_fs.commit_journal(root.clone(), active_journal) {
+        .Ok(_) => {}
+        .Err(err) => {
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                rollback_journal,
+                systemctl,
+                was_running,
+                "cannot commit activation journal: ${host_fs.HostFsError.message(err)}",
+            ))
+        }
+    }
     if json {
         let w = std.json.Writer.new()
         w.begin_object()
@@ -2386,8 +2538,9 @@ fn ops_activate_generation(
     }
 }
 
-fn ops_rollback_inner(root: str, json: bool, result_text: str) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+fn ops_rollback_inner(root: str, json: bool, result_text: str, start: bool) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     if !doc_dir_exists(root.clone()) {
         return .Err(op_fail("update root not found"))
@@ -2437,11 +2590,14 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str) -> Result<str, Op
         .Some(c) => c.data_schema,
         .None => info.data_schema,
     }
-    ops_activate_generation(root, state, target, info, selection, data_schema, false, result_text, json)
+    ops_activate_generation(root, state, target, info, selection, data_schema, false, result_text, json, start)
 }
 
-pub fn op_rollback(root: str, json: bool) -> OpOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    op_from_result(ops_rollback_inner(root, json, "rolled back".clone()))
+pub fn op_rollback(root: str, json: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    op_from_result(ops_rollback_inner(root, json, "rolled back".clone(), false))
 }
 
 fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
@@ -2463,8 +2619,9 @@ fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
     }
 }
 
-fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,
@@ -2546,6 +2703,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
                     false,
                     "switched channel to ${channel_name}".clone(),
                     json,
+                    start,
                 )
             }
             .None => return .Err(op_fail("no verified release authorization for channel `${channel_name}`; run `zerodeckctl update --channel ${channel_name}`")),
@@ -2571,6 +2729,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool) -> Result<s
         false,
         "switched channel to ${channel_name}".clone(),
         json,
+        start,
     )
 }
 
@@ -2583,10 +2742,9 @@ fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
 }
 
 pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
-    let _ = start
     let result: Result<str, OpError> = {
         let target_trim = target.trim().clone()
         let is_pr = std.text.starts_with(target_trim.clone(), "pr ")
@@ -2620,12 +2778,13 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                                 true,
                                 "returned from preview".clone(),
                                 json,
+                                start,
                             ))
                         }
-                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview".clone())),
+                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview".clone(), start)),
                     }
                 }
-                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back".clone())),
+                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back".clone(), start)),
             }
         }
         if target_trim == "stable" || target_trim == "beta" || target_trim == "testing" {
@@ -2635,7 +2794,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                 "testing" => .Testing,
                 _ => .Stable,
             }
-            return op_from_result(ops_switch_channel(root.clone(), channel, json))
+            return op_from_result(ops_switch_channel(root.clone(), channel, json, start))
         }
         if is_pr {
             let pr_text = target_trim[3u64..target_trim.len()].trim().clone()
@@ -2658,7 +2817,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                     return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
                 }
             }
-            return op_switch_preview_online(root.clone(), pr, full, json)
+            return op_switch_preview_online(root.clone(), pr, full, json, start)
         }
         let version = if std.text.starts_with(target_trim.clone(), "v") { target_trim[1u64..target_trim.len()].clone() } else { target_trim.clone() }
         let .Some(info) = ops_find_generation_by_version(root.clone(), version.clone()) else {
@@ -2702,6 +2861,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
             false,
             "switched to ${version}".clone(),
             json,
+            start,
         )
     }
     op_from_result(result)
@@ -3055,7 +3215,7 @@ fn ops_online_update(
     metadata_url: str,
     targets_url: str,
 ) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let channel_name = channel.as_str()
@@ -3260,6 +3420,7 @@ fn ops_online_update(
             false,
             "upgraded to ${candidate.version}".clone(),
             json,
+            start,
         )
     }
     if json {
@@ -3282,7 +3443,7 @@ pub fn op_update(
     apply: bool,
     start: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     op_update_with_urls(
@@ -3304,7 +3465,7 @@ pub fn op_update_with_urls(
     metadata_override: Option<str>,
     targets_override: Option<str>,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let result: Result<str, OpError> = {
@@ -3495,6 +3656,7 @@ pub fn op_update_with_urls(
                 false,
                 "upgraded to ${rel.version}".clone(),
                 json,
+                start,
             ))
         }
         return op_from_result(.Err(op_fail("update staging requires signed catalog network access (metadata and targets URLs)")))
@@ -3503,7 +3665,7 @@ pub fn op_update_with_urls(
 }
 
 pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let state = match read_state(root.clone()) {

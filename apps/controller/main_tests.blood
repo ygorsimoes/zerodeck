@@ -10,7 +10,7 @@ fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
 }
 
 test "help and version print the public contract" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -33,7 +33,7 @@ test "help and version print the public contract" {
 }
 
 test "CLI rejects unsupported and malformed invocations with usage or runtime codes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -116,7 +116,7 @@ test "CLI rejects unsupported and malformed invocations with usage or runtime co
 }
 
 test "status --json emits the controller document and human summary" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -162,7 +162,7 @@ test "status --json emits the controller document and human summary" {
 }
 
 test "JSON flag after subcommand is accepted by every operation" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost,
         tls_native.TlsHost,
         tls_native.NativeTls,
     } {
@@ -183,5 +183,77 @@ test "JSON flag after subcommand is accepted by every operation" {
         let reset = run_cli(["reset-cef".clone(), "--json".clone()])
         assert reset.exit_code == 1u8
         assert std.text.contains(reset.stderr.clone(), "invalid ZERODECK_READY_URL") || reset.exit_code == 1u8
+    }
+}
+
+test "systemd unit entry points and documented admin/steam commands dispatch without usage errors" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, processes.SpawnHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-units")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_ADMIN_PLAN", ""),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // Exact ExecStart/ExecStopPost vectors from deploy/systemd/*.service.
+            let exec_current = run_cli(["exec-current".clone(), "--root".clone(), root.clone()])
+            assert exec_current.exit_code == 1u8
+            assert std.text.contains(exec_current.stderr.clone(), "boot recovery")
+            let apply = run_cli(["apply".clone(), "--root".clone(), root.clone()])
+            assert apply.exit_code == 1u8
+            assert std.text.contains(apply.stderr.clone(), "no pending apply request")
+            let recover_after = run_cli(["recover-after-apply".clone(), "--root".clone(), root.clone()])
+            assert recover_after.exit_code == 0u8
+            let recover_boot = run_cli(["recover-boot".clone(), "--root".clone(), root.clone()])
+            assert recover_boot.exit_code == 0u8
+            assert std.sys.Fs.exists(host.path_join(root.clone(), "state/boot-recovery.json"))?
+            let admin_env = run_cli(["admin".clone(), "apply-env".clone(), "--root".clone(), root.clone()])
+            assert admin_env.exit_code == 1u8
+            assert std.text.contains(admin_env.stderr.clone(), "ZERODECK_ADMIN_PLAN is not set")
+
+            // Documented recover/steam-preflight and admin subcommand surface.
+            mt_write(host.path_join(root.clone(), "state/apply.json"), "{\"kind\":\"upgrade\",\"generation\":\"${std.text.repeat("a".clone(), 64u64)}\"}", 0o600u32)
+            let recover_discard = run_cli(["--root".clone(), root.clone(), "recover".clone(), "--discard-request".clone()])
+            assert recover_discard.exit_code == 0u8
+            assert !std.sys.Fs.exists(host.path_join(root.clone(), "state/apply.json"))?
+            let recover = run_cli(["--root".clone(), root.clone(), "recover".clone()])
+            assert recover.exit_code == 0u8
+            let steam = run_cli(["--root".clone(), root.clone(), "steam-preflight".clone(), "--home".clone(), base.clone(), "--json".clone()])
+            assert steam.exit_code == 1u8
+            assert std.text.contains(steam.stderr.clone(), "desktop user")
+            let caps = run_cli(["--root".clone(), root.clone(), "admin".clone(), "capabilities".clone(), "--json".clone()])
+            assert caps.exit_code == 0u8
+            assert std.text.contains(caps.stdout.clone(), "\"admin\": true")
+            assert std.text.contains(caps.stdout.clone(), "apply-env")
+            let status = run_cli(["--root".clone(), root.clone(), "admin".clone(), "status".clone(), "--json".clone()])
+            assert status.exit_code == 0u8
+            assert std.text.contains(status.stdout.clone(), "\"plan\"")
+            let op = run_cli(["--root".clone(), root.clone(), "admin".clone(), "operation".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--json".clone()])
+            assert op.exit_code == 0u8
+            assert op.stdout.trim() == "null"
+            let verify = run_cli(["--root".clone(), root.clone(), "admin".clone(), "verify".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone()])
+            assert verify.exit_code == 1u8
+            assert std.text.contains(verify.stderr.clone(), "no admin plan is stored")
+            let authorize = run_cli(["--root".clone(), root.clone(), "admin".clone(), "authorize".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--yes".clone()])
+            assert authorize.exit_code == 1u8
+            assert std.text.contains(authorize.stderr.clone(), "no admin plan is stored")
+            let apply_plan = run_cli(["--root".clone(), root.clone(), "admin".clone(), "apply".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone()])
+            assert apply_plan.exit_code == 1u8
+            assert std.text.contains(apply_plan.stderr.clone(), "no admin plan is stored")
+            let cancel = run_cli(["--root".clone(), root.clone(), "admin".clone(), "cancel".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--json".clone()])
+            assert cancel.exit_code == 0u8
+            assert std.text.contains(cancel.stdout.clone(), "\"cancelled\": false")
+            let plan = run_cli(["--root".clone(), root.clone(), "admin".clone(), "plan".clone(), "switch".clone(), "v0.1.7".clone()])
+            assert plan.exit_code == 1u8
+            assert std.text.contains(plan.stderr.clone(), "not installed")
+        }
     }
 }

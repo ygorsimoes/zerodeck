@@ -59,6 +59,14 @@ pub struct Cli {
     pub ready_url: Option<str>,
     pub plugin_root: Option<str>,
     pub steam_home: Option<str>,
+    pub plan: Option<str>,
+    pub authorization: Option<str>,
+    pub enable_marker: bool,
+    pub disable_marker: bool,
+    pub require_authorization: bool,
+    pub discard_request: bool,
+    pub generation_archive: Option<str>,
+    pub generation_sha256: Option<str>,
 }
 
 fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -110,6 +118,14 @@ fn main_defaults() -> Cli needs { std.sys.Env } {
         ready_url: .None,
         plugin_root: .None,
         steam_home: .None,
+        plan: .None,
+        authorization: .None,
+        enable_marker: false,
+        disable_marker: false,
+        require_authorization: false,
+        discard_request: false,
+        generation_archive: .None,
+        generation_sha256: .None,
     }
 }
 
@@ -259,6 +275,11 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
                     cli.archive = .Some(v)
                     i = next
                 }
+                "--package" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--package".clone(), inline)?
+                    cli.archive = .Some(v)
+                    i = next
+                }
                 "--sha256" => {
                     let (v, next) = main_flag_value(args, i + 1u64, "--sha256".clone(), inline)?
                     cli.sha256 = .Some(v)
@@ -309,10 +330,60 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
                     cli.plugin_root = .Some(v)
                     i = next
                 }
+                "--generation-archive" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--generation-archive".clone(), inline)?
+                    cli.generation_archive = .Some(v)
+                    i = next
+                }
+                "--generation" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--generation".clone(), inline)?
+                    cli.generation_archive = .Some(v)
+                    i = next
+                }
+                "--generation-sha256" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--generation-sha256".clone(), inline)?
+                    cli.generation_sha256 = .Some(v)
+                    i = next
+                }
                 "--steam-home" => {
                     let (v, next) = main_flag_value(args, i + 1u64, "--steam-home".clone(), inline)?
                     cli.steam_home = .Some(v)
                     i = next
+                }
+                "--home" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--home".clone(), inline)?
+                    cli.steam_home = .Some(v)
+                    i = next
+                }
+                "--plan" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--plan".clone(), inline)?
+                    cli.plan = .Some(v)
+                    i = next
+                }
+                "--authorization" => {
+                    let (v, next) = main_flag_value(args, i + 1u64, "--authorization".clone(), inline)?
+                    cli.authorization = .Some(v)
+                    i = next
+                }
+                "--enable-marker" => {
+                    main_bool_inline("--enable-marker".clone(), inline)?
+                    cli.enable_marker = true
+                    i = i + 1u64
+                }
+                "--disable-marker" => {
+                    main_bool_inline("--disable-marker".clone(), inline)?
+                    cli.disable_marker = true
+                    i = i + 1u64
+                }
+                "--require-authorization" => {
+                    main_bool_inline("--require-authorization".clone(), inline)?
+                    cli.require_authorization = true
+                    i = i + 1u64
+                }
+                "--discard-request" => {
+                    main_bool_inline("--discard-request".clone(), inline)?
+                    cli.discard_request = true
+                    i = i + 1u64
                 }
                 "--json" => {
                     main_bool_inline("--json".clone(), inline)?
@@ -434,7 +505,8 @@ fn main_offline_supported(cli: Cli) -> bool {
 fn main_json_supported(cli: Cli) -> bool {
     match cli.subcommand.clone() {
         "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
-        | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs" => true,
+        | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs"
+        | "admin" | "steam-preflight" => true,
         _ => false,
     }
 }
@@ -468,6 +540,10 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         && cli.subcommand != "rollback" && cli.subcommand != "repair" && cli.subcommand != "backup"
         && cli.subcommand != "restore" && cli.subcommand != "uninstall"
         && cli.subcommand != "reset-cef" && cli.subcommand != "logs"
+        && cli.subcommand != "exec-current" && cli.subcommand != "apply"
+        && cli.subcommand != "recover-after-apply" && cli.subcommand != "recover-boot"
+        && cli.subcommand != "recover" && cli.subcommand != "admin"
+        && cli.subcommand != "steam-preflight"
     {
         if cli.json_before {
             return .Err(op_fail("--json is not supported by this command"))
@@ -538,6 +614,44 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     if cli.subcommand == "preview" {
         if cli.positionals.len() > 2u64 {
             return .Err(main_usage("unexpected argument; preview accepts at most two words"))
+        }
+    }
+    if cli.subcommand == "steam-preflight" {
+        if cli.enable_marker && cli.disable_marker {
+            return .Err(main_usage("the argument `--enable-marker` cannot be used with `--disable-marker`"))
+        }
+    }
+    if cli.subcommand == "admin" {
+        if cli.positionals.len() == 0u64 {
+            return .Err(main_usage("an admin action is required: check, plan, apply, apply-env, verify, operation, cancel, capabilities, authorize or status"))
+        }
+        let action = cli.positionals[0u64].clone()
+        let known = action == "check" || action == "plan" || action == "apply"
+            || action == "apply-env" || action == "verify" || action == "operation"
+            || action == "cancel" || action == "capabilities" || action == "authorize"
+            || action == "status"
+        if !known {
+            return .Err(main_usage("unrecognized admin action '${action}'"))
+        }
+        if cli.authorization is .Some(auth) {
+            if auth != "polkit" && auth != "cli-only" && auth != "unavailable" {
+                return .Err(main_usage("invalid value '${auth}' for '--authorization <AUTHORIZATION>': possible values: polkit, cli-only, unavailable"))
+            }
+        }
+        if action == "plan" {
+            if cli.positionals.len() < 2u64 {
+                return .Err(main_usage("admin plan requires an action: upgrade, switch, rollback, uninstall or check"))
+            }
+            let kind = cli.positionals[1u64].clone()
+            if kind != "upgrade" && kind != "switch" && kind != "rollback" && kind != "uninstall" && kind != "check" && kind != "check_updates" {
+                return .Err(main_usage("unsupported admin plan action '${kind}'"))
+            }
+        }
+        if (action == "apply" || action == "cancel" || action == "authorize" || action == "verify") && cli.plan is .None {
+            return .Err(main_usage("the following required arguments were not provided: --plan <PLAN>"))
+        }
+        if action == "operation" && cli.positionals.len() < 2u64 {
+            return .Err(main_usage("the following required arguments were not provided: <ID>"))
         }
     }
     .Ok(())
@@ -611,8 +725,8 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
 }
 
 pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
+    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost
 } {
     match cli.subcommand.clone() {
         "status" => main_status(cli.root.clone(), cli.json),
@@ -663,7 +777,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             }
             match action {
                 "install" => match cli.pr {
-                    .Some(pr) => op_switch_preview_online(cli.root.clone(), pr, cli.full, cli.json),
+                    .Some(pr) => op_switch_preview_online(cli.root.clone(), pr, cli.full, cli.json, cli.start),
                     .None => op_from_result(.Err(op_fail("preview install requires --pr <N>"))),
                 },
                 "leave" => op_switch(cli.root.clone(), "back".clone(), cli.start, false, cli.json),
@@ -679,6 +793,16 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             cli.json,
             cli.quiet,
             cli.no_color,
+            cli.archive.clone(),
+            cli.sha256.clone(),
+            cli.generation_archive.clone(),
+            cli.generation_sha256.clone(),
+            cli.systemd_dir.clone(),
+            cli.config_dir.clone(),
+            cli.keep_list.clone(),
+            cli.homebrew.clone(),
+            cli.systemctl.clone(),
+            cli.ready_url.clone(),
         ),
         "backup" => match cli.output.clone() {
             .Some(output) => op_backup(cli.homebrew.clone(), output, cli.json),
@@ -734,14 +858,21 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
                 op_logs(cli.follow, cli.lines, cli.json)
             }
         }
+        "exec-current" => op_exec_current(cli.root.clone()),
+        "apply" => op_apply(cli.root.clone()),
+        "recover" => op_recover(cli.root.clone(), .AfterApply, cli.discard_request, false),
+        "recover-after-apply" => op_recover(cli.root.clone(), .AfterApply, false, false),
+        "recover-boot" => op_recover(cli.root.clone(), .BeforeBootStart, false, true),
+        "admin" => op_admin(cli.clone()),
+        "steam-preflight" => op_steam_preflight(cli.clone()),
         _ => op_from_result(.Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))),
     }
 }
 
 /// Runs one CLI invocation without calling `exit`; returns the exact streams and exit code.
 pub fn run_cli(args: [str]) -> OpOutcome needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
+    std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost
 } {
     match parse_cli(args) {
         .Err(err) => OpOutcome {
@@ -795,11 +926,11 @@ fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn main() needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Tty,
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty,
     std.sys.Net, std.sys.Poll
 } {
     let args = std.os.args()
-    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, processes.SpawnHost } {
         let handled = false
         match parse_cli(args.view_of()) {
             .Ok(cli) => {

@@ -100,6 +100,17 @@ pub struct InstallCli {
     pub allow_http: bool,
     pub no_sudo: bool,
     pub report_to_stderr: bool,
+    // Local verified-archive install mode (delegates to `host`).
+    pub package: Option<str>,
+    pub sha256: Option<str>,
+    pub generation: Option<str>,
+    pub generation_sha256: Option<str>,
+    pub expected_version: Option<str>,
+    pub expected_build_id: Option<str>,
+    pub manifest: Option<str>,
+    pub signature: Option<str>,
+    pub start: bool,
+    pub convert_existing_zerodeck: bool,
 }
 
 @derive(Eq)
@@ -391,6 +402,16 @@ fn parse_install(args: Vec<str>) -> Result<ParsedCli, CliError> {
     let allow_http = false
     let no_sudo = false
     let report_to_stderr = false
+    let package: Option<str> = .None
+    let sha256: Option<str> = .None
+    let generation: Option<str> = .None
+    let generation_sha256: Option<str> = .None
+    let expected_version: Option<str> = .None
+    let expected_build_id: Option<str> = .None
+    let manifest: Option<str> = .None
+    let signature: Option<str> = .None
+    let start = false
+    let convert_existing_zerodeck = false
     let i = 1u64
     while i < args.len() {
         let (name, inline) = split_flag(args[i])
@@ -480,6 +501,48 @@ fn parse_install(args: Vec<str>) -> Result<ParsedCli, CliError> {
             "--allow-http" => { allow_http = true; i = i + 1u64 }
             "--no-sudo" => { no_sudo = true; i = i + 1u64 }
             "--report-to-stderr" => { report_to_stderr = true; i = i + 1u64 }
+            "--package" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                package = .Some(v)
+                i = ni
+            }
+            "--sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                sha256 = .Some(v)
+                i = ni
+            }
+            "--generation" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation = .Some(v)
+                i = ni
+            }
+            "--generation-sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation_sha256 = .Some(v)
+                i = ni
+            }
+            "--expected-version" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_version = .Some(v)
+                i = ni
+            }
+            "--expected-build-id" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_build_id = .Some(v)
+                i = ni
+            }
+            "--manifest" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                manifest = .Some(v)
+                i = ni
+            }
+            "--signature" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                signature = .Some(v)
+                i = ni
+            }
+            "--start" => { start = true; i = i + 1u64 }
+            "--convert-existing-zerodeck" => { convert_existing_zerodeck = true; i = i + 1u64 }
             _ => return .Err(cli_error(.UnknownArgument, "unexpected argument `${args[i]}`")),
         }
     }
@@ -544,6 +607,16 @@ fn parse_install(args: Vec<str>) -> Result<ParsedCli, CliError> {
         allow_http,
         no_sudo,
         report_to_stderr,
+        package,
+        sha256,
+        generation,
+        generation_sha256,
+        expected_version,
+        expected_build_id,
+        manifest,
+        signature,
+        start,
+        convert_existing_zerodeck,
     }))
 }
 

@@ -14,7 +14,7 @@ priv layer TtyDashFake: std.sys.Tty {
 }
 
 test "controller dashboard paints a frame and restores raw mode and alternate screen on q" {
-    provide {
+    provide { std.sys.Random.Live, processes.SpawnHost,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         gateway_fetch.LiteralResolver,
@@ -51,7 +51,7 @@ test "controller dashboard paints a frame and restores raw mode and alternate sc
 }
 
 test "controller dashboard --json returns the status snapshot while json before subcommand is rejected" {
-    provide {
+    provide { std.sys.Random.Live, processes.SpawnHost,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         gateway_fetch.LiteralResolver,

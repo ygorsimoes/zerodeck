@@ -43,8 +43,6 @@ defaults:
 
 jobs:
   cut:
-    # TODO(#17): `just release cut` / `zerodeck-release cut` is not wired in apps/release yet.
-    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -75,7 +73,6 @@ jobs:
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
         run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
-      # TODO(13b): `just release cut` requires GitHub API / network subcommands in apps/release.
       - name: Plan, cut and dispatch
         id: cut
         env:

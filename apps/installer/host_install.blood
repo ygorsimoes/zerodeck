@@ -101,20 +101,40 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         }
     }
 
-    let manual_actual = match sha256_file(cli.package.clone()) {
+    let manual_copy_path = host.path_join(work.clone(), "manual.archive")
+    let manual_verified = match copy_verified(cli.package.clone(), manual_copy_path.clone()) {
         .Ok(v) => v,
         .Err(err) => return .Err(map_fs_error(err)),
     };
-    let managed_actual = match sha256_file(cli.generation.clone()) {
+    if !host.sha256_matches_ci(manual_verified.sha256.clone(), cli.sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "manual".clone() }))
+    }
+    let managed_copy_path = host.path_join(work.clone(), "managed.archive")
+    let managed_verified = match copy_verified(cli.generation.clone(), managed_copy_path.clone()) {
         .Ok(v) => v,
         .Err(err) => return .Err(map_fs_error(err)),
     };
+    if !host.sha256_matches_ci(managed_verified.sha256.clone(), cli.generation_sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "managed".clone() }))
+    }
+    let manual_actual = manual_verified.sha256.clone()
+    let managed_actual = managed_verified.sha256.clone()
 
-    let manual_layout = match inspect_manual(work.clone(), cli.package.clone()) {
+    let manual_layout = match inspect_manual(
+        work.clone(),
+        manual_verified.path.clone(),
+        cli.package.clone(),
+        manual_verified.bytes,
+    ) {
         .Ok(l) => l,
         .Err(err) => return .Err(map_fs_error(err)),
     };
-    let managed_layout = match inspect_managed(work.clone(), cli.generation.clone()) {
+    let managed_layout = match inspect_managed(
+        work.clone(),
+        managed_verified.path.clone(),
+        cli.generation.clone(),
+        managed_verified.bytes,
+    ) {
         .Ok(l) => l,
         .Err(err) => return .Err(map_fs_error(err)),
     };
@@ -198,12 +218,6 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
     ) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
-    }
-    if !host.sha256_matches_ci(manual_actual.clone(), cli.sha256.clone()) {
-        return .Err(map_refusal(.DigestMismatch { label: "manual".clone() }))
-    }
-    if !host.sha256_matches_ci(managed_actual.clone(), cli.generation_sha256.clone()) {
-        return .Err(map_refusal(.DigestMismatch { label: "managed".clone() }))
     }
     // Validate the archive facts (wrapper/trusted-root/bins/units/limits) before any shortcut.
     match host.validate_archive("manual".clone(), manual_fact.clone(), true) {

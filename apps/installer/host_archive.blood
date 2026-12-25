@@ -34,22 +34,42 @@ fn path_depth(path: str) -> u64 {
 /// Extracts a TAR (optionally gzip-compressed) archive into `destination` with safe relative
 /// paths and returns the scan facts used by the pure host machine.
 pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, host_fs.HostFsError> needs { std.sys.Fs } {
-    let st = match host_fs.lstat_optional(archive.clone()) {
-        .Ok(.Some(st)) => st,
-        .Ok(.None) => return .Err(.OriginMissing { path: archive.clone() }),
-        .Err(err) => return .Err(err.clone()),
+    let fd = match (try std.sys.Fs.open(archive.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            if err.is_interrupted() {
+                return .Err(host_fs.io_error(archive.clone(), err))
+            }
+            if err.kind is .NotFound {
+                return .Err(.OriginMissing { path: archive.clone() })
+            }
+            if err.kind is .Other { code } && code == std.os.ELOOP {
+                return .Err(.SymlinkRefused { path: archive.clone() })
+            }
+            return .Err(host_fs.io_error(archive.clone(), err))
+        }
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(host_fs.io_error(archive.clone(), err))
+        }
     }
     if st.kind is .Symlink {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.SymlinkRefused { path: archive.clone() })
     }
     if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.NotRegular { path: archive.clone() })
     }
     if st.len > MAX_ARCHIVE_SCAN_BYTES {
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.InvalidSource { path: archive.clone(), detail: "archive exceeds size limit" })
     }
     let reader_res: Result<archives.TarReader, host_fs.HostFsError> = try {
-        let r = archives.TarReader.open(archive.clone())?
+        let r = archives.TarReader.from_fd(move fd, archives.TarLimits.default())?
         .Ok(r)
     } catch {
         _ => .Err(.InvalidSource { path: archive.clone(), detail: "not a valid TAR/gzip archive" }),
@@ -209,13 +229,126 @@ fn units_list() -> Vec<str> {
     out
 }
 
-fn sha256_file(path: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
-    let bytes_res = host_fs.read_regular_bounded(path.clone(), MAX_ARCHIVE_SCAN_BYTES, true)
-    let bytes = match move bytes_res {
-        .Ok(b) => b,
-        .Err(err) => return .Err(err.clone()),
+struct VerifiedCopy {
+    path: str,
+    bytes: u64,
+    sha256: str,
+}
+
+/// Opens `source` once without following symlinks, copies it into a new private `0600` file at
+/// `destination` while hashing the copied bytes in streaming chunks, and syncs the copy before
+/// returning. The caller verifies the digest before extracting the private copy.
+fn copy_verified(source: str, destination: str) -> Result<VerifiedCopy, host_fs.HostFsError> needs { std.sys.Fs } {
+    let src_fd = match (try std.sys.Fs.open(source.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Err(.OriginMissing { path: source.clone() })
+            }
+            if err.kind is .Other { code } && code == std.os.ELOOP {
+                return .Err(.SymlinkRefused { path: source.clone() })
+            }
+            return .Err(host_fs.io_error(source.clone(), err))
+        }
     }
-    .Ok(sha256_hex(bytes.view_of()))
+    let st = match (try std.sys.Fs.stat_fd(src_fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(host_fs.io_error(source.clone(), err))
+        }
+    }
+    if st.kind is .Symlink {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err(.SymlinkRefused { path: source.clone() })
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err(.NotRegular { path: source.clone() })
+    }
+    if st.len > MAX_ARCHIVE_SCAN_BYTES {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err(.InvalidSource { path: source.clone(), detail: "archive exceeds size limit" })
+    }
+    let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination.clone()), .CreateNew, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(host_fs.io_error(destination.clone(), err))
+        }
+    }
+    match (try std.sys.set_file_mode(dest_fd, 0o600u32)) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move dest_fd)
+            std.sys.Fs.close_quiet(move src_fd)
+            let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(destination.clone()))
+            return .Err(host_fs.io_error(destination.clone(), err))
+        }
+    }
+    let hasher = hash.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let off = 0u64
+    let failure: Option<host_fs.HostFsError> = .None
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(src_fd, off, 65536u64, mut chunk)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n = match read_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                failure = .Some(host_fs.io_error(source.clone(), err))
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        if off > MAX_ARCHIVE_SCAN_BYTES || n > MAX_ARCHIVE_SCAN_BYTES - off {
+            failure = .Some(.InvalidSource { path: source.clone(), detail: "archive exceeds size limit" })
+            break
+        }
+        hasher = hasher.update(chunk.view_of())
+        let write_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.write_at(dest_fd, off, chunk.view_of())?)
+        } catch {
+            err => .Err(err)
+        }
+        match write_res {
+            .Ok(written) => {
+                if written != n {
+                    failure = .Some(.Io { path: destination.clone(), detail: "short copy write".clone() })
+                    break
+                }
+            }
+            .Err(err) => {
+                failure = .Some(host_fs.io_error(destination.clone(), err))
+                break
+            }
+        }
+        off = off + n
+    }
+    if failure is .None {
+        let sync_res: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.sync(dest_fd, .Stable)?)
+        } catch {
+            err => .Err(err)
+        }
+        match sync_res {
+            .Ok(()) => {}
+            .Err(err) => failure = .Some(host_fs.io_error(destination.clone(), err)),
+        }
+    }
+    std.sys.Fs.close_quiet(move dest_fd)
+    std.sys.Fs.close_quiet(move src_fd)
+    if failure is .Some(err) {
+        let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(destination.clone()))
+        return .Err(err.clone())
+    }
+    .Ok(VerifiedCopy { path: destination.clone(), bytes: off, sha256: hasher.hex() })
 }
 
 struct ArchiveLayout {
@@ -236,7 +369,12 @@ struct ArchiveFlags {
     has_units: bool,
 }
 
-fn inspect_manual(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+fn inspect_manual(
+    work: str,
+    archive: str,
+    source_path: str,
+    archive_bytes: u64,
+) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
     let extracted = host.path_join(work.clone(), "manual")
     let scan = match extract_archive(archive.clone(), extracted.clone()) {
         .Ok(s) => s,
@@ -263,24 +401,25 @@ fn inspect_manual(work: str, archive: str) -> Result<ArchiveLayout, host_fs.Host
         && is_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"))
         && is_file(host.path_join(wrapper.clone(), "bin/zerodeck"))
     let has_units = is_dir(host.path_join(wrapper.clone(), "systemd"))
-    let archive_st = match host_fs.lstat_optional(archive.clone()) {
-        .Ok(.Some(st)) => st,
-        _ => return .Err(.OriginMissing { path: archive.clone() }),
-    }
     .Ok(ArchiveLayout {
         root: extracted,
         wrapper,
         single_wrapper,
         identity,
         scan,
-        archive_path: archive.clone(),
-        archive_bytes: archive_st.len,
+        archive_path: source_path.clone(),
+        archive_bytes,
         sha256_actual: "",
         flags: ArchiveFlags { has_trusted_root, has_required_bins, has_units },
     })
 }
 
-fn inspect_managed(work: str, archive: str) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
+fn inspect_managed(
+    work: str,
+    archive: str,
+    source_path: str,
+    archive_bytes: u64,
+) -> Result<ArchiveLayout, host_fs.HostFsError> needs { std.sys.Fs } {
     let extracted = host.path_join(work.clone(), "managed")
     let scan = match extract_archive(archive.clone(), extracted.clone()) {
         .Ok(s) => s,
@@ -290,18 +429,14 @@ fn inspect_managed(work: str, archive: str) -> Result<ArchiveLayout, host_fs.Hos
         .Ok(id) => id,
         .Err(err) => return .Err(err.clone()),
     }
-    let archive_st = match host_fs.lstat_optional(archive.clone()) {
-        .Ok(.Some(st)) => st,
-        _ => return .Err(.OriginMissing { path: archive.clone() }),
-    }
     .Ok(ArchiveLayout {
         root: extracted.clone(),
         wrapper: extracted,
         single_wrapper: false,
         identity,
         scan,
-        archive_path: archive.clone(),
-        archive_bytes: archive_st.len,
+        archive_path: source_path.clone(),
+        archive_bytes,
         sha256_actual: "",
         flags: ArchiveFlags { has_trusted_root: false, has_required_bins: false, has_units: false },
     })

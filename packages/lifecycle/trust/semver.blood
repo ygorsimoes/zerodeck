@@ -23,11 +23,49 @@ priv fn slice_str(s: str, start: u64, end: u64) -> str {
     }
 }
 
+priv fn is_semver_ident_char(b: u8) -> bool {
+    is_ascii_digit(b)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+}
+
+/// Validates a dot-separated SemVer identifier list. Prerelease numeric identifiers must not
+/// have leading zeros; build identifiers allow them (SemVer 2.0.0 §9-10).
+priv fn valid_ident_list(text: str, prerelease: bool) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            let all_digits = true
+            for j in start..i {
+                let b = text.byte(j)
+                if !is_semver_ident_char(b) {
+                    return false
+                }
+                if !is_ascii_digit(b) {
+                    all_digits = false
+                }
+            }
+            if prerelease && all_digits && i - start > 1u64 && text.byte(start) == 48u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
 priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
     if raw.is_empty() {
         return .None
     }
-    // Strip optional build metadata (+...).
+    // Split optional build metadata (`+...`); only the first `+` can delimit it.
     let end = raw.len()
     for i in 0u64..raw.len() {
         if raw.byte(i) == 43u8 {
@@ -36,8 +74,14 @@ priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
         }
     }
     let core_and_pre = slice_str(raw, 0u64, end)
+    if end < raw.len() {
+        let build = slice_str(raw, end + 1u64, raw.len())
+        if !valid_ident_list(build, false) {
+            return .None
+        }
+    }
 
-    // Split optional prerelease (-...).
+    // Split optional prerelease (`-...`); the first `-` delimits it from the core.
     let dash = core_and_pre.len()
     for i in 0u64..core_and_pre.len() {
         if core_and_pre.byte(i) == 45u8 {
@@ -48,7 +92,7 @@ priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
     let core = slice_str(core_and_pre, 0u64, dash)
     let pre = if dash < core_and_pre.len() {
         let p = slice_str(core_and_pre, dash + 1u64, core_and_pre.len())
-        if p.is_empty() {
+        if !valid_ident_list(p.clone(), true) {
             return .None
         }
         p
@@ -56,7 +100,7 @@ priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
         ""
     }
 
-    // Parse major.minor.patch.
+    // Parse major.minor.patch (three strict numeric identifiers, no leading zeros).
     let dot1 = 0u64
     let dot2 = 0u64
     let dots = 0u64

@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "confirmed": null,
+  "rollback_target": null,
+  "rollback_selection": null,
+  "rollback_data_schema": 1,
+  "quarantined": [],
+  "pending": null,
+  "host": {
+    "version": "1.2.3+001",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "units_digest": "units",
+    "min_controller": "1.2.3-alpha.1+build.001"
+  },
+  "preview": null,
+  "last_committed_transaction": null,
+  "last_result": null,
+  "last_error": null
+}

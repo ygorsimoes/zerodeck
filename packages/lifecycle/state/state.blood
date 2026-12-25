@@ -531,7 +531,8 @@ priv fn is_semver_ident_char(b: u8) -> bool {
         || b == 45u8
 }
 
-priv fn valid_semver_ident_list(text: str) -> bool {
+/// Validates prerelease identifiers: numeric identifiers must not have leading zeros.
+priv fn valid_semver_prerelease_list(text: str) -> bool {
     if text.is_empty() {
         return false
     }
@@ -560,6 +561,28 @@ priv fn valid_semver_ident_list(text: str) -> bool {
     true
 }
 
+/// Validates build metadata identifiers: numeric identifiers may carry leading zeros.
+priv fn valid_semver_build_list(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            for j in start..i {
+                if !is_semver_ident_char(text.byte(j)) {
+                    return false
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
 /// Validates SemVer 2.0.0 `major.minor.patch[-pre][+build]` (`semver::Version`).
 pub fn valid_version(raw: str) -> bool {
     if raw.is_empty() {
@@ -569,7 +592,7 @@ pub fn valid_version(raw: str) -> bool {
     let before_build: str = match plus {
         .Some(idx) => {
             let build = raw[idx + 1u64..].clone()
-            if !valid_semver_ident_list(build) {
+            if !valid_semver_build_list(build) {
                 return false
             }
             raw[0u64..idx].clone()
@@ -580,7 +603,7 @@ pub fn valid_version(raw: str) -> bool {
     let core: str = match minus {
         .Some(idx) => {
             let pre = before_build[idx + 1u64..].clone()
-            if !valid_semver_ident_list(pre) {
+            if !valid_semver_prerelease_list(pre) {
                 return false
             }
             before_build[0u64..idx].clone()
@@ -611,25 +634,31 @@ priv fn find_byte(text: str, byte: u8) -> Option<u64> {
 }
 
 priv fn validate_version_field(value: str, field: str) -> Result<(), StateError> {
-    let plus_count = count_byte(value, 43u8)
-    let minus_count = count_byte(value, 45u8)
-    if plus_count > 1u64 || minus_count > 1u64 {
-        return .Err(.InvalidVersion { field: field.clone(), value: value.clone() })
-    }
     if !valid_version(value) {
         return .Err(.InvalidVersion { field: field.clone(), value: value.clone() })
     }
     .Ok(())
 }
 
-priv fn count_byte(text: str, byte: u8) -> u64 {
-    let count = 0u64
-    for i in 0u64..text.len() {
-        if text.byte(i) == byte {
-            count = count + 1u64
+/// Rejects duplicate keys in a recognized JSON object (`std.json.Value.get_view` is last-wins).
+priv fn reject_duplicate_keys(value: std.json.Value) -> Result<(), StateError> {
+    match value {
+        .Object { keys, .. } => {
+            let i = 0u64
+            while i < keys.len() {
+                let j = i + 1u64
+                while j < keys.len() {
+                    if keys[i] == keys[j] {
+                        return .Err(.MalformedJson)
+                    }
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
         }
+        _ => {}
     }
-    count
+    .Ok(())
 }
 
 priv fn req_str(value: std.json.Value, field: str) -> Result<str, StateError> {
@@ -767,6 +796,7 @@ priv fn parse_selection_value(value: std.json.Value) -> Result<Selection, StateE
             }
         }
         .Object { keys, values } => {
+            reject_duplicate_keys(value.clone())?
             let has_follow = false
             let has_pinned = false
             for i in 0u64..keys.len() {
@@ -798,6 +828,7 @@ priv fn parse_selection_value(value: std.json.Value) -> Result<Selection, StateE
                 if !v.is_object() {
                     return .Err(.InvalidField { field: "pinned" })
                 }
+                reject_duplicate_keys(v.clone())?
                 let version = req_str(v.clone(), "version")?
                 validate_version_field(version.clone(), "version")?
                 let build_id = req_str(v, "build_id")?
@@ -815,6 +846,7 @@ priv fn parse_confirmed_value(value: std.json.Value) -> Result<ConfirmedGenerati
     if !value.is_object() {
         return .Err(.InvalidField { field: "confirmed" })
     }
+    reject_duplicate_keys(value.clone())?
     let generation = req_generation(value.clone(), "generation")?
     let .Some(sel_v) = value.get_view("selection") else {
         return .Err(.MissingField { field: "selection" })
@@ -840,6 +872,7 @@ priv fn parse_host_identity_value(value: std.json.Value) -> Result<HostIdentity,
     if !value.is_object() {
         return .Err(.InvalidField { field: "host" })
     }
+    reject_duplicate_keys(value.clone())?
     let version = req_str(value.clone(), "version")?
     validate_version_field(version.clone(), "version")?
     let digest = req_generation(value.clone(), "digest")?
@@ -861,13 +894,87 @@ priv fn parse_opt_host(value: std.json.Value, field: str) -> Result<Option<HostI
     }
 }
 
+const PREVIEW_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+priv fn valid_safe_preview_asset_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_preview_units_digest(value: str) -> bool {
+    if value.is_empty() || value.len() > 200u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_commit_sha(value: str) -> bool {
+    if value.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_preview_build_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 200u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_anchor_host_backup(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn parse_preview_asset(value: std.json.Value, field: str) -> Result<PreviewAsset, StateError> {
     if !value.is_object() {
         return .Err(.InvalidField { field: field.clone() })
     }
+    reject_duplicate_keys(value.clone())?
     let name = req_str(value.clone(), "name")?
     let digest = req_str(value.clone(), "digest")?
     let size = req_u64(value.clone(), "size")?
+    if !valid_safe_preview_asset_name(name.clone())
+        || !valid_generation_id(digest.clone())
+        || size == 0u64
+        || size > PREVIEW_ARCHIVE_MAX_BYTES
+    {
+        return .Err(.InvalidField { field: field.clone() })
+    }
     .Ok(PreviewAsset { name, digest, size })
 }
 
@@ -875,6 +982,7 @@ priv fn parse_preview_assets(value: std.json.Value) -> Result<PreviewAssets, Sta
     if !value.is_object() {
         return .Err(.InvalidField { field: "assets" })
     }
+    reject_duplicate_keys(value.clone())?
     let .Some(managed_v) = value.get_view("managed") else {
         return .Err(.MissingField { field: "managed" })
     }
@@ -892,6 +1000,9 @@ priv fn parse_preview_assets(value: std.json.Value) -> Result<PreviewAssets, Sta
     let installer = parse_preview_asset(installer_v, "installer")?
     let recover = parse_preview_asset(recover_v, "recover")?
     let units = req_str(value, "units")?
+    if !valid_preview_units_digest(units.clone()) {
+        return .Err(.InvalidField { field: "units" })
+    }
     .Ok(PreviewAssets { managed, manual, installer, recover, units })
 }
 
@@ -921,15 +1032,29 @@ priv fn parse_preview_session_value(value: std.json.Value) -> Result<PreviewSess
     if !value.is_object() {
         return .Err(.InvalidField { field: "preview" })
     }
+    reject_duplicate_keys(value.clone())?
     let schema = req_u32(value.clone(), "schema")?
+    if schema != PREVIEW_SESSION_SCHEMA {
+        return .Err(.InvalidField { field: "schema" })
+    }
     let pr = req_u64(value.clone(), "pr")?
+    if pr == 0u64 {
+        return .Err(.InvalidField { field: "pr" })
+    }
     let tested_sha = req_str(value.clone(), "tested_sha")?
+    if !valid_commit_sha(tested_sha.clone()) {
+        return .Err(.InvalidField { field: "tested_sha" })
+    }
     let scope_raw = req_str(value.clone(), "scope")?
     let .Some(scope) = parse_preview_scope(scope_raw.clone()) else {
         return .Err(.InvalidField { field: "scope" })
     }
     let version = req_str(value.clone(), "version")?
+    validate_version_field(version.clone(), "version")?
     let build_id = req_str(value.clone(), "build_id")?
+    if !valid_preview_build_id(build_id.clone()) {
+        return .Err(.InvalidField { field: "build_id" })
+    }
     let digest = req_generation(value.clone(), "digest")?
     let assets = parse_opt_preview_assets(value.clone(), "assets")?
     let anchor = parse_opt_confirmed(value.clone(), "anchor")?
@@ -938,6 +1063,44 @@ priv fn parse_preview_session_value(value: std.json.Value) -> Result<PreviewSess
     let previous_preview = opt_generation(value.clone(), "previous_preview")?
     let entered_at = req_u64(value.clone(), "entered_at")?
     let expires = req_u64(value.clone(), "expires")?
+    if expires <= entered_at {
+        return .Err(.InvalidField { field: "expires" })
+    }
+    if scope is .Full && assets.is_none() {
+        return .Err(.InvalidField { field: "assets" })
+    }
+    match assets.clone() {
+        .Some(a) => {
+            if a.managed.digest != digest.as_str() {
+                return .Err(.InvalidField { field: "assets" })
+            }
+        }
+        .None => {}
+    }
+    match anchor.clone() {
+        .Some(a) => {
+            if a.generation == digest {
+                return .Err(.InvalidField { field: "anchor" })
+            }
+        }
+        .None => {}
+    }
+    match previous_preview.clone() {
+        .Some(prev) => {
+            if prev == digest {
+                return .Err(.InvalidField { field: "previous_preview" })
+            }
+        }
+        .None => {}
+    }
+    match anchor_host_backup.clone() {
+        .Some(path) => {
+            if !valid_anchor_host_backup(path) {
+                return .Err(.InvalidField { field: "anchor_host_backup" })
+            }
+        }
+        .None => {}
+    }
     .Ok(PreviewSession {
         schema,
         pr,
@@ -994,6 +1157,7 @@ priv fn parse_pending_operation_value(value: std.json.Value) -> Result<PendingOp
     if !value.is_object() {
         return .Err(.InvalidField { field: "operation" })
     }
+    reject_duplicate_keys(value.clone())?
     let has_runtime = value.get_view("runtime").is_some()
     let has_host = value.get_view("host").is_some()
     let has_both = value.get_view("host_and_runtime").is_some()
@@ -1010,6 +1174,7 @@ priv fn parse_pending_operation_value(value: std.json.Value) -> Result<PendingOp
         if !v.is_object() {
             return .Err(.InvalidField { field: "runtime" })
         }
+        reject_duplicate_keys(v.clone())?
         let previous = opt_generation(v.clone(), "previous")?
         let candidate = req_generation(v, "candidate")?
         return .Ok(.Runtime { previous, candidate })
@@ -1021,6 +1186,7 @@ priv fn parse_pending_operation_value(value: std.json.Value) -> Result<PendingOp
         if !v.is_object() {
             return .Err(.InvalidField { field: "host" })
         }
+        reject_duplicate_keys(v.clone())?
         let previous = parse_opt_host(v.clone(), "previous")?
         let .Some(candidate_v) = v.get_view("candidate") else {
             return .Err(.MissingField { field: "candidate" })
@@ -1034,6 +1200,7 @@ priv fn parse_pending_operation_value(value: std.json.Value) -> Result<PendingOp
     if !v.is_object() {
         return .Err(.InvalidField { field: "host_and_runtime" })
     }
+    reject_duplicate_keys(v.clone())?
     let previous = opt_generation(v.clone(), "previous")?
     let candidate = req_generation(v.clone(), "candidate")?
     let previous_host = parse_opt_host(v.clone(), "previous_host")?
@@ -1048,6 +1215,7 @@ priv fn parse_pending_value(value: std.json.Value) -> Result<PendingTransaction,
     if !value.is_object() {
         return .Err(.InvalidField { field: "pending" })
     }
+    reject_duplicate_keys(value.clone())?
     let id = req_uuid(value.clone(), "id")?
     let .Some(op_v) = value.get_view("operation") else {
         return .Err(.MissingField { field: "operation" })
@@ -1120,6 +1288,10 @@ priv fn parse_quarantined(value: std.json.Value) -> Result<Vec<GenerationId>, St
 }
 
 priv fn parse_update_v2_value(value: std.json.Value) -> Result<UpdateState, StateError> {
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    reject_duplicate_keys(value.clone())?
     let schema = default_u32_field(value.clone(), "schema", 0u32)?
     if schema != UPDATE_STATE_SCHEMA {
         return .Err(.UnsupportedSchema { schema: schema.to_u64() })
@@ -1166,6 +1338,7 @@ pub fn parse_v2(bytes: [u8]) -> Result<UpdateState, StateError> {
     if !value.is_object() {
         return .Err(.MalformedJson)
     }
+    reject_duplicate_keys(value.clone())?
     let .Some(schema_view) = value.get_view("schema") else {
         return .Err(.MissingField { field: "schema" })
     }
@@ -1184,14 +1357,25 @@ priv fn parse_v1_preview_value(value: std.json.Value) -> Result<PreviewSession, 
     if !value.is_object() {
         return .Err(.InvalidField { field: "preview" })
     }
+    reject_duplicate_keys(value.clone())?
     let pr = req_u64(value.clone(), "pr")?
+    if pr == 0u64 {
+        return .Err(.InvalidField { field: "pr" })
+    }
     let tested_sha = req_str(value.clone(), "tested_sha")?
+    if !valid_commit_sha(tested_sha.clone()) {
+        return .Err(.InvalidField { field: "tested_sha" })
+    }
     let scope_raw = req_str(value.clone(), "scope")?
     let .Some(scope) = parse_preview_scope(scope_raw.clone()) else {
         return .Err(.InvalidField { field: "scope" })
     }
     let version = req_str(value.clone(), "version")?
+    validate_version_field(version.clone(), "version")?
     let build_id = req_str(value.clone(), "build_id")?
+    if !valid_preview_build_id(build_id.clone()) {
+        return .Err(.InvalidField { field: "build_id" })
+    }
     let digest = req_generation(value.clone(), "digest")?
     let anchor_generation = opt_generation(value.clone(), "anchor")?
     let anchor_channel: Option<Channel> = match opt_str_value(value.clone(), "anchor_channel")? {
@@ -1206,6 +1390,9 @@ priv fn parse_v1_preview_value(value: std.json.Value) -> Result<PreviewSession, 
     let previous_preview = opt_generation(value.clone(), "previous_preview")?
     let entered_at = req_u64(value.clone(), "entered_at")?
     let expires = req_u64(value.clone(), "expires")?
+    if expires <= entered_at {
+        return .Err(.InvalidField { field: "expires" })
+    }
     let anchor: Option<ConfirmedGeneration> = match anchor_generation {
         .Some(generation) => {
             let selection = match anchor_channel {
@@ -1266,6 +1453,7 @@ priv fn parse_v1_pending_value(value: std.json.Value) -> Result<V1Pending, State
     if !value.is_object() {
         return .Err(.InvalidField { field: "pending" })
     }
+    reject_duplicate_keys(value.clone())?
     let id = req_uuid(value.clone(), "id")?
     let previous = opt_generation(value.clone(), "previous")?
     let candidate = req_generation(value.clone(), "candidate")?
@@ -1305,6 +1493,7 @@ pub fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateSt
     if !value.is_object() {
         return .Err(.MalformedJson)
     }
+    reject_duplicate_keys(value.clone())?
     let last_confirmed = opt_generation(value.clone(), "last_confirmed")?
     let old_rollback = opt_generation(value.clone(), "rollback_target")?
     let quarantined = parse_quarantined(value.clone())?
@@ -1402,6 +1591,7 @@ pub fn parse_document(bytes: [u8], current: Option<GenerationId>) -> Result<Upda
     if !value.is_object() {
         return .Err(.MalformedJson)
     }
+    reject_duplicate_keys(value.clone())?
     let from: u64 = match value.get_view("schema") {
         .Some(v) => match v.as_u64() {
             .Some(n) => if n <= U32_MAX { n } else { 0u64 },

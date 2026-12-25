@@ -1,0 +1,29 @@
+{
+  "schema": 2,
+  "confirmed": null,
+  "rollback_target": null,
+  "rollback_selection": null,
+  "rollback_data_schema": 1,
+  "quarantined": [],
+  "pending": null,
+  "host": null,
+  "preview": {
+    "schema": 1,
+    "pr": 9,
+    "tested_sha": "1111111111111111111111111111111111111111",
+    "scope": "full",
+    "version": "1.2.3+001",
+    "build_id": "build-full",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "assets": null,
+    "anchor": null,
+    "anchor_host": null,
+    "anchor_host_backup": null,
+    "previous_preview": null,
+    "entered_at": 10,
+    "expires": 20
+  },
+  "last_committed_transaction": null,
+  "last_result": null,
+  "last_error": null
+}

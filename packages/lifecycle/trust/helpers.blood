@@ -64,8 +64,12 @@ priv fn parse_positive_u64(raw: str) -> Option<u64> {
     if val == 0u64 { .None } else { .Some(val) }
 }
 
+/// Decimal u64 parser for SemVer core/prerelease identifiers (no leading zeros; overflow fails).
 priv fn parse_u64_strict(raw: str) -> Option<u64> {
     if raw.is_empty() {
+        return .None
+    }
+    if raw.len() > 1u64 && raw.byte(0u64) == 48u8 {
         return .None
     }
     let val = 0u64

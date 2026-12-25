@@ -1,0 +1,31 @@
+{
+  "last_confirmed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "rollback_target": null,
+  "quarantined": [],
+  "pending": {
+    "id": "00000000-0000-4000-8000-000000000003",
+    "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "phase": "prepared",
+    "was_running": false,
+    "start_attempted": false,
+    "rollback_target": null,
+    "preview": {
+      "pr": 3,
+      "tested_sha": "1111111111111111111111111111111111111111",
+      "scope": "managed",
+      "version": "1.2.3+001",
+      "build_id": "build-v1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "anchor": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "anchor_channel": "beta",
+      "previous_preview": null,
+      "entered_at": 10,
+      "expires": 20
+    },
+    "preview_exit": false
+  },
+  "preview": null,
+  "last_result": null,
+  "last_error": null
+}
